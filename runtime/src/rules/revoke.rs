@@ -22,8 +22,8 @@ use crate::evaluation::{DAY, HOUR, RELAY_QUOTA_KEY, RELAY_QUOTA_SECS};
 use crate::owner_domains;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
-use crate::store::kv;
 use crate::store::trust::{self as store, AutoConnection};
+use crate::store::{corrupt_kv, kv};
 use crate::tokens::Human;
 use crate::trust::{Anchor, Introduced, OWNER_DOMAIN, Request, anchor, kind};
 
@@ -405,7 +405,7 @@ pub fn recheck_owner_domains(
                 return Ok(None);
             }
             let Some(on_revoke) = rule.fields.get("on_revoke") else {
-                return Err(backend(format!("rule {}: no on_revoke", rule.name)));
+                return Err(StorageError::Corrupt("trust_rules.fields".into()));
             };
             if matches!(on_revoke, Json::String(r) if r == "remove") && c.ending.is_none() {
                 end_owner_domain(h, tx, &c)?;
@@ -481,11 +481,11 @@ pub fn relay_quota_reached(h: &dyn RevokeHost, rule: &str) -> Result<(), Storage
 }
 
 /// An integer as the Python's `int()` of a stored value reads one that the
-/// store wrote; anything else is the store's failure.
+/// store wrote; anything else is an unreadable `kv` value.
 fn integer(value: Option<&Json>) -> Result<i64, StorageError> {
     match value {
         Some(Json::Number(n)) if n.is_i64() => Ok(n.as_i64().unwrap_or_default()),
-        _ => Err(backend("rules/cap_told: a count or time that isn't one")),
+        _ => Err(StorageError::Corrupt("kv.rules/cap_told".into())),
     }
 }
 
@@ -509,7 +509,7 @@ pub fn tell_capped(h: &dyn RevokeHost, capped: &[(String, String)]) -> Result<()
             ],
             Some(raw) => match pyjson::loads(raw.as_bytes(), raw.len()) {
                 Ok(Json::Object(members)) => members,
-                _ => return Err(backend(format!("{key}: not an object"))),
+                _ => return Err(corrupt_kv(&key)),
             },
         };
         let field = |seen: &[(String, Json)], name: &str| {
@@ -524,7 +524,7 @@ pub fn tell_capped(h: &dyn RevokeHost, capped: &[(String, String)]) -> Result<()
         let dropped = integer(field(&seen, "dropped").as_ref())?.saturating_add(1);
         set(&mut seen, "dropped", int(dropped));
         let mut told = match field(&seen, "told") {
-            None => return Err(backend(format!("{key}: no told"))),
+            None => return Err(corrupt_kv(&key)),
             Some(Json::Null) => None,
             other => Some(integer(other.as_ref())?),
         };

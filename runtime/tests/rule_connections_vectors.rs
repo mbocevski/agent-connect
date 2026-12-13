@@ -704,7 +704,7 @@ fn a_lifetime_too_long_to_add_never_ends() {
     assert_eq!(got, (Some(i64::MAX), Some(i64::MAX)));
 }
 
-/// A lifetime Python's `int()` can't read is the store's failure, never "no
+/// A lifetime Python's `int()` can't read is an unreadable row, never "no
 /// lifetime": that would keep the connection open for good.
 #[test]
 fn a_lifetime_that_isnt_an_integer_is_refused() {
@@ -713,7 +713,7 @@ fn a_lifetime_that_isnt_an_integer_is_refused() {
         let got = h
             .store
             .transaction(|tx| connections::expiry(tx, "pinned", 1000));
-        assert!(got.is_err(), "{bad}: {got:?}");
+        assert_eq!(got, Err(corrupt("trust_rules.caps")), "{bad}");
     }
 }
 
@@ -747,8 +747,7 @@ fn a_tier_lifetime_too_long_to_add_never_ends() {
     assert_eq!(got, Some(i64::MAX));
 }
 
-/// Caps that aren't an object are the store's failure, never "no
-/// lifetime".
+/// Caps that aren't an object are an unreadable row, never "no lifetime".
 #[test]
 fn caps_that_arent_an_object_are_refused() {
     for bad in ["[]", "600", "\"caps\"", "null"] {
@@ -756,7 +755,7 @@ fn caps_that_arent_an_object_are_refused() {
         let got = h
             .store
             .transaction(|tx| connections::expiry(tx, "pinned", 1000));
-        assert!(got.is_err(), "{bad}: {got:?}");
+        assert_eq!(got, Err(corrupt("trust_rules.caps")), "{bad}");
     }
 }
 
@@ -803,5 +802,111 @@ fn a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list() {
     assert!(
         matches!(&got, Err(StorageError::Corrupt(why)) if why == "trust_rules.fields"),
         "{got:?}"
+    );
+}
+
+fn corrupt(what: &str) -> StorageError {
+    StorageError::Corrupt(what.into())
+}
+
+/// A connection's stored identity, introducer or instances that aren't
+/// one are unreadable rows, named by their column and never their value,
+/// so what reads them fails alone instead of being retried.
+#[test]
+fn a_connections_unreadable_columns_are_unreadable_rows() {
+    // The host's connection is to `ac:v0:x`, which isn't an identity key.
+    let (_dir, h) = lifetime_host("{}");
+    let script = |calls: &[Value]| *h.calls.lock().unwrap() = calls.iter().cloned().collect();
+    script(&[json!(["members", ["g"], []])]);
+    assert_eq!(
+        connections::automatic(&h),
+        Err(corrupt("auto_connections.identity"))
+    );
+    let set = |sql: &str| {
+        h.store
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    };
+    set("UPDATE auto_connections SET anchor = 'introduction', introducer = 'ac:v0:y'");
+    script(&[json!(["members", ["g"], []])]);
+    assert_eq!(
+        connections::automatic(&h),
+        Err(corrupt("auto_connections.introducer"))
+    );
+    set("UPDATE auto_connections SET ending = 'removing', instances = 'not json'");
+    script(&[json!(["members", ["g"], []])]);
+    let got = h.store.transaction(|tx| {
+        let c = trust::autos(tx, "g")?.remove("ac:v0:x").unwrap();
+        Ok(connections::end_now(&h, tx, &c, "removed", false))
+    });
+    assert_eq!(got, Ok(Err(corrupt("auto_connections.instances"))));
+}
+
+/// A kept cap notice that isn't one is an unreadable `kv` value, named by
+/// its key's first segments and never the rule's name.
+#[test]
+fn an_unreadable_cap_notice_is_an_unreadable_row() {
+    let (_dir, h) = lifetime_host("{}");
+    for raw in [
+        "not json",
+        "[]",
+        r#"{"told": null, "dropped": "one"}"#,
+        r#"{"dropped": 0}"#,
+        r#"{"told": "then", "dropped": 0}"#,
+    ] {
+        h.store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kv (key, value) \
+                     VALUES ('rules/cap_told/pinned/new_per_hour', ?)",
+                    &[SqlValue::Text(raw.into())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let got = revoke::tell_capped(&h, &[("pinned".into(), "new_per_hour".into())]);
+        assert_eq!(got, Err(corrupt("kv.rules/cap_told")), "{raw}");
+    }
+}
+
+/// An owner-domain rule without its `on_revoke` is an unreadable row: the
+/// re-check stops with nothing told, never reading the rule as `leave`.
+#[test]
+fn an_owner_domain_rule_without_on_revoke_is_an_unreadable_row() {
+    use agentconnect_runtime::store::owner_domains::{OwnerDomainHistory, put_history};
+    let (_dir, h) = lifetime_host("{}");
+    h.store
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE trust_rules SET kind = 'owner_domain', \
+                 fields = '{\"domains\": [\"example.org\"]}'",
+                &[],
+            )?;
+            tx.execute(
+                "UPDATE auto_connections SET owner_domain = 'example.org', \
+                 anchor = 'owner_domain'",
+                &[],
+            )?;
+            // An active group: the re-check reads live connections only.
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, adapter, created_at, \
+                 last_own_commit_at, status) VALUES ('g', 'n', 'p', 'a2a', 0, 0, 'active')",
+                &[],
+            )?;
+            let revoked = OwnerDomainHistory {
+                last_negative_at: Some(900),
+                last_negative: Some("revoked".into()),
+                latest_at: Some(900),
+                latest: Some("revoked".into()),
+                ..OwnerDomainHistory::default()
+            };
+            put_history(tx, ("example.org", "ac:v0:x", "None", "None"), &revoked)
+        })
+        .unwrap();
+    *h.calls.lock().unwrap() = [json!(["notify_soon", [[]], null])].into();
+    let fetched = ["example.org".to_owned()].into_iter().collect();
+    assert_eq!(
+        revoke::recheck_owner_domains(&h, &fetched),
+        Err(corrupt("trust_rules.fields"))
     );
 }
