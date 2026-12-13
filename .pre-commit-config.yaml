@@ -230,6 +230,15 @@ repos:
         stages: [pre-push]
         always_run: true
         pass_filenames: false
+      # Every pre-push hook sees only the first ref of a push, so this one
+      # refuses a push of more than one (scripts/hooks/one-ref-push.sh).
+      - id: one-ref-push
+        name: a push carries one ref
+        language: script
+        entry: scripts/hooks/one-ref-push.sh
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
       - id: signed-commits
         name: every commit pushed is signed
         language: script
