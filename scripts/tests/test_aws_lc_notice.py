@@ -12,6 +12,8 @@ import os
 import tomllib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 NOTICES = ROOT / "third-party-licences"
 SHIPPED = NOTICES / "aws-lc-LICENSE"
@@ -46,15 +48,31 @@ def test_the_wheel_ships_the_same_text() -> None:
     assert WHEEL_COPY.read_text(encoding="utf-8") == SHIPPED.read_text(encoding="utf-8")
 
 
-def test_the_shipped_text_is_the_crates_when_the_crate_is_downloaded() -> None:
-    """Read from the registry cache when it is there (no cargo): the copy is
-    the crate's own file."""
+def _same_text(shipped: Path, crate: Path) -> bool:
+    return shipped.read_text(encoding="utf-8") == crate.read_text(encoding="utf-8")
+
+
+def _registry_licence() -> Path | None:
     version = RECORDED.read_text(encoding="utf-8").strip()
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    crates = sorted(home.glob(f"registry/src/*/aws-lc-sys-{glob.escape(version)}/aws-lc/LICENSE"))
-    if not crates:
-        return
-    assert SHIPPED.read_text(encoding="utf-8") == crates[0].read_text(encoding="utf-8")
+    found = sorted(home.glob(f"registry/src/*/aws-lc-sys-{glob.escape(version)}/aws-lc/LICENSE"))
+    return found[0] if found else None
+
+
+def test_the_shipped_text_is_the_crates_when_the_crate_is_downloaded() -> None:
+    """Read from the registry cache (no cargo): the copy is the crate's own file."""
+    crate = _registry_licence()
+    if crate is None:
+        pytest.skip("aws-lc-sys is not in the cargo registry cache: nothing to compare with")
+    assert _same_text(SHIPPED, crate)
+
+
+def test_a_changed_licence_text_is_not_the_crates(tmp_path: Path) -> None:
+    """The comparison can fail: a tampered copy differs from the original."""
+    copy = tmp_path / "LICENSE"
+    copy.write_text(SHIPPED.read_text(encoding="utf-8") + "an extra line\n", encoding="utf-8")
+    assert not _same_text(copy, SHIPPED)
+    assert _same_text(SHIPPED, SHIPPED)
 
 
 def test_every_place_that_ships_a_binary_ships_the_licence() -> None:
