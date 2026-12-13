@@ -352,13 +352,28 @@ mod tests {
     #[test]
     fn a_requests_debug_names_its_headers_and_counts_its_body_and_nothing_else() {
         let shown = format!("{:?}", request());
-        assert!(shown.contains("POST"), "{shown}");
-        assert!(shown.contains("authorization"), "{shown}");
-        assert!(shown.contains("content-type"), "{shown}");
-        assert!(shown.contains("body_len: 11"), "{shown}");
+        assert!(
+            shown.contains("POST"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("authorization"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("content-type"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("body_len: 11"),
+            "the Debug output is not as expected"
+        );
         // The fixture's URL carries credentials, so no origin is shown for it.
-        assert!(shown.contains("origin: \"<redacted>\""), "{shown}");
-        for secret in [
+        assert!(
+            shown.contains("origin: \"<redacted>\""),
+            "the Debug output is not as expected"
+        );
+        for forbidden in [
             "s3cret",
             "Bearer",
             "application/json",
@@ -367,7 +382,10 @@ mod tests {
             "/v0/listings",
             "frag",
         ] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+            assert!(
+                !shown.contains(forbidden),
+                "the Debug output holds text it must not"
+            );
         }
         assert!(!format!("{:#?}", request()).contains("s3cret"));
     }
@@ -380,10 +398,22 @@ mod tests {
             body: b"s3cret-body".to_vec(),
         };
         let shown = format!("{response:?}");
-        assert!(shown.contains("status: 200"), "{shown}");
-        assert!(shown.contains("set-cookie"), "{shown}");
-        assert!(shown.contains("body_len: 11"), "{shown}");
-        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(
+            shown.contains("status: 200"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("set-cookie"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("body_len: 11"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            !shown.contains("s3cret"),
+            "the Debug output is not as expected"
+        );
         assert!(!format!("{response:#?}").contains("s3cret"));
     }
 
@@ -391,7 +421,7 @@ mod tests {
         let mut r = request();
         r.url = url.into();
         let shown = format!("{r:?}");
-        assert!(!shown.contains("s3cret"), "{url}: {shown}");
+        assert!(!shown.contains("s3cret"), "{url}");
         shown
     }
 
@@ -450,7 +480,7 @@ mod tests {
             ("a+b-c.d://127.0.0.1", "a+b-c.d://127.0.0.1"),
         ] {
             let got = origin_shown(url);
-            assert!(got.contains(&format!("origin: {shown:?}")), "{url}: {got}");
+            assert!(got.contains(&format!("origin: {shown:?}")), "{url}");
         }
     }
 
