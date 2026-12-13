@@ -9,9 +9,12 @@
 //! between are counted toward the next. The delivery path shares the same
 //! window for a delivery that can't be written out.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::envelope;
 use crate::limits::{self, KNOWN_KINDS};
@@ -23,6 +26,44 @@ pub const UNVERIFIED: &str = "unverified";
 /// How many (group, sender) pairs the report window keeps; the oldest
 /// beyond it are forgotten (`MAX_FAILED_TRACKED`).
 pub const MAX_FAILED_TRACKED: usize = 10_000;
+
+/// The longest sender a failure records as it came: the envelope's bound
+/// ([`envelope::MAX_ID_LEN`]), in characters.
+pub const MAX_ID_LEN_CHARS: usize = envelope::MAX_ID_LEN;
+
+/// Whether a peer's `sender` may be recorded as it came: within the
+/// envelope's bound, and with no control character or line or paragraph
+/// separator, so no record or report it reaches holds a peer's line break
+/// or terminal escape.
+fn bounded(sender: &str) -> bool {
+    !sender.is_empty()
+        && sender.chars().count() <= MAX_ID_LEN_CHARS
+        && !sender
+            .chars()
+            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+}
+
+/// `env` as a failure records it: a string `sender` that isn't within the
+/// envelope's bound, or holds a control character or a line or paragraph
+/// separator, is replaced by `invalid:<hex>`, the first 16 bytes of its
+/// SHA-256, so the same text gets the same record (its redelivery is still
+/// recognised) and nothing of it is kept. Anything else is left as it came.
+#[must_use]
+pub fn sanitized(env: &Value) -> Cow<'_, Value> {
+    match env.get("sender") {
+        Some(Value::String(sender)) if !bounded(sender) => {
+            let digest = Sha256::digest(sender.as_bytes());
+            let hex = digest[..16].iter().fold(String::new(), |mut hex, b| {
+                let _ = write!(hex, "{b:02x}");
+                hex
+            });
+            let mut clean = env.clone();
+            clean["sender"] = Value::String(format!("invalid:{hex}"));
+            Cow::Owned(clean)
+        }
+        _ => Cow::Borrowed(env),
+    }
+}
 
 /// What a failed message is reported with (`_failure_labels`). Its
 /// `Debug` never shows the inner message, which is decrypted content: only
@@ -62,7 +103,9 @@ impl std::fmt::Debug for Labels {
 #[must_use]
 pub fn labels(env: &Value, event: Option<&Value>) -> Labels {
     let mut identity = match env.get("sender") {
-        Some(Value::String(sender)) => format!("mailbox:{sender}"),
+        Some(Value::String(sender)) if bounded(sender) => format!("mailbox:{sender}"),
+        // A sender no record keeps (`sanitized`) is named by nothing of it.
+        Some(Value::String(_)) => "invalid".to_owned(),
         _ => "unknown".to_owned(),
     };
     let mut kind = match env.get("kind") {
@@ -270,6 +313,57 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("tracked: 1"), "{shown}");
+    }
+
+    /// A sender within the envelope's bound is recorded as it came; any
+    /// other string a peer sent (empty, too long, a control character or a
+    /// line or paragraph separator) is never recorded: its record names a
+    /// digest of it (`invalid:<hex>`, the same for the same text, so its
+    /// redelivery is still recognised), and its reports name `invalid`. A
+    /// sender that isn't a string is left as it is.
+    #[test]
+    fn a_hostile_sender_is_never_recorded_as_it_came() {
+        let env = |sender: &Value| serde_json::json!({"msg_id": "m", "sender": sender});
+        let valid = env(&Value::String("mbox-1".into()));
+        assert_eq!(*sanitized(&valid), valid);
+        assert_eq!(labels(&valid, None).identity, "mailbox:mbox-1");
+        let hostile = [
+            String::new(),
+            "x".repeat(MAX_ID_LEN_CHARS + 1),
+            "x".repeat(5000),
+            "mbox\nforged: line".into(),
+            "mbox\u{0}".into(),
+            "mbox\u{2028}".into(),
+            "mbox\u{7f}".into(),
+            "mbox\u{85}".into(),
+        ];
+        for sender in hostile {
+            let raw = env(&Value::String(sender.clone()));
+            let clean = sanitized(&raw);
+            let recorded = clean["sender"].as_str().unwrap();
+            assert!(recorded.starts_with("invalid:"), "{recorded}");
+            assert_eq!(recorded.len(), "invalid:".len() + 32, "{recorded}");
+            assert!(
+                recorded["invalid:".len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            );
+            assert_eq!(*sanitized(&raw), *clean, "the same text, the same record");
+            assert_eq!(clean["msg_id"], "m", "nothing else changes");
+            assert_eq!(labels(&raw, None).identity, "invalid");
+        }
+        let (one, two) = (
+            env(&Value::String("mbox\u{1}".into())),
+            env(&Value::String("mbox\u{2}".into())),
+        );
+        assert_ne!(
+            sanitized(&one)["sender"],
+            sanitized(&two)["sender"],
+            "different texts, different records"
+        );
+        let number = env(&Value::from(9));
+        assert_eq!(*sanitized(&number), number);
+        assert_eq!(labels(&number, None).identity, "unknown");
     }
 
     /// The node's windows keep as many pairs as the Python runtime's, and a
