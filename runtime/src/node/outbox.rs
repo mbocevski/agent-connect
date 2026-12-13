@@ -36,7 +36,7 @@ use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
 use super::Node;
-use crate::freshness::{self, FreshRead};
+use crate::freshness;
 use crate::groups;
 use crate::outbox::{Queue, Refused, Scheduler};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
@@ -44,7 +44,7 @@ use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
 use crate::send::{self, AppHost, BoxFuture, Ran, SealSteps, SealTx, Stop};
 use crate::store::outbox::{self, OutboxRow};
-use crate::store::{self, GroupRow, members, membership};
+use crate::store::{self, GroupRow, membership};
 use crate::worker::{self, Sched, WorkerHost};
 
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
@@ -131,12 +131,13 @@ fn stop_code(stop: &Stop) -> &'static str {
 
 // -- the scheduler over the store ----------------------------------------------
 
-/// Freshness's reads on the node, each in its own transaction.
-struct NodeFresh<'n, T: Transport + 'static, M: Timer + 'static> {
+/// The queue the scheduler reads, over the store.
+struct NodeQueue<'n, T: Transport + 'static, M: Timer + 'static> {
     node: &'n Node<T, M>,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> NodeFresh<'_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> NodeQueue<'_, T, M> {
+    /// `f` in a transaction of its own.
     fn read<R>(
         &self,
         f: impl FnOnce(&dyn Tx) -> Result<R, StorageError>,
@@ -146,50 +147,6 @@ impl<T: Transport + 'static, M: Timer + 'static> NodeFresh<'_, T, M> {
             .databases()
             .ok_or_else(|| StorageError::Backend("stopped".into()))?;
         databases.store().transaction(|tx| f(&*tx))
-    }
-}
-
-impl<T: Transport + 'static, M: Timer + 'static> FreshRead for NodeFresh<'_, T, M> {
-    fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
-        self.read(|tx| store::kv::get(tx, key))
-    }
-
-    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, StorageError> {
-        self.read(|tx| store::groups::get(tx, group_id))
-    }
-
-    fn groups(&self) -> Result<Vec<GroupRow>, StorageError> {
-        self.read(store::groups::all)
-    }
-
-    fn members(&self, group_id: &str) -> Result<Vec<store::MemberRow>, StorageError> {
-        self.read(|tx| members::of(tx, group_id))
-    }
-
-    fn me(&self) -> String {
-        self.node.me()
-    }
-
-    fn instance_id_hex(&self) -> String {
-        format!("{:016x}", self.node.instance().instance_id())
-    }
-
-    fn now(&self) -> f64 {
-        self.node.now_f64()
-    }
-}
-
-/// The queue the scheduler reads, over the store.
-struct NodeQueue<'n, T: Transport + 'static, M: Timer + 'static> {
-    node: &'n Node<T, M>,
-}
-
-impl<T: Transport + 'static, M: Timer + 'static> NodeQueue<'_, T, M> {
-    fn read<R>(
-        &self,
-        f: impl FnOnce(&dyn Tx) -> Result<R, StorageError>,
-    ) -> Result<R, StorageError> {
-        NodeFresh { node: self.node }.read(f)
     }
 }
 
@@ -206,18 +163,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
         self.read(|tx| outbox::get(tx, seq))
     }
 
+    /// Each group judged on its own ([`Node::is_stale_in`]): one whose
+    /// freshness can't be judged is stale, and holds only its own content.
+    /// Only a list of the groups the store can't give is the store's error.
     fn stale(&self) -> Result<BTreeSet<String>, StorageError> {
-        freshness::stale(&NodeFresh { node: self.node })
+        self.read(|tx| {
+            Ok(store::groups::all(tx)?
+                .into_iter()
+                .map(|group| group.group_id)
+                .filter(|group_id| self.node.is_stale_in(tx, group_id))
+                .collect())
+        })
     }
 
-    /// A group whose freshness can't be read holds the row.
+    /// Judged by the group as this transaction reads it
+    /// ([`Node::holds_in`]); a group gone since, or an answer the store
+    /// can't give, holds the row. A gone group leaves the stale set on the
+    /// next pass, and its row is failed then.
     fn holds(&self, row: &OutboxRow, group_id: &str) -> bool {
-        let fresh = NodeFresh { node: self.node };
-        match fresh.group(group_id) {
-            Ok(Some(group)) => freshness::holds(&fresh, row, &group).unwrap_or(true),
-            Ok(None) => false,
-            Err(_) => true,
-        }
+        self.read(|tx| {
+            Ok(store::groups::get(tx, group_id)?
+                .is_none_or(|group| self.node.holds_in(tx, row, &group)))
+        })
+        .unwrap_or(true)
     }
 }
 
@@ -911,16 +879,6 @@ mod tests {
     #[tokio::test]
     async fn the_host_methods_answer_or_wait_for_their_ports() {
         let (_dir, node, group, _peer) = connected().await;
-        let fresh = NodeFresh { node: &node };
-        assert!(fresh.kv_get("no such key").unwrap().is_none());
-        assert_eq!(
-            fresh.group(&group).unwrap().map(|g| g.group_id),
-            Some(group.clone())
-        );
-        assert_ne!(fresh.members(&group).unwrap().len(), 0);
-        assert_eq!(fresh.me(), node.me());
-        assert_eq!(fresh.instance_id_hex().len(), 16);
-        assert!((fresh.now() - node.now_f64()).abs() < 1.0);
         let queue = NodeQueue { node: &node };
         let row = OutboxRow {
             seq: 1,
@@ -929,8 +887,10 @@ mod tests {
             payload: Json::Object(Vec::new()),
             state: "queued".into(),
         };
-        assert!(!queue.holds(&row, "no such group"));
-        let _ = queue.holds(&row, &group);
+        // A group gone since the stale set was read holds its row for this
+        // pass; a fresh group doesn't.
+        assert!(queue.holds(&row, "no such group"));
+        assert!(!queue.holds(&row, &group));
         NodeSched { node: &node }.pause();
         assert!(lock(&node.outbox.sched).state().throttled_until > 0.0);
         let worker = Worker { node: &node };
@@ -1045,6 +1005,7 @@ mod tests {
         // retried.
         write(&node, "DROP TABLE groups");
         assert!(queue.holds(&row, &group));
+        assert!(queue.stale().is_err(), "no list of the groups: the store's");
         let plain = App::new(&node);
         assert_eq!(plain.group(&group), Err(Stop::Transient));
         // A link that is down: the row runs again after the reconnect.
@@ -1052,6 +1013,44 @@ mod tests {
         assert_eq!(
             plain.request(Json::Object(Vec::new()), "m").await,
             Err(Stop::NotConnected)
+        );
+    }
+
+    /// A group whose freshness can't be judged (a rule without its
+    /// identities, which the core wouldn't sign) is stale, and its content
+    /// waits; every other group is judged on its own, so another group's
+    /// message, queued after it, goes out past it.
+    #[tokio::test]
+    async fn a_group_whose_freshness_cant_be_judged_holds_only_its_own_rows() {
+        let (_dir, node, group, mut peer) = connected().await;
+        write(
+            &node,
+            "INSERT INTO groups (group_id, name, purpose, policy, adapter, created_at, \
+             last_own_commit_at) VALUES ('other', 'o', 'p', \
+             '{\"freshness\": {\"interval\": 60}}', 'a2a', 0, 0)",
+        );
+        write(
+            &node,
+            "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES ('app', 'other', \
+             '{\"msg_id\": \"held\", \"inner\": {\"kind\": \"a2a.message\"}}', 0)",
+        );
+        assert_eq!(
+            NodeQueue { node: &node }.stale().unwrap(),
+            BTreeSet::from(["other".to_owned()]),
+            "that group alone is stale"
+        );
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            let frame = next(&mut peer).await;
+            assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        assert_eq!(
+            query(&node, "SELECT state FROM outbox WHERE group_id = 'other'"),
+            [vec![SqlValue::Text("queued".into())]],
+            "its own content waits"
         );
     }
 
