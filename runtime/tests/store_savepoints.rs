@@ -1281,3 +1281,60 @@ fn a_give_back_that_cant_be_rolled_back_keeps_nothing() {
     );
     assert_eq!(used(&store), before, "nothing given back");
 }
+
+/// A step that writes and then panics: the caller catches the unwind and
+/// commits, and the step's write is not kept, nor what it left for after
+/// the commit. Both kinds of step.
+#[test]
+fn a_step_that_panics_is_rolled_back() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use agentconnect_runtime::after_commit;
+    use agentconnect_runtime::store::{lent_savepoint, savepoint};
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let ran = Ran::default();
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    after_commit::transaction(|| {
+        store.transaction(|tx| {
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                savepoint(&mut *tx, |tx| {
+                    tasks::record_asked(tx, "g", "m1", None, "ac:v0:a", 1)?;
+                    leave(&ran, "the step's");
+                    if true {
+                        panic!("the step panics");
+                    }
+                    Ok::<(), StorageError>(())
+                })
+            }));
+            assert!(caught.is_err());
+            let mut h = Lending {
+                tx,
+                told: Vec::new(),
+            };
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                lent_savepoint(&mut h, lend, |h| {
+                    tasks::record_asked(&mut *h.tx, "g", "m2", None, "ac:v0:a", 1)?;
+                    if true {
+                        panic!("the lent step panics");
+                    }
+                    Ok::<(), StorageError>(())
+                })
+            }));
+            assert!(caught.is_err());
+            // The caller goes on, and commits.
+            Ok(())
+        })
+    })
+    .unwrap();
+    std::panic::set_hook(quiet);
+    let asked = store
+        .transaction(|tx| tx.query("SELECT msg_id FROM asked_requests", &[]))
+        .unwrap();
+    assert!(
+        asked.is_empty(),
+        "nothing the steps wrote is kept: {asked:?}"
+    );
+    assert!(ran.lock().unwrap().is_empty());
+}

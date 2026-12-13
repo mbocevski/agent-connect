@@ -24,6 +24,7 @@
 
 use serde_json::Value;
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::platform::{POISONED, SqlValue, Storage, StorageError, Tx};
@@ -142,7 +143,9 @@ fn step_answer<R, E: From<StorageError>>(
 /// rolled back poisons the transaction: its commit fails, and nothing in it
 /// is kept. What the step leaves for after the commit
 /// ([`crate::after_commit`]) goes with its writes: dropped if it is rolled
-/// back, else it waits for the transaction.
+/// back, else it waits for the transaction. A step that panics is rolled
+/// back before the panic goes on, so a caller that catches it and commits
+/// keeps nothing of the step.
 ///
 /// # Errors
 ///
@@ -155,7 +158,15 @@ pub fn savepoint<R, E: From<StorageError>>(
     // What the step leaves for after the commit goes with its writes.
     crate::after_commit::step(|| {
         let name = open_step(tx)?;
-        let out = f(tx);
+        let out = match catch_unwind(AssertUnwindSafe(|| f(&mut *tx))) {
+            Ok(out) => out,
+            Err(panic) => {
+                // Undone before the panic goes on: a caller that catches it
+                // and commits keeps nothing of the step.
+                let _ = close_step(tx, &name, false);
+                resume_unwind(panic)
+            }
+        };
         let closed = close_step(tx, &name, out.is_ok());
         step_answer(out, closed)
     })
@@ -176,7 +187,13 @@ pub fn lent_savepoint<C: ?Sized, R, E: From<StorageError>>(
 ) -> Result<R, E> {
     crate::after_commit::step(|| {
         let name = open_step(tx(ctx))?;
-        let out = f(ctx);
+        let out = match catch_unwind(AssertUnwindSafe(|| f(&mut *ctx))) {
+            Ok(out) => out,
+            Err(panic) => {
+                let _ = close_step(tx(ctx), &name, false);
+                resume_unwind(panic)
+            }
+        };
         let closed = close_step(tx(ctx), &name, out.is_ok());
         step_answer(out, closed)
     })
