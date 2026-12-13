@@ -526,11 +526,13 @@ already approved"). It never answers `rejected` for a message that was
 delivered or sent.
 
 A held message's content goes when it is decided or expires: it is
-removed from its row and overwritten in the database. A copy can remain in
-the database's write-ahead log (the `-wal` file, encrypted like the
-database) for at most about 60 seconds, while no other process holds the
-database open; the retention pass empties the log once a minute, and skips
-it while another process does.
+removed from its row and overwritten in the database. Right after the
+decision is saved, the daemon also empties the database's write-ahead log
+(the `-wal` file, encrypted like the database), where a copy could
+otherwise remain. It never waits to do so: if another process (a backup
+tool, say) has the database open at that moment, the copy stays in the log
+until a later attempt succeeds, at the next decision or the next retention
+pass, which runs at most once a minute while frames arrive.
 
 A decided or expired hold is kept 7 days, then deleted; the audit log
 keeps its record for `policy.audit_retention_days`. So are decided join
