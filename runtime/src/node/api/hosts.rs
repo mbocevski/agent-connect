@@ -467,13 +467,10 @@ impl<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorNode<'c, 'b, '
         let core = |e: agentconnect_core::Error| floor::Error::Host(e.to_string());
         let raw = agentconnect_core::encoding::b64_decode(group_id, "group_id")
             .map_err(|_| floor::Error::Host("malformed group id".into()))?;
-        let databases = self
+        let client = self
             .host
             .t
-            .node
             .databases()
-            .ok_or_else(|| floor::Error::Host("stopped".into()))?;
-        let client = databases
             .client()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -621,13 +618,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
     fn policy(&self, group_id: &str) -> Result<Vec<u8>, StorageError> {
         let raw = agentconnect_core::encoding::b64_decode(group_id, "group_id")
             .map_err(|e| StorageError::Backend(e.to_string()))?;
-        let databases = self
+        let client = self
             .host
             .t
-            .node
             .databases()
-            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
-        let client = databases
             .client()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -988,6 +982,17 @@ mod tests {
             }
             assert!(f.queue_copy(&group, Json::Null, Vec::new()).is_err());
             assert!(f.queue_grant(&group, Json::Null, "human").is_err());
+            // An event the transaction can't record is the host's failure.
+            f.tx().execute("DROP TABLE events", &[]).unwrap();
+            let data = || Json::Object(vec![]);
+            assert!(matches!(
+                f.emit(&group, "floor_changed", data()),
+                Err(floor::Error::Host(_))
+            ));
+            assert!(matches!(
+                f.record(&group, "floor_changed", "c", data()),
+                Err(floor::Error::Host(_))
+            ));
             drop(f);
             assert_eq!(host.seam(), Some(SEND));
         });
@@ -1044,6 +1049,12 @@ mod tests {
             })
             .unwrap();
             assert!(ran);
+            // A group row the store can't read: `500 internal`.
+            host.t
+                .lend()
+                .execute("UPDATE groups SET tier = 'yes'", &[])
+                .unwrap();
+            assert_eq!(h.group_or_raise(&group).unwrap_err().status, 500);
         });
     }
 }

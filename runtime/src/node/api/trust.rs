@@ -416,6 +416,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
+/// Labels that differ lead to the mismatch action: the groups' port's,
+/// so the route waits for it. Any other answer stands.
+fn mismatch_waits<T: Transport + 'static, M: Timer + 'static>(
+    out: Result<Json, Stop>,
+    host: &ApiHost<'_, '_, T, M>,
+) -> Result<Json, Stop> {
+    match out {
+        Ok(out) if matches!(out.get("outcome"), Some(Json::String(o)) if o == "mismatch") => {
+            Err(Stop::Storage(host.hit(GROUPS)))
+        }
+        out => out,
+    }
+}
+
 /// `{"status": …}`, as the Python routes answer a commit's.
 fn status(s: String) -> Json {
     Json::Object(vec![("status".into(), Json::String(s))])
@@ -518,18 +532,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let answer = if !lower_hex(labels.0, 8) || !lower_hex(labels.1, 8) {
                 Err(bad_request("labels are 8 lowercase hex characters"))
             } else {
-                match self.sas_on_route(t, group_id, |h, runs| {
+                let out = self.sas_on_route(t, group_id, |h, runs| {
                     sas::labels(human, h, runs, group_id, run, labels)
-                }) {
-                    // Labels that differ: the mismatch action, the groups'
-                    // port's.
-                    Ok(out)
-                        if matches!(out.get("outcome"), Some(Json::String(o)) if o == "mismatch") =>
-                    {
-                        Err(Stop::Storage(host.hit(GROUPS)))
-                    }
-                    out => out,
-                }
+                });
+                mismatch_waits(out, &host)
             };
             (answer, host.seam())
         })
@@ -636,5 +642,151 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Ok(answer) => answer.map_err(Stop::from),
             Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::apply::tests::{Native, node};
+    use crate::platform::Storage as _;
+    use crate::sas::run::{Error as RunFailure, RunError};
+    use crate::succession::SuccessionError;
+    use crate::tokens::HumanDigest;
+
+    const TOKEN: &str = "human token";
+
+    fn run_sql(node: &Native, sql: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    }
+
+    fn internal(e: &ApiError) {
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    }
+
+    /// A commit's answer, as the Python routes give it.
+    #[test]
+    fn a_commits_status_is_the_pythons() {
+        assert_eq!(
+            Value::from(&status("committing".into())),
+            json!({"status": "committing"})
+        );
+    }
+
+    /// Labels that differ wait for the groups' port, named; any other
+    /// answer, a refusal included, stands.
+    #[tokio::test]
+    async fn labels_that_differ_wait_for_the_groups_port() {
+        let (_dir, node, _group) = node();
+        let _ = node.transact(None, |t| {
+            let host = ApiHost::new(t);
+            let mismatch = Json::from(&json!({"outcome": "mismatch"}));
+            assert!(matches!(
+                mismatch_waits(Ok(mismatch), &host),
+                Err(Stop::Storage(_))
+            ));
+            assert_eq!(host.seam(), Some(GROUPS));
+            let same = Json::from(&json!({"outcome": "same"}));
+            assert_eq!(mismatch_waits(Ok(same.clone()), &host).ok(), Some(same));
+            let refused = mismatch_waits(Err(bad_request("no")), &host);
+            assert!(matches!(refused, Err(Stop::Refused(_))));
+            Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+        });
+    }
+
+    /// A SAS run's step that fails, whether through the store, the core or
+    /// the node's SAS host, is the store's failure: `500 internal`.
+    #[tokio::test]
+    async fn a_sas_steps_failure_is_internal() {
+        let (_dir, node, group) = node();
+        let failures = [
+            RunFailure::Storage(StorageError::Backend("disk".into())),
+            RunFailure::Core("refused".into()),
+        ];
+        for failure in failures {
+            let e = node
+                .route(|t| {
+                    let answer =
+                        node.sas_on_route(t, &group, |_, _| Err(RunError::Failed(failure)));
+                    (answer, None)
+                })
+                .unwrap_err();
+            internal(&e);
+        }
+        // The host can't record the event it tells: the step fails.
+        let e = node
+            .route(|t| {
+                t.lend().execute("DROP TABLE events", &[]).unwrap();
+                let answer = node.sas_on_route(t, &group, |h, _| {
+                    h.tell(&group, "sas_started", Json::Object(vec![]));
+                    Ok(Json::Null)
+                });
+                (answer, None)
+            })
+            .unwrap_err();
+        internal(&e);
+    }
+
+    /// The succession's store failure is the route's `500 internal`.
+    #[tokio::test]
+    async fn a_succession_store_failure_is_internal() {
+        let (_dir, node, _group) = node();
+        let e = node
+            .succession_route(|_| {
+                Err(SuccessionError::Storage(StorageError::Backend(
+                    "disk".into(),
+                )))
+            })
+            .unwrap_err();
+        internal(&e);
+    }
+
+    /// The restricted tier's agent sees only a tier group: the fixture's
+    /// isn't one. A group row that can't be read stops the grant.
+    #[tokio::test]
+    async fn the_floor_route_shows_the_restricted_tier_only_its_groups() {
+        let (_dir, node, group) = node();
+        let e = node
+            .grant_floor(&Caller::Restricted, &group, None)
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+        run_sql(&node, "UPDATE groups SET tier = 'yes'");
+        internal(
+            &node
+                .grant_floor(&Caller::Restricted, &group, None)
+                .unwrap_err(),
+        );
+    }
+
+    /// Clearing a member's verification: one that isn't a member is
+    /// `404`; a group row or a member row the store can't read or write
+    /// is `500 internal`.
+    #[tokio::test]
+    async fn clearing_a_verification_answers_for_the_member() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let (_dir, node, group) = node();
+        let e = node
+            .verify_member(&human, &group, "ac:v0:nobody", false, None)
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+        run_sql(&node, "DROP TABLE members");
+        internal(
+            &node
+                .verify_member(&human, &group, "ac:v0:nobody", false, None)
+                .unwrap_err(),
+        );
+        run_sql(&node, "UPDATE groups SET tier = 'yes'");
+        internal(
+            &node
+                .verify_member(&human, &group, "ac:v0:nobody", false, None)
+                .unwrap_err(),
+        );
     }
 }
