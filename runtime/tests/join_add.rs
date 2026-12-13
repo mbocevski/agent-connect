@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::invite::{Invite, InviteSecret};
+use agentconnect_core::{Error as CoreError, Rng};
 use agentconnect_runtime::approvals::ApproveHost;
 use agentconnect_runtime::commit::{Built, NotBuilt};
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
@@ -105,9 +105,13 @@ impl AddHost for Host {
             return Err(GroupError::Failed("keystore".into()));
         }
         Ok(self.secret.then(|| {
+            // Generated from the per-run seed, never literal key material.
+            let rng = Rng::for_test("join_add");
+            let id: [u8; 16] = rng.array().unwrap();
+            let secret: [u8; 32] = rng.array().unwrap();
             Invite::from_parts(
                 "relay.example.org".into(),
-                InviteSecret::from_parts([1; 16], &[2; 32]),
+                InviteSecret::from_parts(id, &secret),
                 0,
             )
         }))
@@ -326,7 +330,13 @@ fn a_rule_connection_whose_lifetime_passed_withdraws_its_join() {
         .unwrap();
     let calls = host.calls.lock().unwrap();
     assert!(calls.contains(&format!("withdraw_join:{GROUP}:ac:v0:jo:r1")));
-    assert!(!calls.iter().any(|c| c.starts_with("add_member")));
+    // The rule is re-checked before the request is verified again
+    // (ADR-007 Decision 1), as the Python does.
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("verify") || c.starts_with("add_member"))
+    );
 }
 
 #[test]
@@ -346,6 +356,11 @@ fn the_cores_refusals_are_taken_as_the_commit_runner_takes_them() {
             None,
             Some((|| CoreError::NothingToCommit) as fn() -> CoreError),
             NotBuilt::Benign,
+        ),
+        (
+            None,
+            Some((|| CoreError::Unauthorized("no")) as fn() -> CoreError),
+            NotBuilt::Refused,
         ),
     ] {
         let (_dir, store) = open();

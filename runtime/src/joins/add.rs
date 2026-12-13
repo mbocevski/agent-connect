@@ -25,7 +25,8 @@ pub trait AddHost: ApproveHost {
     ///
     /// # Errors
     ///
-    /// The keystore's.
+    /// The keystore's, always as [`GroupError::Failed`]: a refusal would
+    /// fail the approval for good, where a locked keystore is transient.
     fn invite_object(&self, invite: &InviteRow) -> Result<Option<Invite>, GroupError>;
 
     /// SPEC §6.2 steps 2 and 3 again, from the mailbox the request names
