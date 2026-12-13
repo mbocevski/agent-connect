@@ -1207,146 +1207,155 @@ note = ""
 ["test_floor.py::test_a_floor_counter_starts_again_each_epoch_and_stays_below_2_to_the_32"]
 area = "floor"
 reaches = "uses MAX_COUNTER from agentconnect.schemas"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/schemas/tests.rs::a_floor_counter_stays_below_2_to_the_32_and_epochs_fit_sqlite",
+]
 candidates = [
     "harness/tests/test_floor.py::test_a_saturating_counter_is_refused_and_counters_start_again_each_epoch",
     "runtime/src/schemas/tests.rs::a_floor_counter_stays_below_2_to_the_32_and_epochs_fit_sqlite",
     "testdata/runtime-floor-grant.json",
 ]
-note = ""
+note = "A line-by-line port: the counter's bound, a copy's fields and bounds, and a reset's or drop's key."
 
 ["test_floor.py::test_a_floor_event_says_mode_moderators_holder_who_and_why"]
 area = "floor"
 reaches = "uses facts_of from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons"]
 candidates = [
     "harness/tests/test_floor.py::test_the_moderator_grants_the_floor_and_the_holder_is_triggered",
     "harness/tests/test_floor.py::test_the_named_moderator_joining_gets_the_floor_from_the_owner",
     "harness/tests/test_floor.py::test_a_moderator_replica_on_a_lower_leaf_still_gets_and_sends_the_floor",
 ]
-note = ""
+note = "floor_event's data, recorded from the Python's floor_event over seeded policies."
 
 ["test_floor.py::test_a_grant_is_judged_on_the_facts_of_its_epoch"]
 area = "floor"
 reaches = "uses facts_of from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_rules_vectors.rs::the_writes_are_the_pythons"]
 candidates = [
     "harness/tests/test_floor.py::test_a_grant_after_a_moderator_change_is_judged_in_its_epoch",
     "runtime/tests/floor_rules_vectors.rs::the_facts_are_the_pythons",
     "testdata/runtime-floor-grant.json",
 ]
-note = ""
+note = "floor_write over seeded facts: refusals with no facts, a sender that may not grant or a non-member holder, copies and their keys, and copies from a later epoch refused."
 
 ["test_floor.py::test_a_legacy_summary_tells_a_floor_change_from_the_kept_facts"]
 area = "floor"
 reaches = "uses facts_of from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/floor_register_vectors.rs::the_register_does_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_floor.py::test_a_receivers_own_rate_limit_doesnt_change_its_floor",
     "runtime/tests/floor_rules_vectors.rs::the_facts_are_the_pythons",
     "harness/tests/test_group_roles.py::test_an_admin_changes_the_floor_only",
 ]
-note = ""
+note = "The register's after_commit replays 8 summaries with policy_changed and no previous_policy, judged from the kept facts as the Python's _floor_changed does."
 
 ["test_floor.py::test_a_send_that_fails_after_the_group_went_changes_nothing"]
 area = "floor"
 reaches = "uses FloorService from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/floor_register_vectors.rs::the_register_does_what_the_python_does_step_by_step",
+]
 candidates = [
     "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
     "core/src/healthcheck.rs::nothing_listening_fails",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
 ]
-note = ""
+note = "The register scenarios' unsent steps after the group went: an own grant's send failing then answers nothing and takes nothing back."
 
 ["test_floor.py::test_moderated_triggers_the_holder_and_the_effective_moderator"]
 area = "floor"
 reaches = "uses addressed_to_me from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons"]
 candidates = [
     "harness/tests/test_floor.py::test_the_moderator_grants_the_floor_and_the_holder_is_triggered",
     "harness/tests/test_floor.py::test_the_loop_guard_holds_between_the_moderator_and_the_holder",
     "harness/tests/test_floor.py::test_two_moderator_replicas_granting_at_once_end_with_one_holder",
 ]
-note = ""
+note = "addressed_to_me over seeded messages: the holder and the moderator triggered, addressee ignored in moderated mode, the instance hint narrowing it, and the other modes."
 
 ["test_floor.py::test_one_failing_journal_entry_does_not_stop_the_replay"]
 area = "floor"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/journal/tests.rs::a_failure_that_would_repeat_fails_the_entry_alone_and_the_others_go_on",
+    "runtime/src/journal/tests.rs::a_transient_failure_stops_the_replay_at_its_entry",
+]
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_journal_entry_whose_replay_fails_fails_alone",
     "runtime/src/journal/tests.rs::a_transient_failure_stops_the_replay_at_its_entry",
     "core/src/group/knock_tests.rs::an_invite_journal_entry_does_not_replay_as_a_knock_join",
 ]
-note = ""
+note = "The replay's two rules: a failure for good fails its entry alone and the rest go on; a transient one stops the replay at its entry."
 
 ["test_floor.py::test_only_the_effective_moderator_or_the_owner_grants_and_only_when_moderated"]
 area = "floor"
 reaches = "uses facts_of from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_rules_vectors.rs::the_facts_are_the_pythons"]
 candidates = [
     "harness/tests/test_floor.py::test_a_grant_after_a_moderator_change_is_judged_in_its_epoch",
     "harness/tests/test_floor.py::test_a_grant_after_an_owner_transfer_is_refused_everywhere",
     "harness/tests/test_floor.py::test_the_moderator_grants_the_floor_and_the_holder_is_triggered",
 ]
-note = ""
+note = "may_grant for every identity of each seeded policy: the effective moderator and the owner when moderated, never in another mode."
 
 ["test_floor.py::test_role_changed_covers_the_moderator"]
 area = "floor"
 reaches = "uses policy_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_events_vectors.rs::a_commits_policy_events_are_the_pythons"]
 candidates = [
     "runtime/src/groups.rs::dropping_a_gone_moderators_role_clears_the_moderator",
     "harness/tests/test_floor.py::test_a_grant_after_a_moderator_change_is_judged_in_its_epoch",
     "harness/tests/test_floor.py::test_the_moderator_grants_the_floor_and_the_holder_is_triggered",
 ]
-note = ""
+note = "policy_events' role_changed, with moderator_from and moderator_to, recorded from the Python over commits that change the moderator."
 
 ["test_floor.py::test_the_effective_moderator_is_the_moderator_while_it_is_a_member"]
 area = "floor"
 reaches = "uses effective_moderator from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_rules_vectors.rs::the_facts_are_the_pythons"]
 candidates = [
     "harness/tests/test_floor.py::test_a_grant_after_a_moderator_change_is_judged_in_its_epoch",
     "harness/tests/test_floor.py::test_the_moderator_grants_the_floor_and_the_holder_is_triggered",
     "harness/tests/test_floor.py::test_the_named_moderator_joining_gets_the_floor_from_the_owner",
 ]
-note = ""
+note = "effective_moderator over seeded policies and members, a moderator gone and an owner of null among them."
 
 ["test_floor.py::test_the_floor_tables_keep_a_state_per_group_and_writes_by_key"]
 area = "floor"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_store_vectors.rs::the_floor_tables_are_the_pythons_call_by_call"]
 candidates = [
     "harness/tests/test_floor.py::test_a_group_without_floor_state_takes_grants",
     "runtime/tests/floor_store_vectors.rs::the_floor_tables_are_the_pythons_call_by_call",
     "runtime/tests/floor_rules_vectors.rs::the_writes_are_the_pythons",
 ]
-note = ""
+note = "The floor tables call by call: set, get, add (one write per key), writes in key order, drop by epoch and the group's delete."
 
 ["test_floor.py::test_the_register_folds_writes_in_key_order_whatever_order_they_came_in"]
 area = "floor"
 reaches = "uses fold from agentconnect.runtime.floor"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/floor_rules_vectors.rs::the_folds_are_the_pythons"]
 candidates = [
     "runtime/tests/floor_rules_vectors.rs::the_folds_are_the_pythons",
     "runtime/tests/floor_rules_vectors.rs::the_writes_are_the_pythons",
     "runtime/tests/floor_register_vectors.rs::the_register_does_what_the_python_does_step_by_step",
 ]
-note = ""
+note = "fold over seeded writes in key order, resets and drops included."
 
 ["test_forkwatch.py::test_an_instance_without_a_text_mailbox_is_never_watched"]
 area = "forkwatch"
@@ -1555,28 +1564,37 @@ note = ""
 ["test_held_decided.py::test_a_reject_that_lost_to_a_reject_answers_rejected"]
 area = "held_decided"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-routes.json#reject_and_group_gone",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_rejected_knock_sends_nothing_and_lapses_as_no_answer",
 ]
-note = ""
+note = "A reject whose item another call rejected first answers rejected."
 
 ["test_held_decided.py::test_a_reject_that_lost_to_an_approval_says_it_was_approved"]
 area = "held_decided"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-routes.json#reject_and_group_gone",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+]
 candidates = ["runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing"]
-note = ""
+note = "A reject whose item another call approved first is refused already_decided, naming approved."
 
 ["test_held_decided.py::test_an_approval_that_lost_to_a_reject_says_it_was_rejected"]
 area = "held_decided"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-routes.json#reject_and_group_gone",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+]
 candidates = ["runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing"]
-note = ""
+note = "An approval whose item another call rejected first is refused already_decided, naming rejected."
 
 ["test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token"]
 area = "human_only_routes"
