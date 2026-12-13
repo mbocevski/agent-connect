@@ -271,6 +271,27 @@ fn approved(
     })
 }
 
+/// A join request's approval refused unless it came from the mailbox it
+/// names (`_check_approval_sender`): marked `expired`, then refused, as
+/// before its Add is built.
+///
+/// # Errors
+///
+/// `expired`, or the store's (which keeps nothing).
+pub(crate) fn check_approval_sender(
+    tx: &mut dyn Tx,
+    approval: &Approval,
+) -> Result<(), GroupError> {
+    step(tx, |tx| {
+        if from_its_mailbox(&*tx, approval)? {
+            return Ok(Ok(()));
+        }
+        invites::set_approval_status(tx, &approval.request_id, "expired")?;
+        let msg = "the request didn't come from the mailbox it names";
+        Ok(Err(refuse("expired", msg)))
+    })
+}
+
 /// Whether a join request came from the mailbox it names
 /// (`_check_approval_sender`, SPEC 6.2 step 3): its inbox row is keyed by
 /// the envelope's sender in the join requests' key space, or, recorded by a
@@ -318,10 +339,6 @@ fn removal_pending(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
 /// # Errors
 ///
 /// `lifetime` or `rule_withdrawn`, or a failure.
-#[cfg_attr(
-    not(any(test, feature = "testing")),
-    expect(dead_code, reason = "a join request's receipt calls it (joins)")
-)]
 pub(crate) fn rule_still_approves(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
@@ -364,10 +381,6 @@ pub(crate) fn rule_still_approves(
 /// (`_join_request_of`): its invite's `--pinned-only` included. An invite
 /// gone since reads as an ordinary one, which the `pinned` rule doesn't
 /// cover, so the re-check fails closed.
-#[cfg_attr(
-    not(any(test, feature = "testing")),
-    expect(dead_code, reason = "a join request's receipt calls it (joins)")
-)]
 fn join_request_of(
     h: &dyn ApproveHost,
     tx: &dyn Tx,
