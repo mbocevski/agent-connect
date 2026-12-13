@@ -488,7 +488,11 @@ scenarios are in `harness/tests/`.
   case), or to the gap a new test must close, in
   `daemon/tests/coverage-transfer.toml`: `just coverage-map --write` adds
   new tests and keeps what was reviewed, and `just coverage-map` checks
-  every reference resolves and counts each status.
+  every reference resolves and counts each status. A test of code that
+  stays in Python (the CLI, the host's gate, the route table) is marked
+  `rewrite`: it is rewritten without the Python runtime, not deleted with
+  it. Renaming or removing a Rust test that a `covered` entry names needs
+  the map updated in the same change: `just test` checks the references.
 - **Waits.** `node.wait(predicate)` wakes on a change pulse from any node of
   the cluster, since predicates often read another node's state, and it
   clears the pulses before checking, so no change is missed. A frame through

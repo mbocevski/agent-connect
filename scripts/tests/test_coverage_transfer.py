@@ -43,7 +43,8 @@ def _tree(root: Path) -> None:
     )
     (root / "testdata" / "manifest.d").mkdir(parents=True)
     (root / "testdata" / "knock-doors.json").write_text(
-        json.dumps({"cases": [{"name": "closed_door"}]}), encoding="utf-8"
+        json.dumps({"cases": [{"name": "closed_door"}, {"name": "t\u00fcr"}], "note": "open_door"}),
+        encoding="utf-8",
     )
     (root / "testdata" / "manifest.d" / "knock-doors.json").write_text("{}", encoding="utf-8")
 
@@ -108,20 +109,38 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
         },
         "test_k.py::test_gap": {"status": "gap", "note": " "},
         "test_k.py::test_old": {"status": "obsolete", "note": "only the Python's lock order"},
+        "test_k.py::test_cli": {"status": "rewrite", "note": " "},
         "test_k.py::test_odd": {"status": "done"},
         "test_k.py::test_extra": {"status": "unreviewed"},
     }
     tests = dict.fromkeys(set(entries) - {"test_k.py::test_extra"} | {"test_k.py::test_new"}, "")
     assert cm.problems(entries, tests, rust, harness, tmp_path) == [
-        "test_k.py::test_new: not mapped (run --write)",
-        "test_k.py::test_extra: no longer python_internal (run --write)",
+        "test_k.py::test_new: not mapped (just coverage-map --write)",
+        "test_k.py::test_extra: no longer python_internal (just coverage-map --write)",
         "test_k.py::test_empty: covered by nothing",
-        "test_k.py::test_missing: runtime/src/knocks.rs::gone doesn't exist",
-        "test_k.py::test_missing: testdata/knock-doors.json#open_door doesn't exist",
+        "test_k.py::test_missing: runtime/src/knocks.rs::gone isn't a Rust test, a harness "
+        "scenario or a testdata case",
+        "test_k.py::test_missing: testdata/knock-doors.json#open_door isn't a Rust test, a "
+        "harness scenario or a testdata case",
         "test_k.py::test_gap: gap without a note",
+        "test_k.py::test_cli: rewrite without a note",
         "test_k.py::test_odd: unknown status 'done'",
     ]
-    assert cm.counts(entries) == {"unreviewed": 1, "covered": 3, "gap": 1, "obsolete": 1}
+    assert cm.counts(entries) == {
+        "unreviewed": 1,
+        "covered": 3,
+        "gap": 1,
+        "rewrite": 1,
+        "obsolete": 1,
+    }
+
+
+def test_a_vector_case_resolves_by_its_name_only(tmp_path: Path) -> None:
+    """A case named with any character resolves; the same text elsewhere in
+    the file, not a case's name, doesn't."""
+    _tree(tmp_path)
+    assert cm.resolves("testdata/knock-doors.json#tür", {}, {}, tmp_path)
+    assert not cm.resolves("testdata/knock-doors.json#open_door", {}, {}, tmp_path)
 
 
 def test_a_reference_outside_testdata_or_without_a_case_doesnt_resolve(tmp_path: Path) -> None:

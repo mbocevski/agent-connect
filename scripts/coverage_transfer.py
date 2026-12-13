@@ -8,8 +8,11 @@ tests pin is lost when the Python runtime is deleted (ADR-011, phase 3).
 * ``area``: the test's module, without ``test_``;
 * ``reaches``: what made it ``python_internal`` (from the classification);
 * ``status``: ``unreviewed``; ``covered``, with ``covered_by`` naming what
-  covers it; ``gap``, with a ``note`` saying what a new test must show; or
-  ``obsolete``, with a ``note`` saying why there is no behaviour to keep;
+  covers it; ``gap``, with a ``note`` saying what a new test must show;
+  ``rewrite``, with a ``note``, for a test of code that stays in Python
+  (the CLI, the host's gate, the route table) that must be rewritten
+  without the Python runtime, not deleted with it; or ``obsolete``, with a
+  ``note`` saying why there is no behaviour to keep;
 * ``covered_by``: references, each one of
   ``<path>.rs::<test fn>`` (a Rust test), ``harness/tests/<file>.py::<test>``
   (a harness scenario) or ``testdata/<file>.json#<case name>`` (a shared
@@ -24,8 +27,8 @@ keeping each entry's ``status``, ``covered_by`` and ``note``, adding new
 tests as ``unreviewed`` and dropping those no longer ``python_internal``.
 ``--check`` (the default) fails if the file's tests aren't the
 classification's, if a status is unknown, if a ``covered`` entry names
-nothing or something that doesn't exist, or if a ``gap`` or ``obsolete``
-entry has no note; it prints the count of each status.
+nothing or something that doesn't exist, or if a ``gap``, ``rewrite`` or
+``obsolete`` entry has no note; it prints the count of each status.
 """
 
 from __future__ import annotations
@@ -48,7 +51,11 @@ OUT = ROOT / "daemon" / "tests" / "coverage-transfer.toml"
 RUST_ROOTS = ("runtime/src", "runtime/tests", "core/src", "core/tests", "core-py/src")
 HARNESS = "harness/tests"
 TESTDATA = "testdata"
-STATUSES = ("unreviewed", "covered", "gap", "obsolete")
+STATUSES = ("unreviewed", "covered", "gap", "rewrite", "obsolete")
+#: The statuses whose entry must say why in its note.
+NOTED = ("gap", "rewrite", "obsolete")
+#: What fixes a map that doesn't match the classification.
+WRITE = "just coverage-map --write"
 #: How many candidates an entry suggests, and the least score one needs.
 CANDIDATES = 3
 MIN_SCORE = 0.3
@@ -77,7 +84,9 @@ HEADER = """\
 # status, covered_by and note; edit those three by hand.
 #
 # status: unreviewed | covered (covered_by names it) | gap (note: what a new
-# test must show) | obsolete (note: why there is no behaviour to keep).
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
 # covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" or
 # "testdata/<file>.json#<case name>".
 # candidates: the generator's suggestions, by shared words; check them.
@@ -207,7 +216,22 @@ def resolves(ref: str, rust: dict[str, set[str]], harness: dict[str, set[str]], 
     path = root / file
     if not sep or not case or not file.startswith(f"{TESTDATA}/") or not path.is_file():
         return False
-    return json.dumps(case) in path.read_text(encoding="utf-8")
+    return case in _case_names(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _case_names(value: object) -> set[str]:
+    """Every ``name`` of an object anywhere in a vector file."""
+    names: set[str] = set()
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if isinstance(item.get("name"), str):
+                names.add(item["name"])
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return names
 
 
 def problems(
@@ -218,20 +242,20 @@ def problems(
     root: Path = ROOT,
 ) -> list[str]:
     """Why the map is wrong, one line each; nothing when it is right."""
-    out = [f"{t}: not mapped (run --write)" for t in sorted(set(tests) - set(entries))]
-    out += [
-        f"{t}: no longer python_internal (run --write)" for t in sorted(set(entries) - set(tests))
-    ]
+    out = [f"{t}: not mapped ({WRITE})" for t in sorted(set(tests) - set(entries))]
+    out += [f"{t}: no longer python_internal ({WRITE})" for t in sorted(set(entries) - set(tests))]
     for test, e in entries.items():
         status, refs, note = e.get("status"), e.get("covered_by", []), e.get("note", "")
         if status not in STATUSES:
             out.append(f"{test}: unknown status {status!r}")
         elif status == "covered" and not refs:
             out.append(f"{test}: covered by nothing")
-        elif status in ("gap", "obsolete") and not note.strip():
+        elif status in NOTED and not note.strip():
             out.append(f"{test}: {status} without a note")
         out += [
-            f"{test}: {ref} doesn't exist" for ref in refs if not resolves(ref, rust, harness, root)
+            f"{test}: {ref} isn't a Rust test, a harness scenario or a testdata case"
+            for ref in refs
+            if not resolves(ref, rust, harness, root)
         ]
     return out
 
@@ -259,6 +283,11 @@ def main(argv: list[str]) -> int:
     found = problems(entries, tests, rust, harness)
     for line in found:
         print(line, file=sys.stderr)
+    if found:
+        print(
+            f"{OUT.name}: {len(found)} problem(s): fix covered_by and notes, or run {WRITE}",
+            file=sys.stderr,
+        )
     print(", ".join(f"{n} {status}" for status, n in counts(entries).items()))
     return 1 if found else 0
 

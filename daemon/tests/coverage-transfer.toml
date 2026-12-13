@@ -4,7 +4,9 @@
 # status, covered_by and note; edit those three by hand.
 #
 # status: unreviewed | covered (covered_by names it) | gap (note: what a new
-# test must show) | obsolete (note: why there is no behaviour to keep).
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
 # covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" or
 # "testdata/<file>.json#<case name>".
 # candidates: the generator's suggestions, by shared words; check them.
