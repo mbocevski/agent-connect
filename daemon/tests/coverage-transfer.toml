@@ -5991,321 +5991,369 @@ note = ""
 ["test_limits.py::test_a_kind_that_isnt_a_string_is_malformed"]
 area = "limits"
 reaches = "uses inner_problem from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/leaf_vectors.rs::inner_and_content_problems"]
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_kind_that_isnt_a_string_is_malformed",
     "harness/tests/test_envelope_validation.py::test_an_envelope_whose_kind_isnt_its_content_is_dropped",
     "harness/tests/test_envelope_validation.py::test_a_kind_of_another_type_is_malformed_like_an_unknown_kind",
 ]
-note = ""
+note = "The eight kinds that aren't strings ([], [\"a2a.message\"], {}, an object, 7, 1.5, true, null) are malformed to inner_problem and unknown_kind to content_problem, in the leaves vectors' scripted messages."
 
 ["test_limits.py::test_a_lone_surrogate_anywhere_is_malformed"]
 area = "limits"
 reaches = "uses too_deep from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::a_lone_surrogate_anywhere_is_refused_by_the_parser",
+    "runtime/tests/json_vectors.rs::loads_answers_as_the_python",
+]
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_lone_surrogate_anywhere_is_malformed",
     "runtime/src/limits/tests.rs::a_lone_surrogate_anywhere_is_refused_by_the_parser",
     "harness/tests/test_poison_messages.py::test_lone_surrogates_count_against_the_sender",
 ]
-note = ""
+note = "A lone surrogate is refused by the parser in each of the Python's nine places: a part's text (high or low), a data key, reply_to, to, the kind, a top-level key, a value at the deepest level allowed and a key there."
 
 ["test_limits.py::test_a_new_connection_forgets_senders_whose_window_has_passed"]
 area = "limits"
 reaches = "uses DrainBudget from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::a_new_connection_forgets_senders_whose_window_has_passed",
+    "runtime/tests/leaf_vectors.rs::drain_budget_sequences",
+]
 candidates = [
     "runtime/src/limits/tests.rs::a_new_connection_forgets_senders_whose_window_has_passed",
     "runtime/src/knocks/owner.rs::a_window_forgets_what_is_a_span_old",
     "harness/tests/test_limits_e2e.py::test_senders_refuse_to_break_the_limits",
 ]
-note = ""
+note = "A reset at a time keeps the 500 senders still in their window and, an hour on, keeps only the recent one."
 
 ["test_limits.py::test_a_number_no_runtime_holds_exactly_is_malformed"]
 area = "limits"
 reaches = "uses unsound from agentconnect.limits"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "testdata/runtime-api.json",
 ]
-note = ""
+note = "It checks a Python value an agent hands over (NaN, inf, -inf, 2^64, -2^63-1), which only the binding converts: rewrite it over the binding, showing such a body is refused malformed as a peer's would be, and 2^64-1, -2^63, 1.5 and true are kept. As text, loads already refuses them (the json vectors)."
 
 ["test_limits.py::test_a_surrogate_pair_is_a_character"]
 area = "limits"
 reaches = "uses parse_inner from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::a_surrogate_pair_is_a_character",
+    "runtime/src/limits/tests.rs::loads_keeps_the_edges_it_can_hold",
+]
 candidates = ["runtime/src/limits/tests.rs::a_surrogate_pair_is_a_character"]
-note = ""
+note = "A message with an emoji parses to that character and has no problem, and loads reads the escaped pair \\ud83d\\ude00 as one character."
 
 ["test_limits.py::test_content_problems"]
 area = "limits"
 reaches = "uses content_problem from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::content_problems",
+    "runtime/tests/leaf_vectors.rs::inner_and_content_problems",
+    "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::content_problems",
     "runtime/tests/leaf_vectors.rs::inner_and_content_problems",
     "runtime/src/policy/tests.rs::outbound_content_and_rate",
 ]
-note = ""
+note = "The same fifteen messages get the same problem (part_kind, malformed, unknown_kind, too_large one byte past MAX_MESSAGE_BYTES, None), and the policy vectors pin the default max_message_bytes at 262144."
 
 ["test_limits.py::test_deep_json_is_refused_on_a_small_thread_stack"]
 area = "limits"
 reaches = "uses MAX_DEPTH from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::deep_json_is_refused_before_the_parser_runs"]
 candidates = [
     "runtime/src/limits/tests.rs::deep_json_is_refused_before_the_parser_runs",
     "core/tests/deep_json.rs::every_parser_refuses_deep_json",
     "runtime/tests/groups_vectors.rs::a_card_that_isnt_json_is_refused",
 ]
-note = ""
+note = "On a 512 KiB thread stack, depths 129, 4000, 10 000 and 500 000 are refused by both parse_inner and loads, without a crash."
 
 ["test_limits.py::test_depth_is_measured_without_recursing"]
 area = "limits"
 reaches = "uses too_deep from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::depth_is_measured_without_recursing"]
 candidates = [
     "runtime/src/limits/tests.rs::depth_is_measured_without_recursing",
     "runtime/tests/introductions_agent_limits.rs::without_a_race_the_agent_introduces_and_counts_it",
     "runtime/src/limits/tests.rs::depth_is_read_from_json_text_without_parsing_it",
 ]
-note = ""
+note = "too_deep accepts MAX_DEPTH levels, refuses one more, finds a deep branch beside a shallow one, and measures 100 000 levels without recursing."
 
 ["test_limits.py::test_depth_is_read_from_json_text_without_parsing_it"]
 area = "limits"
 reaches = "uses json_too_deep from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::depth_is_read_from_json_text_without_parsing_it",
+    "runtime/tests/leaf_vectors.rs::json_depth_part_kinds_sizes_and_hops",
+]
 candidates = [
     "runtime/src/limits/tests.rs::depth_is_read_from_json_text_without_parsing_it",
     "runtime/src/limits/tests.rs::depth_is_measured_without_recursing",
     "harness/tests/test_relay_limits.py::test_the_relay_refuses_invite_text_that_is_not_one_line_text",
 ]
-note = ""
+note = "The same eleven texts and limits, brackets inside strings, escaped backslashes and an unterminated string included, give the same answer; the leaves vectors replay 300 more against the Python's scan."
 
 ["test_limits.py::test_hop_is_a_u32"]
 area = "limits"
 reaches = "uses valid_hop from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::hop_is_a_u32",
+    "runtime/tests/leaf_vectors.rs::json_depth_part_kinds_sizes_and_hops",
+]
 candidates = [
     "runtime/src/limits/tests.rs::hop_is_a_u32",
     "harness/tests/test_poison_messages.py::test_a_hop_outside_u32_is_malformed",
     "harness/tests/test_poison_messages.py::test_the_largest_hop_pauses_and_replies_stay_within_u32",
 ]
-note = ""
+note = "0 and 4294967295 are valid hops; 4294967296, -1, true, \"1\" and 1.0 are not, in the unit test and in the leaves vectors' valid_hop section (which also has false, null and 2^64)."
 
 ["test_limits.py::test_inner_bounds"]
 area = "limits"
 reaches = "uses inner_problem from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::inner_bounds",
+    "runtime/tests/leaf_vectors.rs::inner_and_content_problems",
+]
 candidates = [
     "runtime/src/limits/tests.rs::inner_bounds",
     "core/src/policy.rs::freshness_bounds",
     "runtime/src/limits/tests.rs::inner_text_is_utf8",
 ]
-note = ""
+note = "The leaves' message cases replay each bound from both sides: hop at U32_MAX kept and past it, null or a bool refused; to and addressee with 50 entries or a 128-character entry kept, 51 or 129 refused; a to that isn't a list of strings refused, an addressee of another shape triggering nobody but not malformed; a body nested too deep refused."
 
 ["test_limits.py::test_inner_text_is_utf8"]
 area = "limits"
 reaches = "uses parse_inner from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::inner_text_is_utf8"]
 candidates = [
     "runtime/src/limits/tests.rs::inner_text_is_utf8",
     "core/src/db.rs::text_that_isnt_utf8_is_an_error",
     "harness/tests/test_relay_limits.py::test_the_relay_refuses_invite_text_that_is_not_one_line_text",
 ]
-note = ""
+note = "parse_inner refuses UTF-16 text and a UTF-8-encoded surrogate."
 
 ["test_limits.py::test_json_too_deep_is_refused_before_the_parser_runs"]
 area = "limits"
 reaches = "uses parse_inner from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::deep_json_is_refused_before_the_parser_runs"]
 candidates = [
     "runtime/src/limits/tests.rs::deep_json_is_refused_before_the_parser_runs",
     "core/tests/deep_json.rs::every_parser_refuses_deep_json",
     "harness/tests/test_poison_messages.py::test_json_too_deep_to_parse_is_malformed",
 ]
-note = ""
+note = "Texts past MAX_DEPTH (to 500 000 levels) are refused by parse_inner, and loads at MAX_PAYLOAD_DEPTH answers TooDeep from the scan rather than a parser error, on a 512 KiB stack; a shallow text still loads."
 
 ["test_limits.py::test_loads_keeps_the_edges_it_can_hold"]
 area = "limits"
 reaches = "uses loads from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::loads_keeps_the_edges_it_can_hold",
+    "runtime/tests/json_vectors.rs::loads_answers_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::loads_keeps_the_edges_it_can_hold",
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
 ]
-note = ""
+note = "loads keeps u64::MAX, i64::MIN, 1e-400 as 0.0, an escaped surrogate pair and a long numeric string; the json vectors pin -0.0's sign (dumped as -0.0) and 1.7976931348623157e308."
 
 ["test_limits.py::test_loads_refuses_what_isnt_exact_json"]
 area = "limits"
 reaches = "uses loads from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::loads_refuses_what_isnt_exact_json",
+    "runtime/tests/json_vectors.rs::loads_answers_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::loads_refuses_what_isnt_exact_json",
     "core/tests/deep_json.rs::every_parser_refuses_deep_json",
     "runtime/tests/groups_vectors.rs::a_card_that_isnt_json_is_refused",
 ]
-note = ""
+note = "loads refuses NaN and the infinities (nested ones too, in the json vectors), floats that overflow, integers outside 64 bits, lone surrogates high and low at any depth, and -0, and parse_inner refuses an inner message holding any of them. Rust answers typed errors (IntOutOfRange pinned for an integer past u64), where the Python matches its error text."
 
 ["test_limits.py::test_malformed_parts_from_the_vectors"]
 area = "limits"
 reaches = "uses Limits from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::parts_from_the_a2a_parts_vectors"]
 candidates = [
     "runtime/src/limits/tests.rs::parts_from_the_a2a_parts_vectors",
     "runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed",
     "core/src/vectors.rs::introduction_vectors",
 ]
-note = ""
+note = "Every invalid case of testdata/a2a-parts.json is an invalid part and makes the message malformed with files allowed."
 
 ["test_limits.py::test_objects_nested_too_deep_are_unsound"]
 area = "limits"
 reaches = "uses MAX_DEPTH from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed"]
 candidates = [
     "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
     "harness/tests/test_poison_messages.py::test_a_body_nested_too_deep_is_malformed",
     "runtime/src/limits/tests.rs::parse_inner_refuses_what_is_too_deep_or_not_an_object",
 ]
-note = ""
+note = "An object nested MAX_DEPTH + 1 deep is malformed, and a shallow one with non-ASCII text is not."
 
 ["test_limits.py::test_parse_inner_refuses_what_is_too_deep_or_not_an_object"]
 area = "limits"
 reaches = "uses parse_inner from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::parse_inner_refuses_what_is_too_deep_or_not_an_object"]
 candidates = [
     "runtime/src/limits/tests.rs::parse_inner_refuses_what_is_too_deep_or_not_an_object",
     "harness/tests/test_poison_messages.py::test_json_too_deep_to_parse_is_malformed",
     "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
 ]
-note = ""
+note = "parse_inner keeps an object, and refuses an array, truncated JSON, a body MAX_DEPTH deep and 200 000 nested brackets."
 
 ["test_limits.py::test_part_kinds"]
 area = "limits"
 reaches = "uses part_kind from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::part_kinds",
+    "runtime/tests/leaf_vectors.rs::json_depth_part_kinds_sizes_and_hops",
+]
 candidates = [
     "runtime/src/limits/tests.rs::part_kinds",
     "harness/tests/test_safety_policy.py::test_a_disallowed_part_kind_is_dropped",
     "runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed",
 ]
-note = ""
+note = "Every part shape of the Python table is classed the same (text, data, file from file, raw or url, invalid for two kinds at once, an empty object or a string), and the leaves vectors replay the Python's part_kind over more shapes."
 
 ["test_limits.py::test_rates_per_sender_and_group"]
 area = "limits"
 reaches = "uses RateLimiter from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::rates_per_sender_and_group",
+    "runtime/tests/leaf_vectors.rs::rate_window_sequences",
+    "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
     "runtime/src/policy/tests.rs::rates_per_sender_with_an_override",
     "runtime/src/policy/tests.rs::the_group_rate",
 ]
-note = ""
+note = "30 a minute per sender in a group, groups apart, the window sliding after 60 s, and 120 a minute for the group across senders; the policy vectors pin the defaults 30 and 120, and the leaves vectors replay limiter sequences."
 
 ["test_limits.py::test_reconnecting_doesnt_refill_a_senders_drain_exemption"]
 area = "limits"
 reaches = "uses DrainBudget from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::reconnecting_doesnt_refill_a_senders_drain_exemption",
+    "runtime/tests/leaf_vectors.rs::drain_budget_sequences",
+]
 candidates = [
     "runtime/src/limits/tests.rs::reconnecting_doesnt_refill_a_senders_drain_exemption",
     "runtime/src/limits/tests.rs::the_drain_exemption_is_bounded_per_sender_and_in_all",
     "harness/tests/test_limits_e2e.py::test_senders_refuse_to_break_the_limits",
 ]
-note = ""
+note = "A sender's exempt messages count across reconnections until DRAIN_WINDOW_SECS has passed; the drain vectors step 3599 and 3600 s against the Python's budget."
 
 ["test_limits.py::test_task_updates_have_their_own_budget"]
 area = "limits"
 reaches = "uses RateLimiter from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
+    "runtime/tests/leaf_vectors.rs::rate_window_sequences",
+    "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
     "runtime/src/policy/tests.rs::task_updates_have_their_own_budget",
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
 ]
-note = ""
+note = "A task's updates get 300 a minute of their own, the first counted as a message, and a missing, non-string or oversized taskId is an ordinary message; the policy vectors pin the default 300 and the 256/257-character taskId bound the same MAX_TASK_ID sets."
 
 ["test_limits.py::test_the_depth_scan_agrees_with_the_parser"]
 area = "limits"
 reaches = "uses json_too_deep from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::the_depth_scan_agrees_with_the_parser"]
 candidates = [
     "runtime/src/limits/tests.rs::the_depth_scan_agrees_with_the_parser",
     "runtime/src/limits/tests.rs::the_depth_scan_is_linear",
     "core/src/encoding.rs::unique_keys_parser_rejects_duplicates_at_any_depth",
 ]
-note = ""
+note = "For random values whose strings are full of brackets, quotes, backslashes and non-ASCII, ASCII-escaped or not, the scan's depth is the parsed value's at limits d - 1, d and d + 1."
 
 ["test_limits.py::test_the_depth_scan_is_linear"]
 area = "limits"
 reaches = "uses json_too_deep from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::the_depth_scan_is_linear"]
 candidates = [
     "runtime/src/limits/tests.rs::the_depth_scan_is_linear",
     "runtime/src/limits/tests.rs::the_depth_scan_agrees_with_the_parser",
 ]
-note = ""
+note = "The five 2 MiB texts (escapes, plain, in an array, quotes, backslashes) are scanned in linear time."
 
 ["test_limits.py::test_the_drain_exemption_is_bounded_per_sender_and_in_all"]
 area = "limits"
 reaches = "uses DrainBudget from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::the_drain_exemption_is_bounded_per_sender_and_in_all",
+    "runtime/tests/leaf_vectors.rs::drain_budget_sequences",
+]
 candidates = [
     "runtime/src/limits/tests.rs::the_drain_exemption_is_bounded_per_sender_and_in_all",
     "runtime/src/limits/tests.rs::reconnecting_doesnt_refill_a_senders_drain_exemption",
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
 ]
-note = ""
+note = "A drain takes at most the cap per sender and the total per connection, and a new connection has a new total."
 
 ["test_limits.py::test_unrequested_task_updates_get_the_message_rate_in_windows_of_their_own"]
 area = "limits"
 reaches = "uses RateLimiter from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
+    "runtime/tests/leaf_vectors.rs::rate_window_sequences",
+]
 candidates = [
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
     "harness/tests/test_unsolicited_task_updates.py::test_unsolicited_updates_get_the_message_rate_in_windows_of_their_own",
     "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
 ]
-note = ""
+note = "Unrequested task updates get the sender's message rate in a window of their own, leaving the message and task budgets untouched; only task updates can be unrequested."
 
 ["test_limits.py::test_valid_parts_from_the_vectors"]
 area = "limits"
 reaches = "uses part_kind from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::parts_from_the_a2a_parts_vectors"]
 candidates = [
     "runtime/src/limits/tests.rs::parts_from_the_a2a_parts_vectors",
     "core/src/vectors.rs::introduction_vectors",
     "core/src/vectors.rs::knock_vectors",
 ]
-note = ""
+note = "Every valid case of testdata/a2a-parts.json has its kind and no problem with files allowed."
 
 ["test_listing.py::test_a_crash_while_publishing_resumes_on_restart"]
 area = "listing"
