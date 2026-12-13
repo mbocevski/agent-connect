@@ -1087,6 +1087,76 @@ async fn a_full_engine_holds_only_the_read() {
     link.stop();
 }
 
+/// A posted frame (an ack) waits for nothing: on a link that is down it is
+/// refused at once; on one whose queue to the engine is full it is queued
+/// at once and reaches the relay, in order, while the engine reads
+/// nothing.
+#[tokio::test]
+async fn a_posted_ack_waits_for_nothing_even_with_the_engines_queue_full() {
+    let w = world("relay-post");
+    let (link, mut incoming, frames) = running(&w);
+    assert!(matches!(
+        link.post(&json!({"t": "ack", "msg_id": "early"})),
+        Err(RelayError::NotConnected(_))
+    ));
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for n in 0..FRAME_QUEUE + 50 {
+        say(&peer, &json!({"t": "deliver", "n": n}));
+    }
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(frames.len(), FRAME_QUEUE, "the engine's queue is full");
+    for n in 0..3 {
+        link.post(&json!({"t": "ack", "msg_id": format!("m{n}")}))
+            .unwrap();
+    }
+    for n in 0..3 {
+        assert_eq!(next(&mut peer).await["msg_id"], format!("m{n}"));
+    }
+    assert_eq!(frames.len(), FRAME_QUEUE, "nothing was read meanwhile");
+    drop(frames);
+    link.stop();
+}
+
+/// A posted frame doesn't wait for a write that never finishes, where a
+/// sent one waits until its deadline.
+#[tokio::test]
+async fn a_posted_ack_does_not_wait_for_a_stuck_write() {
+    let w = world("relay-post-stuck");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, _frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(StuckTransport(transport)),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-post-stuck-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let l = Arc::clone(&link);
+    let sent = tokio::spawn(async move { l.send(&json!({"t": "ack", "msg_id": "s"})).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!sent.is_finished(), "a sent ack waits on the stuck write");
+    link.post(&json!({"t": "ack", "msg_id": "p"})).unwrap();
+    w.timer.advance(REQUEST_TIMEOUT);
+    assert!(sent.await.unwrap().is_err());
+    link.stop();
+}
+
 /// An engine that acks each frame it takes, through a drain larger than
 /// the channel: every frame is handled and every ack reaches the relay.
 #[tokio::test]

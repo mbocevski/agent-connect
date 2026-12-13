@@ -4,9 +4,9 @@
 //!
 //! The receive side is the node's: the members and the group's status read
 //! from the transaction, the events the introductions tell the human
-//! recorded through it and handed on once it commits. What isn't ported
-//! yet is a seam: the audit row of a dropped introduction (the audit
-//! insert), the sending side (the local API's introductions route), and
+//! recorded through it and handed on once it commits, the audit row of a
+//! dropped introduction written in it. What isn't ported yet is a seam: the
+//! sending side (the local API's introductions route), and
 //! what the sending side asks of the groups and the send path (porter2).
 //! A seam records which port it hit ([`IntroHost::seam`]) and fails, so the
 //! transaction rolls back and the message waits for that port.
@@ -24,6 +24,7 @@ use agentconnect_core::introduction::Origin;
 use crate::introductions::{IntroductionsHost, Member};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
+use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{groups, members};
 
 /// The introductions' host over a message's transaction.
@@ -100,9 +101,27 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         Ok(groups::get(tx, group_id)?.map(|g| g.status))
     }
 
-    /// The audit insert: its port.
-    fn audit_drop(&self, _: &mut dyn Tx, _: &str, _: &str, _: &str) -> Result<(), StorageError> {
-        Err(self.hit("audit: the implementer"))
+    /// The dropped introduction's audit row (`SafetyPolicy.audit`), with
+    /// its trims, in the message's transaction.
+    fn audit_drop(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        sender: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let row = AuditRow {
+            group_id,
+            at: self.t.now_secs(),
+            direction: "in",
+            sender,
+            msg_id: "",
+            kind: "control.introduction",
+            size: 0,
+            decision: "drop",
+            reason,
+        };
+        audit_add(tx, &row, self.t.node.kept.audit)
     }
 
     /// Recorded in the transaction and handed on once it commits: nothing

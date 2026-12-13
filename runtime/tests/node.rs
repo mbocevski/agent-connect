@@ -833,9 +833,8 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     assert!(!Frames::fail_entry_bare(&node, &welcome).await);
     // What a frame's settling and acking go through.
     FrameFailing::settle_recorded(&node, &env).await.unwrap();
-    // A message recorded done is acked; a pending one stays at the relay
-    // while its group's pending messages may be over their limits (the
-    // delivery decision's port), marked unacked.
+    // A message recorded done is acked; so is a pending one while its
+    // group's pending messages are within their limits.
     FrameFailing::ack_recorded(&node, &env, "done")
         .await
         .unwrap();
@@ -843,9 +842,9 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     FrameFailing::ack_recorded(&node, &env, "pending")
         .await
         .unwrap();
-    assert_eq!(node.acks_sent(), 1);
-    Dispatching::ack(&node, "m-5").await;
     assert_eq!(node.acks_sent(), 2);
+    Dispatching::ack(&node, "m-5").await;
+    assert_eq!(node.acks_sent(), 3);
     node.stop().await;
 }
 
@@ -963,8 +962,11 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.execute(
-                "INSERT INTO groups (group_id, name, purpose, adapter, epoch, created_at, \
-                 last_own_commit_at) VALUES (?, 'Trip', 'Plan', 'a2a', ?, 0, 0)",
+                // A moderated floor: whom it triggers is the floor register's
+                // (its port), so the effects stop there and wait.
+                "INSERT INTO groups (group_id, name, purpose, policy, adapter, epoch, \
+                 created_at, last_own_commit_at) \
+                 VALUES (?, 'Trip', 'Plan', '{\"floor\": \"moderated\"}', 'a2a', ?, 0, 0)",
                 &[
                     SqlValue::Text(group_id.clone()),
                     SqlValue::Integer(i64::try_from(epoch).unwrap()),
@@ -1042,9 +1044,9 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
     assert_eq!(inbox(), SqlValue::Integer(0));
     // Its effects went past the fork watch and the messages the daemon
-    // keeps to itself (an agent message isn't one), stopped at the delivery
-    // decision (its port), and rolled back whole: the message counted
-    // toward the key update was not kept.
+    // keeps to itself (an agent message isn't one), stopped in the delivery
+    // decision at the floor register (its port), and rolled back whole: the
+    // message counted toward the key update was not kept.
     let counted = databases
         .store()
         .transaction(|tx| {
@@ -1059,7 +1061,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         r.event == "not_ported"
             && r.fields
                 .iter()
-                .any(|(k, v)| k == "owner" && v == "MAR-389 N3b")
+                .any(|(k, v)| k == "owner" && v == "floor: porter3")
     }));
 
     // The checks before the core would mark the group out of sync after
@@ -1419,8 +1421,9 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
 }
 
 /// A message recorded already is settled and acked again, unless it is
-/// pending while its group's pending messages may be over their limits:
-/// then its copy stays at the relay, marked unacked. A message for a group
+/// pending while its group's pending messages are past their limits (here:
+/// the oldest waited more than a week): then its copy stays at the relay,
+/// marked unacked. A message for a group
 /// this node holds but no longer takes part in is dropped and acked, with
 /// no inbox row.
 #[tokio::test]
@@ -1445,8 +1448,8 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     };
     for (msg_id, state) in [("m-done", "done"), ("m-pending", "pending")] {
         sql(
-            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
-             VALUES ('ac:v0:peer', ?, ?, ?, 0)",
+            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at, delivery) \
+             VALUES ('ac:v0:peer', ?, ?, ?, 0, '{}')",
             &[
                 SqlValue::Text(msg_id.into()),
                 SqlValue::Text(group.clone()),

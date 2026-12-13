@@ -166,7 +166,7 @@ fn opt(v: Option<String>) -> Json {
 
 /// The task an own request names: a follow-up's `taskId`, a cancel's `id`
 /// (`_request_task`).
-fn request_task<'a>(kind: &str, body: &'a Map<String, Value>) -> Option<&'a str> {
+pub(crate) fn request_task<'a>(kind: &str, body: &'a Map<String, Value>) -> Option<&'a str> {
     let key = if kind == "a2a.task_cancel" {
         "id"
     } else {

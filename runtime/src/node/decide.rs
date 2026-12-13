@@ -1,0 +1,1126 @@
+//! The delivery decision on the node (`Engine._make_delivery`; SPEC §7.2,
+//! §9.3, §10): the host of [`make::make`] over the transaction of the
+//! message's effects.
+//!
+//! The safety policy admits and decides on the message in that transaction
+//! ([`Safety::admit`], [`Safety::inbound`]), so a tier budget taken for it
+//! commits or rolls back with what it recorded. The token of its admission
+//! is for this delivery only (the message's journal key), and moves into
+//! the decision, so it is counted once. The facts its rates depend on (its
+//! hop, whether it addresses this instance, the request a task update
+//! answers) and what it leaves behind (its hop, the request it asks, the
+//! loop guard's reset, its trigger, the task state it enters) are read and
+//! written in the same transaction.
+//!
+//! A question [`Making`] asks without a way to fail (a check, a reading for
+//! the delivery) that fails on the store records the failure and answers
+//! the strict value: ending, not admitted, dropped, changed, not verified,
+//! not trusted, framed. So does a seam, a piece whose port hasn't landed:
+//! the floor register (a `moderated` floor's triggers, a floor grant's
+//! judgement). Whatever the decision then was, a recorded failure is the
+//! message's ([`Deciding::finish`]): the transaction rolls back, and a
+//! seam's message waits unacked for its port.
+//!
+//! An Agent Card can't be checked yet (its parsing and its pinned keys'
+//! signatures): its problem is `card_unchecked`, so it is dropped.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value};
+
+use super::inbound::{not_ported, storage};
+use super::introductions::instance_id;
+use super::tier::tier_profile;
+use super::tx::InTx;
+use crate::floor::addressed_to_me;
+use crate::inbound::Failure;
+use crate::limits::{TASK_UPDATE_KINDS, U32_MAX, valid_hop};
+use crate::make::{self, Made, Making, TaskFacts, request_task};
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::policy::{Decision, Inbound, acts_on, task_of, task_state};
+use crate::pyjson::{self, Json};
+use crate::rules::connections::auto_instances;
+use crate::send::{Admission, Admitted, MAX_REPLY_TO, Stop};
+use crate::store::{self, GroupRow, MemberRow, groups, inbox, members, membership, tasks, trust};
+use crate::tier;
+
+/// The loop guard's limit when the group's policy names none
+/// (`_max_turns`).
+const DEFAULT_MAX_TURNS: u64 = 20;
+
+/// The reason a decision the safety policy couldn't make is dropped with;
+/// the message fails on what failed, so it is never recorded.
+const UNDECIDED: &str = "processing_failed";
+
+/// A failure of the safety policy's readers: retried, by its type only.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn safety_failure(_: Stop) -> Failure {
+    storage("safety")
+}
+
+/// The `reply_to` entries the runtime reads (`_refs`; SPEC §7.2: at most
+/// [`MAX_REPLY_TO`]).
+fn refs(inner: &Map<String, Value>) -> Vec<&str> {
+    match inner.get("reply_to") {
+        Some(Value::Array(refs)) => refs
+            .iter()
+            .take(MAX_REPLY_TO)
+            .filter_map(Value::as_str)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// SPEC §10.3's limit (`_max_turns`): the group policy's, and for a
+/// restricted tier's group no more than its profile's. A profile that can't
+/// be read is the restricted defaults'.
+pub(super) fn max_turns(tx: &dyn Tx, group: &GroupRow) -> u64 {
+    let turns = match group
+        .policy
+        .get("loop_guard")
+        .and_then(|g| g.get("max_agent_turns"))
+    {
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {
+            n.as_u64().unwrap_or(0) // a negative limit allows no turn
+        }
+        _ => DEFAULT_MAX_TURNS,
+    };
+    let profile = tier_profile(tx, &group.group_id).unwrap_or_else(|_| {
+        let hid = crate::log::hid_str(Some(&group.group_id));
+        tracing::warn!(group = %hid, "tier_limits_unread");
+        tier::restricted_limits(None).ok()
+    });
+    match profile.and_then(|p| p.get("max_agent_turns").copied()) {
+        Some(tier) => turns.min(u64::try_from(tier).unwrap_or(0)),
+        None => turns,
+    }
+}
+
+/// The delivery decision's host over a message's transaction.
+pub(super) struct Deciding<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    group: GroupRow,
+    me: String,
+    my_instance: String,
+    /// The delivery decided on: the message's journal key.
+    delivery: String,
+    max_turns: u64,
+    /// The admission's token, from [`Making::admit`] to [`Making::inbound`].
+    admitted: RefCell<Option<Admitted>>,
+    /// The first failure a question met, the message's once it is decided.
+    failure: RefCell<Option<Failure>>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> {
+    /// The host for the message `delivery` (its journal key) in `group_id`.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a group that isn't there.
+    pub(super) fn new(
+        t: &'b InTx<'a, T, M>,
+        group_id: &str,
+        delivery: String,
+    ) -> Result<Self, Failure> {
+        let (group, max_turns) = t.stored(|tx| {
+            let group = groups::get(tx, group_id)?
+                .ok_or_else(|| StorageError::Backend("no such group".into()))?;
+            let turns = max_turns(tx, &group);
+            Ok((group, turns))
+        })?;
+        Ok(Self {
+            t,
+            group,
+            me: t.node.me(),
+            my_instance: format!("{:016x}", t.node.instance().instance_id()),
+            delivery,
+            max_turns,
+            admitted: RefCell::new(None),
+            failure: RefCell::new(None),
+        })
+    }
+
+    /// What the message became, unless a question met a failure or a seam
+    /// on the way: then that, whatever it was decided.
+    ///
+    /// # Errors
+    ///
+    /// The first failure recorded, or the decision's own.
+    pub(super) fn finish(&self, made: Result<Made, Failure>) -> Result<Made, Failure> {
+        match self.failure.borrow_mut().take() {
+            Some(failure) => Err(failure),
+            None => made,
+        }
+    }
+
+    /// The group's loop guard limit.
+    pub(super) fn turns(&self) -> u64 {
+        self.max_turns
+    }
+
+    /// Record `failure`, if it is the first.
+    fn fail(&self, failure: Failure) {
+        let mut first = self.failure.borrow_mut();
+        if first.is_none() {
+            *first = Some(failure);
+        }
+    }
+
+    /// A seam: the port named waits.
+    fn seam(&self, port: &str) {
+        self.fail(not_ported(port));
+    }
+
+    /// `f`'s answer over the transaction, or, recording its failure,
+    /// `strict`.
+    fn or_strict<R>(&self, strict: R, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> R {
+        self.t.stored(f).unwrap_or_else(|failure| {
+            self.fail(failure);
+            strict
+        })
+    }
+
+    fn group_id_(&self) -> &str {
+        &self.group.group_id
+    }
+
+    /// A member of the group, if `identity` is one.
+    fn member(
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Option<MemberRow>, StorageError> {
+        Ok(members::of(tx, group_id)?
+            .into_iter()
+            .find(|m| m.identity == identity))
+    }
+
+    /// The SPEC §10.3 hop of a received message (`_received_hop`): what it
+    /// claims, and at least one more than any message it replies to that
+    /// this instance knows, never past a u32.
+    fn received_hop(&self, tx: &dyn Tx, inner: &Map<String, Value>) -> Result<u64, StorageError> {
+        let mut hop = inner.get("hop").and_then(Value::as_u64).unwrap_or(0);
+        let known = inbox::hops(tx, self.group_id_(), &refs(inner))?;
+        if let Some(max) = known.into_iter().max() {
+            hop = hop.max(u64::try_from(max).unwrap_or(0).saturating_add(1));
+        }
+        Ok(hop.min(U32_MAX))
+    }
+
+    /// The facts, over the transaction (`_task_facts`).
+    fn facts(
+        &self,
+        tx: &mut dyn Tx,
+        identity: &str,
+        instance: &str,
+        inner: &Map<String, Value>,
+    ) -> Result<TaskFacts, Failure> {
+        let group_id = self.group_id_();
+        let hop = self.received_hop(tx, inner).map_err(storage)?;
+        let floor = match self.group.policy.get("floor") {
+            None => "free",
+            Some(Value::String(f)) => f.as_str(),
+            // `str()` of anything else is no floor mode.
+            Some(_) => "",
+        };
+        if floor == "moderated" {
+            // Its effective moderator and holder are the floor register's.
+            return Err(not_ported("floor: porter3"));
+        }
+        let mut addressed = addressed_to_me(
+            floor,
+            inner,
+            &self.me,
+            &self.my_instance,
+            None,
+            None,
+            Some(identity),
+        );
+        let kind = inner
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "a2a.task_cancel" && addressed {
+            // SPEC §7.2: only the task's requester may cancel it.
+            let empty = Map::new();
+            let body = inner
+                .get("body")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            addressed = match request_task(kind, body) {
+                Some(task) => {
+                    tasks::task_requester(tx, group_id, task)
+                        .map_err(storage)?
+                        .as_deref()
+                        == Some(identity)
+                }
+                None => false,
+            };
+        }
+        if !TASK_UPDATE_KINDS.contains(&kind) {
+            return Ok(TaskFacts {
+                hop,
+                addressed,
+                granting: None,
+                state: None,
+                trigger: false,
+            });
+        }
+        // SPEC §9.3: a task update triggers only the instance that asked.
+        let granting = match task_of(inner) {
+            Some(task) => tasks::grant_task(
+                tx,
+                group_id,
+                &refs(inner),
+                identity,
+                instance,
+                task,
+                self.t.now_secs(),
+            )
+            .map_err(storage)?,
+            None => None,
+        };
+        let state = granting.as_ref().and_then(|_| task_state(inner));
+        let trigger = match &granting {
+            Some(request) if acts_on(state.as_deref()) => tasks::task_triggers(
+                tx,
+                group_id,
+                request,
+                identity,
+                state.as_deref().unwrap_or("None"),
+            )
+            .map_err(storage)?,
+            _ => false,
+        };
+        Ok(TaskFacts {
+            hop,
+            addressed: addressed && trigger,
+            granting,
+            state,
+            trigger,
+        })
+    }
+
+    /// `_ending`, over the transaction.
+    fn ending_in(
+        &self,
+        tx: &dyn Tx,
+        identity: &str,
+        instance: &str,
+    ) -> Result<Option<Decision>, StorageError> {
+        let group_id = self.group_id_();
+        let Some(row) = trust::autos(tx, group_id)?.remove(identity) else {
+            return Ok(None);
+        };
+        if row.ending.is_none() {
+            return Ok(None);
+        }
+        let held = auto_instances(&row)?;
+        if held.as_ref().is_some_and(|held| !held.contains(instance)) {
+            return Ok(None);
+        }
+        let present = Self::member(tx, group_id, identity)?.is_some_and(|m| {
+            held.is_none() || m.instances.iter().any(|i| instance_id(i) == instance)
+        });
+        Ok((row.ended_at.is_none() || !present).then(|| Decision::drop("connection_ending")))
+    }
+
+    /// Whether an Agent Card differs from the one kept (`_card_changed`),
+    /// over the transaction: compared as values, as the Python's dicts are.
+    fn card_changed_in(
+        &self,
+        tx: &dyn Tx,
+        identity: &str,
+        body: &Map<String, Value>,
+    ) -> Result<bool, StorageError> {
+        let Some(shaped) = crate::schemas::normalize("a2a.agent_card", body) else {
+            return Ok(false);
+        };
+        let kept = membership::cards(tx, self.group_id_())?
+            .into_iter()
+            .find(|(i, _)| i == identity)
+            .and_then(|(_, card)| serde_json::from_str::<Value>(&pyjson::dumps(&card)).ok());
+        Ok(kept != Some(Value::Object(shaped)))
+    }
+
+    /// The live connections the standing rules made in the group, by
+    /// identity (`_live_auto`).
+    fn live_auto(
+        tx: &dyn Tx,
+        group_id: &str,
+    ) -> Result<BTreeMap<String, trust::AutoConnection>, StorageError> {
+        let mut autos = trust::autos(tx, group_id)?;
+        autos.retain(|_, c| c.ended_at.is_none());
+        Ok(autos)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, M> {
+    fn group_id(&self) -> &str {
+        self.group_id_()
+    }
+
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn owner(&self) -> Option<String> {
+        self.group
+            .policy
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    fn purpose(&self) -> String {
+        self.group.purpose.clone()
+    }
+
+    fn max_turns(&self) -> u64 {
+        self.max_turns
+    }
+
+    /// The hop of a message dropped as malformed (`_dropped_hop`): `None`
+    /// for a human's or a malformed hop; the one it claims if the messages
+    /// it replies to can't be read.
+    fn dropped_hop(&self, inner: &Map<String, Value>) -> Option<u64> {
+        let zero = Value::from(0);
+        let claimed = inner.get("hop").unwrap_or(&zero);
+        if inner.get("origin").and_then(Value::as_str) == Some("human") || !valid_hop(claimed) {
+            return None;
+        }
+        self.t
+            .stored(|tx| self.received_hop(tx, inner))
+            .map_or_else(
+                |failure| {
+                    let group = crate::log::hid_str(Some(self.group_id_()));
+                    tracing::warn!(group = %group, error = %failure.reason, "hop_unread");
+                    claimed.as_u64()
+                },
+                Some,
+            )
+    }
+
+    fn task_facts(
+        &self,
+        identity: &str,
+        instance: &str,
+        inner: &Map<String, Value>,
+    ) -> Result<TaskFacts, Failure> {
+        let mut tx = self.t.lend();
+        self.facts(&mut **tx, identity, instance, inner)
+    }
+
+    /// A store failure reading the connection is the strict answer: ending.
+    fn ending(&self, identity: &str, instance: &str) -> Option<Decision> {
+        self.or_strict(Some(Decision::drop("connection_ending")), |tx| {
+            self.ending_in(tx, identity, instance)
+        })
+    }
+
+    /// The safety policy's admission, in the transaction, for this
+    /// delivery: its token is kept for [`Making::inbound`].
+    fn admit(&self, m: &Inbound) -> Option<Decision> {
+        let admission = {
+            let mut tx = self.t.lend();
+            self.t
+                .node
+                .safety
+                .admit(&mut **tx, m, &self.delivery, &mut || false)
+        };
+        match admission {
+            Ok(Admission::Refused(decision)) => Some(decision),
+            Ok(Admission::Admitted(token)) => {
+                *self.admitted.borrow_mut() = Some(token);
+                None
+            }
+            Err(stop) => {
+                self.fail(safety_failure(stop));
+                Some(Decision::drop(UNDECIDED))
+            }
+        }
+    }
+
+    /// The safety policy's decision, in the transaction, with the token
+    /// [`Making::admit`] kept: it is spent here.
+    fn inbound(&self, m: &Inbound) -> Decision {
+        let token = self.admitted.borrow_mut().take();
+        let decided = {
+            let mut tx = self.t.lend();
+            self.t
+                .node
+                .safety
+                .inbound(&mut **tx, m, &self.delivery, token, &mut || false)
+        };
+        decided.unwrap_or_else(|stop| {
+            self.fail(safety_failure(stop));
+            Decision::drop(UNDECIDED)
+        })
+    }
+
+    fn card_changed(&self, identity: &str, inner: &Map<String, Value>) -> bool {
+        let Some(body) = inner.get("body").and_then(Value::as_object) else {
+            return false;
+        };
+        if inner.get("kind").and_then(Value::as_str) != Some("a2a.agent_card") {
+            return false;
+        }
+        self.or_strict(true, |tx| self.card_changed_in(tx, identity, body))
+    }
+
+    /// A card's parsing and its pinned keys' signatures aren't ported: a
+    /// card is never let through unchecked.
+    fn card_problem(&self, inner: &Map<String, Value>) -> String {
+        if inner.get("kind").and_then(Value::as_str) == Some("a2a.agent_card") {
+            "card_unchecked".into()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Judging a grant on its epoch's facts is the floor register's.
+    fn floor_ignores(&self, _: u64, _: &str, _: &str, _: &Map<String, Value>) -> bool {
+        self.seam("floor: porter3");
+        true
+    }
+
+    fn record_hop(&self, msg_id: &str, hop: u64) -> Result<(), Failure> {
+        let hop = i64::try_from(hop).unwrap_or(i64::MAX);
+        let now = self.t.now_secs();
+        self.t
+            .stored(|tx| inbox::record_hop(tx, self.group_id_(), msg_id, hop, now))
+    }
+
+    fn record_asked(
+        &self,
+        msg_id: &str,
+        task_id: Option<&str>,
+        sender: &str,
+    ) -> Result<(), Failure> {
+        let now = self.t.now_secs();
+        self.t
+            .stored(|tx| tasks::record_asked(tx, self.group_id_(), msg_id, task_id, sender, now))
+    }
+
+    fn reset_loop_guard(&self) -> Result<(), Failure> {
+        self.t
+            .stored(|tx| crate::groups::reset_loop_guard(tx, self.group_id_()))
+    }
+
+    /// The default "message replied to" for this instance's next agent
+    /// message, and for a task update to `identity` (`_triggered`): all
+    /// three or none.
+    fn triggered(&self, hop: u64, msg_id: &str, identity: &str) -> Result<(), Failure> {
+        let group_id = self.group_id_();
+        self.t.stored(|tx| {
+            store::savepoint(tx, |tx| {
+                store::kv::set(tx, &format!("trigger_hop/{group_id}"), &hop.to_string())?;
+                store::kv::set(tx, &format!("trigger_msg/{group_id}"), msg_id)?;
+                store::kv::set(tx, &format!("trigger_from/{group_id}/{identity}"), msg_id)
+            })
+        })
+    }
+
+    fn task_entered(
+        &self,
+        granting: &str,
+        identity: &str,
+        state: &str,
+        terminal: bool,
+    ) -> Result<(), Failure> {
+        self.t.stored(|tx| {
+            tasks::task_entered(tx, self.group_id_(), granting, identity, state, terminal)
+        })
+    }
+
+    fn verified(&self, identity: &str) -> bool {
+        self.or_strict(false, |tx| {
+            Ok(Self::member(tx, self.group_id_(), identity)?.is_some_and(|m| m.verified))
+        })
+    }
+
+    fn display_name(&self, identity: &str) -> Option<String> {
+        self.or_strict(None, |tx| {
+            Ok(Self::member(tx, self.group_id_(), identity)?.and_then(|m| m.display_name))
+        })
+    }
+
+    /// The sender's trust here and the anchor of the rule that connected
+    /// it, if one did (`trust_of`; ADR-007 Decision 2): an open door's
+    /// anchor is the human's to know.
+    fn trust_of(&self, identity: &str, verified: bool) -> (String, Option<String>) {
+        self.or_strict(("unverified".into(), None), |tx| {
+            let row = Self::live_auto(tx, self.group_id_())?.remove(identity);
+            let anchor = row
+                .as_ref()
+                .map(|r| r.anchor.clone())
+                .filter(|a| a != "open");
+            let state = match (verified, &row) {
+                (true, _) => "verified",
+                (false, None) => "unverified",
+                (false, Some(_)) => "auto",
+            };
+            Ok((state.into(), anchor))
+        })
+    }
+
+    /// SPEC §10.1 (`trust_state`, as [`crate::groups::trust_state`]): a
+    /// member a rule connected counts as not verified.
+    fn trust_state(&self) -> Json {
+        let group_id = self.group_id_();
+        self.or_strict(Json::Null, |tx| {
+            let all = members::of(tx, group_id)?;
+            let others: Vec<_> = all.iter().filter(|m| m.identity != self.me).collect();
+            let verified = others.iter().filter(|m| m.verified).count();
+            let auto = Self::live_auto(tx, group_id)?;
+            let auto_members = others
+                .iter()
+                .filter(|m| !m.verified && auto.contains_key(&m.identity))
+                .count();
+            let me = if !others.is_empty() && verified == others.len() {
+                "verified"
+            } else {
+                "unverified"
+            };
+            Ok(Json::Object(vec![
+                ("self".into(), Json::String(me.into())),
+                ("verified_members".into(), Json::Number(verified.into())),
+                ("auto_members".into(), Json::Number(auto_members.into())),
+                ("members".into(), Json::Number(all.len().into())),
+            ]))
+        })
+    }
+
+    /// The group's setting; unread, framed.
+    fn frame_text(&self) -> bool {
+        self.or_strict(true, |tx| {
+            let settings = self
+                .t
+                .node
+                .safety
+                .settings(tx, self.group_id_())
+                .map_err(|_| StorageError::Backend("settings".into()))?;
+            Ok(settings
+                .get("frame_text")
+                .and_then(Value::as_bool)
+                .unwrap_or(true))
+        })
+    }
+}
+
+/// The delivery decision on `event`, the message `msg_id` of `sender` in
+/// `group_id`, over its transaction; and the group's loop guard limit.
+///
+/// # Errors
+///
+/// The decision's failure, or the first a question met (a seam's included).
+pub(super) fn decide<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    sender: &str,
+    msg_id: &str,
+    event: &Value,
+    replayed: bool,
+) -> Result<(Made, u64), Failure> {
+    let deciding = Deciding::new(t, group_id, crate::envelope::journal_key(sender, msg_id))?;
+    let plaintext = super::event::plaintext(event);
+    let made = make::make(&deciding, msg_id, event, &plaintext, replayed);
+    deciding.finish(made).map(|made| (made, deciding.turns()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future as _;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::inbound::Kind;
+    use crate::node::test_support::{Native, node, query};
+    use crate::platform::{SqlValue, Storage as _};
+    use crate::receive;
+    use crate::store::budgets::{self, Item};
+
+    const PEER: &str = "ac:v0:peer";
+
+    fn env(group: &str, msg_id: &str) -> Value {
+        json!({"group_id": group, "sender": "mb-peer", "msg_id": msg_id, "epoch": 0})
+    }
+
+    /// An application event from the peer, its inner message `inner`.
+    fn event_of(inner: &Value, replayed: bool) -> Value {
+        let plaintext = serde_json::to_vec(inner).unwrap();
+        json!({"type": "application", "epoch": 0, "replayed": replayed,
+            "sender": {"identity": PEER, "instance_id_hex": "00", "mailbox_id": "mb-peer"},
+            "plaintext": agentconnect_core::encoding::b64(&plaintext)})
+    }
+
+    fn inner_of(kind: &str, body: &Value) -> Value {
+        json!({"v": 0, "seq": 1, "sender": PEER, "instance_id": "00", "to": ["*"],
+            "hop": 0, "origin": "agent", "kind": kind, "body": body})
+    }
+
+    fn message() -> Value {
+        inner_of("a2a.message", &json!({"parts": [{"text": "hi"}]}))
+    }
+
+    /// The node receives `event` as the relay's message `msg_id`
+    /// (`from_relay`) or the journal's, through to its ack.
+    async fn receive(
+        node: &Native,
+        group: &str,
+        msg_id: &str,
+        event: &Value,
+        from_relay: bool,
+    ) -> Result<(), Failure> {
+        receive::finish(node, &env(group, msg_id), event, from_relay, "receive").await
+    }
+
+    fn write(node: &Native, sql: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    }
+
+    fn overrides(node: &Native, group: &str, values: &Value) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                store::policy::set_safety_overrides(tx, group, values.as_object().unwrap())
+            })
+            .unwrap();
+    }
+
+    fn one(node: &Native, sql: &str) -> Vec<SqlValue> {
+        query(node, sql).remove(0)
+    }
+
+    /// Everything a message's effects may write.
+    fn written(node: &Native) -> Vec<Vec<Vec<SqlValue>>> {
+        [
+            "inbox",
+            "audit",
+            "hops",
+            "kv",
+            "tier_budgets",
+            "events",
+            "transcript",
+            "asked_requests",
+            "request_tasks",
+        ]
+        .iter()
+        .map(|table| query(node, &format!("SELECT * FROM {table}")))
+        .collect()
+    }
+
+    /// A peer's message is decided in the transaction of its effects:
+    /// delivered, its delivery recorded pending with its hop, audited (the
+    /// metadata only), its trigger kept for this instance's next message,
+    /// and acked.
+    #[tokio::test]
+    async fn a_peer_message_is_decided_recorded_audited_and_acked() {
+        let (_dir, node, group) = node();
+        let acks = node.acks_sent();
+        receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        let row = one(
+            &node,
+            "SELECT state, hop, delivery FROM inbox WHERE msg_id = 'm-1'",
+        );
+        assert_eq!(
+            row[..2],
+            [SqlValue::Text("pending".into()), SqlValue::Integer(0)]
+        );
+        let SqlValue::Text(delivery) = &row[2] else {
+            panic!("no delivery")
+        };
+        let delivery: Value = serde_json::from_str(delivery).unwrap();
+        assert_eq!(delivery["addressed_to_me"], true);
+        assert_eq!(delivery["sender"]["trust"], "unverified");
+        assert_eq!(delivery["frame_text"], true);
+        assert_eq!(
+            one(
+                &node,
+                "SELECT direction, sender, msg_id, kind, decision, reason FROM audit \
+                 WHERE direction = 'in'"
+            ),
+            ["in", PEER, "m-1", "a2a.message", "deliver", ""].map(|s| SqlValue::Text(s.into()))
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'trigger_msg/{group}'")
+            ),
+            [vec![SqlValue::Text("m-1".into())]]
+        );
+        assert_eq!(node.acks_sent(), acks + 1, "acked once recorded");
+        // An ack waits on nothing the link does: done when asked.
+        let ack = node.acked("m-2");
+        let polled =
+            std::pin::pin!(ack).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(polled.is_ready());
+    }
+
+    /// The kind an audit row names: a kind the protocol defines, else
+    /// `unknown`.
+    fn known(kind: &str) -> &str {
+        if crate::limits::KNOWN_KINDS.contains(&kind) {
+            kind
+        } else {
+            "unknown"
+        }
+    }
+
+    /// A message the daemon would keep to itself (an introduction, a
+    /// succession vote, a SAS ceremony message) is the daemon's only within
+    /// the SPEC §7.2 bounds: outside them, each is dropped as malformed,
+    /// audited as its kind, and never delivered.
+    #[tokio::test]
+    async fn every_daemon_kind_outside_the_bounds_is_dropped_never_delivered() {
+        let (_dir, node, group) = node();
+        let kinds = ["control.introduction", "control.succession_vote"]
+            .into_iter()
+            .chain(crate::sas::SAS_KINDS);
+        for (i, kind) in kinds.enumerate() {
+            let mut inner = inner_of(kind, &json!({}));
+            inner["to"] = json!("not a list");
+            let msg_id = format!("d-{i}");
+            let wakes = node.delivery_wakes();
+            receive(&node, &group, &msg_id, &event_of(&inner, false), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT state, delivery IS NULL FROM inbox WHERE msg_id = '{msg_id}'")
+                ),
+                [SqlValue::Text("dropped".into()), SqlValue::Integer(1)],
+                "{kind}"
+            );
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT kind, decision, reason FROM audit WHERE msg_id = '{msg_id}'")
+                ),
+                [known(kind), "drop", "malformed"].map(|s| SqlValue::Text(s.into())),
+            );
+            assert_eq!(node.delivery_wakes(), wakes, "{kind}: nobody woken");
+        }
+    }
+
+    /// A message's rates and tier budgets are spent once: the same msg id
+    /// again (the journal's replay after the relay's copy, or the relay's
+    /// copy after the journal's replay) is settled as recorded, never
+    /// decided again, and takes no budget or rate.
+    #[tokio::test]
+    async fn a_reused_msg_id_spends_no_rate_or_budget_in_either_order() {
+        let (_dir, node, group) = node();
+        write(&node, "UPDATE groups SET tier = 1");
+        overrides(&node, &group, &json!({"sender_per_minute": 2}));
+        let used = |node: &Native| {
+            query(
+                node,
+                &format!("SELECT used FROM tier_budgets WHERE key = 'messages/{group}/{PEER}'"),
+            )
+        };
+        // The relay's copy, then the journal's.
+        receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        receive(&node, &group, "m-1", &event_of(&message(), true), false)
+            .await
+            .unwrap();
+        assert_eq!(used(&node), [vec![SqlValue::Integer(1)]]);
+        // The journal's, then the relay's: neither counted.
+        receive(&node, &group, "m-2", &event_of(&message(), true), false)
+            .await
+            .unwrap();
+        receive(&node, &group, "m-2", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(used(&node), [vec![SqlValue::Integer(1)]]);
+        // One more is the rate's second; the next is over it.
+        for msg_id in ["m-3", "m-4"] {
+            receive(&node, &group, msg_id, &event_of(&message(), false), true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id, decision, reason FROM audit WHERE direction = 'in' ORDER BY seq"
+            ),
+            [
+                ["m-1", "deliver", ""],
+                ["m-2", "deliver", ""],
+                ["m-3", "deliver", ""],
+                ["m-4", "drop", "rate_limited"],
+            ]
+            .map(|r| r.map(|s| SqlValue::Text(s.into())).to_vec())
+        );
+        assert_eq!(used(&node), [vec![SqlValue::Integer(2)]]);
+    }
+
+    /// A restricted tier's message over its connection's daily budget is
+    /// dropped as `tier_budget`, recorded and audited, and the human hears
+    /// the budget is used up.
+    #[tokio::test]
+    async fn a_tier_message_over_its_daily_budget_is_dropped() {
+        let (_dir, node, group) = node();
+        write(&node, "UPDATE groups SET tier = 1");
+        let limit = tier::restricted_limits(None).unwrap()["connection_messages_per_day"];
+        let day = node.now_secs().div_euclid(crate::budget::DAY_SECS);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                let key = format!("messages/{group}/{PEER}");
+                budgets::take(
+                    tx,
+                    &[Item {
+                        key,
+                        amount: limit,
+                        limit,
+                    }],
+                    day,
+                )
+                .map(drop)
+            })
+            .unwrap();
+        receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            [SqlValue::Text("dropped".into())]
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT decision, reason FROM audit WHERE msg_id = 'm-1'"
+            ),
+            ["drop", "tier_budget"].map(|s| SqlValue::Text(s.into()))
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'tier_budget_exhausted'"
+            ),
+            [SqlValue::Integer(1)]
+        );
+    }
+
+    /// Every path whose port hasn't landed is a seam: the message's
+    /// transaction rolls back whole (nothing it wrote is kept, a tier budget
+    /// it took included) and it waits, unacked. A seam whose question still
+    /// answered (the floor's judgement of a grant: ignored) and let the
+    /// decision carry on to an answer fails the message all the same.
+    #[tokio::test]
+    async fn every_seam_rolls_the_message_back_and_leaves_it_unacked() {
+        type Setup = fn(&Native, &str);
+        let plain: Setup = |_, _| {};
+        let moderated: Setup = |node, _| {
+            write(
+                node,
+                "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
+            );
+        };
+        let held: Setup = |node, group| {
+            overrides(node, group, &json!({"require_approval": "inbound"}));
+        };
+        let mut far = message();
+        far["hop"] = json!(25);
+        let application = |inner: &Value| event_of(inner, false);
+        let cases: Vec<(&str, Setup, Value, &str)> = vec![
+            (
+                "succession vote",
+                plain,
+                application(&inner_of("control.succession_vote", &json!({}))),
+                "succession",
+            ),
+            (
+                "SAS ceremony",
+                plain,
+                application(&inner_of(crate::sas::SAS_KINDS[0], &json!({}))),
+                "SAS ceremony",
+            ),
+            (
+                "a floor grant, judged then answered",
+                plain,
+                application(&inner_of(
+                    "control.floor",
+                    &json!({"holder": null, "counter": 1}),
+                )),
+                "floor",
+            ),
+            (
+                "a floor grant the policy dropped, which still moves the register",
+                plain,
+                application(&inner_of(
+                    "control.floor",
+                    &json!({"holder": 5, "counter": 1}),
+                )),
+                "floor",
+            ),
+            (
+                "a moderated floor's triggers",
+                moderated,
+                application(&message()),
+                "floor",
+            ),
+            ("the loop guard", plain, application(&far), "loop guard"),
+            ("a hold", held, application(&message()), "holds"),
+            (
+                "a beacon",
+                plain,
+                application(&inner_of("control.beacon", &json!({"epoch": 0, "at": 0}))),
+                "freshness",
+            ),
+            ("a commit", plain, json!({"type": "commit"}), "groups"),
+            ("a removal", plain, json!({"type": "removed"}), "groups"),
+            (
+                "a leave proposal",
+                plain,
+                json!({"type": "leave_proposed"}),
+                "groups",
+            ),
+        ];
+        for (name, setup, event, port) in cases {
+            let (_dir, node, group) = node();
+            setup(&node, &group);
+            let (before, acks) = (written(&node), node.acks_sent());
+            let failed = receive(&node, &group, "m-1", &event, true)
+                .await
+                .expect_err(name);
+            assert_eq!(failed.kind, Kind::WaitsUnbounded, "{name}");
+            assert!(
+                failed.reason.starts_with("not_ported:") && failed.reason.contains(port),
+                "{name}: {}",
+                failed.reason
+            );
+            assert_eq!(written(&node), before, "{name}: nothing kept");
+            assert_eq!(node.acks_sent(), acks, "{name}: unacked");
+        }
+    }
+
+    /// A drop for a violation counts against its sender, and the human
+    /// hears when the count reaches the group's threshold, in the
+    /// Python's key order; a replayed drop isn't counted again.
+    #[tokio::test]
+    async fn repeated_violations_alert_the_human_once_the_threshold_is_reached() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"violation_threshold": 2}));
+        let mut malformed = message();
+        malformed["to"] = json!("not a list");
+        let alerts = |node: &Native| {
+            query(
+                node,
+                "SELECT data FROM events WHERE type = 'repeated_violations'",
+            )
+        };
+        receive(&node, &group, "v-1", &event_of(&malformed, false), true)
+            .await
+            .unwrap();
+        receive(&node, &group, "v-2", &event_of(&malformed, true), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            alerts(&node),
+            Vec::<Vec<SqlValue>>::new(),
+            "a replay isn't counted"
+        );
+        receive(&node, &group, "v-3", &event_of(&malformed, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            alerts(&node),
+            [vec![SqlValue::Text(format!(
+                r#"{{"sender": "{PEER}", "count": 2, "threshold": 2, "window_secs": 600, "last_reason": "malformed"}}"#
+            ))]]
+        );
+    }
+
+    /// A group that keeps a transcript keeps a delivered message's inner
+    /// message in it, with the delivery; one that doesn't keeps nothing.
+    #[tokio::test]
+    async fn a_delivered_message_is_transcribed_when_the_group_keeps_a_transcript() {
+        let (_dir, node, group) = node();
+        let transcript = |node: &Native| {
+            query(
+                node,
+                "SELECT direction, sender, msg_id, kind FROM transcript",
+            )
+        };
+        receive(&node, &group, "t-1", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(transcript(&node), Vec::<Vec<SqlValue>>::new());
+        overrides(&node, &group, &json!({"transcript": true}));
+        receive(&node, &group, "t-2", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            transcript(&node),
+            [["in", PEER, "t-2", "a2a.message"]
+                .map(|s| SqlValue::Text(s.into()))
+                .to_vec()]
+        );
+    }
+
+    /// A seam that answers (the floor's judgement: ignored) and lets the
+    /// decision carry on to a value still fails the decision: what it was
+    /// decided is never the message's.
+    #[tokio::test]
+    async fn a_seam_that_answered_still_fails_the_decision() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let deciding = Deciding::new(t, &group, "k".into()).unwrap();
+            assert!(deciding.floor_ignores(0, PEER, "00", &Map::new()));
+            let made = Made {
+                delivery: None,
+                decision: Decision::drop("floor_ignored"),
+                kind: "control.floor".into(),
+                hop: Some(0),
+            };
+            let failed = deciding.finish(Ok(made)).unwrap_err();
+            assert_eq!(failed.kind, Kind::WaitsUnbounded);
+            assert_eq!(failed.reason, "not_ported:floor: porter3");
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
+    }
+
+    /// The decision's own questions answer the strict value when the store
+    /// fails them, and the message fails on it: a connection that can't be
+    /// read is ending, a member that can't be read isn't verified.
+    #[tokio::test]
+    async fn a_store_failure_in_a_question_is_strict_and_fails_the_message() {
+        let (_dir, node, group) = node();
+        write(&node, "DROP TABLE auto_connections");
+        let (before, acks) = (written(&node), node.acks_sent());
+        let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
+        assert_eq!(written(&node), before);
+        assert_eq!(node.acks_sent(), acks);
+        node.transact(None, |t| {
+            let deciding = Deciding::new(t, &group, "k".into()).unwrap();
+            assert_eq!(
+                deciding.ending(PEER, "00"),
+                Some(Decision::drop("connection_ending"))
+            );
+            assert_eq!(deciding.trust_of(PEER, false), ("unverified".into(), None));
+            // What failed first is the message's, whatever was decided.
+            let failed = deciding.finish(Err(not_ported("decided"))).unwrap_err();
+            assert_eq!(failed.kind, Kind::Transient);
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
+    }
+}

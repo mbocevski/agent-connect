@@ -650,6 +650,31 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         }
     }
 
+    /// Queue `frame` for the connection to write, and don't wait for it
+    /// (acks): it returns at once, whatever the connection is doing, so a
+    /// caller that drains the link's frames is never held up by it. Written
+    /// in order with the other frames, unless the connection goes down
+    /// first: then it is dropped, as a frame sent on a link that is down.
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::NotConnected`] if the link is down.
+    pub fn post(&self, frame: &Value) -> Result<(), RelayError> {
+        let outbound = self
+            .link()
+            .outbound
+            .clone()
+            .ok_or_else(|| RelayError::NotConnected("relay link is down".into()))?;
+        // Nobody waits to hear it was written.
+        let (written, _) = oneshot::channel();
+        outbound
+            .send(Outbound {
+                frame: frame.to_string(),
+                written,
+            })
+            .map_err(|_| RelayError::NotConnected("relay link is down".into()))
+    }
+
     async fn write(&self, frame: &Value) -> Result<(), RelayError> {
         let outbound = self
             .link()
