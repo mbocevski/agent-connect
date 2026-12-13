@@ -68,10 +68,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Whether the group is stale for this instance now (SPEC 9.5,
     /// `Freshness.is_stale`), read in a transaction of its own: what the
-    /// human's introduce route asks before sending. A group this instance
-    /// doesn't hold has no freshness: not stale (the route refuses it as
-    /// unknown). Fails closed: a store that fails, or can't be read, or a
-    /// stopped node, is stale.
+    /// human's introduce route asks before sending. Fails closed: a group
+    /// this instance doesn't hold, a store that fails or can't be read, and a
+    /// stopped node are stale. So a route checks that the group is known
+    /// before it asks, and refuses an unknown one as unknown.
     #[must_use]
     pub fn is_stale(&self, group_id: &str) -> bool {
         let Some(databases) = self.databases() else {
@@ -88,18 +88,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub fn is_stale_in(&self, tx: &dyn Tx, group_id: &str) -> bool {
         let view = self.fresh_view(tx);
         match view.group(group_id) {
-            Ok(None) => false,
+            Ok(None) | Err(_) => true,
             Ok(Some(group)) => freshness::is_stale(&view, &group).unwrap_or(true),
-            Err(_) => true,
         }
     }
 
     /// Whether the outbox holds `row` of `group` back while the group is
     /// stale (`Freshness.holds`), in the caller's transaction `tx`. Fails
-    /// closed: an answer the store can't give holds it.
+    /// closed: a group this instance doesn't hold (gone since `group` was
+    /// read), or an answer the store can't give, holds it.
     #[must_use]
     pub fn holds_in(&self, tx: &dyn Tx, row: &OutboxRow, group: &GroupRow) -> bool {
-        freshness::holds(&self.fresh_view(tx), row, group).unwrap_or(true)
+        let view = self.fresh_view(tx);
+        if !matches!(view.group(&group.group_id), Ok(Some(_))) {
+            return true;
+        }
+        freshness::holds(&view, row, group).unwrap_or(true)
     }
 }
 
@@ -237,13 +241,11 @@ mod tests {
             .unwrap()
     }
 
-    /// Without `freshness`, or for a group this instance doesn't hold:
-    /// not stale, and nothing held.
+    /// Without `freshness`: not stale, and nothing held.
     #[tokio::test]
     async fn a_group_without_freshness_is_not_stale() {
         let (_dir, node, group) = node();
         assert!(!node.is_stale(&group));
-        assert!(!node.is_stale("no such group"));
         assert!(!holds(&node, &group));
     }
 
@@ -283,5 +285,30 @@ mod tests {
         assert!(holds(&node, &group));
         node.stop().await;
         assert!(node.is_stale(&group), "a stopped node");
+    }
+
+    /// A group this instance doesn't hold is stale, and held: unknown, or
+    /// gone since its row was read.
+    #[tokio::test]
+    async fn a_group_this_instance_doesnt_hold_is_stale_and_held() {
+        let (_dir, node, group) = node();
+        assert!(node.is_stale("no such group"));
+        let row = group_row(&node, &group);
+        execute(
+            &node,
+            "DELETE FROM groups WHERE group_id = ?",
+            &[text(&group)],
+        );
+        let store = node.databases().unwrap();
+        let held = store
+            .store()
+            .transaction(|tx| {
+                Ok((
+                    node.is_stale_in(&*tx, &group),
+                    node.holds_in(&*tx, &app_row(&group), &row),
+                ))
+            })
+            .unwrap();
+        assert_eq!(held, (true, true));
     }
 }
