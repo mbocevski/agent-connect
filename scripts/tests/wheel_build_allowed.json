@@ -1604,6 +1604,7 @@
   "rm -rf \"$workdir\"",
   "}",
   "trap cleanup EXIT",
+  "\"$(dirname \"$0\")/check-image-base.sh\" \"$component\" \"$image\" \"$platform\"",
   "copy_id=$(docker create \"${platform_args[@]}\" \"$image\" \"$binary\")",
   "docker cp \"$copy_id:$binary\" \"$workdir/binary\"",
   "docker rm \"$copy_id\" >/dev/null",
