@@ -375,7 +375,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A build takes 2 to 5 minutes and the scan under a minute; a hung step
+      # A build takes 2 to 7 minutes and the scan under a minute; a hung step
       # used to run to the job's limit and lose its log. Step limits fail it
       # in minutes, with the log.
       - run: docker buildx build --load --platform linux/${{ matrix.arch }} -t ac-${{ matrix.component }}:ci -f ${{ matrix.component }}/Dockerfile .
