@@ -180,6 +180,25 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
     }
 
 
+def test_a_note_about_when_a_port_merges_is_a_problem(tmp_path: Path) -> None:
+    """A note says what a test must show, never that a port isn't merged
+    yet: that goes stale the day it merges, so the port's own issue tracks
+    it."""
+    _tree(tmp_path)
+    rust, harness = cm.rust_tests(tmp_path), cm.harness_tests(tmp_path)
+    entries = {
+        "test_k.py::test_gap": {
+            "status": "gap",
+            "note": "pinned by the knocker port (not merged yet): flip it when it merges",
+        },
+        "test_k.py::test_fine": {"status": "gap", "note": "a lapse must be told once"},
+    }
+    assert cm.problems(entries, dict.fromkeys(entries, ""), rust, harness, tmp_path) == [
+        "test_k.py::test_gap: the note says a port isn't merged; say what a test must "
+        "show and track the port in its issue",
+    ]
+
+
 def test_a_vector_case_resolves_by_its_name_only(tmp_path: Path) -> None:
     """A case named with any character resolves; the same text elsewhere in
     the file, not a case's name, doesn't."""

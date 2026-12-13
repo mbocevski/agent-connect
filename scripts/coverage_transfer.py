@@ -266,6 +266,13 @@ def problems(
             out.append(f"{test}: covered by nothing")
         elif status in NOTED and not note.strip():
             out.append(f"{test}: {status} without a note")
+        if "not merged" in note:
+            # A port's merge goes stale in the note the day it lands: the
+            # port's own issue tracks it.
+            out.append(
+                f"{test}: the note says a port isn't merged; say what a test must show "
+                "and track the port in its issue"
+            )
         out += [
             f"{test}: {ref} isn't a Rust test, a harness scenario or a testdata case"
             for ref in refs
