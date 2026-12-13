@@ -1,31 +1,60 @@
-"""The aws-lc licence text we ship is the one of the aws-lc-sys we build."""
+"""The aws-lc licence text we ship is the one of the aws-lc-sys we build.
 
-import json
-import subprocess
+A published crate never changes, so the text is tied to the crate's version:
+the version is recorded beside the text, and a lock file that moves to
+another aws-lc-sys fails here until the text is copied again and the version
+recorded. Nothing here runs cargo: it takes a lock on the package cache that
+other builds hold for minutes, which timed this test out in a busy run.
+"""
+
+import os
+import re
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHIPPED = ROOT / "third-party-licences" / "aws-lc-LICENSE"
+NOTICES = ROOT / "third-party-licences"
+SHIPPED = NOTICES / "aws-lc-LICENSE"
+RECORDED = NOTICES / "aws-lc-sys-version"
 # maturin takes no `..` in its file patterns, so the wheel has its own copy.
 WHEEL_COPY = ROOT / "core-py" / "third-party-licences" / "aws-lc-LICENSE"
+LOCKS = ["Cargo.lock", "core/fuzz/Cargo.lock", "directory/fuzz/Cargo.lock", "relay/fuzz/Cargo.lock"]
 
 
-def _crate_licence() -> Path:
-    meta = json.loads(
-        subprocess.check_output(
-            ["cargo", "metadata", "--format-version=1", "--locked", "--offline"],
-            cwd=ROOT,
-        )
+def _locked_versions() -> dict[str, str]:
+    found: dict[str, str] = {}
+    for name in LOCKS:
+        lock = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
+        for pkg in lock.get("package", []):
+            if pkg["name"] == "aws-lc-sys":
+                found[name] = pkg["version"]
+    return found
+
+
+def test_every_lock_file_builds_the_aws_lc_sys_whose_licence_we_ship() -> None:
+    recorded = RECORDED.read_text(encoding="utf-8").strip()
+    versions = _locked_versions()
+    assert versions, "no lock file has aws-lc-sys"
+    assert set(versions.values()) == {recorded}, (
+        f"{versions}: copy the new aws-lc-sys's aws-lc/LICENSE to "
+        "third-party-licences/aws-lc-LICENSE and core-py/third-party-licences/, "
+        "and record its version in third-party-licences/aws-lc-sys-version"
     )
-    (pkg,) = (p for p in meta["packages"] if p["name"] == "aws-lc-sys")
-    return Path(pkg["manifest_path"]).parent / "aws-lc" / "LICENSE"
 
 
-def test_the_shipped_aws_lc_licence_is_the_crates() -> None:
-    """A new aws-lc-sys whose licence text changed needs the file updated."""
-    assert SHIPPED.read_text(encoding="utf-8") == _crate_licence().read_text(encoding="utf-8"), (
-        "copy aws-lc-sys's aws-lc/LICENSE to third-party-licences/aws-lc-LICENSE"
-    )
+def test_the_wheel_ships_the_same_text() -> None:
+    assert WHEEL_COPY.read_text(encoding="utf-8") == SHIPPED.read_text(encoding="utf-8")
+
+
+def test_the_shipped_text_is_the_crates_when_the_crate_is_downloaded() -> None:
+    """Read from the registry cache when it is there (no cargo): the copy is
+    the crate's own file."""
+    version = RECORDED.read_text(encoding="utf-8").strip()
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    crates = sorted(home.glob(f"registry/src/*/aws-lc-sys-{re.escape(version)}/aws-lc/LICENSE"))
+    if not crates:
+        return
+    assert SHIPPED.read_text(encoding="utf-8") == crates[0].read_text(encoding="utf-8")
 
 
 def test_every_place_that_ships_a_binary_ships_the_licence() -> None:

@@ -160,3 +160,14 @@ pytest_plugins = [
     "pytester",
     *([] if os.environ.get("AC_TESTS_WITHOUT_HARNESS") == "1" else ["agentconnect_harness.plugin"]),
 ]
+
+
+@pytest.fixture(autouse=True)
+def no_fsync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Writing a private file (a token, a key, a certificate) syncs it to
+    disk, and on a disk that other processes are writing to one sync took
+    over 30 s, past a test's limit: a test of a webhook delivery timed out in
+    the sync of its secret file. No test here can see whether a sync
+    happened, so none runs it; a test of the sync patches ``os.fsync``
+    itself. Processes the tests start are not affected."""
+    monkeypatch.setattr(os, "fsync", lambda _fd: None)
