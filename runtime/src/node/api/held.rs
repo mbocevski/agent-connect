@@ -1,0 +1,365 @@
+//! The human's routes for held messages (SPEC §10.2), as `ApiServer` serves
+//! them from the engine's `held_messages`, `held_message`,
+//! `approve_message` and `reject_message`: the human's only. Each first
+//! drops what is past its window (`expire_held`), as the Python's routes
+//! do, so nothing expired is shown or decided.
+//!
+//! A decision runs in one node transaction over the held messages' host
+//! (the node's one route helper): what it writes (the held row, the inbox row released
+//! or dropped, the task's decision, the audit row, the events) commits
+//! together, and the delivery workers and the held-items timer are woken
+//! only once it has. A refusal or a seam rolls it back.
+
+use crate::errors::ApiError;
+use crate::held::{self, RouteError};
+use crate::platform::{StorageError, Timer, Transport};
+use crate::pyjson::Json;
+use crate::tokens::Human;
+
+use super::super::Node;
+use super::super::holds::NodeHolds;
+use super::{Stop, internal};
+
+/// A held route's stop as a route's: a refusal for the human, or a failure
+/// by its reason (the reason, never an error's text, stays in the log).
+fn stopped(e: RouteError) -> Stop {
+    match e {
+        RouteError::Refused(refusal) => Stop::Refused(refusal),
+        RouteError::Failed(failure) => Stop::Storage(StorageError::Backend(failure.reason)),
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Run `held_route` over the held messages' host ([`Node::route`]),
+    /// after dropping what is past its window.
+    fn held_route<R>(
+        &self,
+        held_route: impl FnOnce(&NodeHolds<'_, '_, T, M>) -> Result<R, RouteError>,
+    ) -> Result<R, ApiError> {
+        self.expire_held()
+            .map_err(|failure| internal(&failure.reason))?;
+        self.route(|t| {
+            let host = NodeHolds::new(t);
+            let answer = held_route(&host).map_err(stopped);
+            (answer, host.seam())
+        })
+    }
+
+    /// The held messages, metadata only, for `GET /v0/approvals`'s
+    /// `messages`; with `direction` (`in` or `out`), those only
+    /// (`held_messages`).
+    ///
+    /// # Errors
+    ///
+    /// `500 internal`.
+    pub fn held_messages(
+        &self,
+        human: &Human<'_>,
+        direction: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.held_route(|h| held::held_messages(h, human, direction))
+            .map(Json::Array)
+    }
+
+    /// `GET /v0/approvals/messages/{hid}` (`held_message`): one held
+    /// message with its content, a peer's marked untrusted.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found`, `409 expired`, or `500 internal`.
+    pub fn held_message(&self, human: &Human<'_>, hold_id: &str) -> Result<Json, ApiError> {
+        self.held_route(|h| held::held_message(h, human, hold_id))
+    }
+
+    /// `POST /v0/approvals/messages/{hid}/approve` (`approve_message`): an
+    /// inbound message goes to the adapters, triggering the agent if it
+    /// would have when it arrived; a task's first update approves the task
+    /// and releases the updates held behind it.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found`, `409 expired` or `already_decided`, `501
+    /// not_ported` for an approved send until the send path's outbox is on
+    /// the node, or `500 internal`.
+    pub fn approve_message(&self, human: &Human<'_>, hold_id: &str) -> Result<Json, ApiError> {
+        self.held_route(|h| held::approve_message(h, human, hold_id))
+            .map(|approved| approved.answer)
+    }
+
+    /// `POST /v0/approvals/messages/{hid}/reject` (`reject_message`): the
+    /// held message is dropped, and the peer isn't told; a rejected send
+    /// raises `send_failed`.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found`, `409 expired` or `already_decided`, or `500
+    /// internal`.
+    pub fn reject_message(&self, human: &Human<'_>, hold_id: &str) -> Result<Json, ApiError> {
+        self.held_route(|h| held::reject_message(h, human, hold_id))
+            .map(|rejected| rejected.answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::node::holds::hold_inbound;
+    use crate::node::test_support::{Native, node_on, query};
+    use crate::platform::{FakeClock, SqlValue, Storage as _, TokioTimer};
+    use crate::store::{held as table, inbox, policy};
+    use crate::tokens::HumanDigest;
+
+    const TOKEN: &str = "human token";
+
+    fn fixture() -> (tempfile::TempDir, Native, String, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (dir, node, group) = node_on(Arc::clone(&clock), Arc::new(TokioTimer));
+        let overrides = json!({"transcript": true});
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                policy::set_safety_overrides(tx, &group, overrides.as_object().unwrap())
+            })
+            .unwrap();
+        (dir, node, group, clock)
+    }
+
+    /// Hold `msg_id` from the peer, addressed to this instance, as a
+    /// received message is: its inbox row recorded held, then the hold.
+    fn hold(node: &Native, group: &str, msg_id: &str) -> String {
+        hold_addressed(node, group, msg_id, true)
+    }
+
+    /// [`hold`], `addressed` to this instance or not.
+    fn hold_addressed(node: &Native, group: &str, msg_id: &str, addressed: bool) -> String {
+        let delivery = Json::from(&json!({
+            "msg_id": msg_id,
+            "hop": 2,
+            "addressed_to_me": addressed,
+            "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000aa"},
+            "inner": {"kind": "a2a.message", "to": ["me"], "body": {"parts": [{"text": "hi"}]}},
+        }));
+        node.transact(None, |t| {
+            let now = t.now_secs();
+            t.stored(|tx| {
+                inbox::record(
+                    tx,
+                    "mb-peer",
+                    msg_id,
+                    Some(group),
+                    "held",
+                    now,
+                    Some(&delivery),
+                    None,
+                )
+            })?;
+            hold_inbound(t, group, ("mb-peer", msg_id), &delivery, 10)
+        })
+        .unwrap();
+        crate::held::hold_id(group, "in", msg_id)
+    }
+
+    fn one(node: &Native, sql: &str) -> SqlValue {
+        query(node, sql).remove(0).remove(0)
+    }
+
+    /// The human lists a held message without its content, reads it whole
+    /// (a peer's, untrusted), and approves it: it goes back to the
+    /// adapters' queue, sets this instance's trigger as it would have when
+    /// it arrived, enters the transcript, and the delivery workers are
+    /// woken once it commits. Deciding it again is refused.
+    #[tokio::test]
+    async fn the_human_reads_and_approves_a_held_message() {
+        let (_dir, node, group, _) = fixture();
+        let hid = hold(&node, &group, "m-1");
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let listed = Value::from(&node.held_messages(&human, Some("in")).unwrap());
+        assert_eq!(listed[0]["hold_id"], hid);
+        assert!(listed[0].get("body").is_none(), "{listed}");
+        assert_eq!(
+            node.held_messages(&human, Some("out")).unwrap(),
+            Json::Array(Vec::new())
+        );
+        let read = Value::from(&node.held_message(&human, &hid).unwrap());
+        assert_eq!(
+            (&read["untrusted"], &read["to"]),
+            (&json!(true), &json!(["me"]))
+        );
+        assert_eq!(read["body"], json!({"parts": [{"text": "hi"}]}));
+        let wakes = node.delivery_wakes();
+        let approved = Value::from(&node.approve_message(&human, &hid).unwrap());
+        assert_eq!(
+            approved,
+            json!({"hold_id": hid, "group_id": group, "status": "approved"})
+        );
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("pending".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'trigger_from/{group}/ac:v0:peer'")
+            ),
+            SqlValue::Text("m-1".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'trigger_hop/{group}'")
+            ),
+            SqlValue::Text("2".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM transcript WHERE msg_id = 'm-1' AND direction = 'in'"
+            ),
+            SqlValue::Integer(1)
+        );
+        assert_eq!(node.delivery_wakes(), wakes + 1, "woken once it committed");
+        let again = node.approve_message(&human, &hid).unwrap_err();
+        assert_eq!(again.status, 404, "{again:?}");
+    }
+
+    /// A rejected message is dropped: the peer isn't told, its inbox row is
+    /// dropped, and nothing is delivered.
+    #[tokio::test]
+    async fn the_human_rejects_a_held_message() {
+        let (_dir, node, group, _) = fixture();
+        let hid = hold(&node, &group, "m-1");
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let wakes = node.delivery_wakes();
+        let rejected = Value::from(&node.reject_message(&human, &hid).unwrap());
+        assert_eq!(rejected["status"], "rejected");
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("dropped".into())
+        );
+        assert_eq!(
+            one(&node, "SELECT status FROM held"),
+            SqlValue::Text("rejected".into())
+        );
+        assert_eq!(node.delivery_wakes(), wakes, "nothing delivered");
+    }
+
+    /// Each route drops what is past its window first, so an expired
+    /// message is neither shown nor decided.
+    #[tokio::test]
+    async fn an_expired_message_is_gone_before_the_route_runs() {
+        let (_dir, node, group, clock) = fixture();
+        let hid = hold(&node, &group, "m-1");
+        clock.advance(Duration::from_hours(2));
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        assert_eq!(node.held_message(&human, &hid).unwrap_err().status, 404);
+        assert_eq!(
+            one(&node, "SELECT status FROM held"),
+            SqlValue::Text("expired".into())
+        );
+    }
+
+    /// An approved send needs the send path's outbox, which isn't on the
+    /// node yet: `501 not_ported`, and the approval rolls back, so the send
+    /// stays held. A store that fails answers `500 internal`.
+    #[tokio::test]
+    async fn an_unported_release_and_a_failing_store_are_answered() {
+        let (_dir, node, group, _) = fixture();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let payload = Json::from(&json!({"msg_id": "o-1", "inner": {"kind": "a2a.message"}}));
+        node.transact(None, |t| {
+            let now = t.now_secs();
+            let row = table::HeldRow {
+                hold_id: "h-out".into(),
+                group_id: group.clone(),
+                direction: "out".into(),
+                sender: node.me(),
+                instance: "00".into(),
+                msg_id: "o-1".into(),
+                kind: "a2a.message".into(),
+                size: 10,
+                task_id: None,
+                inbox_seq: None,
+                payload: Some(payload.clone()),
+                created_at: now,
+                expires_at: now + 3600,
+                status: "pending".into(),
+            };
+            t.stored(|tx| table::add_held(tx, &row))
+        })
+        .unwrap();
+        let unported = node.approve_message(&human, "h-out").unwrap_err();
+        assert_eq!(
+            (
+                unported.status,
+                unported.code.as_str(),
+                unported.message.as_str()
+            ),
+            (501, "not_ported", "send path")
+        );
+        assert_eq!(
+            one(&node, "SELECT status FROM held"),
+            SqlValue::Text("pending".into())
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE held", &[]).map(drop))
+            .unwrap();
+        let failed = node.held_messages(&human, None).unwrap_err();
+        assert_eq!((failed.status, failed.code.as_str()), (500, "internal"));
+    }
+
+    /// A released message that didn't address this instance sets no
+    /// trigger, and an inbox row no longer held (decided meanwhile) is left
+    /// as it is: the approval still records the human's decision.
+    #[tokio::test]
+    async fn a_release_triggers_only_what_addressed_this_instance() {
+        let (_dir, node, group, _) = fixture();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let quiet = hold_addressed(&node, &group, "m-1", false);
+        node.approve_message(&human, &quiet).unwrap();
+        assert_eq!(
+            one(&node, "SELECT COUNT(*) FROM kv WHERE key LIKE 'trigger_%'"),
+            SqlValue::Integer(0)
+        );
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("pending".into())
+        );
+        let gone = hold(&node, &group, "m-2");
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE inbox SET state = 'dropped' WHERE msg_id = 'm-2'",
+                    &[],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        node.approve_message(&human, &gone).unwrap();
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-2'"),
+            SqlValue::Text("dropped".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM transcript WHERE msg_id = 'm-2'"
+            ),
+            SqlValue::Integer(0)
+        );
+    }
+}

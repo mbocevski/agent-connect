@@ -11,9 +11,10 @@
 //! window ([`Node::expire_held`]), traffic or not, so a held message's
 //! plaintext doesn't outlive it.
 //!
-//! What isn't on the node yet is a seam: an approved message's release to
-//! the delivery workers and an approved send's queueing (the human's
-//! routes), which fail with their port.
+//! The human's routes ([`super::api::held`]) decide a held item in one of
+//! these transactions too: an approved message goes back to the adapters'
+//! queue. What isn't on the node yet is a seam: an approved send's
+//! queueing, the send path's outbox, which fails with its port.
 
 use std::future::ready;
 use std::sync::Arc;
@@ -32,19 +33,35 @@ use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{self, groups, inbox, tasks};
 
-/// An approved message's release to the delivery workers, and an approved
-/// send's queueing: the human's held routes.
-const RELEASE: &str = "holds";
+/// An approved send's queueing: the send path's outbox on the node.
+const SEND: &str = "send path";
 
 /// The held messages' host over one of the node's transactions.
 pub(super) struct NodeHolds<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
+    seam: std::cell::Cell<Option<&'static str>>,
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M> {
     /// Over `t`.
     pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
-        Self { t }
+        Self {
+            t,
+            seam: std::cell::Cell::new(None),
+        }
+    }
+
+    /// The port a seam hit, if one did: the first one.
+    pub(super) fn seam(&self) -> Option<&'static str> {
+        self.seam.get()
+    }
+
+    /// A seam: its port, recorded, and the failure that rolls back.
+    fn hit(&self, port: &'static str) -> Failure {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+        not_ported(port)
     }
 
     fn stored<R>(
@@ -214,14 +231,36 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             .and_then(|d| d.get("inner").cloned()))
     }
 
-    /// The release to the delivery workers: its port.
-    fn release_inbound(&self, _: &HeldRow) -> Result<(), Failure> {
-        Err(not_ported(RELEASE))
+    /// `_release_inbound`: the inbox row still held goes back to the
+    /// adapters' queue, sets this instance's trigger if it addressed it, as
+    /// it would have when it arrived, and goes into the transcript. A row
+    /// gone, decided, or without its message is left alone.
+    fn release_inbound(&self, item: &HeldRow) -> Result<(), Failure> {
+        let row = self.stored(|tx| inbox::get(tx, item.inbox_seq.unwrap_or(0)))?;
+        let Some((seq, delivery)) = row
+            .filter(|r| r.state == "held")
+            .and_then(|r| Some((r.seq, r.delivery?)))
+        else {
+            return Ok(());
+        };
+        self.stored(|tx| inbox::set_state(tx, seq, "pending"))?;
+        if delivery.get("addressed_to_me") == Some(&Json::Bool(true)) {
+            // The delivery's hop, as the decision wrote it: a whole number.
+            let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
+            super::decide::triggered(self.t, &item.group_id, hop, &item.msg_id, &item.sender)?;
+        }
+        let inner = delivery.get("inner").unwrap_or(&Json::Null);
+        super::apply::transcribe(
+            self.t,
+            &item.group_id,
+            ("in", &item.sender, &item.msg_id),
+            inner,
+        )
     }
 
-    /// The approved send's queueing: its port.
+    /// The approved send's queueing: the send path's port.
     fn enqueue_send(&self, _: &str, _: &Json) -> Result<(), Failure> {
-        Err(not_ported(RELEASE))
+        Err(self.hit(SEND))
     }
 
     fn approve_task(&self, group_id: &str, sender: &str, task_id: &str) -> Result<(), Failure> {
@@ -229,9 +268,12 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
         self.stored(|tx| tasks::set_task_state(tx, group_id, sender, task_id, "approved", now))
     }
 
-    /// The delivery workers' and the held-items timer's wake: the held
-    /// routes' port.
-    fn released(&self) {}
+    /// Once the approval commits: the delivery workers for what it
+    /// released, and the held-items timer.
+    fn released(&self) {
+        self.t.wake_delivery();
+        self.wake();
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -415,7 +457,7 @@ mod tests {
 
     /// The host's own answers over the fixture's group: the held rows, the
     /// inbox rows, the task decisions, the audit row and the event, all in
-    /// the transaction; the release and the queueing seams that fail.
+    /// the transaction; an approved send's queueing, a seam that fails.
     #[tokio::test]
     async fn the_host_answers_for_the_node() {
         let (_dir, node, group) = node();
@@ -478,13 +520,13 @@ mod tests {
             host.released();
             // Queued for after the commit: best effort, never waiting.
             host.checkpoint();
-            for seam in [
-                host.release_inbound(&row),
-                host.enqueue_send(&group, &Json::Null),
-            ] {
-                let failed = seam.unwrap_err();
-                assert_eq!(failed.kind, Kind::NotServed, "{failed:?}");
-            }
+            // Its inbox row was dropped above: nothing to release.
+            host.release_inbound(&row)?;
+            let failed = host.enqueue_send(&group, &Json::Null).unwrap_err();
+            assert_eq!(
+                (failed.kind, failed.reason.as_str()),
+                (Kind::NotServed, "not_ported:send path")
+            );
             Ok(())
         })
         .unwrap();

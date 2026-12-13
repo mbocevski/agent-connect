@@ -80,6 +80,62 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
     Box::pin(async move { value })
 }
 
+/// The full message, if `group_id` keeps a transcript
+/// (`SafetyPolicy.transcribe`), written with its trims in `t`'s
+/// transaction: `(direction, sender, msg_id)` and its `inner`. A received
+/// message as it is applied, and an approved held one once it is released.
+///
+/// # Errors
+///
+/// The store's failure.
+pub(super) fn transcribe<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    (direction, sender, msg_id): (&str, &str, &str),
+    inner: &Json,
+) -> Result<(), Failure> {
+    let settings = {
+        let tx = t.lend();
+        t.node
+            .safety
+            .settings(&**tx, group_id)
+            .map_err(|_| storage("settings"))?
+    };
+    if settings
+        .get("transcript")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Ok(());
+    }
+    let knob = |name: &str| {
+        settings
+            .get(name)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let kind = match inner.get("kind") {
+        Some(Json::String(kind)) => kind.as_str(),
+        _ => "None",
+    };
+    let row = TranscriptRow {
+        group_id,
+        at: t.now_secs(),
+        direction,
+        sender,
+        msg_id,
+        kind,
+        inner,
+    };
+    let keep = TranscriptKeep {
+        rows: knob("transcript_max_rows"),
+        sender_rows: knob("transcript_max_rows_per_sender"),
+        group_bytes: knob("transcript_max_group_bytes"),
+        total_bytes: t.node.kept.transcript_bytes,
+    };
+    t.stored(|tx| transcript_add(tx, &row, keep))
+}
+
 /// One message's effects, over the transaction recording them.
 pub(super) struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
     t: &'a InTx<'t, T, M>,
@@ -295,45 +351,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ))
     }
 
-    /// The full message, if the group keeps a transcript
-    /// (`SafetyPolicy.transcribe`), written with its trims in the
-    /// transaction.
+    /// [`transcribe`]: a received message.
     fn transcribe(&self, identity: &str, delivery: &Json) -> Result<(), Failure> {
-        let settings = self.settings()?;
-        if settings
-            .get("transcript")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        {
-            return Ok(());
-        }
-        let knob = |name: &str| {
-            settings
-                .get(name)
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0)
-        };
         let inner = delivery.get("inner").unwrap_or(&Json::Null);
-        let kind = match inner.get("kind") {
-            Some(Json::String(kind)) => kind.as_str(),
-            _ => "None",
-        };
-        let row = TranscriptRow {
-            group_id: self.group_id,
-            at: self.t.now_secs(),
-            direction: "in",
-            sender: identity,
-            msg_id: self.msg_id,
-            kind,
-            inner,
-        };
-        let keep = TranscriptKeep {
-            rows: knob("transcript_max_rows"),
-            sender_rows: knob("transcript_max_rows_per_sender"),
-            group_bytes: knob("transcript_max_group_bytes"),
-            total_bytes: self.t.node.kept.transcript_bytes,
-        };
-        self.t.stored(|tx| transcript_add(tx, &row, keep))
+        transcribe(self.t, self.group_id, ("in", identity, self.msg_id), inner)
     }
 
     fn defer_wake(&self) {

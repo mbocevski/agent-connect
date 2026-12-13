@@ -113,6 +113,30 @@ pub(super) fn received_hop(
     Ok(hop.min(U32_MAX))
 }
 
+/// The default "message replied to" for this instance's next agent message
+/// in `group_id`, and for a task update to `identity` (`_triggered`), in
+/// `t`'s transaction: all three or none. Also an approved held message's,
+/// once it is released.
+///
+/// # Errors
+///
+/// The store's failure.
+pub(super) fn triggered<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    hop: u64,
+    msg_id: &str,
+    identity: &str,
+) -> Result<(), Failure> {
+    t.stored(|tx| {
+        store::savepoint(tx, |tx| {
+            store::kv::set(tx, &format!("trigger_hop/{group_id}"), &hop.to_string())?;
+            store::kv::set(tx, &format!("trigger_msg/{group_id}"), msg_id)?;
+            store::kv::set(tx, &format!("trigger_from/{group_id}/{identity}"), msg_id)
+        })
+    })
+}
+
 /// The delivery decision's host over a message's transaction.
 /// A received card's problem under `keys`, from the message's text: its
 /// `body` read in order ([`crate::pyjson`]), parsed as the A2A types parse
@@ -616,18 +640,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
             .stored(|tx| crate::groups::reset_loop_guard(tx, self.group_id_()))
     }
 
-    /// The default "message replied to" for this instance's next agent
-    /// message, and for a task update to `identity` (`_triggered`): all
-    /// three or none.
+    /// [`triggered`] in the group decided on.
     fn triggered(&self, hop: u64, msg_id: &str, identity: &str) -> Result<(), Failure> {
-        let group_id = self.group_id_();
-        self.t.stored(|tx| {
-            store::savepoint(tx, |tx| {
-                store::kv::set(tx, &format!("trigger_hop/{group_id}"), &hop.to_string())?;
-                store::kv::set(tx, &format!("trigger_msg/{group_id}"), msg_id)?;
-                store::kv::set(tx, &format!("trigger_from/{group_id}/{identity}"), msg_id)
-            })
-        })
+        triggered(self.t, self.group_id_(), hop, msg_id, identity)
     }
 
     fn task_entered(
