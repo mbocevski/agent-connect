@@ -217,12 +217,23 @@ pub(super) fn on_vote<T: Transport + 'static, M: Timer + 'static>(
     let sender = Sender {
         identity: identity.to_owned(),
     };
-    let handled = {
+    let (handled, taken) = {
         let mut tx = t.lend();
-        t.node
-            .succession()
-            .on_message(&host, &mut **tx, group_id, &sender, inner)
+        let mut succession = t.node.succession();
+        let handled = succession.on_message(&host, &mut **tx, group_id, &sender, inner);
+        (handled, succession.taken())
     };
+    // What it counted is the message's transaction's: given back unless
+    // that commits (a seam rolled it back, it failed, it panicked), so a
+    // vote the relay delivers again never spends its sender's rate twice.
+    // A rate-limit drop commits: it counted nothing.
+    if !taken.is_empty() {
+        let state = t.node.succession_state();
+        crate::after_commit::on_rollback(Box::new(move || {
+            // A memory left poisoned isn't counted in again.
+            let _ = state.lock().map(|mut s| s.give_back(&taken));
+        }));
+    }
     settled(handled, host.seam())
 }
 
@@ -468,6 +479,33 @@ mod tests {
         assert_eq!(
             core_failure(agentconnect_core::Error::Malformed("x")),
             StorageError::Backend("policy: malformed".into())
+        );
+    }
+
+    /// The votes a sender spent in a transaction that rolled back (a seam,
+    /// a failure) are given back: its message is redelivered, and must not
+    /// spend the sender's rate every time. Kept ones stay spent.
+    #[tokio::test]
+    async fn a_vote_rolled_back_gives_its_rate_back() {
+        use crate::succession::VOTES_PER_MINUTE;
+        let (_dir, node, group) = node();
+        let malformed: Json = Json::from(&vote_of(PEER, &json!({})));
+        for _ in 0..=VOTES_PER_MINUTE {
+            let _ = node.transact(None, |t| {
+                on_vote(t, &group, PEER, &malformed)?;
+                Err::<(), _>(not_ported("test: roll back"))
+            });
+        }
+        receive(&node, &group, "v-1", PEER, &json!({})).await;
+        assert_eq!(audited(&node), [row(PEER, "drop", "succession:malformed")]);
+        for i in 2..=VOTES_PER_MINUTE {
+            receive(&node, &group, &format!("v-{i}"), PEER, &json!({})).await;
+        }
+        receive(&node, &group, "v-over", PEER, &json!({})).await;
+        assert_eq!(
+            audited(&node).pop().unwrap(),
+            row(PEER, "drop", "succession:rate_limited"),
+            "committed votes stay spent"
         );
     }
 
