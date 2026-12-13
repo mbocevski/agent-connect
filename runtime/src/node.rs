@@ -39,6 +39,7 @@ mod events;
 mod inbound;
 mod introductions;
 mod route;
+mod sas;
 mod tier;
 mod tx;
 
@@ -166,6 +167,13 @@ pub struct Node<T: Transport, M: Timer> {
     tokens: Tokens,
     isolation: std::sync::OnceLock<api::Isolation>,
     policy_limits: Vec<(&'static str, i64)>,
+    /// The SAS runs, in memory (`SasService`'s): one for the routes and the
+    /// inbound path alike ([`Node::sas_runs`]).
+    sas: Mutex<crate::sas::run::Runs>,
+    /// The source of the runs' and their messages' ids.
+    sas_ids: Rng,
+    /// Wakes the SAS timer ([`Node::sas_worker`]).
+    sas_wake: tokio::sync::Notify,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -293,6 +301,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             tokens,
             isolation: std::sync::OnceLock::new(),
             policy_limits: config.policy_limits.clone(),
+            sas: Mutex::new(crate::sas::run::Runs::new()),
+            sas_ids: rng(options.testing, "sas-ids")?,
+            sas_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -342,6 +353,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Start the workers on `spawn`, each under the supervisor
     /// (`Engine.start`).
     pub fn start(self: &Arc<Self>, spawn: &dyn Spawn) {
+        // Before the relay connects: runs don't survive a restart, and
+        // their commitments are cancelled. One that fails is logged; the
+        // runs start empty either way.
+        if let Err(failure) = self.sas_recover() {
+            tracing::warn!(reason = %failure.reason, "sas_recover_failed");
+        }
         let link = Arc::clone(&self.link);
         self.spawn_worker(spawn, "relay_link", move || {
             let link = Arc::clone(&link);
@@ -356,6 +373,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Box::pin(async move { node.inbound(&frames).await })
             });
         }
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "sas", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.sas_worker().await })
+        });
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
     }

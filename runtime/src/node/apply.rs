@@ -15,8 +15,8 @@
 //! What the node doesn't run yet fails closed, each naming its port, so the
 //! transaction rolls back and the message waits unacked: the floor
 //! (porter3), a message the daemon keeps to itself
-//! (`daemon_only`: introductions and succession votes, the implementer; the
-//! SAS ceremony, porter3), the delivery and its decision, the audit, the
+//! (`daemon_only`: introductions and succession votes, the implementer),
+//! the delivery and its decision, the audit, the
 //! violations and the transcript (N3b), a hold (porter3), the loop guard
 //! and what a commit, a removal or a leave proposal does to the groups
 //! (porter2).
@@ -135,9 +135,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// ceremony message, each only within the SPEC §7.2 bounds (one outside
     /// them is any other message, which the delivery drops as malformed).
     /// A replayed one is the daemon's but not handled again. An
-    /// introduction goes to the introductions; a succession vote and a
-    /// ceremony message wait for their ports, never answered "not the
-    /// daemon's".
+    /// introduction goes to the introductions, and a ceremony message to the
+    /// SAS runs; a succession vote waits for its port, never answered "not
+    /// the daemon's".
     fn daemon_only(&self, event: &Value) -> Result<bool, Failure> {
         let plaintext = super::event::plaintext(event);
         let Some(inner) = limits::parse_inner(&plaintext) else {
@@ -166,7 +166,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         match daemons {
             DaemonOnly::Introduction => self.introduction(event, &plaintext)?,
             DaemonOnly::SuccessionVote => return Err(not_ported("succession: the implementer")),
-            DaemonOnly::Ceremony => return Err(not_ported("SAS ceremony: porter3")),
+            DaemonOnly::Ceremony => {
+                self.t
+                    .node
+                    .sas_message(self.t, self.group_id, event, &inner)?;
+            }
         }
         Ok(true)
     }
@@ -454,6 +458,15 @@ pub(in crate::node) mod tests {
     /// A node over a copy of the Python runtime's data directory
     /// (`testdata/data-dir/`); its group's id.
     pub(in crate::node) fn node() -> (tempfile::TempDir, Native, String) {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        node_on(clock, Arc::new(TokioTimer))
+    }
+
+    /// [`node`] on `clock`, its timer `timer`.
+    pub(in crate::node) fn node_on<M: Timer + 'static>(
+        clock: Arc<FakeClock>,
+        timer: Arc<M>,
+    ) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
         let expected: Value =
             serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -478,12 +491,12 @@ pub(in crate::node) mod tests {
         cfg.data_dir = dir.path().to_owned();
         cfg.relay_url = "ws://127.0.0.1:9".into();
         cfg.relay_host = "relay.test".into();
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let clock: Arc<dyn Clock> = clock;
         let node = Node::open(
             &cfg,
             &keys,
             clock,
-            Arc::new(TokioTimer),
+            timer,
             Arc::new(NativeTransport::new().unwrap()),
             Options {
                 testing: Some(Seeded::new(expected["seed"].as_u64().unwrap())),
@@ -737,11 +750,65 @@ pub(in crate::node) mod tests {
             "hop": 0, "origin": "agent", "kind": kind, "body": body})
     }
 
+    /// A peer's commitment, received in a message whose effects commit,
+    /// is the SAS runs': a start with that peer then pairs with its
+    /// instance at once. In effects that roll back, it is never held.
+    #[tokio::test]
+    async fn a_ceremony_message_reaches_the_sas_runs() {
+        use crate::node::sas::tests::{peer, with_peer};
+        use crate::sas::run::{self, RunError};
+        let instance = "00000000000000aa";
+        let commitment = agentconnect_core::rng::Rng::for_test("node/sas commitment")
+            .array::<32>()
+            .unwrap();
+        let token = "human token";
+        let human = crate::tokens::HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        for commit in [false, true] {
+            let (_dir, node, group) = node();
+            with_peer(&node, &group);
+            let inner = json!({"v": 0, "seq": 1, "sender": peer(), "instance_id": instance,
+                "to": [node.me()], "hop": 0, "origin": "human", "kind": "control.sas_commit",
+                "body": {"commitment": agentconnect_core::encoding::b64(&commitment),
+                    "epoch": 0, "peer": node.me()}});
+            let plaintext = serde_json::to_vec(&inner).unwrap();
+            let event = json!({"type": "application", "epoch": 0, "replayed": false,
+                "sender": {"identity": peer(), "instance_id_hex": instance, "mailbox_id": "mb-peer"},
+                "plaintext": agentconnect_core::encoding::b64(&plaintext)});
+            let got = node.apply("receive", &env(&group, "m"), |a| {
+                let handled = a.daemon_only(&event);
+                Some(if commit {
+                    handled.map(|_| String::new())
+                } else {
+                    Err(not_ported("test: roll back"))
+                })
+            });
+            assert_eq!(got.is_ok(), commit);
+            let view = node
+                .transact(None, |t| {
+                    node.with_runs(t, Some(&group), |h, runs| {
+                        run::start(&human, h, runs, &group, &peer(), None, false).map_err(|e| {
+                            match e {
+                                RunError::Failed(e) => e,
+                                RunError::Refused(r) => panic!("refused: {}", r.message),
+                            }
+                        })
+                    })
+                })
+                .unwrap();
+            let view = Value::from(&view);
+            let paired = if commit { json!(instance) } else { Value::Null };
+            assert_eq!(view["peer_instance"], paired, "{view}");
+        }
+    }
+
     /// What the daemon keeps to itself, by kind, within the SPEC §7.2
     /// bounds: an introduction goes to the introductions (which drop it,
-    /// with its audit row, here), a succession vote and a SAS ceremony
-    /// message wait for theirs; replayed, each is the daemon's and isn't
-    /// handled again. Nothing else is the daemon's: an agent message, one
+    /// with its audit row, here), a succession vote waits for its port, and
+    /// a SAS ceremony message goes to the SAS runs (which keep one that
+    /// isn't shaped as a ceremony message to themselves, and drop it);
+    /// replayed, each is the daemon's and isn't handled again. Nothing else
+    /// is the daemon's: an agent message, one
     /// whose body names a daemon kind, a daemon kind outside the bounds (the
     /// delivery drops it as malformed), or a kind spelled differently.
     #[tokio::test]
@@ -771,7 +838,7 @@ pub(in crate::node) mod tests {
         assert!(daemon_only(vote, true).unwrap());
         for kind in crate::sas::SAS_KINDS {
             let ceremony = inner_of(kind, &json!({}));
-            waits(daemon_only(ceremony.clone(), false), "SAS");
+            assert!(daemon_only(ceremony.clone(), false).unwrap(), "SAS");
             assert!(daemon_only(ceremony, true).unwrap());
         }
         let agent = inner_of("a2a.message", &json!({"kind": "control.introduction"}));
@@ -996,6 +1063,23 @@ pub(in crate::node) mod tests {
                 .emit(&group, "relay_misbehaviour", "c-fork", data)
                 .unwrap();
             let _ = forks.tx();
+            Ok(())
+        })
+        .unwrap();
+        // A report that can't be recorded is the store's failure.
+        node.transact(None, |t| {
+            let mut forks = Forks {
+                t,
+                tx: t.lend(),
+                mailbox: node.mailbox(),
+            };
+            forks.tx().execute("DROP TABLE events", &[]).unwrap();
+            let data = Json::Object(Vec::new());
+            let failed = forks.emit(&group, "relay_misbehaviour", "c-fork-2", data);
+            assert!(
+                matches!(failed, Err(forkwatch::Error::Storage(_))),
+                "{failed:?}"
+            );
             Ok(())
         })
         .unwrap();

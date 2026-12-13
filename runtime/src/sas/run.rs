@@ -273,11 +273,60 @@ impl Run {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Held {
     commitment: Vec<u8>,
     epoch: u64,
     at: i64,
+}
+
+impl Run {
+    /// This run without its nonce: what a [`Mark`] keeps of it.
+    fn without_nonce(&self) -> Run {
+        Run {
+            nonce: None,
+            id: self.id.clone(),
+            group_id: self.group_id.clone(),
+            peer: self.peer.clone(),
+            started_at: self.started_at,
+            command: self.command.clone(),
+            restart: self.restart,
+            want_instance: self.want_instance.clone(),
+            epoch: self.epoch,
+            commitment: self.commitment,
+            commit_accepted: self.commit_accepted,
+            paired: self.paired.clone(),
+            reveal_queued: self.reveal_queued,
+            revealed: self.revealed,
+            peer_nonce: self.peer_nonce,
+            code: self.code.clone(),
+            shown_at: self.shown_at,
+            state: self.state,
+            reason: self.reason.clone(),
+            warning: self.warning,
+            committer: self.committer.clone(),
+            peer_started: self.peer_started,
+            unpaired_told: self.unpaired_told,
+            same_closed: self.same_closed,
+            answered: self.answered,
+            next: self.next.clone(),
+            acknowledged: self.acknowledged,
+        }
+    }
+}
+
+/// Where the runs were ([`Runs::mark`]): every run as it was, but for its
+/// nonce, and what the runs hold besides. Nothing secret is kept.
+#[derive(Debug)]
+pub struct Mark {
+    /// Each run then, without its nonce, and whether it had one.
+    runs: Vec<(Run, bool)>,
+    active: BTreeMap<(String, String), String>,
+    held: Vec<(SenderKey, Held)>,
+    siblings: BTreeMap<(String, String), (u64, i64)>,
+    budgets: BTreeMap<SenderKey, VecDeque<i64>>,
+    defer_since: BTreeMap<String, i64>,
+    ended: BTreeMap<(String, String), (String, i64)>,
 }
 
 /// (group, sender identity, sender instance): an instance id is unique only
@@ -310,6 +359,80 @@ impl Runs {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many runs there are, ended ones included.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    /// Where the runs are now, to come back to ([`Runs::back_to`]) when the
+    /// transaction that changes them next rolls back. Nothing secret is
+    /// kept: a run's nonce isn't.
+    #[must_use]
+    pub fn mark(&self) -> Mark {
+        Mark {
+            runs: self
+                .all
+                .iter()
+                .map(|r| (r.without_nonce(), r.nonce.is_some()))
+                .collect(),
+            active: self.active.clone(),
+            held: self.held.clone(),
+            siblings: self.siblings.clone(),
+            budgets: self.budgets.clone(),
+            defer_since: self.defer_since.clone(),
+            ended: self.ended.clone(),
+        }
+    }
+
+    /// Back to `mark`, as the store went back with its transaction:
+    /// - the runs started since are dropped, their nonces wiped, and those
+    ///   forgotten since come back;
+    /// - a run that had no nonce then has none now (a start rolled back
+    ///   keeps no nonce), and is as it was;
+    /// - a run whose nonce was spent since (ended, or its code derived) is
+    ///   as it was but ended (`failed`, no warning): it can't go on without
+    ///   the nonce, and no copy of one is kept. Its ids are returned;
+    /// - the rest is as it was.
+    pub fn back_to(&mut self, mark: Mark) -> Vec<String> {
+        let mut failed = Vec::new();
+        // By id: a step may have forgotten runs as well as started them.
+        let mut now: BTreeMap<String, Run> =
+            self.all.drain(..).map(|r| (r.id.clone(), r)).collect();
+        for (then, had_nonce) in mark.runs {
+            let nonce = now.remove(&then.id).and_then(|mut r| r.nonce.take());
+            let spent = had_nonce && nonce.is_none();
+            let mut run = Run {
+                nonce: if had_nonce { nonce } else { None },
+                ..then
+            };
+            if spent {
+                run.state = "aborted";
+                run.reason = Some("failed".into());
+                failed.push(run.id.clone());
+            }
+            self.all.push(run);
+        }
+        // What is left was started since: dropped, its nonce wiped.
+        drop(now);
+        self.active = mark.active;
+        for id in &failed {
+            self.active.retain(|_, active| active != id);
+        }
+        self.held = mark.held;
+        self.siblings = mark.siblings;
+        self.budgets = mark.budgets;
+        self.defer_since = mark.defer_since;
+        self.ended = mark.ended;
+        failed
     }
 
     fn find(&self, run_id: &str) -> Option<usize> {
@@ -1800,5 +1923,164 @@ mod tests {
 
     fn json_value(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
+    }
+
+    /// A run under way with `peer`, no nonce yet.
+    fn run(id: &str, peer: &str) -> Run {
+        Run {
+            id: id.into(),
+            group_id: "g".into(),
+            peer: peer.into(),
+            started_at: 0,
+            command: id.into(),
+            restart: 0,
+            want_instance: None,
+            epoch: None,
+            nonce: None,
+            commitment: None,
+            commit_accepted: false,
+            paired: None,
+            reveal_queued: false,
+            revealed: false,
+            peer_nonce: None,
+            code: None,
+            shown_at: None,
+            state: "starting",
+            reason: None,
+            warning: false,
+            committer: None,
+            peer_started: false,
+            unpaired_told: false,
+            same_closed: false,
+            answered: false,
+            next: None,
+            acknowledged: false,
+        }
+    }
+
+    fn nonce() -> SasNonce {
+        SasNonce::generate(&agentconnect_core::rng::Rng::for_test("sas/mark")).unwrap()
+    }
+
+    /// Two runs under way, `a` with a nonce and `b` without.
+    fn two() -> Runs {
+        let mut runs = Runs::new();
+        let mut a = run("a", "p1");
+        a.state = "committing";
+        a.nonce = Some(nonce());
+        runs.all.push(a);
+        runs.all.push(run("b", "p2"));
+        for r in &runs.all {
+            runs.active
+                .insert((r.group_id.clone(), r.peer.clone()), r.id.clone());
+        }
+        runs
+    }
+
+    /// What the human's routes set comes back: a run started since goes,
+    /// the one under way with each peer and each run's flags are as they
+    /// were.
+    #[test]
+    fn back_to_a_mark_drops_new_runs_and_puts_flags_back() {
+        let mut runs = two();
+        let mark = runs.mark();
+        runs.all.push(run("c", "p3"));
+        runs.active.insert(("g".into(), "p3".into()), "c".into());
+        runs.active.remove(&("g".into(), "p2".into()));
+        for r in &mut runs.all {
+            (r.same_closed, r.answered, r.peer_started) = (true, true, true);
+        }
+        assert_eq!(runs.back_to(mark), Vec::<String>::new());
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.active, two().active);
+        assert!(
+            runs.all
+                .iter()
+                .all(|r| !r.same_closed && !r.answered && !r.peer_started)
+        );
+    }
+
+    /// A rolled-back step keeps no nonce it drew: a run without one then
+    /// has none now, and is as it was.
+    #[test]
+    fn a_nonce_drawn_in_a_rolled_back_step_is_not_kept() {
+        let mut runs = two();
+        let mark = runs.mark();
+        runs.all[1].nonce = Some(nonce());
+        runs.all[1].state = "committing";
+        assert_eq!(runs.back_to(mark), Vec::<String>::new());
+        assert!(runs.all[1].nonce.is_none());
+        assert_eq!(runs.all[1].state, "starting");
+        // The other run's nonce, untouched, stays.
+        assert!(runs.all[0].nonce.is_some());
+    }
+
+    /// A run whose nonce a rolled-back step spent can't go on: it ends,
+    /// failed and no warning, and is under way with no one.
+    #[test]
+    fn a_run_whose_nonce_was_spent_ends_failed() {
+        let mut runs = two();
+        let mark = runs.mark();
+        runs.all[0].nonce = None;
+        runs.all[0].state = "done";
+        runs.active.remove(&("g".into(), "p1".into()));
+        assert_eq!(runs.back_to(mark), vec!["a".to_owned()]);
+        let a = &runs.all[0];
+        assert_eq!(
+            (a.state, a.reason.as_deref(), a.warning),
+            ("aborted", Some("failed"), false)
+        );
+        assert!(a.nonce.is_none());
+        assert!(!runs.active.values().any(|id| id == "a"));
+        assert_eq!(runs.active.len(), 1);
+    }
+
+    /// A run forgotten since comes back, in its place.
+    #[test]
+    fn a_run_forgotten_since_comes_back() {
+        let mut runs = two();
+        runs.all[1].state = "aborted";
+        let mark = runs.mark();
+        runs.all.remove(1);
+        runs.all.push(run("c", "p3"));
+        assert_eq!(runs.back_to(mark), Vec::<String>::new());
+        let ids: Vec<_> = runs.all.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(runs.all[1].state, "aborted");
+    }
+
+    /// What the runs hold besides comes back too: the held commitments,
+    /// the siblings' commits, the budgets, the deferrals and the
+    /// tombstones.
+    #[test]
+    fn back_to_a_mark_puts_what_the_runs_hold_back() {
+        let mut runs = two();
+        let key = || ("g".to_owned(), "ac:v0:s".to_owned(), "00".to_owned());
+        runs.held.push((
+            key(),
+            Held {
+                commitment: vec![1],
+                epoch: 1,
+                at: 1,
+            },
+        ));
+        runs.siblings.insert(("g".into(), "p1".into()), (1, 1));
+        runs.budgets.insert(key(), VecDeque::from([1]));
+        runs.defer_since.insert("g".into(), 1);
+        runs.ended
+            .insert(("g".into(), "x".into()), ("p1".into(), 1));
+        let mark = runs.mark();
+        runs.held.clear();
+        runs.siblings.insert(("g".into(), "p1".into()), (2, 2));
+        runs.budgets.get_mut(&key()).unwrap().push_back(2);
+        runs.defer_since.clear();
+        runs.ended
+            .insert(("g".into(), "y".into()), ("p2".into(), 2));
+        assert_eq!(runs.back_to(mark), Vec::<String>::new());
+        assert_eq!(runs.held.len(), 1);
+        assert_eq!(runs.siblings[&("g".to_owned(), "p1".to_owned())], (1, 1));
+        assert_eq!(runs.budgets[&key()], VecDeque::from([1]));
+        assert_eq!(runs.defer_since.get("g"), Some(&1));
+        assert_eq!(runs.ended.len(), 1);
     }
 }

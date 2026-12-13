@@ -28,12 +28,17 @@ use crate::store::events;
 pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     /// The node it is the transaction of.
     pub(super) node: &'a Node<T, M>,
+    /// The node's databases, which the transaction is on.
+    databases: &'a super::Databases,
     tx: RefCell<&'a mut dyn Tx>,
     now: i64,
     /// The events raised, for the events worker once it commits.
     batch: RefCell<Vec<emit::Event>>,
     /// Whether to wake the delivery workers once it commits.
     wake: Cell<bool>,
+    /// Where the SAS runs were when this transaction first changed them
+    /// ([`Node::sas_settling`]): its own, never another transaction's.
+    pub(super) sas_mark: RefCell<Option<crate::sas::run::Mark>>,
 }
 
 impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
@@ -48,6 +53,11 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     ) -> Result<R, Failure> {
         let mut tx = self.tx.borrow_mut();
         f(&mut **tx).map_err(storage)
+    }
+
+    /// The node's databases: a transaction never outlives them.
+    pub(super) fn databases(&self) -> &super::Databases {
+        self.databases
     }
 
     /// The time the transaction runs at, in seconds.
@@ -272,17 +282,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let failed = Cell::new(None);
         let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
+        // A body that succeeded leaves its SAS mark here, for a COMMIT that
+        // fails after the store's lock is released.
+        let kept = RefCell::new(None);
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
                 let t = InTx {
                     node: self,
+                    databases: &databases,
                     tx: RefCell::new(tx),
                     now: self.now_secs(),
                     batch: RefCell::new(Vec::new()),
                     wake: Cell::new(false),
+                    sas_mark: RefCell::new(None),
                 };
+                // The SAS runs go back with a body that fails or panics, while
+                // the store is still this transaction's: no other one sees them
+                // ahead of the store, or has its own changes undone.
+                let settling = self.sas_settling(&t.sas_mark);
                 let outcome = body(&t);
+                if outcome.is_ok() {
+                    kept.replace(settling.keep());
+                }
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
                 outcome.map_err(|failure| {
@@ -291,6 +313,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 })
             })
         });
+        if done.is_err()
+            && let Some(mark) = kept.take()
+        {
+            // The body succeeded but the COMMIT failed.
+            self.sas_back_to(mark);
+        }
         if let Some(saved) = saved {
             self.leave_scope(saved);
         }

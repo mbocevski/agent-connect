@@ -1,0 +1,1306 @@
+//! The SAS runs on the node (ADR-011 phase 2d; `SasService` in the engine):
+//! the host of [`crate::sas::run`] over one of the node's transactions,
+//! and the calls into the runs that the rest of the node makes.
+//!
+//! The runs live in memory ([`Node::sas_runs`]), one instance for the
+//! local API's routes and for everything here. Each call takes their lock
+//! inside one transaction's body, never across an await, and puts them
+//! back as they were if that transaction rolls back, so the runs and the
+//! store never disagree.
+//!
+//! What calls in:
+//! - a received ceremony message, from the message's effects
+//!   ([`Node::sas_message`]);
+//! - the outbox worker, for a queued ceremony message
+//!   ([`Node::sas_stale`], [`Node::sas_sealed`], [`Node::sas_sent`],
+//!   [`Node::sas_send_failed`]) and for the cadence Update
+//!   ([`Node::sas_defer`]);
+//! - the groups' commit path, once a commit merged
+//!   ([`Node::sas_epoch_changed`]);
+//! - the SAS timer, a worker of the node's ([`Node::sas_worker`]);
+//! - the start, before the relay connects ([`Node::sas_recover`]).
+//!
+//! The events a run raises are recorded in the transaction and handed on
+//! once it commits. A queued ceremony message waits in the outbox for its
+//! worker.
+
+use std::cell::{Cell, RefCell, RefMut};
+use std::sync::PoisonError;
+use std::time::{Duration, UNIX_EPOCH};
+
+use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::sas::{self as core_sas, SasNonce};
+use serde_json::{Map, Value};
+
+use super::Node;
+use super::tx::InTx;
+use crate::inbound::{Failure, Kind};
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::sas::run::{self, Code, Error, Host, Mark, Runs};
+use crate::store::{self, MemberRow, groups, kv, members, outbox};
+
+/// The SAS runs' host over one of the node's transactions.
+pub(super) struct SasHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    tx: RefMut<'b, &'a mut dyn Tx>,
+    me: String,
+    instance: String,
+    /// The first failure a call that can't answer one (`tell`) met: the
+    /// transaction fails with it.
+    failed: Cell<Option<Failure>>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> SasHost<'b, 'a, T, M> {
+    /// Over `t`, whose transaction it borrows until it is dropped: raise
+    /// events through it, never through `t` while it lives.
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self {
+            t,
+            tx: t.lend(),
+            me: t.node.me(),
+            instance: format!("{:016x}", t.node.instance().instance_id()),
+            failed: Cell::new(None),
+        }
+    }
+
+    /// The failure a call met that it couldn't answer itself.
+    fn take_failed(&self) -> Option<Failure> {
+        self.failed.take()
+    }
+
+    fn fail(&self, failure: Failure) {
+        let first = self.failed.take().unwrap_or(failure);
+        self.failed.set(Some(first));
+    }
+
+    /// Run `f` on the group's core state.
+    fn group<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(
+            &agentconnect_core::Group,
+            &agentconnect_core::Client<agentconnect_core::provider::SqliteStore>,
+        ) -> agentconnect_core::Result<R>,
+    ) -> Result<R, Error> {
+        let client = self
+            .t
+            .databases()
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let gid = b64_decode(group_id, "group_id").map_err(|e| core(&e))?;
+        let group = client
+            .load_group(&gid)
+            .map_err(|e| core(&e))?
+            .ok_or_else(|| Error::Core("unknown group".into()))?;
+        f(&group, &client).map_err(|e| core(&e))
+    }
+}
+
+fn core(e: &agentconnect_core::Error) -> Error {
+    Error::Core(e.to_string())
+}
+
+/// The next per-instance inner `seq` (SPEC §7.2, `Store.next_seq`),
+/// persisted in the transaction.
+fn next_seq(tx: &mut dyn Tx) -> Result<i64, StorageError> {
+    let n = kv::get(tx, "inner_seq")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        + 1;
+    kv::set(tx, "inner_seq", &n.to_string())?;
+    Ok(n)
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> {
+    fn tx(&mut self) -> &mut dyn Tx {
+        &mut **self.tx
+    }
+
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    fn random_id(&mut self) -> String {
+        // A failing random source leaves no id to use: the transaction fails.
+        if let Ok(bytes) = self.t.node.sas_ids.array::<16>() {
+            b64(&bytes)
+        } else {
+            self.fail(Failure {
+                kind: Kind::Transient,
+                group_id: None,
+                reason: "RngError".into(),
+            });
+            String::new()
+        }
+    }
+
+    fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
+        Ok(groups::get(&**self.tx, group_id)?.map(|g| g.status))
+    }
+
+    fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, Error> {
+        Ok(members::of(&**self.tx, group_id)?)
+    }
+
+    /// `Engine._core_epoch`: 0 when the core can't say.
+    fn core_epoch(&mut self, group_id: &str) -> u64 {
+        self.group(group_id, |g, _| Ok(g.epoch())).unwrap_or(0)
+    }
+
+    fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
+        self.group(group_id, |g, _| Ok(g.has_pending_commit()))
+    }
+
+    fn has_pending_proposals(&mut self, group_id: &str) -> Result<bool, Error> {
+        self.group(group_id, |g, _| Ok(g.has_pending_proposals()))
+    }
+
+    fn sas_nonce(&mut self) -> Result<SasNonce, Error> {
+        let client = self
+            .t
+            .databases()
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        SasNonce::generate(client.rng()).map_err(|e| core(&e))
+    }
+
+    fn sas_commitment(
+        &mut self,
+        group_id: &str,
+        peer: &str,
+        nonce: &SasNonce,
+    ) -> Result<[u8; 32], Error> {
+        self.group(group_id, |g, client| {
+            Ok(g.sas_commitment(client, peer, nonce))
+        })
+    }
+
+    fn sas_code(
+        &mut self,
+        group_id: &str,
+        epoch: u64,
+        nonce: &SasNonce,
+        peer: &str,
+        peer_instance: u64,
+        peer_nonce: &[u8; 32],
+    ) -> Result<Code, Error> {
+        self.group(group_id, |g, client| {
+            let sas = g.sas_code(client, epoch, nonce, peer, peer_instance, peer_nonce)?;
+            Ok(Code {
+                decimal: sas.decimal(),
+                emoji_indices: sas.emoji_indices().to_vec(),
+            })
+        })
+    }
+
+    fn expected_commitment(
+        &mut self,
+        group_id: &str,
+        epoch: u64,
+        sender: &str,
+        sender_instance: u64,
+        peer: &str,
+        nonce: &[u8; 32],
+    ) -> Result<[u8; 32], Error> {
+        let gid = b64_decode(group_id, "group_id").map_err(|e| core(&e))?;
+        Ok(core_sas::commitment(
+            &gid,
+            epoch,
+            sender,
+            sender_instance,
+            peer,
+            nonce,
+        ))
+    }
+
+    fn set_verified(
+        &mut self,
+        group_id: &str,
+        identity: &str,
+        epoch: Option<u64>,
+    ) -> Result<bool, Error> {
+        let epoch = epoch.map(|e| i64::try_from(e).unwrap_or(i64::MAX));
+        Ok(store::membership::set_verified(
+            &mut **self.tx,
+            group_id,
+            identity,
+            true,
+            epoch,
+        )?)
+    }
+
+    /// `SasService._send`: the inner as `Engine.inner` builds it for the
+    /// human's origin at hop 0, queued for the outbox worker.
+    fn enqueue(
+        &mut self,
+        group_id: &str,
+        kind: &str,
+        body: Json,
+        to: Vec<String>,
+        msg_id: String,
+        meta: Json,
+    ) -> Result<(), Error> {
+        let text = |s: &str| Json::String(s.to_owned());
+        let seq = next_seq(&mut **self.tx)?;
+        let inner = Json::Object(vec![
+            ("v".into(), Json::Number(0.into())),
+            ("seq".into(), Json::Number(seq.into())),
+            ("sender".into(), text(&self.me)),
+            ("instance_id".into(), text(&self.instance)),
+            (
+                "to".into(),
+                Json::Array(to.iter().map(|p| text(p)).collect()),
+            ),
+            ("hop".into(), Json::Number(0.into())),
+            ("origin".into(), text("human")),
+            ("kind".into(), text(kind)),
+            ("body".into(), body),
+        ]);
+        let payload = Json::Object(vec![
+            ("inner".into(), inner),
+            ("msg_id".into(), Json::String(msg_id)),
+            ("sas".into(), meta),
+        ]);
+        let now = self.t.now_secs();
+        outbox::enqueue(&mut **self.tx, "app", Some(group_id), &payload, now)?;
+        Ok(())
+    }
+
+    fn tell(&mut self, group_id: &str, kind: &str, data: Json) {
+        if let Err(failure) = self
+            .t
+            .emit_with(&mut **self.tx, Some(group_id), kind, None, &data)
+        {
+            self.fail(failure);
+        }
+    }
+
+    fn wake(&mut self) {
+        self.t.node.sas_wake.notify_one();
+    }
+
+    fn drop_queued_sas(&mut self) -> Result<(), Error> {
+        outbox::drop_queued_sas(&mut **self.tx)?;
+        Ok(())
+    }
+}
+
+/// Settles the SAS runs when a node transaction's body ends
+/// ([`Node::sas_settling`]): over that transaction's own mark.
+pub(super) struct SasSettling<'g, T: Transport + 'static, M: Timer + 'static> {
+    node: &'g Node<T, M>,
+    mark: &'g RefCell<Option<Mark>>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> SasSettling<'_, T, M> {
+    /// The body succeeded: the runs' changes stay unless its COMMIT fails,
+    /// which is the caller's to settle with the mark returned.
+    pub(super) fn keep(self) -> Option<Mark> {
+        self.mark.take()
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Drop for SasSettling<'_, T, M> {
+    fn drop(&mut self) {
+        if let Some(mark) = self.mark.take() {
+            self.node.sas_back_to(mark);
+        }
+    }
+}
+
+/// Runs a rolled-back step had spent the nonce of end, failed: by count only.
+fn failed_on_rollback(failed: &[String]) {
+    if !failed.is_empty() {
+        tracing::warn!(runs = failed.len(), "sas_runs_failed_on_rollback");
+    }
+}
+
+/// A run's failure as the node reports it: the store's is transient, the
+/// rest fail the message alone.
+fn failure(group_id: Option<&str>, e: &Error) -> Failure {
+    let (kind, reason) = match e {
+        Error::Storage(_) => (Kind::Transient, "StorageError"),
+        Error::Core(_) => (Kind::Fails, "CoreError"),
+        Error::State(_) => (Kind::Fails, "SasState"),
+    };
+    Failure {
+        kind,
+        group_id: group_id.map(str::to_owned),
+        reason: reason.into(),
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The SAS runs, in memory (`SasService`'s): one for the routes and
+    /// the inbound path alike. Take it inside one transaction's body, and
+    /// never across an await.
+    pub fn sas_runs(&self) -> &std::sync::Mutex<Runs> {
+        &self.sas
+    }
+
+    /// Run `f` on the runs through a host over `t`'s transaction. If it
+    /// fails, the runs are put back as they were, since the transaction
+    /// rolls back with it.
+    pub(super) fn with_runs<R>(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: Option<&str>,
+        f: impl FnOnce(&mut dyn Host, &mut Runs) -> Result<R, Error>,
+    ) -> Result<R, Failure> {
+        let mut runs = self.sas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mark = runs.mark();
+        // The first call in this transaction marks where it began, for
+        // [`Node::sas_settling`] once it ends.
+        {
+            let mut pending = t.sas_mark.borrow_mut();
+            if pending.is_none() {
+                *pending = Some(runs.mark());
+            }
+        }
+        let mut host = SasHost::new(t);
+        let out = f(&mut host, &mut runs).map_err(|e| failure(group_id, &e));
+        let out = match (out, host.take_failed()) {
+            (Ok(v), None) => Ok(v),
+            (Err(f), _) | (Ok(_), Some(f)) => Err(f),
+        };
+        if out.is_err() {
+            failed_on_rollback(&runs.back_to(mark));
+        }
+        out
+    }
+
+    /// A guard over the body of one of the node's transactions
+    /// ([`Node::transact`]), whose mark is `mark`: unless the body succeeded
+    /// ([`SasSettling::keep`]), its drop puts the runs back to where that
+    /// transaction first changed them ([`Runs::back_to`]), so they never run
+    /// ahead of the store, a failure and a panic alike. It drops while the
+    /// store is still the transaction's: transactions on the node's
+    /// database run one at a time, so nothing else changed the runs since.
+    pub(super) fn sas_settling<'g>(
+        &'g self,
+        mark: &'g RefCell<Option<Mark>>,
+    ) -> SasSettling<'g, T, M> {
+        SasSettling { node: self, mark }
+    }
+
+    /// Put the runs back to `mark` ([`Runs::back_to`]).
+    pub(super) fn sas_back_to(&self, mark: Mark) {
+        let mut runs = self.sas.lock().unwrap_or_else(PoisonError::into_inner);
+        failed_on_rollback(&runs.back_to(mark));
+    }
+
+    /// A received ceremony message, in the message's transaction
+    /// (`SasService.on_message`): `event` is the core's, its sender as MLS
+    /// authenticated it, and `inner` the message's inner.
+    pub(super) fn sas_message(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        event: &Value,
+        inner: &Map<String, Value>,
+    ) -> Result<(), Failure> {
+        let sender = &event["sender"];
+        let text = |k: &str| sender.get(k).and_then(Value::as_str).unwrap_or_default();
+        let (identity, instance) = (text("identity"), text("instance_id_hex"));
+        let Some(epoch) = event.get("epoch").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        self.with_runs(t, Some(group_id), |h, runs| {
+            run::on_message(h, runs, group_id, identity, instance, epoch, inner)
+        })
+    }
+
+    /// Whether the outbox worker drops a queued ceremony message unsent
+    /// instead of sealing it in `epoch` ([`run::stale`]); `meta` is its
+    /// row's `sas`.
+    pub fn sas_stale(&self, meta: &Value, epoch: u64) -> bool {
+        let runs = self.sas.lock().unwrap_or_else(PoisonError::into_inner);
+        run::stale(&runs, meta, epoch)
+    }
+
+    /// An application message was sealed; `meta` is its row's `sas`, `None`
+    /// for one that isn't a ceremony message ([`run::on_sealed`]).
+    ///
+    /// # Errors
+    ///
+    /// The run's failure: the transaction rolls back.
+    #[allow(
+        dead_code,
+        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
+    )]
+    pub(super) fn sas_sealed(
+        &self,
+        t: &InTx<'_, T, M>,
+        meta: Option<&Value>,
+    ) -> Result<(), Failure> {
+        self.with_runs(t, None, |h, runs| run::on_sealed(h, runs, meta))
+    }
+
+    /// The relay accepted a ceremony message ([`run::on_sent`]).
+    ///
+    /// # Errors
+    ///
+    /// The run's failure: the transaction rolls back.
+    #[allow(
+        dead_code,
+        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
+    )]
+    pub(super) fn sas_sent(&self, t: &InTx<'_, T, M>, meta: &Value) -> Result<(), Failure> {
+        self.with_runs(t, None, |h, runs| run::on_sent(h, runs, meta))
+    }
+
+    /// A ceremony message failed with `code` ([`run::on_send_failed`]).
+    ///
+    /// # Errors
+    ///
+    /// The run's failure: the transaction rolls back.
+    #[allow(
+        dead_code,
+        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
+    )]
+    pub(super) fn sas_send_failed(
+        &self,
+        t: &InTx<'_, T, M>,
+        meta: &Value,
+        code: &str,
+    ) -> Result<(), Failure> {
+        self.with_runs(t, None, |h, runs| run::on_send_failed(h, runs, meta, code))
+    }
+
+    /// Whether to defer this instance's cadence Update in `group_id`
+    /// ([`run::defer`]).
+    ///
+    /// # Errors
+    ///
+    /// The run's failure: the transaction rolls back.
+    #[allow(
+        dead_code,
+        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
+    )]
+    pub(super) fn sas_defer(&self, t: &InTx<'_, T, M>, group_id: &str) -> Result<bool, Failure> {
+        self.with_runs(t, Some(group_id), |h, runs| {
+            Ok(run::defer(h, runs, group_id))
+        })
+    }
+
+    /// A commit merged in `group_id`, `committer`'s (this instance's own
+    /// included) ([`run::on_epoch_changed`]).
+    ///
+    /// # Errors
+    ///
+    /// The run's failure: the transaction rolls back.
+    #[allow(
+        dead_code,
+        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
+    )]
+    pub(super) fn sas_epoch_changed(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        committer: Option<&str>,
+    ) -> Result<(), Failure> {
+        self.with_runs(t, Some(group_id), |h, runs| {
+            run::on_epoch_changed(h, runs, group_id, committer)
+        })
+    }
+
+    /// At the start, before the relay connects (`SasService.recover`): runs
+    /// don't survive a restart.
+    ///
+    /// # Errors
+    ///
+    /// The run's failure, or the store's.
+    pub fn sas_recover(&self) -> Result<(), Failure> {
+        self.transact(None, |t| {
+            let mut host = SasHost::new(t);
+            let out = run::recover(&mut host).map_err(|e| failure(None, &e));
+            match (out, host.take_failed()) {
+                (Ok(()), None) => Ok(()),
+                (Err(f), _) | (Ok(()), Some(f)) => Err(f),
+            }
+        })
+    }
+
+    /// One pass of the SAS timer ([`run::step`]), in its own transaction:
+    /// when it is next due, in seconds.
+    ///
+    /// # Errors
+    ///
+    /// The run's failure, or the store's.
+    pub fn sas_step(&self) -> Result<Option<i64>, Failure> {
+        self.transact(None, |t| self.with_runs(t, None, run::step))
+    }
+
+    /// The SAS timer (`SasService._worker`): a pass when it is due or
+    /// woken, until the node stops. A pass that fails is tried again a
+    /// second later.
+    pub(super) async fn sas_worker(&self) {
+        loop {
+            let due = match self.sas_step() {
+                Ok(due) => due,
+                Err(_) => Some(self.now_secs() + 1),
+            };
+            let wake = self.sas_wake.notified();
+            match due {
+                Some(at) => {
+                    let at = UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap_or(0));
+                    tokio::select! {
+                        () = wake => {}
+                        () = self.timer.sleep_until(at) => {}
+                    }
+                }
+                None => wake.await,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::apply::tests::{Native, node};
+    use crate::platform::{SqlValue, Storage as _};
+    use crate::sas::run::RunError;
+    use crate::tokens::HumanDigest;
+
+    pub(in crate::node) fn peer() -> String {
+        format!("ac:v0:{}", "P".repeat(43))
+    }
+
+    /// The fixture's group, with a peer member besides this instance.
+    pub(in crate::node) fn with_peer<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+    ) {
+        with_member(node, group, &peer(), "00000000000000aa");
+    }
+
+    /// The store's member `identity`, its one instance `instance` (hex).
+    fn with_member<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        identity: &str,
+        instance: &str,
+    ) {
+        let instances = json!([{"instance_id": instance, "mailbox_id": "mb-peer"}]);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO members (group_id, identity, role, instances) \
+                     VALUES (?, ?, 'member', ?)",
+                    &[
+                        SqlValue::Text(group.into()),
+                        SqlValue::Text(identity.into()),
+                        SqlValue::Text(instances.to_string()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    }
+
+    fn count(node: &Native, sql: &str) -> i64 {
+        let rows = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(sql, &[]))
+            .unwrap();
+        let SqlValue::Integer(n) = rows[0][0] else {
+            panic!("a count")
+        };
+        n
+    }
+
+    /// A start in a node transaction: its run, once it commits; none, its
+    /// nonce with it, once it rolls back (the transaction failing after the
+    /// start succeeded).
+    #[tokio::test]
+    async fn the_runs_go_back_with_a_transaction_that_rolls_back() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let start = |commit: bool| {
+            node.transact(None, |t| {
+                let view = node.with_runs(t, Some(&group), |h, runs| {
+                    Ok(run::start(&human, h, runs, &group, &peer(), None, false).unwrap())
+                })?;
+                if commit {
+                    Ok(view)
+                } else {
+                    Err(Failure {
+                        kind: Kind::Fails,
+                        group_id: None,
+                        reason: "test".into(),
+                    })
+                }
+            })
+        };
+        let outbox = "SELECT COUNT(*) FROM outbox";
+        let (queued, events) = (
+            count(&node, outbox),
+            count(&node, "SELECT COUNT(*) FROM events"),
+        );
+        assert!(start(false).is_err());
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run kept");
+        assert_eq!(count(&node, outbox), queued);
+        assert_eq!(count(&node, "SELECT COUNT(*) FROM events"), events);
+        let view = Value::from(&start(true).unwrap());
+        assert_eq!(view["peer"], peer());
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 1, "the run kept");
+        // Its commitment queued, for the outbox worker.
+        assert_eq!(count(&node, outbox), queued + 1);
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE \
+                 json_extract(payload, '$.sas.kind') = 'control.sas_commit' \
+                 AND json_extract(payload, '$.inner.origin') = 'human' \
+                 AND json_extract(payload, '$.inner.hop') = 0"
+            ),
+            1
+        );
+    }
+
+    fn human_op<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        op: impl FnOnce(&crate::tokens::Human<'_>, &mut dyn Host, &mut Runs) -> Result<Json, RunError>,
+    ) -> Value {
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let view = node
+            .transact(None, |t| {
+                node.with_runs(t, Some(group), |h, runs| {
+                    op(&human, h, runs).map_err(|e| -> Error { panic!("{e}") })
+                })
+            })
+            .unwrap();
+        Value::from(&view)
+    }
+
+    /// A run's view, as the human's route gives it.
+    fn view_of<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        run: &str,
+    ) -> Value {
+        human_op(node, group, |human, h, runs| {
+            run::view(human, h, runs, group, run)
+        })
+    }
+
+    /// Start a run with [`peer`], committed.
+    fn start<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, group: &str) -> Value {
+        start_with(node, group, &peer())
+    }
+
+    /// Start a run with `peer`, committed.
+    fn start_with<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        peer: &str,
+    ) -> Value {
+        human_op(node, group, |human, h, runs| {
+            run::start(human, h, runs, group, peer, None, false)
+        })
+    }
+
+    /// The SAS timer sleeps until a run is due, and then steps it: a run no
+    /// one answered times out after 600 s.
+    #[tokio::test]
+    async fn the_timer_steps_the_runs_when_due() {
+        use std::sync::Arc;
+
+        use crate::platform::{FakeClock, ManualTimer};
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) = crate::node::apply::tests::node_on(clock, Arc::clone(&timer));
+        let node = Arc::new(node);
+        with_peer(&*node, &group);
+        let run = start(&*node, &group)["run"].as_str().unwrap().to_owned();
+        let worker = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.sas_worker().await }
+        });
+        // Asleep until the run's next look (its unpaired notice, 60 s on).
+        let asleep = || async {
+            for _ in 0..10_000 {
+                if timer.waiting() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(timer.waiting(), 1, "the timer never slept");
+        };
+        asleep().await;
+        timer.advance(Duration::from_secs(
+            u64::try_from(crate::sas::RUN_TIMEOUT_SECS).unwrap(),
+        ));
+        // Stepped: ended, and nothing left to wait for.
+        let mut view = Value::Null;
+        for _ in 0..10_000 {
+            view = view_of(&*node, &group, &run);
+            if view["state"] == "aborted" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(view["state"], "aborted", "{view}");
+        assert_eq!(view["reason"], "timed_out", "{view}");
+        worker.abort();
+    }
+
+    /// At the start, the runs don't survive the restart: their queued
+    /// ceremony messages fail, and a commitment sent in the last 600 s is
+    /// cancelled, so its peer doesn't pair with it.
+    #[tokio::test]
+    async fn recovery_fails_the_queued_ceremony_messages() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        start(&node, &group);
+        let of = |kind: &str, state: &str| {
+            count(
+                &node,
+                &format!(
+                    "SELECT COUNT(*) FROM outbox WHERE state = '{state}' \
+                     AND json_extract(payload, '$.sas.kind') = '{kind}'"
+                ),
+            )
+        };
+        assert_eq!(of("control.sas_commit", "queued"), 1);
+        // A restart: the runs are gone.
+        *node.sas_runs().lock().unwrap() = Runs::new();
+        node.sas_recover().unwrap();
+        assert_eq!(of("control.sas_commit", "queued"), 0);
+        // Failed, and scrubbed as a failed row is: its `sas` meta gone.
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'app' AND state = 'failed'"
+            ),
+            1
+        );
+        assert_eq!(of("control.sas_cancel", "queued"), 1);
+    }
+
+    /// The `sas` meta and the inner body of the queued ceremony message of
+    /// `kind`, the latest.
+    fn queued(node: &Native, kind: &str) -> (Value, Value) {
+        let rows = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT json_extract(payload, '$.sas'), \
+                     json_extract(payload, '$.inner.body') FROM outbox \
+                     WHERE state = 'queued' AND json_extract(payload, '$.sas.kind') = ? \
+                     ORDER BY seq DESC LIMIT 1",
+                    &[SqlValue::Text(kind.into())],
+                )
+            })
+            .unwrap();
+        let json = |v: &SqlValue| match v {
+            SqlValue::Text(t) => serde_json::from_str(t).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        (json(&rows[0][0]), json(&rows[0][1]))
+    }
+
+    /// A ceremony message from the peer's instance, received in a
+    /// transaction of the node's, as the message's effects hand it on.
+    fn receive(node: &Native, group: &str, kind: &str, body: &Value) {
+        receive_from(node, group, (&peer(), "00000000000000aa", 0), kind, body);
+    }
+
+    /// A ceremony message from `(identity, instance, epoch)`.
+    fn receive_from(
+        node: &Native,
+        group: &str,
+        (sender, instance, epoch): (&str, &str, u64),
+        kind: &str,
+        body: &Value,
+    ) {
+        let inner = json!({"v": 0, "seq": 1, "sender": sender, "instance_id": instance,
+            "to": [node.me()], "hop": 0, "origin": "human", "kind": kind, "body": body});
+        let event = json!({"type": "application", "epoch": epoch,
+            "sender": {"identity": sender, "instance_id_hex": instance}});
+        node.transact(None, |t| {
+            node.sas_message(t, group, &event, inner.as_object().unwrap())
+        })
+        .unwrap();
+    }
+
+    /// A whole exchange through the node's calls: the peer's commitment
+    /// received and a run started pair; once the relay accepts this
+    /// instance's commitment its reveal is queued, and once sealed it is
+    /// revealed; the peer's reveal, matching its commitment, completes it,
+    /// and the code is derived by the core (which refuses it here: the
+    /// fixture's group has no such member, so the run ends). Then the
+    /// outbox's and the commit path's calls on a second run.
+    #[tokio::test]
+    async fn an_exchange_runs_through_the_nodes_calls() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let theirs = agentconnect_core::rng::Rng::for_test("node/sas peer nonce")
+            .array::<32>()
+            .unwrap();
+        let commitment = core_sas::commitment(&gid, 0, &peer(), 0xaa, &node.me(), &theirs);
+        receive(
+            &node,
+            &group,
+            "control.sas_commit",
+            &json!({"commitment": b64(&commitment), "epoch": 0, "peer": node.me()}),
+        );
+        let run = start(&node, &group);
+        assert_eq!(run["peer_instance"], "00000000000000aa", "{run}");
+        let run = run["run"].as_str().unwrap().to_owned();
+        let (meta, body) = queued(&node, "control.sas_commit");
+        assert!(!node.sas_stale(&meta, 0), "this epoch's");
+        assert!(node.sas_stale(&meta, 1), "an earlier epoch's");
+        // While it runs, the cadence Update waits.
+        assert!(node.transact(None, |t| node.sas_defer(t, &group)).unwrap());
+        node.transact(None, |t| node.sas_sent(t, &meta)).unwrap();
+        let (reveal, _) = queued(&node, "control.sas_reveal");
+        node.transact(None, |t| node.sas_sealed(t, None)).unwrap();
+        node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
+            .unwrap();
+        receive(
+            &node,
+            &group,
+            "control.sas_reveal",
+            &json!({"answers": body["commitment"], "epoch": 0, "nonce": b64(&theirs)}),
+        );
+        let view = view_of(&node, &group, &run);
+        // The core refused the code: no such member in its group.
+        assert_eq!(
+            (&view["state"], &view["reason"]),
+            (&json!("aborted"), &json!("epoch_changed")),
+            "{view}"
+        );
+        // A second run: its send fails, and an epoch change finds nothing.
+        let second = start(&node, &group)["run"].as_str().unwrap().to_owned();
+        let (meta, _) = queued(&node, "control.sas_commit");
+        node.transact(None, |t| node.sas_send_failed(t, &meta, "bad_request"))
+            .unwrap();
+        let view = view_of(&node, &group, &second);
+        assert_eq!(view["reason"], "send_failed", "{view}");
+        node.transact(None, |t| node.sas_epoch_changed(t, &group, None))
+            .unwrap();
+        assert!(!node.transact(None, |t| node.sas_defer(t, &group)).unwrap());
+    }
+
+    /// A body that panics after a SAS call puts the runs back as a rollback
+    /// does: no run kept, and the next transaction starts afresh.
+    #[tokio::test]
+    async fn a_panic_puts_the_runs_back() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            node.transact(None, |t| -> Result<(), Failure> {
+                node.with_runs(t, Some(&group), |h, runs| {
+                    run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                    Ok(())
+                })?;
+                std::panic::panic_any("in the body")
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run kept");
+        // The next transaction keeps what it starts.
+        start(&node, &group);
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 1);
+    }
+
+    /// A run's call that fails puts the runs back at once, and fails its
+    /// transaction as the node reports it: the store's failure transient,
+    /// the core's and an unreadable state the message's alone.
+    #[tokio::test]
+    async fn a_failing_call_puts_the_runs_back_and_reports_its_kind() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let cases = [
+            (
+                Error::Storage(StorageError::Backend("x".into())),
+                Kind::Transient,
+                "StorageError",
+            ),
+            (Error::Core("x".into()), Kind::Fails, "CoreError"),
+            (Error::State("x"), Kind::Fails, "SasState"),
+        ];
+        for (error, kind, reason) in cases {
+            let got = node.transact(None, |t| {
+                node.with_runs(t, Some(&group), |h, runs| {
+                    run::start(&human, h, runs, &group, &peer(), None, false)
+                        .map_err(|e| -> Error { panic!("{e}") })?;
+                    Err::<(), _>(error)
+                })
+            });
+            let got = got.unwrap_err();
+            assert_eq!((got.kind, got.reason.as_str()), (kind, reason));
+            assert_eq!(got.group_id.as_deref(), Some(group.as_str()));
+            assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
+        }
+    }
+
+    /// The host's own answers: this instance, a member marked verified at
+    /// an epoch, and a group the core doesn't hold refused as the core's.
+    #[tokio::test]
+    async fn the_host_answers_for_the_node() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        node.transact(None, |t| {
+            let mut host = SasHost::new(t);
+            assert_eq!(
+                host.instance(),
+                format!("{:016x}", node.instance().instance_id())
+            );
+            assert!(host.set_verified(&group, &peer(), Some(3)).unwrap());
+            assert!(!host.set_verified(&group, "ac:v0:nobody", None).unwrap());
+            let unknown = b64(&[0; 16]);
+            assert!(matches!(
+                host.has_pending_commit(&unknown),
+                Err(Error::Core(_))
+            ));
+            assert_eq!(host.core_epoch(&unknown), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM members WHERE verified = 1 AND verified_epoch = 3"
+            ),
+            1
+        );
+    }
+
+    /// A ceremony message whose event names no epoch is nobody's: dropped.
+    #[tokio::test]
+    async fn a_message_without_an_epoch_is_dropped() {
+        let (_dir, node, group) = node();
+        let event = json!({"type": "application", "sender": {"identity": peer()}});
+        let inner = json!({"kind": "control.sas_commit"});
+        node.transact(None, |t| {
+            node.sas_message(t, &group, &event, inner.as_object().unwrap())
+        })
+        .unwrap();
+        assert!(node.sas_runs().lock().unwrap().is_empty());
+    }
+
+    /// A step that spends a run's nonce (its send failed, so it ends) and
+    /// then rolls back with its transaction can't give the nonce back: the
+    /// run ends, failed and no warning. Two calls in one transaction share
+    /// its first mark.
+    #[tokio::test]
+    async fn a_rolled_back_step_that_spent_a_nonce_fails_its_run() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let run = start(&node, &group)["run"].as_str().unwrap().to_owned();
+        let (meta, _) = queued(&node, "control.sas_commit");
+        let got = node.transact(None, |t| {
+            assert!(node.sas_defer(t, &group)?);
+            node.sas_send_failed(t, &meta, "bad_request")?;
+            Err::<(), _>(Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "test".into(),
+            })
+        });
+        assert!(got.is_err());
+        let view = view_of(&node, &group, &run);
+        assert_eq!(
+            (&view["state"], &view["reason"], &view["warning"]),
+            (&json!("aborted"), &json!("failed"), &json!(false)),
+            "{view}"
+        );
+    }
+
+    /// A whole exchange with a peer that is a member of the core's group:
+    /// the run completes, and its code is the one the core gives for the
+    /// two nonces revealed.
+    #[tokio::test]
+    async fn an_exchange_with_a_member_gives_the_cores_code() {
+        use std::sync::Arc;
+
+        use agentconnect_core::clock::FakeClock;
+        use agentconnect_core::group::Client;
+        use agentconnect_core::rng::Rng;
+        use agentconnect_core::{Identity, Invite, MemoryStore};
+
+        let (_dir, node, group) = node();
+        let gid = b64_decode(&group, "group_id").unwrap();
+        // The peer joins the node's group through an invite of the node's.
+        let databases = node.databases().unwrap();
+        let (them, instance_id) = {
+            let client = databases.client().lock().unwrap();
+            let rng = Rng::for_test("node/sas member");
+            let id = Identity::generate(&rng).unwrap();
+            let inst = id.create_instance(&rng, client.clock()).unwrap();
+            let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+            let joiner = Client::new(
+                MemoryStore::new(),
+                Rng::for_test("node/sas member client"),
+                inst,
+                clock,
+            )
+            .unwrap();
+            let invite = Invite::create(
+                client.rng(),
+                client.clock(),
+                "relay.example.org",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+            let verified = client
+                .verify_join_request(&request, &invite, &request.mailbox_id)
+                .unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.add_member(&client, &verified, &invite, true).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            (
+                joiner.instance().identity().to_owned(),
+                joiner.instance().instance_id(),
+            )
+        };
+        let instance = format!("{instance_id:016x}");
+        with_member(&node, &group, &them, &instance);
+        let theirs = Rng::for_test("node/sas member nonce")
+            .array::<32>()
+            .unwrap();
+        let commitment = core_sas::commitment(&gid, 1, &them, instance_id, &node.me(), &theirs);
+        let from = (them.as_str(), instance.as_str(), 1);
+        receive_from(
+            &node,
+            &group,
+            from,
+            "control.sas_commit",
+            &json!({"commitment": b64(&commitment), "epoch": 1, "peer": node.me()}),
+        );
+        let run = start_with(&node, &group, &them)["run"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (meta, body) = queued(&node, "control.sas_commit");
+        node.transact(None, |t| node.sas_sent(t, &meta)).unwrap();
+        let (reveal, revealed) = queued(&node, "control.sas_reveal");
+        node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
+            .unwrap();
+        receive_from(
+            &node,
+            &group,
+            from,
+            "control.sas_reveal",
+            &json!({"answers": body["commitment"], "epoch": 1, "nonce": b64(&theirs)}),
+        );
+        let view = view_of(&node, &group, &run);
+        assert_eq!(view["state"], "done", "{view}");
+        let mine: [u8; 32] = b64_decode(revealed["nonce"].as_str().unwrap(), "nonce")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let client = databases.client().lock().unwrap();
+        let direct = client
+            .load_group(&gid)
+            .unwrap()
+            .unwrap()
+            .sas_code(
+                &client,
+                1,
+                &SasNonce::from_bytes(mine),
+                &them,
+                instance_id,
+                &theirs,
+            )
+            .unwrap();
+        assert_eq!(view["sas"]["decimal"], direct.decimal());
+        assert_eq!(view["sas"]["emoji_indices"], json!(direct.emoji_indices()));
+    }
+
+    /// A store that fails under the runs: recovery fails as the store's,
+    /// and an event the host can't record fails the call that raised it,
+    /// the first failure kept.
+    #[tokio::test]
+    async fn a_failing_store_fails_recovery_and_the_hosts_events() {
+        let (_dir, node, group) = node();
+        let drop_table = |table: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(&format!("DROP TABLE {table}"), &[]).map(drop))
+                .unwrap();
+        };
+        drop_table("events");
+        node.transact(None, |t| {
+            let mut host = SasHost::new(t);
+            host.tell(&group, "sas_started", Json::Object(Vec::new()));
+            host.tell(&group, "sas_started", Json::Object(Vec::new()));
+            let failed = host.take_failed().unwrap();
+            assert_eq!(failed.kind, Kind::Transient, "{failed:?}");
+            assert!(host.take_failed().is_none(), "taken");
+            let unknown = host.has_pending_commit("AAAA");
+            assert!(matches!(unknown, Err(Error::Core(_))), "{unknown:?}");
+            Ok(())
+        })
+        .unwrap();
+        drop_table("outbox");
+        let failed = node.sas_recover().unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient, "{failed:?}");
+    }
+
+    /// A pass of the timer that fails is tried again a second later: the
+    /// worker goes on.
+    #[tokio::test]
+    async fn the_timer_tries_a_failed_pass_again() {
+        use std::sync::Arc;
+
+        use crate::platform::{FakeClock, ManualTimer};
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) = crate::node::apply::tests::node_on(clock, Arc::clone(&timer));
+        let node = Arc::new(node);
+        with_peer(&*node, &group);
+        start(&*node, &group);
+        // The run's next look raises an event, which nothing can record.
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE events", &[]).map(drop))
+            .unwrap();
+        // Its unpaired notice is due 60 s on.
+        timer.advance(Duration::from_secs(60));
+        assert!(node.sas_step().is_err(), "the pass fails");
+        let worker = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.sas_worker().await }
+        });
+        let waits = || async {
+            for _ in 0..10_000 {
+                if timer.waiting() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            timer.waiting()
+        };
+        // It failed at once, and sleeps a second before the next.
+        assert_eq!(waits().await, 1);
+        timer.advance(Duration::from_secs(1));
+        assert_eq!(waits().await, 1, "still running");
+        assert!(!worker.is_finished());
+        worker.abort();
+    }
+
+    /// Recovery that fails at the start is logged, and the node starts
+    /// with no runs.
+    #[tokio::test]
+    async fn the_node_starts_when_recovery_fails() {
+        use std::sync::Arc;
+
+        use crate::platform::TokioSpawn;
+        let (_dir, node, _group) = node();
+        let node = Arc::new(node);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE outbox", &[]).map(drop))
+            .unwrap();
+        assert!(node.sas_recover().is_err());
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
+        node.stop().await;
+    }
+
+    /// A transaction that fails puts the runs back before another one can
+    /// take the store: the next transaction never sees a run the failed
+    /// one started, and never has its own changes undone by it.
+    #[tokio::test]
+    async fn a_failed_transaction_settles_before_the_next_one_runs() {
+        use std::sync::mpsc;
+
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let (started, wait) = mpsc::channel();
+        let seen = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                node.transact(None, |t| {
+                    node.with_runs(t, Some(&group), |h, runs| {
+                        run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                        Ok(())
+                    })?;
+                    started.send(()).unwrap();
+                    Err::<(), _>(Failure {
+                        kind: Kind::Fails,
+                        group_id: None,
+                        reason: "test".into(),
+                    })
+                })
+            });
+            wait.recv().unwrap();
+            // Waits for the failed transaction's store lock, then looks.
+            node.transact(None, |_| Ok(node.sas_runs().lock().unwrap().len()))
+                .unwrap()
+        });
+        assert_eq!(seen, 0, "the failed start was put back first");
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
+    }
+
+    /// A body that succeeded whose COMMIT fails puts the runs back too: the
+    /// start it made is gone with the store's rows.
+    #[tokio::test]
+    async fn a_commit_that_fails_puts_the_runs_back() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let queued = count(&node, "SELECT COUNT(*) FROM outbox");
+        let got = node.transact(None, |t| {
+            node.with_runs(t, Some(&group), |h, runs| {
+                run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                Ok(())
+            })?;
+            t.stored(|tx| {
+                tx.poison();
+                Ok(())
+            })
+        });
+        assert!(got.is_err());
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run kept");
+        assert_eq!(
+            count(&node, "SELECT COUNT(*) FROM outbox"),
+            queued,
+            "nor its commitment"
+        );
+    }
+}
