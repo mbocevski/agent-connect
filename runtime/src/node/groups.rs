@@ -728,6 +728,39 @@ mod tests {
         assert!(!core_group(&node, &group), "committed: forgotten");
     }
 
+    /// An event the groups raise is recorded in the message's transaction;
+    /// a store that can't record it fails the follow-up (and the
+    /// transaction rolls back), never drops the event silently.
+    #[tokio::test]
+    async fn an_event_the_store_cant_record_fails_the_follow_up() {
+        let (_dir, node, group) = node();
+        let rolled = node.transact(None, |t| {
+            t.stored(|tx| tx.execute("DROP TABLE events", &[]).map(drop))?;
+            let h = GroupsHost::new(t);
+            let mut emitted = std::pin::pin!(FollowupHost::emit(
+                &h,
+                &group,
+                "member_leaving",
+                None,
+                Json::Null
+            ));
+            let polled = emitted
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            match polled {
+                std::task::Poll::Ready(Err(GroupError::Failed(_))) => {}
+                other => panic!("{other:?}"),
+            }
+            Err::<(), _>(crate::node::inbound::storage("rolled back"))
+        });
+        assert!(rolled.is_err());
+        // The table is back: the transaction rolled back.
+        node.transact(None, |t| {
+            t.stored(|tx| tx.query("SELECT COUNT(*) FROM events", &[]).map(drop))
+        })
+        .unwrap();
+    }
+
     /// The invites', the rule connections' and the group data's part of
     /// the host, the core's check of a policy change, and how a fork watch
     /// failure or a random source that failed is taken.
