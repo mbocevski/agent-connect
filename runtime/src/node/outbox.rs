@@ -1390,4 +1390,122 @@ pub(super) mod tests {
             Err(TryRecvError::Empty)
         ));
     }
+
+    /// A ceremony message from the peer the SAS tests use, received as the
+    /// message's effects hand it on.
+    fn receive_ceremony(node: &Memory, group: &str, kind: &str, body: &Value) {
+        use crate::node::sas::tests::peer;
+        let instance = "00000000000000aa";
+        let inner = json!({"v": 0, "seq": 1, "sender": peer(), "instance_id": instance,
+            "to": [node.me()], "hop": 0, "origin": "human", "kind": kind, "body": body});
+        let event = json!({"type": "application", "epoch": 0,
+            "sender": {"identity": peer(), "instance_id_hex": instance}});
+        node.transact(None, |t| {
+            node.sas_message(t, group, &event, inner.as_object().unwrap())
+        })
+        .unwrap();
+    }
+
+    /// The payload field `path` of the queued row of ceremony `kind`.
+    fn ceremony(node: &Memory, kind: &str, path: &str) -> SqlValue {
+        query(
+            node,
+            &format!(
+                "SELECT json_extract(payload, '{path}') FROM outbox \
+                 WHERE json_extract(payload, '$.sas.kind') = '{kind}'"
+            ),
+        )
+        .remove(0)
+        .remove(0)
+    }
+
+    /// A reveal whose seal committed (its envelope stored, its MLS
+    /// generation spent) and whose `on_sealed` then failed is postponed,
+    /// unsent. Run again, it goes out from the stored envelope, never
+    /// sealed a second time, and reaches the relay once.
+    #[tokio::test]
+    async fn a_sealed_row_whose_sas_step_failed_goes_once_from_its_stored_envelope() {
+        use agentconnect_core::encoding::{b64, b64_decode};
+        use agentconnect_core::rng::Rng;
+        use agentconnect_core::sas as core_sas;
+
+        use crate::node::sas::tests::peer;
+        let (_dir, node, group, mut relay) = connected().await;
+        // Paired with the peer's commitment, then our commitment sent.
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let theirs = Rng::for_test("outbox sas peer nonce")
+            .array::<32>()
+            .unwrap();
+        let commitment = core_sas::commitment(&gid, 0, &peer(), 0xaa, &node.me(), &theirs);
+        start_run(&node, &group);
+        receive_ceremony(
+            &node,
+            &group,
+            "control.sas_commit",
+            &json!({"commitment": b64(&commitment), "epoch": 0, "peer": node.me()}),
+        );
+        let ours = ceremony(&node, "control.sas_commit", "$.inner.body.commitment");
+        let SqlValue::Text(ours) = ours else {
+            panic!("{ours:?}")
+        };
+        let sent = async {
+            let frame = next(&mut relay).await;
+            say(
+                &relay,
+                &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+            );
+        };
+        tokio::join!(step(&node), sent);
+        // The peer reveals first; our reveal is queued.
+        receive_ceremony(
+            &node,
+            &group,
+            "control.sas_reveal",
+            &json!({"answers": ours, "epoch": 0, "nonce": b64(&theirs)}),
+        );
+        // Sealing ours completes the run, whose event can't be written.
+        write(&node, "ALTER TABLE events RENAME TO events_off");
+        tokio::select! {
+            () = step(&node) => {}
+            frame = next(&mut relay) => panic!("sent before the SAS runs heard: {frame}"),
+        }
+        assert_ne!(
+            ceremony(&node, "control.sas_reveal", "$.env.ct"),
+            SqlValue::Null,
+            "sealed and stored"
+        );
+        assert!(
+            matches!(relay.from_runtime.try_recv(), Err(TryRecvError::Empty)),
+            "nothing sent"
+        );
+        let stored = ceremony(&node, "control.sas_reveal", "$.env.ct");
+        write(&node, "ALTER TABLE events_off RENAME TO events");
+        // Its backoff over: run again.
+        let row_seq = query(
+            &node,
+            "SELECT seq FROM outbox WHERE json_extract(payload, '$.sas.kind') = 'control.sas_reveal'",
+        );
+        let SqlValue::Integer(row_seq) = row_seq[0][0] else {
+            panic!("row")
+        };
+        lock(&node.outbox.sched).finished(row_seq, false);
+        let resent = async {
+            let frame = next(&mut relay).await;
+            say(
+                &relay,
+                &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+            );
+            frame
+        };
+        let ((), frame) = tokio::join!(step(&node), resent);
+        assert_eq!(
+            SqlValue::Text(frame["env"]["ct"].as_str().unwrap().to_owned()),
+            stored,
+            "the stored envelope, not sealed again"
+        );
+        assert!(
+            matches!(relay.from_runtime.try_recv(), Err(TryRecvError::Empty)),
+            "sent once"
+        );
+    }
 }
