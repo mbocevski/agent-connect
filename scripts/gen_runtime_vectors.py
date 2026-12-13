@@ -6632,6 +6632,7 @@ def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         _record=record,
         _notify=notify,
         _held_wake=types.SimpleNamespace(set=lambda: calls.append("wake")),
+        _checkpoint_decided=lambda: calls.append("checkpoint"),
     )
     for name in ("_drop_hold", "_task_holds", "_audit_hold", "_held_event"):
         setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))

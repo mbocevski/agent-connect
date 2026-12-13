@@ -179,6 +179,10 @@ impl Holding for Engine<'_> {
         self.call(json!(["wake"]));
     }
 
+    fn checkpoint(&self) {
+        self.call(json!(["checkpoint"]));
+    }
+
     fn notify<'a>(&'a self, _event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
         unreachable!("the routes hand their events back")
     }
@@ -559,6 +563,7 @@ impl Holding for Shared<'_> {
         Ok(Some(one("recorded", Json::String(cause.into()))))
     }
     fn wake(&self) {}
+    fn checkpoint(&self) {}
     fn notify<'a>(&'a self, _event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
         unreachable!()
     }

@@ -274,6 +274,9 @@ class HeldEngine:
     def _pulse(self) -> None:
         pass
 
+    def _checkpoint_decided(self) -> None:
+        self.calls.append(["checkpoint"])
+
     def _notify_soon(self, events: list[Any]) -> None:
         self.notified.extend(events)
 
