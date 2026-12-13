@@ -20,6 +20,7 @@ use agentconnect_runtime::send::BoxFuture;
 use agentconnect_runtime::store::invites::InviteRow;
 use agentconnect_runtime::store::outbox::OutboxRow;
 use agentconnect_runtime::store::{GroupRow, MemberRow};
+use agentconnect_runtime::tokens::HumanDigest;
 use serde_json::{Value, json};
 
 const ME: &str = "ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY";
@@ -743,20 +744,28 @@ fn the_sas_mismatch_s_group_action_is_the_python_s() {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 100);
+    let digest = HumanDigest::for_tests("human");
+    let human = digest.admit("human").unwrap();
+    let mut refused = 0;
     for (i, c) in cases.iter().enumerate() {
         let case = &c["case"];
         let host = host_for(case);
         let gid = case["group_id"].as_str().unwrap();
-        let ended = match block_on(sas_mismatch(&host, gid, case["run"].as_str())) {
+        let ended = match block_on(sas_mismatch(&human, &host, gid, case["run"].as_str())) {
             Ok(state) => format!("\"{state}\""),
             Err(GroupError::Refused(e)) => format!(r#"{{"error": "{}"}}"#, e.code),
-            Err(GroupError::Failed(_)) => r#"{"failed": true}"#.to_owned(),
+            // What Python can't iterate is a corrupt policy: it fails alone.
+            Err(GroupError::Corrupt(_)) => r#"{"failed": true}"#.to_owned(),
+            Err(e) => panic!("case {i}: {e:?}"),
         };
-        assert_eq!(
-            json!(host.calls.lock().unwrap().clone()),
-            c["calls"],
-            "case {i}: {case}"
-        );
+        let calls = host.calls.lock().unwrap().clone();
+        assert_eq!(json!(calls), c["calls"], "case {i}: {case}");
         assert_eq!(ended, c["ended"].as_str().unwrap(), "case {i}");
+        // A group that isn't active is refused, and nothing else is done.
+        if ended.contains("not_found") {
+            assert_eq!(calls, [format!("group:{gid}")], "case {i}");
+            refused += 1;
+        }
     }
+    assert!(refused > 10, "{refused}");
 }

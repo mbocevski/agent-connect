@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::errors::{ApiError, status_for};
 use crate::pyjson::Json;
+use crate::tokens::Human;
 
 /// The fields a policy change may set (`POLICY_FIELDS`), as a request
 /// names them.
@@ -2488,8 +2489,10 @@ fn iterated(value: &Json) -> Option<Vec<Json>> {
     }
 }
 
+/// A policy's field Python can't iterate: a corrupt policy, which fails
+/// alone as the Python's `TypeError` does.
 fn not_iterable(what: &str) -> GroupError {
-    GroupError::Failed(format!("{what} isn't iterable"))
+    GroupError::Corrupt(format!("{what} isn't iterable"))
 }
 
 /// Whether this instance is the owner's only instance in the core's view
@@ -2532,7 +2535,7 @@ fn next_owner<H: MismatchHost + ?Sized>(
         let leaf = m
             .get("leaf_index")
             .and_then(py_int)
-            .ok_or_else(|| GroupError::Failed("a leaf without its index".into()))?;
+            .ok_or_else(|| GroupError::Corrupt("a leaf without its index".into()))?;
         keyed.push((leaf, m));
     }
     // Python's sorted: stable.
@@ -2658,17 +2661,29 @@ fn core_epoch<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> i64 {
     host.epoch(group_id).unwrap_or(0)
 }
 
-/// **Human-only** (the route's): the codes of a SAS run differ, or the
-/// human took the mismatch action (`sas_mismatch`, SPEC 11.5): the group
-/// view may be forked. Always accepted for an active group: the owner's
-/// last instance first hands ownership over (bounded); this instance
-/// proposes its own leave unless a hand-over didn't land; then it leaves
-/// at once, the group out of sync, and `sas_mismatch` is told. `"left"`.
+/// **Human-only**: the codes of a SAS run differ, or the human took the
+/// mismatch action (`sas_mismatch`, SPEC 11.5): the group view may be
+/// forked. Always accepted for an active group: the owner's last instance
+/// first hands ownership over (bounded); this instance proposes its own
+/// leave unless a hand-over didn't land; then it leaves at once, the group
+/// out of sync, and `sas_mismatch` is told. `"left"`.
+///
+/// It leaves the group and drops its state, so it takes the human's proof
+/// ([`Human`], which only the human's token gives): an agent's request or a
+/// peer's message can't make it.
+///
+/// ```compile_fail,E0061
+/// # use agentconnect_runtime::groups::{self, MismatchHost};
+/// async fn unproven(h: &dyn MismatchHost) {
+///     let _ = groups::sas_mismatch(h, "group", None).await;
+/// }
+/// ```
 ///
 /// # Errors
 ///
 /// `not_found` for a group that isn't active; the store's or the core's.
 pub async fn sas_mismatch<H: MismatchHost + ?Sized>(
+    _human: &Human<'_>,
     host: &H,
     group_id: &str,
     run: Option<&str>,

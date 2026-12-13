@@ -2688,7 +2688,7 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
         out = asyncio.run(service.sas_mismatch(GROUP, case["run"]))
     except DaemonError as err:  # the refusal is what is recorded
         out = {"error": err.code}
-    except TypeError:  # what Python can't iterate fails
+    except (KeyError, TypeError):  # what Python can't read or iterate fails
         out = {"failed": True}
     finally:
         setattr(groups_module, "new_msg_id", saved)  # noqa: B010
@@ -2744,6 +2744,14 @@ def _scripted_mismatches(base: dict[str, Any]) -> list[dict[str, Any]]:
         owner | {"policy": json.dumps(core | {"admins": {"ac:v0:bob": 1, "ac:v0:x": 2}})},
         owner | {"policy": json.dumps(core | {"admins": "ab"})},
         owner | {"policy": json.dumps(core | {"admins": None})},
+        # Another member's leaf without its index fails, as its KeyError does.
+        owner
+        | {
+            "leaves": [
+                *leaves,
+                {"identity": "ac:v0:carol", "instance_id_hex": "03" * 8, "mailbox_id": "m6"},
+            ]
+        },
     ]
 
 
