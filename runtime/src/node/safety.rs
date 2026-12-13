@@ -250,3 +250,168 @@ impl Recording for TxBudget<'_> {
 
     fn pulse(&self) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::test_support::{Native, node};
+    use crate::platform::{FakeClock, Storage as _};
+    use crate::policy::{Budgeted, Inbound};
+    use crate::store::trust;
+
+    fn store<R>(node: &Native, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> R {
+        node.databases().unwrap().store().transaction(f).unwrap()
+    }
+
+    fn inbound(group: &str) -> Inbound {
+        let serde_json::Value::Object(inner) = json!({"v": 0, "kind": "a2a.message"}) else {
+            unreachable!()
+        };
+        Inbound {
+            group_id: group.into(),
+            sender: "ac:v0:peer".into(),
+            instance: "00".into(),
+            inner,
+            size: 10,
+            owner: None,
+            hop: 0,
+            max_turns: 20,
+            addressed: true,
+            replayed: false,
+            card_changed: false,
+            card_problem: String::new(),
+            requested: false,
+            progress: false,
+            trigger: false,
+            admitted: false,
+        }
+    }
+
+    fn clock() -> FakeClock {
+        FakeClock::new(std::time::Duration::from_hours(482_136))
+    }
+
+    /// A tier group's profile that can't be read: its settings are clamped
+    /// to the restricted defaults, never "not a tier", and its budgets'
+    /// reader stops, so no budget is taken against a profile not read.
+    #[tokio::test]
+    async fn an_unread_tier_profile_clamps_the_settings_and_stops_the_budgets() {
+        let (_dir, node, group) = node();
+        store(&node, |tx| {
+            tx.execute("UPDATE groups SET tier = 1", &[]).map(drop)
+        });
+        let loose = store(&node, |tx| {
+            Ok(node
+                .safety
+                .settings(tx, &group)
+                .map_err(|_| StorageError::Backend("s".into())))
+        })
+        .unwrap();
+        store(&node, |tx| {
+            tx.execute("DROP TABLE auto_connections", &[]).map(drop)
+        });
+        let unread = store(&node, |tx| {
+            Ok(node
+                .safety
+                .settings(tx, &group)
+                .map_err(|_| StorageError::Backend("s".into())))
+        })
+        .unwrap();
+        assert_eq!(
+            unread, loose,
+            "the restricted defaults, as for a tier group with no rule"
+        );
+        let m = inbound(&group);
+        let stopped = store(&node, |tx| {
+            Ok(budget::tier_budget(
+                &TxBudget::new(tx, &clock()),
+                Budgeted::In(&m),
+            ))
+        });
+        assert!(stopped.is_err());
+    }
+
+    /// The budgets count against the rule that connected the stranger, and
+    /// a slot taken is given back.
+    #[tokio::test]
+    async fn a_tier_budget_counts_against_its_rule_and_a_slot_is_given_back() {
+        let (_dir, node, group) = node();
+        store(&node, |tx| {
+            tx.execute("UPDATE groups SET tier = 1", &[])?;
+            trust::add_auto(
+                tx,
+                &trust::AutoConnection {
+                    group_id: group.clone(),
+                    identity: "ac:v0:peer".into(),
+                    rule: "rule-a".into(),
+                    anchor: "a".into(),
+                    via: "knock".into(),
+                    request_id: "r-1".into(),
+                    rule_hash: "h".into(),
+                    ..trust::AutoConnection::default()
+                },
+            )
+            .map(drop)
+        });
+        let m = inbound(&group);
+        let used = |node: &Native| {
+            store(node, |tx| {
+                tx.query("SELECT key, used FROM tier_budgets ORDER BY key", &[])
+            })
+        };
+        store(&node, |tx| {
+            let budget = TxBudget::new(tx, &clock());
+            assert_eq!(budget.tier_rule(&group).unwrap(), "rule/rule-a");
+            assert!(budget::tier_budget(&budget, Budgeted::In(&m)).unwrap());
+            Ok(())
+        });
+        assert!(
+            used(&node)
+                .iter()
+                .any(|r| r[0] == crate::platform::SqlValue::Text("rule/rule-a/messages".into()))
+        );
+        store(&node, |tx| {
+            budget::tier_refund(&TxBudget::new(tx, &clock()), Budgeted::In(&m))
+                .map_err(|_| StorageError::Backend("refund".into()))
+        });
+        assert!(
+            used(&node)
+                .iter()
+                .all(|r| r[1] == crate::platform::SqlValue::Integer(0)),
+            "{:?}",
+            used(&node)
+        );
+    }
+
+    /// The human's events the budgets raise are recorded through the
+    /// caller's transaction, and wake nobody.
+    #[tokio::test]
+    async fn the_budgets_events_are_recorded_through_the_callers_transaction() {
+        let (_dir, node, group) = node();
+        store(&node, |tx| {
+            let budget = TxBudget::new(tx, &clock());
+            assert!(!budget.hidden_from_agent(None).unwrap());
+            assert!(!budget.visible_to_restricted(&group).unwrap());
+            budget
+                .exhausted(&group, "cause-1", &json!({"rule": "r"}))
+                .unwrap();
+            let id = budget.recorded(|tx| {
+                tx.query(
+                    "SELECT event_id FROM events WHERE type = 'tier_budget_exhausted'",
+                    &[],
+                )
+            });
+            let crate::platform::SqlValue::Text(id) = &id.unwrap()[0][0] else {
+                panic!("no event")
+            };
+            assert!(!budget.agent_visible(id).unwrap());
+            budget.mark_notified(id).unwrap();
+            assert!(budget.event_notified(id).unwrap());
+            budget.wake_events();
+            budget.pulse();
+            Ok(())
+        });
+    }
+}

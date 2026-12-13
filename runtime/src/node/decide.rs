@@ -866,6 +866,88 @@ mod tests {
         assert_eq!(used(&node), [vec![SqlValue::Integer(2)]]);
     }
 
+    /// Two senders using the same msg id are two messages: each is decided,
+    /// admitted and counted once, against its own budget, as the journal
+    /// key (and the admission it names) includes the sender.
+    #[tokio::test]
+    async fn two_senders_reusing_one_msg_id_are_counted_apart() {
+        const OTHER: &str = "ac:v0:other";
+        let (_dir, node, group) = node();
+        write(&node, "UPDATE groups SET tier = 1");
+        let mut from_other = event_of(&message(), false);
+        from_other["sender"] =
+            json!({"identity": OTHER, "instance_id_hex": "01", "mailbox_id": "mb-other"});
+        receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        let mut other_env = env(&group, "m-1");
+        other_env["sender"] = json!("mb-other");
+        receive::finish(&node, &other_env, &from_other, true, "receive")
+            .await
+            .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT sender, decision FROM audit WHERE direction = 'in' AND msg_id = 'm-1' \
+                 ORDER BY seq"
+            ),
+            [[PEER, "deliver"], [OTHER, "deliver"]]
+                .map(|r| r.map(|s| SqlValue::Text(s.into())).to_vec())
+        );
+        for sender in [PEER, OTHER] {
+            assert_eq!(
+                query(
+                    &node,
+                    &format!(
+                        "SELECT used FROM tier_budgets WHERE key = 'messages/{group}/{sender}'"
+                    )
+                ),
+                [vec![SqlValue::Integer(1)]],
+                "{sender}"
+            );
+        }
+    }
+
+    /// The node's held queue never declines a message `require_approval`
+    /// asks it to hold: declining is the answer for a task the human
+    /// approved, and delivers it. Until the holds' port lands, holding rolls
+    /// the message back: never delivered, nothing kept, not acked.
+    #[tokio::test]
+    async fn required_approval_never_delivers_through_the_placeholder_held_queue() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"require_approval": "inbound"}));
+        let held = node.transact(None, |t| {
+            let deciding = Deciding::new(t, &group, "k".into())?;
+            let m = Inbound {
+                group_id: group.clone(),
+                sender: PEER.into(),
+                instance: "00".into(),
+                inner: message().as_object().unwrap().clone(),
+                size: 10,
+                owner: None,
+                hop: 0,
+                max_turns: 20,
+                addressed: true,
+                replayed: false,
+                card_changed: false,
+                card_problem: String::new(),
+                requested: false,
+                progress: false,
+                trigger: false,
+                admitted: false,
+            };
+            Ok::<_, Failure>(deciding.inbound(&m))
+        });
+        assert_eq!(held.unwrap(), Decision::hold("require_approval"));
+        let (before, acks, wakes) = (written(&node), node.acks_sent(), node.delivery_wakes());
+        let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.reason, "not_ported:holds: porter3");
+        assert_eq!(written(&node), before, "nothing kept, no delivery");
+        assert_eq!((node.acks_sent(), node.delivery_wakes()), (acks, wakes));
+    }
+
     /// A restricted tier's message over its connection's daily budget is
     /// dropped as `tier_budget`, recorded and audited, and the human hears
     /// the budget is used up.
@@ -1064,6 +1146,339 @@ mod tests {
                 .map(|s| SqlValue::Text(s.into()))
                 .to_vec()]
         );
+    }
+
+    fn store<R>(node: &Native, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> R {
+        node.databases().unwrap().store().transaction(f).unwrap()
+    }
+
+    /// The peer as a member of the group, with its one instance.
+    fn peer_member(node: &Native, group: &str, verified: bool) {
+        write(
+            node,
+            &format!(
+                "INSERT INTO members (group_id, identity, display_name, verified, instances) \
+                 VALUES ('{group}', '{PEER}', 'Peer', {}, '[{{\"instance_id\": \"00\"}}]')",
+                i32::from(verified)
+            ),
+        );
+    }
+
+    /// A standing rule's connection of the peer, anchored on `anchor`.
+    fn auto(node: &Native, group: &str, anchor: &str) {
+        store(node, |tx| {
+            trust::add_auto(
+                tx,
+                &trust::AutoConnection {
+                    group_id: group.into(),
+                    identity: PEER.into(),
+                    rule: "rule-a".into(),
+                    anchor: anchor.into(),
+                    via: "knock".into(),
+                    request_id: "r-1".into(),
+                    rule_hash: "h".into(),
+                    ..trust::AutoConnection::default()
+                },
+            )
+            .map(drop)
+        });
+    }
+
+    fn decided<R>(
+        node: &Native,
+        group: &str,
+        f: impl FnOnce(
+            &Deciding<'_, '_, crate::platform::NativeTransport, crate::platform::TokioTimer>,
+        ) -> R,
+    ) -> R {
+        let mut out = None;
+        node.transact(None, |t| {
+            out = Some(f(&Deciding::new(t, group, "k".into())?));
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
+        out.unwrap()
+    }
+
+    /// A task update answering a request of this instance that asked the
+    /// peer is granted, triggers on a state the requester acts on (once),
+    /// and records it entered; a cancel is addressed only from the task's
+    /// requester.
+    #[tokio::test]
+    async fn a_task_update_triggers_its_requester_once_and_a_cancel_needs_the_requester() {
+        let (_dir, node, group) = node();
+        let now = node.now_secs();
+        store(&node, |tx| {
+            tasks::record_request(tx, &group, "req-1", None, &[PEER], None, now)
+        });
+        let mut update = inner_of(
+            "a2a.task_status",
+            &json!({"taskId": "t-1", "status": {"state": "input-required"}}),
+        );
+        update["reply_to"] = json!(["req-1"]);
+        update["to"] = json!(["*"]);
+        receive(&node, &group, "u-1", &event_of(&update, false), true)
+            .await
+            .unwrap();
+        let addressed = |node: &Native, msg_id: &str| {
+            let row = one(
+                node,
+                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
+            );
+            let SqlValue::Text(delivery) = &row[0] else {
+                panic!("no delivery")
+            };
+            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
+        };
+        assert_eq!(addressed(&node, "u-1"), true, "granted, and acted on");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT triggered FROM request_tasks WHERE msg_id = 'req-1'"
+            ),
+            [vec![SqlValue::Text(
+                r#"["TASK_STATE_INPUT_REQUIRED"]"#.into()
+            )]]
+        );
+        receive(&node, &group, "u-2", &event_of(&update, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            addressed(&node, "u-2"),
+            false,
+            "the same state again: progress"
+        );
+        // A cancel of a task this instance doesn't run: not addressed.
+        let cancel = inner_of("a2a.task_cancel", &json!({"id": "t-9"}));
+        receive(&node, &group, "c-1", &event_of(&cancel, false), true)
+            .await
+            .unwrap();
+        assert_eq!(addressed(&node, "c-1"), false);
+    }
+
+    /// A message from an instance whose connection is ending is dropped,
+    /// unless the hold is on other instances, or the connection ended and
+    /// the instance is a member again.
+    #[tokio::test]
+    async fn a_message_from_an_ending_connection_is_dropped_unless_heard() {
+        let (_dir, node, group) = node();
+        let ending = |node: &Native| decided(node, &group, |d| d.ending(PEER, "00"));
+        assert_eq!(ending(&node), None, "no connection");
+        auto(&node, &group, "a");
+        assert_eq!(ending(&node), None, "not ending");
+        store(&node, |tx| {
+            trust::set_ending(tx, &group, PEER, "revoked", Some(&["01".to_owned()])).map(drop)
+        });
+        assert_eq!(ending(&node), None, "another instance is held");
+        store(&node, |tx| {
+            trust::set_instances(tx, &group, PEER, None).map(drop)
+        });
+        let dropped = Some(Decision::drop("connection_ending"));
+        assert_eq!(ending(&node), dropped, "ending");
+        store(&node, |tx| trust::end_auto(tx, &group, PEER, 1).map(drop));
+        assert_eq!(ending(&node), dropped, "ended, and not a member");
+        peer_member(&node, &group, false);
+        assert_eq!(ending(&node), None, "a member again");
+    }
+
+    /// The sender's trust: a member the human verified is `verified`; one a
+    /// rule connected is `auto` with its rule's anchor, except an open
+    /// door's; anyone else `unverified`. The group's counts follow.
+    #[tokio::test]
+    async fn the_senders_trust_is_its_verification_or_its_rule() {
+        let (_dir, node, group) = node();
+        let trust = |node: &Native, verified| decided(node, &group, |d| d.trust_of(PEER, verified));
+        assert_eq!(trust(&node, false), ("unverified".into(), None));
+        auto(&node, &group, "anchor-1");
+        assert_eq!(
+            trust(&node, false),
+            ("auto".into(), Some("anchor-1".into()))
+        );
+        assert_eq!(
+            trust(&node, true),
+            ("verified".into(), Some("anchor-1".into()))
+        );
+        peer_member(&node, &group, false);
+        let state = decided(&node, &group, |d| {
+            (d.trust_state(), d.verified(PEER), d.display_name(PEER))
+        });
+        assert_eq!(
+            pyjson::dumps(&state.0),
+            r#"{"self": "unverified", "verified_members": 0, "auto_members": 1, "members": 2}"#
+        );
+        assert_eq!((state.1, state.2.as_deref()), (false, Some("Peer")));
+        write(
+            &node,
+            "UPDATE members SET verified = 1 WHERE identity = 'ac:v0:peer'",
+        );
+        let state = decided(&node, &group, |d| (d.trust_state(), d.verified(PEER)));
+        assert_eq!(
+            pyjson::dumps(&state.0),
+            r#"{"self": "verified", "verified_members": 1, "auto_members": 0, "members": 2}"#
+        );
+        assert!(state.1);
+        write(&node, "UPDATE auto_connections SET anchor = 'open'");
+        assert_eq!(
+            trust(&node, false),
+            ("auto".into(), None),
+            "an open door's anchor is the human's"
+        );
+    }
+
+    /// An Agent Card is never let through unchecked; whether it changed is
+    /// read against the card kept, as values.
+    #[tokio::test]
+    async fn an_agent_card_is_dropped_unchecked_and_compared_with_the_one_kept() {
+        let (_dir, node, group) = node();
+        let card = json!({"name": "Peer", "description": "d", "version": "1"});
+        let inner = inner_of("a2a.agent_card", &card);
+        let map = inner.as_object().unwrap().clone();
+        let changed = |node: &Native| decided(node, &group, |d| d.card_changed(PEER, &map));
+        assert!(changed(&node), "none kept");
+        let shaped =
+            crate::schemas::normalize("a2a.agent_card", card.as_object().unwrap()).unwrap();
+        let kept = pyjson::loads(Value::Object(shaped).to_string().as_bytes(), 16).unwrap();
+        store(&node, |tx| membership::put_card(tx, &group, PEER, &kept));
+        assert!(!changed(&node), "the same card");
+        assert!(!decided(&node, &group, |d| d
+            .card_changed(PEER, message().as_object().unwrap())));
+        assert_eq!(
+            decided(&node, &group, |d| d.card_problem(&map)),
+            "card_unchecked"
+        );
+        receive(&node, &group, "card-1", &event_of(&inner, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(
+                &node,
+                "SELECT decision, reason FROM audit WHERE msg_id = 'card-1'"
+            ),
+            ["drop", "card_unchecked"].map(|s| SqlValue::Text(s.into()))
+        );
+    }
+
+    /// The loop guard's limit: the group policy's (20 by default), and a
+    /// restricted tier's group's no more than its profile's, the restricted
+    /// defaults' when it can't be read.
+    #[tokio::test]
+    async fn the_loop_guard_limit_is_the_group_policy_within_a_tier_profile() {
+        let (_dir, node, group) = node();
+        // The method's path ties the host's lifetimes to one call.
+        #[allow(clippy::redundant_closure_for_method_calls)]
+        let turns = |node: &Native| decided(node, &group, |d| d.turns());
+        assert_eq!(turns(&node), DEFAULT_MAX_TURNS);
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.loop_guard', json('{\"max_agent_turns\": 3}'))",
+        );
+        assert_eq!(turns(&node), 3);
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.loop_guard', json('{\"max_agent_turns\": -1}'))",
+        );
+        assert_eq!(turns(&node), 0, "a negative limit allows no turn");
+        write(
+            &node,
+            "UPDATE groups SET policy = json_remove(policy, '$.loop_guard'), tier = 1",
+        );
+        let tier =
+            u64::try_from(tier::restricted_limits(None).unwrap()["max_agent_turns"]).unwrap();
+        assert_eq!(turns(&node), DEFAULT_MAX_TURNS.min(tier));
+        write(&node, "DROP TABLE auto_connections");
+        assert_eq!(
+            turns(&node),
+            DEFAULT_MAX_TURNS.min(tier),
+            "unread: the restricted defaults"
+        );
+    }
+
+    /// The hop of a message dropped as malformed: none for a human's or a
+    /// malformed hop; one more than a message it replies to; the hop it
+    /// claims when those can't be read.
+    #[tokio::test]
+    async fn a_dropped_messages_hop_is_read_else_the_claimed_one() {
+        let (_dir, node, group) = node();
+        store(&node, |tx| inbox::record_hop(tx, &group, "m-0", 6, 0));
+        let mut inner = message();
+        inner["hop"] = json!(2);
+        inner["reply_to"] = json!(["m-0", 5]);
+        let hop = |node: &Native, inner: &Value| {
+            decided(node, &group, |d| d.dropped_hop(inner.as_object().unwrap()))
+        };
+        assert_eq!(hop(&node, &inner), Some(7));
+        let mut human = inner.clone();
+        human["origin"] = json!("human");
+        assert_eq!(hop(&node, &human), None);
+        let mut bad = inner.clone();
+        bad["hop"] = json!(-1);
+        assert_eq!(hop(&node, &bad), None);
+        write(&node, "DROP TABLE hops");
+        assert_eq!(hop(&node, &inner), Some(2), "unread: the claimed hop");
+    }
+
+    /// A human's resume, received, starts the loop guard again; its hop is
+    /// kept for the messages that reply to it.
+    #[tokio::test]
+    async fn a_received_human_resume_resets_the_loop_guard() {
+        let (_dir, node, group) = node();
+        store(&node, |tx| {
+            store::kv::set(tx, &format!("loop_paused/{group}"), "1")
+        });
+        let mut resume = inner_of("control.resume", &json!({}));
+        resume["origin"] = json!("human");
+        receive(&node, &group, "r-1", &event_of(&resume, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'loop_paused/{group}'")
+            ),
+            [vec![SqlValue::Text("0".into())]]
+        );
+    }
+
+    /// The safety policy failing to read the group's settings fails the
+    /// message, its decision the strict one meanwhile: nothing is kept and
+    /// it is not acked. So does a group that isn't there.
+    #[tokio::test]
+    async fn a_failure_of_the_policy_fails_the_message() {
+        let (_dir, node, group) = node();
+        write(&node, "DROP TABLE group_safety");
+        let (before, acks) = (written(&node), node.acks_sent());
+        let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
+        assert_eq!((written(&node), node.acks_sent()), (before, acks));
+        node.transact(None, |t| {
+            let deciding = Deciding::new(t, &group, "k".into())?;
+            assert!(deciding.frame_text(), "unread: framed");
+            let m = Inbound {
+                group_id: group.clone(),
+                sender: PEER.into(),
+                instance: "00".into(),
+                inner: message().as_object().unwrap().clone(),
+                size: 10,
+                owner: None,
+                hop: 0,
+                max_turns: 20,
+                addressed: true,
+                replayed: false,
+                card_changed: false,
+                card_problem: String::new(),
+                requested: false,
+                progress: false,
+                trigger: false,
+                admitted: false,
+            };
+            assert_eq!(deciding.inbound(&m), Decision::drop(UNDECIDED));
+            assert!(deciding.finish(Err(not_ported("x"))).is_err());
+            assert!(Deciding::new(t, "no-such-group", "k".into()).is_err());
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
     }
 
     /// A seam that answers (the floor's judgement: ignored) and lets the
