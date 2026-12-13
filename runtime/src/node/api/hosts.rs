@@ -672,7 +672,7 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
                 decision,
                 reason,
             },
-            audit_keep(self.host.t.node),
+            self.host.t.node.audit_keep(),
         )
     }
 

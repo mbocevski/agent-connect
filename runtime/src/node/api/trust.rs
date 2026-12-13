@@ -665,7 +665,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::node::apply::tests::{Native, node};
+    use crate::node::test_support::{Native, node};
     use crate::platform::Storage as _;
     use crate::sas::run::{Error as RunFailure, RunError};
     use crate::succession::SuccessionError;
