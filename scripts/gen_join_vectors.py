@@ -10,8 +10,13 @@ one request to the next, with the clock moving on between them. The request's
 transaction is the stand-in's (``_apply``): what it records is the next
 slice's.
 
+``testdata/runtime-join-record.json``: a verified request's transaction, the
+engine's own body over a stand-in whose transaction, ledger, rules and
+approval are scripted, with what follows its commit.
+
 ``daemon/tests/test_join_vectors.py`` recomputes them; the Rust runtime
-checks them (``runtime/tests/join_receive_vectors.rs``).
+checks them (``runtime/tests/join_receive_vectors.rs``,
+``runtime/tests/join_record_vectors.rs``).
 
 usage: gen_join_vectors.py [--check]
 """
@@ -289,6 +294,287 @@ def receive_vectors() -> dict[str, Any]:
     return {"cases": cases}
 
 
+# -- a verified request's transaction -------------------------------------------
+
+RECORD_OUT = ROOT / "testdata" / "runtime-join-record.json"
+ME = "ac:v0:me"
+
+
+def _record_case(rng: random.Random) -> dict[str, Any]:
+    """A request the core verifies, and everything its transaction reads."""
+    replica = rng.choice([False] * 12 + [True])
+    identity = rng.choice([ME] * 3 + ["ac:v0:jo"] if replica else ["ac:v0:jo"])
+    approval = None
+    if rng.choice([True, True, False]):
+        approval = {
+            "rule": rng.choice(["friends", "intros"]),
+            "anchor": rng.choice(["pinned", "introduction", "domain"]),
+            "hash": "h1",
+        }
+    ruled = rng.choice(
+        [None] + [{"approval": approval, "capped": rng.choice([[], [["busy", "per_day"]]])}] * 3
+    )
+    return {
+        "invite": {
+            "invite_id": "inv1",
+            "group_id": GROUP,
+            "expires_at": START + 86_400,
+            "max_uses": rng.choice([1, 5]),
+            "status": "open",
+            "replica": replica,
+            "instance": rng.choice([None, None, "0000000000000000", "00000000000000ff"]),
+            "pinned_only": rng.choice([False] * 7 + [True]),
+            "no_fallback": rng.choice([False] * 9 + [True]),
+            "or_introduced": rng.choice([False, True]),
+        },
+        "identity": identity,
+        "msg_id": _b64(rng.randbytes(16)),
+        "kp_ref": _b64(rng.randbytes(16)),
+        "ledger_count": rng.choice([0] * 9 + [3, 64]),
+        "ledger_seen": rng.choice([False, False, True]),
+        "remember": rng.choice([None] * 16 + ["join_replay", "join_ledger_full"]),
+        "room": rng.choice([None, None, None, 3, 3, 0]),
+        "group": rng.choice(
+            [
+                {"owner": ME, "remove": "owner"},
+                {"owner": ME, "remove": "owner"},
+                {"owner": ME, "remove": "owner"},
+                {"owner": ME, "remove": "owner"},
+                {"owner": "ac:v0:bob", "remove": "owner"},
+                None,
+            ]
+        ),
+        "earlier": rng.choice([None] * 6 + ["revoked", "lifetime"]),
+        "introductions": rng.choice([0, 1, 2]),
+        "ruled": ruled,
+        "approval_taken": rng.choice([False] * 14 + [True]),
+        "identity_pending": rng.choice([0] * 10 + [1, 4]),
+        "invite_pending": rng.choice([0] * 12 + [2, 32]),
+        "max_pending": 32,
+        "auto_approve": rng.choice([False, True]),
+        "picked": rng.choice([True, False]),
+        "auto_open": rng.choice([False] * 5 + [True]),
+        "expiry": rng.choice([None, START + 3600]),
+        "approve": rng.choice(["ok"] * 6 + ["group_full", "invite_not_open"]),
+        "connected": rng.choice([False, True]),
+    }
+
+
+def _record_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one stand-in per call
+    from unittest import mock  # noqa: PLC0415
+
+    from agentconnect.runtime import evaluation  # noqa: PLC0415
+    from agentconnect.runtime import ledger as replay  # noqa: PLC0415
+    from agentconnect.runtime.engine import DaemonError, Engine  # noqa: PLC0415
+    from agentconnect.store import GroupRow, OpenConnectionError  # noqa: PLC0415
+
+    rec = _Calls()
+    inv = case["invite"]
+    env = {
+        "v": 0,
+        "kind": "join_request",
+        "msg_id": case["msg_id"],
+        "sender": SENDER,
+        "ct": _b64(json.dumps({"invite_id": "inv1", "mailbox_id": SENDER}).encode()),
+    }
+
+    def verify(raw: bytes, obj: Any, sender: str) -> Any:
+        rec.call(f"verify:{sender}:ok")
+        return types.SimpleNamespace(
+            identity=case["identity"],
+            display_name="Jo",
+            mailbox_id=sender,
+            instance_id=0,
+            key_package_ref=base64.urlsafe_b64decode(case["kp_ref"] + "=="),
+            forget_after=START + 90_000,
+        )
+
+    def remember(store: Any, ledger: str, core: Any, fn: Any, **kw: Any) -> Any:
+        rec.call(
+            f"remember:{ledger}:{kw['entry_id']}:{_b64(kw['kp_ref'])}:{kw['forget_after']}:"
+            f"{kw['invite_id']}:{case['remember']}"
+        )
+        return case["remember"]
+
+    def decide(store: Any, request: Any, *, active: bool, now: int) -> Any:
+        rec.call(
+            f"decide:{request.via}:{request.identity}:{request.invite_id}:{request.group_id}:"
+            f"{request.pinned_only}:{request.or_introduced}:{len(request.introductions)}"
+        )
+        ruled = case["ruled"]
+        if ruled is None:
+            return types.SimpleNamespace(approval=None, capped=[])
+        a = ruled["approval"]
+        return types.SimpleNamespace(
+            approval=None if a is None else types.SimpleNamespace(**a),
+            capped=[tuple(c) for c in ruled["capped"]],
+        )
+
+    def group(group_id: str) -> Any:
+        rec.call(f"group:{group_id}")
+        policy = case["group"]
+        if policy is None:
+            return None
+        return GroupRow(group_id, "Ops", "", policy, "", "active", False, None, 1, 0, 0, 0)
+
+    def auto_connections(group_id: str) -> dict[str, Any]:
+        rec.call(f"auto_connections:{group_id}")
+        rows: dict[str, Any] = {}
+        if case["earlier"] is not None:
+            rows[case["identity"]] = {"ending": case["earlier"]}
+        if case["connected"]:
+            rows.setdefault(case["identity"], {"ending": None})
+        return rows
+
+    def add_auto(row: dict[str, Any]) -> None:
+        rec.call(f"add_auto:{json.dumps(row)}:{case['auto_open']}")
+        if case["auto_open"]:
+            raise OpenConnectionError(row["group_id"], row["identity"])
+
+    def approve_join(request_id: str) -> None:
+        rec.call(f"approve_join:{request_id}:{case['approve']}")
+        if case["approve"] != "ok":
+            raise DaemonError(case["approve"], "refused")
+
+    async def tell_capped(capped: Any) -> None:
+        rec.call(f"tell_capped:{json.dumps(capped)}")
+
+    async def emit(group_id: str | None, kind: str, **data: Any) -> None:
+        rec.call(f"emit:{group_id}:{kind}:{json.dumps(data)}")
+
+    async def apply(path: str, body: Any) -> str:
+        rec.call(f"tx:{path}")
+        try:
+            out = await body()
+        except Exception:
+            rec.call("tx_rollback")
+            raise
+        rec.call(f"tx_end:{out}")
+        return str(out)
+
+    def audit(group_id: str, direction: str, **kw: Any) -> None:
+        rec.call(
+            f"audit:{group_id}:{direction}:{kw['sender']}:{kw['msg_id']}:{kw['kind']}:"
+            f"{kw['size']}:{kw['decision']}:{kw['reason']}"
+        )
+
+    intro = [
+        types.SimpleNamespace(intro_id=f"i{n}", introducer="ac:v0:al")
+        for n in range(case["introductions"])
+    ]
+
+    def candidates(identity: str, now: int, since: int) -> tuple[Any, ...]:
+        rec.call(f"introductions:{identity}")
+        return tuple(intro)
+
+    def pick(rule: str, found: tuple[Any, ...]) -> Any:
+        rec.call(f"pick_introduction:{rule}:{len(found)}:{case['picked']}")
+        return found[0] if case["picked"] and found else None
+
+    def use(used: Any, request_id: str) -> dict[str, Any]:
+        rec.call(f"use_introduction:{used.intro_id}:{request_id}")
+        return {"introducer": used.introducer, "intro_id": used.intro_id, "intro_group": "g9"}
+
+    engine = types.SimpleNamespace(
+        store=types.SimpleNamespace(
+            record_inbox=lambda row, msg_id, _gid, state, _now: rec.call(
+                f"record_inbox:{row}:{msg_id}:{state}"
+            ),
+            invite=lambda i: rec.call(f"invite:{i}") or dict(inv),
+            uses_taken=lambda i: rec.call(f"uses_taken:{i}") or 0,
+            join_ledger_count=lambda i: rec.call(f"ledger_count:{i}") or case["ledger_count"],
+            approval=lambda r: (
+                rec.call(f"approval:{r}") or ("x" if case["approval_taken"] else None)
+            ),
+            open_approval_for=lambda k: rec.call(f"open_approval_for:{k}"),
+            pending_approvals_for=lambda i, since: (
+                rec.call(f"pending:{i}:None:{since}") or case["invite_pending"]
+            ),
+            pending_approvals_of=lambda i, ident, since: (
+                rec.call(f"pending:{i}:{ident}:{since}") or case["identity_pending"]
+            ),
+            add_approval=lambda a: rec.call(f"add_approval:{json.dumps(a)}"),
+            group=group,
+            auto_connections=auto_connections,
+            add_auto_connection=add_auto,
+            add_rule_use=lambda rule, now: rec.call(f"add_rule_use:{rule}"),
+        ),
+        client=types.SimpleNamespace(verify_join_request=verify),
+        safety=types.SimpleNamespace(audit=audit),
+        config=types.SimpleNamespace(
+            policy_max_failed_joins_per_invite=3,
+            policy_join_ledger_per_invite=64,
+            policy_max_pending_joins_per_invite=case["max_pending"],
+            auto_approve=case["auto_approve"],
+        ),
+        groups=types.SimpleNamespace(
+            room=lambda g: rec.call(f"room:{g}") or case["room"],
+        ),
+        rules=types.SimpleNamespace(
+            active=True,
+            expiry=lambda rule, now: rec.call(f"rule_expiry:{rule}") or case["expiry"],
+            approved=lambda g, via, r: rec.call(f"rule_approved:{g}:{via}:{r}"),
+            tell_capped=tell_capped,
+        ),
+        introductions=types.SimpleNamespace(candidates=candidates, pick=pick, use=use),
+        knocks=types.SimpleNamespace(wake=lambda: rec.call("wake_knocks")),
+        _join_ledger=types.SimpleNamespace(
+            seen=lambda key, ref: (
+                rec.call(f"ledger_seen:{key.decode()}:{_b64(ref)}") or case["ledger_seen"]
+            ),
+        ),
+        _load_join_ledger=lambda: rec.call("reload_ledger"),
+        _join_failures={},
+        _join_failures_told={},
+        _join_forgeries={},
+        _join_forgeries_told={},
+        _join_resends={},
+        _join_resends_told={},
+        me=ME,
+        now=lambda: START,
+        emit=emit,
+        _apply=apply,
+        _approve_join=approve_join,
+        _invite_object=lambda row: rec.call(f"invite_object:{row['invite_id']}") or object(),
+        _not_pinned=Engine._not_pinned,
+    )
+    for name in (
+        "_on_join_request",
+        "_invite_closed",
+        "_verify_join",
+        "_early_drop",
+        "_over_join_quota",
+        "_join_taken",
+        "_identity_requests",
+        "_join_recorded",
+        "_rule_decision",
+        "_rule_approves",
+        "_auto_approve",
+        "_tell_join_flood",
+    ):
+        setattr(engine, name, types.MethodType(getattr(Engine, name), engine))
+    try:
+        with (
+            mock.patch.object(replay, "remember", remember),
+            mock.patch.object(evaluation, "decide", decide),
+        ):
+            asyncio.run(engine._on_join_request(env))
+        ended: dict[str, Any] = {"ok": None}
+    except DaemonError as e:
+        ended = {"refused": e.code}
+    return {"env": env, "calls": rec.calls, "ended": ended}
+
+
+def record_vectors() -> dict[str, Any]:
+    """A verified request's transaction, for ``testdata/runtime-join-record.json``."""
+    rng = random.Random(SEED + 1)  # noqa: S311 - test vectors, not secrets
+    cases = []
+    for _ in range(200):
+        case = _record_case(rng)
+        cases.append({"case": case, **_record_run(case)})
+    return {"cases": cases}
+
+
 def render(data: dict[str, Any]) -> str:
     """One case per line, compact within it."""
     lines = ["{"]
@@ -307,7 +593,7 @@ def render(data: dict[str, Any]) -> str:
 
 def outputs() -> dict[Path, str]:
     """Each vector file and what it should hold."""
-    return {RECEIVE_OUT: render(receive_vectors())}
+    return {RECEIVE_OUT: render(receive_vectors()), RECORD_OUT: render(record_vectors())}
 
 
 def main(argv: list[str]) -> int:

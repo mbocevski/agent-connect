@@ -1,9 +1,11 @@
-"""Contract vector ``testdata/runtime-join-receive.json``: what the Python
+"""Contract vectors ``testdata/runtime-join-receive.json`` and
+``testdata/runtime-join-record.json``: what the Python
 runtime's join path answers for a set of inputs, which the Rust runtime must
-answer too (``runtime/tests/join_receive_vectors.rs``, ADR-011). This test
-recomputes every answer from the Python modules, so the file can't drift from
-them: after a change to how the engine receives, verifies or counts join
-requests, run ``scripts/gen_join_vectors.py``."""
+answer too (``runtime/tests/join_receive_vectors.rs``,
+``runtime/tests/join_record_vectors.rs``, ADR-011). This test
+recomputes every answer from the Python modules, so the files can't drift from
+them: after a change to how the engine receives, verifies, counts or records
+join requests, run ``scripts/gen_join_vectors.py``."""
 
 from __future__ import annotations
 
