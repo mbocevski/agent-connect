@@ -833,9 +833,8 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     assert!(!Frames::fail_entry_bare(&node, &welcome).await);
     // What a frame's settling and acking go through.
     FrameFailing::settle_recorded(&node, &env).await.unwrap();
-    // A message recorded done is acked; a pending one stays at the relay
-    // while its group's pending messages may be over their limits (the
-    // delivery decision's port), marked unacked.
+    // A message recorded done is acked; so is a pending one while its
+    // group's pending messages are within their limits.
     FrameFailing::ack_recorded(&node, &env, "done")
         .await
         .unwrap();
@@ -843,9 +842,9 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     FrameFailing::ack_recorded(&node, &env, "pending")
         .await
         .unwrap();
-    assert_eq!(node.acks_sent(), 1);
-    Dispatching::ack(&node, "m-5").await;
     assert_eq!(node.acks_sent(), 2);
+    Dispatching::ack(&node, "m-5").await;
+    assert_eq!(node.acks_sent(), 3);
     node.stop().await;
 }
 
@@ -963,8 +962,11 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.execute(
-                "INSERT INTO groups (group_id, name, purpose, adapter, epoch, created_at, \
-                 last_own_commit_at) VALUES (?, 'Trip', 'Plan', 'a2a', ?, 0, 0)",
+                // A moderated floor: whom it triggers is the floor register's
+                // (its port), so the effects stop there and wait.
+                "INSERT INTO groups (group_id, name, purpose, policy, adapter, epoch, \
+                 created_at, last_own_commit_at) \
+                 VALUES (?, 'Trip', 'Plan', '{\"floor\": \"moderated\"}', 'a2a', ?, 0, 0)",
                 &[
                     SqlValue::Text(group_id.clone()),
                     SqlValue::Integer(i64::try_from(epoch).unwrap()),
@@ -1042,9 +1044,9 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     assert_eq!(node.acks_sent(), 1, "the effects' frame waits unacked");
     assert_eq!(inbox(), SqlValue::Integer(0));
     // Its effects went past the fork watch and the messages the daemon
-    // keeps to itself (an agent message isn't one), stopped at the delivery
-    // decision (its port), and rolled back whole: the message counted
-    // toward the key update was not kept.
+    // keeps to itself (an agent message isn't one), stopped in the delivery
+    // decision at the floor register (its port), and rolled back whole: the
+    // message counted toward the key update was not kept.
     let counted = databases
         .store()
         .transaction(|tx| {
@@ -1059,7 +1061,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         r.event == "not_ported"
             && r.fields
                 .iter()
-                .any(|(k, v)| k == "owner" && v == "MAR-389 N3b")
+                .any(|(k, v)| k == "owner" && v == "floor: porter3")
     }));
 
     // The checks before the core would mark the group out of sync after
@@ -1193,6 +1195,116 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .unwrap();
     assert_eq!(kept.as_deref(), Some(watched.as_str()));
     assert_eq!(node.acks_sent(), acks + 1, "refused and acked");
+
+    // A peer reusing a msg id. (b) While the first message's journal entry
+    // is pending, a second with the same msg id and other bytes is refused
+    // by the core (its journal holds that key for other bytes): acked, with
+    // nothing recorded or counted, and the first's entry stays pending. The
+    // first's own bytes again are its event, replayed, and counted no more.
+    // (a) Once the first is recorded, a third with the same msg id is
+    // settled and acked, never decided again. None of the sender's rate (1
+    // here) was spent: an attempt that a seam rolled back gave its count
+    // back (the first attempts of `m-1` and `m-reuse`), and the replay that
+    // recorded `m-reuse` isn't counted, as a replay never is. It has room
+    // for exactly one more.
+    let sql = |text: &str| {
+        databases
+            .store()
+            .transaction(|tx| tx.execute(text, &[]).map(drop))
+            .unwrap();
+    };
+    sql("DELETE FROM kv WHERE key LIKE 'fork-watch/%'");
+    databases
+        .store()
+        .transaction(|tx| {
+            let Value::Object(limits) = json!({"sender_per_minute": 1}) else {
+                unreachable!()
+            };
+            agentconnect_runtime::store::policy::set_safety_overrides(tx, &group_id, &limits)
+        })
+        .unwrap();
+    let mut sealed = |text: &str| {
+        let inner = serde_json::to_vec(&json!({
+            "v": 0, "seq": 2, "sender": peer.instance().identity(),
+            "instance_id": peer.instance().cert().instance_id_hex(), "to": ["*"], "hop": 0,
+            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": text}]},
+        }))
+        .unwrap();
+        group.seal(&peer, &inner).unwrap()
+    };
+    let (first, second, third) = (sealed("first"), sealed("second"), sealed("third"));
+    let waits = node
+        .handle_env(&env("m-reuse", &sender, &first))
+        .await
+        .unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded, "the floor's port");
+    let acks = node.acks_sent();
+    node.handle_env(&env("m-reuse", &sender, &second))
+        .await
+        .unwrap();
+    assert_eq!(
+        node.acks_sent(),
+        acks + 1,
+        "the other bytes: refused, acked"
+    );
+    let reused = agentconnect_runtime::envelope::journal_key(&sender, "m-reuse");
+    assert_eq!(pending().iter().filter(|e| e.key == reused).count(), 1);
+    sql("UPDATE groups SET policy = json_set(policy, '$.floor', 'free')");
+    node.handle_env(&env("m-reuse", &sender, &first))
+        .await
+        .unwrap();
+    let delivery = |msg_id: &str| {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT state, json_extract(delivery, '$.body.parts[0].text') FROM inbox \
+                     WHERE msg_id = ?",
+                    &[SqlValue::Text(msg_id.into())],
+                )
+            })
+            .unwrap()
+    };
+    let recorded = [vec![
+        SqlValue::Text("pending".into()),
+        SqlValue::Text("first".into()),
+    ]];
+    assert_eq!(delivery("m-reuse"), recorded, "the first's event, replayed");
+    node.handle_env(&env("m-reuse", &sender, &third))
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery("m-reuse"),
+        recorded,
+        "recorded: settled, not decided"
+    );
+    assert_eq!(node.acks_sent(), acks + 3, "each acked");
+    let audited = || {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT msg_id, decision, reason FROM audit \
+                     WHERE direction = 'in' AND msg_id LIKE 'm-r%' ORDER BY seq",
+                    &[],
+                )
+            })
+            .unwrap()
+    };
+    for msg_id in ["m-rate-1", "m-rate-2"] {
+        node.handle_env(&env(msg_id, &sender, &sealed(msg_id)))
+            .await
+            .unwrap();
+    }
+    let row = |m: &str, d: &str, r: &str| [m, d, r].map(|s| SqlValue::Text(s.into())).to_vec();
+    assert_eq!(
+        audited(),
+        [
+            row("m-reuse", "deliver", ""),
+            row("m-rate-1", "deliver", ""),
+            row("m-rate-2", "drop", "rate_limited"),
+        ]
+    );
 
     // Settling a group that ended deletes it from the core.
     agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
@@ -1386,7 +1498,7 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
     let waits = |result: Result<(), Failure>, owner: &str| {
         let failure = result.unwrap_err();
         assert_eq!(failure.kind, Kind::WaitsUnbounded, "{owner}");
-        assert_eq!(failure.reason, "not_ported");
+        assert_eq!(failure.reason, format!("not_ported:{owner}"));
         let named = records().lock().unwrap().iter().any(|r| {
             r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == owner)
         });
@@ -1419,8 +1531,9 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
 }
 
 /// A message recorded already is settled and acked again, unless it is
-/// pending while its group's pending messages may be over their limits:
-/// then its copy stays at the relay, marked unacked. A message for a group
+/// pending while its group's pending messages are past their limits (here:
+/// the oldest waited more than a week): then its copy stays at the relay,
+/// marked unacked. A message for a group
 /// this node holds but no longer takes part in is dropped and acked, with
 /// no inbox row.
 #[tokio::test]
@@ -1445,8 +1558,8 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     };
     for (msg_id, state) in [("m-done", "done"), ("m-pending", "pending")] {
         sql(
-            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
-             VALUES ('ac:v0:peer', ?, ?, ?, 0)",
+            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at, delivery) \
+             VALUES ('ac:v0:peer', ?, ?, ?, 0, '{}')",
             &[
                 SqlValue::Text(msg_id.into()),
                 SqlValue::Text(group.clone()),

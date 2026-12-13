@@ -19,10 +19,9 @@
 //! lost. Until the knocks' port says whether a knock waits, a Welcome may
 //! always still come, so a message for a group this node doesn't hold is
 //! parked; parking keeps nothing until the joins' port releases it, so the
-//! message is left unacked and the relay delivers it again. Until the
-//! delivery decision (N3b) says whether a group's pending messages are over
-//! their limits, a pending message's copy stays at the relay (unacked), as
-//! it does when they are.
+//! message is left unacked and the relay delivers it again. A pending
+//! message's copy stays at the relay (unacked) while its group's pending
+//! messages are past their limits, or when they can't be read.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::PoisonError;
@@ -33,6 +32,7 @@ use serde_json::Value;
 
 use super::inbound::{not_ported, storage};
 use super::{Node, event};
+use crate::deliver::{PENDING_MAX_AGE_SECS, PENDING_MAX_BYTES};
 use crate::envelope;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::journal;
@@ -130,7 +130,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.send_ack(msg_id))
+        self.acked(msg_id)
     }
 
     /// A knock for one of this node's doors: the knocks' port.
@@ -217,7 +217,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Malforming for Node<T, M> {
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.send_ack(msg_id))
+        self.acked(msg_id)
     }
 }
 
@@ -256,10 +256,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
                 self.tx(|tx| {
                     inbox::record(tx, sender, &msg_id, Some(group_id), "done", now, None, None)
                 })?;
-                self.send_ack(&msg_id).await;
+                self.send_ack(&msg_id);
                 return Ok(());
             }
-            self.send_ack(&msg_id).await;
+            self.send_ack(&msg_id);
             let (group, kind) = (
                 crate::log::hid_str(Some(group_id)),
                 text(env, "kind").unwrap_or(""),
@@ -271,7 +271,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.send_ack(msg_id))
+        self.acked(msg_id)
     }
 
     fn misbehaving<'a>(
@@ -426,11 +426,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         settle::Settle::wake_delivery(self);
     }
 
-    /// Whether the group's pending messages are over their limits: the
-    /// delivery decision (N3b). Until then they are taken to be, so a
-    /// pending message's copy stays at the relay, unacked.
-    fn pending_over(&self, _: &str) -> bool {
-        true
+    /// Whether the group's pending messages are past their limits
+    /// (`_pending_over`), read from the inbox's pending index. A store that
+    /// can't be read is the strict answer: past them, so the message's copy
+    /// stays at the relay, unacked.
+    fn pending_over(&self, group_id: &str) -> bool {
+        let now = self.now_secs();
+        self.tx(|tx| inbox::pending_load(tx, group_id))
+            .map_or(true, |(size, oldest)| {
+                size > PENDING_MAX_BYTES
+                    || oldest.is_some_and(|oldest| now - oldest > PENDING_MAX_AGE_SECS)
+            })
     }
 
     fn mark_unacked(&self, sender: &str, msg_id: &str) {
@@ -438,7 +444,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.send_ack(msg_id))
+        self.acked(msg_id)
     }
 
     fn pulse(&self) {

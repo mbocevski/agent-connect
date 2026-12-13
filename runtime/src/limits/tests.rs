@@ -485,6 +485,37 @@ fn clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::new(Duration::from_hours(482_136)))
 }
 
+/// A recording limiter hands over what it counted, once; given back, those
+/// counts leave their windows, and the rate has room again. A limiter that
+/// doesn't record hands over nothing, and a count no longer in its window
+/// is given back as nothing.
+#[test]
+fn counts_taken_are_handed_over_once_and_can_be_given_back() {
+    let clock = clock();
+    let limits = Limits::default();
+    let mut plain = limiter(&clock);
+    assert!(plain.allow("g", "a", &limits, Some("id"), "in"));
+    assert!(plain.taken().is_empty(), "not recording");
+    let mut rl = limiter(&clock).recording();
+    assert!((0..SENDER_PER_MINUTE).all(|_| rl.allow("g", "a", &limits, Some("id"), "in")));
+    let taken = rl.taken();
+    assert_eq!(
+        taken.len(),
+        3 * SENDER_PER_MINUTE,
+        "sender, group and identity windows"
+    );
+    assert!(rl.taken().is_empty(), "handed over once");
+    assert!(!rl.allow("g", "a", &limits, Some("id"), "in"), "full");
+    rl.give_back(&taken[..3]);
+    assert!(
+        rl.allow("g", "a", &limits, Some("id"), "in"),
+        "one message's room again"
+    );
+    rl.forget_group("g");
+    rl.give_back(&taken);
+    assert!(rl.allow("g", "a", &limits, Some("id"), "in"));
+}
+
 #[test]
 fn rates_per_sender_and_group() {
     let clock = clock();

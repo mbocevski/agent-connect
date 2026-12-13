@@ -571,7 +571,7 @@ pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::node::apply::tests::{Native, node};
+    use crate::node::test_support::{Native, node};
     use crate::platform::{SqlValue, Storage as _};
     use crate::sas::run::RunError;
     use crate::tokens::HumanDigest;
@@ -733,7 +733,7 @@ pub(super) mod tests {
         use crate::platform::{FakeClock, ManualTimer};
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-        let (_dir, node, group) = crate::node::apply::tests::node_on(clock, Arc::clone(&timer));
+        let (_dir, node, group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
         let node = Arc::new(node);
         with_peer(&*node, &group);
         let run = start(&*node, &group)["run"].as_str().unwrap().to_owned();
@@ -1184,7 +1184,7 @@ pub(super) mod tests {
         use crate::platform::{FakeClock, ManualTimer};
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-        let (_dir, node, group) = crate::node::apply::tests::node_on(clock, Arc::clone(&timer));
+        let (_dir, node, group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
         let node = Arc::new(node);
         with_peer(&*node, &group);
         start(&*node, &group);

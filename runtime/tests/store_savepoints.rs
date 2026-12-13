@@ -1338,3 +1338,99 @@ fn a_step_that_panics_is_rolled_back() {
     );
     assert!(ran.lock().unwrap().is_empty());
 }
+
+/// Undo `what` if the transaction it is left in doesn't commit: it is pushed
+/// to `ran` when it runs.
+fn undo(ran: &Ran, what: &'static str) {
+    let ran = std::sync::Arc::clone(ran);
+    agentconnect_runtime::after_commit::on_rollback(Box::new(move || {
+        ran.lock().unwrap().push(what);
+    }));
+}
+
+/// A store step that is rolled back, failing or panicking, runs its own
+/// undos at once and drops its own after-commit actions; one that is
+/// released hands both to the transaction, whose commit runs its actions
+/// and drops its undos. What was left before the step waits for the
+/// transaction's end, untouched.
+#[test]
+fn a_step_rolled_back_runs_its_own_undos_and_a_kept_one_hands_them_on() {
+    use agentconnect_runtime::after_commit;
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let ran = Ran::default();
+    after_commit::transaction(|| {
+        store.transaction(|tx| {
+            undo(&ran, "undo, before the step");
+            leave(&ran, "the caller's");
+            let failed: Result<(), StorageError> = savepoint(tx, |_| {
+                undo(&ran, "undo, rolled back");
+                leave(&ran, "left, rolled back");
+                Err(StorageError::Backend("the step failed".into()))
+            });
+            assert!(failed.is_err());
+            assert_eq!(
+                *ran.lock().unwrap(),
+                vec!["undo, rolled back"],
+                "at once, its own only"
+            );
+            // A step that panics is rolled back as the panic goes on: its
+            // own undos run then too.
+            let quiet = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                savepoint(&mut *tx, |_| {
+                    undo(&ran, "undo, panicked");
+                    leave(&ran, "left, panicked");
+                    if true {
+                        panic!("the step panics");
+                    }
+                    Ok::<(), StorageError>(())
+                })
+            }));
+            std::panic::set_hook(quiet);
+            assert!(caught.is_err());
+            assert_eq!(
+                *ran.lock().unwrap(),
+                vec!["undo, rolled back", "undo, panicked"],
+                "at once, its own only"
+            );
+            savepoint(tx, |_| {
+                undo(&ran, "undo, kept");
+                leave(&ran, "left, kept");
+                Ok::<(), StorageError>(())
+            })
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        *ran.lock().unwrap(),
+        vec![
+            "undo, rolled back",
+            "undo, panicked",
+            "the caller's",
+            "left, kept"
+        ],
+        "committed: the kept step's action runs, no other undo does"
+    );
+    // The same steps in a transaction that fails: every undo left in it
+    // runs, newest first, and no action does.
+    let ran = Ran::default();
+    let failed: Result<(), StorageError> = after_commit::transaction(|| {
+        store.transaction(|tx| {
+            undo(&ran, "undo, before the step");
+            savepoint(tx, |_| {
+                undo(&ran, "undo, kept");
+                leave(&ran, "left, kept");
+                Ok::<(), StorageError>(())
+            })?;
+            Err(StorageError::Backend("the transaction failed".into()))
+        })
+    });
+    assert!(failed.is_err());
+    assert_eq!(
+        *ran.lock().unwrap(),
+        vec!["undo, kept", "undo, before the step"]
+    );
+}

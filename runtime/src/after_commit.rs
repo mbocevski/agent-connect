@@ -25,6 +25,15 @@
 //! only, never its data) and the actions after it still run. An action that
 //! queues another runs it at once: the transaction is over by then.
 //! Actions are synchronous; one with async work schedules it.
+//!
+//! The other way round, [`on_rollback`] undoes what lives outside the
+//! database when the transaction doesn't commit: in-memory state the
+//! transaction changed (a rate limiter's counts) is given back if it fails
+//! or panics, newest first, and the undo is dropped once it commits. A
+//! savepoint that rolls back runs the undos queued after it. Outside a
+//! transaction there is nothing to roll back: the undo is dropped. Any
+//! in-memory limiter a transaction counts in registers its give-back here,
+//! holding its state by `Arc` (an action is `'static`).
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -35,6 +44,30 @@ pub type Action = Box<dyn FnOnce() + Send + 'static>;
 thread_local! {
     /// The actions queued in the transaction open on this thread, if one is.
     static QUEUE: RefCell<Option<Vec<Action>>> = const { RefCell::new(None) };
+    /// The undos queued in it ([`on_rollback`]).
+    static UNDO: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `undo` if the transaction open on this thread doesn't commit (it
+/// fails, or panics), newest first; drop it once it commits. Outside a
+/// transaction, nothing can roll back: it is dropped.
+pub fn on_rollback(undo: Action) {
+    let open = QUEUE.with(|queue| queue.borrow().is_some());
+    if open {
+        UNDO.with(|u| u.borrow_mut().push(undo));
+    }
+}
+
+/// Run the undos queued from `at` on, newest first.
+fn undo_from(at: usize) {
+    let undos = UNDO.with(|u| u.borrow_mut().split_off(at));
+    for undo in undos.into_iter().rev() {
+        run(undo);
+    }
+}
+
+fn undo_len() -> usize {
+    UNDO.with(|u| u.borrow().len())
 }
 
 /// Run `action` once the transaction open on this thread commits, or now
@@ -60,12 +93,20 @@ fn run(action: Action) {
 }
 
 /// Clears this thread's queue however the transaction ends, a panic
-/// included: what it queued is dropped unless it committed.
-struct Open;
+/// included: what it queued is dropped unless it committed, and its undos
+/// run unless it did.
+struct Open {
+    committed: bool,
+}
 
 impl Drop for Open {
     fn drop(&mut self) {
         QUEUE.with(|queue| queue.borrow_mut().take());
+        if self.committed {
+            UNDO.with(|u| u.borrow_mut().clear());
+        } else {
+            undo_from(0);
+        }
     }
 }
 
@@ -74,6 +115,7 @@ impl Drop for Open {
 /// ends (an error or a panic): its savepoint rolled back.
 struct Savepoint {
     at: usize,
+    undo_at: usize,
     released: bool,
 }
 
@@ -93,14 +135,16 @@ impl Drop for Savepoint {
                     .iter_mut()
                     .for_each(|actions| actions.truncate(self.at));
             });
+            undo_from(self.undo_at);
         }
     }
 }
 
 /// Run `step`, a savepoint in the transaction open on this thread (the
-/// store's [`crate::store::savepoint`]): the actions it queues are dropped
-/// if it fails or panics, as its writes are rolled back, else they wait for
-/// the transaction. Outside a transaction it only runs `step`.
+/// store's [`crate::store::savepoint`]): the actions it queues are dropped,
+/// and the undos it queued ([`on_rollback`]) run, if it fails or panics, as
+/// its writes are rolled back; else both wait for the transaction. Outside a
+/// transaction it only runs `step`.
 ///
 /// # Errors
 ///
@@ -111,6 +155,7 @@ pub fn step<R, E>(step: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
     };
     let savepoint = Savepoint {
         at,
+        undo_at: undo_len(),
         released: false,
     };
     let out = step();
@@ -157,6 +202,7 @@ fn transact(commit: &mut dyn FnMut() -> bool) {
     if let Some(at) = nested {
         let savepoint = Savepoint {
             at,
+            undo_at: undo_len(),
             released: false,
         };
         if commit() {
@@ -164,11 +210,12 @@ fn transact(commit: &mut dyn FnMut() -> bool) {
         }
         return;
     }
-    let open = Open;
+    let mut open = Open { committed: false };
     let committed = commit();
     let actions = QUEUE
         .with(|queue| queue.borrow_mut().take())
         .unwrap_or_default();
+    open.committed = committed;
     drop(open);
     if committed {
         for action in actions {
@@ -205,6 +252,52 @@ mod tests {
         });
         assert!(result.is_ok());
         assert_eq!(noted(&log), ["committing", "first", "second"]);
+    }
+
+    /// An undo runs, newest first, when the transaction fails or panics, and
+    /// is dropped when it commits; a savepoint that rolls back runs only
+    /// its own; outside a transaction an undo is dropped.
+    #[test]
+    fn an_undo_runs_only_when_its_transaction_rolls_back() {
+        let log = Log::default();
+        let _: Result<(), ()> = transaction(|| {
+            on_rollback(note(&log, "kept"));
+            Ok(())
+        });
+        assert_eq!(noted(&log), Vec::<&str>::new(), "committed: dropped");
+        let _: Result<(), ()> = transaction(|| {
+            on_rollback(note(&log, "older"));
+            on_rollback(note(&log, "newer"));
+            Err(())
+        });
+        assert_eq!(noted(&log), ["newer", "older"]);
+        log.lock().unwrap().clear();
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _: Result<(), ()> = transaction(|| {
+                on_rollback(note(&log, "panicked"));
+                panic!("in the transaction")
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(noted(&log), ["panicked"]);
+        log.lock().unwrap().clear();
+        let _: Result<(), ()> = transaction(|| {
+            on_rollback(note(&log, "outer"));
+            let _: Result<(), ()> = transaction(|| {
+                on_rollback(note(&log, "savepoint"));
+                Err(())
+            });
+            assert_eq!(noted(&log), ["savepoint"], "its own, at once");
+            Ok(())
+        });
+        assert_eq!(noted(&log), ["savepoint"], "the outer committed");
+        on_rollback(note(&log, "outside"));
+        let _: Result<(), ()> = transaction(|| Err(()));
+        assert_eq!(
+            noted(&log),
+            ["savepoint"],
+            "nothing to roll back outside one"
+        );
     }
 
     #[test]
