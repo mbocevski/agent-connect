@@ -21,8 +21,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentconnect_core::Identity;
-use agentconnect_core::encoding::b64;
-use agentconnect_core::knock::{DOOR_GRACE_SECS, Door};
+use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::knock::{DOOR_GRACE_SECS, Door, OpenedKnock};
 use agentconnect_core::listing::{
     E2eParams, ListingCard, ListingContent, ListingToken, SignedListing, Withdrawal,
 };
@@ -348,6 +348,35 @@ impl<H: ListingHost> ListingManager<H> {
         let mut ids: Vec<String> = self.doors.lock().unwrap().keys().cloned().collect();
         ids.sort();
         ids
+    }
+
+    /// Open `sealed`, a knock on the door `door_id` (base64), with that
+    /// door's key at `now` (Unix seconds): the owner's checks 1 to 3
+    /// (SPEC 6.6.3), as the Python's `listings.door(door_id)` and
+    /// `Door.open_knock` do. `None` when no key for that door is kept.
+    ///
+    /// # Errors
+    ///
+    /// Inside the `Some`: [`agentconnect_core::Error::Malformed`] for a
+    /// `door_id` that isn't a door id in base64, else the core's refusal.
+    ///
+    /// # Panics
+    ///
+    /// When the keys' lock was poisoned.
+    pub fn open_knock(
+        &self,
+        door_id: &str,
+        sealed: &[u8],
+        now: i64,
+    ) -> Option<Result<OpenedKnock, agentconnect_core::Error>> {
+        let doors = self.doors.lock().unwrap();
+        let door = doors.get(door_id)?;
+        Some(b64_decode(door_id, "door id").and_then(|id| {
+            let id: [u8; 16] = id
+                .try_into()
+                .map_err(|_| agentconnect_core::Error::Malformed("door id"))?;
+            door.open_knock(&id, sealed, unsigned(now))
+        }))
     }
 
     /// Each door the relay hasn't confirmed closed: when it is tried again,

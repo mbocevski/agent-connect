@@ -18,7 +18,7 @@
 use std::sync::{Arc, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
-use agentconnect_core::knock::Door;
+use agentconnect_core::knock::{Door, OpenedKnock};
 use agentconnect_core::{Identity, Rng};
 use serde_json::{Map, Value};
 
@@ -41,6 +41,27 @@ use crate::store::Store;
 pub(crate) trait ListingPort: Send + Sync {
     /// Withdraw the listing (`ListingManager.withdraw`).
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>>;
+
+    /// Whether the key of the door `door_id` is kept
+    /// ([`ListingManager::keeps`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the knock service's node host calls it")
+    )]
+    fn keeps(&self, door_id: &str) -> bool;
+
+    /// Open a sealed knock with the key of the door `door_id`; `None` when
+    /// no key for it is kept ([`ListingManager::open_knock`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the knock service's node host calls it")
+    )]
+    fn open_knock(
+        &self,
+        door_id: &str,
+        sealed: &[u8],
+        now: i64,
+    ) -> Option<Result<OpenedKnock, agentconnect_core::Error>>;
 }
 
 impl<T, M> ListingPort for ListingManager<NodeListingHost<T, M>>
@@ -50,6 +71,19 @@ where
 {
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>> {
         Box::pin(ListingManager::withdraw(self, force, human))
+    }
+
+    fn keeps(&self, door_id: &str) -> bool {
+        ListingManager::keeps(self, door_id)
+    }
+
+    fn open_knock(
+        &self,
+        door_id: &str,
+        sealed: &[u8],
+        now: i64,
+    ) -> Option<Result<OpenedKnock, agentconnect_core::Error>> {
+        ListingManager::open_knock(self, door_id, sealed, now)
     }
 }
 
@@ -710,6 +744,67 @@ mod tests {
             both.pinned.requests().is_empty(),
             "nothing signed: no directory call"
         );
+    }
+
+    /// A sealed knock opens with the kept key of its door, as the Python's
+    /// `listings.door(door_id).open_knock` does: no kept key is `None`;
+    /// a door id that isn't one is malformed; otherwise the core's checks
+    /// answer (here: too short, then an expired door at the same key).
+    #[tokio::test]
+    async fn a_knock_opens_with_its_doors_kept_key() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let door_expiry = START + 3600;
+        let door = Door::generate(
+            &Rng::for_test("node-listing-knock-door"),
+            u64::try_from(door_expiry).unwrap(),
+        )
+        .unwrap();
+        let id = agentconnect_core::encoding::b64(door.id());
+        // Its key under its own id, under one that isn't base64, and under
+        // one that is base64 but not a door id's 16 bytes.
+        for door_id in [id.as_str(), "not a door id", "AAAA"] {
+            write(
+                &node,
+                "INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, \
+                 state) VALUES (?, ?, 'door', ?, ?, ?, 'registered')",
+                &[
+                    SqlValue::Text(door_id.into()),
+                    SqlValue::Text(DIRECTORY.into()),
+                    SqlValue::Blob(door.to_secret_bytes().to_vec()),
+                    SqlValue::Integer(door_expiry),
+                    SqlValue::Integer(START),
+                ],
+            );
+        }
+        let manager = Arc::new(ListingManager::new(node.listing_host(&cfg).unwrap()));
+        manager.load_doors().unwrap();
+        assert!(node.listings.set(manager).is_ok());
+        let listings = node.listings().unwrap();
+        assert!(listings.keeps(&id));
+        assert!(!listings.keeps("elsewhere"));
+        assert!(listings.open_knock("elsewhere", b"sealed", START).is_none());
+        let short = listings.open_knock(&id, b"sealed", START).unwrap();
+        assert!(
+            matches!(short, Err(agentconnect_core::Error::InvalidKnock(why)) if why.contains("too short")),
+            "{short:?}"
+        );
+        let late =
+            START + 3600 + i64::try_from(agentconnect_core::knock::DOOR_GRACE_SECS).unwrap() + 1;
+        let expired = listings.open_knock(&id, b"sealed", late).unwrap();
+        assert!(
+            matches!(expired, Err(agentconnect_core::Error::InvalidKnock(why)) if why.contains("expired")),
+            "{expired:?}"
+        );
+        for bad in ["not a door id", "AAAA"] {
+            let malformed = listings.open_knock(bad, b"sealed", START).unwrap();
+            assert!(
+                matches!(
+                    malformed,
+                    Err(agentconnect_core::Error::Malformed("door id"))
+                ),
+                "{bad}: {malformed:?}"
+            );
+        }
     }
 
     fn b64_token() -> String {
