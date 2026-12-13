@@ -2204,6 +2204,58 @@ def _events_op(  # noqa: PLR0911, PLR0912 - one branch per store call
     return {"op": op, "args": args, "result": reader[op](**args)}
 
 
+def _events_edges(store: Any, now: int) -> list[dict[str, Any]]:
+    """After the seeded calls, the edges they seldom meet: an event marked
+    notified answers so, an adapter's mark answers for that adapter only and
+    hides the event from it, and a purge past the restricted tier's events
+    keeps the one holding its highest number."""
+    steps: list[dict[str, Any]] = []
+
+    def call(op: str, args: dict[str, Any], result: Any) -> None:
+        steps.append({"op": op, "args": args, "result": result})
+
+    def add(event_id: str, *, agent: bool = True, restricted: bool = False) -> None:
+        args = {
+            "group_id": GROUP,
+            "kind": "member_joined",
+            "data": "{}",
+            "now": now,
+            "event_id": event_id,
+            "agent": agent,
+            "restricted": restricted,
+        }
+        result = store.add_event(
+            GROUP, "member_joined", {}, now, event_id, agent=agent, restricted=restricted
+        )
+        call("add", args, result)
+
+    add("x-1")
+    add("x-2")
+    store.mark_notified("x-1")
+    call("mark_notified", {"event_id": "x-1"}, None)
+    for event_id in ("x-1", "x-2"):
+        call("notified", {"event_id": event_id}, store.event_notified(event_id))
+    store.mark_event("x-2", "a")
+    call("mark", {"event_id": "x-2", "adapter": "a"}, None)
+    for adapter in ("a", "b"):
+        args = {"event_id": "x-2", "adapter": adapter}
+        call("marked", args, store.event_marked(**args))
+        args = {"group_id": GROUP, "adapter": adapter, "limit": 200}
+        call("unnotified_for", args, store.unnotified_for(**args))
+    for n in range(4):
+        add(f"t-{n}", agent=False, restricted=True)
+        store.mark_notified(f"t-{n}")
+        call("mark_notified", {"event_id": f"t-{n}"}, None)
+    args = {"before": now + 1, "keep": 1000}
+    store.events_purge(**args)
+    call("purge", args, None)
+    call("restricted_purged", {}, store.restricted_purged())
+    args = {"after": 0, "limit": 200, "group_id": None}
+    call("restricted", args, store.restricted_events(**args))
+    steps[-1]["tables"] = _events_tables(store)
+    return steps
+
+
 def events_vectors() -> dict[str, Any]:
     """``agentconnect.store``'s event calls on a copy of the data-directory
     fixture, for ``testdata/runtime-events.json``."""
@@ -2222,6 +2274,7 @@ def events_vectors() -> dict[str, Any]:
                 if i % 25 == 24:
                     step["tables"] = _events_tables(store)
                 steps.append(step)
+            steps += _events_edges(store, START + 10 * 400)
             steps.append({"op": "end", "args": {}, "result": None, "tables": _events_tables(store)})
         finally:
             store.close()
@@ -2233,7 +2286,9 @@ def events_vectors() -> dict[str, Any]:
             "on a copy of testdata/data-dir/daemon.sqlite3: each call's arguments (an event's "
             "data as its JSON text) and answer, and every 25 calls the rows of events, "
             "event_acks and the events' kv keys as stored. The Rust store must answer and store "
-            "the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
+            "the same (ADR-011). After the seeded calls, scripted ones reach an event "
+            "notified and an adapter's mark answering true, and a purge past the restricted "
+            "tier's events. Written by scripts/gen_runtime_vectors.py."
         ),
         "steps": steps,
     }
@@ -5031,6 +5086,20 @@ def inbox_vectors() -> dict[str, Any]:
                 if i % 25 == 24:
                     step["tables"] = _inbox_tables(store)
                 steps.append(step)
+            # The asks the seeded calls never make: a limit of 0, with rows
+            # to give or not, and a group that has none.
+            for group_id, limit, adapter in (
+                (GROUP, -1, None),
+                (GROUP, 0, None),
+                (None, 0, "a"),
+                ("nobody", -1, None),
+                ("nobody", 3, "a"),
+            ):
+                args = {"group_id": group_id, "limit": limit, "adapter": adapter, "after": 0}
+                rows = store.pending_deliveries(group_id, limit, adapter=adapter, after=0)
+                steps.append(
+                    {"op": "pending", "args": args, "result": [_inbox_row(r) for r in rows]}
+                )
             steps.append({"op": "end", "args": {}, "result": None, "tables": _inbox_tables(store)})
         finally:
             store.close()
@@ -5041,7 +5110,8 @@ def inbox_vectors() -> dict[str, Any]:
             "in a seeded random order on a copy of testdata/data-dir/daemon.sqlite3: each call's "
             "arguments (a delivery as its JSON text) and answer, and every 25 calls the rows of "
             "inbox, inbox_acks, "
-            "inbox_pending_bytes and hops as stored. The Rust store must answer and store the "
+            "inbox_pending_bytes and hops as stored; then pending deliveries asked with a limit "
+            "of 0 and for a group with no rows. The Rust store must answer and store the "
             "same (ADR-011). Written by scripts/gen_runtime_vectors.py."
         ),
         "steps": steps,
@@ -6497,6 +6567,71 @@ def store_schema_vectors() -> dict[str, Any]:
             ],
         )
     )
+    # Files from before a migration, each holding the rows it must keep:
+    # nothing a migration adds may cost a row the file already held.
+    sas_run = "INSERT INTO kv (key, value) VALUES ('schema/sas_run', '1');"
+    for name, setup in (
+        # Already namespaced: a bare id recorded since stays.
+        (
+            "handled_marked",
+            [
+                "INSERT INTO kv (key, value) VALUES ('schema/handled_keys', 'namespaced');",
+                "INSERT INTO handled (key) VALUES ('m-1');",
+            ],
+        ),
+        # From before replica invites: the invite reads as a plain one.
+        (
+            "invites_before_replicas",
+            [
+                "ALTER TABLE invites DROP COLUMN replica;",
+                "ALTER TABLE invites DROP COLUMN instance;",
+                "ALTER TABLE approvals DROP COLUMN instance_id;",
+                "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) "
+                "VALUES ('i1', 'g', 100, 2, 1);",
+            ],
+        ),
+        # From before verified_epoch, after the reset: still verified, the
+        # epoch unknown.
+        (
+            "verified_before_its_epoch",
+            [
+                "ALTER TABLE members DROP COLUMN verified_epoch;",
+                "INSERT INTO members (group_id, identity, role, verified) "
+                "VALUES ('g', 'ac:v0:b', 'member', 1);",
+                sas_run,
+            ],
+        ),
+        # From before a request's sender was kept: the request and the task
+        # that answered it stay, the sender unknown.
+        (
+            "asked_before_sender",
+            [
+                "ALTER TABLE asked_requests DROP COLUMN sender;",
+                "INSERT INTO asked_requests (group_id, msg_id, at) VALUES ('g', 'm1', 1);",
+                "INSERT INTO answered_tasks (group_id, task_id, msg_id, at) "
+                "VALUES ('g', 'job', 'm1', 2);",
+            ],
+        ),
+        # From before per-group adapters: the group, a pending message and a
+        # notified and an unnotified event stay.
+        (
+            "groups_before_adapters",
+            [
+                "ALTER TABLE groups DROP COLUMN adapters;",
+                "DROP TABLE inbox_acks;",
+                "DROP TABLE event_acks;",
+                "INSERT INTO groups (group_id, name, purpose, adapter, created_at, "
+                "last_own_commit_at) VALUES ('g', 'n', 'p', 'a2a', 0, 0);",
+                "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) "
+                "VALUES ('ac:v0:b', 'm1', 'g', '{\"x\": 1}', 'pending', 5);",
+                "INSERT INTO events (group_id, type, data, at, event_id, notified) "
+                "VALUES ('g', 'member_joined', '{}', 5, 'ev-1', 1);",
+                "INSERT INTO events (group_id, type, data, at, event_id, notified) "
+                "VALUES ('g', 'epoch_changed', '{}', 5, 'ev-2', 0);",
+            ],
+        ),
+    ):
+        cases.append(_store_case(name, "current", bases, [*setup, "PRAGMA user_version = 0;"]))
     cases.append(
         _store_case("newer", "current", bases, [rows[0], f"PRAGMA user_version = {version + 1};"])
     )
@@ -6516,8 +6651,9 @@ def store_schema_vectors() -> dict[str, Any]:
             "rows by rowid (a blob as base64url), or refused when the file is at a newer "
             "version (left unchanged), with the versions and the refusal's message after "
             "the file's path. The cases: a new file, a version 1 file, "
-            "development files missing later columns and indexes, and current and newer "
-            "files. The Rust runtime must make and migrate the same (ADR-011). Written by "
+            "development files missing later columns and indexes, current and newer files, "
+            "and files from before a migration holding the rows it must keep. The Rust "
+            "runtime must make and migrate the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "version": store.SCHEMA_VERSION,

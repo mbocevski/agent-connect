@@ -293,6 +293,8 @@ def _scripted(store: Any, now: int) -> list[dict[str, Any]]:
         args = {"seq": seq, "payload": None if given is None else json.dumps(given), "state": state}
         ask("update", args, lambda s=seq, p=given, st=state: store.update_outbox(s, p, st))
         ask("row", {"seq": seq}, lambda s=seq: _outbox_row(store.outbox_row(s)))
+    # A row that isn't there: none, never an error.
+    ask("row", {"seq": 9999}, lambda: _outbox_row(store.outbox_row(9999)))
     return steps
 
 

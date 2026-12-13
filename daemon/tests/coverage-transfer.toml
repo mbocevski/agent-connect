@@ -10189,25 +10189,26 @@ note = "add_auto is refused (false, the open row kept) while the identity's conn
 ["test_store.py::test_a_tasks_requester_is_the_sender_of_the_request_it_answers"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
+    "testdata/runtime-store-schema.json#asked_before_sender",
+    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
     "runtime/tests/tasks_vectors.rs::the_task_bookkeeping_is_the_pythons_after_every_call",
-    "testdata/runtime-store-schema.json#development_0",
 ]
 candidates = [
     "harness/tests/test_task_requests.py::test_a_task_update_without_reply_to_answers_its_request",
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
     "runtime/tests/store_savepoints.rs::a_touched_task_is_all_or_nothing",
 ]
-note = "The requester is the sender of the request the task's first update answered, per group and task. No schema case holds an asked_requests row: a test must open a file whose asked_requests lacks sender, with a request answered by a task, and show task_requester answers None for it."
+note = "The requester is the sender of the request the task's first update answered, per group and task; a file from before the sender was kept keeps the request and its answered task, the sender unknown (NULL), so no requester."
 
 ["test_store.py::test_a_verification_from_before_its_epoch_was_recorded_reads_as_unknown"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
+    "testdata/runtime-store-schema.json#verified_before_its_epoch",
     "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
-    "testdata/runtime-store-schema.json#development_4",
     "runtime/tests/groups_vectors.rs::a_groups_records_are_written_as_the_python_writes_them",
 ]
 candidates = [
@@ -10215,15 +10216,15 @@ candidates = [
     "harness/tests/test_daemon_flows.py::test_misbehaviour_on_epoch_and_unknown_traffic",
     "runtime/tests/store.rs::every_column_read_is_in_the_python_schema",
 ]
-note = "A members table without verified_epoch gets the column, and set_verified stores an epoch. Every schema case with that column dropped also runs the SAS reset, so its verified member reads unverified: a test must open a file already past the reset (schema/sas_run set) whose members lack verified_epoch and show a verified member reads verified with no epoch."
+note = "A file past the SAS reset whose members lack verified_epoch keeps its verified member verified, the epoch unknown (NULL); set_verified stores an epoch."
 
 ["test_store.py::test_a_wake_costs_the_same_however_much_is_pending"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/src/store/inbox.rs::a_groups_pending_rows_are_read_from_the_index_in_order"]
 candidates = ["runtime/tests/store_schema_vectors.rs::any_storage_is_made_and_migrated_the_same"]
-note = "A group's pending rows are read from the inbox_pending index without a sort, with or without an adapter. Not that the after bound is an index range (seq>?) nor that pending_load's queries scan nothing: a test must check those plans too."
+note = "The plans of the store's own queries: a group's pending rows are searched in inbox_pending by state, group and a seq range, with no sort or scan of inbox, with or without an adapter; pending_load's two queries scan nothing."
 
 ["test_store.py::test_an_action_after_commit_that_raises_stops_neither_the_others_nor_the_caller"]
 area = "store"
@@ -10261,10 +10262,10 @@ note = "Outside a transaction an action runs at once; inside, a released nested 
 ["test_store.py::test_an_invite_from_before_replica_invites_is_a_plain_one"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
+    "testdata/runtime-store-schema.json#invites_before_replicas",
     "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
-    "testdata/runtime-store-schema.json#development_9",
     "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
 ]
 candidates = [
@@ -10272,7 +10273,7 @@ candidates = [
     "harness/tests/test_review_t60.py::test_a_rule_decides_no_join_on_a_replica_invite",
     "core/src/group/rejoin_tests.rs::a_plain_invite_to_a_group_id_in_use_is_refused",
 ]
-note = "Files lacking invites.replica, invites.instance and approvals.instance_id get the columns back, and a replica invite with an instance pin round-trips. No schema case holds an invite row: a test must open such a file with an invite in it and show the invite reads as plain (replica false, no instance)."
+note = "A file from before replica invites keeps its invite, which reads as plain (replica 0, no instance pin), and gets the columns back; a replica invite with an instance pin round-trips."
 
 ["test_store.py::test_an_update_keeps_a_live_tasks_requester_past_the_hop_memory"]
 area = "store"
@@ -10292,13 +10293,16 @@ note = "touch_task restamps a live task's answer and request rows and leaves an 
 ["test_store.py::test_attempts_are_counted_per_key_and_forgotten"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
-covered_by = ["runtime/tests/store.rs::handlings_are_counted_cleared_and_purged"]
+status = "covered"
+covered_by = [
+    "runtime/tests/store.rs::handlings_are_counted_cleared_and_purged",
+    "runtime/tests/store.rs::the_outbox_and_the_attempts_outlast_a_reopen",
+]
 candidates = [
     "runtime/tests/store.rs::handlings_are_counted_cleared_and_purged",
     "runtime/tests/violations_vectors.rs::violations_are_counted_alerted_and_forgotten_as_the_python_does",
 ]
-note = "Counts per key, clear, a count of 0 for an unknown key and a purge of old keys are pinned. Not that a count survives reopening the store, nor that a key first counted before the cutoff but bumped after it survives the purge: a test must show both."
+note = "Counts per key, clear, a count of 0 for an unknown key, a count going on across a reopen, and a purge that forgets a key untouched since its cutoff and keeps one counted before it but tried again after."
 
 ["test_store.py::test_deleting_a_groups_data_forgets_its_invites_and_join_history"]
 area = "store"
@@ -10344,29 +10348,29 @@ note = "Purges drop old handed-over events, keep old unnotified and unread human
 ["test_store.py::test_events_are_notified_per_adapter"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python"]
 candidates = [
     "runtime/src/runner/tests.rs::every_event_reaches_every_adapter_in_order_and_is_then_notified",
     "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_heard_of_an_event",
     "runtime/tests/store_savepoints.rs::the_events_helpers_are_all_or_nothing",
 ]
-note = "Per-adapter marks are written and unnotified_for skips an adapter's marked events. Every marked and notified answer in the vectors is false: a test must show marked answers true for the adapter that marked the event and false for another, and notified answers false until mark_notified and true after."
+note = "notified answers false until mark_notified and true after; an adapter's mark answers true for that adapter and false for another, and unnotified_for skips the event for the adapter that marked it only."
 
 ["test_store.py::test_existing_groups_follow_the_config_after_the_upgrade"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
+    "testdata/runtime-store-schema.json#groups_before_adapters",
     "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
-    "testdata/runtime-store-schema.json#development_9",
 ]
 candidates = [
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
     "runtime/src/store.rs::a_corrupt_kv_value_is_named_without_its_group",
     "runtime/tests/group_store_savepoints.rs::nothing_is_sent_to_a_group_gone_or_with_its_connections_ending",
 ]
-note = "A groups table without adapters gets the column. No case drops inbox_acks or event_acks or holds a group row: a test must open such a file and show the group's adapters read None, a pending message is pending for every adapter, and a notified event stays notified while an unnotified one is marked for none."
+note = "A file from before per-group adapters keeps its group (adapters NULL, so it follows the config), its pending message with no adapter's ack, and its notified and unnotified events as they were, the ack tables made again empty."
 
 ["test_store.py::test_groups_members_and_cards"]
 area = "store"
@@ -10442,49 +10446,52 @@ note = "Invites listed by status, a deleted invite gone, join_name (None for an 
 ["test_store.py::test_invites_approvals_joins_events_kv"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
     "runtime/tests/invites_vectors.rs::the_vectors_reach_every_answer",
     "runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python",
     "runtime/tests/store.rs::kv_rows_round_trip_and_a_transaction_keeps_all_or_nothing",
+    "runtime/src/node/sas.rs::the_inner_seq_counts_on_from_the_one_kept",
 ]
 candidates = [
     "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
     "harness/tests/test_daemon_flows.py::test_join_approval_rules",
     "harness/tests/test_group_roles.py::test_a_multi_use_invite_needs_one_human_approval_per_join",
 ]
-note = "Invites, approvals (a second add refused), pending joins, join status, a repeated event id recorded once, readers after a seq, unnotified events and kv overwrites are pinned. Not that notified answers true once mark_notified ran (the events vectors only ever answer false), nor that the persisted inner seq counts 1, 2, 3 from kv: a test must show both."
+note = "Invites, approvals (a second add refused), pending joins, join status, a repeated event id recorded once, readers after a seq, unnotified events, notified answering false then true once marked, kv overwrites, and the inner seq counting 1, 2, 3 and on from the one kept."
 
 ["test_store.py::test_old_handled_ids_are_cleared_once"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
-    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
     "testdata/runtime-store-schema.json#development_0",
     "testdata/runtime-store-schema.json#development_11",
+    "testdata/runtime-store-schema.json#handled_marked",
+    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
 ]
 candidates = [
     "runtime/tests/store.rs::handlings_are_counted_cleared_and_purged",
     "runtime/tests/group_store_savepoints.rs::the_loop_guard_trips_once_until_resumed",
     "runtime/tests/store_savepoints.rs::a_step_outside_a_transaction_runs_what_it_leaves_at_once",
 ]
-note = "A file without the namespaced marker loses its bare handled ids and gets the marker. Not that a file already marked namespaced keeps a bare id on open (no case has the marker set and a bare row): a test must open such a file and show the row stays."
+note = "A file without the namespaced marker loses its bare handled ids and gets the marker; a file already marked keeps a bare id recorded since."
 
 ["test_store.py::test_outbox_is_ordered_and_survives_reopen"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/tests/outbox_vectors.rs::the_outbox_answers_and_stores_as_the_python",
+    "runtime/tests/store.rs::the_outbox_and_the_attempts_outlast_a_reopen",
     "runtime/tests/store_schema_vectors.rs::a_new_file_is_private",
 ]
 candidates = [
     "runtime/tests/store_savepoints.rs::an_outbox_update_is_all_or_nothing",
     "testdata/runtime-outbox.json",
 ]
-note = "The queue order, the payload updates and the scrubbing of done and failed rows to their ids are pinned by the outbox vectors, and the 0600 file by a_new_file_is_private. Not that queued rows keep their order across closing and reopening the store, nor that outbox::get of an unknown seq answers None (every row step in the vectors names an existing row): a test must show both."
+note = "The queue order, the payload updates, the scrubbing of done and failed rows to their ids and a row that isn't there answering none are pinned by the outbox vectors; queued rows keep their order across a reopen; the file is 0600."
 
 ["test_store.py::test_pending_deliveries_and_events_filter_by_group_in_sql"]
 area = "store"
@@ -10504,14 +10511,14 @@ note = "pending_groups, a group's pending deliveries under a limit, and the adap
 ["test_store.py::test_pending_deliveries_returns_the_rows_the_old_query_did"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/inbox_vectors.rs::the_inbox_answers_and_stores_as_the_python"]
 candidates = [
     "runtime/tests/store_savepoints.rs::a_security_rows_trim_and_its_count_are_all_or_nothing",
     "runtime/tests/store.rs::event_rows_the_python_store_wouldnt_write_are_refused",
     "runtime/tests/store.rs::inbox_rows_the_python_store_wouldnt_write_are_refused",
 ]
-note = "Pending deliveries by group or none, adapter or none, after a seq and with a limit of -1, 1 or 3 match the Python's over rows of every state. No call asks with a limit of 0 or for a group with no rows: a test must show both answer no rows."
+note = "Pending deliveries by group or none, adapter or none, after a seq and with a limit of -1, 1 or 3 match the Python's over rows of every state; a limit of 0 answers no rows where the group has some, and a group with no rows answers none."
 
 ["test_store.py::test_the_purge_keeps_a_human_revoke_while_its_group_is_known"]
 area = "store"
@@ -10531,14 +10538,14 @@ note = "An ended revoke outlives purge_autos while its group is known and goes o
 ["test_store.py::test_the_restricted_tiers_events_have_their_own_sequence_and_purge"]
 area = "store"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python"]
 candidates = [
     "runtime/tests/store_savepoints.rs::nested_steps_each_close_their_own_savepoint",
     "runtime/tests/store.rs::a_purge_of_events_the_agent_never_saw_moves_only_the_overall_mark",
     "runtime/tests/store_savepoints.rs::the_events_helpers_are_all_or_nothing",
 ]
-note = "The restricted tier's own numbering, its reader, restricted_purged and agent_visible are pinned. No purge in the vectors meets the event holding the restricted tier's highest number: a test must show a purge keeps it, so the tier's sequence never runs backwards."
+note = "The restricted tier's own numbering, its reader and agent_visible; a purge past its handed-over events keeps the one holding its highest number, and restricted_purged names the highest gone, so the tier's sequence never runs backwards."
 
 ["test_store.py::test_transactions_nest_as_savepoints"]
 area = "store"
