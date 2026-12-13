@@ -169,9 +169,9 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         }
     }
 
-    /// `Freshness.is_stale`: the groups' port (porter2).
+    /// `Freshness.is_stale`: the freshness port.
     fn is_stale(&self, _: &str) -> bool {
-        let _ = self.hit("freshness: porter2");
+        let _ = self.hit("freshness");
         true
     }
 

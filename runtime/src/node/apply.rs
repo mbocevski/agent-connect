@@ -1491,7 +1491,7 @@ mod tests {
             assert!(host.is_stale(&group));
             // Rules aren't active on this node: refused, not a seam.
             assert_eq!(host.require_rules_active().unwrap_err().status, 409);
-            assert_eq!(host.seam(), Some("freshness: porter2"), "the first one");
+            assert_eq!(host.seam(), Some("freshness"), "the first one");
             Err::<(), _>(not_ported("test"))
         })
         .unwrap_err();
