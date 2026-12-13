@@ -7314,8 +7314,8 @@ note = ""
 ["test_policy_regressions.py::test_a_beacon_keeps_only_its_fields"]
 area = "policy_regressions"
 reaches = "uses normalize from agentconnect.schemas"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::a_beacon_keeps_only_its_fields"]
 candidates = [
     "runtime/src/schemas/tests.rs::a_beacon_keeps_only_its_fields",
     "runtime/src/schemas/tests.rs::a_cancel_keeps_its_hint_and_its_a2a_fields",
@@ -7326,8 +7326,8 @@ note = ""
 ["test_policy_regressions.py::test_a_card_over_a_cap_is_refused_not_cut"]
 area = "policy_regressions"
 reaches = "uses normalize from agentconnect.schemas"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::every_card_cap_refuses"]
 candidates = [
     "runtime/src/schemas/tests.rs::every_card_cap_refuses",
     "runtime/tests/groups_vectors.rs::a_card_that_isnt_json_is_refused",
@@ -7338,8 +7338,8 @@ note = ""
 ["test_policy_regressions.py::test_a_changed_card_is_held_with_inbound_approval"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::a_changed_card_is_held_only_while_approval_is_on"]
 candidates = [
     "runtime/src/policy/tests.rs::a_changed_card_is_held_only_while_approval_is_on",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves",
@@ -7350,43 +7350,45 @@ note = ""
 ["test_policy_regressions.py::test_a_flood_of_drops_keeps_the_injections_deliver_row"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "runtime/src/policy/tests.rs::drops",
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
 ]
-note = ""
+note = "The audit runs replay floods of drops and compare every table with the Python's, but no case asserts this regression: a delivered injection and a hold stay after 2100 rate_limited drops from the same sender. Add it as a scripted audit run."
 
 ["test_policy_regressions.py::test_a_flood_of_routine_rows_keeps_every_other_row"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "core/src/provider.rs::deleting_a_group_keeps_the_others",
     "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
 ]
-note = ""
+note = "Routine rows (unchanged cards, leave notices, capabilities) flooding a group push out only the flooder's own routine rows, never a delivery, a hold, a human decision or a state-changing control. The random runs don't pin it: add a scripted audit run."
 
 ["test_policy_regressions.py::test_a_flooder_cant_erase_its_own_injection"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
 ]
-note = ""
+note = "Ten members with 100 rows each, then Mallory's delivered injection and a flood past the group's cap: the injection and every other member's rows stay, Mallory keeps its oldest and newest half shares and the rest is counted. Add it as a scripted audit run."
 
 ["test_policy_regressions.py::test_a_flooding_sender_keeps_only_its_own_audit_rows"]
 area = "policy_regressions"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
+]
 candidates = [
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "harness/tests/test_safety_policy.py::test_a_flooding_peer_is_rate_limited_reported_and_removed",
@@ -7397,8 +7399,10 @@ note = ""
 ["test_policy_regressions.py::test_a_flooding_sender_keeps_only_its_own_transcript"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/transcript_vectors.rs::the_transcript_is_the_pythons_after_every_entry",
+]
 candidates = [
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "harness/tests/test_safety_policy.py::test_the_opt_in_transcript_is_kept_encrypted",
@@ -7409,20 +7413,22 @@ note = ""
 ["test_policy_regressions.py::test_a_full_count_queue_never_charges_a_sender_holding_nothing"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/knocks/owner.rs::a_full_window_counts_nothing_more",
     "runtime/src/node/tier.rs::an_invalid_rule_counts_as_the_defaults_never_as_nothing",
     "runtime/tests/store_savepoints.rs::the_queue_helpers_are_all_or_nothing",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its vectors' random runs must include a full count queue (max_held_per_group) and a sender holding nothing: hold_queue_full, no violation. Add a scripted case."
 
 ["test_policy_regressions.py::test_a_full_group_trims_from_the_top"]
 area = "policy_regressions"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
+]
 candidates = [
     "testdata/group-policy.json",
     "testdata/runtime-group-policy.json",
@@ -7433,8 +7439,10 @@ note = ""
 ["test_policy_regressions.py::test_a_full_group_trims_one_percent_at_once"]
 area = "policy_regressions"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
+]
 candidates = [
     "runtime/src/store/policy.rs::a_trim_below_nothing_stops_once_nothing_is_left",
     "testdata/group-policy.json",
@@ -7445,8 +7453,10 @@ note = ""
 ["test_policy_regressions.py::test_a_full_hold_queue_from_another_members_task_is_no_violation"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
+]
 candidates = [
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
@@ -7457,55 +7467,55 @@ note = ""
 ["test_policy_regressions.py::test_a_full_queue_charges_only_who_is_over_its_share"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/policy.rs::a_policy_full_of_departed_voters_counters_accepts_an_emptying_raise",
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
     "testdata/runtime-queue.json",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: five identities holding 20 each fill the group's 100; an honest sender's message is hold_queue_full and never a violation."
 
 ["test_policy_regressions.py::test_a_sender_holding_nothing_is_never_charged_for_its_first_message"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_held_messages_expire_silently_with_an_event",
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
     "harness/tests/test_safety_policy.py::test_an_oversize_message_is_dropped_and_audited_without_its_body",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: forty senders each holding one byte shrink the share below a 500-byte first message, which still isn't a violation."
 
 ["test_policy_regressions.py::test_a_senders_flood_keeps_its_own_content_delivery"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
 ]
-note = ""
+note = "At the default caps, a flood of the sender's own task updates or controls, as many as its share, doesn't erase its delivered task artifact or changed card. Add a scripted audit run."
 
 ["test_policy_regressions.py::test_a_senders_security_rows_past_its_share_are_counted"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "core/src/policy.rs::an_anchor_isnt_counted_against_the_group_and_isnt_the_group",
     "runtime/tests/store_savepoints.rs::a_security_rows_trim_and_its_count_are_all_or_nothing",
 ]
-note = ""
+note = "A sender keeps the oldest half of its share of security rows per decision and a rolling newest half, the rows between counted, and one decision's share doesn't use up another's. Add a scripted audit run that crosses two decisions."
 
 ["test_policy_regressions.py::test_a_tasks_trigger_is_never_lost_to_its_budget"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::a_trigger_is_never_lost_to_its_own_progress_budget"]
 candidates = [
     "runtime/src/policy/tests.rs::a_trigger_is_never_lost_to_its_own_progress_budget",
     "harness/tests/test_unsolicited_task_updates.py::test_a_reply_to_this_instances_request_triggers_on_the_task_budget",
@@ -7516,8 +7526,11 @@ note = ""
 ["test_policy_regressions.py::test_a_too_deep_card_is_malformed"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/schemas/tests.rs::a_body_nested_past_the_depth_limit_counts_as_content",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_card_a2a_can_not_parse_is_malformed",
     "harness/tests/test_poison_messages.py::test_a_body_nested_too_deep_is_malformed",
@@ -7528,20 +7541,23 @@ note = ""
 ["test_policy_regressions.py::test_a_trigger_of_a_pending_task_is_held_behind_it"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
     "harness/tests/test_task_requests.py::test_approving_a_held_trigger_releases_the_end_behind_it",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run has a pending task's later update, then a trigger held behind it: covered once it lands."
 
 ["test_policy_regressions.py::test_an_explicit_kind_can_not_smuggle_other_members"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/schemas_vectors.rs::normalize_answers_as_the_python",
+    "runtime/src/limits/tests.rs::part_kinds",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_an_unknown_kind_is_audited_as_unknown",
     "harness/tests/test_sas_runs.py::test_commitments_for_other_members_are_ignored",
@@ -7552,44 +7568,44 @@ note = ""
 ["test_policy_regressions.py::test_every_outbound_task_update_is_held"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: the agent's own task update is held each time, never task_pending."
 
 ["test_policy_regressions.py::test_filler_before_an_injection_doesnt_keep_it_out_of_the_log"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "core/src/provider.rs::the_mls_store_keeps_no_write_ahead_log",
     "testdata/runtime-log.json",
 ]
-note = ""
+note = "A sender filling its whole share with harmless rows first still has its injection stored (the newest half rolls). Add a scripted audit run."
 
 ["test_policy_regressions.py::test_holds_are_capped_per_sender_group_and_bytes"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its random runs draw the caps; check a case reaches each of the per-sender, per-group and byte caps, or add them scripted."
 
 ["test_policy_regressions.py::test_known_card_fields_are_kept_in_shape"]
 area = "policy_regressions"
 reaches = "uses normalize from agentconnect.schemas"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::normalising_a_card_keeps_every_known_field_as_sent"]
 candidates = [
     "runtime/src/schemas/tests.rs::normalising_a_card_keeps_every_known_field_as_sent",
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
@@ -7600,8 +7616,11 @@ note = ""
 ["test_policy_regressions.py::test_limiter_and_violation_state_stay_bounded"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::windows_are_swept_evicted_and_forgotten",
+    "runtime/src/violations.rs::the_default_keeps_max_tracked_counters",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "harness/tests/test_poison_messages.py::test_to_and_addressee_are_bounded",
@@ -7612,32 +7631,35 @@ note = ""
 ["test_policy_regressions.py::test_no_inbound_approval_covers_outbound_sends"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves",
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: approving the agent's own task covers none of its later outbound updates; each is held."
 
 ["test_policy_regressions.py::test_one_identity_can_not_fill_the_queue_with_replicas"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_scenarios.py::test_replicas_of_one_identity",
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
     "harness/tests/test_safety_policy.py::test_an_honest_replica_pair_gets_a_rate_each",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: one identity's five instances together stay within the per-identity cap."
 
 ["test_policy_regressions.py::test_own_replicas_inbound_do_not_use_the_outbound_identity_window"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::all_instances_of_an_identity_share_three_times_the_rate",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
     "harness/tests/test_scenarios.py::test_replicas_of_one_identity",
@@ -7648,8 +7670,11 @@ note = ""
 ["test_policy_regressions.py::test_own_sends_do_not_make_honest_peers_violators"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::rates_count_per_instance_with_an_identity_cap",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
@@ -7660,8 +7685,8 @@ note = ""
 ["test_policy_regressions.py::test_parts_under_a_non_content_kind_are_malformed"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed"]
 candidates = [
     "runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed",
     "harness/tests/test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent",
@@ -7672,8 +7697,11 @@ note = ""
 ["test_policy_regressions.py::test_peer_traffic_does_not_starve_own_sends"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::outbound_content_and_rate",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
@@ -7684,8 +7712,8 @@ note = ""
 ["test_policy_regressions.py::test_strict_schemas"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::strict_schemas"]
 candidates = [
     "runtime/src/schemas/tests.rs::strict_schemas",
     "testdata/runtime-schemas.json",
@@ -7696,56 +7724,59 @@ note = ""
 ["test_policy_regressions.py::test_sybils_cant_push_out_another_members_approval"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "harness/tests/test_sas_runs.py::test_another_member_cant_use_up_a_peers_budget",
     "core/src/group/tests.rs::member_removing_another_member_is_rejected",
     "core/src/policy.rs::admins_and_members_may_not_widen_permissions",
 ]
-note = ""
+note = "A group at its cap of 1000: an honest member's 120 rows, the oldest the human's approval of its held message, then nine sybils sending far more than the group holds: the approval stays. Add it as a scripted audit run."
 
 ["test_policy_regressions.py::test_task_approval_covers_inbound_updates_until_the_window_closes"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves",
     "harness/tests/test_task_requests.py::test_with_inbound_approval_a_quick_tasks_end_follows_the_decision",
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run has an approved task's update one second before its window ends and on its end: covered once it lands."
 
 ["test_policy_regressions.py::test_task_decisions_apply_to_later_updates"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run decides tasks approved and rejected and holds later updates: covered once it lands."
 
 ["test_policy_regressions.py::test_task_updates_are_held_once_per_task"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: 300 updates of each of 30 tasks give 30 holds, the rest task_pending or rate_limited."
 
 ["test_policy_regressions.py::test_task_updates_count_against_identity_and_group_caps"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::task_updates_have_their_own_budget",
+    "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
+]
 candidates = [
     "core/src/policy.rs::an_anchor_isnt_counted_against_the_group_and_isnt_the_group",
     "testdata/group-policy.json",
@@ -7756,8 +7787,8 @@ note = ""
 ["test_policy_regressions.py::test_the_agent_cannot_send_control_or_card_kinds"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
@@ -7768,8 +7799,8 @@ note = ""
 ["test_policy_regressions.py::test_the_audit_log_is_capped_on_every_row"]
 area = "policy_regressions"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row",
     "runtime/tests/store_savepoints.rs::an_audit_row_and_its_trims_are_all_or_nothing",
@@ -7780,44 +7811,47 @@ note = ""
 ["test_policy_regressions.py::test_the_byte_share_shrinks_with_more_senders"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/policy.rs::a_policy_of_exactly_the_limit_is_written_and_one_byte_more_is_not",
     "core/src/policy.rs::freshness_needs_more_identities_than_k_when_set",
     "core/src/policy.rs::a_policy_with_more_admins_than_a_group_has_members_is_not_written_but_is_read",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: the byte share is the group's bytes divided by the senders waiting, smaller with each sender."
 
 ["test_policy_regressions.py::test_the_card_and_cancel_schemas_follow_a2a"]
 area = "policy_regressions"
 reaches = "uses CARD_FIELDS from agentconnect.schemas"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_card_a2a_can_not_parse_is_malformed",
     "core/src/policy.rs::adds_and_removes_follow_policy",
     "core/src/policy.rs::policy_changes_follow_roles",
 ]
-note = ""
+note = "It pins the schemas' card and cancel field lists to the A2A SDK's JSON names, which only Python can read. Rewrite it to compare the Rust schemas' lists (from testdata/runtime-schemas.json or the binding) with the SDK's descriptors."
 
 ["test_policy_regressions.py::test_the_global_byte_cap_still_drops_a_first_message_without_a_violation"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_an_oversize_message_is_dropped_and_audited_without_its_body",
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: another sender's 900 bytes leave no room for a 500-byte first message under a 1024-byte cap: dropped, no violation."
 
 ["test_policy_regressions.py::test_the_group_caps_task_updates"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::task_updates_have_their_own_budget",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "testdata/group-policy.json",
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
@@ -7828,8 +7862,8 @@ note = ""
 ["test_policy_regressions.py::test_the_limiter_evicts_past_its_key_cap"]
 area = "policy_regressions"
 reaches = "uses RateLimiter from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::windows_are_swept_evicted_and_forgotten"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
     "runtime/tests/pinned_transport.rs::a_body_is_cut_one_byte_past_the_cap",
@@ -7840,16 +7874,16 @@ note = ""
 ["test_policy_regressions.py::test_the_other_rows_classes"]
 area = "policy_regressions"
 reaches = "uses audit_class from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/audit_vectors.rs::each_row_takes_the_class_the_python_gives_it"]
 candidates = ["runtime/tests/store.rs::rows_decode_the_python_stores_encodings_and_refuse_others"]
 note = ""
 
 ["test_policy_regressions.py::test_the_retention_purge_keeps_each_class_apart"]
 area = "policy_regressions"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/safety_purge_vectors.rs::the_store_purges_as_the_python_store_does"]
 candidates = [
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "runtime/tests/store_savepoints.rs::a_purge_over_a_size_that_is_not_one_is_refused_and_keeps_nothing",
@@ -7860,20 +7894,22 @@ note = ""
 ["test_policy_regressions.py::test_the_task_cover_ends_with_its_own_window"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Its scripted run ends an approved task's cover on task_approval_window_secs, not approval_ttl_secs: covered once it lands."
 
 ["test_policy_regressions.py::test_the_transcript_byte_caps_spare_the_other_groups"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/transcript_vectors.rs::the_transcript_is_the_pythons_after_every_entry",
+]
 candidates = [
     "testdata/group-policy.json",
     "testdata/runtime-group-policy.json",
@@ -7884,8 +7920,10 @@ note = ""
 ["test_policy_regressions.py::test_the_transcript_is_capped_per_group_and_in_bytes"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/transcript_vectors.rs::the_transcript_is_the_pythons_after_every_entry",
+]
 candidates = [
     "testdata/group-policy.json",
     "testdata/runtime-group-policy.json",
@@ -7896,28 +7934,33 @@ note = ""
 ["test_policy_regressions.py::test_the_water_level"]
 area = "policy_regressions"
 reaches = "uses _water_level from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
+]
 candidates = ["runtime/src/log.rs::levels_are_named_as_the_python_names_them"]
 note = ""
 
 ["test_policy_regressions.py::test_two_identities_can_not_fill_the_held_bytes_uncharged"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
     "core/src/policy.rs::floor_switch_counts_identities_not_instances",
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
 ]
-note = ""
+note = "The held queue's decision (SafetyPolicy._hold) isn't on main: the node's hold is the holds port's seam, and the port (held::hold_for_approval, with testdata/runtime-held-queue.json) is in review. Add a scripted case: two identities filling the held bytes over three minutes are charged past their share."
 
 ["test_policy_regressions.py::test_unknown_fields_are_stripped_not_punished"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/schemas/tests.rs::unknown_fields_are_stripped_and_reasons_cleaned",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "runtime/src/schemas/tests.rs::unknown_fields_are_stripped_and_reasons_cleaned",
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
@@ -7928,8 +7971,11 @@ note = ""
 ["test_policy_regressions.py::test_unrequested_task_updates_get_the_message_rate_and_no_trigger"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
+    "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
     "harness/tests/test_task_requests.py::test_invented_answers_get_the_rates_of_any_task_update",
@@ -7940,8 +7986,8 @@ note = ""
 ["test_policy_regressions.py::test_valid_non_content_kinds_never_trigger"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::valid_non_content_kinds_pass"]
 candidates = [
     "runtime/src/schemas/tests.rs::valid_non_content_kinds_pass",
     "harness/tests/test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent",
@@ -7952,8 +7998,8 @@ note = ""
 ["test_policy_regressions.py::test_violation_counters_evict_the_least_recently_seen"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/violations.rs::the_default_keeps_max_tracked_counters"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "core/src/policy.rs::a_policy_full_of_departed_voters_counters_accepts_an_emptying_raise",
@@ -7964,8 +8010,8 @@ note = ""
 ["test_policy_regressions.py::test_what_safety_md_calls_security_relevant_is_a_security_row"]
 area = "policy_regressions"
 reaches = "uses audit_class from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/audit_vectors.rs::each_row_takes_the_class_the_python_gives_it"]
 candidates = [
     "runtime/tests/held_safety_vectors.rs::the_safety_routes_do_what_the_python_does_call_by_call",
     "harness/tests/test_safety_policy.py::test_the_safety_api_refuses_bad_requests",
@@ -7976,8 +8022,11 @@ note = ""
 ["test_policy_regressions.py::test_wrong_types_in_known_fields_are_malformed"]
 area = "policy_regressions"
 reaches = "uses normalize from agentconnect.schemas"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/schemas_vectors.rs::normalize_answers_as_the_python",
+    "runtime/src/schemas/tests.rs::strict_schemas",
+]
 candidates = [
     "core/src/export.rs::a_code_of_the_wrong_shape_is_malformed",
     "core/tests/join_request_sig.rs::a_signature_of_the_wrong_length_is_malformed",
@@ -10017,20 +10066,24 @@ note = ""
 ["test_trust_rules.py::test_a_bad_pin_is_refused"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
+]
 candidates = [
     "runtime/tests/rule_connections_vectors.rs::a_lifetime_that_isnt_an_integer_is_refused",
     "runtime/tests/rule_connections_vectors.rs::caps_that_arent_an_object_are_refused",
     "runtime/tests/trust_anchors_vectors.rs::fields_not_of_the_kinds_shape_are_refused",
 ]
-note = ""
+note = "The validate vectors draw every other shape (no entries, not a list, both keys, neither, odd and short identities, short fingerprints, two-line and 65-character labels, unknown keys, duplicates). Missing: a list of MAX_PINS + 1 pins is refused and one of MAX_PINS is kept; the drawn lists stop at 4. Add it as a fixed validate case."
 
 ["test_trust_rules.py::test_a_bad_pinned_only_invite_is_refused"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
@@ -10041,8 +10094,12 @@ note = ""
 ["test_trust_rules.py::test_a_bad_rule_is_refused"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::caps_are_kept_or_refused_as_the_python_does",
+    "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -10053,8 +10110,11 @@ note = ""
 ["test_trust_rules.py::test_a_change_commits_only_what_the_preview_showed"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+]
 candidates = [
     "core/tests/group.rs::update_commits_converge_and_change_sas",
     "runtime/tests/trust_rules_vectors.rs::rule_and_preview_hashes_are_the_pythons_byte_for_byte",
@@ -10065,32 +10125,35 @@ note = ""
 ["test_trust_rules.py::test_a_config_swapped_after_the_read_doesnt_turn_rules_on"]
 area = "trust_rules"
 reaches = "reads private rt._engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
     "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
 ]
-note = ""
+note = "The gate stays in the Python host (config.py, isolation.PeerGate), which then tells the node whether rules count (Node::set_isolation). Rewrite as a host test once the hosts run on the binding (the host switch): a config swapped for a link after the read leaves the node's rules inactive."
 
 ["test_trust_rules.py::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]
-note = ""
+note = "Host-side gate, as above: rewrite as a host test that a same-user config leaves the node's rules inactive and a preview answers 409 needs_isolation through the binding."
 
 ["test_trust_rules.py::test_a_failed_change_records_nothing"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
+]
 candidates = [
     "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
@@ -10101,8 +10164,10 @@ note = ""
 ["test_trust_rules.py::test_a_pin_is_an_identity_or_a_fingerprint_with_an_optional_label"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
+]
 candidates = [
     "runtime/src/trust.rs::a_canonical_key_that_isnt_32_bytes_has_no_fingerprint",
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
@@ -10113,8 +10178,8 @@ note = ""
 ["test_trust_rules.py::test_a_pin_list_narrows_only_by_losing_entries"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::narrowing_is_the_pythons"]
 candidates = [
     "runtime/tests/rule_connections_vectors.rs::a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list",
     "runtime/src/journal/tests.rs::a_core_that_cant_list_its_entries_stops_the_replay_at_none",
@@ -10125,8 +10190,8 @@ note = ""
 ["test_trust_rules.py::test_a_pin_matches_a_join_only_on_a_pinned_only_invite"]
 area = "trust_rules"
 reaches = "uses Request from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
@@ -10137,8 +10202,8 @@ note = ""
 ["test_trust_rules.py::test_a_pin_matches_a_knock_by_identity_or_fingerprint"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "testdata/knocks.json",
     "runtime/src/trust.rs::a_canonical_key_that_isnt_32_bytes_has_no_fingerprint",
@@ -10149,8 +10214,11 @@ note = ""
 ["test_trust_rules.py::test_a_pinned_only_invite_is_the_humans"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
@@ -10161,8 +10229,10 @@ note = ""
 ["test_trust_rules.py::test_a_pinned_only_invite_needs_an_identity_that_may_remove"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
@@ -10173,8 +10243,10 @@ note = ""
 ["test_trust_rules.py::test_a_pinned_only_invite_needs_the_mode"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
@@ -10185,8 +10257,10 @@ note = ""
 ["test_trust_rules.py::test_a_rule_can_be_listed_and_read_by_the_human"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_the_human_approved_instance_is_heard_while_the_rules_is_ending",
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
@@ -10197,56 +10271,66 @@ note = ""
 ["test_trust_rules.py::test_a_rule_cant_list_an_introducer_only_one_hop_away"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
     "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
 ]
-note = ""
+note = "The one_hop_and_open scenario has the refusal and the human's own connection lifting it. Missing: a group the peer left, or one it isn't in, says nothing about it (the refusal stands). Add both as steps of that scenario."
 
 ["test_trust_rules.py::test_a_standard_rule_cant_start_accepting_agents"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "harness/tests/test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
 ]
-note = ""
+note = "Creating with accept_agent and the standard profile is a step; changing a standard rule's fields to accept_agent (409 needs_restricted_profile, its message about the restricted tier), then the same change with the restricted profile succeeding, isn't. Add it as steps."
 
 ["test_trust_rules.py::test_accept_agent_takes_the_restricted_profile_and_its_endpoint"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/tests/trust_rules_vectors.rs::a_rules_lifetime_notes_and_profile_are_the_pythons",
     "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
 ]
-note = ""
+note = "Covered: needs_restricted_profile on create, no_restricted_endpoint. Missing: the restricted profile as accept_agent's default on create, and a change that takes the profile away from a rule accepting agents refused (409 needs_restricted_profile). Add both as steps."
 
 ["test_trust_rules.py::test_an_introduction_goes_only_to_a_group_of_two"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
     "testdata/introductions.json",
 ]
-note = ""
+note = "The node answers 501 not_ported for the introduce route until the groups port lands, where the vectors expect 409 not_a_pair and 400 for a non-string identity. Covered once that route answers on the node (the node API routes); check then that both answers are steps of the trust vectors."
 
 ["test_trust_rules.py::test_an_owner_domain_preview_says_what_the_domain_sees_and_the_windows"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::a_rules_lifetime_notes_and_profile_are_the_pythons",
+]
 candidates = [
     "runtime/tests/rule_connections_vectors.rs::an_owner_domain_rule_without_on_revoke_is_an_unreadable_row",
     "testdata/runtime-owner-domains.json",
@@ -10257,8 +10341,10 @@ note = ""
 ["test_trust_rules.py::test_an_unregistered_kind_is_refused"]
 area = "trust_rules"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_anchors_vectors.rs::fields_not_of_the_kinds_shape_are_refused",
     "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
@@ -10269,8 +10355,11 @@ note = ""
 ["test_trust_rules.py::test_defaults_come_from_the_kind"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::caps_are_kept_or_refused_as_the_python_does",
+    "runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons",
+]
 candidates = [
     "runtime/tests/floor_rules_vectors.rs::a_write_kind_is_one_of_three",
     "runtime/src/schemas/tests.rs::other_kinds_come_back_unchanged",
@@ -10281,56 +10370,58 @@ note = ""
 ["test_trust_rules.py::test_disable_takes_withdraw_and_nothing_else"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
     "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
 ]
-note = ""
+note = "The node's disable takes typed DisableOptions, and the agent can't call it (compile_fail doctest in node/api/trust.rs). Nothing yet parses a disable body: a non-bool withdraw and an unknown key (withdraw_all) are 400 bad_request. Pin it where the binding's dispatch parses route bodies."
 
 ["test_trust_rules.py::test_every_change_raises_a_human_event_and_an_audit_row"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
     "runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row",
     "runtime/tests/store_savepoints.rs::an_audit_row_and_its_trims_are_all_or_nothing",
 ]
-note = ""
+note = "Each step records the rule_changed event and its audit row (action, before and after hash). Missing: rule_changed and rules_inert are human-only events, which the agent's GET /v0/events never shows. Pin it with the events route on the node."
 
 ["test_trust_rules.py::test_every_trust_route_needs_the_human_token"]
 area = "trust_rules"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-trust-anchors.json",
 ]
-note = ""
+note = "It reads the Python route table (TRUST_ROUTES), which stays in the Python HTTP layer. Rewrite it as a host test against that table once the local API runs over the node."
 
 ["test_trust_rules.py::test_introduction_routes_check_their_bodies"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/node_api_trust.rs::an_unreadable_agent_allowance_stops_the_introductions_route",
     "testdata/introductions.json",
     "runtime/tests/trust_anchors_vectors.rs::the_anchors_and_their_names_are_the_pythons",
 ]
-note = ""
+note = "Body parsing: agent-introductions with a non-string group_id or a non-bool allow, and revoke-introduced without expect or with a non-string in it, are 400 bad_request. The node methods take typed arguments; pin it where the binding's dispatch parses route bodies."
 
 ["test_trust_rules.py::test_leaving_the_restricted_profile_widens"]
 area = "trust_rules"
 reaches = "uses widens from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::widening_is_the_pythons"]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/tests/trust_rules_vectors.rs::a_rules_lifetime_notes_and_profile_are_the_pythons",
@@ -10341,20 +10432,20 @@ note = ""
 ["test_trust_rules.py::test_no_rules_or_the_mode_on_says_nothing"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
 ]
-note = ""
+note = "Announcing inert rules once per start (RuleService.announce_inert) isn't on the node: only the event's name is in emit.rs. Port it with the node's start, with this test: no rules, or the mode on, announce nothing."
 
 ["test_trust_rules.py::test_no_setting_goes_past_a_ceiling"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::caps_are_kept_or_refused_as_the_python_does"]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
@@ -10365,8 +10456,8 @@ note = ""
 ["test_trust_rules.py::test_only_a_change_that_lets_nothing_more_in_is_narrowing"]
 area = "trust_rules"
 reaches = "uses widens from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::widening_is_the_pythons"]
 candidates = [
     "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
     "runtime/tests/trust_rules_vectors.rs::narrowing_is_the_pythons",
@@ -10377,8 +10468,8 @@ note = ""
 ["test_trust_rules.py::test_only_built_anchors_are_registered_in_production"]
 area = "trust_rules"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::the_anchors_and_their_names_are_the_pythons"]
 candidates = [
     "testdata/runtime-trust-anchors.json",
     "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
@@ -10389,8 +10480,10 @@ note = ""
 ["test_trust_rules.py::test_outside_the_mode_narrowing_still_works"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "runtime/tests/trust_rules_vectors.rs::narrowing_is_the_pythons",
@@ -10400,44 +10493,47 @@ note = ""
 ["test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
 ]
-note = ""
+note = "The gate scenario refuses a create and an enable outside the mode. Missing: a change that widens caps, and one that widens fields, refused outside the mode (409 needs_isolation, for both preview and commit). Add them as steps."
 
 ["test_trust_rules.py::test_rules_count_with_the_mode_on_and_a_config_root_owns"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]
-note = ""
+note = "Host-side gate, as for the config tests above: rewrite as a host test that a root-owned config in the mode makes the node's rules active."
 
 ["test_trust_rules.py::test_rules_outside_the_mode_are_inert_and_said_so_once_per_start"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
 ]
-note = ""
+note = "Announcing inert rules once per start isn't on the node (see the other announce entry). Port it with this test: rules outside the mode emit rules_inert once, with their count."
 
 ["test_trust_rules.py::test_rules_survive_a_restart"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_store_vectors.rs::the_rule_tables_are_the_pythons_call_by_call"]
 candidates = [
     "harness/tests/test_commit_wedge.py::test_the_count_survives_a_restart",
     "harness/tests/test_crash_consistency.py::test_the_floor_holder_survives_a_restart",
@@ -10448,20 +10544,24 @@ note = ""
 ["test_trust_rules.py::test_strangers_knocks_dont_trim_the_rule_changes_audit_rows"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::a_knock_to_fail_rolls_the_rule_route_back",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]
-note = ""
+note = "The trim is ported with vectors, but nothing pins this case: 300 strangers' knock holds (group \"\", one row each) past the group's share don't trim the human's rule_changed rows. Add it as an audit vector case."
 
 ["test_trust_rules.py::test_the_agent_token_cant_introduce_unless_its_human_allowed_it"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_introductions.py::test_the_agent_introduces_four_a_day_where_its_human_allowed_it",
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
@@ -10472,32 +10572,34 @@ note = ""
 ["test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
     "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
 ]
-note = ""
+note = "The node's rule methods take &Human, so the agent can't call them (compile_fail doctests in node/api/trust.rs); the HTTP answer, 403 human_only, comes from the Python layer. Pin it in the local API's tests once it runs over the node."
 
 ["test_trust_rules.py::test_the_claim_is_set_and_cleared_with_the_human_token"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_rejoined_isnt_closed_for_a_connection_from_before",
     "harness/tests/test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again",
 ]
-note = ""
+note = "The claim-domain routes aren't on the node yet (the node API routes, discovery slice). Port them with vectors: get, set, clear, and 400 for a non-string, a missing, an extra or an uppercase domain."
 
 ["test_trust_rules.py::test_the_pinned_kind_is_only_the_rule_named_pinned"]
 area = "trust_rules"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_the_kill_switch_ends_the_pinned_rules_connections",
     "runtime/tests/rule_connections_vectors.rs::a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list",
@@ -10508,8 +10610,8 @@ note = ""
 ["test_trust_rules.py::test_the_pinned_kinds_defaults"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons"]
 candidates = [
     "runtime/tests/floor_rules_vectors.rs::a_write_kind_is_one_of_three",
     "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
@@ -10520,8 +10622,11 @@ note = ""
 ["test_trust_rules.py::test_the_restricted_profile_waits_for_its_endpoint"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/tests/trust_rules_vectors.rs::a_rules_lifetime_notes_and_profile_are_the_pythons",
@@ -10532,8 +10637,10 @@ note = ""
 ["test_trust_rules.py::test_the_rules_together_stay_under_the_daily_ceiling"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "harness/tests/test_rule_group_close.py::test_a_group_whose_rule_peer_went_long_ago_stays_when_its_last_member_leaves",
@@ -10544,23 +10651,23 @@ note = ""
 ["test_trust_rules.py::test_the_runtimes_gate_decides_not_the_configs_bool"]
 area = "trust_rules"
 reaches = "reads private rt._engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "testdata/runtime-config.json",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]
-note = ""
+note = "Host-side gate: rewrite as a host test that a gate passed to the runtime, not the config's isolation bool, decides whether the node's rules are active."
 
 ["test_trust_rules.py::test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/identity/tests.rs::an_identity_is_made_once_then_loaded",
     "runtime/src/trust.rs::a_canonical_key_that_isnt_32_bytes_has_no_fingerprint",
     "harness/tests/test_rule_group_close.py::test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it",
 ]
-note = ""
+note = "The CLI's own matching (cli._same_pin), which stays in Python; it imports the Python runtime's PINNED only to make pins. Rewrite it without the runtime (pins written as the rule stores them) so it stays a host test."
