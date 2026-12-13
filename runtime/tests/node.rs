@@ -838,10 +838,20 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     assert!(node.atomically(vec![joined]).await.is_err());
 
     // A frame whose message fails for good, its handlings exhausted, is
-    // settled bare: marked failed under its unchecked key, then acked.
+    // settled bare: marked failed under its unchecked key, then acked. Its
+    // full record can't be written here (the audit log is away), so the
+    // handling that isn't the last leaves it.
     let env = json!({"v": 0, "kind": "application", "msg_id": "m-9", "sender": "ac:v0:peer",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let frame = json!({"t": "deliver", "env": env});
+    let audit = |sql: &str| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    };
+    audit("ALTER TABLE audit RENAME TO audit_away");
     let failure = Failure {
         kind: Kind::Fails,
         group_id: None,
@@ -857,6 +867,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
         node.fail_frame(&frame, Cause::Failed(failure), true).await,
         "settled bare"
     );
+    audit("ALTER TABLE audit_away RENAME TO audit");
     assert_eq!(node.acks_sent(), 1);
     let rows = node
         .databases()
@@ -1815,8 +1826,8 @@ async fn a_corrupt_row_fails_its_message_alone() {
 /// unacked, retried without being counted, and the log names the port that
 /// fills it. A malformed commit of a held group is reported, then waits for
 /// marking its group out of sync (the groups' port); a malformed join
-/// request waits for the joins' port; one failing alone waits for its port
-/// (N3b).
+/// request waits for the joins' port; a merged commit failing alone waits
+/// for the groups' port to mark its group out of sync.
 #[tokio::test]
 async fn each_unported_path_waits_unacked_and_names_its_port() {
     use agentconnect_runtime::inbound::{Failure, Kind};
@@ -1847,16 +1858,18 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
         Grouping::out_of_sync(&node, &group, "epoch_ahead", "c").await,
         "2c groups",
     );
+    // A commit the core merged that fails alone waits to mark its group out
+    // of sync and close its invites (the groups' port).
     let failure = Failure {
         kind: Kind::Fails,
         group_id: None,
         reason: "ValueError".into(),
     };
     waits(
-        Finishing::fail_message(&node, &commit, &json!({}), failure)
+        Finishing::fail_message(&node, &commit, &json!({"type": "commit"}), failure)
             .await
             .map(drop),
-        "MAR-389 N3b",
+        "groups",
     );
     assert_eq!(node.acks_sent(), 0, "none acked");
     node.stop().await;

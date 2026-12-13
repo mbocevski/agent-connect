@@ -395,14 +395,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
     /// The node keeps no view of a group apart from the core and the store.
     fn refresh(&self, _: &str) {}
 
-    /// A message failing alone: N3b.
+    /// A message failing alone, its sender checked by the core
+    /// (`_fail_message`).
     fn fail_message<'a>(
         &'a self,
-        _: &'a Value,
-        _: &'a Value,
-        _: Failure,
+        env: &'a Value,
+        event: &'a Value,
+        failure: Failure,
     ) -> BoxFuture<'a, Result<String, Failure>> {
-        Box::pin(async { Err(not_ported("MAR-389 N3b")) })
+        let failed = Node::fail_message(self, env, &failure, Some(event), None, true);
+        Box::pin(async move { failed })
     }
 
     fn consume(&self, env: &Value) -> Result<(), Failure> {

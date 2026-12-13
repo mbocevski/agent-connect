@@ -500,10 +500,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// The run's failure: the transaction rolls back.
-    #[allow(
-        dead_code,
-        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
-    )]
     pub(super) fn sas_epoch_changed(
         &self,
         t: &InTx<'_, T, M>,

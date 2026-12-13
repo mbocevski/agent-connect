@@ -62,6 +62,7 @@ mod apply;
 mod decide;
 mod event;
 mod events;
+mod failed;
 mod floor;
 mod fresh;
 mod group_timer;
@@ -279,6 +280,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// What the policy keeps besides: the audit log's and the transcript's
     /// limits.
     kept: safety::Kept,
+    /// The report windows of the messages that failed alone
+    /// (`Engine._failed`).
+    failed: Arc<Mutex<crate::failed::Reports>>,
     /// The safety policy's violation counters.
     violations: Arc<Mutex<crate::violations::Violations>>,
     /// `groups.cleanup_departed_roles`.
@@ -457,6 +461,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             sas_wake: tokio::sync::Notify::new(),
             safety: policy,
             kept: safety::Kept::of(config),
+            failed: Arc::new(Mutex::new(crate::failed::Reports::default())),
             violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
             cleanup_departed_roles: config.groups_cleanup_departed_roles,
             listings: std::sync::OnceLock::new(),

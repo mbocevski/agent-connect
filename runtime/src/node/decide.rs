@@ -97,6 +97,22 @@ pub(super) fn max_turns(tx: &dyn Tx, group: &GroupRow) -> u64 {
     }
 }
 
+/// The SPEC §10.3 hop of a message received in `group_id`
+/// (`_received_hop`): what it claims, and at least one more than any
+/// message it replies to that this instance knows, never past a u32.
+pub(super) fn received_hop(
+    tx: &dyn Tx,
+    group_id: &str,
+    inner: &Map<String, Value>,
+) -> Result<u64, StorageError> {
+    let mut hop = inner.get("hop").and_then(Value::as_u64).unwrap_or(0);
+    let known = inbox::hops(tx, group_id, &refs(inner))?;
+    if let Some(max) = known.into_iter().max() {
+        hop = hop.max(u64::try_from(max).unwrap_or(0).saturating_add(1));
+    }
+    Ok(hop.min(U32_MAX))
+}
+
 /// The delivery decision's host over a message's transaction.
 pub(super) struct Deciding<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
@@ -196,16 +212,9 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
             .find(|m| m.identity == identity))
     }
 
-    /// The SPEC §10.3 hop of a received message (`_received_hop`): what it
-    /// claims, and at least one more than any message it replies to that
-    /// this instance knows, never past a u32.
+    /// [`received_hop`] in this message's group.
     fn received_hop(&self, tx: &dyn Tx, inner: &Map<String, Value>) -> Result<u64, StorageError> {
-        let mut hop = inner.get("hop").and_then(Value::as_u64).unwrap_or(0);
-        let known = inbox::hops(tx, self.group_id_(), &refs(inner))?;
-        if let Some(max) = known.into_iter().max() {
-            hop = hop.max(u64::try_from(max).unwrap_or(0).saturating_add(1));
-        }
-        Ok(hop.min(U32_MAX))
+        received_hop(tx, self.group_id_(), inner)
     }
 
     /// The facts, over the transaction (`_task_facts`).
