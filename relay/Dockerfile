@@ -11,7 +11,7 @@ COPY . .
 ARG REVISION=unknown
 RUN AGENTCONNECT_REVISION="$REVISION" cargo build --release --locked -p agentconnect-relay \
  && install -d -m 0700 /data-skel \
- && d="lib/$(gcc -dumpmachine)" \
+ && d="usr/lib/$(gcc -dumpmachine)" \
  && mkdir -p "/out/$d" \
  && cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "/out/$d/"
 

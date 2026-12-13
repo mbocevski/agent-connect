@@ -3,7 +3,8 @@
 # Dockerfile pins: the base's layers are the first layers of the image. A
 # Dockerfile edited without its base, a cached stage or a base resolved by tag
 # instead of by digest would show here, not in the scan of an image nobody
-# knows the base of.
+# knows the base of. It shows that the pin was used, not that nothing sits
+# between it and the Dockerfile's own layers.
 # Usage: scripts/check-image-base.sh <relay|directory> <image> [platform]
 set -euo pipefail
 
@@ -19,7 +20,7 @@ dockerfile="$here/$component/Dockerfile"
 }
 
 # The last stage's base: the last FROM line.
-base=$(awk 'toupper($1) == "FROM" { ref = $2 } END { print ref }' "$dockerfile")
+base=$(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { ref = $i; break } } END { print ref }' "$dockerfile")
 case "$base" in
 *@sha256:*) ;;
 *)

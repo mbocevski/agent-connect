@@ -45,3 +45,12 @@ def test_the_smoke_test_checks_the_built_image_is_on_that_base() -> None:
     check = (ROOT / "scripts" / "check-image-base.sh").read_text(encoding="utf-8")
     assert "RootFS.Layers" in check
     assert "not pinned by digest" in check
+
+
+def test_libgcc_s_is_copied_under_usr_lib() -> None:
+    """The Debian 13 base has /lib as a symlink into /usr/lib, and a COPY of a
+    `lib` directory onto it fails the build; usr/lib works on both bases."""
+    for component in ("relay", "directory"):
+        dockerfile = (ROOT / component / "Dockerfile").read_text(encoding="utf-8")
+        assert 'd="usr/lib/$(gcc -dumpmachine)"' in dockerfile, component
+        assert 'd="lib/' not in dockerfile, component
