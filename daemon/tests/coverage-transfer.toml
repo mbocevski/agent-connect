@@ -6732,13 +6732,16 @@ note = "No vector previews an open rule while its listing carries the open door 
 area = "open_door"
 reaches = "uses Request from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["testdata/runtime-trust-evaluation.json#still"]
+covered_by = [
+    "testdata/runtime-trust-evaluation.json#still",
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
 ]
-note = ""
+note = "still: a rule with the restricted profile (r-pin) still approves a knock only while the restricted tier is served, and never a join; the Python test checks the same with an open rule"
 
 ["test_open_door.py::test_an_open_rule_changes_narrowly_and_stays_restricted"]
 area = "open_door"
@@ -6836,13 +6839,16 @@ note = ""
 area = "open_door"
 reaches = "reads private rt._engine"
 status = "covered"
-covered_by = ["testdata/runtime-trust-service.json#disable_and_remove"]
+covered_by = [
+    "testdata/runtime-trust-service.json#disable_and_remove",
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/build.rs::development_versions_take_the_release_spelling_too",
     "core/src/listing/name.rs::a_superseded_key_cannot_take_the_name_back",
 ]
-note = ""
+note = "disable_and_remove: disabling the open rule with withdraw_listing asks for its listing's withdrawal as the human, as the Python's mocked withdrawal checks"
 
 ["test_open_door.py::test_one_open_rule_per_listing"]
 area = "open_door"
@@ -9695,7 +9701,7 @@ candidates = [
     "runtime/tests/tls_post_quantum.rs::a_peer_without_the_hybrid_group_gets_x25519",
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
 ]
-note = "the row is pinned deleted with its group; writing and reading a listed peer is the knocker port's (not merged yet): flip to covered when it merges"
+note = "the row is pinned deleted with its group; writing a listed peer and reading it back is unpinned"
 
 ["test_store_discovery.py::test_a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days"]
 area = "store_discovery"
@@ -9763,7 +9769,7 @@ candidates = [
     "harness/tests/test_expiry.py::test_expired_invites_and_joins_lose_their_secrets",
     "testdata/knocks.json",
 ]
-note = "The knocker's store calls on the knocks table (add, read, count, end, joined, purge) are not on main. The knocker port (not merged yet) compares the knocks rows, with whether the secret is kept, after a knock is sent, ends, ends again and is joined from the journal: flip that part to covered when it merges. Still unpinned there: purging the knocks that ended before a time."
+note = "the knocker's store calls on the knocks table (add, read, count, end, joined, purge) must be pinned: the knocks rows, with whether the secret is kept, after a knock is sent, ends, ends again and is joined from the journal, and purging the knocks that ended before a time"
 
 ["test_store_discovery.py::test_the_agents_events_get_a_sequence_of_their_own"]
 area = "store_discovery"
