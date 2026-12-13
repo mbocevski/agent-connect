@@ -284,10 +284,12 @@ def local_transport(
     :class:`PeerMismatchError`. ``credentials`` replaces the kernel's
     answer in tests."""
     path = str(bind_path(socket))
-    transport = httpx.HTTPTransport(uds=path, trust_env=False)
+    unused = _unused_context()
+    transport = httpx.HTTPTransport(uds=path, verify=unused, trust_env=False)
     # httpx takes no network backend, so its pool is replaced by one that
     # checks the server (as ownerfile.pinned_transport does).
     transport._pool = httpcore.ConnectionPool(
+        ssl_context=unused,
         max_connections=_LIMITS.max_connections,
         max_keepalive_connections=_LIMITS.max_keepalive_connections,
         keepalive_expiry=_LIMITS.keepalive_expiry,
@@ -302,8 +304,10 @@ def local_async_transport(
 ) -> httpx.AsyncBaseTransport:
     """:func:`local_transport` for asyncio: the SDK and MCP attach."""
     path = str(bind_path(socket))
-    transport = httpx.AsyncHTTPTransport(uds=path, trust_env=False)
+    unused = _unused_context()
+    transport = httpx.AsyncHTTPTransport(uds=path, verify=unused, trust_env=False)
     transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=unused,
         max_connections=_LIMITS.max_connections,
         max_keepalive_connections=_LIMITS.max_keepalive_connections,
         keepalive_expiry=_LIMITS.keepalive_expiry,
@@ -323,8 +327,10 @@ def receiver_async_transport(
     otherwise; the caller retries). ``credentials`` replaces the kernel's
     answer in tests."""
     path = str(socket)
-    transport = httpx.AsyncHTTPTransport(uds=path, trust_env=False)
+    unused = _unused_context()
+    transport = httpx.AsyncHTTPTransport(uds=path, verify=unused, trust_env=False)
     transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=unused,
         max_connections=_LIMITS.max_connections,
         max_keepalive_connections=_LIMITS.max_keepalive_connections,
         keepalive_expiry=_LIMITS.keepalive_expiry,
@@ -594,8 +600,11 @@ class _AsyncTlsBackend(httpcore.AsyncNetworkBackend):
 
 
 def _unused_context() -> ssl.SSLContext:
-    # httpx and httpcore want a context; every connection uses the pinned
-    # one instead. This one trusts nothing, so it could never connect.
+    # httpx and httpcore want a context. The pinned TCP connections use their
+    # own, and a Unix socket carries plain HTTP, so this one is never used to
+    # connect: it trusts nothing, so a TLS attempt through it fails. Building
+    # the default one reads the system's CA bundle, which under load took
+    # seconds, in the thread that runs the event loop.
     return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 

@@ -1368,6 +1368,7 @@
 "test_receivers.py::test_a_local_agent_socket_needs_the_url" = ""
 "test_receivers.py::test_a_loopback_local_agent_url_is_accepted" = ""
 "test_receivers.py::test_a_missing_receiver_is_a_retry" = ""
+"test_receivers.py::test_a_socket_transport_reads_no_ca_bundle" = ""
 "test_receivers.py::test_another_user_is_a_retry_with_nothing_written" = ""
 "test_receivers.py::test_any_listed_agent_user_may_receive" = ""
 "test_receivers.py::test_in_isolation_the_agent_users_receive" = ""

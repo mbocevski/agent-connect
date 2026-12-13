@@ -14,6 +14,7 @@ import os
 import random
 import shutil
 import socket
+import ssl
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -33,7 +34,7 @@ from agentconnect.isolation import (
     facade_uids,
     receiver_uids,
 )
-from agentconnect.sockets import receiver_async_transport
+from agentconnect.sockets import local_async_transport, local_transport, receiver_async_transport
 from agentconnect.webhook import SIGNATURE_HEADER, WebhookAdapter
 
 EUID = os.geteuid()
@@ -190,6 +191,25 @@ async def test_the_daemon_delivers_to_the_configured_socket(short_dir: Path) -> 
     assert await adapter.deliver(GROUP, SENDER, ["*"], delivery()) is DeliveryResult.ACK
     assert DELIVERY_TEXT.encode() in receiver.done()[0]
     await adapter.close()
+
+
+def test_a_socket_transport_reads_no_ca_bundle(
+    short_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Unix socket carries plain HTTP, so building its transport must not
+    load the system's CA bundle: that is CPU work in the event loop's thread,
+    which under load took seconds and timed the delivery test out."""
+
+    def reads_the_bundle(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the CA bundle was read")
+
+    monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", reads_the_bundle)
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", reads_the_bundle)
+    monkeypatch.setattr(ssl, "create_default_context", reads_the_bundle)
+    path = short_dir / "hook.sock"
+    receiver_async_transport(path, {EUID})
+    local_async_transport(path, short_dir)
+    local_transport(path, short_dir)
 
 
 async def test_the_configured_socket_is_checked(
