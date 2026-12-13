@@ -541,7 +541,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         self.inbound.caught_up.store(connection, Ordering::SeqCst);
     }
 
-    fn wake_groups(&self) {}
+    fn wake_groups(&self) {
+        Node::wake_groups(self);
+    }
 
     fn group_epoch(&self, group_id: &str) -> Option<u64> {
         self.tx(|tx| groups::get(tx, group_id))

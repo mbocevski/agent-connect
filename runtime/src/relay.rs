@@ -410,6 +410,13 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         *self.connected.borrow()
     }
 
+    /// Whether the link is up, as it changes: a worker that waits for a
+    /// reconnect (the group timer's revocations) wakes on it.
+    #[must_use]
+    pub fn connected_changes(&self) -> watch::Receiver<bool> {
+        self.connected.subscribe()
+    }
+
     /// How many connections the link has made.
     #[must_use]
     pub fn connections(&self) -> u64 {

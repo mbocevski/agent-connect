@@ -327,8 +327,10 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteHost for GroupsHost<'_, '
         Box::pin(async { Err(RevokeFailure::Other(format!("not_ported: {INVITES}"))) })
     }
 
-    /// The node runs no invite timer yet: nothing to wake.
-    fn wake(&self) {}
+    /// The group timer, once this transaction commits.
+    fn wake(&self) {
+        self.t.node.wake_groups();
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '_, T, M> {

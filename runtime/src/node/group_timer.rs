@@ -1,0 +1,473 @@
+//! The node's group timer (`GroupService.run`): each pass first drops the
+//! secrets of the invites a commit closed and revokes them at the relay
+//! ([`crate::groups::revoke_closed_invites`]), then the per-group checks.
+//!
+//! The pass runs outside any transaction: each store call is its own short
+//! one, the keystore is asked outside them, and the relay's answer is never
+//! awaited inside one. A commit that closes invites wakes the timer once it
+//! commits ([`Node::wake_groups`]); so do the reconnect drain's end and a
+//! change of the link.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::{Node, child};
+use crate::after_commit;
+use crate::backoff::Backoff;
+use crate::expire::KEPT_SECRETS;
+use crate::groups::{Delay, GroupError, InviteHost, RevokeFailure, Revoked};
+use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+use crate::pyjson::{self, Json};
+use crate::relay::RelayError;
+use crate::store::invites::{self, InviteRow};
+use crate::store::{GroupRow, groups, kv, membership};
+
+/// The timer's backoff after a failed pass, and the revocations' after a
+/// relay that refused for now (`Backoff(base=1.0, cap=300.0)`).
+const BASE_SECS: f64 = 1.0;
+const CAP_SECS: f64 = 300.0;
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Wake the group timer once the transaction open on this thread
+    /// commits, or now if none is: a pass that ran before the commit would
+    /// find nothing to do and sleep through it.
+    pub(super) fn wake_groups(&self) {
+        let wake = Arc::clone(&self.group_wake);
+        after_commit::after_commit(Box::new(move || wake.notify_one()));
+    }
+
+    /// The group timer: a pass, then a wait for a wake, the link to change
+    /// or the pass's next due time. A pass that fails is logged by its
+    /// kind, never its text, and tried again after a backoff.
+    pub(super) async fn group_timer(&self) {
+        let mut failed = self.timer_backoff();
+        let mut revoke = self.timer_backoff();
+        let mut link = self.link.connected_changes();
+        loop {
+            let due = match self.group_timer_step(&mut revoke).await {
+                Ok(due) => {
+                    failed.reset();
+                    due
+                }
+                Err(e) => {
+                    tracing::warn!(error = kind(&e), "group_timer_failed");
+                    #[allow(clippy::cast_precision_loss)] // unix seconds
+                    Some(self.now_secs() as f64 + failed.next())
+                }
+            };
+            let sleep = async {
+                match due {
+                    Some(at) => self.timer.sleep_until(unix(at)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = self.group_wake.notified() => {}
+                // The link lives as long as the node: it never ends.
+                Ok(()) = link.changed() => {}
+                () = sleep => {}
+            }
+        }
+    }
+
+    /// One pass of the group timer; when the next is due (unix seconds).
+    /// The per-group checks (leaves, leave timeouts, successions) come with
+    /// their ports.
+    ///
+    /// # Errors
+    ///
+    /// The store's, the keystore's list of kept secrets, or a revocation's.
+    pub(super) async fn group_timer_step(
+        &self,
+        revoke: &mut (dyn Delay + Send),
+    ) -> Result<Option<f64>, GroupError> {
+        crate::groups::revoke_closed_invites(&TimerInvites { node: self }, revoke).await
+    }
+
+    fn timer_backoff(&self) -> Backoff {
+        Backoff::new(
+            BASE_SECS,
+            CAP_SECS,
+            Backoff::DEFAULT_FACTOR,
+            child(&self.backoff_rng),
+        )
+        .expect("constant settings")
+    }
+
+    /// Delete a secret whose invite or join ended (`_forget_secret`). One
+    /// the keystore can't delete now (locked, unavailable, a failing disk:
+    /// every keystore error) is kept for a later housekeeping pass, in
+    /// `secrets/kept`. The log has the error's kind, never the name.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a kept list that isn't a list of names.
+    pub(super) fn forget_secret(&self, name: &str) -> Result<(), GroupError> {
+        if self.keys().delete(name).is_ok() {
+            return Ok(());
+        }
+        self.stored(|tx| {
+            let text = kv::get(tx, KEPT_SECRETS)?.unwrap_or_default();
+            let text = if text.is_empty() { "[]" } else { text.as_str() };
+            let mut names: Vec<String> = serde_json::from_str(text)
+                .map_err(|_| StorageError::Corrupt(format!("kv.{KEPT_SECRETS}")))?;
+            names.push(name.to_owned());
+            names.sort();
+            names.dedup();
+            let list = Json::Array(names.into_iter().map(Json::String).collect());
+            kv::set(tx, KEPT_SECRETS, &pyjson::dumps(&list))
+        })?;
+        tracing::warn!(error = "KeyStoreError", "secret_kept");
+        Ok(())
+    }
+
+    /// `f` in one short transaction of the runtime database.
+    fn stored<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, GroupError> {
+        let databases = self
+            .databases()
+            .ok_or_else(|| GroupError::Failed("stopped".into()))?;
+        Ok(databases.store().transaction(f)?)
+    }
+}
+
+/// A unix time in seconds as the timer's deadline.
+fn unix(at: f64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs_f64(at.max(0.0))
+}
+
+/// A failure's kind, for the log: its text may carry a relay's detail.
+fn kind(e: &GroupError) -> &'static str {
+    match e {
+        GroupError::Refused(_) => "Refused",
+        GroupError::Failed(_) => "Failed",
+        GroupError::Corrupt(_) => "Corrupt",
+    }
+}
+
+/// The invites as the timer sees them: outside any transaction.
+struct TimerInvites<'n, T: Transport, M: Timer> {
+    node: &'n Node<T, M>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> InviteHost for TimerInvites<'_, T, M> {
+    fn now(&self) -> i64 {
+        self.node.now_secs()
+    }
+
+    fn invites(&self, status: &str) -> Result<Vec<InviteRow>, GroupError> {
+        self.node.stored(|tx| invites::invites(tx, status))
+    }
+
+    fn set_invite_status(&self, invite_id: &str, status: &str) -> Result<(), GroupError> {
+        self.node
+            .stored(|tx| invites::set_invite_status(tx, invite_id, status))
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
+        self.node.stored(|tx| groups::get(tx, group_id))
+    }
+
+    fn forget_secret(&self, name: &str) -> Result<(), GroupError> {
+        self.node.forget_secret(name)
+    }
+
+    /// The node keeps no join ledger in memory yet: the store's rows are
+    /// all there is to forget.
+    fn forget_invite_requests(&self, invite_id: &str) -> Result<(), GroupError> {
+        self.node
+            .stored(|tx| invites::join_ledger_forget(tx, invite_id).map(drop))
+    }
+
+    fn forget_ended_invite(&self, invite_id: &str) -> Result<(), GroupError> {
+        self.node
+            .stored(|tx| membership::forget_ended_invite(tx, invite_id))
+    }
+
+    fn connected(&self) -> bool {
+        self.node.link_connected()
+    }
+
+    fn revoke_invite<'r>(&'r self, invite_id: &'r str) -> Revoked<'r> {
+        Box::pin(async move {
+            self.node
+                .rest()
+                .revoke_invite(invite_id)
+                .await
+                .map_err(|e| match e {
+                    // Nothing reached the relay (the Python's store error,
+                    // not a `RelayError`): the pass fails and is tried again.
+                    RelayError::TsNotKept(why) => RevokeFailure::Other(why),
+                    // Any other, by its code, as the Python's `RelayError`.
+                    e => RevokeFailure::Relay(e.code().to_owned()),
+                })
+        })
+    }
+
+    fn wake(&self) {
+        self.node.wake_groups();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use agentconnect_core::clock::FakeClock;
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::node::groups::GroupsHost;
+    use crate::node::test_support::{node, node_on_keys};
+    use crate::platform::{KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, SqlValue};
+
+    /// A keystore whose deletions fail while `failing` is set, as a locked
+    /// one's do.
+    #[derive(Default)]
+    struct Locked {
+        keys: MemoryKeyStore,
+        failing: AtomicBool,
+    }
+
+    impl KeyStore for Locked {
+        fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+            self.keys.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+            self.keys.put(name, secret)
+        }
+        fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+            self.keys.put_new(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(KeyStoreError::Backend("locked".into()));
+            }
+            self.keys.delete(name)
+        }
+    }
+
+    fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Whether the timer was woken (taking the wake).
+    fn woken<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) -> bool {
+        poll(pin!(node.group_wake.notified())).is_ready()
+    }
+
+    fn sql<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        f: impl FnOnce(&mut dyn Tx) -> Result<Vec<Vec<SqlValue>>, StorageError>,
+    ) -> Vec<Vec<SqlValue>> {
+        node.databases().unwrap().store().transaction(f).unwrap()
+    }
+
+    /// A closed invite of `group`, expiring at `expires_at`, with its secret
+    /// in `keys` and a join request in the ledger.
+    fn closed<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        keys: &dyn KeyStore,
+        invite_id: &str,
+        group: &str,
+        expires_at: i64,
+    ) {
+        let now = node.now_secs();
+        node.stored(|tx| {
+            invites::add_invite(
+                tx,
+                &invites::NewInvite {
+                    invite_id,
+                    group_id: group,
+                    expires_at,
+                    max_uses: 1,
+                    status: "revoking",
+                    replica: false,
+                    instance: None,
+                    pinned_only: false,
+                    no_fallback: false,
+                    or_introduced: false,
+                },
+                now,
+            )?;
+            invites::ledger_add(
+                tx,
+                &format!("r-{invite_id}"),
+                "kp",
+                now + 60,
+                Some(invite_id),
+            )
+        })
+        .unwrap();
+        let secret = Sha256::digest(invite_id.as_bytes());
+        keys.put(&format!("invite/{invite_id}"), &secret).unwrap();
+    }
+
+    fn status<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        invite_id: &str,
+    ) -> Option<String> {
+        node.stored(|tx| invites::invite(tx, invite_id))
+            .unwrap()
+            .map(|i| i.status)
+    }
+
+    fn kept<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) -> Option<String> {
+        node.stored(|tx| kv::get(tx, KEPT_SECRETS)).unwrap()
+    }
+
+    /// A wake asked for in a transaction (a commit that closed invites)
+    /// reaches the timer only once it commits, never if it rolls back; one
+    /// asked for outside a transaction (the reconnect drain's end) at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_timer_is_woken_only_once_its_transaction_commits() {
+        let (_dir, node, _) = node();
+        let rolled = node.transact(None, |t| {
+            InviteHost::wake(&GroupsHost::new(t));
+            Err::<(), _>(crate::node::inbound::storage("rolled back"))
+        });
+        assert!(rolled.is_err());
+        assert!(!woken(&node), "rolled back: no wake");
+        node.transact(None, |t| {
+            InviteHost::wake(&GroupsHost::new(t));
+            assert!(!woken(&node), "not before the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert!(woken(&node), "committed");
+        assert!(!woken(&node), "taken once");
+        crate::receive::Dispatching::wake_groups(&node);
+        assert!(woken(&node), "outside a transaction: at once");
+        InviteHost::wake(&TimerInvites { node: &node });
+        assert!(woken(&node), "the timer's own host");
+        node.stop().await;
+    }
+
+    /// Offline, a pass drops a closed invite's secret and its join requests
+    /// and leaves it `revoking` for the reconnect; an invite of a group this
+    /// instance left goes once it expired, without the relay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_offline_forgets_what_it_can_and_waits_for_the_relay() {
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) =
+            node_on_keys(clock, timer, Arc::clone(&keys) as Arc<dyn KeyStore>);
+        let now = node.now_secs();
+        closed(&node, keys.as_ref(), "open-group", &group, now + 60);
+        closed(&node, keys.as_ref(), "left-group", "gone", now - 1);
+        let mut revoke = node.timer_backoff();
+        assert_eq!(node.group_timer_step(&mut revoke).await, Ok(None));
+        for invite_id in ["open-group", "left-group"] {
+            assert_eq!(keys.get(&format!("invite/{invite_id}")).unwrap(), None);
+        }
+        let ledger = sql(&node, |tx| {
+            tx.query("SELECT COUNT(*) FROM join_ledger", &[])
+        });
+        assert_eq!(ledger, vec![vec![SqlValue::Integer(0)]]);
+        assert_eq!(
+            status(&node, "open-group").as_deref(),
+            Some("revoking"),
+            "waits for the link"
+        );
+        assert_eq!(status(&node, "left-group"), None, "forgotten");
+        node.stop().await;
+    }
+
+    /// A secret the keystore can't delete now is kept for later, with the
+    /// names kept before, sorted and once each, as the Python's json.dumps
+    /// writes them; a kept list that isn't one fails the pass, and the
+    /// invite stays closed for the next.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_secret_the_keystore_cant_delete_is_kept_for_later() {
+        let keys = Arc::new(Locked::default());
+        keys.failing.store(true, Ordering::SeqCst);
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) =
+            node_on_keys(clock, timer, Arc::clone(&keys) as Arc<dyn KeyStore>);
+        let now = node.now_secs();
+        node.stored(|tx| kv::set(tx, KEPT_SECRETS, r#"["z", "invite/i1"]"#))
+            .unwrap();
+        closed(&node, keys.as_ref(), "i1", &group, now + 60);
+        let mut revoke = node.timer_backoff();
+        assert_eq!(node.group_timer_step(&mut revoke).await, Ok(None));
+        assert_eq!(kept(&node).as_deref(), Some(r#"["invite/i1", "z"]"#));
+        assert!(keys.get("invite/i1").unwrap().is_some(), "still there");
+
+        node.stored(|tx| kv::set(tx, KEPT_SECRETS, "{")).unwrap();
+        assert_eq!(
+            node.group_timer_step(&mut revoke).await,
+            Err(GroupError::Corrupt(format!("kv.{KEPT_SECRETS}")))
+        );
+        assert_eq!(status(&node, "i1").as_deref(), Some("revoking"));
+        // An empty entry is an empty list.
+        node.stored(|tx| kv::set(tx, KEPT_SECRETS, "")).unwrap();
+        assert_eq!(node.group_timer_step(&mut revoke).await, Ok(None));
+        assert_eq!(kept(&node).as_deref(), Some(r#"["invite/i1"]"#));
+        node.stop().await;
+    }
+
+    /// The timer runs a pass, then waits for a wake or the pass's due time;
+    /// a pass that fails is tried again after its backoff.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_timer_runs_a_pass_on_a_wake_and_after_a_failure() {
+        let keys = Arc::new(Locked::default());
+        keys.failing.store(true, Ordering::SeqCst);
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) = node_on_keys(
+            Arc::clone(&clock),
+            Arc::clone(&timer),
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+        );
+        let now = node.now_secs();
+        node.stored(|tx| kv::set(tx, KEPT_SECRETS, "{")).unwrap();
+        closed(&node, keys.as_ref(), "i1", &group, now + 60);
+        let mut run = pin!(node.group_timer());
+        assert!(poll(run.as_mut()).is_pending());
+        assert_eq!(timer.waiting(), 1, "the failed pass waits out its backoff");
+        assert_eq!(kept(&node).as_deref(), Some("{"));
+        node.stored(|tx| kv::set(tx, KEPT_SECRETS, "[]")).unwrap();
+        timer.advance(Duration::from_secs(301));
+        assert!(poll(run.as_mut()).is_pending());
+        assert_eq!(kept(&node).as_deref(), Some(r#"["invite/i1"]"#));
+        assert_eq!(timer.waiting(), 0, "nothing due: only a wake");
+
+        keys.failing.store(false, Ordering::SeqCst);
+        closed(&node, keys.as_ref(), "i2", &group, now + 60);
+        assert!(poll(run.as_mut()).is_pending(), "not woken yet");
+        assert!(keys.get("invite/i2").unwrap().is_some());
+        node.wake_groups();
+        assert!(poll(run.as_mut()).is_pending());
+        assert_eq!(keys.get("invite/i2").unwrap(), None, "the woken pass");
+        node.stop().await;
+    }
+
+    /// A stopped node's pass fails, and is logged by its kind alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopped_nodes_pass_fails() {
+        let (_dir, node, _) = node();
+        node.stop().await;
+        let mut revoke = node.timer_backoff();
+        assert_eq!(
+            node.group_timer_step(&mut revoke).await,
+            Err(GroupError::Failed("stopped".into()))
+        );
+        // A revocation whose `ts` can't be stored never reaches the relay:
+        // a failure that stops the pass, never a relay's code (which a
+        // pass would take as revoked).
+        let revoked = TimerInvites { node: &node }.revoke_invite("i").await;
+        assert_eq!(revoked, Err(RevokeFailure::Other("stopped".into())));
+        assert_eq!(kind(&GroupError::Failed("x".into())), "Failed");
+        assert_eq!(kind(&GroupError::Corrupt("x".into())), "Corrupt");
+        let refused = crate::errors::ApiError::new(400, "bad_request", "x");
+        assert_eq!(kind(&GroupError::Refused(refused)), "Refused");
+        assert_eq!(unix(-1.0), UNIX_EPOCH);
+    }
+}
