@@ -68,37 +68,49 @@ fn open_error(e: &NodeError) -> PyErr {
     }
 }
 
-/// `text` with each URL's credentials and query left out: a config error
-/// quotes the value it refused, and a relay or webhook URL may carry a
-/// password (`user:pass@`) or a token in its query. The scheme, host, port
-/// and path stay, so the error still says which URL it was.
+/// `text` with the URLs it quotes cut down to their scheme, unless they
+/// can't hold a secret. A config error quotes the value it refused as
+/// Python's `repr` does, and a relay or webhook URL may carry a password
+/// (`user:pass@`) or a token in its query or fragment. A refused URL is
+/// often malformed, so its parts are never guessed: a quoted value with a
+/// scheme and any of `@`, `?` or `#` becomes `'scheme://[redacted]'`;
+/// one with none of them can't hold a secret and stays whole. Every URL the
+/// config's errors name is quoted.
 fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("://") {
-        let (before, after) = rest.split_at(at + 3);
-        out.push_str(before);
-        let end = after
-            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"')
-            .unwrap_or(after.len());
-        let (url, tail) = after.split_at(end);
-        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-        let (authority, path) = url.split_at(authority_end);
-        match authority.rfind('@') {
-            Some(at) => {
-                out.push_str("[redacted]@");
-                out.push_str(&authority[at + 1..]);
+        let scheme_at = rest[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |i| i + 1);
+        let quote = rest[..scheme_at].chars().next_back();
+        let Some(quote @ ('\'' | '"')) = quote else {
+            // Prose ("must be ws:// or wss://"), not a quoted value.
+            out.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+            continue;
+        };
+        // The value runs to the quote that closes it; a backslash escapes
+        // the character after it. Unclosed, it runs to the end.
+        let mut end = rest.len();
+        let mut chars = rest[scheme_at..].char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == quote {
+                end = scheme_at + i;
+                break;
             }
-            None => out.push_str(authority),
         }
-        match path.find(['?', '#']) {
-            Some(q) => {
-                out.push_str(&path[..q]);
-                out.push_str("?[redacted]");
-            }
-            None => out.push_str(path),
+        let value = &rest[scheme_at..end];
+        out.push_str(&rest[..scheme_at]);
+        if value.contains(['@', '?', '#']) {
+            out.push_str(&rest[scheme_at..at + 3]);
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(value);
         }
-        rest = tail;
+        rest = &rest[end..];
     }
     out.push_str(rest);
     out

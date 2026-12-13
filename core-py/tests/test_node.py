@@ -130,13 +130,9 @@ def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
         )
 
 
-def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path) -> None:
-    """A config error quotes the value it refused; a URL's password and
-    query (a token, say) don't cross to Python, its host does."""
-    secret, token = "pw-" + "x" * 8, "tok-" + "y" * 8
-    url = f"wss://agent:{secret}@relay.example.org/v0?token={token} "
+def _refused_relay_url(tmp_path: Path, url: str) -> str:
     tables = {"relay": {"url": url, "host": "relay.example.org"}}
-    with pytest.raises(ValueError, match=r"relay\.example\.org") as refused:
+    with pytest.raises(ValueError, match="relay url") as refused:
         ac.Node.open(
             json.dumps(tables),
             config_path=tmp_path / "config.toml",
@@ -144,10 +140,29 @@ def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path) -> N
             environ={},
             volatile_keys={},
         )
-    text = str(refused.value)
-    assert secret not in text, text
-    assert token not in text, text
-    assert "[redacted]@" in text, text
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("inside", ["", "/", "?", "#", "'", " ", '"', "'\\\"", "@"])
+def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path, inside: str) -> None:
+    """A config error quotes the value it refused; a URL's password and
+    query (a token, say) don't cross to Python, however the password is
+    spelled. The trailing space is why the URL is refused."""
+    secret, token = "pw-" + "x" * 8, "tok-" + "y" * 8
+    password = f"pa{inside}{secret}"
+    text = _refused_relay_url(
+        tmp_path, f"wss://agent:{password}@relay.example.org/v0?token={token} "
+    )
+    assert "wss://[redacted]" in text, text
+    for kept_out in (secret, token, "agent"):
+        assert kept_out not in text, text
+
+
+def test_a_refused_url_that_cant_hold_a_secret_is_quoted_whole(tmp_path: Path) -> None:
+    """Without userinfo, query or fragment, the refused URL is the error's
+    to quote, so the human can see what was wrong with it."""
+    text = _refused_relay_url(tmp_path, "wss://relay.example.org/v0 ")
+    assert "'wss://relay.example.org/v0 '" in text, text
 
 
 def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
