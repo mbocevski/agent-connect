@@ -1056,3 +1056,98 @@ fn a_security_rows_trim_and_its_count_are_all_or_nothing() {
         |tx| policy::audit_add(tx, &audit_row("ac:v0:a", "auto_approved", 4), keep),
     );
 }
+
+/// What a test's after-commit actions did, in order.
+type Ran = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+/// Leave `what` for after the commit: it is pushed to `ran` when it runs.
+fn leave(ran: &Ran, what: &'static str) {
+    let ran = std::sync::Arc::clone(ran);
+    agentconnect_runtime::after_commit::after_commit(Box::new(move || {
+        ran.lock().unwrap().push(what);
+    }));
+}
+
+/// A step that leaves an action for after the commit and then fails: the
+/// caller commits, and the action never runs, while the caller's own does.
+/// Both kinds of step.
+#[test]
+fn a_step_rolled_back_drops_what_it_left_for_after_the_commit() {
+    use agentconnect_runtime::after_commit;
+    use agentconnect_runtime::store::{lent_savepoint, savepoint};
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let ran = Ran::default();
+    after_commit::transaction(|| {
+        store.transaction(|tx| {
+            leave(&ran, "the caller's");
+            let failed: Result<(), StorageError> = savepoint(tx, |_| {
+                leave(&ran, "rolled back");
+                Err(StorageError::Backend("the step failed".into()))
+            });
+            assert!(failed.is_err());
+            let mut h = Lending {
+                tx,
+                told: Vec::new(),
+            };
+            let failed: Result<(), StorageError> = lent_savepoint(&mut h, lend, |_| {
+                leave(&ran, "lent, rolled back");
+                Err(StorageError::Backend("the step failed".into()))
+            });
+            assert!(failed.is_err());
+            savepoint(&mut *h.tx, |_| {
+                leave(&ran, "released");
+                Ok::<(), StorageError>(())
+            })
+        })
+    })
+    .unwrap();
+    assert_eq!(*ran.lock().unwrap(), vec!["the caller's", "released"]);
+}
+
+/// Steps nest: an inner step that is rolled back drops only its own
+/// actions, and the outer step that is released keeps its own, before and
+/// after the inner one.
+#[test]
+fn a_nested_step_rolled_back_drops_only_its_own() {
+    use agentconnect_runtime::after_commit;
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let ran = Ran::default();
+    after_commit::transaction(|| {
+        store.transaction(|tx| {
+            savepoint(tx, |tx| {
+                leave(&ran, "outer, before");
+                let inner: Result<(), StorageError> = savepoint(tx, |_| {
+                    leave(&ran, "inner");
+                    Err(StorageError::Backend("the inner step failed".into()))
+                });
+                assert!(inner.is_err());
+                leave(&ran, "outer, after");
+                Ok::<(), StorageError>(())
+            })
+        })
+    })
+    .unwrap();
+    assert_eq!(*ran.lock().unwrap(), vec!["outer, before", "outer, after"]);
+}
+
+/// A step outside any after-commit transaction runs as before: what it
+/// leaves runs at once, as `after_commit` does there.
+#[test]
+fn a_step_outside_a_transaction_runs_what_it_leaves_at_once() {
+    use agentconnect_runtime::store::savepoint;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let ran = Ran::default();
+    store
+        .transaction(|tx| {
+            savepoint(tx, |_| {
+                leave(&ran, "at once");
+                Ok::<(), StorageError>(())
+            })
+        })
+        .unwrap();
+    assert_eq!(*ran.lock().unwrap(), vec!["at once"]);
+}
