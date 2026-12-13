@@ -2334,5 +2334,13 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     #[cfg(feature = "test-hooks")]
     m.add_function(wrap_pyfunction!(_authorize_for_testing, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    for f in [
+        wrap_pyfunction!(node::drop_gate::_arm_drop_gate_for_testing, m)?,
+        wrap_pyfunction!(node::drop_gate::_drop_gate_for_testing, m)?,
+        wrap_pyfunction!(node::drop_gate::_open_drop_gate_for_testing, m)?,
+    ] {
+        m.add_function(f)?;
+    }
     Ok(())
 }

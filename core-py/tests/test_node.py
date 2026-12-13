@@ -15,7 +15,6 @@ import random
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -152,33 +151,26 @@ def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path) -> N
 
 
 def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
-    """Another Python thread runs while a node is dropped: the drop waits for
-    the node's stop with the GIL released. The switch interval is set past
-    the test's length, so that thread runs only when this one lets go."""
+    """The drop waits for the node's stop with the GIL released. An armed
+    gate holds the drop's wait until another Python thread opens it, which
+    that thread can do only while the drop has let the GIL go; held, the
+    gate gives up and says so."""
+    native = ac._native
     node = _open(tmp_path / "data")
     node.start(rules_active=False, serves_restricted=False)
-    count, done = [0], threading.Event()
+    native._arm_drop_gate_for_testing()
 
-    def spin() -> None:
-        while not done.is_set():
-            count[0] += 1
-            time.sleep(0)
+    def let_it_through() -> None:
+        while (state := native._drop_gate_for_testing()) == "armed":
+            pass
+        if state == "waiting":
+            native._open_drop_gate_for_testing()
 
-    interval = sys.getswitchinterval()
-    sys.setswitchinterval(60.0)
-    worker = threading.Thread(target=spin)
-    try:
-        worker.start()
-        time.sleep(0.05)  # it starts while this thread sleeps
-        before = count[0]
-        del node
-        gc.collect()
-        during = count[0] - before
-    finally:
-        done.set()
-        sys.setswitchinterval(interval)
-        worker.join()
-    assert during > 0, "the other thread never ran while the node was dropped"
+    opener = threading.Thread(target=let_it_through)
+    opener.start()
+    del node
+    opener.join()
+    assert native._drop_gate_for_testing() == "opened"
 
 
 async def test_a_start_that_fails_part_way_is_never_run_again(

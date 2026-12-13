@@ -297,7 +297,71 @@ impl Drop for Node {
         if let Some(node) = lock(&self.node).take() {
             // Without the GIL while it waits: the runtime's other tasks
             // (another binding's awaitable) may need it to finish.
-            Python::attach(|py| py.detach(|| rt().block_on(stopped(node))));
+            Python::attach(|py| {
+                py.detach(|| {
+                    #[cfg(feature = "test-hooks")]
+                    drop_gate::wait();
+                    rt().block_on(stopped(node));
+                });
+            });
+        }
+    }
+}
+
+/// **Tests only**: a gate a node's drop waits at, where it has let the GIL
+/// go, until another Python thread opens it. The gate opens only from
+/// Python, so it opens only if the drop doesn't hold the GIL; otherwise it
+/// gives up after [`drop_gate::PATIENCE`] and says so. Only with the
+/// `test-hooks` feature, which the release wheel leaves off.
+#[cfg(feature = "test-hooks")]
+pub(crate) mod drop_gate {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use pyo3::prelude::*;
+
+    use super::lock;
+
+    static STATE: Mutex<&'static str> = Mutex::new("off");
+    static CHANGED: Condvar = Condvar::new();
+    /// How long an armed drop waits to be let through.
+    pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Waits here if the gate is armed, until it is opened or
+    /// [`PATIENCE`] runs out.
+    pub(super) fn wait() {
+        let mut state = lock(&STATE);
+        if *state != "armed" {
+            return;
+        }
+        *state = "waiting";
+        let (mut state, _) = CHANGED
+            .wait_timeout_while(state, PATIENCE, |s| *s == "waiting")
+            .unwrap_or_else(PoisonError::into_inner);
+        if *state == "waiting" {
+            *state = "timed out";
+        }
+    }
+
+    /// Arms the gate: the next node dropped waits at it.
+    #[pyfunction]
+    pub(crate) fn _arm_drop_gate_for_testing() {
+        *lock(&STATE) = "armed";
+    }
+
+    /// The gate's state: off, armed, waiting, opened or timed out.
+    #[pyfunction]
+    pub(crate) fn _drop_gate_for_testing() -> &'static str {
+        *lock(&STATE)
+    }
+
+    /// Lets a waiting drop through; does nothing otherwise.
+    #[pyfunction]
+    pub(crate) fn _open_drop_gate_for_testing() {
+        let mut state = lock(&STATE);
+        if *state == "waiting" {
+            *state = "opened";
+            CHANGED.notify_all();
         }
     }
 }
