@@ -45,6 +45,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The image is built on the base its Dockerfile pins.
+"$(dirname "$0")/check-image-base.sh" "$component" "$image" "$platform"
+
 # NEEDED libraries of the binary inside the image.
 copy_id=$(docker create "${platform_args[@]}" "$image" "$binary")
 docker cp "$copy_id:$binary" "$workdir/binary"
