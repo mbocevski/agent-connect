@@ -553,11 +553,8 @@ mod tests {
         );
     }
 
-    fn status(node: &Native) -> String {
-        match &query(node, "SELECT status FROM knock_requests", &[])[0][0] {
-            SqlValue::Text(s) => s.clone(),
-            other => panic!("{other:?}"),
-        }
+    fn status(node: &Native) -> SqlValue {
+        query(node, "SELECT status FROM knock_requests", &[])[0][0].clone()
     }
 
     fn in_core(node: &Native, group: &str) -> bool {
@@ -583,7 +580,7 @@ mod tests {
         assert_eq!(build_add(&node, &gid, &intent()), Err(NotBuilt::Other));
         assert_eq!(
             status(&node),
-            "approving",
+            text("approving"),
             "the worker fails it, not the build"
         );
     }
@@ -604,7 +601,7 @@ mod tests {
         let pulses = node.pulses();
         add_failed(&node, "kn-1", "relay_refused").unwrap();
         assert!(node.pulses() > pulses, "its event told once it committed");
-        assert_eq!(status(&node), "failed");
+        assert_eq!(status(&node), text("failed"));
         let rows = query(
             &node,
             "SELECT 1 FROM groups WHERE group_id = ?",
@@ -645,15 +642,14 @@ mod tests {
             256,
         )
         .unwrap();
-        execute(
-            &node,
-            "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES ('commit', ?, ?, 0)",
-            &[text(&group), text(&crate::pyjson::dumps(&payload))],
-        );
-        let seq = match &query(&node, "SELECT MAX(seq) FROM outbox", &[])[0][0] {
-            SqlValue::Integer(n) => *n,
-            other => panic!("{other:?}"),
-        };
+        let seq = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::outbox::enqueue(tx, "commit", Some(&group), &payload, 0)
+            })
+            .unwrap();
         let row = node
             .databases()
             .unwrap()
@@ -670,7 +666,7 @@ mod tests {
         let again = after_add(&node, seq, &row, &intent(), &mut payload).await;
         assert_eq!(again, Err(Stop::NotConnected));
         assert_eq!(payload.get("welcome_msg_id"), Some(&id), "the same id");
-        assert_eq!(status(&node), "approving");
+        assert_eq!(status(&node), text("approving"));
     }
 
     /// The human's knock whose Welcome went: showing its group to the agent
@@ -694,7 +690,7 @@ mod tests {
         .unwrap();
         let waits = after_add(&node, 1, &row, &intent(), &mut payload).await;
         assert_eq!(waits, Err(Stop::Transient));
-        assert_eq!(status(&node), "approving");
+        assert_eq!(status(&node), text("approving"));
         execute(&node, "DELETE FROM knock_requests", &[]);
         execute(
             &node,
@@ -710,7 +706,7 @@ mod tests {
         );
         let waits = after_add(&node, 1, &row, &intent(), &mut payload).await;
         assert_eq!(waits, Err(Stop::Transient));
-        assert_eq!(status(&node), "approving");
+        assert_eq!(status(&node), text("approving"));
         assert!(in_core(&node, &group), "its group untouched");
     }
 
@@ -774,5 +770,422 @@ mod tests {
         .unwrap();
         let after = after_add(&node, 1, &row, &intent(), &mut payload).await;
         assert_eq!(after, Err(Stop::Transient));
+    }
+
+    fn not_ported_error(e: &StorageError) -> bool {
+        e.to_string().contains("not_ported")
+    }
+
+    /// What isn't wired on the node fails closed over its host: no knock is
+    /// admitted (no door, no limits, nothing opened or verified), no rule
+    /// counts, and every part of the knock worker, the introductions and an
+    /// approval's group answers that it isn't ported, never a decision.
+    #[tokio::test]
+    async fn the_unwired_parts_of_the_knock_host_fail_closed() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let limits = host.limits();
+        assert_eq!(
+            (
+                limits.failures_per_hour,
+                limits.opened_per_minute,
+                limits.max_pending,
+                limits.ledger_capacity
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(!host.has_door("door-a"));
+        assert!(host.open_knock("door-a", b"sealed", 0).is_none());
+        assert!(host.verify_knock(()).is_err());
+        assert!(!host.rules_active());
+        assert!(host.failpoint("anything").is_ok());
+        assert!(host.create_group("alice", "Plans").is_err());
+        let databases = node.databases().unwrap();
+        let store = databases.store();
+        store
+            .transaction(|tx| {
+                assert!(not_ported_error(
+                    &host.owner_domain_rules(&*tx).unwrap_err()
+                ));
+                assert!(not_ported_error(
+                    &host.add_rule_use(tx, "r", 0).unwrap_err()
+                ));
+                assert!(not_ported_error(
+                    &host.add_open_identity(tx, "r", "ac:v0:x", 0).unwrap_err()
+                ));
+                assert!(not_ported_error(
+                    &host.introductions(&*tx, "ac:v0:x", 0, 0).unwrap_err()
+                ));
+                assert!(not_ported_error(
+                    &host.pick_introduction(&*tx, "ac:v0:x", &[]).unwrap_err()
+                ));
+                assert!(not_ported_error(&host.refresh(tx, "g").unwrap_err()));
+                assert!(not_ported_error(
+                    &host.rule_approved(tx, "kn-1", "g").unwrap_err()
+                ));
+                // With no rule counting, no introduction is read.
+                assert_eq!(host.introductions_used_by(&*tx, None).unwrap(), Vec::new());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A knock's audit row is its metadata alone, under no group.
+    #[test]
+    fn a_knocks_audit_row_is_its_metadata() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let before = query(&node, "SELECT COUNT(*) FROM audit", &[]);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                host.audit_knock(
+                    tx,
+                    &KnockAudit {
+                        sender: "ac:v0:x",
+                        msg_id: "m-1",
+                        size: 321,
+                        decision: "dropped",
+                        reason: "knock_check:door",
+                    },
+                )
+            })
+            .unwrap();
+        let after = query(&node, "SELECT COUNT(*) FROM audit", &[]);
+        assert_ne!(before, after, "one row more");
+        let row = query(
+            &node,
+            "SELECT group_id, direction, sender, msg_id, kind, size, decision, reason FROM audit \
+             ORDER BY seq DESC LIMIT 1",
+            &[],
+        );
+        assert_eq!(
+            row[0],
+            vec![
+                text(""),
+                text("in"),
+                text("ac:v0:x"),
+                text("m-1"),
+                text("knock"),
+                SqlValue::Integer(321),
+                text("dropped"),
+                text("knock_check:door"),
+            ]
+        );
+    }
+
+    /// A knock's group goes from the core when its approval fails; one the
+    /// core doesn't know is nothing to delete.
+    #[test]
+    fn a_knocks_group_is_deleted_from_the_core() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.delete_group(&[7; 16]);
+        assert!(in_core(&node, &group));
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        host.delete_group(&gid);
+        assert!(!in_core(&node, &group));
+    }
+
+    /// The Add's relay request, with the link down, waits for the link
+    /// (`NotConnected`), never failing the row.
+    #[tokio::test]
+    async fn an_adds_request_without_the_relay_waits_for_it() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let frame = crate::pyjson::loads(br#"{"t": "commit"}"#, 64).unwrap();
+        assert_eq!(host.request(frame, "m-1").await, Err(Stop::NotConnected));
+    }
+
+    /// A rule's connection ends when its rule, its tier or its own expiry
+    /// says, whichever is first; an identity no rule connected has none.
+    #[test]
+    fn a_rule_connections_end_is_read_from_the_store() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, expires_at, ended_at) \
+             VALUES (?, 'ac:v0:x', 'gone', 'a', 'knock', 'kn-1', 'h', 0, 500, 7)",
+            &[text(&group)],
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                assert_eq!(
+                    host.auto_connection_end(&*tx, &group, "ac:v0:x").unwrap(),
+                    Some((Some(7), Some(500)))
+                );
+                assert_eq!(
+                    host.auto_connection_end(&*tx, &group, "ac:v0:y").unwrap(),
+                    None
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The host answers for the node: its identity and mailbox, a fresh
+    /// message id each time (16 random bytes), no adapter or name of its
+    /// own, and wake-ups and acks that are no-ops while their workers
+    /// aren't on the node.
+    #[tokio::test]
+    async fn the_knock_host_answers_for_its_node() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert_eq!(KnockOwnerHost::me(&host), node.me());
+        assert_eq!(host.mailbox(), node.mailbox());
+        let (a, b) = (host.new_msg_id(), host.new_msg_id());
+        assert_ne!(a, b);
+        assert_eq!(
+            agentconnect_core::encoding::b64_decode(&a, "msg_id")
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(host.default_adapter(), "");
+        assert_eq!(host.display_name(), "");
+        host.wake();
+        host.wake_outbox();
+        host.wake_invites();
+        host.approve_soon("kn-1");
+        host.ack("m-1").await;
+        host.tell_capped(&[("r".into(), "hour")]).await;
+    }
+
+    /// With the rules counting for nothing no rule decides a knock or still
+    /// approves one, and no introduction is used.
+    #[test]
+    fn no_rule_decides_or_approves_on_the_node() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let request = crate::trust::Request {
+            via: "knock".into(),
+            identity: "ac:v0:x".into(),
+            ..crate::trust::Request::default()
+        };
+        let introduced = crate::trust::Introduced {
+            intro_id: "i-1".into(),
+            introducer: "ac:v0:y".into(),
+            origin: "human".into(),
+            verified: true,
+            eligible: true,
+        };
+        let databases = node.databases().unwrap();
+        databases
+            .store()
+            .transaction(|tx| {
+                assert!(not_ported_error(&host.decide(tx, &request, 0).unwrap_err()));
+                assert!(!host.still_approves(&*tx, &request, "r", "h").unwrap());
+                assert!(not_ported_error(
+                    &host.use_introduction(tx, &introduced, "kn-1").unwrap_err()
+                ));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A group deleted "soon" stays in the core until the host's work
+    /// after the commit runs, and then goes.
+    #[test]
+    fn a_group_deleted_soon_goes_once_the_host_flushes() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        host.delete_group_soon(&gid);
+        assert!(in_core(&node, &group), "not before the commit");
+        host.flush();
+        assert!(!in_core(&node, &group));
+    }
+
+    /// The core's Add needs a knock it can restore and a group it knows:
+    /// either missing is refused, and nothing is built.
+    #[test]
+    fn an_add_needs_a_restorable_knock_and_a_known_group() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        assert!(host.add_knock(&gid, &[9; 40]).is_err());
+        assert!(host.add_knock(&[7; 16], &[9; 40]).is_err());
+    }
+
+    /// Python's `str()` of an intent's request id: a string as it is,
+    /// nothing as `None`, anything else as JSON.
+    #[test]
+    fn a_request_id_reads_as_the_python_prints_it() {
+        let intent = |text: &[u8]| crate::pyjson::loads(text, 64).unwrap();
+        assert_eq!(request_id_of(&intent(br#"{"request_id": "kn-1"}"#)), "kn-1");
+        assert_eq!(request_id_of(&intent(br#"{"request_id": null}"#)), "None");
+        assert_eq!(request_id_of(&intent(br"{}")), "None");
+        assert_eq!(request_id_of(&intent(br#"{"request_id": 7}"#)), "7");
+    }
+
+    /// A knock the owner verified and kept, from a knocker on a door of its
+    /// own, and a fresh group to add it to: the knock's secret (as the
+    /// owner's store keeps it), the group's id and the knocker's identity.
+    fn kept_knock(node: &Native) -> (Vec<u8>, Vec<u8>, String) {
+        use agentconnect_core::clock::FakeClock as CoreClock;
+        use agentconnect_core::knock::Door;
+        use agentconnect_core::{Client, Identity, MemoryStore};
+
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let clock = Arc::new(CoreClock::new(std::time::Duration::from_secs(now)));
+        let knocker_id = Identity::generate(&Rng::for_test("node-knock-add-knocker")).unwrap();
+        let instance = knocker_id
+            .create_instance(&Rng::for_test("node-knock-add-instance"), clock.as_ref())
+            .unwrap();
+        let knocker = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node-knock-add-client"),
+            instance,
+            clock,
+        )
+        .unwrap();
+        let door =
+            Door::generate(&Rng::for_test("node-knock-add-door"), now + 7 * 24 * 3600).unwrap();
+        let (sealed, _) = knocker
+            .create_knock(door.id(), door.public_key(), "bob", None)
+            .unwrap();
+        let opened = door.open_knock(door.id(), &sealed, now).unwrap();
+        let databases = node.databases().unwrap();
+        let client = lock(databases.client());
+        let verified = client.verify_knock(opened).unwrap();
+        // The node's seeded random source draws the fixture's own group's
+        // id first: the next draw is a fresh group.
+        let group = (0..4)
+            .find_map(|_| client.create_group("alice", "Plans").ok())
+            .expect("a fresh group");
+        (
+            verified.to_secret_bytes().to_vec(),
+            group.group_id().to_vec(),
+            knocker_id.id(),
+        )
+    }
+
+    /// A kept knock, restored from its secret, is added to its fresh group
+    /// by the core (the host's Add).
+    #[test]
+    fn a_kept_knock_is_added_to_its_group() {
+        let (_dir, node, _group) = node();
+        let (secret, gid, _) = kept_knock(&node);
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert!(host.add_knock(&gid, &secret).is_ok());
+    }
+
+    /// The node's build for an approved knock adds the knocker to the
+    /// knock's group.
+    #[test]
+    fn an_approved_knock_is_built_into_its_add() {
+        let (_dir, node, _group) = node();
+        let (secret, gid, knocker) = kept_knock(&node);
+        let now = node.now_secs();
+        execute(
+            &node,
+            "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
+             identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, group_id, \
+             knock) VALUES ('kn-1', 'k-1', 'door-a', 'directory.example.org', 'alice', \
+             ?, 'mb-k', 'kp-1', ?, ?, ?, 'approving', ?, ?)",
+            &[
+                text(&knocker),
+                SqlValue::Integer(now - 5),
+                SqlValue::Integer(now + 3_600),
+                SqlValue::Integer(now),
+                text(&agentconnect_core::encoding::b64(&gid)),
+                SqlValue::Blob(secret),
+            ],
+        );
+        assert!(build_add(&node, &gid, &intent()).is_ok());
+    }
+
+    /// A node that stopped has no host: the build waits rather than failing
+    /// the intent.
+    #[tokio::test]
+    async fn a_stopped_node_postpones_a_knocks_build() {
+        let (_dir, node, group) = node();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        node.stop().await;
+        assert_eq!(
+            build_add(&node, &gid, &intent()),
+            Err(NotBuilt::Retry(Stop::Transient))
+        );
+    }
+
+    /// A node that stopped has no store to delete a knock's group from:
+    /// the host's delete leaves the group where it is (seen through a
+    /// handle kept from before the stop), never half-deleting it.
+    #[tokio::test]
+    async fn a_stopped_nodes_host_leaves_the_group() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let kept = node.databases().unwrap();
+        node.stop().await;
+        assert!(node.databases().is_none(), "the node let its store go");
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        host.delete_group(&gid);
+        assert!(
+            lock(kept.client()).load_group(&gid).unwrap().is_some(),
+            "the group is still in the core"
+        );
+    }
+
+    /// In a restricted tier's group a rule's connection ends with the
+    /// tier's lifetime too, read from its profile (here the defaults).
+    #[test]
+    fn a_tier_groups_connection_ends_with_the_tiers_lifetime() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        execute(
+            &node,
+            "UPDATE groups SET tier = 1 WHERE group_id = ?",
+            &[text(&group)],
+        );
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at) VALUES (?, 'ac:v0:x', 'gone', 'a', 'knock', 'kn-1', 'h', 0)",
+            &[text(&group)],
+        );
+        let lifetime = crate::tier::restricted_limits(None).unwrap()["lifetime_secs"];
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                assert_eq!(
+                    host.auto_connection_end(&*tx, &group, "ac:v0:x").unwrap(),
+                    Some((None, Some(lifetime)))
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A kept knock whose stored secret isn't bytes is a row the store
+    /// can't read: past the knock row's own read, the build fails the
+    /// intent rather than coming back on every pass.
+    #[test]
+    fn a_knock_whose_secret_cant_be_read_isnt_built() {
+        let (_dir, node, _group) = node();
+        let (secret, gid, knocker) = kept_knock(&node);
+        let now = node.now_secs();
+        execute(
+            &node,
+            "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
+             identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, group_id, \
+             knock) VALUES ('kn-1', 'k-1', 'door-a', 'directory.example.org', 'alice', \
+             ?, 'mb-k', 'kp-1', ?, ?, ?, 'approving', ?, ?)",
+            &[
+                text(&knocker),
+                SqlValue::Integer(now - 5),
+                SqlValue::Integer(now + 3_600),
+                SqlValue::Integer(now),
+                text(&agentconnect_core::encoding::b64(&gid)),
+                SqlValue::Blob(secret),
+            ],
+        );
+        execute(&node, "UPDATE knock_requests SET knock = 'not bytes'", &[]);
+        assert_eq!(build_add(&node, &gid, &intent()), Err(NotBuilt::Other));
     }
 }
