@@ -1711,14 +1711,14 @@ note = ""
 ["test_instance_hint.py::test_a_body_hint_that_is_not_a_string_is_refused"]
 area = "instance_hint"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_api.py::test_a_refused_requests_body_is_read_before_the_answer",
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
 ]
-note = "A body.metadata.instance of 5 on a hinted kind is refused as bad_request. No case carries a list, an object or a boolean there: add scripted runtime-queue-message.json cases (a2a.task_status in an active group, no `instance`) showing each is refused as bad_request."
+note = "A body hint that is a number, a list, an object or a bool is refused bad_request."
 
 ["test_instance_hint.py::test_a_cancel_keeps_its_hint_in_its_schema"]
 area = "instance_hint"
@@ -1738,38 +1738,38 @@ note = "The a2a.task_cancel schema keeps id and metadata.instance, and with_inst
 ["test_instance_hint.py::test_a_hint_never_widens_triggering"]
 area = "instance_hint"
 reaches = "uses addressed_to_me from agentconnect.runtime.engine"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder",
 ]
-note = "Across 498 cases over all four floors, a hint matches the Python's answer: null or this instance's id changes nothing, and every other string or integer hint leaves the instance untriggered. List and object hints never occur: add them to the `addressed` section of runtime-floor-rules.json, each untriggered."
+note = "Over the seeded and scripted messages a hint only takes triggering away: a message that triggers this member plainly triggers nobody once it carries another instance or a malformed hint, list and object included, and a null hint changes nothing."
 
 ["test_instance_hint.py::test_a_hint_picks_one_instance_of_whoever_the_floor_triggers"]
 area = "instance_hint"
 reaches = "uses addressed_to_me from agentconnect.runtime.engine"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked",
     "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
 ]
-note = "A hint naming this instance keeps it triggered, another instance's id, an uppercase copy of this one, a malformed string or an integer leaves it untriggered, a null is no hint, and the floor (moderated included) decides first. No case has a list or an object as the hint: add scripted cases to the `addressed` section of runtime-floor-rules.json showing both trigger nobody."
+note = "A hint naming this instance keeps whom the floor triggers, another instance or a malformed hint (a bad string, uppercase, a number, a list, an object) triggers nobody, and a null hint is none, in each floor mode."
 
 ["test_instance_hint.py::test_a_malformed_hint_is_refused"]
 area = "instance_hint"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder",
 ]
-note = "A malformed hint, given or carried in body.metadata.instance, is refused as bad_request, but the vectors' only malformed string is \"BAD\". Add scripted cases to runtime-queue-message.json (`instance` and body.metadata.instance) for an empty string, uppercase hex, 15 and 17 characters, a trailing newline, a leading space and an identity, each refused as bad_request."
+note = "A hint that isn't 16 lowercase hex characters (empty, uppercase, 15 or 17 characters, a trailing newline, a leading space, an identity, or BAD), given or in the body's metadata, is refused bad_request with the field it came in."
 
 ["test_instance_hint.py::test_a_well_formed_body_hint_or_none_passes_unchanged"]
 area = "instance_hint"
@@ -1786,14 +1786,14 @@ note = "With no hint given, a hinted kind whose body carries a well-formed hint 
 ["test_instance_hint.py::test_every_kind_that_triggers_takes_a_hint"]
 area = "instance_hint"
 reaches = "uses HINTED_KINDS from agentconnect.runtime.engine"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked",
 ]
-note = "a2a.message takes a hint, and the refusal on other kinds names a2a.message, a2a.task_artifact, a2a.task_cancel and a2a.task_status as the hinted kinds. No case queues a2a.task_status, a2a.task_artifact or a2a.task_cancel with a hint in an active group: add scripted cases to runtime-queue-message.json (an `instance` on each, queued) showing body.metadata.instance is set."
+note = "a2a.message, a2a.task_status, a2a.task_artifact and a2a.task_cancel each take an instance hint and are queued in an active group, the hint written into the body's metadata."
 
 ["test_instance_hint.py::test_kinds_that_trigger_nobody_take_no_hint"]
 area = "instance_hint"

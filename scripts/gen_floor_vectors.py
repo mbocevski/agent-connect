@@ -405,6 +405,27 @@ def addressed_vectors(rng: random.Random, ids: Ids) -> list[dict[str, Any]]:
                         ),
                     }
                 )
+    # A hint that is a list or an object names no instance (SPEC 9.4): a
+    # message that triggers this member plainly (named, holding the floor
+    # and moderating it) triggers nobody once it carries one. Fixed ids, so
+    # the seeded cases above stay as they are.
+    me, mine, theirs = "ac:v0:hinted", "00000000000000a1", "00000000000000b2"
+    for hint in (None, [mine], [mine, theirs], {"instance": mine}, {}):
+        for floor in ("free", "mention", "moderated"):
+            body = {"parts": [], "metadata": {"instance": hint}}
+            inner = {"kind": "a2a.message", "origin": "agent", "to": [me], "body": body}
+            out.append(
+                {
+                    "floor": floor,
+                    "inner": inner,
+                    "me": me,
+                    "my_instance": mine,
+                    "moderator": me,
+                    "holder": me,
+                    "sender": "ac:v0:other",
+                    "addressed": addressed_to_me(floor, inner, me, mine, me, me, "ac:v0:other"),
+                }
+            )
     return out
 
 
