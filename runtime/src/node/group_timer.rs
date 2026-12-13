@@ -138,6 +138,18 @@ fn unix(at: f64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs_f64(at.max(0.0))
 }
 
+/// How a revocation's failure reads to the pass: the relay's answer by its
+/// code, as the Python's `RelayError`; what never reached the relay (a `ts`
+/// that couldn't be stored, a request that couldn't be signed: the
+/// Python's store error and `CoreError`) a failure that fails the pass, to
+/// be tried again, never a code the pass would take as revoked.
+fn revoke_failure(e: RelayError) -> RevokeFailure {
+    match e {
+        RelayError::TsNotKept(why) | RelayError::NotSigned(why) => RevokeFailure::Other(why),
+        e => RevokeFailure::Relay(e.code().to_owned()),
+    }
+}
+
 /// A failure's kind, for the log: its text may carry a relay's detail.
 fn kind(e: &GroupError) -> &'static str {
     match e {
@@ -196,13 +208,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteHost for TimerInvites<'_,
                 .rest()
                 .revoke_invite(invite_id)
                 .await
-                .map_err(|e| match e {
-                    // Nothing reached the relay (the Python's store error,
-                    // not a `RelayError`): the pass fails and is tried again.
-                    RelayError::TsNotKept(why) => RevokeFailure::Other(why),
-                    // Any other, by its code, as the Python's `RelayError`.
-                    e => RevokeFailure::Relay(e.code().to_owned()),
-                })
+                .map_err(revoke_failure)
         })
     }
 
@@ -447,6 +453,32 @@ mod tests {
         assert!(poll(run.as_mut()).is_pending());
         assert_eq!(keys.get("invite/i2").unwrap(), None, "the woken pass");
         node.stop().await;
+    }
+
+    /// What never reached the relay fails the pass, to be tried again; the
+    /// relay's answers go by their code (a pass takes one outside the retry
+    /// codes as revoked).
+    #[test]
+    fn a_revocation_the_relay_never_saw_fails_the_pass() {
+        for local in [
+            RelayError::TsNotKept("disk full".into()),
+            RelayError::NotSigned("bad host".into()),
+        ] {
+            assert!(matches!(revoke_failure(local), RevokeFailure::Other(_)));
+        }
+        assert_eq!(
+            revoke_failure(RelayError::Refused {
+                code: "invite_not_open".into(),
+                detail: "gone".into(),
+                current_epoch: None,
+                retry_after: None,
+            }),
+            RevokeFailure::Relay("invite_not_open".into())
+        );
+        assert_eq!(
+            revoke_failure(RelayError::NotConnected("down".into())),
+            RevokeFailure::Relay("not_connected".into())
+        );
     }
 
     /// A stopped node's pass fails, and is logged by its kind alone.

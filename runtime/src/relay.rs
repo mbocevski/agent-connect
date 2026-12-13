@@ -167,6 +167,13 @@ pub enum RelayError {
     /// relay's answer: nothing reached it.
     #[error("ts not kept: {0}")]
     TsNotKept(String),
+    /// A signed REST request this runtime couldn't sign (the core refused
+    /// the relay host): never sent, and not the relay's answer. Its code is
+    /// `bad_request`, as the request would be; a caller that acts on the
+    /// relay's answers (an invite's revocation) tells it apart, as the
+    /// Python's signing raises a `CoreError` rather than a `RelayError`.
+    #[error("not signed: {0}")]
+    NotSigned(String),
     /// The relay's `error` frame, or a REST error (SPEC §8.4).
     #[error("{code}: {detail}")]
     Refused {
@@ -243,6 +250,7 @@ impl RelayError {
             Self::NotConnected(_) => "not_connected",
             Self::Pending(_) => "request_pending",
             Self::TsNotKept(_) => "ts_not_kept",
+            Self::NotSigned(_) => "bad_request",
             Self::Refused { code, .. } => code,
         }
     }
@@ -905,7 +913,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         let sig = self
             .instance
             .sign_relay_request(method, path, ts, body, &self.host)
-            .map_err(|e| RelayError::refused("bad_request", e.to_string()))?;
+            .map_err(|e| RelayError::NotSigned(e.to_string()))?;
         Ok(format!(
             "AgentConnect-Ed25519 {}.{ts}.{}",
             b64(&self.instance.public_key()),
