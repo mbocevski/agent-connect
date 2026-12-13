@@ -430,7 +430,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::node) mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
@@ -449,11 +449,11 @@ mod tests {
         Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, TokioTimer,
     };
 
-    type Native = Node<NativeTransport, TokioTimer>;
+    pub(in crate::node) type Native = Node<NativeTransport, TokioTimer>;
 
     /// A node over a copy of the Python runtime's data directory
     /// (`testdata/data-dir/`); its group's id.
-    fn node() -> (tempfile::TempDir, Native, String) {
+    pub(in crate::node) fn node() -> (tempfile::TempDir, Native, String) {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
         let expected: Value =
             serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -738,8 +738,8 @@ mod tests {
     }
 
     /// What the daemon keeps to itself, by kind, within the SPEC §7.2
-    /// bounds: an introduction goes to the introductions (whose refusal's
-    /// audit row waits for its port), a succession vote and a SAS ceremony
+    /// bounds: an introduction goes to the introductions (which drop it,
+    /// with its audit row, here), a succession vote and a SAS ceremony
     /// message wait for theirs; replayed, each is the daemon's and isn't
     /// handled again. Nothing else is the daemon's: an agent message, one
     /// whose body names a daemon kind, a daemon kind outside the bounds (the
@@ -761,7 +761,10 @@ mod tests {
             assert_eq!(failure.kind, Kind::WaitsUnbounded, "{port}");
         };
         let intro = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
-        waits(daemon_only(intro.clone(), false), "audit");
+        assert!(
+            daemon_only(intro.clone(), false).unwrap(),
+            "the introductions'"
+        );
         assert!(daemon_only(intro, true).unwrap(), "replayed: the daemon's");
         let vote = inner_of("control.succession_vote", &json!({}));
         waits(daemon_only(vote.clone(), false), "succession");
@@ -841,7 +844,7 @@ mod tests {
     /// message's bound (`MAX_PAYLOAD_DEPTH` over `MAX_DEPTH`), so whatever
     /// the bound lets through reaches the introductions, never the parse
     /// error after it: an introduction at the deepest nesting allowed goes
-    /// to the service (its drop waits for the audit's port), and one a level
+    /// to the service (which drops it, with its audit row), and one a level
     /// deeper isn't the daemon's at all (the delivery drops it).
     #[tokio::test]
     async fn the_deepest_introduction_the_bound_allows_reaches_the_service() {
@@ -858,14 +861,14 @@ mod tests {
         let deepest = nested(limits::MAX_DEPTH - 1);
         assert!(limits::parse_inner(&serde_json::to_vec(&deepest).unwrap()).is_some());
         let event = event_of(&deepest, false);
-        let failed = node
+        let done = node
             .apply("receive", &env(&group, "m-deep"), |a| {
                 Some(a.daemon_only(&event).map(|_| "done".to_owned()))
             })
-            .unwrap_err();
-        // The service's drop, waiting for the audit's port; not the parse
-        // error (`Fails`, `ValueError`).
-        assert_eq!(failed.kind, Kind::WaitsUnbounded, "{failed:?}");
+            .unwrap();
+        // The service's drop, audited; not the parse error (`Fails`,
+        // `ValueError`).
+        assert_eq!(done, "done");
         let deeper = nested(limits::MAX_DEPTH);
         assert!(limits::parse_inner(&serde_json::to_vec(&deeper).unwrap()).is_none());
         let event = event_of(&deeper, false);
@@ -926,11 +929,15 @@ mod tests {
             );
             host.notify_soon(Vec::new());
             assert_eq!(host.seam(), None);
-            assert!(host.audit_drop(&mut **tx, &group, "ac:v0:p", "r").is_err());
-            assert_eq!(host.seam(), Some("audit: the implementer"));
+            let audited = |tx: &dyn Tx| tx.query("SELECT 1 FROM audit", &[]).unwrap().len();
+            let before = audited(&**tx);
+            host.audit_drop(&mut **tx, &group, "ac:v0:p", "r").unwrap();
+            assert_eq!(audited(&**tx), before + 1, "its audit row");
+            assert_eq!(host.seam(), None);
             assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 501);
             assert!(host.is_stale(&group));
-            assert_eq!(host.require_rules_active().unwrap_err().status, 501);
+            // Rules aren't active on this node: refused, not a seam.
+            assert_eq!(host.require_rules_active().unwrap_err().status, 409);
             assert!(
                 host.create_introduction(
                     b"g",
@@ -948,8 +955,16 @@ mod tests {
                 host.enqueue_app(&mut **tx, &group, &Json::Null, "m")
                     .is_err()
             );
-            assert!(host.transaction(&mut |_| Ok(())).is_err());
-            assert_eq!(host.seam(), Some("audit: the implementer"), "the first one");
+            // The route's transaction, lent whole: let go of ours first.
+            drop(tx);
+            let mut ran = false;
+            host.transaction(&mut |_| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(ran, "runs in the route's transaction");
+            assert_eq!(host.seam(), Some("groups: porter2"), "the first one");
             Err::<(), _>(not_ported("test"))
         })
         .unwrap_err();

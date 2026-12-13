@@ -1,13 +1,22 @@
 //! The standing rules' routes (ADR-007), as `ApiServer` serves them from
 //! `RuleService`: the human's only.
 
+use serde_json::Value;
+
 use crate::errors::ApiError;
+use crate::introductions::{self, Asker};
+use crate::listing::plan::withdrawable;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
+use crate::rules::{self, DisableOptions, connections, revoke};
+use crate::store::listings;
 use crate::store::trust::{self as store, RuleRow};
 use crate::tokens::Human;
 
 use super::super::Node;
+use super::super::introductions::IntroHost;
+use super::Stop;
+use super::hosts::{ApiHost, RulesNode};
 
 /// A rule as the routes show it (`Store._rule`): its columns, its caps and
 /// fields as JSON.
@@ -31,6 +40,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request,
+    /// which no agent caller has, so a call without one doesn't compile.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.trust_rules();
+    /// }
+    /// ```
     pub fn trust_rules(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
         let rules = self.api_tx(|tx| store::rules(tx))?;
         Ok(Json::Object(vec![(
@@ -44,9 +65,232 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// `404 not_found` for no such rule, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request,
+    /// which no agent caller has, so a call without one doesn't compile.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.trust_rule("pinned");
+    /// }
+    /// ```
     pub fn trust_rule(&self, _human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
         self.api_tx(|tx| store::rule(tx, name))?
             .map(rule_json)
             .ok_or_else(|| ApiError::new(404, "not_found", "no such rule"))
+    }
+}
+
+/// The listing's withdrawal after a disable (`ListingManager.withdraw`):
+/// the node doesn't hold the listing manager yet.
+const LISTING: &str = "listing on the node: designer";
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `POST /v0/trust/rules/preview` (`RuleService.preview`).
+    ///
+    /// # Errors
+    ///
+    /// The rule service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn trust_rule_preview(&self, human: &Human<'_>, body: &Json) -> Result<Json, ApiError> {
+        self.rules_route(|r| rules::preview(r, human, &Value::from(body)))
+    }
+
+    /// `POST /v0/trust/rules` (`RuleService.commit`).
+    ///
+    /// # Errors
+    ///
+    /// The rule service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn trust_rule_commit(&self, human: &Human<'_>, body: &Json) -> Result<Json, ApiError> {
+        self.rules_route(|r| rules::commit(r, human, &Value::from(body)))
+    }
+
+    /// `DELETE /v0/trust/rules/{name}` (`RuleService.remove`).
+    ///
+    /// # Errors
+    ///
+    /// The rule service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn trust_rule_remove(&self, human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
+        self.rules_route(|r| rules::remove(r, human, name))
+    }
+
+    /// `POST /v0/trust/rules/{name}/disable` (`RuleService.disable`): the
+    /// rule is stopped in one transaction, and the listing withdrawn after
+    /// it commits, where asked and it is this daemon's. A withdrawal that
+    /// can't run here is refused only once the rule is off: the answer says
+    /// the rule is disabled and its listing still published.
+    ///
+    /// # Errors
+    ///
+    /// The rule service's refusal, `501 not_ported` (a seam, or the
+    /// listing's withdrawal after the rule stopped), or `500 internal`.
+    pub fn trust_rule_disable(
+        &self,
+        human: &Human<'_>,
+        name: &str,
+        options: DisableOptions,
+    ) -> Result<Json, ApiError> {
+        let disabled = self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = {
+                let mut r = RulesNode::new(&host);
+                rules::disable(&mut r, human, name, options).map_err(Stop::from)
+            };
+            (answer, host.seam())
+        })?;
+        let mut rule = disabled.rule;
+        let Some((directory, name)) = disabled.withdraw_listing else {
+            return Ok(Json::from(&rule));
+        };
+        // `_withdraw`: this daemon's withdrawable listing, if it is the open
+        // rule's, is withdrawn; anything else is no withdrawal (`None`).
+        let listings = self.api_tx(|tx| listings::all(tx))?;
+        let ours = withdrawable(&listings)
+            .is_some_and(|row| row.directory == directory && row.name == name);
+        if ours {
+            tracing::warn!(port = LISTING, "api_not_ported");
+            return Err(ApiError::new(
+                501,
+                "not_ported",
+                "the rule is disabled, but its listing is still published: withdrawing a \
+                 listing isn't ported to this runtime yet",
+            ));
+        }
+        rule["withdrawal"] = Value::Null;
+        Ok(Json::from(&rule))
+    }
+
+    /// `GET /v0/trust/connections`: the live connections the standing
+    /// rules made.
+    ///
+    /// # Errors
+    ///
+    /// `501 not_ported`, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request,
+    /// which no agent caller has, so a call without one doesn't compile.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.trust_connections();
+    /// }
+    /// ```
+    pub fn trust_connections(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = connections::automatic(&host)
+                .map(|all| {
+                    let live = all
+                        .into_iter()
+                        .filter(
+                            |c| !matches!(c.get("state"), Some(Json::String(s)) if s == "ended"),
+                        )
+                        .collect();
+                    Json::Object(vec![("connections".into(), Json::Array(live))])
+                })
+                .map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/trust/connections/revoke` (`RuleService.revoke`).
+    ///
+    /// # Errors
+    ///
+    /// The rule service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn trust_revoke(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        identity: Option<&str>,
+        all_instances: bool,
+        abandon: bool,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = revoke::revoke(human, &host, group_id, identity, all_instances, abandon)
+                .map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/trust/connections/revoke-introduced`
+    /// (`RuleService.revoke_introduced`).
+    ///
+    /// # Errors
+    ///
+    /// The rule service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn trust_revoke_introduced(
+        &self,
+        human: &Human<'_>,
+        introducer: &str,
+        expect: &[String],
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer =
+                revoke::revoke_introduced(human, &host, introducer, expect).map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/trust/agent-introductions` (`Introductions.allow_agent`).
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn agent_introductions(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        allow: bool,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = IntroHost::new(t);
+            let answer =
+                introductions::allow_agent(human, &host, group_id, allow).map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/introductions` (`Introductions.introduce`):
+    /// the human's, or the agent's where the human allowed it.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn introduce(
+        &self,
+        asker: Asker<'_, '_>,
+        group_id: &str,
+        identity: &str,
+        confirm_stale: bool,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = IntroHost::new(t);
+            let answer = introductions::introduce(&host, asker, group_id, identity, confirm_stale)
+                .map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// A rule route's body, over the route's transaction lent whole.
+    fn rules_route(
+        &self,
+        f: impl FnOnce(&mut RulesNode<'_, '_, '_, T, M>) -> Result<Value, rules::Error>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = {
+                let mut r = RulesNode::new(&host);
+                f(&mut r).map(|v| Json::from(&v)).map_err(Stop::from)
+            };
+            (answer, host.seam())
+        })
     }
 }

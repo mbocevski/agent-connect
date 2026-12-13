@@ -84,7 +84,7 @@ pub struct Audit {
 
 /// What the connection paths ask of the rest of the runtime. Each method
 /// that takes a transaction runs in it; the others run on their own.
-pub trait ConnectionsHost: Sync {
+pub trait ConnectionsHost {
     /// The clock, in unix seconds.
     fn now(&self) -> i64;
 

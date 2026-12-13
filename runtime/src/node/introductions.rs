@@ -67,8 +67,9 @@ pub(super) fn instance_id(instance: &Value) -> String {
     }
 }
 
-/// The sending side: the local API's introductions route.
-const SENDING: &str = "introductions sending: A2";
+/// The sending side's signing and queueing: reached only after
+/// `refuse_if_ending`, the groups' port, so they wait for it.
+const SENDING: &str = "introductions sending: groups: porter2";
 
 impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost<'_, '_, T, M> {
     fn now(&self) -> i64 {
@@ -80,9 +81,9 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
     }
 
     /// The standing rules count only once the start-up isolation check
-    /// passed; the node doesn't hold its answer yet, so they don't.
+    /// found the separate-OS-user mode ([`Node::set_isolation`](super::Node::set_isolation)).
     fn rules_active(&self) -> bool {
-        false
+        self.t.node.isolation().rules_active
     }
 
     fn members(&self, tx: &dyn Tx, group_id: &str) -> Result<Vec<Member>, StorageError> {
@@ -100,9 +101,28 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         Ok(groups::get(tx, group_id)?.map(|g| g.status))
     }
 
-    /// The audit insert: its port.
-    fn audit_drop(&self, _: &mut dyn Tx, _: &str, _: &str, _: &str) -> Result<(), StorageError> {
-        Err(self.hit("audit: the implementer"))
+    fn audit_drop(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        sender: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        crate::store::policy::audit_add(
+            tx,
+            &crate::store::policy::AuditRow {
+                group_id,
+                at: self.t.now_secs(),
+                direction: "in",
+                sender,
+                msg_id: "",
+                kind: crate::introductions::KIND,
+                size: 0,
+                decision: "drop",
+                reason,
+            },
+            super::api::hosts::audit_keep(self.t.node),
+        )
     }
 
     /// Recorded in the transaction and handed on once it commits: nothing
@@ -134,7 +154,14 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
     }
 
     fn require_rules_active(&self) -> Result<(), ApiError> {
-        Err(self.refused(SENDING))
+        if self.rules_active() {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            409,
+            "needs_isolation",
+            crate::rules::NEEDS_ISOLATION,
+        ))
     }
 
     fn create_introduction(
@@ -165,10 +192,13 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         Err(self.hit(SENDING))
     }
 
+    /// The route's transaction, lent: a service's `with store.tx()` inside
+    /// it is the route's, as the Python's nests.
     fn transaction(
         &self,
-        _: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        Err(self.hit(SENDING))
+        let mut tx = self.t.lend();
+        f(&mut **tx)
     }
 }

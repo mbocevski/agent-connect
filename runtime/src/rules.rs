@@ -303,16 +303,17 @@ fn plan(h: &mut dyn RulesHost, body: &Value) -> Result<Plan, Error> {
     Ok(plan)
 }
 
+/// Why a rule that widens is refused outside the separate-OS-user mode
+/// (`RuleService.require_active`).
+pub const NEEDS_ISOLATION: &str = "standing rules need the separate-OS-user mode with a config \
+     file root owns (docs/isolation.md): here the agent can read the human token or switch the \
+     mode on, so connections stay a person's, one at a time";
+
 fn require_active(h: &dyn RulesHost) -> Result<(), Error> {
     if h.active() {
         return Ok(());
     }
-    Err(conflict(
-        "needs_isolation",
-        "standing rules need the separate-OS-user mode with a config file root owns \
-         (docs/isolation.md): here the agent can read the human token or switch the mode on, \
-         so connections stay a person's, one at a time",
-    ))
+    Err(conflict("needs_isolation", NEEDS_ISOLATION))
 }
 
 fn check_restricted(h: &dyn RulesHost, after: &Value) -> Result<(), Error> {
