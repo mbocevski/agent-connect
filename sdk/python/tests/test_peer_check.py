@@ -7,12 +7,9 @@ covers the transport itself.
 from __future__ import annotations
 
 import os
-import shutil
 import socket
 import ssl
-import tempfile
 import threading
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -55,11 +52,8 @@ class Server:
 
 
 @pytest.fixture
-def short_dir() -> Iterator[Path]:
-    # /tmp, not $TMPDIR: socket paths are limited to about 100 bytes.
-    d = Path(tempfile.mkdtemp(prefix="ac-sdk-", dir="/tmp"))
-    yield d
-    shutil.rmtree(d, ignore_errors=True)
+def short_dir(short_tmp: Path) -> Path:
+    return short_tmp
 
 
 async def test_attach_refuses_another_users_socket(

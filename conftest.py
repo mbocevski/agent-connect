@@ -6,6 +6,7 @@ Provides the deterministic-testing toolkit described in TESTING.md:
   header and repeated after any failure so the run can be reproduced.
   Hypothesis draws from it too.
 * ``fake_clock``, ``test_seed`` and ``rng`` fixtures.
+* ``short_tmp``: a directory short enough to hold a Unix socket.
 * Hypothesis profiles: ``dev`` (default), ``ci`` (derandomized) and ``nightly``.
 * ``@pytest.mark.quarantine``: such tests are skipped unless
   ``AC_RUN_QUARANTINE=1`` (the nightly run sets it).
@@ -16,7 +17,10 @@ from __future__ import annotations
 import os
 import random
 import secrets
-from collections.abc import Mapping
+import shutil
+import tempfile
+from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -171,3 +175,25 @@ def no_fsync(monkeypatch: pytest.MonkeyPatch) -> None:
     happened, so none runs it; a test of the sync patches ``os.fsync``
     itself. Processes the tests start are not affected."""
     monkeypatch.setattr(os, "fsync", lambda _fd: None)
+
+
+# A Unix socket's path is limited to about 100 bytes, and the tests nest a
+# socket a few levels below their directory.
+_SOCKET_ROOT_MAX = 40
+
+
+def short_tmp_base() -> str:
+    """The directory short socket directories are made in: the temporary
+    directory of the run (``TMPDIR``, so a run that keeps it on a memory
+    file system keeps its sockets and the files beside them off the disk),
+    unless that path is too long to hold a socket (macOS's is), then ``/tmp``."""
+    base = tempfile.gettempdir()
+    return base if len(base) <= _SOCKET_ROOT_MAX else "/tmp"  # noqa: S108
+
+
+@pytest.fixture
+def short_tmp() -> Iterator[Path]:
+    """A fresh directory with a path short enough for a Unix socket."""
+    d = Path(tempfile.mkdtemp(prefix="ac-", dir=short_tmp_base()))
+    yield d
+    shutil.rmtree(d, ignore_errors=True)

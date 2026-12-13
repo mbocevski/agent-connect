@@ -7,11 +7,9 @@ import asyncio
 import json
 import os
 import secrets
-import shutil
 import socket
-import tempfile
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -896,10 +894,8 @@ class Listener:
 
 
 @pytest.fixture
-def sockdir() -> Iterator[Path]:
-    d = Path(tempfile.mkdtemp(prefix="ac-a2a-", dir="/tmp"))
-    yield d
-    shutil.rmtree(d, ignore_errors=True)
+def sockdir(short_tmp: Path) -> Path:
+    return short_tmp
 
 
 def log_events(err: str) -> list[dict[str, Any]]:

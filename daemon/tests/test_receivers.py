@@ -12,12 +12,9 @@ from __future__ import annotations
 import json
 import os
 import random
-import shutil
 import socket
 import ssl
-import tempfile
 import threading
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -104,11 +101,8 @@ class Receiver:
 
 
 @pytest.fixture
-def short_dir() -> Iterator[Path]:
-    # /tmp, not $TMPDIR: socket paths are limited to about 100 bytes.
-    d = Path(tempfile.mkdtemp(prefix="ac-recv-", dir="/tmp"))
-    yield d
-    shutil.rmtree(d, ignore_errors=True)
+def short_dir(short_tmp: Path) -> Path:
+    return short_tmp
 
 
 def _uid(rng: random.Random) -> int:
