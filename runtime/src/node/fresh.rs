@@ -77,10 +77,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(databases) = self.databases() else {
             return true;
         };
-        databases
-            .store()
-            .transaction(|tx| Ok(self.is_stale_in(&*tx, group_id)))
-            .unwrap_or(true)
+        strict(
+            databases
+                .store()
+                .transaction(|tx| Ok(self.is_stale_in(&*tx, group_id))),
+        )
     }
 
     /// [`Self::is_stale`] in the caller's transaction `tx`.
@@ -94,17 +95,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Whether the outbox holds `row` of `group` back while the group is
-    /// stale (`Freshness.holds`), in the caller's transaction `tx`. Fails
-    /// closed: a group this instance doesn't hold (gone since `group` was
-    /// read), or an answer the store can't give, holds it.
+    /// stale (`Freshness.holds`), in the caller's transaction `tx`, judged
+    /// by the group as `tx` reads it, never the row the caller read before
+    /// (`freshness` may have been turned on since). Fails closed: a group this
+    /// instance doesn't hold (gone since `group` was read), or an answer the
+    /// store can't give, holds it.
     #[must_use]
     pub fn holds_in(&self, tx: &dyn Tx, row: &OutboxRow, group: &GroupRow) -> bool {
         let view = self.fresh_view(tx);
-        if !matches!(view.group(&group.group_id), Ok(Some(_))) {
-            return true;
+        match view.group(&group.group_id) {
+            Ok(Some(now)) => freshness::holds(&view, row, &now).unwrap_or(true),
+            Ok(None) | Err(_) => true,
         }
-        freshness::holds(&view, row, group).unwrap_or(true)
     }
+}
+
+/// A freshness answer the store couldn't give is the strict one: stale,
+/// or held.
+fn strict(answer: Result<bool, StorageError>) -> bool {
+    answer.unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -310,5 +319,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(held, (true, true));
+    }
+
+    /// A group row read before `freshness` was turned on doesn't let content
+    /// out: the hold reads the group as its own transaction sees it.
+    #[tokio::test]
+    async fn a_group_row_read_before_freshness_doesnt_let_content_out() {
+        let (_dir, node, group) = node();
+        let before = group_row(&node, &group);
+        freshness(&node, &group, r#"{"interval": 60, "identities": 1}"#);
+        let store = node.databases().unwrap();
+        let held = store
+            .store()
+            .transaction(|tx| Ok(node.holds_in(&*tx, &app_row(&group), &before)))
+            .unwrap();
+        assert!(
+            held,
+            "stale now, so held, whatever the row read before says"
+        );
+    }
+
+    /// A store transaction that fails (to begin, or to commit) answers stale,
+    /// never fresh.
+    #[test]
+    fn a_failed_transaction_is_stale() {
+        assert!(strict(Err(StorageError::Backend("begin failed".into()))));
+        assert!(!strict(Ok(false)));
+        assert!(strict(Ok(true)));
     }
 }
