@@ -15,12 +15,13 @@ repos:
     hooks:
       # Vendored vectors stay byte-for-byte as published (testdata/MANIFEST.json),
       # and so do the fixture data directory's databases.
+      # So do the licence texts of vendored C code (third-party-licences/).
       - id: trailing-whitespace
         priority: 0
-        exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
+        exclude: ^(testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)|(core-py/)?third-party-licences/)
       - id: end-of-file-fixer
         priority: 1
-        exclude: ^testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)
+        exclude: ^(testdata/((sas-emoji|hpke-pq-test-vectors)\.json$|data-dir/)|(core-py/)?third-party-licences/)
       - id: check-yaml
         priority: 10
       - id: check-toml

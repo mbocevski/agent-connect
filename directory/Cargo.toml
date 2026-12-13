@@ -21,7 +21,7 @@ rustls.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["postgres", "tls-rustls-ring-native-roots"] }
+sqlx = { workspace = true, features = ["postgres", "tls-rustls-aws-lc-rs-native-roots"] }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "time"] }
 tower.workspace = true
 tracing.workspace = true

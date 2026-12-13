@@ -4,6 +4,10 @@ version = "0.1.0a8.dev0"
 description = "Python bindings for the AgentConnect protocol core"
 readme = "README.md"
 license = "Apache-2.0"
+# The licence texts of the C code built into the extension (aws-lc, under
+# rustls), as the licences require; a copy of ../third-party-licences/, kept
+# in step with the crate by scripts/tests/test_aws_lc_notice.py.
+license-files = ["third-party-licences/*"]
 requires-python = ">=3.12"
 classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: 3"]
 

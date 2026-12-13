@@ -19,6 +19,8 @@ RUN AGENTCONNECT_REVISION="$REVISION" cargo build --release --locked -p agentcon
 FROM gcr.io/distroless/base-nossl-debian12:nonroot@sha256:be40c00dfabd86576d92666e87e406714d5618342de1a0c213ad232de255172e
 COPY --from=build /out/ /
 COPY --from=build /src/target/release/agentconnect-directory /usr/local/bin/agentconnect-directory
+# The licence texts of the C code built into the binary (aws-lc, under rustls).
+COPY --from=build /src/third-party-licences/ /usr/share/doc/agentconnect/third-party-licences/
 ENV AC_DIRECTORY_ADDR=0.0.0.0:8090
 # AC_DIRECTORY_DB (a postgres:// URL), AC_DIRECTORY_HOST, AC_DIRECTORY_RELAYS (for example relay.example.org)
 # and AC_DIRECTORY_TOKEN_KEYS are required. Set AC_DIRECTORY_CLIENT_IP_HEADER with
