@@ -13,6 +13,10 @@ as ``[verdict, reason]``, or ``None``) and a digest of the ``held`` and
 followed by the ``add_held`` the engine makes. ``decide`` is the human's
 decision on a task (``SafetyPolicy.decide_task``), ``release`` a held item
 leaving the queue (``set_held_status``). The tables are in full at the end.
+After the seeded runs, one scripted run reaches the task window's edges, and
+one run each carries a case of the Python's held-queue regression tests
+(``daemon/tests/test_policy_regressions.py``), the rows they start from
+seeded as ``add_held`` steps.
 """
 
 # The probabilities and sizes below shape random test inputs; naming each
@@ -140,11 +144,155 @@ def _scripted() -> list[tuple[int, str, dict[str, Any]]]:
     ]
 
 
+Step = tuple[int, str, dict[str, Any]]
+OWNER = "ac:v0:owner"
+
+
+def _message_hold(
+    sender: str, instance: str, size: int, knobs: dict[str, Any], *, direction: str = "in"
+) -> dict[str, Any]:
+    return {
+        "group_id": "g",
+        "sender": sender,
+        "instance": instance,
+        "inner": {"kind": "a2a.message", "body": {"parts": [{"text": "x"}]}},
+        "size": size,
+        "trigger": False,
+        "direction": direction,
+        "knobs": knobs,
+    }
+
+
+def _seed(sender: str, instance: str, size: int, direction: str = "in") -> Step:
+    return (
+        0,
+        "add",
+        {"sender": sender, "instance": instance, "size": size, "direction": direction},
+    )
+
+
+def _regressions() -> list[list[Step]]:
+    """The cases of the Python's held-queue regression tests
+    (``daemon/tests/test_policy_regressions.py``) at the queue's own level,
+    each a run: a full count queue never charges a sender holding nothing;
+    five identities filling the group's 100 leave an honest sender
+    ``hold_queue_full``; forty one-byte holds shrink the byte share below a
+    first message, which is still held; the global byte cap drops a first
+    message as ``hold_queue_full``; two identities filling the held bytes
+    over three minutes are charged past their share; the byte share shrinks
+    as more senders wait; one identity's five instances share its cap; one
+    hold per task, its later updates ``task_pending``; every outbound task
+    update held, whatever the human decided on the task; and the
+    per-sender, per-group and byte caps each reached."""
+    tiny = {"max_held_bytes": 1024, "max_held_bytes_per_sender": 1024}
+    mallory, alice = "ac:v0:mallory", "ac:v0:alice"
+    full_count = [
+        _seed("ac:v0:c0", "c0", 10),
+        _seed("ac:v0:c1", "c1", 10),
+        (0, "hold", _message_hold("ac:v0:late", "late", 10, {"max_held_per_group": 2})),
+    ]
+    full_share = [_seed(f"ac:v0:h{who}", f"h{who}", 10) for who in range(5) for _ in range(20)] + [
+        (0, "hold", _message_hold(alice, "a1", 10, {})),
+        (0, "hold", _message_hold("ac:v0:h0", "h0-2", 10, {})),
+        (0, "hold", _message_hold(OWNER, "own", 10, {}, direction="out")),
+    ]
+    tiny_share = [_seed(f"ac:v0:w{who}", f"w{who}", 1) for who in range(40)] + [
+        (0, "hold", _message_hold(mallory, "m1", 500, tiny)),
+        (0, "hold", _message_hold(mallory, "m1", 500, tiny)),
+    ]
+    byte_cap = [
+        _seed("ac:v0:other", "o1", 900),
+        (0, "hold", _message_hold(mallory, "m1", 500, tiny)),
+    ]
+    big = 250_100
+    two_fill: list[Step] = []
+    for minute in range(3):
+        for who in ("ac:v0:m1", "ac:v0:m2"):
+            two_fill += [
+                (
+                    61 if minute and who.endswith("m1") and n == 0 else 0,
+                    "hold",
+                    _message_hold(who, who + "/i1", big, {}),
+                )
+                for n in range(17 if minute == 0 else 5)
+            ]
+    shrinks_knobs = {"max_held_bytes": 2048, "max_held_bytes_per_sender": 2048}
+    shrinks = [
+        _seed("ac:v0:other", "o1", 100),
+        _seed(mallory, "m1", 100),
+        (0, "hold", _message_hold(mallory, "m1", 1200, shrinks_knobs)),
+        (0, "hold", _message_hold(mallory, "m1", 900, shrinks_knobs)),
+    ]
+    replicas = [
+        (61 if i == 0 else 0, "hold", _message_hold(mallory, f"m/i{r}", 10, {}))
+        for r in range(5)
+        for i in range(20)
+    ]
+
+    def update(task: str) -> dict[str, Any]:
+        return {"kind": "a2a.task_status", "body": {"taskId": task, "status": {"state": "w"}}}
+
+    def task_hold(task: str, direction: str = "in", sender: str = alice) -> dict[str, Any]:
+        hold = _message_hold(sender, sender + "/i1", 10, {})
+        return {**hold, "inner": update(task), "direction": direction}
+
+    # Each task its own sender's, so the caps don't stand in for the rule.
+    per_task = [
+        (0, "hold", task_hold(f"t{t}", sender=f"ac:v0:s{t}")) for _ in range(10) for t in range(30)
+    ]
+    outbound = [
+        (0, "hold", task_hold("mine", "out")),
+        (0, "hold", task_hold("mine", "out")),
+        (0, "decide", {"group_id": "g", "sender": alice, "task_id": "mine", "approved": True}),
+        (0, "hold", task_hold("mine", "out")),
+    ]
+    caps = {"max_held_per_sender": 2, "max_held_per_group": 3, "max_held_bytes": 2048}
+    every_cap = [
+        _seed(mallory, "m/i1", 10),
+        _seed(mallory, "m/i1", 10),
+        (0, "hold", _message_hold(mallory, "m/i1", 10, caps)),
+        (0, "hold", _message_hold(mallory, "m/i2", 10, caps)),
+        (0, "hold", _message_hold("ac:v0:other", "o/i1", 100, caps)),
+        (0, "hold", _message_hold("ac:v0:third", "t/i1", 10, caps)),
+        (0, "hold", _message_hold("ac:v0:fourth", "f/i1", 2000, caps)),
+    ]
+    return [
+        full_count,
+        full_share,
+        tiny_share,
+        byte_cap,
+        two_fill,
+        shrinks,
+        replicas,
+        per_task,
+        outbound,
+        every_cap,
+    ]
+
+
+def _seeded(store: Store, k: int, given: dict[str, Any], now: int) -> dict[str, Any]:
+    """A held row the scenario starts from, as the Python regression tests
+    seed it: its ``add_held`` step."""
+    row = {
+        **given,
+        "hold_id": f"s{k}",
+        "group_id": "g",
+        "msg_id": f"s{k}",
+        "kind": "a2a.message",
+        "task_id": None,
+        "created_at": now,
+        "expires_at": now + 3600,
+    }
+    with store.tx():
+        store.add_held(row)
+    return {"op": "add_held", "args": row, "result": None}
+
+
 def _story(
     gen: Any,
     rng: random.Random,
     n: int,
-    script: list[tuple[int, str, dict[str, Any]]] | None = None,
+    script: list[Step] | None = None,
 ) -> dict[str, Any]:
     key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
     with tempfile.TemporaryDirectory() as tmp:
@@ -163,9 +311,11 @@ def _story(
                 else:
                     advance, op, given = script[k]
                     clock.advance(advance)
-                    roll = {"decide": 0.0, "hold": 1.0}[op]
+                    roll = {"decide": 0.0, "hold": 1.0, "add": -1.0}[op]
                 now = unix_seconds(clock)
-                if roll < 0.15:
+                if roll < 0:
+                    steps.append(_seeded(store, k, cast("dict[str, Any]", given), now))
+                elif roll < 0.15:
                     args: dict[str, Any] = given or {
                         "group_id": rng.choice(GROUPS),
                         "sender": rng.choice(PEOPLE),
@@ -238,5 +388,7 @@ def vectors(gen: Any) -> dict[str, Any]:
             "each hold with its settings and answer, the human's task decisions and held items "
             "leaving the queue, with a digest of the held and task_decisions tables after each."
         ),
-        "runs": [_story(gen, rng, 300) for _ in range(4)] + [_story(gen, rng, 0, _scripted())],
+        "runs": [_story(gen, rng, 300) for _ in range(4)]
+        + [_story(gen, rng, 0, _scripted())]
+        + [_story(gen, rng, 0, script) for script in _regressions()],
     }
