@@ -48,6 +48,37 @@ def test_the_generator_writes_the_files_the_manifest_says_it_does() -> None:
     assert gen.output_names() == _declared()
 
 
+@pytest.mark.parametrize("replayed", [False, True])
+def test_a_dropped_message_counts_as_a_violation_replayed_or_not(replayed: bool) -> None:
+    """A replay follows an attempt that failed, whose alert may have rolled
+    back with it: its drop counts as a violation all the same, and the alert
+    it raises is emitted."""
+    case = {
+        "event": {
+            "type": "application",
+            "epoch": 1,
+            "sender": {"identity": "ac:v0:p", "instance_id_hex": "00", "mailbox_id": "mb"},
+            "plaintext": "hi",
+            "replayed": replayed,
+        },
+        "env_epoch": 1,
+        "max_turns": 20,
+        "made": {
+            "delivery": None,
+            "verdict": "drop",
+            "reason": "malformed",
+            "kind": "k",
+            "hop": None,
+        },
+        "daemon_only": False,
+        "grant": None,
+        "alert": {"count": 3},
+    }
+    calls, state = gen._effects_calls(case)
+    assert state == "dropped"
+    assert calls[-2:] == ["violation:ac:v0:p:malformed", 'emit:repeated_violations:{"count": 3}']
+
+
 @pytest.mark.parametrize("name", sorted(gen.output_names()))
 def test_a_runtime_vector_file_is_what_the_python_answers(name: str) -> None:
     """One file at a time, so that none is slower than the test timeout and a run

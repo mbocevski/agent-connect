@@ -197,7 +197,7 @@ pub struct Node<T: Transport, M: Timer> {
     /// limits.
     kept: safety::Kept,
     /// The safety policy's violation counters.
-    violations: Mutex<crate::violations::Violations>,
+    violations: Arc<Mutex<crate::violations::Violations>>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -366,7 +366,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             sas_wake: tokio::sync::Notify::new(),
             safety: policy,
             kept: safety::Kept::of(config),
-            violations: Mutex::new(crate::violations::Violations::default()),
+            violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
         })
     }
 
@@ -398,9 +398,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.introductions)
     }
 
-    /// The safety policy's violation counters.
-    pub(crate) fn violations(&self) -> std::sync::MutexGuard<'_, crate::violations::Violations> {
-        lock(&self.violations)
+    /// The safety policy's violation counters, shared with what gives a
+    /// count back when its transaction rolls back.
+    pub(crate) fn violations(&self) -> &Arc<Mutex<crate::violations::Violations>> {
+        &self.violations
     }
 
     /// This instance's mailbox at the relay.

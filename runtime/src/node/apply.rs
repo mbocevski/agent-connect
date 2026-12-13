@@ -72,7 +72,7 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
 }
 
 /// One message's effects, over the transaction recording them.
-struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
+pub(super) struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
     t: &'a InTx<'t, T, M>,
     group_id: &'a str,
     sender: &'a str,
@@ -261,7 +261,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
 
     /// A drop counts against its sender (`SafetyPolicy.violation`): the
     /// `repeated_violations` alert's data when the count reaches the
-    /// group's threshold, at most once per window and sender.
+    /// group's threshold, at most once per window and sender. The count and
+    /// the alert mark are part of the transaction: given back if it rolls
+    /// back.
     fn violation(&self, identity: &str, reason: &str) -> Result<Option<Json>, Failure> {
         if !VIOLATIONS.contains(&reason) {
             return Ok(None);
@@ -277,14 +279,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             knob("violation_threshold", 10),
             knob("violation_window_secs", 600),
         );
-        let alert = self.t.node.violations().violation(
-            self.group_id,
-            identity,
-            reason,
-            self.t.now_secs(),
-            threshold,
-            window,
-        );
+        let violations = self.t.node.violations();
+        let (alert, taken) = violations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counted(
+                self.group_id,
+                identity,
+                reason,
+                self.t.now_secs(),
+                threshold,
+                window,
+            );
+        // Given back if the transaction doesn't commit: its replay counts it
+        // again, and raises the alert this attempt's rollback lost.
+        if let Some(taken) = taken {
+            let violations = std::sync::Arc::clone(violations);
+            crate::after_commit::on_rollback(Box::new(move || {
+                violations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .give_back(&taken);
+            }));
+        }
         Ok(alert.map(|a| {
             Json::Object(vec![
                 ("sender".into(), Json::String(a.sender)),
@@ -527,6 +544,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 })
             })
         })
+    }
+
+    /// [`Node::apply`] for the message `msg_id` of the peer's mailbox
+    /// `mb-peer` in `group_id`, for the node's own tests.
+    #[cfg(test)]
+    pub(super) fn apply_for_test(
+        &self,
+        group_id: &str,
+        msg_id: &str,
+        body: impl FnOnce(&Applying<'_, '_, T, M>) -> Option<Result<String, Failure>>,
+    ) -> Result<String, Failure> {
+        let env = serde_json::json!({"group_id": group_id, "sender": "mb-peer", "msg_id": msg_id});
+        self.apply("receive", &env, body)
     }
 
     /// A message's effects (`_effects`) in one transaction (`_apply`).

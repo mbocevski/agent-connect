@@ -136,6 +136,26 @@ pub struct Alert {
 
 type Key = (String, String);
 
+/// One violation [`Violations::counted`] counted, to give back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counted {
+    key: Key,
+    at: i64,
+    /// The alert mark it set, and the one it replaced.
+    alerted: Alerted,
+}
+
+/// What a count did to its (group, sender)'s alert mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alerted {
+    /// It set none.
+    Untouched,
+    /// It set one where there was none.
+    Set,
+    /// It replaced this one.
+    Replaced(i64),
+}
+
 /// One (group, sender)'s counter.
 #[derive(Debug)]
 struct Counter {
@@ -197,8 +217,24 @@ impl Violations {
         threshold: i64,
         window: i64,
     ) -> Option<Alert> {
+        self.counted(group_id, sender, reason, now, threshold, window)
+            .0
+    }
+
+    /// [`Violations::violation`], and what it counted, to give back
+    /// ([`Violations::give_back`]) if the transaction it was counted in
+    /// rolls back; `None` when it counted nothing.
+    pub fn counted(
+        &mut self,
+        group_id: &str,
+        sender: &str,
+        reason: &str,
+        now: i64,
+        threshold: i64,
+        window: i64,
+    ) -> (Option<Alert>, Option<Counted>) {
         if !VIOLATIONS.contains(&reason) {
-            return None;
+            return (None, None);
         }
         let key = (group_id.to_owned(), sender.to_owned());
         // Counted now: last in the order (`setdefault`, `move_to_end`).
@@ -225,26 +261,58 @@ impl Violations {
             self.counters.remove(&old);
             self.alerted.remove(&old);
         }
-        let counter = self.counters.get_mut(&key)?;
+        let Some(counter) = self.counters.get_mut(&key) else {
+            return (None, None);
+        };
         while counter.times.front().is_some_and(|&t| t <= now - window) {
             counter.times.pop_front();
         }
         counter.times.push_back(now);
         let count = counter.times.len();
+        let mut taken = Counted {
+            key: key.clone(),
+            at: now,
+            alerted: Alerted::Untouched,
+        };
         if i64::try_from(count).unwrap_or(i64::MAX) < threshold {
-            return None;
+            return (None, Some(taken));
         }
         if self.alerted.get(&key).is_some_and(|&at| now - at < window) {
-            return None;
+            return (None, Some(taken));
         }
-        self.alerted.insert(key, now);
-        Some(Alert {
+        taken.alerted = match self.alerted.insert(key, now) {
+            None => Alerted::Set,
+            Some(before) => Alerted::Replaced(before),
+        };
+        let alert = Alert {
             sender: sender.to_owned(),
             count,
             threshold,
             window_secs: window,
             last_reason: reason.to_owned(),
-        })
+        };
+        (Some(alert), Some(taken))
+    }
+
+    /// Give back what [`Violations::counted`] counted: its time comes out
+    /// of its counter, and an alert mark it set goes back to what it was,
+    /// so the next crossing alerts as if it hadn't been counted. A counter
+    /// evicted meanwhile, or a time already pruned, gives back nothing.
+    pub fn give_back(&mut self, taken: &Counted) {
+        if let Some(counter) = self.counters.get_mut(&taken.key)
+            && let Some(i) = counter.times.iter().rposition(|&t| t == taken.at)
+        {
+            counter.times.remove(i);
+        }
+        match taken.alerted {
+            Alerted::Untouched => {}
+            Alerted::Replaced(before) => {
+                self.alerted.insert(taken.key.clone(), before);
+            }
+            Alerted::Set => {
+                self.alerted.remove(&taken.key);
+            }
+        }
     }
 
     /// `sender`'s violations in `group_id` within the window (`violations`).
@@ -337,5 +405,35 @@ mod tests {
         let kept = counters.snapshot();
         assert_eq!(kept.len(), MAX_TRACKED);
         assert_eq!(kept[0].1, "s1", "s0, the least recently counted, went");
+    }
+
+    /// A count given back leaves its counter, and the alert mark it set or
+    /// replaced goes back to what it was; a reason that isn't a violation
+    /// counts nothing; a counter gone meanwhile gives back nothing.
+    #[test]
+    fn a_count_given_back_restores_the_counter_and_its_alert_mark() {
+        let mut v = Violations::default();
+        assert_eq!(
+            v.counted("g", "s", "card_unchecked", 0, 1, 60),
+            (None, None)
+        );
+        let (alert, first) = v.counted("g", "s", "malformed", 10, 1, 60);
+        assert!(alert.is_some(), "the threshold is one");
+        v.give_back(&first.unwrap());
+        assert_eq!(v.violations("g", "s", 10, 60), 0);
+        assert_eq!(v.snapshot()[0].3, None, "the mark it set is gone");
+        // Alerted at 10, then a window later again at 80: giving that back
+        // restores the mark of 10.
+        let (_, kept) = v.counted("g", "s", "malformed", 10, 1, 60);
+        assert!(kept.is_some());
+        let (alert, again) = v.counted("g", "s", "malformed", 80, 1, 60);
+        assert!(alert.is_some());
+        v.give_back(&again.unwrap());
+        assert_eq!(v.snapshot()[0].3, Some(10));
+        let (alert, quiet) = v.counted("g", "s", "malformed", 20, 1, 60);
+        assert!(alert.is_none(), "alerted within the window");
+        v.forget_group("g");
+        v.give_back(&quiet.unwrap());
+        assert_eq!(v.snapshot(), Vec::new());
     }
 }
