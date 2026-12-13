@@ -62,11 +62,11 @@ const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
 const MAX_EVENT_RETENTION_DAYS: i64 = 365;
 const MAX_CONTEXT_MESSAGES: i64 = 100;
 const MAX_AUDIT_RETENTION_DAYS: i64 = 365;
-const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 30;
+pub(crate) const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 30;
 const MIN_TRANSCRIPT_BYTES: i64 = 1024 * 1024;
 const DEFAULT_TRANSCRIPT_MAX_BYTES: i64 = 64 * 1024 * 1024;
-const DEFAULT_AUDIT_GROUP_ROWS: i64 = 20_000;
-const DEFAULT_AUDIT_SENDER_ROWS: i64 = 2000;
+pub(crate) const DEFAULT_AUDIT_GROUP_ROWS: i64 = 20_000;
+pub(crate) const DEFAULT_AUDIT_SENDER_ROWS: i64 = 2000;
 const NEVER_AUTO: &str = "auto_approve isn't a key of [{table}]: publishing a listing and \
                           approving a knock always need a human";
 

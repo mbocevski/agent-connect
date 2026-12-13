@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::super::Node;
 use super::super::tx::InTx;
 use crate::introductions::{self, Leaf as IntroLeaf};
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -24,7 +23,7 @@ use crate::rules::connections::{
 };
 use crate::rules::revoke::{QueuedRemoval, RevokeHost};
 use crate::store::introductions::{self as intro_store, Void};
-use crate::store::policy::{self, AuditKeep, AuditRow};
+use crate::store::policy::{self, AuditRow};
 use crate::store::trust::AutoConnection;
 use crate::store::{invites, knocks, kv, members, outbox};
 use crate::trust::Introduced;
@@ -40,18 +39,6 @@ pub(super) const CARD: &str = "agent card: porter2";
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
-}
-
-/// A limit of the config's policy (`Config::policy_limits`).
-fn limit<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, name: &str) -> i64 {
-    node.policy_limit(name)
-}
-
-/// The audit's limits ([`Node::audit_keep`]).
-pub(in crate::node) fn audit_keep<T: Transport + 'static, M: Timer + 'static>(
-    node: &Node<T, M>,
-) -> AuditKeep {
-    node.audit_keep()
 }
 
 /// The connection and revoke paths' host over a route's transaction.
@@ -221,7 +208,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
                 decision: &entry.decision,
                 reason: &entry.reason,
             },
-            audit_keep(self.t.node),
+            self.t.node.kept.audit,
         )
     }
 
@@ -276,7 +263,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
     }
 
     fn audit_retention_days(&self) -> i64 {
-        limit(self.t.node, "audit_retention_days")
+        self.t.node.kept.audit_retention_days
     }
 }
 
@@ -435,7 +422,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
                 decision,
                 reason,
             },
-            audit_keep(self.host.t.node),
+            self.host.t.node.kept.audit,
         )
     }
 

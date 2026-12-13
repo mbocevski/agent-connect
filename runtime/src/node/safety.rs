@@ -28,7 +28,9 @@ use serde_json::Value;
 use super::events::{flags, hidden, restricted};
 use super::tier::{tier_profile, tier_rules};
 use crate::budget::{self, BudgetHost, RefundHost};
-use crate::config::Config;
+use crate::config::{
+    Config, DEFAULT_AUDIT_GROUP_ROWS, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_AUDIT_SENDER_ROWS,
+};
 use crate::emit::{self, Recording};
 use crate::inbound::Failure;
 use crate::limits::MAX_PAYLOAD_DEPTH;
@@ -59,12 +61,17 @@ fn policy_limit(config: &Config, key: &str) -> Option<i64> {
 }
 
 /// What the policy keeps of the config besides its defaults: how many
-/// audit rows to keep, and the transcript's bytes in all.
+/// audit rows to keep and for how long, and the transcript's bytes in all.
+/// The one place the node reads these limits. A key the config lacks is
+/// its default, never no limit: the config fills every one in, but an
+/// `AuditKeep` of `None` would keep every row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kept {
     /// The audit log's limits (`audit_add`'s `keep`, `keep_group`,
     /// `keep_sender`).
     pub(super) audit: AuditKeep,
+    /// How many days the audit log keeps a row (`audit_retention_days`).
+    pub(super) audit_retention_days: i64,
     /// Every group's transcript bytes together (`transcript_max_bytes`).
     pub(super) transcript_bytes: i64,
 }
@@ -74,9 +81,17 @@ impl Kept {
         Self {
             audit: AuditKeep {
                 total: Some(MAX_AUDIT_ROWS),
-                group: policy_limit(config, "audit_max_rows_per_group"),
-                sender: policy_limit(config, "audit_max_rows_per_sender"),
+                group: Some(
+                    policy_limit(config, "audit_max_rows_per_group")
+                        .unwrap_or(DEFAULT_AUDIT_GROUP_ROWS),
+                ),
+                sender: Some(
+                    policy_limit(config, "audit_max_rows_per_sender")
+                        .unwrap_or(DEFAULT_AUDIT_SENDER_ROWS),
+                ),
             },
+            audit_retention_days: policy_limit(config, "audit_retention_days")
+                .unwrap_or(DEFAULT_AUDIT_RETENTION_DAYS),
             transcript_bytes: policy_limit(config, "transcript_max_bytes").unwrap_or(0),
         }
     }
@@ -413,5 +428,45 @@ mod tests {
             budget.pulse();
             Ok(())
         });
+    }
+
+    /// What the policy keeps comes from the config's `[policy]`; a key it
+    /// lacks is the config's default, never no limit (an `AuditKeep` of
+    /// `None` keeps every row): the node fails closed even if the config
+    /// stops filling one in.
+    #[test]
+    fn what_the_policy_keeps_falls_back_to_the_defaults_never_to_no_limit() {
+        let mut config = Config::from_tables(
+            &serde_json::Map::new(),
+            false,
+            std::path::Path::new("/c/config.toml"),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let read = Kept::of(&config);
+        config.policy_limits.clear();
+        let missing = Kept::of(&config);
+        assert_eq!(
+            (missing.audit, missing.audit_retention_days),
+            (read.audit, read.audit_retention_days),
+            "the config fills in its defaults"
+        );
+        // The transcript's total falls back to keeping nothing.
+        assert_eq!(missing.transcript_bytes, 0);
+        assert_eq!(missing.audit.group, Some(20_000));
+        assert_eq!(missing.audit.sender, Some(2000));
+        assert_eq!(missing.audit_retention_days, 30);
+        config.policy_limits = vec![
+            ("audit_max_rows_per_group", 1000),
+            ("audit_max_rows_per_sender", 100),
+            ("audit_retention_days", 7),
+            ("transcript_max_bytes", 4096),
+        ];
+        let set = Kept::of(&config);
+        assert_eq!(
+            (set.audit.group, set.audit.sender, set.audit_retention_days),
+            (Some(1000), Some(100), 7)
+        );
+        assert_eq!(set.transcript_bytes, 4096);
     }
 }

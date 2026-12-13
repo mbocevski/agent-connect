@@ -171,7 +171,6 @@ pub struct Node<T: Transport, M: Timer> {
     introductions: Mutex<crate::introductions::Introductions>,
     tokens: Tokens,
     isolation: std::sync::OnceLock<api::Isolation>,
-    policy_limits: Vec<(&'static str, i64)>,
     /// The SAS runs, in memory (`SasService`'s): one for the routes and the
     /// inbound path alike ([`Node::sas_runs`]).
     sas: Mutex<crate::sas::run::Runs>,
@@ -313,7 +312,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             tokens,
             isolation: std::sync::OnceLock::new(),
-            policy_limits: config.policy_limits.clone(),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
             sas_wake: tokio::sync::Notify::new(),
