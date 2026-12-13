@@ -337,14 +337,17 @@ fn a_queued_commits_intent_is_read_as_the_pythons() {
         match (removal, got) {
             (Some(true), Err(GroupError::Refused(e))) => assert_eq!(e.code, "removal_pending"),
             (Some(false), Err(GroupError::Refused(e))) => assert_eq!(e.code, "group_full"),
-            (None, Err(GroupError::Failed(_))) => {}
+            // An unreadable row, named by where it is (never its value).
+            (None, Err(GroupError::Failed(m))) => {
+                assert_eq!(m, "unreadable row: outbox.payload intent", "{intent}");
+            }
             (want, got) => panic!("{intent}: {want:?}, got {got:?}"),
         }
     }
 }
 
-/// A request whose identity isn't one can't be listed: the store's failure,
-/// never a request shown without its fingerprint.
+/// A request whose identity isn't one can't be listed: an unreadable row,
+/// named by where it is, never a request shown without its fingerprint.
 #[test]
 fn a_request_whose_identity_isnt_one_fails_the_list() {
     let (_dir, store) = store_with_request("ac:v0:not-a-key");
@@ -352,5 +355,8 @@ fn a_request_whose_identity_isnt_one_fails_the_list() {
     let got = store
         .transaction(|tx| Ok(approvals::join_approvals(&h, tx, &human())))
         .unwrap();
-    failed(got);
+    assert!(
+        matches!(&got, Err(GroupError::Failed(m)) if m == "unreadable row: approvals.identity"),
+        "{got:?}"
+    );
 }

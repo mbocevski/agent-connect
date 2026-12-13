@@ -298,7 +298,7 @@ fn removal_pending(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
             Some(Json::Number(n)) if n.as_f64() == Some(0.0) => None,
             Some(Json::String(s)) if s.is_empty() => None,
             Some(Json::Array(a)) if a.is_empty() => None,
-            Some(_) => return Err(StorageError::Backend("outbox.payload intent".into())),
+            Some(_) => return Err(StorageError::Corrupt("outbox.payload intent".into())),
         };
         if matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances") {
             return Ok(true);
@@ -408,7 +408,7 @@ pub fn join_approvals(
                 continue;
             }
             let fingerprint = identity_fingerprint(&a.identity)
-                .map_err(|e| StorageError::Backend(format!("approvals.identity: {e}")))?;
+                .map_err(|_| StorageError::Corrupt("approvals.identity".into()))?;
             let since = now.saturating_sub(APPROVAL_TIMEOUT_SECS);
             let claims = invites::pending_approvals_of(&*tx, &a.invite_id, &a.identity, since)?;
             out.push(Json::Object(vec![

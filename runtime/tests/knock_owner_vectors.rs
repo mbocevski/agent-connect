@@ -972,7 +972,8 @@ fn a_failed_event_rolls_the_decision_back() {
 }
 
 /// A stored identity that isn't one can't be shown to the human: the
-/// knock stays the rule's.
+/// knock stays the rule's, and the row is unreadable, so what reads it
+/// fails alone (`CorruptRow`), never retried.
 #[test]
 fn a_stored_identity_that_is_not_one_stays_the_rules() {
     let (_dir, store) = open();
@@ -985,7 +986,11 @@ fn a_stored_identity_that_is_not_one_stays_the_rules() {
         .transaction(|tx| knocks::get(tx, "kn-odd"))
         .unwrap()
         .unwrap();
-    assert!(owner.to_human_for_tests(&row).is_err());
+    let failed = owner.to_human_for_tests(&row).unwrap_err();
+    assert_eq!(
+        (failed.kind, failed.reason.as_str()),
+        (agentconnect_runtime::inbound::Kind::Fails, "CorruptRow")
+    );
     assert_eq!(statuses(&owner), json!([["kn-odd", "auto"]]));
 }
 

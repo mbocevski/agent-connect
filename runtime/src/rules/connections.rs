@@ -293,8 +293,10 @@ pub(super) fn object(members: Vec<(&str, Json)>) -> Json {
     )
 }
 
-fn fingerprint(identity: &str) -> Result<String, StorageError> {
-    identity_fingerprint(identity).map_err(|e| backend(format!("{identity}: {e}")))
+/// A stored identity's fingerprint; one that isn't an identity is an
+/// unreadable row, named by its column `what` and never its value.
+fn fingerprint(identity: &str, what: &str) -> Result<String, StorageError> {
+    identity_fingerprint(identity).map_err(|_| StorageError::Corrupt(what.to_owned()))
 }
 
 /// The instances an ending connection holds back (`auto_instances`), or
@@ -305,7 +307,7 @@ fn auto_instances(c: &AutoConnection) -> Result<Option<BTreeSet<String>>, Storag
         return Ok(None);
     };
     let items: Vec<String> = serde_json::from_str(raw)
-        .map_err(|e| backend(format!("auto_connections.instances: {e}")))?;
+        .map_err(|_| StorageError::Corrupt("auto_connections.instances".into()))?;
     Ok(Some(items.into_iter().collect()))
 }
 
@@ -530,7 +532,7 @@ pub fn detail(tx: &dyn Tx, rule: &str, identity: &str) -> Result<Option<String>,
     let Some(row) = store::rule(tx, rule)? else {
         return Ok(None);
     };
-    let fingerprint = fingerprint(identity)?;
+    let fingerprint = fingerprint(identity, "auto_connections.identity")?;
     let Some(Json::Array(entries)) = row.fields.get("entries") else {
         return Ok(None);
     };
@@ -560,7 +562,10 @@ fn connection_detail(tx: &dyn Tx, c: &AutoConnection) -> Result<Option<String>, 
     if let Some(introducer) = &c.introducer
         && c.anchor == INTRODUCTION_ANCHOR
     {
-        return Ok(Some(format!("introduced by {}", fingerprint(introducer)?)));
+        return Ok(Some(format!(
+            "introduced by {}",
+            fingerprint(introducer, "auto_connections.introducer")?
+        )));
     }
     detail(tx, &c.rule, &c.identity)
 }
@@ -575,10 +580,10 @@ fn rule_lifetime(tx: &dyn Tx, rule: &str) -> Result<Option<i64>, StorageError> {
     // "none": that would keep the rule's connections open for good. A
     // lifetime is read as Python's `int()` reads it ([`lifetime`]).
     if !caps.is_object() {
-        return Err(backend(format!("rule {rule}: caps that aren't an object")));
+        return Err(StorageError::Corrupt("trust_rules.caps".into()));
     }
     let row = serde_json::json!({"caps": caps, "profile": row.profile});
-    lifetime(Some(&row)).map_err(|e| backend(format!("rule {rule}: {e}")))
+    lifetime(Some(&row)).map_err(|_| StorageError::Corrupt("trust_rules.caps".into()))
 }
 
 /// A rule's approval, for the human: `auto_approved` and an audit row
@@ -624,7 +629,10 @@ pub fn approved(
         ("request_id", text(request_id)),
         ("group_id", text(group_id)),
         ("identity", text(&auto.identity)),
-        ("fingerprint", text(&fingerprint(&auto.identity)?)),
+        (
+            "fingerprint",
+            text(&fingerprint(&auto.identity, "auto_connections.identity")?),
+        ),
         ("detail", opt_text(connection_detail(tx, &auto)?.as_deref())),
         ("expires_at", opt_number(auto.expires_at)),
     ]);
@@ -836,7 +844,10 @@ pub fn automatic(h: &dyn ConnectionsHost) -> Result<Vec<Json>, StorageError> {
                 ("introducer", opt_text(c.introducer.as_deref())),
                 ("group_id", text(&c.group_id)),
                 ("identity", text(&c.identity)),
-                ("fingerprint", text(&fingerprint(&c.identity)?)),
+                (
+                    "fingerprint",
+                    text(&fingerprint(&c.identity, "auto_connections.identity")?),
+                ),
                 (
                     "display_name",
                     text(c.display_name.as_deref().unwrap_or("")),

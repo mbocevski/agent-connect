@@ -1152,7 +1152,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
             if knocks::to_human(tx, request_id)? {
                 self.audit(tx, row, Verdict::HoldForApproval.as_str(), "knock")?;
                 let fingerprint = identity_fingerprint(&row.identity)
-                    .map_err(|e| StorageError::Backend(format!("knock_requests.identity: {e}")))?;
+                    .map_err(|_| StorageError::Corrupt("knock_requests.identity".into()))?;
                 let data = received(
                     request_id,
                     (&row.directory, &row.name, &row.identity),
