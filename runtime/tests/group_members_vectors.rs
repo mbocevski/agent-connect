@@ -627,7 +627,8 @@ fn a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_
         match ended {
             Ok(ended) => assert_eq!(ended, want, "case {i}"),
             // What the Python raised fails here, after the same calls.
-            Err(GroupError::Failed(_)) => {
+            // A record or a member that can't be read fails as corrupt.
+            Err(GroupError::Corrupt(_)) => {
                 assert!(want.starts_with(r#"{"error": "#), "case {i}: {want}");
                 failed += 1;
             }
@@ -635,4 +636,36 @@ fn a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_
         }
     }
     assert!(failed >= 5, "{failed}");
+}
+
+/// A summary without its epoch: the departed roles are recorded without
+/// reading it, as the Python does, unless someone departed, when it is a
+/// corrupt summary that fails alone (`int(summary["epoch"])`).
+#[test]
+fn a_summary_without_its_epoch_fails_only_where_the_departures_read_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-members.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (mut kept, mut corrupt) = (0, 0);
+    for c in v["cases"].as_array().unwrap() {
+        let case = &c["case"];
+        if case["op"] != "follow" {
+            continue;
+        }
+        let mut summary = load_text(&case["summary"]);
+        let recorded = matches!(&summary, Json::Object(m) if m.iter().any(|(k, _)| k == "epoch"));
+        assert!(recorded);
+        if let Json::Object(m) = &mut summary {
+            m.retain(|(k, _)| k != "epoch");
+        }
+        let host = host_for(case);
+        match follow_policy(&host, case["group_id"].as_str().unwrap(), &summary) {
+            Ok(()) => {
+                assert_eq!(json!(host.calls.lock().unwrap().clone()), c["calls"]);
+                kept += 1;
+            }
+            Err(GroupError::Corrupt(_)) => corrupt += 1,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(kept > 5 && corrupt > 5, "{kept} {corrupt}");
 }

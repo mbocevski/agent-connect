@@ -13,13 +13,16 @@
 //! events worker once it commits; the delivery workers are woken then.
 //!
 //! The delivery and its decision ([`super::decide`]), the audit row, the
-//! violation counters and the transcript are written in the transaction.
+//! violation counters and the transcript are written in the transaction,
+//! and so is what a commit, a removal or a leave proposal does to the
+//! groups ([`super::groups`]).
 //! What the node doesn't run yet fails closed, each naming its port, so the
 //! transaction rolls back and the message waits unacked: the floor
-//! (porter3), a succession vote (the implementer) among the messages the
-//! daemon keeps to itself, a hold (porter3), a beacon (freshness's node
-//! host), the loop guard's trip (the send path's queue) and what a commit,
-//! a removal or a leave proposal does to the groups (porter2).
+//! (the floor), a succession vote (the succession) among the messages the
+//! daemon keeps to itself, a hold (the holds), a beacon (freshness's node
+//! host), the loop guard's trip (the send path's queue), and the services
+//! the groups' follow-up reaches that other ports own ([`super::groups`]
+//! names each).
 
 use std::cell::{Cell, RefMut};
 use std::future::Future;
@@ -29,6 +32,7 @@ use std::task::{Context, Poll, Waker};
 use serde_json::Value;
 
 use super::Node;
+use super::groups::GroupsHost;
 use super::inbound::{not_ported, storage};
 use super::introductions::IntroHost;
 use super::tx::InTx;
@@ -36,8 +40,10 @@ use crate::commit::own_confirmed_key;
 use crate::effects::{self, Effects};
 use crate::envelope;
 use crate::forkwatch::{self, ForkHost};
+use crate::groups::{self, GroupError};
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::introductions::Sender;
+use crate::journal;
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::make::Made;
 use crate::platform::{StorageError, Tx};
@@ -56,7 +62,7 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 
 /// Drive `future` to its end without suspending (`_run_to_end`): `None` if
 /// it would suspend.
-fn run_to_end<F: Future>(future: F) -> Option<F::Output> {
+pub(super) fn run_to_end<F: Future>(future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     match future
         .as_mut()
@@ -74,6 +80,10 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
 /// One message's effects, over the transaction recording them.
 pub(super) struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
     t: &'a InTx<'t, T, M>,
+    /// The message's envelope.
+    env: &'a Value,
+    /// Whether it came from the relay, not the journal after a restart.
+    from_relay: bool,
     group_id: &'a str,
     sender: &'a str,
     msg_id: &'a str,
@@ -124,11 +134,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         epoch: u64,
         replayed: bool,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        let mut forks = Forks {
-            t: self.t,
-            tx: self.t.lend(),
-            mailbox: self.t.node.mailbox(),
-        };
+        let mut forks = Forks::new(self.t);
         let heard = forkwatch::heard(&mut forks, self.group_id, mailbox_id, epoch, replayed)
             .map_err(|e| fork_failure(self.group_id, &e));
         ready(heard)
@@ -374,19 +380,49 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         self.t.stored(|tx| kv::set(tx, &key, self.msg_id))
     }
 
-    /// What a commit does to the group: porter2.
-    fn after_commit<'a>(&'a self, _: &'a Value, _: bool) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("groups: porter2")))
+    /// What a merged commit does to the group (`GroupService.after_commit`),
+    /// over the message's transaction: the envelope's routing and epoch
+    /// hints are checked only for a message that came from the relay.
+    fn after_commit<'a>(
+        &'a self,
+        event: &'a Value,
+        own: bool,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let env = self.relay_env();
+        ready(self.groups(|host| {
+            run_to_end(groups::after_commit(
+                host,
+                self.group_id,
+                &Json::from(event),
+                env.as_ref(),
+                own,
+            ))
+        }))
     }
 
-    /// This instance's removal: porter2.
-    fn removed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("groups: porter2")))
+    /// This instance's removal (`GroupService.on_removed`); a summary an
+    /// older daemon journalled may lack `left`
+    /// ([`journal::older_daemon`]).
+    fn removed<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        let legacy = self.older_daemon();
+        ready(legacy.and_then(|legacy| {
+            self.groups(|host| {
+                run_to_end(groups::on_removed(
+                    host,
+                    self.group_id,
+                    &Json::from(event),
+                    legacy,
+                ))
+            })
+        }))
     }
 
-    /// A leave proposal: porter2.
-    fn leave_proposed<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("groups: porter2")))
+    /// Another member's leave proposal (`GroupService.on_leave_proposed`).
+    fn leave_proposed<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        let member = Json::from(event.get("member").unwrap_or(&Value::Null));
+        ready(
+            self.groups(|host| run_to_end(groups::on_leave_proposed(host, self.group_id, &member))),
+        )
     }
 }
 
@@ -406,6 +442,54 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
             .safety
             .settings(&**tx, self.group_id)
             .map_err(|_| storage("settings"))
+    }
+
+    /// The envelope, for a message that came from the relay (`env if
+    /// from_relay else None`).
+    fn relay_env(&self) -> Option<Json> {
+        self.from_relay.then(|| Json::from(self.env))
+    }
+
+    /// `body` over the groups' host; a seam it hit rolls the message back
+    /// whatever the groups answered, and a body that would suspend fails.
+    fn groups(
+        &self,
+        body: impl FnOnce(&GroupsHost<'_, '_, T, M>) -> Option<Result<(), GroupError>>,
+    ) -> Result<(), Failure> {
+        let host = GroupsHost::new(self.t);
+        let Some(answer) = body(&host) else {
+            return Err(Failure {
+                kind: Kind::Fails,
+                group_id: Some(self.group_id.to_owned()),
+                reason: "BodySuspendedError".into(),
+            });
+        };
+        let answer = match (answer, host.seam()) {
+            (_, Some(port)) => Err(GroupError::Failed(format!("not_ported: {port}"))),
+            (answer, None) => answer,
+        };
+        host.settled(answer)
+            .map_err(|e| host.failure(self.group_id, e))
+    }
+
+    /// Whether this message's journal entry was written by a daemon from
+    /// before summaries reported leaves (`_journalled_by_an_older_daemon`).
+    fn older_daemon(&self) -> Result<bool, Failure> {
+        let databases = self.t.node.databases().ok_or_else(|| storage("stopped"))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = client
+            .journal_pending()
+            .map_err(|e| storage(e.to_string()))?;
+        let key = envelope::journal_key(self.sender, self.msg_id);
+        Ok(journal::older_daemon(
+            pending
+                .iter()
+                .map(|e| (e.key.as_str(), e.context.as_slice())),
+            &key,
+        ))
     }
 
     /// A received `control.introduction` (`introductions.on_message`), over
@@ -452,10 +536,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
 }
 
 /// The fork watch's host over the message's transaction, lent whole.
-struct Forks<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+pub(super) struct Forks<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
     tx: RefMut<'b, &'a mut dyn Tx>,
     mailbox: String,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Forks<'b, 'a, T, M> {
+    /// The watch over `t`, which it borrows whole until dropped.
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self {
+            t,
+            tx: t.lend(),
+            mailbox: t.node.mailbox(),
+        }
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> ForkHost for Forks<'_, '_, T, M> {
@@ -519,6 +614,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
         path: &str,
         env: &Value,
+        from_relay: bool,
         body: impl FnOnce(&Applying<'_, '_, T, M>) -> Option<Result<String, Failure>>,
     ) -> Result<String, Failure> {
         let (group_id, sender, msg_id) = (
@@ -530,6 +626,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.transact(Some(&scope), |t| {
             let applying = Applying {
                 t,
+                env,
+                from_relay,
                 group_id,
                 sender,
                 msg_id,
@@ -556,7 +654,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         body: impl FnOnce(&Applying<'_, '_, T, M>) -> Option<Result<String, Failure>>,
     ) -> Result<String, Failure> {
         let env = serde_json::json!({"group_id": group_id, "sender": "mb-peer", "msg_id": msg_id});
-        self.apply("receive", &env, body)
+        self.apply("receive", &env, false, body)
     }
 
     /// A message's effects (`_effects`) in one transaction (`_apply`).
@@ -565,9 +663,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         path: &str,
         env: &Value,
         event: &Value,
+        from_relay: bool,
     ) -> Result<String, Failure> {
         let size = super::event::plaintext(event).len();
-        self.apply(path, env, |applying| {
+        self.apply(path, env, from_relay, |applying| {
             run_to_end(effects::effects(applying, env, event, size))
         })
     }
@@ -575,7 +674,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// A message whose group is no longer active: recorded dropped, in its
     /// own transaction (`_finish`'s `dropped`).
     pub(super) fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure> {
-        self.apply(path, env, |applying| {
+        self.apply(path, env, false, |applying| {
             Some(
                 applying
                     .record("dropped", None, None)
@@ -606,7 +705,7 @@ mod tests {
         let (_dir, node, group) = node();
         let (wakes, notified) = (node.event_wakes(), node.delivery_wakes());
         let state = node
-            .apply("receive", &env(&group, "m-1"), |a| {
+            .apply("receive", &env(&group, "m-1"), false, |a| {
                 let reason = Json::Object(vec![("reason".into(), Json::String("r".into()))]);
                 Some(
                     run_to_end(a.emit("relay_misbehaviour", reason))
@@ -698,7 +797,7 @@ mod tests {
             .store()
             .transaction(|tx| tx.execute("UPDATE groups SET hidden = 1", &[]).map(drop))
             .unwrap();
-        node.apply("receive", &env(&group, "m-4"), |a| {
+        node.apply("receive", &env(&group, "m-4"), false, |a| {
             let reason = Json::Object(vec![("reason".into(), Json::String("h".into()))]);
             Some(
                 run_to_end(a.emit("relay_misbehaviour", reason))
@@ -789,7 +888,7 @@ mod tests {
         watch(
             r#"{"alerted": false, "epoch": 1, "since": 0, "survivors": {"mb-a": null, "mb-b": null}}"#,
         );
-        node.apply("receive", &env(&group, "m-1"), |a| {
+        node.apply("receive", &env(&group, "m-1"), false, |a| {
             Some(
                 run_to_end(a.heard("mb-a", 1, false))
                     .unwrap()
@@ -805,7 +904,7 @@ mod tests {
         );
         watch("{}");
         let failed = node
-            .apply("receive", &env(&group, "m-2"), |a| {
+            .apply("receive", &env(&group, "m-2"), false, |a| {
                 Some(
                     run_to_end(a.heard("mb-b", 1, false))
                         .unwrap()
@@ -862,7 +961,7 @@ mod tests {
                 "plaintext": agentconnect_core::encoding::b64(&plaintext)})
         };
         let accept = |event: &Value| {
-            node.apply("receive", &env(&group, "m"), |a| {
+            node.apply("receive", &env(&group, "m"), false, |a| {
                 let Some(grant) = a.floor_grant(event) else {
                     return Some(Ok("none".into()));
                 };
@@ -917,7 +1016,7 @@ mod tests {
             let event = json!({"type": "application", "epoch": 0, "replayed": false,
                 "sender": {"identity": peer(), "instance_id_hex": instance, "mailbox_id": "mb-peer"},
                 "plaintext": agentconnect_core::encoding::b64(&plaintext)});
-            let got = node.apply("receive", &env(&group, "m"), |a| {
+            let got = node.apply("receive", &env(&group, "m"), false, |a| {
                 let handled = a.daemon_only(&event);
                 Some(if commit {
                     handled.map(|_| String::new())
@@ -959,7 +1058,7 @@ mod tests {
         let daemon_only = |inner: Value, replayed: bool| {
             let event = event_of(&inner, replayed);
             let mut answer = None;
-            let _ = node.apply("receive", &env(&group, "m"), |a| {
+            let _ = node.apply("receive", &env(&group, "m"), false, |a| {
                 answer = Some(a.daemon_only(&event));
                 Some(Err(not_ported("test: roll back")))
             });
@@ -1005,7 +1104,7 @@ mod tests {
         macro_rules! seam {
             ($name:literal, |$a:ident| $call:expr) => {{
                 let failed = node
-                    .apply("receive", &env(&group, $name), |$a| {
+                    .apply("receive", &env(&group, $name), false, |$a| {
                         $a.record("done", None, None).unwrap();
                         Some($call.map(|_| "done".to_owned()))
                     })
@@ -1018,16 +1117,7 @@ mod tests {
         seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
             .unwrap());
         seam!("hold", |a| run_to_end(a.hold(&Json::Null, 0)).unwrap());
-        seam!("after_commit", |a| run_to_end(
-            a.after_commit(&json!({}), false)
-        )
-        .unwrap());
-        seam!("removed", |a| run_to_end(a.removed(&json!({}))).unwrap());
-        seam!("leave_proposed", |a| run_to_end(
-            a.leave_proposed(&json!({}))
-        )
-        .unwrap());
-        node.apply("receive", &env(&group, "values"), |a| {
+        node.apply("receive", &env(&group, "values"), false, |a| {
             assert_eq!(a.max_turns(), 0, "the loop guard would trip on any hop");
             assert_eq!(a.floor_grant(&json!({})), None);
             // Only a grant that is an object moves the register.
@@ -1038,6 +1128,177 @@ mod tests {
             Some(Err(not_ported("test")))
         })
         .unwrap_err();
+    }
+
+    fn peer() -> Value {
+        json!({
+            "identity": "ac:v0:peer",
+            "instance_id_hex": "0101010101010101",
+            "mailbox_id": "mb-peer",
+            "leaf_index": 1,
+        })
+    }
+
+    /// What the groups do with a commit, a removal or a leave proposal, on
+    /// the node's transaction: the follow-up rolls back whole at the first
+    /// service another port owns, and the message waits for that port.
+    #[tokio::test]
+    async fn a_commit_and_a_removal_wait_for_the_first_port_they_reach() {
+        let (_dir, node, group) = node();
+        let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
+        let before = inbox(&node);
+        let commit = json!({
+            "type": "commit", "epoch": 1, "committer": peer(), "added": [], "removed": [],
+            "left": [], "routing": {"add": [], "remove": []}, "policy_changed": false,
+        });
+        let removal = json!({"type": "removed", "committer": peer(), "left": []});
+        for (name, from_relay, port) in [
+            ("commit", false, "rule connections"),
+            ("relayed", true, "rule connections"),
+            ("removed", false, "holds"),
+        ] {
+            let failed = node
+                .apply("receive", &env(&group, name), from_relay, |a| {
+                    a.record("done", None, None).unwrap();
+                    let applied = if name == "removed" {
+                        run_to_end(a.removed(&removal))
+                    } else {
+                        run_to_end(a.after_commit(&commit, false))
+                    };
+                    Some(applied.unwrap().map(|()| "done".to_owned()))
+                })
+                .unwrap_err();
+            assert_eq!(failed.kind, Kind::WaitsUnbounded, "{name}");
+            assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
+            assert_eq!(inbox(&node), before, "{name}: nothing kept");
+        }
+        // A summary whose epoch is negative or missing is corrupt: it fails
+        // the message alone, before any port, never retried.
+        let negative = {
+            let mut c = commit.clone();
+            c["epoch"] = json!(-1);
+            c
+        };
+        let missing = {
+            let mut c = commit.clone();
+            c.as_object_mut().unwrap().remove("epoch");
+            c
+        };
+        for (name, corrupt) in [("negative", negative), ("missing", missing)] {
+            let failed = node
+                .apply("receive", &env(&group, name), false, |a| {
+                    Some(
+                        run_to_end(a.after_commit(&corrupt, false))
+                            .unwrap()
+                            .map(|()| String::new()),
+                    )
+                })
+                .unwrap_err();
+            assert_eq!(
+                (failed.kind, failed.reason.as_str()),
+                (Kind::Fails, "CorruptRow"),
+                "{name}"
+            );
+            assert_eq!(inbox(&node), before, "{name}");
+        }
+    }
+
+    /// A follow-up that answers as if it went through after a service it
+    /// reached was a seam still waits for that port, nothing kept.
+    #[tokio::test]
+    async fn a_seam_hit_on_the_way_wins_over_an_answer_that_went_through() {
+        let (_dir, node, group) = node();
+        let failed = node
+            .apply("receive", &env(&group, "m"), false, |a| {
+                a.record("done", None, None).unwrap();
+                Some(
+                    a.groups(|h| {
+                        let _ = crate::groups::FollowupHost::sas_on_epoch_changed(h, &group, "c");
+                        Some(Ok(()))
+                    })
+                    .map(|()| "done".to_owned()),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::WaitsUnbounded);
+        assert!(failed.reason.contains("SAS"), "{}", failed.reason);
+    }
+
+    /// A groups' follow-up that would suspend inside the transaction fails
+    /// the message (`BodySuspendedError`), as any effect that suspends does.
+    #[tokio::test]
+    async fn a_groups_follow_up_that_would_suspend_fails_the_message() {
+        let (_dir, node, group) = node();
+        let failed = node
+            .apply("receive", &env(&group, "m"), false, |a| {
+                Some(a.groups(|_| None).map(|()| String::new()))
+            })
+            .unwrap_err();
+        assert_eq!(
+            (failed.kind, failed.reason.as_str()),
+            (Kind::Fails, "BodySuspendedError")
+        );
+    }
+
+    /// The envelope's routing and epoch hints are the groups' to check only
+    /// for a message from the relay, never one the journal gave back.
+    #[tokio::test]
+    async fn the_envelope_is_checked_only_for_a_message_from_the_relay() {
+        let (_dir, node, group) = node();
+        for from_relay in [true, false] {
+            node.apply("receive", &env(&group, "m"), from_relay, |a| {
+                assert_eq!(
+                    a.relay_env(),
+                    from_relay.then(|| Json::from(&env(&group, "m"))),
+                    "{from_relay}"
+                );
+                Some(Err(not_ported("test: roll back")))
+            })
+            .unwrap_err();
+        }
+    }
+
+    /// Another member's leave proposal runs whole on the node: the human
+    /// hears who is leaving, in the message's transaction.
+    #[tokio::test]
+    async fn a_leave_proposal_is_told_and_committed_with_the_message() {
+        let (_dir, node, group) = node();
+        let event = json!({"type": "leave_proposed", "member": peer()});
+        let state = node
+            .apply("receive", &env(&group, "m-leave"), true, |a| {
+                Some(
+                    run_to_end(a.leave_proposed(&event))
+                        .unwrap()
+                        .and_then(|()| a.record("done", None, None))
+                        .map(|()| "done".to_owned()),
+                )
+            })
+            .unwrap();
+        assert_eq!(state, "done");
+        let told = query(
+            &node,
+            "SELECT data FROM events WHERE type = 'member_leaving'",
+        );
+        assert_eq!(
+            told,
+            [[SqlValue::Text(
+                r#"{"identity": "ac:v0:peer", "instance_id": "0101010101010101"}"#.into()
+            )]]
+        );
+        // A proposal whose member can't be read fails the message alone.
+        let failed = node
+            .apply("receive", &env(&group, "m-bad"), true, |a| {
+                Some(
+                    run_to_end(a.leave_proposed(&json!({})))
+                        .unwrap()
+                        .map(|()| String::new()),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(
+            (failed.kind, failed.reason.as_str()),
+            (Kind::Fails, "CorruptRow")
+        );
     }
 
     /// The introduction's parser allows deeper nesting than the inner
@@ -1062,7 +1323,7 @@ mod tests {
         assert!(limits::parse_inner(&serde_json::to_vec(&deepest).unwrap()).is_some());
         let event = event_of(&deepest, false);
         let done = node
-            .apply("receive", &env(&group, "m-deep"), |a| {
+            .apply("receive", &env(&group, "m-deep"), false, |a| {
                 Some(a.daemon_only(&event).map(|_| "done".to_owned()))
             })
             .unwrap();
@@ -1072,7 +1333,7 @@ mod tests {
         let deeper = nested(limits::MAX_DEPTH);
         assert!(limits::parse_inner(&serde_json::to_vec(&deeper).unwrap()).is_none());
         let event = event_of(&deeper, false);
-        node.apply("receive", &env(&group, "m-deeper"), |a| {
+        node.apply("receive", &env(&group, "m-deeper"), false, |a| {
             assert!(!a.daemon_only(&event).unwrap(), "not the daemon's");
             Some(Err(not_ported("test")))
         })
@@ -1093,7 +1354,7 @@ mod tests {
         let inner = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
         let event = event_of(&inner, false);
         let failed = node
-            .apply("receive", &env(&group, "m-intro"), |a| {
+            .apply("receive", &env(&group, "m-intro"), false, |a| {
                 Some(a.daemon_only(&event).map(|_| "done".to_owned()))
             })
             .unwrap_err();
@@ -1274,7 +1535,7 @@ mod tests {
         let (_dir, node, group) = node();
         let notified = node.delivery_wakes();
         let failed = node
-            .apply("receive", &env(&group, "m-2"), |a| {
+            .apply("receive", &env(&group, "m-2"), false, |a| {
                 a.record("done", None, None).unwrap();
                 a.defer_wake();
                 Some(Err(not_ported("test")))
@@ -1282,7 +1543,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(failed.kind, Kind::WaitsUnbounded);
         let suspended = node
-            .apply("receive", &env(&group, "m-3"), |a| {
+            .apply("receive", &env(&group, "m-3"), false, |a| {
                 a.record("done", None, None).unwrap();
                 run_to_end(std::future::pending::<Result<String, Failure>>())
             })

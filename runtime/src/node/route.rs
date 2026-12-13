@@ -387,9 +387,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         path: &str,
         env: &Value,
         event: &Value,
-        _: bool,
+        from_relay: bool,
     ) -> Result<String, Failure> {
-        Node::apply_effects(self, path, env, event)
+        Node::apply_effects(self, path, env, event, from_relay)
     }
 
     /// The node keeps no view of a group apart from the core and the store.

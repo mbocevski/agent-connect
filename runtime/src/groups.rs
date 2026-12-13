@@ -392,17 +392,7 @@ fn admin_list(policy: &Json) -> Result<&[Json], ApiError> {
     }
 }
 
-/// Python's truthiness of a JSON value.
-fn truthy(value: &Json) -> bool {
-    match value {
-        Json::Null => false,
-        Json::Bool(b) => *b,
-        Json::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Json::String(s) => !s.is_empty(),
-        Json::Array(a) => !a.is_empty(),
-        Json::Object(o) => !o.is_empty(),
-    }
-}
+use crate::pyjson::truthy;
 
 // -- changing roles and the policy (GroupService) ---------------------------------
 
@@ -414,6 +404,19 @@ pub enum GroupError {
     Refused(ApiError),
     /// A failure to report as it is.
     Failed(String),
+    /// A stored row that isn't the Python store's shape
+    /// ([`crate::platform::StorageError::Corrupt`]): what reads it fails
+    /// alone, never retried as a passing failure.
+    Corrupt(String),
+}
+
+impl From<crate::platform::StorageError> for GroupError {
+    fn from(e: crate::platform::StorageError) -> Self {
+        match e {
+            crate::platform::StorageError::Corrupt(what) => GroupError::Corrupt(what),
+            other => GroupError::Failed(other.to_string()),
+        }
+    }
 }
 
 impl From<ApiError> for GroupError {
@@ -1584,13 +1587,18 @@ pub fn record_departures<H: MemberHost + ?Sized>(
         .filter(|(k, _)| roles.contains(k) && !granted.contains(k))
         .cloned()
         .collect();
-    let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
     let mut newly: Vec<&String> = removed
         .iter()
         .filter(|i| !present.contains(i) && roles.contains(i))
         .collect();
     newly.sort();
     newly.dedup();
+    // Read only when someone departed, as the Python's `int(summary["epoch"])`
+    // in its loop: a summary without one is corrupt, and fails alone.
+    let epoch = match newly.first() {
+        Some(_) => summary_epoch(summary)?,
+        None => 0,
+    };
     for identity in newly {
         match record.iter_mut().find(|(k, _)| k == identity) {
             Some(entry) => entry.1 = epoch,
@@ -1852,7 +1860,7 @@ fn proposals_queued<H: FollowupHost + ?Sized>(
         let kind = match r.payload.get("intent") {
             Some(i @ Json::Object(_)) => i.get("type"),
             Some(i) if truthy(i) => {
-                return Err(GroupError::Failed(
+                return Err(GroupError::Corrupt(
                     "a queued commit's intent isn't an object".into(),
                 ));
             }
@@ -1866,13 +1874,22 @@ fn proposals_queued<H: FollowupHost + ?Sized>(
 }
 
 fn corrupt_seen() -> GroupError {
-    GroupError::Failed("a leave_seen record without its time".into())
+    GroupError::Corrupt("kv.leave_seen".into())
+}
+
+/// A commit summary's epoch, as the Python's `int(summary["epoch"])`: one
+/// missing or not an integer is a corrupt summary, which fails alone.
+fn summary_epoch(summary: &Json) -> Result<i64, GroupError> {
+    summary
+        .get("epoch")
+        .and_then(py_int)
+        .ok_or_else(|| GroupError::Corrupt("a commit summary without its epoch".into()))
 }
 
 fn leaf_of(m: &Json) -> Result<i64, GroupError> {
     m.get("leaf_index")
         .and_then(py_int)
-        .ok_or_else(|| GroupError::Failed("a leaf without its index".into()))
+        .ok_or_else(|| GroupError::Corrupt("a leaf without its index".into()))
 }
 
 /// Commit the group's pending leaves if this instance is the one to
@@ -1906,7 +1923,7 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
     let text = host.kv(&key)?.filter(|t| !t.is_empty());
     let mut seen = match text {
         Some(t) => crate::pyjson::loads(t.as_bytes(), crate::limits::MAX_DEPTH)
-            .map_err(|e| GroupError::Failed(format!("{e:?}")))?,
+            .map_err(|_| corrupt_seen())?,
         None => Json::Null,
     };
     let current = seen
@@ -1981,7 +1998,7 @@ pub async fn on_leave_proposed<H: FollowupHost + ?Sized>(
         member
             .get(k)
             .map(py_str)
-            .ok_or_else(|| GroupError::Failed(format!("a leave proposal's member without {k}")))
+            .ok_or_else(|| GroupError::Corrupt(format!("a leave proposal's member without {k}")))
     };
     if let Some(group) = PolicyHost::group(host, group_id)? {
         // A proposal is only processed in the current epoch (SPEC 7.1).
@@ -2273,10 +2290,10 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
     let was_ending = ending(host, group_id)?;
     let before = host.forks_others(group_id)?;
     refresh(host, group_id)?;
-    let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
-    // A summary's epoch is never negative; a corrupt one fails.
+    let epoch = summary_epoch(summary)?;
+    // A summary's epoch is never negative; a corrupt one fails alone.
     let epoch_u64 = u64::try_from(epoch)
-        .map_err(|_| GroupError::Failed("a commit's epoch is negative".into()))?;
+        .map_err(|_| GroupError::Corrupt("a commit's epoch is negative".into()))?;
     host.forks_after_commit(group_id, epoch_u64, own, &before)?;
     if let Some(env) = env {
         let hinted = env

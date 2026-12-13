@@ -65,6 +65,9 @@ pub enum AddError {
     Core(CoreError),
     /// The store's or the keystore's failure, reported as it is.
     Failed(String),
+    /// A stored row that isn't the Python store's shape: the Add fails
+    /// alone, never retried as a passing failure.
+    Corrupt(String),
 }
 
 impl AddError {
@@ -84,6 +87,7 @@ impl AddError {
                 "not_permitted" => NotBuilt::Refused,
                 _ => NotBuilt::Other,
             }),
+            Self::Corrupt(_) => Some(NotBuilt::Other),
             Self::Failed(_) => None,
         }
     }
@@ -94,6 +98,7 @@ impl From<GroupError> for AddError {
         match e {
             GroupError::Refused(e) => Self::Refused(e),
             GroupError::Failed(why) => Self::Failed(why),
+            GroupError::Corrupt(what) => Self::Corrupt(what),
         }
     }
 }

@@ -1,0 +1,895 @@
+//! The groups' host on the node: what following a merged
+//! commit, this instance's removal and another member's leave proposal ask
+//! of the runtime ([`crate::groups`]'s `after_commit`, `on_removed` and
+//! `on_leave_proposed`), over the transaction of the message's effects.
+//!
+//! The store's part, the core's reads and the fork watch are the node's.
+//! What another port owns and the node doesn't hold yet is a seam: it
+//! records which port it hit ([`GroupsHost::seam`], the first one) and
+//! fails, so the transaction rolls back and the message waits for that
+//! port. A row the store can't read fails the message alone
+//! ([`GroupError::Corrupt`]).
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::group::{Group, MemberInfo};
+use agentconnect_core::{Client, SqliteStore};
+
+use super::apply::Forks;
+use super::inbound::{not_ported, storage};
+use super::tx::InTx;
+use crate::forkwatch;
+use crate::groups::{
+    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost,
+    RevokeFailure, Revoked,
+};
+use crate::inbound::{Failure, Kind};
+use crate::platform::{StorageError, Timer, Transport};
+use crate::pyjson::{self, Json};
+use crate::store::invites::{self, InviteRow};
+use crate::store::outbox::{self, OutboxRow};
+use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
+
+/// The SAS runs of an ended epoch (`Sas.on_epoch_changed`).
+const SAS: &str = "SAS ceremony";
+/// Epoch freshness's hooks (`Freshness.entered_epoch`, `after_commit`).
+const FRESHNESS: &str = "freshness";
+/// The floor after a commit (`Floor.after_commit`).
+const FLOOR: &str = "floor";
+/// The held messages of a group that is gone (`_drop_group_holds`).
+const HOLDS: &str = "holds";
+/// A succession after a commit (`Succession.after_commit`).
+const SUCCESSION: &str = "succession";
+/// A rule's connections ending with their instances (`Rules.instances_gone`,
+/// `connection_ended`).
+const CONNECTIONS: &str = "rule connections";
+/// A newcomer's agent card, a queued control message (`_send_card`).
+const CARD: &str = "agent card";
+/// Closing an invite: its secret, its join requests and its revocation at
+/// the relay.
+const INVITES: &str = "invites";
+/// What a core error that would repeat on every try reads as: the message
+/// fails alone (Python's `_transient`).
+const CORE_REFUSED: &str = "core refused: ";
+
+/// The groups' host over a message's transaction.
+pub(super) struct GroupsHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    me: String,
+    mailbox: String,
+    seam: Cell<Option<&'static str>>,
+    /// The random source failed for a message id.
+    no_randomness: Cell<bool>,
+}
+
+/// A leaf as the core-py's `members()` gives it, the fields the groups
+/// read.
+fn leaf(m: &MemberInfo) -> Json {
+    Json::Object(vec![
+        ("leaf_index".into(), Json::Number(m.leaf_index.into())),
+        ("identity".into(), Json::String(m.identity.clone())),
+        ("instance_id".into(), Json::Number(m.instance_id.into())),
+        ("instance_id_hex".into(), Json::String(m.instance_id_hex())),
+        ("mailbox_id".into(), Json::String(m.mailbox_id.clone())),
+    ])
+}
+
+/// A rule's connection as the Python store's row reads it: the columns
+/// the groups read.
+fn auto_json(c: &trust::AutoConnection) -> Json {
+    let opt_int = |v: Option<i64>| v.map_or(Json::Null, |n| Json::Number(n.into()));
+    let opt_text = |v: &Option<String>| v.clone().map_or(Json::Null, Json::String);
+    Json::Object(vec![
+        ("identity".into(), Json::String(c.identity.clone())),
+        ("rule".into(), Json::String(c.rule.clone())),
+        ("anchor".into(), Json::String(c.anchor.clone())),
+        ("ended_at".into(), opt_int(c.ended_at)),
+        ("ending".into(), opt_text(&c.ending)),
+    ])
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M> {
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self {
+            t,
+            me: t.node.me(),
+            mailbox: t.node.mailbox(),
+            seam: Cell::new(None),
+            no_randomness: Cell::new(false),
+        }
+    }
+
+    /// The port a seam hit, if one did: the first one.
+    pub(super) fn seam(&self) -> Option<&'static str> {
+        self.seam.get()
+    }
+
+    /// The groups' answer, unless the random source failed on the way: a
+    /// message id it couldn't make is never sent.
+    pub(super) fn settled(&self, answer: Result<(), GroupError>) -> Result<(), GroupError> {
+        if self.no_randomness.get() {
+            return Err(GroupError::Failed("no_randomness".into()));
+        }
+        answer
+    }
+
+    /// What the groups' answer means for the message, given what this host
+    /// saw on the way ([`group_failure`]).
+    pub(super) fn failure(&self, group_id: &str, e: GroupError) -> Failure {
+        if self.seam.get().is_none() && self.no_randomness.get() {
+            return Failure {
+                kind: Kind::Transient,
+                group_id: Some(group_id.to_owned()),
+                reason: "no_randomness".into(),
+            };
+        }
+        group_failure(self.seam.get(), group_id, e)
+    }
+
+    fn hit(&self, port: &'static str) -> GroupError {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+        GroupError::Failed(format!("not_ported: {port}"))
+    }
+
+    /// The core's failure: one of the transient kind may pass if tried
+    /// again; any other is marked ([`CORE_REFUSED`]) so that, if it is what
+    /// the groups answer with, the message fails alone.
+    fn core(e: &agentconnect_core::Error) -> GroupError {
+        if e.kind() == agentconnect_core::ErrorKind::Transient {
+            GroupError::Failed(format!("core: {}", e.kind().as_str()))
+        } else {
+            GroupError::Failed(format!("{CORE_REFUSED}{}", e.kind().as_str()))
+        }
+    }
+
+    /// The random source failed for a message id: noted, so the answer
+    /// fails ([`GroupsHost::settled`]) and the empty id is never sent.
+    fn no_msg_id(&self) -> String {
+        self.no_randomness.set(true);
+        String::new()
+    }
+
+    fn stored<R>(
+        &self,
+        f: impl FnOnce(&mut dyn crate::platform::Tx) -> Result<R, StorageError>,
+    ) -> Result<R, GroupError> {
+        let mut tx = self.t.lend();
+        f(&mut **tx).map_err(GroupError::from)
+    }
+
+    /// `f` over the core's state of `group_id`; a group the core doesn't
+    /// hold fails, as core-py's lookup raises.
+    fn with_group<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
+    ) -> Result<R, GroupError> {
+        self.in_core(group_id, f).map_err(|e| Self::core(&e))
+    }
+
+    /// [`GroupsHost::with_group`], the core's error as it is. A node that
+    /// stopped meanwhile is the core's transient failure.
+    fn in_core<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
+    ) -> agentconnect_core::Result<R> {
+        let gid = b64_decode(group_id, "group_id")?;
+        let databases = self
+            .t
+            .node
+            .databases()
+            .ok_or(agentconnect_core::Error::Internal("stopped"))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = client
+            .load_group(&gid)?
+            .ok_or(agentconnect_core::Error::Malformed("unknown group id"))?;
+        f(&group, &client)
+    }
+
+    fn forks<R>(
+        &self,
+        f: impl FnOnce(&mut Forks<'_, 'a, T, M>) -> Result<R, forkwatch::Error>,
+    ) -> Result<R, GroupError> {
+        let mut forks = Forks::new(self.t);
+        f(&mut forks).map_err(fork_error)
+    }
+}
+
+/// A fork watch failure as the groups take it: the store's as it is, and a
+/// stored watch that isn't the Python's shape as corrupt, failing alone.
+fn fork_error(e: forkwatch::Error) -> GroupError {
+    match e {
+        forkwatch::Error::Storage(e) => GroupError::from(e),
+        forkwatch::Error::State(what) => GroupError::Corrupt(what.into()),
+    }
+}
+
+/// What a groups' answer means for the message: a seam waits for its port,
+/// a corrupt row fails the message alone, a refusal (which the Python
+/// raises inside the transaction) fails it, and anything else is retried.
+pub(super) fn group_failure(seam: Option<&str>, group_id: &str, e: GroupError) -> Failure {
+    if let Some(port) = seam {
+        return not_ported(port);
+    }
+    match e {
+        GroupError::Failed(why) if why.starts_with(CORE_REFUSED) => Failure {
+            kind: Kind::Fails,
+            group_id: Some(group_id.to_owned()),
+            reason: "CoreError".into(),
+        },
+        GroupError::Corrupt(what) => storage(StorageError::Corrupt(what)),
+        GroupError::Refused(refused) => Failure {
+            kind: Kind::Fails,
+            group_id: Some(group_id.to_owned()),
+            reason: refused.code,
+        },
+        GroupError::Failed(why) => Failure {
+            kind: Kind::Transient,
+            group_id: Some(group_id.to_owned()),
+            reason: why,
+        },
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> PolicyHost for GroupsHost<'_, '_, T, M> {
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
+        self.stored(|tx| groups::get(tx, group_id))
+    }
+
+    fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
+        let text: Vec<u8> = self.with_group(group_id, |g, _| g.policy()?.to_json())?;
+        pyjson::loads(&text, crate::limits::MAX_DEPTH)
+            .map_err(|_| GroupError::Failed("core: policy".into()))
+    }
+
+    fn identities(&self, group_id: &str) -> Result<Vec<String>, GroupError> {
+        let mut ids: Vec<String> = self
+            .with_group(group_id, |g, _| g.members())?
+            .into_iter()
+            .map(|m| m.identity)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn check_policy_change(&self, group_id: &str, policy: &[u8]) -> Result<(), CoreRefusal> {
+        let refusal = |e: agentconnect_core::Error| CoreRefusal {
+            kind: e.kind().as_str().to_owned(),
+            message: e.to_string(),
+        };
+        // core-py's order: the policy is read before the group is looked up.
+        let p = agentconnect_core::GroupPolicy::from_json(policy).map_err(refusal)?;
+        self.in_core(group_id, |g, client| g.check_policy_change(client, &p))
+            .map_err(refusal)
+    }
+
+    fn kv(&self, key: &str) -> Result<Option<String>, GroupError> {
+        self.stored(|tx| kv::get(tx, key))
+    }
+
+    fn members(&self, group_id: &str) -> Result<Vec<MemberRow>, GroupError> {
+        self.stored(|tx| members::of(tx, group_id))
+    }
+
+    fn enqueue_commit(&self, group_id: &str, payload: &Json) -> Result<(), GroupError> {
+        FollowupHost::enqueue(self, "commit", Some(group_id), payload)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> InviteHost for GroupsHost<'_, '_, T, M> {
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    fn invites(&self, status: &str) -> Result<Vec<InviteRow>, GroupError> {
+        self.stored(|tx| invites::invites(tx, status))
+    }
+
+    fn set_invite_status(&self, invite_id: &str, status: &str) -> Result<(), GroupError> {
+        self.stored(|tx| invites::set_invite_status(tx, invite_id, status))
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
+        PolicyHost::group(self, group_id)
+    }
+
+    fn forget_secret(&self, _: &str) -> Result<(), GroupError> {
+        Err(self.hit(INVITES))
+    }
+
+    fn forget_invite_requests(&self, _: &str) -> Result<(), GroupError> {
+        Err(self.hit(INVITES))
+    }
+
+    fn forget_ended_invite(&self, invite_id: &str) -> Result<(), GroupError> {
+        self.stored(|tx| membership::forget_ended_invite(tx, invite_id))
+    }
+
+    fn connected(&self) -> bool {
+        self.t.node.link_connected()
+    }
+
+    fn revoke_invite<'r>(&'r self, _: &'r str) -> Revoked<'r> {
+        let _ = self.hit(INVITES);
+        Box::pin(async { Err(RevokeFailure::Other(format!("not_ported: {INVITES}"))) })
+    }
+
+    /// The node runs no invite timer yet: nothing to wake.
+    fn wake(&self) {}
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '_, T, M> {
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    fn epoch(&self, group_id: &str) -> Result<i64, GroupError> {
+        let epoch = self.with_group(group_id, |g, _| Ok(g.epoch()))?;
+        i64::try_from(epoch).map_err(|_| GroupError::Failed("core: epoch".into()))
+    }
+
+    fn leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError> {
+        Ok(self
+            .with_group(group_id, |g, _| g.members())?
+            .iter()
+            .map(leaf)
+            .collect())
+    }
+
+    fn set_members(
+        &self,
+        group_id: &str,
+        members: &[(&str, &str, &Json)],
+    ) -> Result<(Vec<String>, Vec<String>), GroupError> {
+        self.stored(|tx| membership::set_members(tx, group_id, members))
+    }
+
+    fn update_group(&self, group_id: &str, fields: &[(&str, Json)]) -> Result<(), GroupError> {
+        self.stored(|tx| membership::update(tx, group_id, fields))
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), GroupError> {
+        self.stored(|tx| kv::set(tx, key, value))
+    }
+
+    fn kv_delete(&self, key: &str) -> Result<(), GroupError> {
+        self.stored(|tx| kv::delete(tx, key))
+    }
+
+    fn freshness_entered_epoch(&self, _: &str, _: i64) -> Result<(), GroupError> {
+        Err(self.hit(FRESHNESS))
+    }
+
+    fn connection_ended(&self, _: &str, _: &str, _: &str) -> Result<Vec<Json>, GroupError> {
+        Err(self.hit(CONNECTIONS))
+    }
+
+    fn void_introductions(&self, group_id: &str, identity: &str) -> Result<(), GroupError> {
+        self.stored(|tx| crate::introductions::void_from(tx, group_id, identity).map(drop))
+    }
+
+    /// The connections' events are a seam until they are wired: none
+    /// reaches here before then.
+    fn notify_soon(&self, events: Vec<Json>) {
+        if !events.is_empty() {
+            let _ = self.hit(CONNECTIONS);
+        }
+    }
+
+    fn auto_connections(&self, group_id: &str) -> Result<Vec<(String, Json)>, GroupError> {
+        Ok(self
+            .stored(|tx| trust::autos(tx, group_id))?
+            .into_iter()
+            .map(|(identity, c)| (identity, auto_json(&c)))
+            .collect())
+    }
+
+    /// The queued rows (`Store.outbox`).
+    fn outbox(&self) -> Result<Vec<OutboxRow>, GroupError> {
+        self.stored(|tx| outbox::in_state(tx, "queued"))
+    }
+
+    fn cleanup_departed_roles(&self) -> bool {
+        self.t.node.cleanup_departed_roles
+    }
+}
+
+fn ready<'r>(r: Result<(), GroupError>) -> Followup<'r> {
+    Box::pin(async move { r })
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {
+    fn emit<'r>(
+        &'r self,
+        group_id: &'r str,
+        kind: &'r str,
+        cause: Option<&'r str>,
+        data: Json,
+    ) -> Followup<'r> {
+        let mut tx = self.t.lend();
+        let emitted = self
+            .t
+            .emit_with(&mut **tx, Some(group_id), kind, cause, &data)
+            .map_err(|f| GroupError::Failed(f.reason));
+        ready(emitted)
+    }
+
+    fn forks_others(&self, group_id: &str) -> Result<BTreeSet<String>, GroupError> {
+        self.forks(|f| forkwatch::others(f, group_id))
+    }
+
+    fn forks_after_commit(
+        &self,
+        group_id: &str,
+        epoch: u64,
+        own: bool,
+        before: &BTreeSet<String>,
+    ) -> Result<(), GroupError> {
+        self.forks(|f| forkwatch::after_commit(f, group_id, epoch, own, before))
+    }
+
+    fn forks_heard(&self, group_id: &str, mailbox: &str, epoch: i64) -> Result<(), GroupError> {
+        let epoch = u64::try_from(epoch).map_err(|_| GroupError::Corrupt("groups.epoch".into()))?;
+        self.forks(|f| forkwatch::heard(f, group_id, mailbox, epoch, false))
+    }
+
+    fn instances_gone(&self, _: &str, _: &[Json]) -> Result<Vec<Json>, GroupError> {
+        Err(self.hit(CONNECTIONS))
+    }
+
+    fn send_card<'r>(&'r self, _: &'r str, _: Vec<String>) -> Followup<'r> {
+        ready(Err(self.hit(CARD)))
+    }
+
+    fn succession_after_commit<'r>(&'r self, _: &'r str, _: &'r Json) -> Followup<'r> {
+        ready(Err(self.hit(SUCCESSION)))
+    }
+
+    fn floor_after_commit<'r>(&'r self, _: &'r str, _: &'r Json, _: &'r [String]) -> Followup<'r> {
+        ready(Err(self.hit(FLOOR)))
+    }
+
+    fn freshness_after_commit<'r>(
+        &'r self,
+        _: &'r str,
+        _: &'r Json,
+        _: &'r [String],
+    ) -> Followup<'r> {
+        ready(Err(self.hit(FRESHNESS)))
+    }
+
+    fn sas_on_epoch_changed(&self, _: &str, _: &str) -> Result<(), GroupError> {
+        Err(self.hit(SAS))
+    }
+
+    fn drop_group_holds<'r>(&'r self, _: &'r str) -> Followup<'r> {
+        ready(Err(self.hit(HOLDS)))
+    }
+
+    fn delete_group_data(&self, group_id: &str) -> Result<(), GroupError> {
+        self.stored(|tx| membership::delete_data(tx, group_id))
+    }
+
+    /// The safety windows and violation counts of a group that is gone
+    /// are forgotten once the transaction commits.
+    fn forget_group_later(&self, group_id: &str) {
+        self.t.forget_group_later(group_id);
+    }
+
+    /// Queue a row (`_enqueue`). The node runs no outbox worker yet, so
+    /// nothing wakes.
+    fn enqueue(
+        &self,
+        kind: &str,
+        group_id: Option<&str>,
+        payload: &Json,
+    ) -> Result<(), GroupError> {
+        let now = self.t.now_secs();
+        self.stored(|tx| outbox::enqueue(tx, kind, group_id, payload, now).map(drop))
+    }
+
+    /// A failure of the random source fails the transaction once the
+    /// groups answer ([`GroupsHost::failure`]); the id is then never sent.
+    fn new_msg_id(&self) -> String {
+        self.t.node.new_msg_id().unwrap_or_else(|| self.no_msg_id())
+    }
+
+    fn pending_leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError> {
+        Ok(self
+            .with_group(group_id, |g, _| g.pending_leaves())?
+            .iter()
+            .map(leaf)
+            .collect())
+    }
+
+    /// The node registers no invites yet (`Engine._registering` is empty).
+    fn registering_invites(&self) -> Result<Vec<InviteRow>, GroupError> {
+        Ok(Vec::new())
+    }
+
+    fn pending_approval(&self, group_id: &str) -> Result<bool, GroupError> {
+        Ok(self
+            .stored(|tx| invites::approvals(tx, "pending"))?
+            .iter()
+            .any(|a| a.group_id == group_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::test_support::{Native, node};
+    use crate::platform::SqlValue;
+
+    fn core_group(node: &Native, group: &str) -> bool {
+        let gid = b64_decode(group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        client.load_group(&gid).unwrap().is_some()
+    }
+
+    /// The host reads the core's state of the group and the store's rows,
+    /// and writes the store, over the transaction it was given.
+    #[tokio::test]
+    async fn the_host_reads_the_core_and_the_store_over_its_transaction() {
+        let (_dir, node, group) = node();
+        let me = node.me();
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            assert_eq!(h.epoch(&group).unwrap(), 0);
+            let leaves = h.leaves(&group).unwrap();
+            assert_eq!(leaves.len(), 1);
+            assert_eq!(
+                leaves[0].get("mailbox_id"),
+                Some(&Json::String(node.mailbox()))
+            );
+            assert_eq!(leaves[0].get("identity"), Some(&Json::String(me.clone())));
+            assert_eq!(leaves[0].get("leaf_index"), Some(&Json::Number(0.into())));
+            assert_eq!(h.pending_leaves(&group).unwrap().len(), 0);
+            assert_eq!(
+                h.policy(&group).unwrap().get("owner"),
+                Some(&Json::String(me.clone()))
+            );
+            assert_eq!(h.identities(&group).unwrap(), vec![me.clone()]);
+            assert!(PolicyHost::group(&h, &group).unwrap().is_some());
+            assert!(PolicyHost::group(&h, "nope").unwrap().is_none());
+            h.kv_set("k/x", "v").unwrap();
+            assert_eq!(h.kv("k/x").unwrap().as_deref(), Some("v"));
+            h.kv_delete("k/x").unwrap();
+            assert_eq!(h.kv("k/x").unwrap(), None);
+            h.update_group(&group, &[("msgs_since_commit", Json::Number(5.into()))])
+                .unwrap();
+            assert_eq!(
+                PolicyHost::group(&h, &group)
+                    .unwrap()
+                    .unwrap()
+                    .msgs_since_commit,
+                5
+            );
+            let before = h.outbox().unwrap().len();
+            h.enqueue_commit(&group, &Json::Object(Vec::new())).unwrap();
+            let rows = h.outbox().unwrap();
+            assert_eq!(rows.len(), before + 1);
+            assert_eq!(rows.last().map(|r| r.kind.as_str()), Some("commit"));
+            assert!(!h.pending_approval(&group).unwrap());
+            assert_eq!(h.auto_connections(&group).unwrap().len(), 0);
+            assert_eq!(h.registering_invites().unwrap().len(), 0);
+            assert_eq!(h.new_msg_id().len(), 22, "16 bytes, base64url");
+            assert_eq!(h.seam(), None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A group the core doesn't hold is the core's refusal, which would
+    /// repeat on every try: the message fails alone. A row the store can't
+    /// read fails it alone as corrupt, never retried.
+    #[tokio::test]
+    async fn what_would_fail_again_fails_the_message_alone() {
+        let (_dir, node, group) = node();
+        let unknown = agentconnect_core::encoding::b64(&[7; 16]);
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let e = h.epoch(&unknown).unwrap_err();
+            let failure = h.failure(&unknown, e);
+            assert_eq!(
+                (failure.kind, failure.reason.as_str()),
+                (Kind::Fails, "CoreError")
+            );
+            Ok(())
+        })
+        .unwrap();
+        node.transact(None, |t| {
+            t.stored(|tx| {
+                tx.execute(
+                    "UPDATE groups SET epoch = 'x' WHERE group_id = ?",
+                    &[SqlValue::Text(group.clone())],
+                )
+            })?;
+            let h = GroupsHost::new(t);
+            let e = PolicyHost::group(&h, &group).unwrap_err();
+            assert!(matches!(e, GroupError::Corrupt(_)), "{e:?}");
+            let failure = h.failure(&group, e);
+            assert_eq!(
+                (failure.kind, failure.reason.as_str()),
+                (Kind::Fails, "CorruptRow")
+            );
+            Err::<(), _>(not_ported("test: roll back"))
+        })
+        .unwrap_err();
+        // A store failure that may pass is tried again; a refusal fails.
+        let failed = group_failure(None, &group, GroupError::Failed("disk".into()));
+        assert_eq!(failed.kind, Kind::Transient);
+        let refused = crate::errors::ApiError::new(409, "gone", "x");
+        let failed = group_failure(None, &group, GroupError::Refused(refused));
+        assert_eq!((failed.kind, failed.reason.as_str()), (Kind::Fails, "gone"));
+        // Only what the groups answer with decides: a core refusal a
+        // service met and got past doesn't make a later store failure
+        // fail the message for good.
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let _ = h.epoch(&unknown);
+            let failure = h.failure(&group, GroupError::Failed("disk".into()));
+            assert_eq!(failure.kind, Kind::Transient);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Each service another port owns is a seam: it fails, and the first
+    /// one hit is the port the message waits for.
+    #[tokio::test]
+    async fn each_unported_service_is_a_seam_naming_its_port() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let seam_of = |h: &GroupsHost<'_, '_, _, _>| h.seam();
+            let check = |port: &str, call: &dyn Fn(&GroupsHost<'_, '_, _, _>) -> bool| {
+                let h = GroupsHost::new(t);
+                assert!(call(&h), "{port} fails");
+                assert_eq!(h.seam(), Some(port), "{port}");
+                let failure = h.failure(&group, GroupError::Failed(String::new()));
+                assert_eq!(failure.kind, Kind::WaitsUnbounded, "{port}");
+                assert!(failure.reason.contains(port), "{port}");
+            };
+            let run = |f: Followup<'_>| crate::node::apply::run_to_end(f).unwrap().is_err();
+            check(FRESHNESS, &|h| {
+                h.freshness_entered_epoch(&group, 1).is_err()
+            });
+            check(FRESHNESS, &|h| {
+                run(h.freshness_after_commit(&group, &Json::Null, &[]))
+            });
+            check(CONNECTIONS, &|h| {
+                h.connection_ended(&group, "i", "w").is_err()
+            });
+            check(CONNECTIONS, &|h| h.instances_gone(&group, &[]).is_err());
+            check(CONNECTIONS, &|h| {
+                h.notify_soon(vec![Json::Null]);
+                true
+            });
+            check(SAS, &|h| h.sas_on_epoch_changed(&group, "c").is_err());
+            check(FLOOR, &|h| {
+                run(h.floor_after_commit(&group, &Json::Null, &[]))
+            });
+            check(SUCCESSION, &|h| {
+                run(h.succession_after_commit(&group, &Json::Null))
+            });
+            check(HOLDS, &|h| run(h.drop_group_holds(&group)));
+            check(CARD, &|h| run(h.send_card(&group, Vec::new())));
+            check(INVITES, &|h| h.forget_secret("s").is_err());
+            check(INVITES, &|h| h.forget_invite_requests("i").is_err());
+            check(INVITES, &|h| {
+                crate::node::apply::run_to_end(h.revoke_invite("i"))
+                    .unwrap()
+                    .is_err()
+            });
+            // The first seam hit is the one named.
+            let h = GroupsHost::new(t);
+            let _ = h.sas_on_epoch_changed(&group, "c");
+            let _ = h.forget_secret("s");
+            assert_eq!(h.seam(), Some(SAS));
+            // An empty notice is nothing to tell.
+            let h = GroupsHost::new(t);
+            h.notify_soon(Vec::new());
+            assert_eq!(seam_of(&h), None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A group that is gone is forgotten (its core state deleted) only once
+    /// the transaction that found it gone commits.
+    #[tokio::test]
+    async fn a_group_is_forgotten_only_once_its_transaction_commits() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            GroupsHost::new(t).forget_group_later(&group);
+            Err::<(), _>(not_ported("test: roll back"))
+        })
+        .unwrap_err();
+        assert!(core_group(&node, &group), "rolled back: kept");
+        node.transact(None, |t| {
+            GroupsHost::new(t).forget_group_later(&group);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!core_group(&node, &group), "committed: forgotten");
+    }
+
+    /// An event the groups raise is recorded in the message's transaction;
+    /// a store that can't record it fails the follow-up (and the
+    /// transaction rolls back), never drops the event silently.
+    #[tokio::test]
+    async fn an_event_the_store_cant_record_fails_the_follow_up() {
+        let (_dir, node, group) = node();
+        let rolled = node.transact(None, |t| {
+            t.stored(|tx| tx.execute("DROP TABLE events", &[]).map(drop))?;
+            let h = GroupsHost::new(t);
+            let mut emitted = std::pin::pin!(FollowupHost::emit(
+                &h,
+                &group,
+                "member_leaving",
+                None,
+                Json::Null
+            ));
+            let polled = emitted
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            match polled {
+                std::task::Poll::Ready(Err(GroupError::Failed(_))) => {}
+                other => panic!("{other:?}"),
+            }
+            Err::<(), _>(crate::node::inbound::storage("rolled back"))
+        });
+        assert!(rolled.is_err());
+        // The table is back: the transaction rolled back.
+        node.transact(None, |t| {
+            t.stored(|tx| tx.query("SELECT COUNT(*) FROM events", &[]).map(drop))
+        })
+        .unwrap();
+    }
+
+    /// The invites', the rule connections' and the group data's part of
+    /// the host, the core's check of a policy change, and how a fork watch
+    /// failure or a random source that failed is taken.
+    #[tokio::test]
+    async fn the_rest_of_the_host_is_the_stores_and_the_cores() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            assert_eq!(PolicyHost::me(&h), node.me());
+            assert_eq!(h.mailbox(), node.mailbox());
+            assert_eq!(InviteHost::now(&h), t.now_secs());
+            assert!(!h.connected(), "the test node never connects");
+            assert!(h.cleanup_departed_roles(), "the config's default");
+            assert!(InviteHost::group(&h, &group).unwrap().is_some());
+            t.stored(|tx| {
+                invites::add_invite(
+                    tx,
+                    &invites::NewInvite {
+                        invite_id: "inv1",
+                        group_id: &group,
+                        expires_at: t.now_secs() + 60,
+                        max_uses: 1,
+                        status: "open",
+                        replica: false,
+                        instance: None,
+                        pinned_only: false,
+                        no_fallback: false,
+                        or_introduced: false,
+                    },
+                    t.now_secs(),
+                )?;
+                invites::add_approval(
+                    tx,
+                    &invites::NewApproval {
+                        request_id: "r1",
+                        invite_id: "inv1",
+                        group_id: &group,
+                        request: "",
+                        identity: "ac:v0:jo",
+                        display_name: "Jo",
+                        mailbox_id: "mb-jo",
+                        received_at: t.now_secs(),
+                        kp_ref: Some("kp1"),
+                        instance_id: Some("0000000000000000"),
+                    },
+                )?;
+                invites::set_approval_status(tx, "r1", "pending")?;
+                trust::add_auto(
+                    tx,
+                    &trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: "ac:v0:jo".into(),
+                        rule: "friends".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "r1".into(),
+                        rule_hash: "h".into(),
+                        approved_at: t.now_secs(),
+                        ending: Some("revoked".into()),
+                        ..trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })?;
+            assert_eq!(h.invites("open").unwrap().len(), 1);
+            h.set_invite_status("inv1", "closed").unwrap();
+            assert_eq!(h.invites("closed").unwrap().len(), 1);
+            assert!(h.pending_approval(&group).unwrap());
+            assert!(!h.pending_approval("other").unwrap());
+            let autos = h.auto_connections(&group).unwrap();
+            assert_eq!(autos.len(), 1);
+            assert_eq!(autos[0].0, "ac:v0:jo");
+            let row = &autos[0].1;
+            assert_eq!(row.get("anchor"), Some(&Json::String("pinned".into())));
+            assert_eq!(row.get("ended_at"), Some(&Json::Null));
+            assert_eq!(row.get("ending"), Some(&Json::String("revoked".into())));
+            h.void_introductions(&group, "ac:v0:jo").unwrap();
+            h.forget_ended_invite("inv1").unwrap();
+            assert_eq!(h.invites("closed").unwrap().len(), 0);
+            h.delete_group_data(&group).unwrap();
+            // The core checks a policy change against the group's state.
+            let policy = h.with_group(&group, |g, _| g.policy()?.to_json()).unwrap();
+            assert_eq!(h.check_policy_change(&group, &policy), Ok(()));
+            let bad = h.check_policy_change(&group, b"{").unwrap_err();
+            assert_ne!(bad.kind, "");
+            let unknown = agentconnect_core::encoding::b64(&[7; 16]);
+            assert!(h.check_policy_change(&unknown, &policy).is_err());
+            assert!(h.check_policy_change("not base64!", b"{}").is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A fork watch that can't be read fails alone, the store's failure is
+    /// taken as it is, and a random source that failed fails the answer.
+    #[tokio::test]
+    async fn a_fork_watch_or_a_random_source_that_fails_is_taken_as_the_python_does() {
+        let (_dir, node, group) = node();
+        assert!(matches!(
+            fork_error(forkwatch::Error::State("watch")),
+            GroupError::Corrupt(_)
+        ));
+        assert!(matches!(
+            fork_error(forkwatch::Error::Storage(StorageError::Backend(
+                "disk".into()
+            ))),
+            GroupError::Failed(_)
+        ));
+        // A message id the random source couldn't make is never sent: the
+        // groups' answer fails, and the message is tried again.
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            assert_eq!(h.no_msg_id(), "");
+            let e = h.settled(Ok(())).unwrap_err();
+            let failure = h.failure(&group, e);
+            assert_eq!(
+                (failure.kind, failure.reason.as_str()),
+                (Kind::Transient, "no_randomness")
+            );
+            // A transient core error may pass if tried again: retried.
+            let h = GroupsHost::new(t);
+            let e =
+                GroupsHost::<crate::platform::NativeTransport, crate::platform::TokioTimer>::core(
+                    &agentconnect_core::Error::Internal("busy"),
+                );
+            let failure = h.failure(&group, e);
+            assert_eq!(failure.kind, Kind::Transient);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

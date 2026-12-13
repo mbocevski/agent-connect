@@ -380,8 +380,11 @@ fn the_cores_refusals_are_taken_as_the_commit_runner_takes_them() {
             })
             .unwrap();
     }
-    // A store failure is reported as it is.
+    // A store failure is reported as it is; a corrupt row fails alone.
     assert_eq!(AddError::Failed("disk".into()).not_built(), None);
+    let corrupt = AddError::from(GroupError::Corrupt("invites.status".into()));
+    assert!(matches!(&corrupt, AddError::Corrupt(w) if w == "invites.status"));
+    assert_eq!(corrupt.not_built(), Some(NotBuilt::Other));
 }
 
 #[test]
