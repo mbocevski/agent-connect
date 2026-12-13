@@ -495,19 +495,23 @@ pub async fn supervised<M: Timer>(
 }
 
 /// Run the worker made (or the panic making it) to its end: whether it
-/// panicked. The payload is dropped unread.
+/// panicked, in a poll or as its future is dropped after it. The payload is
+/// dropped unread.
 async fn caught(made: std::thread::Result<Task>) -> bool {
     let Ok(mut task) = made else {
         return true;
     };
-    std::future::poll_fn(
-        |cx| match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
+    let panicked = std::future::poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(())) => Poll::Ready(false),
             Err(_) => Poll::Ready(true),
-        },
-    )
-    .await
+        }
+    })
+    .await;
+    // A future written by hand may panic as it is dropped, even after a poll
+    // that panicked.
+    catch_unwind(AssertUnwindSafe(move || drop(task))).is_err() || panicked
 }
 
 #[cfg(test)]
@@ -668,6 +672,51 @@ mod tests {
                 .any(|r| format!("{:?}", r.fields).contains("secret-payload")),
             "no panic payload is logged"
         );
+    }
+
+    /// A worker that panics, and whose future panics again as it is
+    /// dropped after the poll, is caught both times: never unwinding the
+    /// task the supervisor runs in. (An `async` block drops what it holds
+    /// while its panic unwinds, where a second panic aborts whatever
+    /// catches it; a future written by hand can keep it until it is
+    /// dropped.)
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_that_panics_as_it_is_dropped_is_caught() {
+        struct Twice;
+        impl std::future::Future for Twice {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                panic!("the run panics");
+            }
+        }
+        impl Drop for Twice {
+            fn drop(&mut self) {
+                panic!("the drop panics");
+            }
+        }
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let worker = || -> Task { Box::pin(Twice) };
+        let (stop, stopped) = watch::channel(false);
+        let backoff = Backoff::new(1.0, 60.0, 2.0, Rng::for_test("supervisor")).unwrap();
+        let run = supervised("w", worker, stopped, clock.as_ref(), &timer, backoff);
+        tokio::pin!(run);
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            poll(run.as_mut()).is_pending()
+        }));
+        std::panic::set_hook(quiet);
+        assert_eq!(
+            polled.ok(),
+            Some(true),
+            "caught, and waiting out the backoff"
+        );
+        stop.send_replace(true);
+        assert!(poll(run.as_mut()).is_ready());
     }
 
     fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
