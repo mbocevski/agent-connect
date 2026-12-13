@@ -1,0 +1,7 @@
+{
+  "description": "The SAS mismatch's group action in agentconnect.runtime.groups (SPEC 11.5): GroupService.sas_mismatch (refused for a group that isn't active; the core's epoch, 0 if it can't be read; the owner's last instance handing ownership over first; this instance's own leave proposal unless a hand-over didn't land; gone as a leave; the group out of sync; sas_mismatch told with the epoch, the run and the hand-over), transfer_ownership (the next owner, the lowest-index stored admin else the lowest-index other member; the policy commit sent and waited for at most TRANSFER_TIMEOUT_SECS, confirmed if taken, discarded if the policy doesn't name the new owner) and _propose_own_leave, the real methods bound to a recording stand-in engine: 100 random cases and 16 scripted ones (a hand-over confirmed, not confirmed, refused by the core, timed out or refused by the relay; a sole member; an owner with a second instance; a group left or gone; no proposal allowed; admins as a dict, a string or null). Each case records every call in order with its arguments, and what it answered, refused or failed with. Written by scripts/gen_group_vectors.py and recomputed by daemon/tests/test_group_vectors.py; the Rust runtime checks it (runtime/tests/group_members_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

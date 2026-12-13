@@ -11,10 +11,12 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use agentconnect_runtime::groups::{
-    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost, Revoked,
-    after_commit, check_leaves, follow_policy, on_leave_proposed, on_removed, refresh, trust_state,
+    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, MismatchHost,
+    PolicyCommit, PolicyHost, Revoked, after_commit, check_leaves, follow_policy,
+    on_leave_proposed, on_removed, refresh, sas_mismatch, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::send::BoxFuture;
 use agentconnect_runtime::store::invites::InviteRow;
 use agentconnect_runtime::store::outbox::OutboxRow;
 use agentconnect_runtime::store::{GroupRow, MemberRow};
@@ -38,6 +40,8 @@ struct Host<'a> {
     kv: Mutex<Vec<(String, String)>>,
     calls: Mutex<Vec<String>>,
     auto_reads: Mutex<usize>,
+    /// Whether a pending commit was confirmed: the policy reads after it.
+    confirmed: Mutex<bool>,
 }
 
 fn py(b: bool) -> &'static str {
@@ -64,7 +68,7 @@ impl PolicyHost for Host<'_> {
             group_id: group_id.into(),
             name: "n".into(),
             purpose: String::new(),
-            policy: json!({}),
+            policy: self.case.get("stored_policy").cloned().unwrap_or(json!({})),
             adapter: String::new(),
             status: self.case["status"].as_str().unwrap_or("active").into(),
             out_of_sync: self.case["out_of_sync"].as_bool().unwrap(),
@@ -82,7 +86,13 @@ impl PolicyHost for Host<'_> {
 
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
         self.call(format!("policy:{group_id}"));
-        Ok(load_text(&self.case["policy"]))
+        if !*self.confirmed.lock().unwrap() {
+            return Ok(load_text(&self.case["policy"]));
+        }
+        match self.case["policy_after"].as_str() {
+            Some("raise") => Err(GroupError::Failed("scripted policy".into())),
+            _ => Ok(load_text(&self.case["policy_after"])),
+        }
     }
 
     fn identities(&self, group_id: &str) -> Result<Vec<String>, GroupError> {
@@ -212,6 +222,9 @@ impl MemberHost for Host<'_> {
 
     fn epoch(&self, group_id: &str) -> Result<i64, GroupError> {
         self.call(format!("epoch:{group_id}"));
+        if self.case["epoch_fails"].as_bool() == Some(true) {
+            return Err(GroupError::Failed("scripted epoch".into()));
+        }
         Ok(self.case["epoch"].as_i64().unwrap())
     }
 
@@ -504,6 +517,58 @@ impl FollowupHost for Host<'_> {
     }
 }
 
+impl MismatchHost for Host<'_> {
+    fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
+        self.call(format!(
+            "set_policy:{group_id}:{}",
+            String::from_utf8_lossy(policy)
+        ));
+        if self.case["set_policy"] == "raise" {
+            return Err(CoreRefusal {
+                kind: "not_permitted".into(),
+                message: "scripted set_policy".into(),
+            });
+        }
+        Ok(PolicyCommit {
+            epoch: self.case["epoch"].as_i64().unwrap() + 1,
+            msg_id: "c1".into(),
+            routing: load(&json!({"add": [], "remove": ["m2"]})),
+            commit: b"commit".to_vec(),
+        })
+    }
+
+    fn send_within<'a>(&'a self, env: &'a Json, msg_id: &'a str, secs: f64) -> BoxFuture<'a, bool> {
+        let frame = Json::Object(vec![
+            ("t".into(), Json::String("send".into())),
+            ("env".into(), env.clone()),
+        ]);
+        self.call(format!("request:{msg_id}:{}", pyjson::dumps(&frame)));
+        self.call(format!("sleep:{secs:?}"));
+        let accepted = self.case["send"] == "ok";
+        Box::pin(async move { accepted })
+    }
+
+    fn confirm_pending_commit(&self, group_id: &str, msg_id: &str) {
+        self.call(format!("confirm:{group_id}:{msg_id}"));
+        *self.confirmed.lock().unwrap() = true;
+    }
+
+    fn discard_pending_commit(&self, group_id: &str) {
+        self.call(format!("discard:{group_id}"));
+    }
+
+    fn propose_leave(&self, group_id: &str) -> Result<Vec<u8>, CoreRefusal> {
+        self.call(format!("propose_leave:{group_id}"));
+        if self.case["propose"] == "raise" {
+            return Err(CoreRefusal {
+                kind: "not_permitted".into(),
+                message: "scripted propose".into(),
+            });
+        }
+        Ok(b"proposal".to_vec())
+    }
+}
+
 fn strings(v: &[String]) -> String {
     pyjson::dumps(&Json::Array(v.iter().cloned().map(Json::String).collect()))
 }
@@ -525,6 +590,7 @@ fn host_for<'a>(case: &'a Value) -> Host<'a> {
         kv: Mutex::new(kv),
         calls: Mutex::default(),
         auto_reads: Mutex::new(0),
+        confirmed: Mutex::new(false),
     }
 }
 
@@ -668,4 +734,29 @@ fn a_summary_without_its_epoch_fails_only_where_the_departures_read_it() {
         }
     }
     assert!(kept > 5 && corrupt > 5, "{kept} {corrupt}");
+}
+
+#[test]
+fn the_sas_mismatch_s_group_action_is_the_python_s() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-mismatch.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 100);
+    for (i, c) in cases.iter().enumerate() {
+        let case = &c["case"];
+        let host = host_for(case);
+        let gid = case["group_id"].as_str().unwrap();
+        let ended = match block_on(sas_mismatch(&host, gid, case["run"].as_str())) {
+            Ok(state) => format!("\"{state}\""),
+            Err(GroupError::Refused(e)) => format!(r#"{{"error": "{}"}}"#, e.code),
+            Err(GroupError::Failed(_)) => r#"{"failed": true}"#.to_owned(),
+        };
+        assert_eq!(
+            json!(host.calls.lock().unwrap().clone()),
+            c["calls"],
+            "case {i}: {case}"
+        );
+        assert_eq!(ended, c["ended"].as_str().unwrap(), "case {i}");
+    }
 }

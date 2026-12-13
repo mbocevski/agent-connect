@@ -48,6 +48,11 @@ checked against them.
   ``check_leaves``) over a recording stand-in engine
   (``runtime/tests/group_members_vectors.rs``).
 
+* ``testdata/runtime-group-mismatch.json``: the SAS mismatch's group action
+  (``GroupService.sas_mismatch``, ``transfer_ownership``,
+  ``_propose_own_leave``) over a recording stand-in engine
+  (``runtime/tests/group_members_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -81,6 +86,7 @@ EVENTS_OUT = ROOT / "testdata" / "runtime-group-events.json"
 MEMBERS_OUT = ROOT / "testdata" / "runtime-group-members.json"
 FOLLOWUP_OUT = ROOT / "testdata" / "runtime-group-followup.json"
 LEAVES_OUT = ROOT / "testdata" / "runtime-group-leaves.json"
+MISMATCH_OUT = ROOT / "testdata" / "runtime-group-mismatch.json"
 INVITE_API_OUT = ROOT / "testdata" / "runtime-group-invite-api.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2503,6 +2509,253 @@ def leaves_vectors() -> dict[str, Any]:
     return {"cases": [{"case": case, **_leaves_run(case)} for case in cases]}
 
 
+# -- the SAS mismatch's group action (GroupService) -------------------------------
+
+
+def _mismatch_case(rng: random.Random) -> dict[str, Any]:
+    case = _members_case(rng)
+    others = [m for m in case["leaves"] if m["identity"] != ME]
+    stored_policy: dict[str, Any] = {}
+    if rng.random() < 0.7:
+        stored_policy["owner"] = rng.choice([ME, ME, ME, ME, *MEMBERS])
+    if rng.random() < 0.6:
+        stored_policy["admins"] = rng.sample(
+            [m["identity"] for m in others] + [ME], rng.randint(0, len(others))
+        )
+    core_policy = json.loads(case["policy"])
+    new_owner_guess = rng.choice([m["identity"] for m in others] or [ME])
+    after = rng.choice(
+        [
+            json.dumps(core_policy | {"owner": new_owner_guess}),
+            case["policy"],
+            "raise",
+        ]
+    )
+    return case | {
+        "op": "sas_mismatch",
+        "status": rng.choice(["active"] * 6 + ["left"]),
+        "stored_epoch": rng.choice([3, 3, 3, 4, None]),
+        "stored_policy": stored_policy,
+        "epoch_fails": rng.random() < 0.1,
+        "set_policy": rng.choice(["ok", "ok", "ok", "raise"]),
+        "send": rng.choice(["ok", "ok", "error", "hang"]),
+        "confirm": rng.choice(["ok", "ok", "raise"]),
+        "policy_after": after,
+        "discard": rng.choice(["ok", "raise"]),
+        "propose": rng.choice(["ok", "ok", "raise"]),
+        "run": rng.choice([None, "r1"]),
+        "auto": {},
+        "auto_after": {},
+        "pending_leaves": [],
+        "approvals": False,
+        "proposal": False,
+    }
+
+
+def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one stand-in per piece
+    import asyncio  # noqa: PLC0415
+
+    import agentconnect.runtime.groups as groups_module  # noqa: PLC0415
+    import agentconnect_core as ac  # noqa: PLC0415
+    from agentconnect.relay import RelayError  # noqa: PLC0415
+    from agentconnect.runtime.engine import DaemonError, Engine  # noqa: PLC0415
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+    from agentconnect.store import GroupRow  # noqa: PLC0415
+
+    rec = _Calls()
+    service = _member_service(case, rec)
+    e = service._engine
+    client = e.client
+    confirmed: dict[str, bool] = {"done": False}
+
+    def group(group_id: str) -> Any:
+        rec.call(f"group:{group_id}")
+        if case["stored_epoch"] is None:
+            return None
+        row = GroupRow(
+            group_id,
+            "n",
+            "",
+            dict(case["stored_policy"]),
+            "",
+            case["status"],
+            case["out_of_sync"],
+            None,
+            case["stored_epoch"],
+            0,
+            0,
+            0,
+        )
+        row.origin = None
+        return row
+
+    def epoch(gid: bytes) -> Any:
+        rec.call(f"epoch:{_b64(gid)}")
+        if case["epoch_fails"]:
+            raise ac.AgentConnectError("scripted epoch")
+        return case["epoch"]
+
+    def policy(gid: bytes) -> Any:
+        rec.call(f"policy:{_b64(gid)}")
+        if not confirmed["done"]:
+            return case["policy"].encode()
+        if case["policy_after"] == "raise":
+            raise ac.AgentConnectError("scripted policy")
+        return case["policy_after"].encode()
+
+    def set_policy(gid: bytes, p: bytes) -> dict[str, Any]:
+        rec.call(f"set_policy:{_b64(gid)}:{p.decode()}")
+        if case["set_policy"] == "raise":
+            raise ac.AgentConnectError("scripted set_policy")
+        return {
+            "epoch": case["epoch"] + 1,
+            "msg_id": "c1",
+            "routing": {"add": [], "remove": ["m2"]},
+            "commit": b"commit",
+        }
+
+    async def request(frame: dict[str, Any], msg_id: str) -> Any:
+        rec.call(f"request:{msg_id}:{json.dumps(frame)}")
+        if case["send"] == "error":
+            raise RelayError("stale_epoch")
+        if case["send"] == "hang":
+            await asyncio.Event().wait()
+        return {}
+
+    async def sleep(secs: float) -> None:
+        rec.call(f"sleep:{secs}")
+        if case["send"] != "hang":
+            await asyncio.Event().wait()
+
+    def confirm(gid: bytes, msg_id: str) -> None:
+        rec.call(f"confirm:{_b64(gid)}:{msg_id}")
+        confirmed["done"] = True
+        if case["confirm"] == "raise":
+            raise ac.AgentConnectError("scripted confirm")
+
+    def discard(gid: bytes) -> None:
+        rec.call(f"discard:{_b64(gid)}")
+        if case["discard"] == "raise":
+            raise ac.AgentConnectError("scripted discard")
+
+    def propose_leave(gid: bytes) -> bytes:
+        rec.call(f"propose_leave:{_b64(gid)}")
+        if case["propose"] == "raise":
+            raise ac.AgentConnectError("scripted propose")
+        return b"proposal"
+
+    async def emit(group_id: str, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        rec.call(f"emit:{group_id}:{kind}:{cause}:{json.dumps(data)}")
+
+    async def drop_holds(group_id: str) -> None:
+        rec.call(f"drop_group_holds:{group_id}")
+
+    e.store.group = group
+    client.epoch = epoch
+    client.policy = policy
+    client.set_policy = set_policy
+    client.confirm_pending_commit = confirm
+    client.discard_pending_commit = discard
+    client.propose_leave = propose_leave
+    e._request = request
+    e._sleep = sleep
+    e.emit = emit
+    e._drop_group_holds = drop_holds
+    e.store.delete_group_data = lambda g: rec.call(f"delete_group_data:{g}")
+    e.safety = types.SimpleNamespace(forget_group=lambda _g: None)
+    e.now = lambda: START
+    service._now = lambda: START
+    for name in ("_group_or_raise", "_core_epoch"):
+        setattr(e, name, types.MethodType(getattr(Engine, name), e))
+    for name in (
+        "sas_mismatch",
+        "_is_last_owner_instance",
+        "_next_owner",
+        "transfer_ownership",
+        "_propose_own_leave",
+        "gone",
+        "_end_leave",
+    ):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+
+    def fixed_msg_id() -> str:
+        return "d1"
+
+    saved = groups_module.new_msg_id
+    setattr(groups_module, "new_msg_id", fixed_msg_id)  # noqa: B010 - a stand-in for one run
+    out: Any
+    try:
+        out = asyncio.run(service.sas_mismatch(GROUP, case["run"]))
+    except DaemonError as err:  # the refusal is what is recorded
+        out = {"error": err.code}
+    except TypeError:  # what Python can't iterate fails
+        out = {"failed": True}
+    finally:
+        setattr(groups_module, "new_msg_id", saved)  # noqa: B010
+    return {"calls": rec.calls, "ended": json.dumps(out)}
+
+
+def _scripted_mismatches(base: dict[str, Any]) -> list[dict[str, Any]]:
+    """The owner's last instance handing ownership over (to the lowest
+    admin, else the lowest other member) and the hand-over confirmed, not
+    confirmed, refused by the core or timed out; a sole member; and a group
+    that isn't active."""
+    leaves = [
+        {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 0},
+        {"identity": "ac:v0:bob", "instance_id_hex": "02" * 8, "mailbox_id": "m3", "leaf_index": 2},
+        {
+            "identity": "ac:v0:alice",
+            "instance_id_hex": "01" * 8,
+            "mailbox_id": "m2",
+            "leaf_index": 1,
+        },
+    ]
+    core = {"owner": ME, "admins": ["ac:v0:bob"], "name": "x"}
+    owner = base | {
+        "status": "active",
+        "stored_epoch": 3,
+        "epoch_fails": False,
+        "leaves": leaves,
+        "policy": json.dumps(core),
+        "stored_policy": {"owner": ME, "admins": ["ac:v0:bob"]},
+        "set_policy": "ok",
+        "send": "ok",
+        "confirm": "ok",
+        "policy_after": json.dumps(core | {"owner": "ac:v0:bob", "admins": []}),
+        "propose": "ok",
+        "run": "r1",
+    }
+    return [
+        owner,
+        owner | {"stored_policy": {"owner": ME}},
+        owner | {"policy_after": json.dumps(core)},
+        owner | {"set_policy": "raise"},
+        owner | {"send": "hang"},
+        owner | {"send": "error", "discard": "raise"},
+        owner | {"leaves": leaves[:1]},
+        owner | {"leaves": [*leaves, {**leaves[0], "mailbox_id": "m9", "leaf_index": 3}]},
+        owner | {"status": "left"},
+        owner | {"stored_epoch": None},
+        owner | {"propose": "raise", "stored_policy": {}},
+        # Admins the way Python iterates them: a dict by its keys, a string by
+        # its characters; a core policy whose admins are null fails.
+        owner | {"stored_policy": {"owner": ME, "admins": {"ac:v0:alice": 1}}},
+        owner | {"stored_policy": {"owner": ME, "admins": "ac:v0:bob"}},
+        owner | {"policy": json.dumps(core | {"admins": {"ac:v0:bob": 1, "ac:v0:x": 2}})},
+        owner | {"policy": json.dumps(core | {"admins": "ab"})},
+        owner | {"policy": json.dumps(core | {"admins": None})},
+    ]
+
+
+def mismatch_vectors() -> dict[str, Any]:
+    """The SAS mismatch's group action, for
+    ``testdata/runtime-group-mismatch.json``."""
+    rng = random.Random(SEED + 12)  # noqa: S311 - test vectors, not secrets
+    cases = [_mismatch_case(rng) for _ in range(100)]
+    cases += _scripted_mismatches(_mismatch_case(rng))
+    return {"cases": [{"case": case, **_mismatch_run(case)} for case in cases]}
+
+
 def _scripted_followups(base: dict[str, Any]) -> list[dict[str, Any]]:
     """Paths the random cases rarely reach: a knock's group left alone by
     the commit that ended its connection, kept by a waiting approval, and a
@@ -2674,6 +2927,7 @@ def outputs() -> dict[Path, str]:
         MEMBERS_OUT: render(members_vectors()),
         FOLLOWUP_OUT: render(followup_vectors()),
         LEAVES_OUT: render(leaves_vectors()),
+        MISMATCH_OUT: render(mismatch_vectors()),
         INVITE_API_OUT: render(invite_api_vectors()),
     }
 
