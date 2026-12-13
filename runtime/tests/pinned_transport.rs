@@ -2,11 +2,12 @@
 //! nowhere else, whatever the URL's host resolves to, and a name that
 //! resolves only to this machine's own addresses is never dialled.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use agentconnect_runtime::ownerfile::public_addresses;
 use agentconnect_runtime::platform::{
-    HttpRequest, NativeTransport, PinnedTransport, TransportError,
+    HttpRequest, MemoryPinnedTransport, NativeTransport, PinnedTransport, TransportError,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -316,21 +317,60 @@ async fn a_server_that_stalls_is_given_up_at_the_deadline() {
     }
 }
 
-/// The system resolver answers, and a name that resolves only to this
-/// machine's own addresses leaves nothing to dial.
+/// A name that resolves only to this machine's own addresses leaves nothing
+/// to dial. The resolution is injected, so the test needs no resolver of the
+/// host's: a stalled DNS stub can't fail it.
 #[tokio::test]
 async fn a_name_that_resolves_to_loopback_leaves_nothing_to_dial() {
-    let net = NativeTransport::new().unwrap();
-    let found = net.resolve("localhost.", 443).await.unwrap();
-    assert!(
-        found.iter().all(IpAddr::is_loopback) && !found.is_empty(),
-        "{found:?}"
-    );
+    let loopback: Vec<IpAddr> = vec![
+        "127.0.0.1".parse().unwrap(),
+        "127.0.0.2".parse().unwrap(),
+        "::1".parse().unwrap(),
+    ];
+    let names = HashMap::from([("localhost.".to_owned(), loopback.clone())]);
+    let net = MemoryPinnedTransport::new(names, |_, _| Err(TransportError::Request("no".into())));
+    assert_eq!(net.resolve("localhost.", 443).await.unwrap(), loopback);
     assert!(
         public_addresses(&net, "localhost", 443)
             .await
             .unwrap()
             .is_empty()
     );
+    // The name is asked for absolute, once per call, on the port given.
+    assert_eq!(
+        net.lookups(),
+        [
+            ("localhost.".to_owned(), 443),
+            ("localhost.".to_owned(), 443)
+        ]
+    );
     assert!(net.resolve("no-such-host.invalid.", 443).await.is_err());
+    // Next to it, a name that also resolves to a public address keeps only that one.
+    let public: IpAddr = "93.184.216.34".parse().unwrap();
+    let mixed = MemoryPinnedTransport::new(
+        HashMap::from([("mixed.example.".to_owned(), vec![loopback[0], public])]),
+        |_, _| Err(TransportError::Request("no".into())),
+    );
+    assert_eq!(
+        public_addresses(&mixed, "mixed.example", 443)
+            .await
+            .unwrap(),
+        [public]
+    );
+}
+
+/// The native resolver answers for an address literal, which no lookup is
+/// needed for (the std resolver parses it): the test works with the host's
+/// DNS unreachable.
+#[tokio::test]
+async fn the_native_resolver_answers_an_address_literal_without_a_lookup() {
+    let net = NativeTransport::new().unwrap();
+    assert_eq!(
+        net.resolve("127.0.0.1", 443).await.unwrap(),
+        ["127.0.0.1".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        net.resolve("::1", 443).await.unwrap(),
+        ["::1".parse::<IpAddr>().unwrap()]
+    );
 }
