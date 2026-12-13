@@ -19,6 +19,7 @@
 //! [`limits::loads`] (SPEC §7.2), so a value outside what both runtimes hold
 //! never gets here.
 
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -188,13 +189,75 @@ impl<'de> Visitor<'de> for JsonVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
         let mut members: Vec<(String, Json)> = Vec::new();
+        let mut keys = KeyIndex::new();
         while let Some((key, value)) = map.next_entry::<String, Json>()? {
-            match members.iter_mut().find(|(k, _)| *k == key) {
-                Some(member) => member.1 = value,
-                None => members.push((key, value)),
+            if let Some(at) = keys.find(&members, &key) {
+                members[at].1 = value;
+            } else {
+                members.push((key, value));
+                keys.pushed(&members);
             }
         }
         Ok(Json::Object(members))
+    }
+}
+
+/// The members an object holds a key at most once, searched while they
+/// are few and indexed once they are more: finding a key while building an
+/// object stays constant, so building one is linear in its members, however
+/// many a peer sends. A repeated key keeps its first place and takes its
+/// last value, as a Python dict does.
+pub(crate) struct KeyIndex(Option<HashMap<String, usize>>);
+
+/// Past this many members an object's keys are indexed.
+const INDEX_FROM: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// The keys compared by searching, on this thread.
+    pub(crate) static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The keys found through an index, on this thread.
+    pub(crate) static LOOKED_UP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl KeyIndex {
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Where `key` is in `members`, if it is.
+    pub(crate) fn find<V>(&self, members: &[(String, V)], key: &str) -> Option<usize> {
+        match &self.0 {
+            Some(index) => {
+                #[cfg(test)]
+                LOOKED_UP.with(|n| n.set(n.get() + 1));
+                index.get(key).copied()
+            }
+            None => members.iter().position(|(k, _)| {
+                #[cfg(test)]
+                COMPARED.with(|n| n.set(n.get() + 1));
+                k == key
+            }),
+        }
+    }
+
+    /// `members`' last one was just added, under a key it didn't hold.
+    pub(crate) fn pushed<V>(&mut self, members: &[(String, V)]) {
+        match &mut self.0 {
+            Some(index) => {
+                let at = members.len() - 1;
+                index.insert(members[at].0.clone(), at);
+            }
+            None if members.len() > INDEX_FROM => {
+                let index = members
+                    .iter()
+                    .enumerate()
+                    .map(|(at, (k, _))| (k.clone(), at))
+                    .collect();
+                self.0 = Some(index);
+            }
+            None => {}
+        }
     }
 }
 
@@ -456,6 +519,55 @@ mod tests {
         assert!(nan.is_err());
         let bytes = Json::deserialize(BytesDeserializer::<Error>::new(b"z")).unwrap_err();
         assert!(bytes.to_string().contains("expected JSON"), "{bytes}");
+    }
+
+    /// The keys of `n` members, distinct and short.
+    fn wide(n: usize) -> String {
+        let members: Vec<String> = (0..n).map(|i| format!("\"k{i}\":{i}")).collect();
+        format!("{{{}}}", members.join(","))
+    }
+
+    /// An object of 30,000 distinct keys is loaded comparing keys only while
+    /// it is small: linear in its members, never one search a key, which made
+    /// a peer's message near the size cap cost the node seconds to load.
+    #[test]
+    fn a_wide_object_loads_in_time_linear_in_its_keys() {
+        let text = wide(30_000);
+        COMPARED.with(|n| n.set(0));
+        LOOKED_UP.with(|n| n.set(0));
+        let Json::Object(members) = loads(text.as_bytes(), limits::MAX_PAYLOAD_DEPTH).unwrap()
+        else {
+            panic!("an object");
+        };
+        let compared = COMPARED.with(std::cell::Cell::get);
+        assert_eq!(members.len(), 30_000);
+        assert_eq!(
+            members[29_999],
+            ("k29999".to_owned(), Json::Number(29_999.into()))
+        );
+        assert!(compared <= 16 * 17 / 2, "{compared} keys compared");
+        let looked_up = LOOKED_UP.with(std::cell::Cell::get);
+        assert!(
+            looked_up >= 30_000 - 17,
+            "{looked_up} keys looked up: a search?"
+        );
+    }
+
+    /// Past the index's start, a repeated key still keeps its first place
+    /// and its last value, whether it was first seen before the index was
+    /// built or after.
+    #[test]
+    fn a_repeated_key_in_a_wide_object_keeps_its_first_place_and_last_value() {
+        let mut members: Vec<String> = (0..40).map(|i| format!("\"k{i}\":{i}")).collect();
+        members.push(r#""k3":"early""#.into());
+        members.push(r#""k30":"late""#.into());
+        let text = format!("{{{}}}", members.join(","));
+        let Json::Object(got) = loads(text.as_bytes(), limits::MAX_PAYLOAD_DEPTH).unwrap() else {
+            panic!("an object");
+        };
+        assert_eq!(got.len(), 40);
+        assert_eq!(got[3], ("k3".to_owned(), Json::from("early")));
+        assert_eq!(got[30], ("k30".to_owned(), Json::from("late")));
     }
 
     #[test]

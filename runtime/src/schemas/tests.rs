@@ -559,3 +559,35 @@ fn a_key_repeated_in_a_hand_built_body_is_laid_out_once() {
         r#"{"name": "B", "version": "1"}"#
     );
 }
+
+/// A received body whose data part holds 30,000 keys is laid out in its
+/// order through the key index, comparing keys only while an object is
+/// small: the layout is linear in the members, as loading it is. A search
+/// over the laid-out keys, as there was, fails here.
+#[test]
+fn a_wide_data_part_is_laid_out_in_time_linear_in_its_keys() {
+    let members: Vec<String> = (0..30_000).map(|i| format!("\"k{i}\":{i}")).collect();
+    let text = format!(r#"{{"parts": [{{"data": {{{}}}}}]}}"#, members.join(","));
+    let body = crate::pyjson::loads(text.as_bytes(), crate::limits::MAX_PAYLOAD_DEPTH).unwrap();
+    crate::pyjson::COMPARED.with(|n| n.set(0));
+    crate::pyjson::LOOKED_UP.with(|n| n.set(0));
+    let out = normalize_ordered("a2a.message", &body).unwrap();
+    let compared = crate::pyjson::COMPARED.with(std::cell::Cell::get);
+    // Each key is looked up in the index as it is laid out, and again for
+    // what the received body lacks: a plain search over the laid-out keys
+    // (quadratic) looks none up.
+    let looked_up = crate::pyjson::LOOKED_UP.with(std::cell::Cell::get);
+    assert!(
+        looked_up >= 2 * (30_000 - 17),
+        "{looked_up} keys looked up: a search?"
+    );
+    let Some(Json::Array(parts)) = out.get("parts") else {
+        panic!("parts: {out:?}")
+    };
+    let Some(Json::Object(kept)) = parts[0].get("data") else {
+        panic!("a data object")
+    };
+    assert_eq!(kept.len(), 30_000);
+    assert_eq!(kept[0].0, "k0");
+    assert!(compared <= 2 * 16 * 17, "{compared} keys compared");
+}

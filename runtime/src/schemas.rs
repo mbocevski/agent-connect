@@ -34,7 +34,7 @@
 use serde_json::{Map, Value};
 
 use crate::limits::canonical_len;
-use crate::pyjson::Json;
+use crate::pyjson::{Json, KeyIndex};
 
 /// The kinds whose bodies carry A2A parts.
 pub const CONTENT_KINDS: [&str; 3] = ["a2a.message", "a2a.task_status", "a2a.task_artifact"];
@@ -645,16 +645,18 @@ fn received_order(received: Option<&Json>, normalized: &Value) -> Json {
             // (a repeated key keeps its first place and last value, as a
             // Python dict); a hand-built one may repeat a key, which is
             // laid out once, in its first place.
+            let mut keys = KeyIndex::new();
             for (key, item) in members {
                 if let Some(value) = map.get(key)
-                    && !out.iter().any(|(k, _)| k == key)
+                    && keys.find(&out, key).is_none()
                 {
                     out.push((key.clone(), received_order(Some(item), value)));
+                    keys.pushed(&out);
                 }
             }
             let mut rest: Vec<(&String, &Value)> = map
                 .iter()
-                .filter(|(key, _)| !out.iter().any(|(k, _)| k == *key))
+                .filter(|(key, _)| keys.find(&out, key).is_none())
                 .collect();
             rest.sort_by(|a, b| a.0.cmp(b.0));
             for (key, value) in rest {
