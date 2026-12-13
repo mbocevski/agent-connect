@@ -68,6 +68,14 @@ mod group_timer;
 mod groups;
 mod inbound;
 mod introductions;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the groups' build hook calls it for an add intent"
+    )
+)]
+mod joins;
 mod listing;
 mod route;
 mod safety;
@@ -241,6 +249,15 @@ pub struct Node<T: Transport, M: Timer> {
     keys: Arc<dyn KeyStore>,
     /// Signed REST calls to the relay (`Engine.rest`).
     rest: Arc<RelayRest<T, M>>,
+    /// The relay's host name (`relay_host`), as an invite names it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the groups' build hook calls it for an add intent"
+        )
+    )]
+    relay_host: String,
     instance: Arc<Instance>,
     databases: Mutex<Option<Arc<Databases>>>,
     link: Arc<RelayLink<T, M>>,
@@ -433,6 +450,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             identity: Arc::new(identity),
             keys,
             rest: Arc::new(rest),
+            relay_host: config.relay_host.clone(),
             instance,
             databases: Mutex::new(Some(databases)),
             link: Arc::new(link),
@@ -472,6 +490,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     #[must_use]
     pub fn rest(&self) -> &RelayRest<T, M> {
         &self.rest
+    }
+
+    /// The relay's host name, as an invite names it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the groups' build hook calls it for an add intent"
+        )
+    )]
+    pub(crate) fn relay_host(&self) -> &str {
+        &self.relay_host
     }
 
     /// The REST client, for a worker that outlives a call to the node.

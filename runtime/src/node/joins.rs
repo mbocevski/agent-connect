@@ -1,0 +1,764 @@
+//! The Add of an approved join on the node (the `add` arm of the Python
+//! runtime's `Engine._build`): [`build_join_add`] runs
+//! [`crate::joins::add::build_add`] over the node's keystore, its core and
+//! a transaction of its own.
+//!
+//! The transaction commits on every answer but a passing failure: a
+//! refusal's bookkeeping (an approval handed back to the human once its
+//! rule no longer approves it, its queued intent failed) stays, as the
+//! Python's savepoint keeps it, and a store or keystore failure rolls the
+//! whole of it back for the commit worker to try again. What isn't on the
+//! node yet is a seam that fails, and so rolls back, naming its port:
+//! withdrawing a join whose rule connection's lifetime passed (the rule
+//! connections). The room left in a group ([`room`]) is the node's.
+//!
+//! The invite's secret is read from the keystore into zeroized buffers and
+//! handed to the core; it is never logged, and no error carries it.
+
+use std::cell::Cell;
+
+use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::group::VerifiedJoinRequest;
+use agentconnect_core::invite::{Invite, InviteSecret};
+use agentconnect_core::{Error as CoreError, JoinRequest};
+use zeroize::Zeroizing;
+
+use super::Node;
+use super::inbound::storage;
+use super::introductions::IntroHost;
+use super::tx::InTx;
+use crate::approvals::ApproveHost;
+use crate::commit::Built;
+use crate::groups::GroupError;
+use crate::joins::add::{AddError, AddHost, build_add};
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::store::invites::{self, InviteRow};
+use crate::trust::Introduced;
+
+/// The rule connections' port: withdrawing a join whose lifetime passed.
+const CONNECTIONS: &str = "rule connections";
+/// A group's size (SPEC §8.3, `MAX_INSTANCES`): what a policy without
+/// `max_members` allows.
+const MAX_INSTANCES: i64 = 50;
+
+/// How many more instances `group_id` admits (`GroupService.room`), or
+/// `None` for a group that isn't active: its policy's `max_members` (a
+/// restricted tier's group never more than its profile's, ADR-007 Decision
+/// 6), less the members staying (a pending leave counts as gone) and the
+/// Adds under way (an approved join not yet among the members counts as
+/// in).
+///
+/// # Errors
+///
+/// The store's, the core's, or a policy whose `max_members` isn't a number.
+pub(super) fn room<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    tx: &dyn Tx,
+    group_id: &str,
+) -> Result<Option<i64>, GroupError> {
+    let active = crate::store::groups::get(tx, group_id)?.is_some_and(|g| g.status == "active");
+    if !active {
+        return Ok(None);
+    }
+    let core = |e: CoreError| GroupError::Failed(format!("core: {:?}", e.kind()));
+    let gid = b64_decode(group_id, "group_id").map_err(core)?;
+    let databases = node
+        .databases()
+        .ok_or_else(|| GroupError::Failed("stopped".into()))?;
+    let (members, leaving, policy) = {
+        let client = super::lock(databases.client());
+        let group = client
+            .load_group(&gid)
+            .map_err(core)?
+            .ok_or_else(|| core(CoreError::Malformed("unknown group id")))?;
+        let policy = group.policy().and_then(|p| p.to_json()).map_err(core)?;
+        (
+            group.members().map_err(core)?,
+            group.pending_leaves().map_err(core)?.len(),
+            policy,
+        )
+    };
+    let policy: serde_json::Value =
+        serde_json::from_slice(&policy).map_err(|_| GroupError::Corrupt("policy".into()))?;
+    let mut limit = match policy.get("max_members") {
+        None => MAX_INSTANCES,
+        Some(n) => n
+            .as_i64()
+            .ok_or_else(|| GroupError::Corrupt("policy.max_members".into()))?,
+    };
+    let profile = super::tier::tier_profile(tx, group_id)?;
+    if let Some(&tier) = profile.as_ref().and_then(|p| p.get("max_members")) {
+        limit = limit.min(tier);
+    }
+    let staying = i64::try_from(members.len().saturating_sub(leaving)).unwrap_or(i64::MAX);
+    // An Add that merged already counts in the members until its Welcome
+    // went out and its approval is done: count it once.
+    let adding = invites::adding_to(tx, group_id)?
+        .iter()
+        .filter(|mb| !members.iter().any(|m| &m.mailbox_id == *mb))
+        .count();
+    Ok(Some(
+        limit - staying - i64::try_from(adding).unwrap_or(i64::MAX),
+    ))
+}
+
+/// Build the Add of `request_id`'s approved join in `group_id`, in a
+/// transaction of its own that commits unless the Add failed in a way that
+/// may pass ([`AddError::Failed`], or a seam: then it rolls back).
+///
+/// # Errors
+///
+/// [`AddError`]: the refusals and the core's, with their bookkeeping
+/// committed; a passing failure, rolled back.
+pub(super) fn build_join_add<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    group_id: &str,
+    request_id: &str,
+) -> Result<Built, AddError> {
+    // The failure that rolled it back, as it is: the transaction's own
+    // reports a code only.
+    let rolled_back = Cell::new(None);
+    let done = node.transact(None, |t| {
+        let host = JoinAddHost::new(t);
+        let built = build_add(&host, &mut **t.lend(), group_id, request_id);
+        let why = match (host.seam(), built) {
+            (Some(port), _) => format!("not_ported: {port}"),
+            (None, Err(AddError::Failed(why))) => why,
+            (None, other) => return Ok(other),
+        };
+        rolled_back.set(Some(why));
+        Err(storage("rolled back"))
+    });
+    done.unwrap_or_else(|failure| {
+        Err(AddError::Failed(
+            rolled_back.take().unwrap_or(failure.reason),
+        ))
+    })
+}
+
+/// The Add's host over a node transaction.
+struct JoinAddHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    seam: Cell<Option<&'static str>>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> JoinAddHost<'b, 'a, T, M> {
+    fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self {
+            t,
+            seam: Cell::new(None),
+        }
+    }
+
+    /// The port a seam hit, if one did: the first one.
+    fn seam(&self) -> Option<&'static str> {
+        self.seam.get()
+    }
+
+    fn hit(&self, port: &'static str) -> String {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+        format!("not_ported: {port}")
+    }
+
+    /// `f` over the core's client, under its lock.
+    fn with_client<R>(
+        &self,
+        f: impl FnOnce(
+            &agentconnect_core::Client<agentconnect_core::provider::SqliteStore>,
+        ) -> Result<R, CoreError>,
+    ) -> Result<R, CoreError> {
+        let databases = self
+            .t
+            .node
+            .databases()
+            .ok_or(CoreError::Internal("stopped"))?;
+        let client = super::lock(databases.client());
+        f(&client)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_, '_, T, M> {
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    /// The standing rules count only once the start-up isolation check
+    /// found the separate-OS-user mode.
+    fn rules_active(&self) -> bool {
+        self.t.node.isolation().rules_active
+    }
+
+    fn room(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, GroupError> {
+        room(self.t.node, tx, group_id)
+    }
+
+    fn used_by(
+        &self,
+        tx: &dyn Tx,
+        intro_id: Option<&str>,
+    ) -> Result<Vec<Introduced>, StorageError> {
+        crate::introductions::used_by(&IntroHost::new(self.t), tx, intro_id)
+    }
+
+    fn withdraw_join(&self, _: &mut dyn Tx, _: &str, _: &str, _: &str) -> Result<(), StorageError> {
+        Err(StorageError::Backend(self.hit(CONNECTIONS)))
+    }
+
+    fn wake_outbox(&self) {
+        self.t.wake_delivery();
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> AddHost for JoinAddHost<'_, '_, T, M> {
+    type Request = VerifiedJoinRequest;
+
+    /// The invite with its secret from the keystore (`_invite_object`):
+    /// `None` when the keystore holds none. A keystore that fails is a
+    /// passing failure; a stored invite id or secret that isn't one, or an
+    /// expiry before 1970, is a row the Add can't be built on.
+    fn invite_object(&self, invite: &InviteRow) -> Result<Option<Invite>, GroupError> {
+        let name = format!("invite/{}", invite.invite_id);
+        let Some(secret) = self
+            .t
+            .node
+            .keys()
+            .get(&name)
+            .map_err(|_| GroupError::Failed("keystore".into()))?
+        else {
+            return Ok(None);
+        };
+        let corrupt = |what: &str| GroupError::Corrupt(format!("invites.{what}"));
+        let id: [u8; 16] = b64_decode(&invite.invite_id, "invite_id")
+            .ok()
+            .and_then(|id| id.try_into().ok())
+            .ok_or_else(|| corrupt("invite_id"))?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        if secret.len() != key.len() {
+            return Err(GroupError::Corrupt("keystore.invite".into()));
+        }
+        key.copy_from_slice(&secret);
+        let expires_at = u64::try_from(invite.expires_at).map_err(|_| corrupt("expires_at"))?;
+        Ok(Some(Invite::from_parts(
+            self.t.node.relay_host().to_owned(),
+            InviteSecret::from_parts(id, &key),
+            expires_at,
+        )))
+    }
+
+    fn verify(
+        &self,
+        raw: &[u8],
+        invite: &Invite,
+        mailbox: &str,
+    ) -> Result<VerifiedJoinRequest, CoreError> {
+        let request = JoinRequest::from_json(raw)?;
+        self.with_client(|client| client.verify_join_request(&request, invite, mailbox))
+    }
+
+    /// The Add and its Welcome; the floor switches to the joiner, as the
+    /// Python's `add_member` does by default.
+    fn add_member(
+        &self,
+        group_id: &str,
+        request: &VerifiedJoinRequest,
+        invite: &Invite,
+    ) -> Result<Built, CoreError> {
+        let gid = b64_decode(group_id, "group_id")?;
+        self.with_client(|client| {
+            let mut group = client
+                .load_group(&gid)?
+                .ok_or(CoreError::Malformed("unknown group id"))?;
+            group
+                .add_member(client, request, invite, true)
+                .map(Built::from)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use crate::commit::NotBuilt;
+    use agentconnect_core::clock::FakeClock;
+    use agentconnect_core::encoding::b64;
+    use agentconnect_core::provider::MemoryStore;
+    use agentconnect_core::{Client, Identity, Rng};
+
+    use super::*;
+    use crate::envelope::inbox_sender;
+    use crate::node::test_support::node_on_keys;
+    use crate::platform::{KeyStore, KeyStoreError, MemoryKeyStore, TokioTimer};
+    use crate::store::{inbox, invites, trust};
+
+    type Native = Node<crate::platform::NativeTransport, TokioTimer>;
+
+    const START: Duration = Duration::from_hours(482_136);
+
+    /// A keystore whose reads fail while `failing` is set, as a locked
+    /// one's do.
+    #[derive(Default)]
+    struct Locked {
+        keys: MemoryKeyStore,
+        failing: AtomicBool,
+    }
+
+    impl KeyStore for Locked {
+        fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(KeyStoreError::Backend("locked".into()));
+            }
+            self.keys.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+            self.keys.put(name, secret)
+        }
+        fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+            self.keys.put_new(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+            self.keys.delete(name)
+        }
+    }
+
+    /// The node over the fixture's data directory, on `keys`, its group,
+    /// and a joiner's core client on the same clock.
+    struct World {
+        _dir: tempfile::TempDir,
+        node: Native,
+        group: String,
+        keys: Arc<Locked>,
+        joiner: Client<MemoryStore>,
+    }
+
+    fn world(label: &str) -> World {
+        let clock = Arc::new(FakeClock::new(START));
+        let keys = Arc::new(Locked::default());
+        let (dir, node, group) = node_on_keys(
+            Arc::clone(&clock),
+            Arc::new(TokioTimer),
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+        );
+        let rng = Rng::for_test(&format!("node-join-add/{label}"));
+        let id = Identity::generate(&rng).unwrap();
+        let instance = id.create_instance(&rng, clock.as_ref()).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test(&format!("node-join-add/{label}/client")),
+            instance,
+            clock,
+        )
+        .unwrap();
+        World {
+            _dir: dir,
+            node,
+            group,
+            keys,
+            joiner,
+        }
+    }
+
+    /// An invite of the group, its secret in the keystore unless not
+    /// `kept`, and the joiner's request on it, approved (`approving`) as
+    /// `request_id`; the request's inbox row from its mailbox unless not
+    /// `received`.
+    fn approved(w: &World, request_id: &str, kept: bool, received: bool) {
+        let secret =
+            InviteSecret::generate(&Rng::for_test(&format!("invite/{request_id}"))).unwrap();
+        let invite_id = secret.id_b64();
+        let request = w.joiner.create_join_request(&secret, "Jo").unwrap();
+        let mailbox = request.mailbox_id.clone();
+        if kept {
+            w.keys
+                .put(&format!("invite/{invite_id}"), secret.secret())
+                .unwrap();
+        }
+        let now = w.node.now_secs();
+        let group = w.group.clone();
+        w.node
+            .tx(|tx| {
+                invites::add_invite(
+                    tx,
+                    &invites::NewInvite {
+                        invite_id: &invite_id,
+                        group_id: &group,
+                        expires_at: now + 3600,
+                        max_uses: 1,
+                        status: "open",
+                        replica: false,
+                        instance: None,
+                        pinned_only: false,
+                        no_fallback: false,
+                        or_introduced: false,
+                    },
+                    now,
+                )?;
+                invites::add_approval(
+                    tx,
+                    &invites::NewApproval {
+                        request_id,
+                        invite_id: &invite_id,
+                        group_id: &group,
+                        request: &b64(&request.to_json().unwrap()),
+                        identity: "ac:v0:jo",
+                        display_name: "Jo",
+                        mailbox_id: &mailbox,
+                        received_at: now,
+                        kp_ref: Some("kp1"),
+                        instance_id: None,
+                    },
+                )?;
+                invites::set_approval_status(tx, request_id, "approving")?;
+                if received {
+                    let env = serde_json::json!({"kind": "join_request", "sender": mailbox});
+                    inbox::record(
+                        tx,
+                        &inbox_sender(&env),
+                        request_id,
+                        None,
+                        "done",
+                        now,
+                        None,
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn status(w: &World, request_id: &str) -> String {
+        w.node
+            .tx(|tx| invites::approval(tx, request_id))
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// An approved join's Add is the core's, with the joiner's Welcome, and
+    /// its approval stays `approving` until the Add merges.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_approved_join_is_added_with_its_welcome() {
+        let w = world("added");
+        approved(&w, "r1", true, true);
+        let built = build_join_add(&w.node, &w.group, "r1").unwrap();
+        assert!(built.welcome.is_some(), "the joiner's Welcome");
+        let mailbox = w.joiner.instance().mailbox_id();
+        assert_eq!(
+            crate::pyjson::dumps(&built.routing),
+            format!(r#"{{"add": ["{mailbox}"], "remove": []}}"#)
+        );
+        assert_eq!(status(&w, "r1"), "approving");
+        w.node.stop().await;
+    }
+
+    /// A refusal's bookkeeping is kept: a request that didn't come from the
+    /// mailbox it names expires, and stays expired.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_add_keeps_what_its_refusal_wrote() {
+        let w = world("expired");
+        approved(&w, "r1", true, false);
+        let refused = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(
+            matches!(&refused, AddError::Refused(e) if e.code == "expired"),
+            "{refused:?}"
+        );
+        assert_eq!(status(&w, "r1"), "expired", "committed");
+        // Without its secret the approval is gone, as is one never made.
+        approved(&w, "r2", false, true);
+        let gone = build_join_add(&w.node, &w.group, "r2").unwrap_err();
+        assert!(
+            matches!(&gone, AddError::Refused(e) if e.code == "gone"),
+            "{gone:?}"
+        );
+        let none = build_join_add(&w.node, &w.group, "r3").unwrap_err();
+        assert!(
+            matches!(&none, AddError::Refused(e) if e.code == "gone"),
+            "{none:?}"
+        );
+        // A secret deleted since the request was approved: gone too.
+        approved(&w, "r4", true, true);
+        let invite_id = w
+            .node
+            .tx(|tx| invites::approval(tx, "r4"))
+            .unwrap()
+            .unwrap()
+            .invite_id;
+        assert!(w.keys.delete(&format!("invite/{invite_id}")).unwrap());
+        let deleted = build_join_add(&w.node, &w.group, "r4").unwrap_err();
+        assert!(
+            matches!(&deleted, AddError::Refused(e) if e.code == "gone"),
+            "{deleted:?}"
+        );
+        w.node.stop().await;
+    }
+
+    /// A keystore that can't be read is a failure that may pass: the whole
+    /// of it rolls back and the commit worker tries again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_locked_keystore_rolls_the_add_back() {
+        let w = world("locked");
+        approved(&w, "r1", true, true);
+        w.keys.failing.store(true, Ordering::SeqCst);
+        let failed = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(
+            matches!(&failed, AddError::Failed(why) if why == "keystore"),
+            "{failed:?}"
+        );
+        assert_eq!(failed.not_built(), None);
+        assert_eq!(status(&w, "r1"), "approving");
+        w.keys.failing.store(false, Ordering::SeqCst);
+        assert!(
+            build_join_add(&w.node, &w.group, "r1").is_ok(),
+            "the next try"
+        );
+        w.node.stop().await;
+    }
+
+    /// A stored secret or invite row the Add can't be built on fails it
+    /// alone; one of a group the core doesn't hold is the core's refusal.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_corrupt_secret_or_row_fails_the_add_alone() {
+        let w = world("corrupt");
+        approved(&w, "r1", true, true);
+        let invite_id = w
+            .node
+            .tx(|tx| invites::approval(tx, "r1"))
+            .unwrap()
+            .unwrap()
+            .invite_id;
+        w.keys
+            .put(&format!("invite/{invite_id}"), b"short")
+            .unwrap();
+        let corrupt = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(
+            matches!(&corrupt, AddError::Corrupt(w) if w == "keystore.invite"),
+            "{corrupt:?}"
+        );
+        assert_eq!(corrupt.not_built(), Some(NotBuilt::Other));
+
+        let row = |invite_id: &str, expires_at: i64| InviteRow {
+            invite_id: invite_id.into(),
+            group_id: w.group.clone(),
+            expires_at,
+            max_uses: 1,
+            status: "open".into(),
+            replica: false,
+            instance: None,
+            pinned_only: false,
+            no_fallback: false,
+            or_introduced: false,
+        };
+        w.keys.put("invite/not base64!", &[1; 32]).unwrap();
+        w.keys
+            .put(&format!("invite/{}", b64(&[7; 16])), &[1; 32])
+            .unwrap();
+        w.node
+            .transact(None, |t| {
+                let h = JoinAddHost::new(t);
+                let bad_id = h.invite_object(&row("not base64!", 0)).unwrap_err();
+                assert_eq!(bad_id, GroupError::Corrupt("invites.invite_id".into()));
+                let before_1970 = h.invite_object(&row(&b64(&[7; 16]), -1)).unwrap_err();
+                assert_eq!(
+                    before_1970,
+                    GroupError::Corrupt("invites.expires_at".into())
+                );
+                Ok(())
+            })
+            .unwrap();
+        // The core holds no such group.
+        approved(&w, "r2", true, true);
+        let unknown = b64(&[9; 32]);
+        let refused = build_join_add(&w.node, &unknown, "r2").unwrap_err();
+        assert!(matches!(&refused, AddError::Core(_)), "{refused:?}");
+        w.node.stop().await;
+    }
+
+    /// A join whose rule connection's lifetime passed is withdrawn by the
+    /// rule connections, not on the node yet: the seam rolls it back and
+    /// names its port. The approvals' room is theirs too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_isnt_on_the_node_rolls_back_naming_its_port() {
+        let w = world("seams");
+        approved(&w, "r1", true, true);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        w.node
+            .tx(|tx| {
+                trust::add_auto(
+                    tx,
+                    &trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: "ac:v0:jo".into(),
+                        rule: "friends".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "r1".into(),
+                        rule_hash: "h".into(),
+                        approved_at: now - 10,
+                        expires_at: Some(now - 1),
+                        ..trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let waits = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(
+            matches!(&waits, AddError::Failed(why) if why == "not_ported: rule connections"),
+            "{waits:?}"
+        );
+        assert_eq!(status(&w, "r1"), "approving", "rolled back");
+        w.node.stop().await;
+    }
+
+    /// The room left in a group: its policy's `max_members` less its one
+    /// member, less an Add under way; a restricted tier's group has room for
+    /// its stranger only (its profile's two, ADR-007 Decision 6); a group
+    /// that isn't active has none to say.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_groups_room_follows_its_policy_and_a_tier_group_has_room_for_one() {
+        let w = world("room");
+        let group = w.group.clone();
+        let room = |w: &World| {
+            w.node
+                .transact(None, |t| {
+                    let h = JoinAddHost::new(t);
+                    let room = h.room(&**t.lend(), &group).unwrap();
+                    assert_eq!(h.seam(), None, "the node's own");
+                    Ok(room)
+                })
+                .unwrap()
+        };
+        let max = {
+            let databases = w.node.databases().unwrap();
+            let client = crate::node::lock(databases.client());
+            let gid = b64_decode(&group, "group_id").unwrap();
+            let g = client.load_group(&gid).unwrap().unwrap();
+            assert_eq!(g.members().unwrap().len(), 1, "the fixture's group of one");
+            let policy: serde_json::Value =
+                serde_json::from_slice(&g.policy().unwrap().to_json().unwrap()).unwrap();
+            policy
+                .get("max_members")
+                .map_or(MAX_INSTANCES, |n| n.as_i64().unwrap())
+        };
+        assert_eq!(room(&w), Some(max - 1));
+        // An approved join whose Add is under way counts as in.
+        approved(&w, "r1", true, true);
+        assert_eq!(room(&w), Some(max - 2));
+        let reset = |sql: &str| {
+            let g = group.clone();
+            w.node
+                .tx(|tx| {
+                    tx.execute(sql, &[crate::platform::SqlValue::Text(g)])
+                        .map(drop)
+                })
+                .unwrap();
+        };
+        reset("UPDATE approvals SET status = 'done' WHERE group_id = ?");
+        assert_eq!(room(&w), Some(max - 1));
+        // A restricted tier's group: two at most, one of them this instance.
+        reset("UPDATE groups SET tier = 1 WHERE group_id = ?");
+        assert_eq!(room(&w), Some(1));
+        reset("UPDATE groups SET status = 'left' WHERE group_id = ?");
+        assert_eq!(room(&w), None);
+        // An active group the store holds and the core doesn't: the core's
+        // refusal, by its kind.
+        let unknown = b64(&[9; 16]);
+        let (from, to) = (group.clone(), unknown.clone());
+        w.node
+            .tx(|tx| {
+                let t = |s: &str| crate::platform::SqlValue::Text(s.to_owned());
+                tx.execute(
+                    "CREATE TEMP TABLE copied AS SELECT * FROM groups WHERE group_id = ?",
+                    &[t(&from)],
+                )?;
+                tx.execute(
+                    "UPDATE copied SET group_id = ?, status = 'active'",
+                    &[t(&to)],
+                )?;
+                tx.execute("INSERT INTO groups SELECT * FROM copied", &[])?;
+                tx.execute("DROP TABLE copied", &[]).map(drop)
+            })
+            .unwrap();
+        let refused = w
+            .node
+            .transact(
+                None,
+                |t| Ok(JoinAddHost::new(t).room(&**t.lend(), &unknown)),
+            )
+            .unwrap();
+        assert_eq!(refused, Err(GroupError::Failed("core: Malformed".into())));
+        w.node.stop().await;
+    }
+
+    /// A row the approvals queued wakes the delivery workers once the
+    /// transaction commits (`_outbox_wake`), never on a rollback.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_row_wakes_delivery_once_it_commits() {
+        let w = world("wake");
+        let before = w.node.delivery_wakes();
+        let rolled = w.node.transact(None, |t| {
+            JoinAddHost::new(t).wake_outbox();
+            Err::<(), _>(storage("rolled back"))
+        });
+        assert!(rolled.is_err());
+        assert_eq!(w.node.delivery_wakes(), before, "rolled back: none");
+        w.node
+            .transact(None, |t| {
+                JoinAddHost::new(t).wake_outbox();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(w.node.delivery_wakes(), before + 1, "committed");
+        w.node.stop().await;
+    }
+
+    /// A rule that no longer approves a join hands it back to the human,
+    /// and that is kept: the approval `pending` again, the connection
+    /// ended. Until the start-up isolation check finds the separate-OS-user
+    /// mode, the standing rules approve nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_withdrawn_rule_hands_the_join_back_and_that_is_kept() {
+        let w = world("withdrawn");
+        approved(&w, "r1", true, true);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        w.node
+            .tx(|tx| {
+                trust::add_auto(
+                    tx,
+                    &trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: "ac:v0:jo".into(),
+                        rule: "friends".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "r1".into(),
+                        rule_hash: "h".into(),
+                        approved_at: now - 10,
+                        ..trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let withdrawn = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(
+            matches!(&withdrawn, AddError::Refused(e) if e.code == "rule_withdrawn"),
+            "{withdrawn:?}"
+        );
+        assert_eq!(status(&w, "r1"), "pending", "handed back, and kept");
+        let ended = w
+            .node
+            .tx(|tx| trust::autos(tx, &group))
+            .unwrap()
+            .remove("ac:v0:jo")
+            .unwrap()
+            .ended_at;
+        assert_eq!(ended, Some(now));
+        w.node.stop().await;
+    }
+}
