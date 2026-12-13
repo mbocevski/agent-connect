@@ -184,6 +184,9 @@ pub struct Node<T: Transport, M: Timer> {
     introductions: Mutex<crate::introductions::Introductions>,
     tokens: Tokens,
     isolation: std::sync::OnceLock<api::Isolation>,
+    /// Whether the rules that count for nothing here were told this start
+    /// (`rules_inert_told`).
+    rules_inert_told: std::sync::atomic::AtomicBool,
     /// The SAS runs, in memory (`SasService`'s): one for the routes and the
     /// inbound path alike ([`Node::sas_runs`]).
     sas: Mutex<crate::sas::run::Runs>,
@@ -361,6 +364,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             tokens,
             isolation: std::sync::OnceLock::new(),
+            rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
             sas_wake: tokio::sync::Notify::new(),
@@ -474,6 +478,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let node = Arc::clone(&node);
             Box::pin(async move { node.sas_worker().await })
         });
+        // SPEC 11.8's notices for the human: rules that count for nothing
+        // here (`announce_inert`), read from the isolation the host set
+        // before this start (`Node::set_isolation`).
+        self.announce_inert();
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
     }
