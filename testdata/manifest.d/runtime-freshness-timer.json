@@ -1,0 +1,11 @@
+{
+  "description": "Epoch freshness's timer and hooks (SPEC 9.5, ADR-009) in the Python FreshnessService (agentconnect.runtime.freshness: step, _step_group, _settle_anchored, _beacon, entered_epoch, after_commit, seal) over a scripted engine: seeded worlds (groups with and without freshness, their members, this instance, the clock, each group's stored state) and steps on each, with the answer and what each step wrote, told, sent, drew (the timer's random draws, with their values) and woke, in order. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/freshness_timer.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/freshness_timer_vectors.rs).",
+  "generated_by": [
+    "scripts/gen_runtime_vectors.py",
+    "scripts/runtime_vector_sections"
+  ],
+  "suites": [
+    "rust",
+    "python"
+  ]
+}
