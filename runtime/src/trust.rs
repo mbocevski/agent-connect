@@ -1173,4 +1173,34 @@ mod tests {
         let lax = serde_json::json!({"from": ["ac:v0:introducer"], "require_verified": false});
         assert_eq!(introduced(&lax, &request(false)), Anchor::Holds);
     }
+
+    /// An agent's introduction holds only when the rule's fields say
+    /// `accept_agent`: missing, or not a bool, it is refused.
+    #[test]
+    fn an_introductions_rule_without_accept_agent_refuses_an_agents_introduction() {
+        let request = Request {
+            via: "knock".into(),
+            identity: "ac:v0:introduced".into(),
+            introductions: vec![Introduced {
+                intro_id: "i1".into(),
+                introducer: "ac:v0:introducer".into(),
+                origin: "agent".into(),
+                verified: true,
+                eligible: true,
+            }],
+            ..Request::default()
+        };
+        for fields in [
+            serde_json::json!({"from": ["ac:v0:introducer"]}),
+            serde_json::json!({"from": ["ac:v0:introducer"], "accept_agent": "yes"}),
+        ] {
+            assert_eq!(
+                introduced(&fields, &request),
+                Anchor::NotCovered,
+                "{fields}"
+            );
+        }
+        let open = serde_json::json!({"from": ["ac:v0:introducer"], "accept_agent": true});
+        assert_eq!(introduced(&open, &request), Anchor::Holds);
+    }
 }
