@@ -180,22 +180,51 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
     }
 
 
+STALE_NOTES = [
+    "pinned by the knocker port (not merged yet): flip it when it merges",
+    "the knocker's vectors pin it once they're merged",
+    "pinned once the port isn't merged any more",
+    "the unmerged knocker port pins it",
+    "flip to covered when it lands",
+    "covered once it has landed",
+    "it hasn't landed yet",
+    "landing with the knocker port",
+    "pinned, but not on main",
+    "Pinned once it\u2019s MERGED",
+    "not\u00a0merged\tyet",
+    "not   on\n main",
+]
+
+FINE_NOTES = [
+    "pending deliveries are kept",
+    "a pending approval must not be counted",
+    "not yet told: the human must hear it once",
+    "a rule yet to decide leaves the knock waiting",
+    "an island of groups keeps its members",
+    "the mainline order is kept",
+]
+
+
 def test_a_note_about_when_a_port_merges_is_a_problem(tmp_path: Path) -> None:
-    """A note says what a test must show, never that a port isn't merged
-    yet: that goes stale the day it merges, so the port's own issue tracks
-    it."""
+    """A note says what a test must show, never whether a port is merged or
+    has landed: that goes stale the day it does, and nothing then tells the
+    reader, so the port's own issue holds the reminder. Words of the map's
+    own domain ("pending", "not yet") stay allowed."""
     _tree(tmp_path)
     rust, harness = cm.rust_tests(tmp_path), cm.harness_tests(tmp_path)
     entries = {
-        "test_k.py::test_gap": {
-            "status": "gap",
-            "note": "pinned by the knocker port (not merged yet): flip it when it merges",
-        },
-        "test_k.py::test_fine": {"status": "gap", "note": "a lapse must be told once"},
+        f"test_k.py::test_stale_{i}": {"status": "gap", "note": n}
+        for i, n in enumerate(STALE_NOTES)
     }
-    assert cm.problems(entries, dict.fromkeys(entries, ""), rust, harness, tmp_path) == [
-        "test_k.py::test_gap: the note says a port isn't merged; say what a test must "
-        "show and track the port in its issue",
+    entries |= {
+        f"test_k.py::test_fine_{i}": {"status": "gap", "note": n} for i, n in enumerate(FINE_NOTES)
+    }
+    found = cm.problems(entries, dict.fromkeys(entries, ""), rust, harness, tmp_path)
+    assert found == [
+        f"test_k.py::test_stale_{i}: the note says whether a port has merged, which goes "
+        "stale the day it does; say what a test must show, and keep the reminder in the "
+        "port's issue"
+        for i in range(len(STALE_NOTES))
     ]
 
 

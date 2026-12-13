@@ -248,6 +248,20 @@ def _case_names(value: object) -> set[str]:
     return names
 
 
+#: Whether a port has merged or landed, or is on main: true the day it is
+#: written and stale the day the port lands, with nothing then telling the
+#: reader. The domain's own words ("pending", "not yet") aren't in it.
+PORT_STATUS = re.compile(r"\bmerg|\bunmerged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b")
+
+
+def says_port_status(note: str) -> bool:
+    """Whether `note` says a port's merge status, read case-blind, with any
+    run of whitespace (a non-breaking space too) as one space and a curly
+    apostrophe as a straight one."""
+    text = " ".join(note.replace("\u2019", "'").lower().split())
+    return PORT_STATUS.search(text) is not None
+
+
 def problems(
     entries: dict[str, Entry],
     tests: dict[str, str],
@@ -266,12 +280,10 @@ def problems(
             out.append(f"{test}: covered by nothing")
         elif status in NOTED and not note.strip():
             out.append(f"{test}: {status} without a note")
-        if "not merged" in note:
-            # A port's merge goes stale in the note the day it lands: the
-            # port's own issue tracks it.
+        if says_port_status(note):
             out.append(
-                f"{test}: the note says a port isn't merged; say what a test must show "
-                "and track the port in its issue"
+                f"{test}: the note says whether a port has merged, which goes stale the day "
+                "it does; say what a test must show, and keep the reminder in the port's issue"
             )
         out += [
             f"{test}: {ref} isn't a Rust test, a harness scenario or a testdata case"
