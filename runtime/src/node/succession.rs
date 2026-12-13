@@ -509,6 +509,39 @@ mod tests {
         );
     }
 
+    /// An admin's genuine signed vote relayed by another member is that
+    /// member's message: the voter must be the sender MLS authenticated
+    /// (SPEC §7.3 check 2), never the sender the inner message names. It is
+    /// dropped, and nothing is kept or told.
+    #[tokio::test]
+    async fn an_admins_vote_relayed_by_another_member_is_dropped() {
+        let (_dir, node, group) = node();
+        let voter = Identity::generate(&Rng::for_test("node-succession-relayed")).unwrap();
+        let policy = with_admin(&node, &group, &voter.id());
+        let gid: [u8; 16] = b64_decode(&group, "group_id").unwrap().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote = SuccessionVote::sign(&voter, &policy, &gid, &voter.id(), now, 3600).unwrap();
+        let vote: Value = serde_json::from_slice(&vote.to_json()).unwrap();
+        // The inner message names the voter as its sender; MLS says PEER.
+        let inner = vote_of(&voter.id(), &json!({"vote": vote}));
+        let event = event_of(PEER, &inner);
+        receive::finish(&node, &env(&group, "v-relayed"), &event, true, "receive")
+            .await
+            .unwrap();
+        assert_eq!(audited(&node), [row(PEER, "drop", "succession:voter")]);
+        assert_eq!(
+            count(&node, "SELECT COUNT(*) FROM succession_votes"),
+            SqlValue::Integer(0)
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'succession_vote'"
+            ),
+            SqlValue::Integer(0)
+        );
+    }
+
     /// A seam wins over whatever the succession answered; without one, its
     /// answer stands, a store failure as the store's.
     #[test]
