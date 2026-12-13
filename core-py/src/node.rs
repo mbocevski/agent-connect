@@ -120,7 +120,9 @@ impl Node {
     /// Raises `DataDirLockedError` when another runtime holds the data
     /// directory, `SchemaTooNewError` for a database newer than this
     /// runtime, `ValueError` for a config or keys it can't use, and
-    /// `RuntimeError` otherwise.
+    /// `RuntimeError` otherwise. The node's errors say their kind only; a
+    /// config the node refuses says why as the Python's config does, which
+    /// may quote the host's own value (a relay URL, say).
     #[staticmethod]
     #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, holder="daemon"))]
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
@@ -193,6 +195,9 @@ impl Node {
         if *started {
             return Err(PyRuntimeError::new_err("a node starts once"));
         }
+        // Started from here, whatever follows: a start that fails part way
+        // may have spawned workers, and is never run a second time.
+        *started = true;
         node.set_isolation(Isolation {
             rules_active,
             serves_restricted,
@@ -205,7 +210,6 @@ impl Node {
             node.start_listings(&self.config, &spawn)
                 .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
         }
-        *started = true;
         Ok(())
     }
 
@@ -255,7 +259,9 @@ impl Drop for Node {
     /// interpreter exits.
     fn drop(&mut self) {
         if let Some(node) = lock(&self.node).take() {
-            rt().block_on(stopped(node));
+            // Without the GIL while it waits: the runtime's other tasks
+            // (another binding's awaitable) may need it to finish.
+            Python::attach(|py| py.detach(|| rt().block_on(stopped(node))));
         }
     }
 }
