@@ -24,8 +24,10 @@ pub const UNVERIFIED: &str = "unverified";
 /// beyond it are forgotten (`MAX_FAILED_TRACKED`).
 pub const MAX_FAILED_TRACKED: usize = 10_000;
 
-/// What a failed message is reported with (`_failure_labels`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a failed message is reported with (`_failure_labels`). Its
+/// `Debug` never shows the inner message, which is decrypted content: only
+/// how many members it has.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Labels {
     /// The sender's identity: the core's, else its mailbox
     /// (`mailbox:<mailbox>`), else `unknown`.
@@ -37,6 +39,21 @@ pub struct Labels {
     pub size: usize,
     /// Its inner message, if it has a sound one.
     pub inner: Option<Map<String, Value>>,
+}
+
+impl std::fmt::Debug for Labels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self
+            .inner
+            .as_ref()
+            .map(|inner| format!("{} members", inner.len()));
+        f.debug_struct("Labels")
+            .field("identity", &self.identity)
+            .field("kind", &self.kind)
+            .field("size", &self.size)
+            .field("inner", &inner)
+            .finish()
+    }
 }
 
 /// What a failed message is reported with: `env` the envelope, `event` the
@@ -127,13 +144,21 @@ struct Window {
 
 /// The report windows of the (group, sender) pairs that failed lately
 /// (`Engine._failed`), at most a cap of them: the oldest used are
-/// forgotten first.
-#[derive(Debug)]
+/// forgotten first. Its `Debug` names no group or sender, only how many.
 pub struct Reports {
     cap: usize,
     windows: HashMap<(String, String), Window>,
     order: BTreeMap<u64, (String, String)>,
     next: u64,
+}
+
+impl std::fmt::Debug for Reports {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reports")
+            .field("cap", &self.cap)
+            .field("tracked", &self.windows.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Reports {
@@ -216,6 +241,36 @@ impl Reports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neither the labels nor the report windows print what they hold in
+    /// full: the inner message is decrypted content (only whether there is
+    /// one, and how many members it has, are shown), and the windows' groups
+    /// and senders are named only by how many there are.
+    #[test]
+    fn debug_shows_no_body_group_or_sender() {
+        let inner = serde_json::json!({"v": 1, "kind": "a2a.message",
+            "body": {"text": "SECRET-BODY-TEXT"}});
+        let plaintext = agentconnect_core::encoding::b64(inner.to_string().as_bytes());
+        let event = serde_json::json!({"type": "application",
+            "sender": {"identity": "ac:v0:x"}, "plaintext": plaintext});
+        let env = serde_json::json!({"msg_id": "m", "sender": "mbox"});
+        let labelled = labels(&env, Some(&event));
+        assert!(labelled.inner.is_some());
+        let shown = format!("{labelled:?}");
+        assert!(!shown.contains("SECRET-BODY-TEXT"), "{shown}");
+        assert!(
+            shown.contains("a2a.message") && shown.contains("3 members"),
+            "{shown}"
+        );
+        let mut reports = Reports::with_cap(4);
+        reports.counted("fIdXQ_h9VnIUKzSKeIp6xw", "ac:v0:secret-member", 0, true);
+        let shown = format!("{reports:?}");
+        assert!(
+            !shown.contains("fIdXQ") && !shown.contains("secret-member"),
+            "{shown}"
+        );
+        assert!(shown.contains("tracked: 1"), "{shown}");
+    }
 
     /// The node's windows keep as many pairs as the Python runtime's, and a
     /// pair seen for the first time is reported at once.
