@@ -202,6 +202,23 @@ def test_every_url_key_is_redacted(
     assert secret not in str(refused.value), str(refused.value)
 
 
+def test_a_url_written_as_a_key_is_redacted(tmp_path: Path) -> None:
+    """An unknown key is quoted bare in its refusal; one written as a URL
+    with a password doesn't cross to Python."""
+    secret = "pw-" + "x" * 8
+    directory = {"host": "directory.example.org", f"https://agent:{secret}@dir.example.org": 1}
+    with pytest.raises(ValueError, match="unknown key") as refused:
+        ac.Node.open(
+            json.dumps({"directory": [directory]}),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    assert secret not in str(refused.value), str(refused.value)
+    assert "agent" not in str(refused.value), str(refused.value)
+
+
 @pytest.mark.parametrize(
     "url", ["http://directory.example.org/v0?token={secret}", "directory.example.org/{secret}"]
 )

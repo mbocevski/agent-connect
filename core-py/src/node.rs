@@ -81,7 +81,8 @@ fn open_error(e: &NodeError) -> PyErr {
 /// - every value of a URL key in the tables (`url`, or a key ending in
 ///   `_url`, at any depth);
 /// - every value of an environment variable ending in `_URL`;
-/// - any other string in either that holds `://`, `@`, `?` or `#`.
+/// - any other string in either that holds `://`, `@`, `?` or `#`, a
+///   table's key included (an unknown key is quoted bare).
 fn redact_urls(
     text: &str,
     tables: &Map<String, Value>,
@@ -90,7 +91,11 @@ fn redact_urls(
     fn url_like(v: &str) -> bool {
         v.contains("://") || v.contains(['@', '?', '#'])
     }
-    fn strings<'a>(key: &str, value: &'a Value, out: &mut Vec<&'a str>) {
+    fn strings<'a>(key: &'a str, value: &'a Value, out: &mut Vec<&'a str>) {
+        // A key quoted by a refusal (an unknown one) is redacted as a value.
+        if url_like(key) {
+            out.push(key);
+        }
         match value {
             Value::String(s) if key == "url" || key.ends_with("_url") || url_like(s) => {
                 out.push(s);
