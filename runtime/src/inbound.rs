@@ -282,6 +282,34 @@ pub trait FrameFailing: Sync {
     fn fail_bare<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, bool>;
 }
 
+/// The frame types the engine handles. Anything else is logged as
+/// [`UNKNOWN_FRAME`]: a frame's `t` is the peer's text, and a log line takes
+/// only what the runtime itself names.
+const KNOWN_FRAMES: [&str; 4] = [
+    "deliver",
+    "queue_overflow",
+    crate::relay::CAUGHT_UP,
+    REPLAY_JOURNAL,
+];
+
+/// What a frame of a type the engine doesn't handle is logged as.
+const UNKNOWN_FRAME: &str = "unknown";
+
+/// A frame's type as it may be logged.
+fn logged_type(t: &str) -> &'static str {
+    KNOWN_FRAMES
+        .iter()
+        .find(|known| **known == t)
+        .copied()
+        .unwrap_or(UNKNOWN_FRAME)
+}
+
+/// Log a frame that failed (`inbound_failed`): its type, if it is a known
+/// one, and the failure's reason.
+fn log_failed(t: &str, reason: &str) {
+    tracing::error!(t = logged_type(t), error = %reason, "inbound_failed");
+}
+
 /// Fail a frame's message alone, as `Engine._fail_frame` does: a frame of
 /// no message (not a delivery, or its sender or `msg_id` not text) has
 /// nothing to record and counts as settled; otherwise the message fails
@@ -302,7 +330,7 @@ pub async fn fail_frame<F: FrameFailing + ?Sized>(
         e.get("sender").is_some_and(Value::is_string)
             && e.get("msg_id").is_some_and(Value::is_string)
     }) else {
-        tracing::error!(t, error = %failure.reason, "inbound_failed");
+        log_failed(t, &failure.reason);
         return true;
     };
     let failed = async {
@@ -318,7 +346,7 @@ pub async fn fail_frame<F: FrameFailing + ?Sized>(
         f.ack_recorded(env, &state).await
     };
     if let Err(e) = failed.await {
-        tracing::error!(t, error = %e.reason, "inbound_failed");
+        log_failed(t, &e.reason);
         return exhausted && f.fail_bare(env).await;
     }
     true

@@ -43,7 +43,13 @@ pub enum TransportError {
 }
 
 /// One HTTP request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the method, the URL's origin (its scheme, host and port,
+/// and only when the URL is well formed and carries no credentials; else a
+/// placeholder), the header names and the body's length, never a header
+/// value, the URL's path or query, or the body: a request carries credentials and content, and a `{:?}` in a log or
+/// a failed assertion must not print them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     /// `GET`, `POST`, `DELETE`.
     pub method: String,
@@ -56,7 +62,10 @@ pub struct HttpRequest {
 }
 
 /// One HTTP response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the status, the header names and the body's length, never a
+/// header value or the body.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// The status code.
     pub status: u16,
@@ -64,6 +73,100 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+/// What a URL's `Debug` shows in place of itself when it can't be told from
+/// text that holds a secret.
+const NOT_A_URL: &str = "<not a URL>";
+/// What it shows for a URL whose authority can't be read with certainty
+/// (credentials, or an odd host).
+const REDACTED: &str = "<redacted>";
+
+/// A URL scheme: a letter, then letters, digits, `+`, `-` or `.`.
+fn is_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// A host with an optional port: a name or an IPv4 address of letters,
+/// digits, `.` and `-`, or an IPv6 literal in brackets, then `:` and 1 to 5
+/// digits.
+fn is_host_port(s: &str) -> bool {
+    let (host, port) = if s.starts_with('[') {
+        let Some(end) = s.find(']') else {
+            return false;
+        };
+        (&s[..=end], &s[end + 1..])
+    } else {
+        s.find(':').map_or((s, ""), |i| (&s[..i], &s[i..]))
+    };
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => {
+            !v6.is_empty()
+                && v6
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        }
+        None => {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        }
+    };
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| (1..=5).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()));
+    host_ok && port_ok
+}
+
+/// The scheme and host (with its port) of a URL, only when the URL is well
+/// formed and has no credentials; otherwise a placeholder. An `@` anywhere
+/// after the scheme redacts it: a password may hold `/`, `?` or `#`, so the
+/// authority's end can't be known, and a path or query may hold an `@` too.
+fn origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return NOT_A_URL.into();
+    };
+    if !is_scheme(scheme) {
+        return NOT_A_URL.into();
+    }
+    if rest.contains('@') {
+        return REDACTED.into();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if is_host_port(authority) {
+        format!("{scheme}://{authority}")
+    } else {
+        REDACTED.into()
+    }
+}
+
+fn names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("origin", &origin(&self.url))
+            .field("header_names", &names(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("header_names", &names(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpResponse {
@@ -232,6 +335,154 @@ impl Transport for MemoryTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request() -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            url: "https://user:pw@directory.example.org:8443/v0/listings?token=s3cret-query#frag"
+                .into(),
+            headers: vec![
+                ("authorization".into(), "Bearer s3cret-header".into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: b"s3cret-body".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_requests_debug_names_its_headers_and_counts_its_body_and_nothing_else() {
+        let shown = format!("{:?}", request());
+        assert!(
+            shown.contains("POST"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("authorization"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("content-type"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("body_len: 11"),
+            "the Debug output is not as expected"
+        );
+        // The fixture's URL carries credentials, so no origin is shown for it.
+        assert!(
+            shown.contains("origin: \"<redacted>\""),
+            "the Debug output is not as expected"
+        );
+        for forbidden in [
+            "s3cret",
+            "Bearer",
+            "application/json",
+            "user",
+            "pw@",
+            "/v0/listings",
+            "frag",
+        ] {
+            assert!(
+                !shown.contains(forbidden),
+                "the Debug output holds text it must not"
+            );
+        }
+        assert!(!format!("{:#?}", request()).contains("s3cret"));
+    }
+
+    #[test]
+    fn a_responses_debug_names_its_headers_and_counts_its_body_and_nothing_else() {
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![("set-cookie".into(), "session=s3cret-cookie".into())],
+            body: b"s3cret-body".to_vec(),
+        };
+        let shown = format!("{response:?}");
+        assert!(
+            shown.contains("status: 200"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("set-cookie"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            shown.contains("body_len: 11"),
+            "the Debug output is not as expected"
+        );
+        assert!(
+            !shown.contains("s3cret"),
+            "the Debug output is not as expected"
+        );
+        assert!(!format!("{response:#?}").contains("s3cret"));
+    }
+
+    fn origin_shown(url: &str) -> String {
+        let mut r = request();
+        r.url = url.into();
+        let shown = format!("{r:?}");
+        assert!(!shown.contains("s3cret"), "{url}");
+        shown
+    }
+
+    #[test]
+    fn a_url_that_is_not_one_shows_nothing_of_itself() {
+        for url in [
+            "s3cret-not-a-url",
+            // No scheme, with a later "://": what comes before it is no scheme.
+            "s3cret/path?k=s3cret://host/",
+            "s3cret.example.org/x://y",
+            // A scheme that isn't one is not printed as it is.
+            "s3cret!://host/",
+            "1s3cret://host/",
+            "://host/",
+        ] {
+            assert!(origin_shown(url).contains("<not a URL>"), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_credentials_or_an_odd_authority_shows_no_part_of_it() {
+        for url in [
+            // A password that holds "/", "?" or "#" ends the authority early.
+            "https://user:pa/s3cret@host.example.org/x",
+            "https://user:pa?s3cret@host.example.org/x",
+            "https://user:pa#s3cret@host.example.org/x",
+            "https://user:12/s3cret@host.example.org/x",
+            "https://s3cret@host.example.org/",
+            // An "@" in the path or query is told from credentials by none of it.
+            "https://host.example.org/x?mail=s3cret@example.org",
+            // A host that is none: spaces, a port that is not digits, a stray bracket.
+            "https://s3cret host/",
+            "https://host:s3cret/",
+            "https://host:123456/",
+            "https://[s3cret]/",
+            "https://[::1/",
+            "https://:80/",
+            "https:///s3cret",
+        ] {
+            assert!(origin_shown(url).contains("<redacted>"), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_well_formed_url_shows_its_scheme_host_and_port_only() {
+        for (url, shown) in [
+            (
+                "https://directory.example.org",
+                "https://directory.example.org",
+            ),
+            (
+                "wss://relay.example.org:8443/v0/ws?x=1",
+                "wss://relay.example.org:8443",
+            ),
+            ("http://[::1]:80/a#b", "http://[::1]:80"),
+            ("a+b-c.d://127.0.0.1", "a+b-c.d://127.0.0.1"),
+        ] {
+            let got = origin_shown(url);
+            assert!(got.contains(&format!("origin: {shown:?}")), "{url}");
+        }
+    }
 
     #[tokio::test]
     async fn a_memory_connection_carries_frames_both_ways_and_closes() {

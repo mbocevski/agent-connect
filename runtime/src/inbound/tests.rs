@@ -589,3 +589,62 @@ fn the_worker_prints_without_its_state() {
     let inbound = Inbound::new(&s.frames, &counter, &s.clock, &*s.timer, backoff());
     assert_eq!(format!("{inbound:?}"), "Inbound");
 }
+
+// -- what a failed frame logs --------------------------------------------------------
+
+fn failed_frame_logs(t: &str) -> Vec<(String, String)> {
+    use crate::log::{Collector, Record};
+    let seen: Arc<Mutex<Vec<Record>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let collector = Collector::new(tracing::Level::TRACE, move |r| sink.lock().unwrap().push(r));
+    tracing::subscriber::with_default(collector, || log_failed(t, "boom"));
+    let records = seen.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event, "inbound_failed");
+    records[0]
+        .fields
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_failed_frame_logs_its_type_when_the_engine_knows_it() {
+    for t in [
+        "deliver",
+        "queue_overflow",
+        crate::relay::CAUGHT_UP,
+        REPLAY_JOURNAL,
+    ] {
+        let fields = failed_frame_logs(t);
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "t" && v.trim_matches('"') == t),
+            "{t}: {fields:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_frame_of_any_other_type_logs_no_part_of_it() {
+    for t in [
+        "s3cret-type",
+        "DELIVER",
+        "",
+        "deliver ",
+        "deliver\n{\"x\":1}",
+    ] {
+        let fields = failed_frame_logs(t);
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "t" && v.trim_matches('"') == "unknown"),
+            "{fields:?}"
+        );
+        assert!(
+            fields.iter().all(|(_, v)| !v.contains("s3cret")),
+            "{fields:?}"
+        );
+    }
+}
