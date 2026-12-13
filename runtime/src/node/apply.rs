@@ -18,8 +18,7 @@
 //! groups ([`super::groups`]).
 //! What the node doesn't run yet fails closed, each naming its port, so the
 //! transaction rolls back and the message waits unacked: the floor
-//! (the floor), a succession vote (the succession) among the messages the
-//! daemon keeps to itself, a hold (the holds), a beacon (freshness's node
+//! (the floor) among the messages the daemon keeps to itself, a hold (the holds), a beacon (freshness's node
 //! host), the loop guard's trip (the send path's queue), and the services
 //! the groups' follow-up reaches that other ports own ([`super::groups`]
 //! names each).
@@ -58,6 +57,11 @@ use crate::violations::VIOLATIONS;
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A text field of an event's `sender` as MLS authenticated it, or empty.
+fn sender_text(sender: &Value, key: &str) -> String {
+    text(sender, key).to_owned()
 }
 
 /// Drive `future` to its end without suspending (`_run_to_end`): `None` if
@@ -145,9 +149,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// ceremony message, each only within the SPEC §7.2 bounds (one outside
     /// them is any other message, which the delivery drops as malformed).
     /// A replayed one is the daemon's but not handled again. An
-    /// introduction goes to the introductions, and a ceremony message to the
-    /// SAS runs; a succession vote waits for its port, never answered "not
-    /// the daemon's".
+    /// introduction goes to the introductions, a succession vote to the
+    /// succession, and a ceremony message to the SAS runs; none is answered
+    /// "not the daemon's".
     fn daemon_only(&self, event: &Value) -> Result<bool, Failure> {
         let plaintext = super::event::plaintext(event);
         let Some(inner) = limits::parse_inner(&plaintext) else {
@@ -175,7 +179,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         }
         match daemons {
             DaemonOnly::Introduction => self.introduction(event, &plaintext)?,
-            DaemonOnly::SuccessionVote => return Err(not_ported("succession: the implementer")),
+            DaemonOnly::SuccessionVote => self.succession_vote(event, &plaintext)?,
             DaemonOnly::Ceremony => {
                 self.t
                     .node
@@ -492,30 +496,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
         ))
     }
 
+    /// The daemon message's inner, as JSON: one the bounds took but this
+    /// parse doesn't fails the message alone (`ValueError`).
+    fn daemon_inner(&self, plaintext: &[u8]) -> Result<Json, Failure> {
+        pyjson::loads(plaintext, MAX_PAYLOAD_DEPTH).map_err(|_| Failure {
+            kind: Kind::Fails,
+            group_id: Some(self.group_id.to_owned()),
+            reason: "ValueError".into(),
+        })
+    }
+
     /// A received `control.introduction` (`introductions.on_message`), over
     /// the message's transaction; its sender as MLS authenticated it.
     fn introduction(&self, event: &Value, plaintext: &[u8]) -> Result<(), Failure> {
         let sender = &event["sender"];
-        let text = |k: &str| {
-            sender
-                .get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
         let sender = Sender {
-            identity: text("identity"),
-            instance_id_hex: text("instance_id_hex"),
+            identity: sender_text(sender, "identity"),
+            instance_id_hex: sender_text(sender, "instance_id_hex"),
             signature_key: sender
                 .get("signature_key")
                 .and_then(Value::as_str)
                 .and_then(|k| agentconnect_core::encoding::b64_decode(k, "signature_key").ok()),
         };
-        let inner = pyjson::loads(plaintext, MAX_PAYLOAD_DEPTH).map_err(|_| Failure {
-            kind: Kind::Fails,
-            group_id: Some(self.group_id.to_owned()),
-            reason: "ValueError".into(),
-        })?;
+        let inner = self.daemon_inner(plaintext)?;
         let host = IntroHost::new(self.t);
         let mut tx = self.t.lend();
         let handled = self.t.node.introductions().on_message(
@@ -532,6 +535,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
             (Ok(()), None) => Ok(()),
             (Err(e), None) => Err(storage(e)),
         }
+    }
+
+    /// A received `control.succession_vote` (`succession.on_message`),
+    /// over the message's transaction; its sender as MLS authenticated it.
+    fn succession_vote(&self, event: &Value, plaintext: &[u8]) -> Result<(), Failure> {
+        let identity = sender_text(&event["sender"], "identity");
+        let inner = self.daemon_inner(plaintext)?;
+        super::succession::on_vote(self.t, self.group_id, &identity, &inner)
     }
 }
 
@@ -1045,12 +1056,12 @@ mod tests {
 
     /// What the daemon keeps to itself, by kind, within the SPEC §7.2
     /// bounds: an introduction goes to the introductions (which drop it,
-    /// with its audit row, here), a succession vote waits for its port, and
-    /// a SAS ceremony message goes to the SAS runs (which keep one that
-    /// isn't shaped as a ceremony message to themselves, and drop it);
-    /// replayed, each is the daemon's and isn't handled again. Nothing else
-    /// is the daemon's: an agent message, one
-    /// whose body names a daemon kind, a daemon kind outside the bounds (the
+    /// with its audit row, here), a succession vote to the succession (which
+    /// drops it, audited), and a SAS ceremony message to the SAS runs (which
+    /// keep one that isn't shaped as a ceremony message to themselves, and
+    /// drop it); replayed, each is the daemon's and isn't handled again.
+    /// Nothing else is the daemon's: an agent message, one whose body names
+    /// a daemon kind, a daemon kind outside the bounds (the
     /// delivery drops it as malformed), or a kind spelled differently.
     #[tokio::test]
     async fn the_daemon_keeps_its_own_messages_by_kind() {
@@ -1064,10 +1075,6 @@ mod tests {
             });
             answer.unwrap()
         };
-        let waits = |answer: Result<bool, Failure>, port: &str| {
-            let failure = answer.unwrap_err();
-            assert_eq!(failure.kind, Kind::WaitsUnbounded, "{port}");
-        };
         let intro = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
         assert!(
             daemon_only(intro.clone(), false).unwrap(),
@@ -1075,7 +1082,10 @@ mod tests {
         );
         assert!(daemon_only(intro, true).unwrap(), "replayed: the daemon's");
         let vote = inner_of("control.succession_vote", &json!({}));
-        waits(daemon_only(vote.clone(), false), "succession");
+        assert!(
+            daemon_only(vote.clone(), false).unwrap(),
+            "the succession's"
+        );
         assert!(daemon_only(vote, true).unwrap());
         for kind in crate::sas::SAS_KINDS {
             let ceremony = inner_of(kind, &json!({}));

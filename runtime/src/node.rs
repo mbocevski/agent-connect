@@ -74,6 +74,7 @@ mod safety;
 mod sas;
 mod send;
 mod storage;
+mod succession;
 pub use send::Queued;
 #[cfg(test)]
 mod test_support;
@@ -262,6 +263,8 @@ pub struct Node<T: Transport, M: Timer> {
     introductions: Mutex<crate::introductions::Introductions>,
     /// Wakes the group timer (`GroupService.wake`).
     group_wake: Arc<tokio::sync::Notify>,
+    /// The received succession votes' rates (`Succession`).
+    succession: Mutex<crate::succession::Succession>,
     tokens: Tokens,
     isolation: std::sync::OnceLock<api::Isolation>,
     /// Whether the rules that count for nothing here were told this start
@@ -470,6 +473,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             send: send::SendState::default(),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             group_wake: Arc::new(tokio::sync::Notify::new()),
+            succession: Mutex::new(crate::succession::Succession::new()),
             tokens,
             isolation: std::sync::OnceLock::new(),
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
@@ -511,6 +515,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::introductions::Introductions> {
         lock(&self.introductions)
+    }
+
+    /// The received succession votes' rates.
+    pub(crate) fn succession(&self) -> std::sync::MutexGuard<'_, crate::succession::Succession> {
+        lock(&self.succession)
     }
 
     /// The safety policy's violation counters, shared with what gives a
