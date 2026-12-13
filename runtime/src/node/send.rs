@@ -1368,6 +1368,40 @@ mod tests {
         );
     }
 
+    /// The helpers' edges: a store failure is the step's error; an inner
+    /// that isn't an object reads as empty; `reply_to` and `to` that aren't
+    /// lists name nothing; a non-string identity reads as Python's `str()`;
+    /// a transcribed message with no kind is kept as `None`'s; holds tell
+    /// nothing here.
+    #[tokio::test]
+    async fn the_helpers_edges() {
+        assert_eq!(
+            stopped(StorageError::Backend("x".into())),
+            Stop::Error(StorageError::Backend("x".into()).to_string())
+        );
+        assert_eq!(as_map(&Json::Null), Map::new());
+        let map = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(refs(&map(json!({"reply_to": "m"}))), Vec::<&str>::new());
+        assert_eq!(named(&map(json!({"to": ["*"]}))), Vec::<String>::new());
+        assert_eq!(named(&map(json!({"to": ["ac:v0:a", 7]}))), ["ac:v0:a", "7"]);
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"transcript": true}));
+        node.transact(None, |t| {
+            let sender = sender(t);
+            sender.notify_soon(Vec::new());
+            let mut tx = t.lend();
+            let mut steps = Steps::new(t, &mut **tx);
+            steps
+                .transcribe(&group, "m-none", &Json::Object(Vec::new()))
+                .map_err(|_| storage("transcribe"))
+        })
+        .unwrap();
+        assert_eq!(
+            query(&node, "SELECT kind FROM transcript WHERE msg_id = 'm-none'"),
+            [vec![SqlValue::Text("None".into())]]
+        );
+    }
+
     /// A human's `control.resume` starts the loop guard again.
     #[tokio::test]
     async fn a_humans_resume_resets_the_loop_guard() {
