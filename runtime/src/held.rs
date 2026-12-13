@@ -16,10 +16,12 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::{ApiError, status_for};
 use crate::inbound::{BoxFuture, Failure, Kind};
-use crate::policy::task_of;
+use crate::platform::{StorageError, Tx};
+use crate::policy::{Decision, HoldRequest, Settings, task_ended, task_of};
 use crate::pyjson::{self, Json};
 use crate::send::canonical;
-use crate::store::held::HeldRow;
+use crate::store::held::{self as table, HeldRow};
+use crate::store::tasks;
 use crate::tokens::Human;
 
 /// A held item, as the store keeps it (`held_items`).
@@ -748,4 +750,95 @@ pub fn drop_group_holds<H: HeldRoutes + ?Sized>(
         }
     }
     Ok(events)
+}
+
+/// A knob of `settings` that is a whole number.
+fn knob(settings: &Settings, name: &str) -> i64 {
+    settings.get(name).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// What the held queue does with a message `require_approval` asks it to
+/// hold (`SafetyPolicy._hold`, SPEC §10.2 and §9.3), at `now` on the
+/// caller's transaction: hold it, drop it, or nothing (`None`: a peer's
+/// task the human approved, which is delivered).
+///
+/// - **Tasks, inbound only.** A peer's task is decided on its first update.
+///   While that waits, later updates are dropped (`task_pending`), except
+///   a trigger, held behind the first. An approved task's updates pass
+///   until `task_approval_window_secs` have passed or it ends; a rejected
+///   one's are dropped (`task_rejected`) for as long.
+/// - **Caps, per direction.** At most `max_held_per_sender` per sender
+///   instance and per identity, and per identity at most its byte share:
+///   past either, `hold_overflow`. A full group queue drops the message
+///   too: `hold_overflow` for a sender holding at least its fair share,
+///   `hold_queue_full` for anyone else.
+///
+/// What it writes (a task's first update recorded pending, an approved
+/// task that ended forgotten) commits or rolls back with the caller's
+/// transaction.
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn hold_for_approval(
+    tx: &mut dyn Tx,
+    now: i64,
+    r: &HoldRequest<'_>,
+) -> Result<Option<Decision>, StorageError> {
+    let task = if r.direction == "in" {
+        task_of(r.inner)
+    } else {
+        None
+    };
+    let mut queued = false;
+    if let Some(task) = task
+        && let Some((state, at)) = tasks::task_decision(&*tx, r.group_id, r.sender, task)?
+        && now.saturating_sub(at) < knob(r.settings, "task_approval_window_secs")
+    {
+        match state.as_str() {
+            "approved" => {
+                if task_ended(r.inner) {
+                    tasks::forget_task(tx, r.group_id, r.sender, task)?;
+                }
+                return Ok(None);
+            }
+            "pending" if !r.trigger => return Ok(Some(Decision::drop("task_pending"))),
+            "pending" => queued = true,
+            "rejected" => return Ok(Some(Decision::drop("task_rejected"))),
+            _ => {}
+        }
+    }
+    let load = table::held_load(&*tx, r.group_id, r.direction, r.instance, r.sender)?;
+    let size = i64::try_from(r.size).unwrap_or(i64::MAX);
+    let cap = knob(r.settings, "max_held_per_sender");
+    let ours = load.from_identity;
+    let waiting = (load.senders + i64::from(ours == 0)).max(1);
+    let byte_share = knob(r.settings, "max_held_bytes_per_sender")
+        .min(knob(r.settings, "max_held_bytes") / waiting);
+    // A sender holding nothing is within its share, whatever the share has
+    // shrunk to: the group caps below still bound the queue.
+    if load.from_instance >= cap
+        || ours >= cap
+        || (ours > 0 && load.identity_bytes.saturating_add(size) > byte_share)
+    {
+        return Ok(Some(Decision::drop("hold_overflow")));
+    }
+    let group_cap = knob(r.settings, "max_held_per_group");
+    if load.items >= group_cap
+        || load.bytes.saturating_add(size) > knob(r.settings, "max_held_bytes")
+    {
+        let share = (group_cap / waiting).min(cap);
+        let reason = if ours > 0 && ours >= share {
+            "hold_overflow"
+        } else {
+            "hold_queue_full"
+        };
+        return Ok(Some(Decision::drop(reason)));
+    }
+    if let Some(task) = task
+        && !queued
+    {
+        tasks::set_task_state(tx, r.group_id, r.sender, task, "pending", now)?;
+    }
+    Ok(Some(Decision::hold("require_approval")))
 }

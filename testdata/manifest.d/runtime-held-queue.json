@@ -1,0 +1,5 @@
+{
+  "description": "The held queue's answer on a message require_approval asks it to hold (SafetyPolicy._hold, SPEC 10.2 and 9.3): seeded runs on a copy of testdata/data-dir/daemon.sqlite3 of _hold calls (a peer's task decided on its first update, later updates dropped or held behind it, an approved task let through, and the caps per instance, identity, byte share and group in each direction), the human's task decisions and held items leaving the queue, each with its answer and a digest of the held and task_decisions tables after it. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/held_queue.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/held_queue_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
