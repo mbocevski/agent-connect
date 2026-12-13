@@ -309,7 +309,7 @@ pub struct Node<T: Transport, M: Timer> {
     /// The freshness timer ([`Node::fresh_worker`]).
     fresh: fresh::FreshState,
     /// The received introductions' rates (`Introductions`).
-    introductions: Mutex<crate::introductions::Introductions>,
+    introductions: Arc<Mutex<crate::introductions::Introductions>>,
     /// Wakes the group timer (`GroupService.wake`).
     group_wake: Arc<tokio::sync::Notify>,
     /// The received succession votes' rates (`Succession`).
@@ -566,7 +566,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             send: send::SendState::default(),
             outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),
             fresh: fresh::FreshState::default(),
-            introductions: Mutex::new(crate::introductions::Introductions::new()),
+            introductions: Arc::new(Mutex::new(crate::introductions::Introductions::new())),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
@@ -635,6 +635,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::introductions::Introductions> {
         lock(&self.introductions)
+    }
+
+    /// The received introductions' rates, shared: what a rolled-back
+    /// transaction gives back to.
+    pub(crate) fn introductions_state(&self) -> Arc<Mutex<crate::introductions::Introductions>> {
+        Arc::clone(&self.introductions)
     }
 
     /// The received succession votes' rates.

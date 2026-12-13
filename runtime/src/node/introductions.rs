@@ -5,32 +5,40 @@
 //! The receive side is the node's: the members and the group's status read
 //! from the transaction, the events the introductions tell the human
 //! recorded through it and handed on once it commits, the audit row of a
-//! dropped introduction written in it. What isn't ported yet is a seam: the
-//! sending side (the local API's introductions route), and
-//! what the sending side asks of the groups and the send path (porter2).
-//! A seam records which port it hit ([`IntroHost::seam`]) and fails, so the
-//! transaction rolls back and the message waits for that port.
+//! dropped introduction written in it. So is the sending side, over the
+//! local API route's transaction: the group to send to, the core's signed
+//! introduction, the inner message with its `seq`, and the queued message,
+//! the outbox woken once it commits.
+//! What isn't ported yet is a seam: the group's freshness, and the check
+//! that the standing rules count (the start-up isolation check). A seam
+//! records which port it hit ([`IntroHost::seam`]) and fails, so the
+//! transaction rolls back and the message or route waits for that port.
 //! Until the standing rules count here (the start-up isolation check, which
 //! the node doesn't hold yet), they count for nothing.
 
 use std::cell::Cell;
+use std::sync::PoisonError;
 
 use serde_json::Value;
 
 use super::tx::InTx;
 use crate::errors::ApiError;
+use crate::groups::GroupError;
 use agentconnect_core::introduction::Origin;
 
 use crate::introductions::{DecidingHost, IntroductionsHost, Member};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::policy::{AuditRow, audit_add};
-use crate::store::{groups, members};
+use crate::store::{groups, kv, members, outbox};
 
 /// The introductions' host over a message's transaction.
 pub(super) struct IntroHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
     seam: Cell<Option<&'static str>>,
+    /// A store failure building an inner message, for the queueing after
+    /// it ([`IntroductionsHost::enqueue_app`]).
+    failed: Cell<Option<StorageError>>,
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M> {
@@ -38,6 +46,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
         Self {
             t,
             seam: Cell::new(None),
+            failed: Cell::new(None),
         }
     }
 
@@ -53,9 +62,18 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
         StorageError::NotPorted(port)
     }
 
-    fn refused(&self, port: &'static str) -> ApiError {
-        let _ = self.hit(port);
-        ApiError::new(501, "not_ported", port)
+    fn fail(&self, e: StorageError) {
+        let first = self.failed.take().unwrap_or(e);
+        self.failed.set(Some(first));
+    }
+
+    /// The random source failed for a message id: noted, so the queueing
+    /// fails and the empty id is never sent.
+    pub(super) fn no_msg_id(&self) -> String {
+        self.fail(StorageError::Backend(
+            "no randomness for a message id".into(),
+        ));
+        String::new()
     }
 }
 
@@ -67,10 +85,6 @@ pub(super) fn instance_id(instance: &Value) -> String {
         Some(other) => other.to_string(),
     }
 }
-
-/// The sending side's signing and queueing: reached only after
-/// `refuse_if_ending`, the groups' port, so they wait for it.
-const SENDING: &str = "introductions sending: groups: porter2";
 
 impl<T: Transport + 'static, M: Timer + 'static> DecidingHost for IntroHost<'_, '_, T, M> {
     fn now(&self) -> i64 {
@@ -144,9 +158,15 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         audit_add(tx, &row, self.t.node.kept.audit)
     }
 
-    /// `Engine._refuse_if_ending`: the groups' port (porter2).
-    fn refuse_if_ending(&self, _: &str) -> Result<(), ApiError> {
-        Err(self.refused("groups: porter2"))
+    /// `Engine._refuse_if_ending(held=True)`: an active group, unless
+    /// everyone it would reach is a connection that is ending.
+    fn refuse_if_ending(&self, group_id: &str) -> Result<(), ApiError> {
+        let tx = self.t.lend();
+        match crate::groups::refuse_if_ending(&**tx, group_id, true) {
+            Ok(_) => Ok(()),
+            Err(GroupError::Refused(e)) => Err(e),
+            Err(_) => Err(ApiError::new(500, "internal", "internal error")),
+        }
     }
 
     /// `Freshness.is_stale`: the groups' port (porter2).
@@ -166,41 +186,115 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         ))
     }
 
+    /// The core's signed introduction (`client.create_introduction`), as
+    /// its JSON.
     fn create_introduction(
         &self,
-        _: &[u8],
-        _: &str,
-        _: &str,
-        _: u64,
-        _: u64,
-        _: Origin,
+        group_id: &[u8],
+        recipient: &str,
+        introduced: &str,
+        issued_at: u64,
+        lifetime_secs: u64,
+        origin: Origin,
     ) -> Result<Vec<u8>, String> {
-        let _ = self.hit(SENDING);
-        Err(format!("not_ported: {SENDING}"))
+        let gid: [u8; 16] = group_id
+            .try_into()
+            .map_err(|_| "group id: 16 bytes".to_owned())?;
+        let databases = self.t.node.databases().ok_or("stopped")?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        client
+            .create_introduction(
+                &gid,
+                recipient,
+                introduced,
+                issued_at,
+                lifetime_secs,
+                origin,
+            )
+            .map(|intro| intro.to_json())
+            .map_err(|e| e.to_string())
     }
 
-    /// `Engine.inner`: the send port (porter2).
-    fn inner(&self, _: &str, _: &Json, _: &[String], _: &str, _: i64) -> Json {
-        let _ = self.hit("send: porter2");
-        Json::Null
+    /// The inner message (`Engine.inner`): its `seq` the next per-instance
+    /// one, persisted (`Store.next_seq`). A store failure fails the queueing
+    /// that follows ([`IntroHost::enqueue_app`]).
+    fn inner(&self, kind: &str, body: &Json, to: &[String], origin: &str, hop: i64) -> Json {
+        let seq = {
+            let mut tx = self.t.lend();
+            crate::store::savepoint(&mut **tx, |tx| {
+                let n = kv::get(tx, "inner_seq")?
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv::set(tx, "inner_seq", &n.to_string())?;
+                Ok::<_, StorageError>(n)
+            })
+        };
+        let seq = seq.unwrap_or_else(|e| {
+            self.fail(e);
+            0
+        });
+        let text = |s: &str| Json::String(s.to_owned());
+        Json::Object(vec![
+            ("v".into(), Json::Number(0.into())),
+            ("seq".into(), Json::Number(seq.into())),
+            ("sender".into(), text(&self.t.node.me())),
+            (
+                "instance_id".into(),
+                text(&format!("{:016x}", self.t.node.instance().instance_id())),
+            ),
+            (
+                "to".into(),
+                Json::Array(to.iter().map(|s| text(s)).collect()),
+            ),
+            ("hop".into(), Json::Number(hop.into())),
+            ("origin".into(), text(origin)),
+            ("kind".into(), text(kind)),
+            ("body".into(), body.clone()),
+        ])
     }
 
+    /// A failure of the random source fails the queueing that follows
+    /// ([`IntroHost::enqueue_app`]): nothing is queued under a fixed id.
     fn msg_id(&self) -> String {
-        let _ = self.hit(SENDING);
-        String::new()
+        self.t
+            .node
+            .try_new_msg_id()
+            .unwrap_or_else(|| self.no_msg_id())
     }
 
-    fn enqueue_app(&self, _: &mut dyn Tx, _: &str, _: &Json, _: &str) -> Result<(), StorageError> {
-        Err(self.hit(SENDING))
+    /// Queue the message (`Engine._enqueue("app", …)`) and wake the outbox
+    /// once the transaction commits. Fails if building its inner message
+    /// failed.
+    fn enqueue_app(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        inner: &Json,
+        msg_id: &str,
+    ) -> Result<(), StorageError> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        let payload = Json::Object(vec![
+            ("inner".into(), inner.clone()),
+            ("msg_id".into(), Json::String(msg_id.to_owned())),
+        ]);
+        outbox::enqueue(tx, "app", Some(group_id), &payload, self.t.now_secs())?;
+        self.t.wake_outbox();
+        Ok(())
     }
 
-    /// The route's transaction, lent: a service's `with store.tx()` inside
-    /// it is the route's, as the Python's nests.
+    /// `f` in a savepoint of the route's transaction, as the Python's nested
+    /// `store.tx()` is: what it wrote goes if it fails.
     fn transaction(
         &self,
         f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         let mut tx = self.t.lend();
-        f(&mut **tx)
+        crate::store::savepoint(&mut **tx, |tx| f(tx))
     }
 }
