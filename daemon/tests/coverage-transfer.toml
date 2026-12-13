@@ -2530,7 +2530,6 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "testdata/join-requests.json#another mailbox sends it",
-    "testdata/join-requests.json#no sig",
     "runtime/tests/join_receive_vectors.rs::join_requests_are_received_as_the_python_does",
     "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
 ]
@@ -2871,7 +2870,6 @@ area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
-    "testdata/join-requests.json#no sig",
     "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
     "runtime/tests/approvals_vectors.rs::the_join_approvals_are_the_pythons_call_by_call",
 ]
@@ -2939,7 +2937,6 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "testdata/join-requests.json#a changed field under a new MAC",
-    "testdata/join-requests.json#no sig",
     "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
     "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
 ]
