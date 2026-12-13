@@ -3353,19 +3353,23 @@ class Engine:
         an adapter, not even as context, and triggering nobody: an
         introduction (ADR-007 Decision 5), a succession vote (ADR-008) or a
         SAS ceremony message (SPEC 11.5, outside the safety policy's rates,
-        SPEC 11.3). False for any other message."""
+        SPEC 11.3). False for any other message.
+
+        A replayed one is handled too: the effects run only for a message
+        with no inbox row, which is written in the same transaction as the
+        handling, so a replay here is one whose earlier handling rolled back
+        (a transient failure, retried), never one handled already."""
         introduction = _introduction_inner(event)
         vote = None if introduction is not None else _succession_inner(event)
         ceremony = None if introduction is not None or vote is not None else _ceremony_inner(event)
         if introduction is None and vote is None and ceremony is None:
             return False
-        if not event.get("replayed"):
-            if introduction is not None:
-                self.introductions.on_message(group, event, introduction)
-            elif vote is not None:
-                self.succession.on_message(group, event, vote)
-            elif ceremony is not None:
-                self.sas.on_message(group, event, ceremony)
+        if introduction is not None:
+            self.introductions.on_message(group, event, introduction)
+        elif vote is not None:
+            self.succession.on_message(group, event, vote)
+        elif ceremony is not None:
+            self.sas.on_message(group, event, ceremony)
         return True
 
     async def _count_message(self, group: GroupRow, event: dict[str, Any]) -> None:
