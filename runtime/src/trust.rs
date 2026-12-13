@@ -1060,12 +1060,16 @@ fn introduced(fields: &Value, request: &Request) -> Anchor {
         return Anchor::NotCovered;
     }
     let from = string_set(&fields["from"]);
-    let flag = |k: &str| fields[k].as_bool().unwrap_or(false);
+    // A flag the fields lack, or that isn't a bool, is its strict side, as
+    // the validator's defaults are: a verified introducer asked for, an
+    // agent's introduction not taken.
+    let require_verified = fields["require_verified"].as_bool().unwrap_or(true);
+    let accept_agent = fields["accept_agent"].as_bool().unwrap_or(false);
     let holds = request.introductions.iter().any(|intro| {
         from.contains(&intro.introducer)
             && intro.eligible
-            && (intro.verified || !flag("require_verified"))
-            && (intro.origin == "human" || flag("accept_agent"))
+            && (intro.verified || !require_verified)
+            && (intro.origin == "human" || accept_agent)
     });
     if holds {
         Anchor::Holds
@@ -1130,5 +1134,73 @@ mod tests {
         let odd = Json::String("x".into());
         assert_eq!(rule_hash(Some(&odd)), Some(sha256_hex(&canonical(&odd))));
         assert_eq!(rule_hash(None), None);
+    }
+
+    /// An introductions rule's fields without `require_verified`, or with a
+    /// value that isn't a bool, ask for a verified introducer, as the
+    /// validator's default does: never "not required". Unreachable through
+    /// the stored rule (its fields are normalised), so checked here.
+    #[test]
+    fn an_introductions_rule_without_require_verified_asks_for_a_verified_introducer() {
+        let intro = |verified: bool| Introduced {
+            intro_id: "i1".into(),
+            introducer: "ac:v0:introducer".into(),
+            origin: "human".into(),
+            verified,
+            eligible: true,
+        };
+        let request = |verified: bool| Request {
+            via: "knock".into(),
+            identity: "ac:v0:introduced".into(),
+            introductions: vec![intro(verified)],
+            ..Request::default()
+        };
+        for fields in [
+            serde_json::json!({"from": ["ac:v0:introducer"]}),
+            serde_json::json!({"from": ["ac:v0:introducer"], "require_verified": "no"}),
+        ] {
+            assert_eq!(
+                introduced(&fields, &request(false)),
+                Anchor::NotCovered,
+                "{fields}"
+            );
+            assert_eq!(
+                introduced(&fields, &request(true)),
+                Anchor::Holds,
+                "{fields}"
+            );
+        }
+        let lax = serde_json::json!({"from": ["ac:v0:introducer"], "require_verified": false});
+        assert_eq!(introduced(&lax, &request(false)), Anchor::Holds);
+    }
+
+    /// An agent's introduction holds only when the rule's fields say
+    /// `accept_agent`: missing, or not a bool, it is refused.
+    #[test]
+    fn an_introductions_rule_without_accept_agent_refuses_an_agents_introduction() {
+        let request = Request {
+            via: "knock".into(),
+            identity: "ac:v0:introduced".into(),
+            introductions: vec![Introduced {
+                intro_id: "i1".into(),
+                introducer: "ac:v0:introducer".into(),
+                origin: "agent".into(),
+                verified: true,
+                eligible: true,
+            }],
+            ..Request::default()
+        };
+        for fields in [
+            serde_json::json!({"from": ["ac:v0:introducer"]}),
+            serde_json::json!({"from": ["ac:v0:introducer"], "accept_agent": "yes"}),
+        ] {
+            assert_eq!(
+                introduced(&fields, &request),
+                Anchor::NotCovered,
+                "{fields}"
+            );
+        }
+        let open = serde_json::json!({"from": ["ac:v0:introducer"], "accept_agent": true});
+        assert_eq!(introduced(&open, &request), Anchor::Holds);
     }
 }
