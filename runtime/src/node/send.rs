@@ -15,8 +15,8 @@
 //! seals and sends a queued row runs on the node later.
 //!
 //! What isn't ported yet is a seam, naming its port and failing the whole
-//! of it: a hold, when the group requires the human's approval (porter3),
-//! and the floor register a `moderated` floor's request asks (porter3). A
+//! of it: a hold, when the group requires the human's approval (the holds
+//! port), and the floor register a `moderated` floor's request asks. A
 //! question that can't fail and meets a store failure records it and
 //! answers the strict value; the message then fails on it.
 
@@ -194,7 +194,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
         let floor = floor_of(group);
         if floor == "moderated" {
             // Its effective moderator and holder are the floor register's.
-            return Err(self.hit("floor: porter3"));
+            return Err(self.hit("floor"));
         }
         let asked: Vec<String> = members::of(&*self.tx, &group.group_id)
             .map_err(stopped)?
@@ -308,9 +308,9 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
         audit_add(self.tx, &row, self.t.node.kept.audit).map_err(stopped)
     }
 
-    /// Holding for the human's approval (`_hold_outbound`): porter3's holds.
+    /// Holding for the human's approval (`_hold_outbound`): the holds port.
     fn hold(&mut self, _: &GroupRow, _: &Json, _: usize, _: &Cleared) -> Result<Vec<Json>, Stop> {
-        Err(self.hit("holds: porter3"))
+        Err(self.hit("holds"))
     }
 
     /// `_enqueue`: the outbox wakes once the transaction commits.
@@ -590,7 +590,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
         done.map_err(|e| stop.into_inner().unwrap_or_else(|| stopped(e)))
     }
 
-    /// Only a hold tells events, and holds wait for porter3's port.
+    /// Only a hold tells events, and holds wait for their port.
     fn notify_soon(&self, _: Vec<Json>) {}
 
     /// A human's `control.resume` starts the loop guard again
