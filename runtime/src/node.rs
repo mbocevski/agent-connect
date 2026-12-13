@@ -39,6 +39,7 @@ mod event;
 mod events;
 mod floor;
 mod fresh;
+mod groups;
 mod inbound;
 mod introductions;
 mod route;
@@ -201,6 +202,8 @@ pub struct Node<T: Transport, M: Timer> {
     kept: safety::Kept,
     /// The safety policy's violation counters.
     violations: Arc<Mutex<crate::violations::Violations>>,
+    /// `groups.cleanup_departed_roles`.
+    cleanup_departed_roles: bool,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -371,6 +374,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             safety: policy,
             kept: safety::Kept::of(config),
             violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
+            cleanup_departed_roles: config.groups_cleanup_departed_roles,
         })
     }
 
@@ -406,6 +410,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// count back when its transaction rolls back.
     pub(crate) fn violations(&self) -> &Arc<Mutex<crate::violations::Violations>> {
         &self.violations
+    }
+
+    /// Forget a group that is gone, once its transaction committed
+    /// (`gone`'s `forget`): its rate windows and violation counters, then
+    /// the core's state of it, whose failure leaves nothing to undo.
+    pub(crate) fn forget_group(&self, group_id: &str) {
+        self.safety.forget_group(group_id);
+        lock(self.violations()).forget_group(group_id);
+        if let Ok(gid) = agentconnect_core::encoding::b64_decode(group_id, "group_id")
+            && let Err(why) = crate::settle::Settle::delete_group(self, &gid)
+        {
+            tracing::warn!(%why, "group_delete_failed");
+        }
+    }
+
+    /// A new random message id (`new_msg_id`), or `None` if the random
+    /// source fails.
+    pub(crate) fn new_msg_id(&self) -> Option<String> {
+        self.events
+            .rng
+            .array::<16>()
+            .ok()
+            .map(|b| agentconnect_core::encoding::b64(&b))
+    }
+
+    /// Whether the relay link is up.
+    pub(crate) fn link_connected(&self) -> bool {
+        self.link.connected()
     }
 
     /// This instance's mailbox at the relay.

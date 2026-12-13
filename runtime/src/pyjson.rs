@@ -95,6 +95,19 @@ macro_rules! json_object {
     };
 }
 
+/// Python's truthiness of a JSON value.
+#[must_use]
+pub fn truthy(value: &Json) -> bool {
+    match value {
+        Json::Null => false,
+        Json::Bool(b) => *b,
+        Json::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Json::String(s) => !s.is_empty(),
+        Json::Array(a) => !a.is_empty(),
+        Json::Object(o) => !o.is_empty(),
+    }
+}
+
 impl From<&Value> for Json {
     /// The value as this module holds it (an object's keys in `serde_json`'s
     /// order, which is sorted).
@@ -568,6 +581,27 @@ mod tests {
         assert_eq!(got.len(), 40);
         assert_eq!(got[3], ("k3".to_owned(), Json::from("early")));
         assert_eq!(got[30], ("k30".to_owned(), Json::from("late")));
+    }
+
+    /// Python's truthiness: empty, zero, false and null are false, and
+    /// anything else is true.
+    #[test]
+    fn truthiness_is_pythons() {
+        for (value, truth) in [
+            (Json::Null, false),
+            (Json::from(false), false),
+            (Json::from(true), true),
+            (Json::from(0_i64), false),
+            (Json::from(2_i64), true),
+            (Json::from(""), false),
+            (Json::from("x"), true),
+            (Json::Array(Vec::new()), false),
+            (Json::Array(vec![Json::Null]), true),
+            (Json::Object(Vec::new()), false),
+            (Json::Object(vec![("k".into(), Json::Null)]), true),
+        ] {
+            assert_eq!(truthy(&value), truth, "{value:?}");
+        }
     }
 
     #[test]

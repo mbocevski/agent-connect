@@ -25,7 +25,7 @@ pub(super) struct EventsState {
     /// The scope the events being raised take their ids from.
     causes: Mutex<Causes>,
     /// A one-off event's id randomness.
-    rng: Rng,
+    pub(super) rng: Rng,
     /// Wakes the events worker (`_event_wake`, N4).
     wake: Notify,
     /// Something changed (`_pulse`), for the node's own checks.

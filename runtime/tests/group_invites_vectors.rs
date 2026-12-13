@@ -207,7 +207,7 @@ fn invites_are_closed_and_revoked_as_the_python_does() {
         };
         let ended = match ended {
             Ok(v) => json!({"ok": v}),
-            Err(GroupError::Failed(why)) => json!({"failed": why}),
+            Err(GroupError::Failed(why) | GroupError::Corrupt(why)) => json!({"failed": why}),
             Err(e) => panic!("case {i}: {e:?}"),
         };
         assert_eq!(

@@ -627,7 +627,8 @@ fn a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_
         match ended {
             Ok(ended) => assert_eq!(ended, want, "case {i}"),
             // What the Python raised fails here, after the same calls.
-            Err(GroupError::Failed(_)) => {
+            // A record or a member that can't be read fails as corrupt.
+            Err(GroupError::Corrupt(_)) => {
                 assert!(want.starts_with(r#"{"error": "#), "case {i}: {want}");
                 failed += 1;
             }

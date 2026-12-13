@@ -221,7 +221,7 @@ fn ended(out: Result<Value, GroupError>) -> Value {
     match out {
         Ok(v) => json!({"ok": v}),
         Err(GroupError::Refused(e)) => json!({"error": e.code, "message": e.message}),
-        Err(GroupError::Failed(f)) => json!({"failed": f}),
+        Err(GroupError::Failed(f) | GroupError::Corrupt(f)) => json!({"failed": f}),
     }
 }
 

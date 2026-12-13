@@ -1,0 +1,5 @@
+{
+  "description": "Whether the journal entry being finished was written by a daemon from before commit summaries reported leaves (Engine._journalled_by_an_older_daemon, the real method over a stand-in core's pending journal): 120 seeded cases of pending entries (none, several, a key repeated) whose contexts mark left_reported truthy, falsy or not at all, or aren't JSON, an object, or within the nesting bound, and the key asked about, with the answer. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/older_daemon.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/older_daemon_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
