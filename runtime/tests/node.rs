@@ -358,6 +358,64 @@ async fn a_ts_the_node_cant_store_is_never_signed() {
     assert_eq!(handle.next_ts().unwrap_err().code(), "ts_not_kept");
 }
 
+/// A REST call made inside a store transaction would wait on its own
+/// connection's lock to store its `ts`: it is refused, at once, never a
+/// hang, and the node goes on answering.
+#[tokio::test]
+async fn a_rest_call_inside_a_store_transaction_is_refused_not_hung() {
+    use agentconnect_runtime::platform::Storage as _;
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let inside = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|_| Ok(node.rest().next_ts()))
+        .unwrap();
+    assert_eq!(
+        inside.unwrap_err(),
+        agentconnect_runtime::relay::RelayError::TsNotKept("inside a store transaction".into())
+    );
+    assert!(node.rest().next_ts().is_ok(), "outside one, as before");
+    node.stop().await;
+}
+
+/// Requests at once store their `ts` in the order they took them: after
+/// two threads' calls, however they interleaved, a restart signs above
+/// every one of them, never one already used.
+#[tokio::test]
+async fn concurrent_requests_never_leave_a_lower_ts_stored() {
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let clock = clock();
+    let node = open(&cfg, &keys, &clock).unwrap();
+    let handle = node.rest_handle();
+    let taken: Vec<u64> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let handle = Arc::clone(&handle);
+                scope.spawn(move || {
+                    (0..20)
+                        .map(|_| handle.next_ts().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    let highest = *taken.iter().max().unwrap();
+    // Fewer than REST_TS_LEAD_SECS in one second: past that lead the next
+    // ts starts again at the clock, as the Python's does (the relay
+    // refuses one far ahead).
+    assert_eq!(taken.len(), 40);
+    node.stop().await;
+    drop(handle);
+    let again = open(&cfg, &keys, &clock).unwrap();
+    assert_eq!(again.rest().next_ts().unwrap(), highest + 1);
+    again.stop().await;
+}
+
 /// The client is the core's over the MLS store, a node's randomness may
 /// come from the caller, and neither shows a secret in its debug output.
 #[tokio::test]

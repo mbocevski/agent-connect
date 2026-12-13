@@ -845,7 +845,9 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
     }
 
     /// The next `ts`: strictly increasing, so two requests never share a
-    /// signature, and stored (`on_ts`) before the request goes out. One far
+    /// signature, and stored (`on_ts`) before the request goes out, under
+    /// the lock that hands it out: two requests at once store theirs in the
+    /// order they took them, so a lower one never overwrites a higher one. One far
     /// ahead of the clock (it was wrong once, then put right) is dropped:
     /// the relay refuses a `ts` more than 300 s off.
     ///
@@ -862,10 +864,10 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         }
         let ts = now.max(following);
         *last = ts;
-        drop(last);
         if let Some(on_ts) = &self.on_ts {
             on_ts(ts).map_err(RelayError::TsNotKept)?;
         }
+        drop(last);
         Ok(ts)
     }
 

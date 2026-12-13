@@ -322,6 +322,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // can't store (a stopped node's, or a failed write) is never signed.
         let stored = Arc::downgrade(&databases);
         let on_ts = move |ts: u64| -> Result<(), String> {
+            // A REST call from inside a store transaction would wait on its
+            // own connection's lock: refused, never a hang.
+            if crate::platform::in_transaction() {
+                return Err("inside a store transaction".into());
+            }
             let databases = stored.upgrade().ok_or("stopped")?;
             databases
                 .store()

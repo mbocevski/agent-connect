@@ -388,6 +388,44 @@ async fn a_ts_that_isnt_stored_is_never_signed() {
     assert_eq!(r.transport.requests().len(), 1);
 }
 
+/// A `ts` is stored under the lock that hands it out: `on_ts` runs while
+/// the next request waits, so two requests at once store theirs in the
+/// order they took them, and a lower one never overwrites a higher one.
+#[test]
+fn a_ts_is_stored_before_the_next_is_handed_out() {
+    let w = world("rest-ordered");
+    let rest: Arc<std::sync::OnceLock<Arc<Rest>>> = Arc::new(std::sync::OnceLock::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (inside, log) = (Arc::clone(&rest), Arc::clone(&seen));
+    let (transport, _incoming) = MemoryTransport::new(|_| json_answer(204, &json!({})));
+    let r = Arc::new(
+        RelayRest::new(
+            "https://relay.example.org/",
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            0,
+            Some(Box::new(move |ts| {
+                let r = inside.get().expect("set before any request");
+                let held = r.last_ts.try_lock().is_err();
+                log.lock().unwrap().push((ts, held));
+                Ok(())
+            })),
+        )
+        .unwrap(),
+    );
+    assert!(rest.set(Arc::clone(&r)).is_ok());
+    let first = r.next_ts().unwrap();
+    let second = r.next_ts().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(first, true), (second, true)],
+        "each stored while the lock is held"
+    );
+}
+
 // A responder's answer: every responder returns a `Result`.
 #[allow(clippy::unnecessary_wraps)]
 fn json_answer(status: u16, body: &Value) -> Result<HttpResponse, TransportError> {
