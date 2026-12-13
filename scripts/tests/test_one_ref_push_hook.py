@@ -104,6 +104,7 @@ def _configured(tmp_path: Path, *config: tuple[str, str]) -> Path:
         (("push.default", "something-new"),),
         (("remote.origin.push", "refs/heads/a"),),
         (("remote.origin.push", "refs/heads/*"),),
+        (("remote.origin.mirror", "true"),),
     ],
 )
 def test_a_configuration_that_pushes_several_refs_is_refused(
@@ -249,10 +250,13 @@ def test_a_real_git_push_with_no_refspec_is_refused_when_the_config_pushes_many(
     matching = git("-c", "push.default=matching", "push", "origin")
     assert matching.returncode != 0
     assert "push one branch at a time" in matching.stderr
-    # So does a remote that names several refs.
+    # So does a remote that names several refs, and a mirror.
     git("config", "remote.origin.push", "refs/heads/*")
     assert git("push", "origin").returncode != 0
     git("config", "--unset-all", "remote.origin.push")
+    git("config", "remote.origin.mirror", "true")
+    assert git("push", "origin").returncode != 0
+    git("config", "--unset-all", "remote.origin.mirror")
     # The current branch alone is fine.
     git("config", "push.default", "current")
     assert git("push", "origin").returncode == 0

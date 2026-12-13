@@ -13,8 +13,10 @@
 # is being pushed (the hook was run by hand) and it passes. AC_PUSH_ARGS (the
 # push's arguments after `git push`, one per line) replaces the lookup, for
 # tests. With no refspec on the command line, the configuration decides: a
-# `remote.<name>.push`, or a push.default that pushes more than the current
-# branch (matching, nothing, anything unknown), stops the push too.
+# `remote.<name>.push`, a mirror remote, or a push.default that pushes more than
+# the current branch (matching, nothing, anything unknown), stops the push too.
+# push.followTags adds annotated tags to a push; they point into the pushed
+# history, whose commits the other hooks check, so it isn't refused.
 set -uo pipefail
 
 fail() {
@@ -97,6 +99,9 @@ fi
 remote="${PRE_COMMIT_REMOTE_NAME:-${positional[0]:-origin}}"
 if [[ -n "$(git config --get-all "remote.$remote.push" 2>/dev/null)" ]]; then
     fail "remote.$remote.push in the git configuration names the refs this push carries"
+fi
+if [[ "$(git config --bool "remote.$remote.mirror" 2>/dev/null || true)" == "true" ]]; then
+    fail "remote.$remote.mirror pushes every ref"
 fi
 default="$(git config push.default 2>/dev/null || true)"
 case "$default" in
