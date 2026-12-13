@@ -8692,6 +8692,7 @@ reaches = "reads private runtime._engine"
 status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#create_and_checks",
 ]
 candidates = ["runtime/src/policy/tests.rs::invalid_changes"]
 note = ""
@@ -8943,7 +8944,10 @@ note = "The restricted token lists only tier groups and gets not_found for the o
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#walk",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
     "harness/tests/test_deliveries_api.py::test_long_polls_are_capped_and_the_human_gets_through",
@@ -8955,7 +8959,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#still",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -8967,7 +8974,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -8979,7 +8989,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#connected",
+]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
@@ -9027,7 +9040,10 @@ note = "The per_identity scenario has a capped pinned rule keeping a knock from 
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#relay_quota",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -9039,7 +9055,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#windows",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/src/knocks/owner.rs::a_window_saturates_at_its_cap",
@@ -9051,7 +9070,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#connected",
+]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
@@ -9063,7 +9085,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#clock_back",
+]
 candidates = [
     "harness/tests/test_fail_alone_paths.py::test_counts_that_cant_be_stored_are_retried",
     "runtime/tests/trust_rules_vectors.rs::a_stored_lifetime_that_isnt_an_integer_is_pythons_int_or_an_error",
@@ -9075,7 +9100,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#walk",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -9087,7 +9115,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#daily_ceiling",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -9114,7 +9145,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -9126,7 +9160,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#walk",
+]
 candidates = [
     "testdata/runtime-trust-evaluation.json",
     "runtime/src/ownerfile.rs::the_first_check_that_fails_answers",
@@ -9138,7 +9175,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#open_at_once",
+]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -9150,7 +9190,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#daily_ceiling",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -9162,7 +9205,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#daily_ceiling",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -9174,7 +9220,10 @@ note = ""
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
 status = "covered"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#windows",
+]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "harness/tests/test_rules_auto.py::test_an_abandoned_connections_messages_are_delivered",
@@ -10156,6 +10205,7 @@ covered_by = [
     "runtime/tests/trust_rules_vectors.rs::caps_are_kept_or_refused_as_the_python_does",
     "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#create_and_checks",
 ]
 candidates = [
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
@@ -10171,6 +10221,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
     "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+    "testdata/runtime-trust-service.json#hash_binding",
 ]
 candidates = [
     "core/tests/group.rs::update_commits_converge_and_change_sas",
@@ -10210,6 +10261,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
     "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
+    "testdata/runtime-trust-service.json#disable_and_remove",
 ]
 candidates = [
     "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
@@ -10317,6 +10369,7 @@ reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#create_and_checks",
 ]
 candidates = [
     "harness/tests/test_rules_auto.py::test_the_human_approved_instance_is_heard_while_the_rules_is_ending",
@@ -10540,6 +10593,7 @@ reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#gate",
 ]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
@@ -10656,6 +10710,7 @@ reaches = "uses ApiServer from agentconnect.runtime.api"
 status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#create_and_checks",
 ]
 candidates = [
     "harness/tests/test_rules_auto.py::test_the_kill_switch_ends_the_pinned_rules_connections",
@@ -10683,6 +10738,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
     "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+    "testdata/runtime-trust-service.json#gate",
 ]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
@@ -10697,6 +10753,7 @@ reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 status = "covered"
 covered_by = [
     "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#create_and_checks",
 ]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
