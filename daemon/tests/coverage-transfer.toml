@@ -10102,6 +10102,18 @@ candidates = [
 ]
 note = ""
 
+["test_store_pragmas.py::test_a_commit_survives_a_power_loss_so_the_store_syncs_in_full_mode"]
+area = "store_pragmas"
+reaches = "uses Store from agentconnect.store"
+status = "gap"
+covered_by = []
+candidates = [
+    "testdata/store-schema.json",
+    "runtime/tests/store_schema_vectors.rs::the_schema_is_the_python_stores",
+    "testdata/runtime-floor-store.json",
+]
+note = "a test must show the Rust store commits in FULL synchronous mode with WAL (ADR-004): nothing pins it on either runtime but this one"
+
 ["test_store_retention.py::test_a_groups_rows_and_keys_go_with_it"]
 area = "store_retention"
 reaches = "uses Store from agentconnect.store"
