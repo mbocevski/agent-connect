@@ -89,7 +89,7 @@ pub struct Built {
 }
 
 /// Why a commit wasn't built.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotBuilt {
     /// Nothing left to do: the leaves were committed, or the policy already
     /// says what the change asked for.
@@ -98,6 +98,11 @@ pub enum NotBuilt {
     Refused,
     /// Anything else.
     Other,
+    /// Not now: what the builder reads failed in a way that may pass (a
+    /// store error). The row is postponed with this [`Stop`] and the intent
+    /// is kept, as the Python's `StorageError` out of `_build_commit`
+    /// reaches the outbox loop; never a refusal.
+    Retry(Stop),
 }
 
 /// What [`CommitHost::discard_pending_unless_merged`] did.
@@ -672,6 +677,8 @@ fn build_commit<H: CommitHost + ?Sized>(
         Ok(out) => out,
         Err(why) => {
             let code = match why {
+                // Not now: postponed, nothing failed.
+                NotBuilt::Retry(stop) => return Err(stop),
                 NotBuilt::Benign => BENIGN,
                 NotBuilt::Refused => "not_permitted",
                 NotBuilt::Other => "not_built",

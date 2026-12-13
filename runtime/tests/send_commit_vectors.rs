@@ -275,6 +275,7 @@ impl CommitHost for Host<'_> {
             "benign" | "unchanged" => Err(NotBuilt::Benign),
             "refused" | "not_permitted" => Err(NotBuilt::Refused),
             "other" => Err(NotBuilt::Other),
+            "retry" => Err(NotBuilt::Retry(Stop::Transient)),
             _ => {
                 let msg_id = self.case["msg_id"].as_str().unwrap();
                 Ok(Built {
@@ -875,4 +876,28 @@ fn a_refused_commit_whose_stored_bytes_cant_be_read_stops() {
             .iter()
             .any(|x| x.starts_with("discard_pending_commit:"))
     );
+}
+
+/// A builder that can't read the store now (a knock's Add whose row read
+/// failed) postpones the row: nothing is sent, the intent isn't failed, and
+/// the row runs again, as the Python's `StorageError` out of `_build_commit`
+/// reaches the outbox loop.
+#[test]
+fn a_commit_its_builder_cant_build_now_is_postponed_not_failed() {
+    for intent in [
+        r#"{"intent": {"type": "knock_add", "request_id": "kn-1"}}"#,
+        r#"{"intent": {"type": "add", "request_id": "jr-1"}}"#,
+    ] {
+        let mut case = plain_case(intent, &["ok"]);
+        case["build"] = json!("retry");
+        let (result, calls) = run_plain(&case);
+        assert_eq!(result, Err(Stop::Transient), "{intent}");
+        assert!(
+            !calls.iter().any(|c| c.starts_with("knock_add_failed")
+                || c.starts_with("set_approval_status")
+                || c.starts_with("request")
+                || c.starts_with("update_outbox")),
+            "{intent}: {calls:?}"
+        );
+    }
 }

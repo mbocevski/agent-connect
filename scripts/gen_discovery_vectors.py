@@ -24,6 +24,10 @@ be checked against them.
   knock (``KnockService``: the approvals the human sees, the human's and a
   rule's approval, what lapses, and an approval that fails), its
   surroundings scripted (``runtime/tests/knock_approve_vectors.rs``).
+* ``testdata/runtime-knock-add.json``: an approved knock's Add and its
+  Welcome (``KnockService``: ``build_add``, ``after_add`` and
+  ``_refused_after_add``), its surroundings scripted
+  (``runtime/tests/knock_add_vectors.rs``).
 * ``testdata/runtime-drafts.json``: the owner's listing drafts
   (``agentconnect.runtime.listing``): ``_draft`` and ``preview`` through a
   stand-in engine and store, ``trust.says_human_approves``, and the API's
@@ -132,6 +136,7 @@ LISTINGS_OUT = ROOT / "testdata" / "runtime-listings.json"
 KNOCK_REQUESTS_OUT = ROOT / "testdata" / "runtime-knock-requests.json"
 KNOCK_OWNER_OUT = ROOT / "testdata" / "runtime-knock-owner.json"
 KNOCK_APPROVE_OUT = ROOT / "testdata" / "runtime-knock-approve.json"
+KNOCK_ADD_OUT = ROOT / "testdata" / "runtime-knock-add.json"
 DRAFTS_OUT = ROOT / "testdata" / "runtime-drafts.json"
 OWNER_DOMAINS_OUT = ROOT / "testdata" / "runtime-owner-domains.json"
 SCHEDULE_OUT = ROOT / "testdata" / "runtime-owner-domain-schedule.json"
@@ -2212,6 +2217,288 @@ def knock_approve_vectors() -> dict[str, Any]:
                 "config": APPROVE_CONFIG,
             }
             steps = [_approve_step(world, step) for step in _approve_cases(world)]
+        finally:
+            store.close()
+    return {"setup": setup, "steps": steps}
+
+
+# -- the owner: an approved knock's Add, and its Welcome ------------------------
+
+ADD_MAILBOX = "mb-me"
+
+
+class _AddWorld(_ApproveWorld):
+    """The approval world, with what an approved knock's Add needs besides:
+    the core's restoring and adding of the knock, the relay's answer to the
+    Welcome, and the group shown to the agent, scripted and logged; the
+    outbox's rows are the real store's."""
+
+    def __init__(self, store: Any) -> None:
+        from agentconnect.relay import RelayError  # noqa: PLC0415
+
+        super().__init__(store)
+        knocks = knocks_module()
+        log, world, engine = self.log, self, self.engine
+
+        def restore_knock(secret: bytes) -> Any:
+            return ("verified", len(secret))
+
+        def add_knock(gid: bytes, verified: Any) -> dict[str, Any]:
+            log.append(["add_knock", _b64(gid), verified[1]])
+            failed = world.step.get("core")
+            if failed is not None:
+                raise _core_error(failed)
+            return dict(world.step["built"])
+
+        async def request(frame: dict[str, Any], msg_id: str) -> None:
+            log.append(["request", json.loads(json.dumps(frame)), msg_id])
+            refused = world.step.get("refuse")
+            if refused is not None:
+                raise RelayError(refused)
+
+        def reveal_to_agent(group_id: str) -> list[Any]:
+            log.append(["reveal", group_id])
+            return []
+
+        async def notify(event: Any) -> None:
+            log.append(["notify_now", event])
+
+        engine.client.restore_knock = restore_knock
+        engine.client.add_knock = add_knock
+        engine.options = types.SimpleNamespace(testing=None)
+        engine.mailbox = ADD_MAILBOX
+        engine._request = request
+        engine.reveal_to_agent = reveal_to_agent
+        engine._notify = notify
+        s = self.service
+        for name in ("_core_clock", "build_add", "after_add", "_refused_after_add"):
+            setattr(s, name, types.MethodType(getattr(knocks.KnockService, name), s))
+
+
+def _add_step(world: _AddWorld, step: dict[str, Any]) -> dict[str, Any]:
+    """Run one step with ``knocks.still_approves`` scripted and
+    ``knocks.new_msg_id`` counting, both put back after it."""
+    knocks = knocks_module()
+    real = (knocks.still_approves, knocks.new_msg_id)
+
+    def still_approves(  # noqa: PLR0913 - its signature
+        store: Any, request: Any, rule: str, digest: str, *, active: bool, restricted: bool
+    ) -> bool:
+        world.log.append(["still_approves", _request_json(request), rule, digest])
+        return bool(step.get("stands"))
+
+    def new_msg_id() -> str:
+        world.msg_ids += 1
+        return f"msg-{world.msg_ids}"
+
+    try:
+        setattr(knocks, "still_approves", still_approves)  # noqa: B010 - the scripted evaluation
+        setattr(knocks, "new_msg_id", new_msg_id)  # noqa: B010 - ids the file can keep
+        return _run_add_step(world, step)
+    finally:
+        setattr(knocks, "still_approves", real[0])  # noqa: B010 - put back as found
+        setattr(knocks, "new_msg_id", real[1])  # noqa: B010
+
+
+def _run_add_step(world: _AddWorld, step: dict[str, Any]) -> dict[str, Any]:
+    from agentconnect.runtime.engine import DaemonError, TransientError  # noqa: PLC0415
+
+    s, store = world.service, world.real
+    world.step, world.clock[0] = step, step.get("at", world.clock[0])
+    world.log.clear()
+    out: dict[str, Any] = dict(step)
+    op, request_id = step["op"], step.get("request_id", "")
+    try:
+        if op == "sql":
+            store._db.execute(step["sql"], [_sql_param(p) for p in step["params"]])
+            out["result"] = None
+        elif op == "approve":
+            out["result"] = s.approve(request_id, step.get("purpose"))
+        elif op == "approve_auto":
+            out["result"] = s.approve_auto(request_id)
+        elif op == "build_add":
+            built = s.build_add(_unb64(step["group_id"]), {"request_id": request_id})
+            out["result"] = built
+        elif op == "refused_after_add":
+            out["result"] = s._refused_after_add(request_id, store.knock_request(request_id))
+        else:
+            row = store.outbox_row(step["seq"])
+            group = store.group(step["group_id"])
+            payload = json.loads(row.payload) if isinstance(row.payload, str) else row.payload
+            intent = payload["intent"]
+            asyncio.run(s.after_add(step["seq"], group, intent, payload))
+            out["result"] = None
+    except DaemonError as e:
+        out["error"] = {"code": e.code, "message": str(e)}
+    except TransientError as e:
+        out["error"] = {"stop": type(e).__name__}
+    except ac.AgentConnectError as e:
+        out["error"] = {"core": str(getattr(e, "kind", ""))}
+    except RuntimeError as e:
+        out["error"] = {"raised": type(e).__name__}
+    out["log"] = list(world.log)
+    out["tables"] = _approve_tables(store)
+    return out
+
+
+def _add_cases(world: _AddWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of cases
+    now, ids = APPROVE_NOW, world.ids
+    knocks = knocks_module()
+    cases: list[dict[str, Any]] = []
+
+    def rid(n: int) -> str:
+        return str(knocks.knock_request_id(bytes([60 + n]) * 16))
+
+    def gid(made: int) -> str:
+        return _b64(bytes([0xA0 + made]) * 16)
+
+    def sql(text: str, *params: Any) -> None:
+        cases.append({"op": "sql", "sql": text, "params": list(params), "at": now})
+
+    def seed(n: int, who: str, **over: Any) -> None:
+        door_id, directory, name = OWNER_DOORS["a"]
+        row = {
+            "request_id": rid(n),
+            "knock_id": f"k-{n}",
+            "door_id": door_id,
+            "directory": directory,
+            "name": name,
+            "identity": ids[who],
+            "mailbox_id": f"mb-{who}",
+            "kp_ref": f"kp-{n}",
+            "display_name": who.title(),
+            "note": f"note {n}",
+            "ts": now - 5,
+            "lapses_at": now + 3_600,
+            "received_at": now + n,
+            "status": "pending",
+            "rule": None,
+            "anchor": None,
+            "rule_hash": None,
+            "owner_domain": None,
+            "owner_check": None,
+            "intro_id": None,
+            "group_id": None,
+        } | over
+        columns = list(row)
+        sql(
+            f"INSERT INTO knock_requests ({', '.join(columns)}, knock) "  # noqa: S608 - its own columns
+            f"VALUES ({', '.join('?' for _ in columns)}, ?)",
+            *(row[c] for c in columns),
+            # One seeded byte, repeated: a random key-like value trips the
+            # secret scan.
+            {"blob": _b64(bytes([9]) * 40)},
+        )
+
+    def step(op: str, n: int | None = None, at: int = now, **more: Any) -> None:
+        case: dict[str, Any] = {"op": op, "at": at} | more
+        if n is not None:
+            case["request_id"] = rid(n)
+        cases.append(case)
+
+    built = {
+        "epoch": 1,
+        "msg_id": "commit-1",
+        "routing": ["mb-me"],
+        "commit": _b64(bytes([5]) * 12),
+        "welcome": _b64(bytes([6]) * 12),
+    }
+    welcome = {"welcome": _b64(bytes([6]) * 12)}
+    outbox_seq = 2  # the fixture's two rows; each approval queues two more
+
+    def add_row(made: int) -> int:
+        # An approval queues its group.create frame, then its knock_add.
+        return outbox_seq + 2 * made
+
+    def payload(seq: int, n: int, **fields: Any) -> None:
+        body = {"intent": {"type": "knock_add", "request_id": rid(n)}} | fields
+        sql("UPDATE outbox SET payload = ? WHERE seq = ?", json.dumps(body), seq)
+
+    # Alice's knock approved: its group is the first made.
+    seed(1, "alice")
+    step("approve", 1, purpose="Plans")
+    # The Add built: the knock checked again, then added by the core.
+    step("build_add", 1, group_id=gid(1), built=built)
+    step("build_add", 1, group_id=gid(1), core="key_package_reused")
+    step("build_add", 1, group_id=gid(2), built=built)
+    # The last second it may still be added (`>` its lapse less the margin).
+    step("build_add", 1, at=now + 3_540, group_id=gid(1), built=built)
+    step("build_add", 1, at=now + 3_541, group_id=gid(1), built=built)
+    step("build_add", 99, group_id=gid(1), built=built)
+    # The Welcome: a retry the relay asks for (the outbox pauses, or tries
+    # the row again), its message id kept; then a failpoint after it went
+    # out; then sent, and the knock approved and shown to the agent.
+    payload(add_row(1), 1, **welcome)
+    step("after_add", 1, seq=add_row(1), group_id=gid(1), refuse="rate_limited")
+    step("after_add", 1, seq=add_row(1), group_id=gid(1), refuse="internal")
+    # The relay's quota for the knocker: sent again later, never failed.
+    step("after_add", 1, seq=add_row(1), group_id=gid(1), refuse="quota_exceeded")
+    step("after_add", 1, seq=add_row(1), group_id=gid(1), failpoint="knock_add.after_welcome")
+    step("after_add", 1, seq=add_row(1), group_id=gid(1))
+    step("after_add", 1, seq=add_row(1), group_id=gid(1))
+    # Bob's: the relay refuses its Welcome for good.
+    seed(2, "bob")
+    step("approve", 2, purpose="Plans")
+    payload(add_row(2), 2, **welcome)
+    step("after_add", 2, seq=add_row(2), group_id=gid(2), refuse="not_member")
+    # Carol's: too late for the knocker, who has stopped waiting.
+    seed(3, "carol")
+    step("approve", 3, purpose="Plans")
+    payload(add_row(3), 3, **welcome)
+    step("after_add", 3, at=now + 3_836, seq=add_row(3), group_id=gid(3))
+    # Dave's: its Welcome already sent; nothing more goes out.
+    seed(4, "dave")
+    step("approve", 4, purpose="Plans")
+    payload(add_row(4), 4, welcome_sent=True, welcome_msg_id="msg-old", **welcome)
+    step("after_add", 4, seq=add_row(4), group_id=gid(4))
+    # Rules' knocks: one whose rule still approves, one it no longer does,
+    # one withdrawn while the Add was on its way, one past its lifetime.
+    for n, who in ((5, "erin"), (6, "frank"), (7, "grace"), (8, "bob")):
+        seed(n, who, status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
+        step("approve_auto", n, stands=True)
+    made = 4
+    step("refused_after_add", 5, stands=True)
+    step("after_add", 5, seq=add_row(made + 1), group_id=gid(made + 1), stands=True)
+    step("after_add", 6, seq=add_row(made + 2), group_id=gid(made + 2), stands=False)
+    sql(
+        "UPDATE knock_requests SET rule_hash = ? WHERE request_id = ?",
+        "withdrawn:rule_removed",
+        rid(7),
+    )
+    step("refused_after_add", 7, stands=True)
+    step("after_add", 7, seq=add_row(made + 3), group_id=gid(made + 3), stands=True)
+    sql(
+        "UPDATE auto_connections SET ended_at = ? WHERE request_id = ?",
+        now,
+        rid(8),
+    )
+    step("after_add", 8, seq=add_row(made + 4), group_id=gid(made + 4), stands=True)
+    # Not approving any more: nothing.
+    step("after_add", 2, seq=add_row(2), group_id=gid(2))
+    return cases
+
+
+def knock_add_vectors() -> dict[str, Any]:
+    """An approved knock's Add and Welcome on a copy of the data-directory
+    fixture, for ``testdata/runtime-knock-add.json``."""
+    from agentconnect.store import Store  # noqa: PLC0415
+
+    key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "daemon.sqlite3"
+        shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+        store = Store(path, key)
+        try:
+            world = _AddWorld(store)
+            setup = {
+                "ids": world.ids,
+                "doors": OWNER_DOORS,
+                "limits": OWNER_LIMITS,
+                "now": OWNER_NOW,
+                "config": APPROVE_CONFIG,
+                "mailbox": ADD_MAILBOX,
+            }
+            steps = [_add_step(world, step) for step in _add_cases(world)]
         finally:
             store.close()
     return {"setup": setup, "steps": steps}
@@ -4575,6 +4862,7 @@ def outputs() -> dict[Path, str]:
         KNOCK_REQUESTS_OUT: render(knock_requests_vectors()),
         KNOCK_OWNER_OUT: render(knock_owner_vectors()),
         KNOCK_APPROVE_OUT: render(knock_approve_vectors()),
+        KNOCK_ADD_OUT: render(knock_add_vectors()),
         DRAFTS_OUT: render(drafts_vectors()),
         OWNER_DOMAINS_OUT: render(owner_domain_vectors()),
         SCHEDULE_OUT: render(schedule_vectors()),

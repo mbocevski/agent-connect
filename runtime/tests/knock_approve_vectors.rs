@@ -421,6 +421,30 @@ impl KnockOwnerHost for Host {
         self.log(json!(["approved", group_id, "knock", request_id]));
         Ok(Vec::new())
     }
+    // An approved knock's Add: runtime/tests/knock_add_vectors.rs.
+    fn add_knock(
+        &self,
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<agentconnect_runtime::commit::Built, CoreError> {
+        unreachable!("no Add is built here")
+    }
+    fn mailbox(&self) -> String {
+        unreachable!("no Add is built here")
+    }
+    fn request<'a>(
+        &'a self,
+        _: Json,
+        _: &'a str,
+    ) -> agentconnect_runtime::send::BoxFuture<
+        'a,
+        Result<Result<(), agentconnect_runtime::commit::Refusal>, agentconnect_runtime::send::Stop>,
+    > {
+        unreachable!("no Add is built here")
+    }
+    fn reveal_to_agent(&self, _: &mut dyn Tx, _: &str) -> Result<Vec<Event>, StorageError> {
+        unreachable!("no Add is built here")
+    }
 }
 
 fn cell(v: &SqlValue) -> Value {
@@ -792,58 +816,71 @@ fn every_table(tx: &dyn Tx) -> Vec<Value> {
 
 /// An approval that fails writes the decision, the group's end, its
 /// invites closed and the event; whichever write fails, the caller that
-/// goes on and commits keeps none of them, and the core's delete and the
-/// notice never go out.
+/// goes on keeps none of them, and the core's delete and the notice never
+/// go out.
+///
+/// One store for every attempt: each runs in a transaction rolled back
+/// afterwards, the tables compared inside it as the caller would commit
+/// them; its after-commit scope still ends as committed, so anything the
+/// approval left to tell would be told. The last attempt, every write
+/// passing, commits for real.
 #[test]
 fn an_approval_that_fails_is_all_or_nothing() {
     // Alice's knock approved: a group nobody else is in, with an invite.
-    let attempt = |fail_on: usize| {
-        let (_dir, owner, setup) = fresh();
-        seed(
-            &owner,
-            setup["ids"]["alice"].as_str().unwrap(),
-            "pending",
-            None,
-            "",
-        );
+    let (_dir, owner, setup) = fresh();
+    seed(
+        &owner,
+        setup["ids"]["alice"].as_str().unwrap(),
+        "pending",
+        None,
+        "",
+    );
+    script(&owner, json!({}));
+    let approved = owner.approve(&human(), "kn-1", Some("Plans")).unwrap();
+    let Json::String(group_id) = field(&approved, "group_id") else {
+        panic!("a group")
+    };
+    execute(
+        &owner,
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('inv-1', ?, 0, 1, 0)",
+        &[text(group_id)],
+    );
+    let host = owner.host();
+    let (id, code) = ("kn-1", "relay_refused");
+    let attempt = |fail_on: usize, keep: bool| {
         script(&owner, json!({}));
-        let approved = owner.approve(&human(), "kn-1", Some("Plans")).unwrap();
-        let Json::String(group_id) = field(&approved, "group_id") else {
-            panic!("a group")
-        };
-        execute(
-            &owner,
-            "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
-             VALUES ('inv-1', ?, 0, 1, 0)",
-            &[text(group_id)],
-        );
-        script(&owner, json!({}));
-        let host = owner.host();
-        let (id, code) = ("kn-1", "relay_refused");
-        let before = host.store.transaction(|tx| Ok(every_table(tx))).unwrap();
-        let (writes, failed) = after_commit::transaction(|| {
-            host.store.transaction(|tx| {
+        let mut seen = None;
+        after_commit::transaction(|| {
+            let done = host.store.transaction(|tx| {
+                let before = every_table(tx);
                 let mut failing = Failing {
                     inner: tx,
                     fail_on,
                     writes: 0,
                 };
                 let failed = owner::add_failed(host, &mut failing, id, code).is_err();
-                // The caller goes on, and commits.
-                Ok((failing.writes, failed))
-            })
+                let writes = failing.writes;
+                // The caller goes on: what it would commit.
+                seen = Some((writes, failed, every_table(tx) == before));
+                if keep {
+                    Ok(())
+                } else {
+                    Err(StorageError::Backend("the next attempt".into()))
+                }
+            });
+            assert_eq!(done.is_ok(), keep);
+            Ok::<(), ()>(())
         })
         .unwrap();
-        let after = host.store.transaction(|tx| Ok(every_table(tx))).unwrap();
-        let log = host.log.lock().unwrap().clone();
-        (writes, failed, before == after, log)
+        let (writes, failed, same) = seen.unwrap();
+        (writes, failed, same, host.log.lock().unwrap().clone())
     };
-    let (count, failed, same, log) = attempt(usize::MAX);
+    let (count, failed, same, _) = attempt(usize::MAX, false);
     assert!(!failed && !same, "it writes");
-    assert!(log.contains(&json!(["notify", ["knock_approval_failed"]])));
     assert!(count > 3, "add_failed writes more than once: {count}");
     for fail_on in 1..=count {
-        let (_, failed, same, log) = attempt(fail_on);
+        let (_, failed, same, log) = attempt(fail_on, false);
         assert!(failed, "write {fail_on} fails");
         assert!(same, "write {fail_on} failed, nothing kept");
         assert!(
@@ -852,6 +889,10 @@ fn an_approval_that_fails_is_all_or_nothing() {
             "write {fail_on} failed, nothing told: {log:?}"
         );
     }
+    let (_, failed, _, log) = attempt(usize::MAX, true);
+    assert!(!failed);
+    assert!(log.contains(&json!(["notify", ["knock_approval_failed"]])));
+    assert!(log.iter().any(|e| e[0] == "delete_group"), "{log:?}");
 }
 
 // -- what the vectors can't reach ------------------------------------------------
