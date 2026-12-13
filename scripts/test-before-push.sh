@@ -44,7 +44,8 @@ head="$(git rev-parse HEAD)"
 rm -f "$marker"
 
 out="$(mktemp)"
-trap 'rm -f "$out"' EXIT
+since="$(mktemp)"
+trap 'rm -f "$out" "$since"' EXIT
 (
     cd "$root"
     PRE_COMMIT_TO_REF="$head" PRE_COMMIT_REMOTE_BRANCH="refs/heads/$branch" \
@@ -63,6 +64,14 @@ fi
 [[ "$(git rev-parse HEAD)" == "$head" ]] || fail "HEAD moved while the tests ran; not recording a tested commit"
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] \
     || fail "the working tree changed while the tests ran; not recording a tested commit"
+# A tracked file changed and put back during the run leaves the status clean and
+# the tests having run on other content: a file written since the run began
+# (newer than $since, which was made just before it) is such a change, whatever
+# it holds now.
+# shellcheck disable=SC2016 # the loop is the inner bash's, and expands there
+newer='for f; do if [[ "$f" -nt "$SINCE" ]]; then echo "$f"; fi; done'
+touched="$(git -C "$root" ls-files -z | (cd "$root" && SINCE="$since" xargs -0 bash -c "$newer" bash) | sed -n 1p)"
+[[ -z "$touched" ]] || fail "$touched was written while the tests ran; not recording a tested commit"
 
 tmp="$(mktemp "$marker.XXXXXX")"
 printf '%s\n' "$head" >"$tmp"

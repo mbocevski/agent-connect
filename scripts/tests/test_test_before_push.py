@@ -302,3 +302,52 @@ def test_pr_and_update_branch_run_the_tests_before_the_push() -> None:
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         assert code.index("test-before-push.sh") < code.index("git push"), name
         assert code.index("test-before-push.sh") < code.index("ssh-keepalive.sh"), name
+
+
+def test_a_tracked_file_changed_and_put_back_during_the_run_records_nothing(
+    checkout: Checkout,
+) -> None:
+    """The status is clean afterwards, and the tests ran on other content."""
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\necho broken >"$PWD/a.txt"\ngit checkout -q -- a.txt\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert checkout.git("status", "--porcelain") == ""
+    assert "a.txt was written while the tests ran" in result.stderr
+    assert not checkout.marker.exists()
+    # The hook, finding no marker, runs the tests for the commit when the push comes.
+    assert checkout.hook().returncode == 0
+    assert checkout.calls() == ["tests", "tests"]
+
+
+def test_a_write_of_the_same_content_during_the_run_records_nothing_either(
+    checkout: Checkout,
+) -> None:
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\n'
+        'cp "$PWD/a.txt" "$PWD/a.txt.copy" && mv "$PWD/a.txt.copy" "$PWD/a.txt"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert not checkout.marker.exists()
+
+
+def test_files_that_are_not_tracked_may_be_written_during_the_run(checkout: Checkout) -> None:
+    """Build output and caches are ignored files; nothing tracked is touched."""
+    (checkout.work / ".gitignore").write_text("out/\n", encoding="utf-8")
+    checkout.git("add", ".gitignore")
+    checkout.git("commit", "-qm", "chore: ignore out")
+    working = checkout.tmp / "bin" / "just"
+    working.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\nmkdir -p "$PWD/out" && echo built >"$PWD/out/x"\n'
+        'echo "fast-tests: passed in 0 s"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
