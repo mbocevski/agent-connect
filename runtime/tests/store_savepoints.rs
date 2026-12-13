@@ -18,7 +18,7 @@ use agentconnect_runtime::store::policy::{
     self, AuditKeep, AuditRow, TranscriptKeep, TranscriptRow,
 };
 use agentconnect_runtime::store::queue::{self, Audience};
-use agentconnect_runtime::store::{events, inbox, knocks, outbox, settled, tasks};
+use agentconnect_runtime::store::{budgets, events, inbox, knocks, outbox, settled, tasks};
 use sha2::{Digest, Sha256};
 
 fn testdata(name: &str) -> PathBuf {
@@ -1196,4 +1196,88 @@ fn a_step_outside_a_transaction_runs_what_it_leaves_at_once() {
         })
         .unwrap();
     assert_eq!(*ran.lock().unwrap(), vec!["at once"]);
+}
+
+fn budget(key: &str) -> budgets::Item {
+    budgets::Item {
+        key: key.into(),
+        amount: 1,
+        limit: 5,
+    }
+}
+
+#[test]
+fn a_budget_give_back_is_all_or_nothing() {
+    let items = [budget("tier/a"), budget("tier/b")];
+    all_or_nothing(
+        "give_back",
+        |tx| budgets::take(tx, &items, 7).map(drop),
+        |tx| budgets::give_back(tx, &items, 7),
+    );
+}
+
+/// The caller's transaction, failing the second budget update and every
+/// `ROLLBACK TO`.
+struct GiveBackStuck<'a> {
+    inner: &'a mut dyn Tx,
+    updates: usize,
+}
+
+impl Tx for GiveBackStuck<'_> {
+    fn query(&self, sql: &str, p: &[SqlValue]) -> Result<Rows, StorageError> {
+        self.inner.query(sql, p)
+    }
+    fn execute(&mut self, sql: &str, p: &[SqlValue]) -> Result<Executed, StorageError> {
+        if sql.starts_with("ROLLBACK TO") {
+            return Err(StorageError::Backend("rollback failed".into()));
+        }
+        if sql.starts_with("UPDATE tier_budgets") {
+            self.updates += 1;
+            if self.updates == 2 {
+                return Err(StorageError::Backend("injected".into()));
+            }
+        }
+        self.inner.execute(sql, p)
+    }
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+}
+
+/// A give back whose failed update can't be rolled back poisons the
+/// caller's transaction, as every store step does: its commit fails, and
+/// the first item's slot isn't given back alone.
+#[test]
+fn a_give_back_that_cant_be_rolled_back_keeps_nothing() {
+    use agentconnect_runtime::platform::POISONED;
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    let items = [budget("tier/a"), budget("tier/b")];
+    store
+        .transaction(|tx| budgets::take(tx, &items, 7))
+        .unwrap();
+    let used = |store: &SqlStore| {
+        store
+            .transaction(|tx| tx.query("SELECT key, used FROM tier_budgets ORDER BY key", &[]))
+            .unwrap()
+    };
+    let before = used(&store);
+    let committed = store.transaction(|tx| {
+        let mut stuck = GiveBackStuck {
+            inner: tx,
+            updates: 0,
+        };
+        let given = budgets::give_back(&mut stuck, &items, 7);
+        assert!(
+            matches!(&given, Err(StorageError::Aborted(why)) if why == POISONED),
+            "{given:?}"
+        );
+        // The caller goes on, and commits.
+        Ok(())
+    });
+    assert!(
+        matches!(&committed, Err(StorageError::Aborted(why)) if why == POISONED),
+        "{committed:?}"
+    );
+    assert_eq!(used(&store), before, "nothing given back");
 }
