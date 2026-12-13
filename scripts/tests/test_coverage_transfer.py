@@ -191,6 +191,11 @@ STALE_NOTES = [
     "it hasn\u2019t LANDED",
     "not\u00a0merged\tyet",
     "not   on\n main",
+    "pinned once the port isn't merged any more",
+    "the knocker's vectors, not yet merged",
+    "its vectors are yet to merge",
+    "flip to covered when it merges",
+    "the knock timer hasn\u2019t merged",
 ]
 
 FINE_NOTES = [
@@ -204,6 +209,7 @@ FINE_NOTES = [
     "merge_pending_commit runs once",
     "after the commit merges the epoch moves",
     "it merges the pending commit",
+    "until the pending commit merges the epoch stays",
 ]
 
 

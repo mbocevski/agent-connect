@@ -255,6 +255,11 @@ def _case_names(value: object) -> set[str]:
 #: ("pending", "not yet").
 PORT_STATUS = re.compile(
     r"\bunmerged\b|\bnot merged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b"
+    # A merge said not to have happened yet, or due: "isn't merged", "yet to
+    # merge", "when it merges". "Until" isn't one: MLS says "until the
+    # commit merges".
+    r"|\b(isn.?t|is not|not yet|hasn.?t|yet to)\b[\w\s']{0,15}\bmerg"
+    r"|\bwhen (it|the port) merges\b"
 )
 
 
