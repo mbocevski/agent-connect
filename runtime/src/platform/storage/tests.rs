@@ -404,15 +404,15 @@ fn without_waiting_restores_the_busy_timeout_however_it_ends() {
 }
 
 /// A refusal under the core's client lock: a panic in a debug build, so a
-/// regression fails its tests instead of being retried as transient; the
-/// store's error in a release build.
+/// regression fails its tests; in a release build,
+/// [`StorageError::LockOrder`], which no retry passes.
 pub(crate) fn refused_under_core_lock(refused: std::thread::Result<Result<(), StorageError>>) {
     if cfg!(debug_assertions) {
         assert!(refused.is_err(), "a debug build panics: {refused:?}");
     } else {
         let refused = refused.expect("a release build refuses");
         assert!(
-            matches!(&refused, Err(StorageError::Backend(why)) if why == UNDER_CORE_LOCK),
+            matches!(&refused, Err(StorageError::LockOrder(why)) if why == UNDER_CORE_LOCK),
             "{refused:?}"
         );
     }

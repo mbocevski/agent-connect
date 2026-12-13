@@ -91,7 +91,9 @@ impl Failure {
     /// A step that went through the store and failed there, by its type
     /// only: a row the store can't read fails the message alone (reading
     /// it again finds the same; logged by its table and column, never its
-    /// value), and any other failure of the store's is retried.
+    /// value), and so does a store transaction asked for under the core's
+    /// client lock (a lock-order bug, logged as an error); any other
+    /// failure of the store's is retried.
     #[must_use]
     pub fn of_storage(e: &crate::platform::StorageError) -> Self {
         if let crate::platform::StorageError::Corrupt(what) = e {
@@ -100,6 +102,15 @@ impl Failure {
                 kind: Kind::Fails,
                 group_id: None,
                 reason: "CorruptRow".into(),
+            };
+        }
+        if let crate::platform::StorageError::LockOrder(what) = e {
+            // A bug, never the peer's: said loudly, and not retried.
+            tracing::error!(what = %what, "store_lock_order_broken");
+            return Self {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "LockOrder".into(),
             };
         }
         Self {

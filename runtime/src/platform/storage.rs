@@ -52,6 +52,12 @@ pub enum StorageError {
     /// fails, and isn't retried.
     #[error("unreadable row: {0}")]
     Corrupt(String),
+    /// A store transaction asked for under the core's client lock
+    /// ([`UNDER_CORE_LOCK`]): a bug in the node's lock order, refused rather
+    /// than waited for. Asking again meets the same lock, so it isn't
+    /// retried.
+    #[error("lock order: {0}")]
+    LockOrder(String),
 }
 
 impl StorageError {
@@ -59,6 +65,13 @@ impl StorageError {
     #[must_use]
     pub fn is_corrupt(&self) -> bool {
         matches!(self, Self::Corrupt(_))
+    }
+
+    /// A failure no retry passes: a row no reader can interpret, or a lock
+    /// order the node broke. Whatever meets it fails alone.
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::Corrupt(_) | Self::LockOrder(_))
     }
 }
 
@@ -145,9 +158,9 @@ pub fn core_client_held() -> bool {
 /// Marks the core's client lock held on this thread for as long as it
 /// lives. The client lock is a leaf: nothing is taken while it is held, a
 /// store transaction least of all (the order is a store transaction, then
-/// the client lock). So a transaction asked for under it is refused with
-/// [`UNDER_CORE_LOCK`] at once, where waiting could deadlock against a
-/// thread that took them the right way round. Not `Send`: it stays on the
+/// the client lock). So a transaction asked for under it is refused at
+/// once ([`StorageError::LockOrder`]; a debug build panics), where waiting
+/// could deadlock against a thread that took them the right way round. Not `Send`: it stays on the
 /// thread that counted it, as the guard it goes with does.
 #[derive(Debug)]
 pub struct CoreHeld(std::marker::PhantomData<*const ()>);
@@ -255,12 +268,12 @@ impl Sql {
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        // A release build refuses it as the store's error; a debug build
-        // panics, so the regression fails its tests instead of being
-        // retried as a transient failure.
+        // A debug build panics, so the regression fails its tests; a release
+        // build refuses it as a lock-order bug, which fails what asked for
+        // it alone instead of being retried.
         debug_assert!(!core_client_held(), "{UNDER_CORE_LOCK}");
         if core_client_held() {
-            return Err(StorageError::Backend(UNDER_CORE_LOCK.into()));
+            return Err(StorageError::LockOrder(UNDER_CORE_LOCK.into()));
         }
         let mut conn = self.lock();
         let _open = Open::enter();
