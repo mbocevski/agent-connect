@@ -174,22 +174,27 @@ def generate(
     *,
     refresh_candidates: bool = False,
 ) -> dict[str, Entry]:
-    """The map's entries: ``kept``'s fields over fresh ones. An entry's
-    candidates are suggested again only when it has none, or when
-    ``refresh_candidates`` asks for it and the entry is unreviewed."""
+    """The map's entries: ``kept``'s fields over fresh ones. A kept candidate
+    that is no longer in ``pool`` (its test or file is gone) is dropped. An
+    entry's candidates are suggested again only when it is new, when the
+    dropped ones were all it had, or when ``refresh_candidates`` asks for it
+    and the entry is unreviewed. An entry that had none keeps none: the
+    generator found nothing for it then, and a write mustn't touch it for
+    every Rust test added since."""
     out = {}
     for test in sorted(tests):
         old = kept.get(test, {})
         reviewed = old.get("status", "unreviewed") != "unreviewed"
+        had = old.get("candidates")
+        still = [ref for ref in had or [] if ref in pool]
+        keep = had is not None and (still or not had) and (reviewed or not refresh_candidates)
         out[test] = {
             "area": area_of(test),
             "reaches": tests[test],
             "status": old.get("status", "unreviewed"),
             "covered_by": list(old.get("covered_by", [])),
             "note": old.get("note", ""),
-            "candidates": list(old["candidates"])
-            if "candidates" in old and (reviewed or not refresh_candidates)
-            else candidates(test, pool),
+            "candidates": still if keep else candidates(test, pool),
         }
     return out
 
