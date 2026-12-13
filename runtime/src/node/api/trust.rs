@@ -40,6 +40,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request,
+    /// which no agent caller has, so a call without one doesn't compile.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.trust_rules();
+    /// }
+    /// ```
     pub fn trust_rules(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
         let rules = self.api_tx(|tx| store::rules(tx))?;
         Ok(Json::Object(vec![(
@@ -53,6 +65,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// `404 not_found` for no such rule, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request,
+    /// which no agent caller has, so a call without one doesn't compile.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.trust_rule("pinned");
+    /// }
+    /// ```
     pub fn trust_rule(&self, _human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
         self.api_tx(|tx| store::rule(tx, name))?
             .map(rule_json)
@@ -144,6 +168,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// `501 not_ported`, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request,
+    /// which no agent caller has, so a call without one doesn't compile.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.trust_connections();
+    /// }
+    /// ```
     pub fn trust_connections(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
         self.route(|t| {
             let host = ApiHost::new(t);

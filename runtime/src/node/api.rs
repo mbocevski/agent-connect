@@ -258,7 +258,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let out = self.transact(None, |t| {
             let (answer, hit) = body(t);
             if let Some(port) = hit {
-                debug_assert!(answer.is_err(), "a seam's failure was swallowed: {port}");
+                if answer.is_ok() {
+                    // A host swallowed its seam's failure: the route still
+                    // rolls back and answers the seam.
+                    tracing::warn!(port, "api_seam_swallowed");
+                }
                 seam.set(Some(port));
                 return Err(rolled_back());
             }

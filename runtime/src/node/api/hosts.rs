@@ -606,4 +606,22 @@ mod tests {
             assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{message}");
         }
     }
+
+    /// A seam whose failure a service swallowed still rolls the route back
+    /// and answers `501 not_ported` naming it, never the swallowed answer.
+    #[tokio::test]
+    async fn a_swallowed_seam_still_answers_not_ported() {
+        let (_dir, node, _group) = node();
+        let before = node.tx(|tx| Ok(count(&*tx, "SELECT 1 FROM kv"))).unwrap();
+        let e = node
+            .route(|t| {
+                let wrote = kv::set(&mut **t.lend(), "swallowed", "1");
+                (wrote.map_err(super::super::Stop::Storage), Some(KNOCKS))
+            })
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (501, "not_ported"));
+        assert_eq!(e.message, KNOCKS);
+        let after = node.tx(|tx| Ok(count(&*tx, "SELECT 1 FROM kv"))).unwrap();
+        assert_eq!(after, before, "nothing kept");
+    }
 }
