@@ -403,6 +403,21 @@ fn without_waiting_restores_the_busy_timeout_however_it_ends() {
     assert_eq!(busy_timeout(&conn), 5000);
 }
 
+/// A refusal under the core's client lock: a panic in a debug build, so a
+/// regression fails its tests instead of being retried as transient; the
+/// store's error in a release build.
+pub(crate) fn refused_under_core_lock(refused: std::thread::Result<Result<(), StorageError>>) {
+    if cfg!(debug_assertions) {
+        assert!(refused.is_err(), "a debug build panics: {refused:?}");
+    } else {
+        let refused = refused.expect("a release build refuses");
+        assert!(
+            matches!(&refused, Err(StorageError::Backend(why)) if why == UNDER_CORE_LOCK),
+            "{refused:?}"
+        );
+    }
+}
+
 /// The core's client lock is a leaf: a store transaction asked for while
 /// this thread holds it is refused at once, never waited for (the order is
 /// a store transaction, then the client lock). The refusal ends with the
@@ -412,14 +427,16 @@ fn a_transaction_under_the_core_client_lock_is_refused() {
     let store = MemoryStorage::new();
     let held = CoreHeld::enter();
     let mut ran = false;
-    let refused: Result<(), _> = store.transaction(|_| {
-        ran = true;
-        Ok(())
-    });
-    assert!(
-        matches!(&refused, Err(StorageError::Backend(why)) if why == UNDER_CORE_LOCK),
-        "{refused:?}"
-    );
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.transaction(|_| {
+            ran = true;
+            Ok(())
+        })
+    }));
+    std::panic::set_hook(quiet);
+    refused_under_core_lock(refused);
     assert!(!ran, "its body never runs");
     let other = std::thread::spawn(|| MemoryStorage::new().transaction(|_| Ok(())).is_ok());
     assert!(other.join().unwrap(), "another thread isn't refused");

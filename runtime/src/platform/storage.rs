@@ -255,6 +255,10 @@ impl Sql {
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
+        // A release build refuses it as the store's error; a debug build
+        // panics, so the regression fails its tests instead of being
+        // retried as a transient failure.
+        debug_assert!(!core_client_held(), "{UNDER_CORE_LOCK}");
         if core_client_held() {
             return Err(StorageError::Backend(UNDER_CORE_LOCK.into()));
         }
@@ -573,4 +577,4 @@ impl Storage for SqlCipherStorage {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

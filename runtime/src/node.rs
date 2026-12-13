@@ -960,11 +960,13 @@ mod tests {
         let databases = node.databases().unwrap();
         {
             let _client = databases.client().lock().unwrap();
-            let refused = databases.store().transaction(|_| Ok(()));
-            assert!(
-                matches!(&refused, Err(StorageError::Backend(why)) if why == crate::platform::UNDER_CORE_LOCK),
-                "{refused:?}"
-            );
+            let quiet = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                databases.store().transaction(|_| Ok(()))
+            }));
+            std::panic::set_hook(quiet);
+            crate::platform::storage::tests::refused_under_core_lock(refused);
         }
         assert!(databases.store().transaction(|_| Ok(())).is_ok());
         databases

@@ -18,7 +18,7 @@ mod keystore;
 mod native;
 mod pinned;
 mod spawn;
-mod storage;
+pub(crate) mod storage;
 mod timer;
 mod transport;
 
