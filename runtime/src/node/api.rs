@@ -150,6 +150,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.isolation.set(isolation).map_err(|_| IsolationSet)
     }
 
+    /// Tell the human, once per start, of the rules that count for nothing
+    /// here (`RuleService.announce_inert`): when the start-up check left
+    /// the rules inactive (or never ran), a `rules_inert` event with how
+    /// many there are, a disabled one included. Rules the store can't count,
+    /// or an event it can't record, are logged, and the start goes on.
+    pub(super) fn announce_inert(&self) {
+        use std::sync::atomic::Ordering;
+        if self.isolation().rules_active || self.rules_inert_told.load(Ordering::SeqCst) {
+            return;
+        }
+        let counted = self.tx(|tx| {
+            let rows = tx.query("SELECT COUNT(*) FROM trust_rules", &[])?;
+            match rows.first().and_then(|r| r.first()) {
+                Some(crate::platform::SqlValue::Integer(n)) => Ok(*n),
+                _ => Err(StorageError::Corrupt("trust_rules count".into())),
+            }
+        });
+        let rules = match counted {
+            Ok(0) => return,
+            Ok(n) => n,
+            Err(failure) => {
+                tracing::warn!(reason = %failure.reason, "rules_inert_uncounted");
+                return;
+            }
+        };
+        self.rules_inert_told.store(true, Ordering::SeqCst);
+        let data = crate::pyjson::Json::Object(vec![(
+            "rules".into(),
+            crate::pyjson::Json::Number(rules.into()),
+        )]);
+        if let Err(failure) = self.emit_event(None, "rules_inert", None, &data) {
+            tracing::warn!(reason = %failure.reason, "rules_inert_unrecorded");
+        }
+    }
+
     /// The audit's limits the node writes with, as `Safety.audit` passes
     /// them: all rows of a class, and the config's per group and per sender
     /// (the node's one source of them, `safety::Kept`).
@@ -286,5 +321,88 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, ApiError> {
         self.tx(f).map_err(|failure| internal(&failure.reason))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::node::test_support::{Native, node, query};
+    use crate::platform::{SqlValue, TokioSpawn};
+
+    fn rule(node: &Native, name: &str, enabled: bool) {
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules VALUES (?, 'pinned', ?, 0, 0, '{}', 'standard', NULL, '{}')",
+                &[SqlValue::Text(name.into()), SqlValue::Integer(i64::from(enabled))],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    }
+
+    fn inert(node: &Native) -> Vec<Vec<SqlValue>> {
+        query(
+            node,
+            "SELECT group_id, data FROM events WHERE type = 'rules_inert'",
+        )
+    }
+
+    /// Rules outside the mode (the start-up check left them inactive) are
+    /// told to the human once per start, with how many there are, a
+    /// disabled one included, as `RuleService.announce_inert` does.
+    #[tokio::test]
+    async fn rules_outside_the_mode_are_inert_and_said_so_once_per_start() {
+        let (_dir, node, _group) = node();
+        rule(&node, "a", true);
+        rule(&node, "b", false);
+        let node = Arc::new(node);
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let told = [vec![
+            SqlValue::Null,
+            SqlValue::Text(r#"{"rules": 2}"#.into()),
+        ]];
+        assert_eq!(inert(&node), told, "the start tells it");
+        node.announce_inert();
+        assert_eq!(inert(&node), told, "once per start");
+        node.stop().await;
+    }
+
+    /// No rules, or rules the mode lets count, say nothing.
+    #[tokio::test]
+    async fn no_rules_or_the_mode_on_says_nothing() {
+        let (_dir, node, _group) = node();
+        node.announce_inert();
+        assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
+        rule(&node, "a", true);
+        node.set_isolation(Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+        node.announce_inert();
+        assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
+    }
+
+    /// An event the store can't record is logged, and the start goes on.
+    #[tokio::test]
+    async fn an_inert_notice_the_store_cant_record_is_logged() {
+        let (_dir, node, _group) = node();
+        rule(&node, "a", true);
+        node.tx(|tx| tx.execute("DROP TABLE events", &[]).map(drop))
+            .unwrap();
+        node.announce_inert();
+    }
+
+    /// Rules the store can't count are logged, and the start goes on.
+    #[tokio::test]
+    async fn rules_the_store_cant_count_are_logged_not_announced() {
+        let (_dir, node, _group) = node();
+        node.tx(|tx| tx.execute("DROP TABLE trust_rules", &[]).map(drop))
+            .unwrap();
+        node.announce_inert();
+        assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
     }
 }
