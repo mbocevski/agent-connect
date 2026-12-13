@@ -230,6 +230,13 @@ repos:
         stages: [pre-push]
         always_run: true
         pass_filenames: false
+      - id: signed-commits
+        name: every commit pushed is signed
+        language: script
+        entry: scripts/hooks/signed-commits.sh
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
       - id: changelog
         name: changelog fragment added (changelog.d)
         language: script
