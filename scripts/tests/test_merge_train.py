@@ -547,10 +547,17 @@ def test_a_cancelled_check_counts_as_failed(train: Train) -> None:
     assert train.recipes() == []
 
 
-def run_of(run: int, workflow: str = "ci", started: str | None = None) -> dict[str, Any]:
+def run_of(
+    run: int,
+    workflow: str = "ci",
+    started: str | None = None,
+    workflow_id: int | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {"databaseId": run, "workflowName": workflow}
     if started is not None:
         out["startedAt"] = started
+    if workflow_id is not None:
+        out["workflowDatabaseId"] = workflow_id
     return out
 
 
@@ -1398,4 +1405,43 @@ def test_checks_that_cant_be_read_are_said_to_be_unreadable_after_a_few_polls(
     assert result.returncode == 0, result.stderr
     # Said once, at the fourth poll; the fifth is silent and the sixth reads.
     assert result.stdout.count("the checks can't be read; still waiting") == 1
+    assert train.recipes() == ["merge 1"]
+
+
+def test_two_workflows_with_one_name_dont_drop_each_others_failing_check(train: Train) -> None:
+    """Workflows are told apart by id, not by name: the failing check of one isn't
+    superseded by a later run of the other."""
+    train.prs(
+        p1={
+            "runs": [
+                [
+                    run_of(2, "ci", started=LATER, workflow_id=12),
+                    run_of(1, "ci", started=EARLIER, workflow_id=11),
+                ]
+            ],
+            "checks": [
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED],
+            ],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "lint" in result.stderr
+    assert train.recipes() == []
+
+
+def test_runs_of_one_workflow_id_are_still_judged_together(train: Train) -> None:
+    train.prs(
+        p1={
+            "runs": [
+                [
+                    run_of(2, "ci", started=EARLIER, workflow_id=12),
+                    run_of(1, "ci", started=LATER, workflow_id=12),
+                ]
+            ],
+            "checks": [[check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED]],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
     assert train.recipes() == ["merge 1"]
