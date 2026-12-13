@@ -220,6 +220,53 @@ def _scripted(gen) -> list[dict[str, Any]]:
             {**none, "keep_group": 3},
             _drops(gen, ["ac:v0:x", "ac:v0:y", "ac:v0:y", "ac:v0:x"], 12),
         ),
+        # The human's rule changes and strangers' knock holds are both group
+        # "" rows: past the group's share, the knocks give way, never the
+        # human's rule changes (security rows).
+        _replay(
+            gen,
+            {"keep": None, "keep_group": 100, "keep_sender": 2000},
+            _rule_changes(gen) + _knock_holds(gen, 300),
+        ),
+    ]
+
+
+def _rule_changes(gen) -> list[dict[str, Any]]:
+    """The human's create, change and disable of a rule, as RuleService
+    audits them."""
+    hashes = [None, "a" * 64, "b" * 64, "c" * 64]
+    return [
+        {
+            "group_id": "",
+            "at": gen.START,
+            "direction": "local",
+            "sender": "human",
+            "msg_id": "",
+            "kind": "trust_rule",
+            "size": 0,
+            "decision": "rule_changed",
+            "reason": f"{action} {hashes[i] or '-'} {hashes[i + 1]}",
+        }
+        for i, action in enumerate(("create", "change", "disable"))
+    ]
+
+
+def _knock_holds(gen, n: int) -> list[dict[str, Any]]:
+    """``n`` knocks held for the human, one per stranger, as
+    SafetyPolicy.audit_knock writes them."""
+    return [
+        {
+            "group_id": "",
+            "at": gen.START + 1 + i,
+            "direction": "in",
+            "sender": f"stranger-{i}",
+            "msg_id": f"m{i}",
+            "kind": "knock",
+            "size": 100,
+            "decision": "hold_for_approval",
+            "reason": "knock",
+        }
+        for i in range(n)
     ]
 
 
