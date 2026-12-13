@@ -227,6 +227,11 @@ def _identity(rng: random.Random) -> str:
     return "ac:v0:" + b64(rng.randbytes(32))
 
 
+def _derived(label: str, n: int) -> str:
+    """A canonical identity derived from ``label`` and ``n``, drawing nothing."""
+    return "ac:v0:" + b64(hashlib.sha256(f"validate/{label}/{n}".encode()).digest())
+
+
 def _odd_identity(rng: random.Random) -> Any:
     good = _identity(rng)
     return rng.choice(
@@ -402,6 +407,18 @@ def validate_vectors(rng: random.Random) -> list[dict[str, Any]]:
         ("pinned", {"entries": [{"fingerprint": 5}]}),
         ("introductions", {"from": [people[0], people[0]]}),
         *((kind, []) for kind in trust.KIND_ORDER),
+        # The lists' caps, one past and at them: their identities derived,
+        # so drawing nothing.
+        (
+            "pinned",
+            {"entries": [{"identity": _derived("pin", i)} for i in range(trust.MAX_PINS + 1)]},
+        ),
+        ("pinned", {"entries": [{"identity": _derived("pin", i)} for i in range(trust.MAX_PINS)]}),
+        (
+            "introductions",
+            {"from": [_derived("intro", i) for i in range(trust.MAX_INTRODUCERS + 1)]},
+        ),
+        ("introductions", {"from": [_derived("intro", i) for i in range(trust.MAX_INTRODUCERS)]}),
     ):
         case = {"kind": kind, "raw": raw}
         try:
@@ -1654,6 +1671,31 @@ def _e_random(s: EvalScenario, rng: random.Random) -> None:
         s.decide(req, E_NOW + rng.randint(-3600, 3600), restricted=rng.random() < 0.4)
 
 
+def _e_open_capped(s: EvalScenario) -> None:
+    """An open rule at its hourly cap, alone in matching a knock, drops it
+    (a flood of strangers can't fill the human's queue); a join it matched
+    isn't dropped, it waits for the human."""
+    s.rule("d-open", "open", caps=dict(E_SMALL_CAPS))
+    s.use("d-open", E_NOW - 10, 2)
+    s.decide(_open_knock(), E_NOW)
+    s.decide(trust.Request(via="join", identity=E_X, invite_id="i1"), E_NOW)
+
+
+def _e_connected_at_a_capped_door(s: EvalScenario) -> None:
+    """A pinned rule passed over for its live connection to the identity,
+    and the open door at its cap: the knock waits for the human (a trusted
+    anchor held), not dropped."""
+    s.rule("a-pin", "pinned")
+    s.rule("d-open", "open", caps=dict(E_SMALL_CAPS))
+    s.use("d-open", E_NOW - 10, 2)
+    s.live("a-pin", E_X)
+    s.decide(_open_knock(), E_NOW)
+
+
+#: Stories run after the random ones, so those keep the draws they had.
+E_LATE = (_e_open_capped, _e_connected_at_a_capped_door)
+
+
 def evaluation_vectors() -> dict[str, Any]:
     """The real ``decide`` and ``still_approves`` on copies of the
     data-directory fixture, for ``testdata/runtime-trust-evaluation.json``:
@@ -1673,7 +1715,7 @@ def evaluation_vectors() -> dict[str, Any]:
     module["secrets"] = types.SimpleNamespace(token_hex=token_hex)
     scenarios = []
     try:
-        for n in range(len(E_STORIES) + 30):
+        for n in range(len(E_STORIES) + 30 + len(E_LATE)):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "daemon.sqlite3"
                 shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
@@ -1686,6 +1728,10 @@ def evaluation_vectors() -> dict[str, Any]:
                     if n < len(E_STORIES):
                         E_STORIES[n](s)
                         name = E_STORIES[n].__name__.removeprefix("_e_")
+                    elif n >= len(E_STORIES) + 30:
+                        late = E_LATE[n - len(E_STORIES) - 30]
+                        late(s)
+                        name = late.__name__.removeprefix("_e_")
                     else:
                         _e_random(s, rng)
                         name = f"random-{n - len(E_STORIES)}"
@@ -1702,6 +1748,8 @@ def evaluation_vectors() -> dict[str, Any]:
 SERVICE_OUT = ROOT / "testdata" / "runtime-trust-service.json"
 S_NOW = START_AT + 20 * 86_400
 S_GROUPS = ("gSVCAAAAAAAAAAAAAAAAAA", "gSVCBBBBBBBBBBBBBBBBBB", "gSVCCCCCCCCCCCCCCCCCCC")
+#: A fourth group, for the one story that needs one.
+S_GROUP_D = "gSVCDDDDDDDDDDDDDDDDDA"
 S_DIRECTORY, S_LISTING = "directory.example.org", "helper"
 
 
@@ -2126,6 +2174,51 @@ def _svc_restricted_pin(s: ServiceScenario) -> None:
     s.create("pinned", "pinned", fields=_pins(S_X, S_Y), profile="restricted")
 
 
+def _svc_one_hop_elsewhere(s: ServiceScenario) -> None:
+    """An introducer connected here only by a rule's connection can't be
+    listed, and a group it left, or one it isn't in, says nothing about it;
+    the human's own connection to it, in a fourth group, lets it be listed."""
+    _s_group(s, S_GROUPS[0])
+    _s_member(s, S_GROUPS[0], S_INTRO)
+    _s_auto(s, S_GROUPS[0], S_INTRO, "door", "open")
+    _s_group(s, S_GROUPS[1], status="left")
+    _s_member(s, S_GROUPS[1], S_INTRO)
+    _s_group(s, S_GROUPS[2])
+    _s_member(s, S_GROUPS[2], S_X)
+    s.create("friends", "introductions", fields={"from": [S_INTRO]})
+    _s_group(s, S_GROUP_D)
+    _s_member(s, S_GROUP_D, S_INTRO)
+    s.create("friends", "introductions", fields={"from": [S_INTRO]})
+
+
+def _svc_accept_agent(s: ServiceScenario) -> None:
+    """accept_agent takes the restricted profile: its default on a create;
+    a change that takes the profile away, or that makes a standard rule
+    accept agents, is refused; the same change with the restricted profile
+    goes through."""
+    s.create("intros", "introductions", fields={"from": [S_INTRO], "accept_agent": True})
+    away = {"action": "change", "name": "intros", "profile": "standard"}
+    s.commit({**away, "hash": s.preview(away)})
+    s.create("plain", "introductions", fields={"from": [S_X]})
+    agents = {"from": [S_X], "accept_agent": True}
+    change = {"action": "change", "name": "plain", "fields": agents}
+    s.commit({**change, "hash": s.preview(change)})
+    restricted = {**change, "profile": "restricted"}
+    s.commit({**restricted, "hash": s.preview(restricted)})
+
+
+def _svc_widening_outside_the_mode(s: ServiceScenario) -> None:
+    """Outside the mode a change that raises a cap, or that adds a pin, is
+    refused at preview and at commit."""
+    caps = {"new_per_hour": 2, "new_per_day": 4, "open_at_once": 4, "lifetime_secs": None}
+    s.create("pinned", "pinned", fields=_pins(S_X), caps=caps)
+    s.gate(active=False)
+    higher = {"action": "change", "name": "pinned", "caps": {**caps, "new_per_day": 6}}
+    s.commit({**higher, "hash": s.preview(higher)})
+    wider = {"action": "change", "name": "pinned", "fields": _pins(S_X, S_Y)}
+    s.commit({**wider, "hash": s.preview(wider)})
+
+
 S_STORIES = (
     _svc_create_and_checks,
     _svc_hash_binding,
@@ -2134,6 +2227,9 @@ S_STORIES = (
     _svc_moves,
     _svc_disable_and_remove,
     _svc_restricted_pin,
+    _svc_one_hop_elsewhere,
+    _svc_accept_agent,
+    _svc_widening_outside_the_mode,
 )
 
 
