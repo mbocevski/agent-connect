@@ -12,16 +12,16 @@
 //! transaction, under the message's `/apply` scope, and handed to the
 //! events worker once it commits; the delivery workers are woken then.
 //!
+//! The delivery and its decision ([`super::decide`]), the audit row, the
+//! violation counters and the transcript are written in the transaction.
 //! What the node doesn't run yet fails closed, each naming its port, so the
 //! transaction rolls back and the message waits unacked: the floor
-//! (porter3), a message the daemon keeps to itself
-//! (`daemon_only`: introductions and succession votes, the implementer),
-//! the delivery and its decision, the audit, the
-//! violations and the transcript (N3b), a hold (porter3), the loop guard
-//! and what a commit, a removal or a leave proposal does to the groups
-//! (porter2).
+//! (porter3), a succession vote (the implementer) among the messages the
+//! daemon keeps to itself, a hold (porter3), a beacon (freshness's node
+//! host), the loop guard's trip (the send path's queue) and what a commit,
+//! a removal or a leave proposal does to the groups (porter2).
 
-use std::cell::RefMut;
+use std::cell::{Cell, RefMut};
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -42,11 +42,13 @@ use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::make::Made;
 use crate::platform::{StorageError, Tx};
 use crate::platform::{Timer, Transport};
-use crate::policy::Decision;
+use crate::policy::{Decision, Settings};
 use crate::pyjson;
 use crate::pyjson::Json;
 use crate::sas::SAS_KINDS;
+use crate::store::policy::{AuditRow, TranscriptKeep, TranscriptRow, audit_add, transcript_add};
 use crate::store::{MemberRow, inbox, kv, members, membership};
+use crate::violations::VIOLATIONS;
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -75,6 +77,8 @@ struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
     group_id: &'a str,
     sender: &'a str,
     msg_id: &'a str,
+    /// The loop guard's limit the decision read.
+    max_turns: Cell<u64>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T, M> {
@@ -175,23 +179,53 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         Ok(true)
     }
 
-    /// The delivery and its decision (`Safety::admit`): N3b.
-    fn make_delivery(&self, _: &Value, _: bool) -> Result<Made, Failure> {
-        Err(not_ported("MAR-389 N3b"))
+    /// The delivery and its decision, over the message's transaction
+    /// ([`super::decide`]).
+    fn make_delivery(&self, event: &Value, replayed: bool) -> Result<Made, Failure> {
+        let (made, turns) = super::decide::decide(
+            self.t,
+            self.group_id,
+            self.sender,
+            self.msg_id,
+            event,
+            replayed,
+        )?;
+        self.max_turns.set(turns);
+        Ok(made)
     }
 
-    /// The audit: N3b.
-    fn audit(&self, _: &str, _: &str, _: usize, _: &Decision) -> Result<(), Failure> {
-        Err(not_ported("MAR-389 N3b"))
+    /// One metadata-only audit row, never the body (`SafetyPolicy.audit`),
+    /// written with its trims in the transaction.
+    fn audit(
+        &self,
+        identity: &str,
+        kind: &str,
+        size: usize,
+        decision: &Decision,
+    ) -> Result<(), Failure> {
+        let row = AuditRow {
+            group_id: self.group_id,
+            at: self.t.now_secs(),
+            direction: "in",
+            sender: identity,
+            msg_id: self.msg_id,
+            kind,
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            decision: decision.verdict.as_str(),
+            reason: &decision.reason,
+        };
+        let keep = self.t.node.kept.audit;
+        self.t.stored(|tx| audit_add(tx, &row, keep))
     }
 
-    /// Asked only once a delivery was made, which waits for its port; 0
-    /// until then, so the loop guard (also waiting) would trip on any hop.
+    /// The limit the decision read; asked only once it was made. Before,
+    /// 0: the loop guard (a seam) would trip on any hop.
     fn max_turns(&self) -> u64 {
-        0
+        self.max_turns.get()
     }
 
-    /// The loop guard: porter2.
+    /// The loop guard's trip pauses the group with a `control.pause` it
+    /// queues: the send path's queue on the node.
     fn loop_guard<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, Result<(), Failure>> {
         ready(Err(not_ported("loop guard: porter2")))
     }
@@ -206,9 +240,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(Err(not_ported("freshness: node host")))
     }
 
-    /// Asked only once a delivery was made, which waits for its port.
-    fn floor_grant(&self, _: &Value) -> Option<Value> {
-        None
+    /// A `control.floor` within the SPEC §7.2 bounds (`_floor_inner`): one
+    /// outside them is malformed and moves nothing.
+    fn floor_grant(&self, event: &Value) -> Option<Value> {
+        let inner = limits::parse_inner(&super::event::plaintext(event))?;
+        (inner.get("kind").and_then(Value::as_str) == Some("control.floor")
+            && limits::inner_problem(&inner).is_none())
+        .then_some(Value::Object(inner))
     }
 
     /// The floor: porter3.
@@ -216,9 +254,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(Err(not_ported("floor: porter3")))
     }
 
-    /// The violations: N3b.
-    fn violation(&self, _: &str, _: &str) -> Result<Option<Json>, Failure> {
-        Err(not_ported("MAR-389 N3b"))
+    /// A drop counts against its sender (`SafetyPolicy.violation`): the
+    /// `repeated_violations` alert's data when the count reaches the
+    /// group's threshold, at most once per window and sender.
+    fn violation(&self, identity: &str, reason: &str) -> Result<Option<Json>, Failure> {
+        if !VIOLATIONS.contains(&reason) {
+            return Ok(None);
+        }
+        let settings = self.settings()?;
+        let knob = |name: &str, default: i64| {
+            settings
+                .get(name)
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(default)
+        };
+        let (threshold, window) = (
+            knob("violation_threshold", 10),
+            knob("violation_window_secs", 600),
+        );
+        let alert = self.t.node.violations().violation(
+            self.group_id,
+            identity,
+            reason,
+            self.t.now_secs(),
+            threshold,
+            window,
+        );
+        Ok(alert.map(|a| {
+            Json::Object(vec![
+                ("sender".into(), Json::String(a.sender)),
+                ("count".into(), Json::Number(a.count.into())),
+                ("threshold".into(), Json::Number(a.threshold.into())),
+                ("window_secs".into(), Json::Number(a.window_secs.into())),
+                ("last_reason".into(), Json::String(a.last_reason)),
+            ])
+        }))
     }
 
     /// A hold: porter3.
@@ -226,9 +296,45 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(Err(not_ported("holds: porter3")))
     }
 
-    /// The transcript: N3b.
-    fn transcribe(&self, _: &str, _: &Json) -> Result<(), Failure> {
-        Err(not_ported("MAR-389 N3b"))
+    /// The full message, if the group keeps a transcript
+    /// (`SafetyPolicy.transcribe`), written with its trims in the
+    /// transaction.
+    fn transcribe(&self, identity: &str, delivery: &Json) -> Result<(), Failure> {
+        let settings = self.settings()?;
+        if settings
+            .get("transcript")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            return Ok(());
+        }
+        let knob = |name: &str| {
+            settings
+                .get(name)
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+        };
+        let inner = delivery.get("inner").unwrap_or(&Json::Null);
+        let kind = match inner.get("kind") {
+            Some(Json::String(kind)) => kind.as_str(),
+            _ => "None",
+        };
+        let row = TranscriptRow {
+            group_id: self.group_id,
+            at: self.t.now_secs(),
+            direction: "in",
+            sender: identity,
+            msg_id: self.msg_id,
+            kind,
+            inner,
+        };
+        let keep = TranscriptKeep {
+            rows: knob("transcript_max_rows"),
+            sender_rows: knob("transcript_max_rows_per_sender"),
+            group_bytes: knob("transcript_max_group_bytes"),
+            total_bytes: self.t.node.kept.transcript_bytes,
+        };
+        self.t.stored(|tx| transcript_add(tx, &row, keep))
     }
 
     fn defer_wake(&self) {
@@ -270,6 +376,16 @@ enum DaemonOnly {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
+    /// The group's safety settings, read in the transaction.
+    fn settings(&self) -> Result<Settings, Failure> {
+        let tx = self.t.lend();
+        self.t
+            .node
+            .safety
+            .settings(&**tx, self.group_id)
+            .map_err(|_| storage("settings"))
+    }
+
     /// A received `control.introduction` (`introductions.on_message`), over
     /// the message's transaction; its sender as MLS authenticated it.
     fn introduction(&self, event: &Value, plaintext: &[u8]) -> Result<(), Failure> {
@@ -395,6 +511,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 group_id,
                 sender,
                 msg_id,
+                max_turns: Cell::new(0),
             };
             body(&applying).unwrap_or_else(|| {
                 tracing::error!(path, "transaction_body_suspended");
@@ -785,7 +902,6 @@ mod tests {
     /// the meantime answer the least trusting value.
     #[tokio::test]
     async fn each_unported_effect_rolls_the_message_back() {
-        use crate::policy::Decision;
         let (_dir, node, group) = node();
         let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
         let before = inbox(&node);
@@ -802,22 +918,13 @@ mod tests {
                 assert_eq!(inbox(&node), before, $name);
             }};
         }
-        seam!("make_delivery", |a| a.make_delivery(&json!({}), false));
-        seam!("audit", |a| a.audit(
-            "ac:v0:p",
-            "k",
-            0,
-            &Decision::drop("r")
-        ));
         seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
             .unwrap());
         seam!("accept_floor", |a| run_to_end(
             a.accept_floor(&json!({}), json!({}))
         )
         .unwrap());
-        seam!("violation", |a| a.violation("ac:v0:p", "r"));
         seam!("hold", |a| run_to_end(a.hold(&Json::Null, 0)).unwrap());
-        seam!("transcribe", |a| a.transcribe("ac:v0:p", &Json::Null));
         seam!("after_commit", |a| run_to_end(
             a.after_commit(&json!({}), false)
         )
@@ -897,9 +1004,9 @@ mod tests {
     }
 
     /// The introductions' host: the receive side reads the transaction and
-    /// records what it tells the human in it; the audit of a drop and the
-    /// sending side are seams, the first one hit named, each refusing or
-    /// answering a placeholder.
+    /// records what it tells the human, and the audit row of a drop, in it;
+    /// the sending side is a seam, the first one hit named, each refusing
+    /// or answering a placeholder.
     #[tokio::test]
     async fn the_introductions_host_reads_the_transaction_and_names_its_seams() {
         use crate::introductions::IntroductionsHost;
@@ -930,6 +1037,7 @@ mod tests {
             assert_eq!(audited(&**tx), before + 1, "its audit row");
             assert_eq!(host.seam(), None);
             assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 501);
+            assert_eq!(host.seam(), Some("groups: porter2"));
             assert!(host.is_stale(&group));
             // Rules aren't active on this node: refused, not a seam.
             assert_eq!(host.require_rules_active().unwrap_err().status, 409);

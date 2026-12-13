@@ -302,7 +302,7 @@ fn fingerprint(identity: &str, what: &str) -> Result<String, StorageError> {
 /// The instances an ending connection holds back (`auto_instances`), or
 /// `None` when they aren't known: then it holds the whole identity. A value
 /// that isn't a list of strings is the store's failure, never "none".
-fn auto_instances(c: &AutoConnection) -> Result<Option<BTreeSet<String>>, StorageError> {
+pub(crate) fn auto_instances(c: &AutoConnection) -> Result<Option<BTreeSet<String>>, StorageError> {
     let Some(raw) = c.instances.as_deref().filter(|r| !r.is_empty()) else {
         return Ok(None);
     };

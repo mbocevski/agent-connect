@@ -846,7 +846,10 @@ impl Safety {
     /// daily budgets, with `refunds` to give a slot back for a message that
     /// took one and is then dropped because the group's held queue is full (a
     /// slot is spent only by a message that is kept).
-    #[allow(dead_code)] // the node builds it (ADR-011, phase 3)
+    #[cfg_attr(
+        not(feature = "native"),
+        allow(dead_code, reason = "only the native node builds it yet")
+    )]
     pub(crate) fn new(
         defaults: Settings,
         clock: Arc<dyn Clock>,

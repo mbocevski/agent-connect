@@ -34,12 +34,14 @@ use crate::tokens::{TokenError, Tokens};
 
 pub mod api;
 mod apply;
+mod decide;
 mod event;
 mod events;
 mod fresh;
 mod inbound;
 mod introductions;
 mod route;
+mod safety;
 mod sas;
 #[cfg(test)]
 mod test_support;
@@ -177,6 +179,13 @@ pub struct Node<T: Transport, M: Timer> {
     sas_ids: Rng,
     /// Wakes the SAS timer ([`Node::sas_worker`]).
     sas_wake: tokio::sync::Notify,
+    /// The daemon's one safety policy (`SafetyPolicy`).
+    safety: crate::send::Safety,
+    /// What the policy keeps besides: the audit log's and the transcript's
+    /// limits.
+    kept: safety::Kept,
+    /// The safety policy's violation counters.
+    violations: Mutex<crate::violations::Violations>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -282,6 +291,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             link_backoff,
             frames_tx,
         )?;
+        let policy = safety::safety(config, Arc::clone(&clock));
         Ok(Self {
             identity,
             instance,
@@ -307,6 +317,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
             sas_wake: tokio::sync::Notify::new(),
+            safety: policy,
+            kept: safety::Kept::of(config),
+            violations: Mutex::new(crate::violations::Violations::default()),
         })
     }
 
@@ -315,6 +328,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::introductions::Introductions> {
         lock(&self.introductions)
+    }
+
+    /// The safety policy's violation counters.
+    pub(crate) fn violations(&self) -> std::sync::MutexGuard<'_, crate::violations::Violations> {
+        lock(&self.violations)
     }
 
     /// This instance's mailbox at the relay.

@@ -214,11 +214,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.inbound.acks.load(Ordering::SeqCst)
     }
 
-    /// Send the relay an ack for `msg_id` (`_ack`): a link that is down
-    /// drops it, and the relay redelivers.
-    pub(super) async fn send_ack(&self, msg_id: &str) {
+    /// Send the relay an ack for `msg_id` (`_ack`), without waiting for it
+    /// to be written ([`crate::relay::RelayLink::post`]): inbound handling
+    /// never waits on the link, so a link whose queue to the node is full
+    /// can't hold an ack up. A link that is down drops it, and the relay
+    /// redelivers.
+    pub(super) fn send_ack(&self, msg_id: &str) {
         self.inbound.acks.fetch_add(1, Ordering::SeqCst);
-        let _ = self.link.send(&json!({"t": "ack", "msg_id": msg_id})).await;
+        let _ = self.link.post(&json!({"t": "ack", "msg_id": msg_id}));
+    }
+
+    /// [`Node::send_ack`], as the hosts' `ack` answers: done at once.
+    pub(super) fn acked(&self, msg_id: &str) -> BoxFuture<'static, ()> {
+        self.send_ack(msg_id);
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -503,7 +512,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.send_ack(msg_id))
+        self.acked(msg_id)
     }
 }
 
@@ -563,7 +572,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.send_ack(msg_id))
+        self.acked(msg_id)
     }
 }
 
