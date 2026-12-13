@@ -36,6 +36,9 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     batch: RefCell<Vec<emit::Event>>,
     /// Whether to wake the delivery workers once it commits.
     wake: Cell<bool>,
+    /// Where the SAS runs were when this transaction first changed them
+    /// ([`Node::sas_settling`]): its own, never another transaction's.
+    pub(super) sas_mark: RefCell<Option<crate::sas::run::Mark>>,
 }
 
 impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
@@ -279,8 +282,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let failed = Cell::new(None);
         let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
-        // The SAS runs go back with a transaction that rolls back or panics.
-        let sas = self.sas_settling();
+        // A body that succeeded leaves its SAS mark here, for a COMMIT that
+        // fails after the store's lock is released.
+        let kept = RefCell::new(None);
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
@@ -291,8 +295,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     now: self.now_secs(),
                     batch: RefCell::new(Vec::new()),
                     wake: Cell::new(false),
+                    sas_mark: RefCell::new(None),
                 };
+                // The SAS runs go back with a body that fails or panics, while
+                // the store is still this transaction's: no other one sees them
+                // ahead of the store, or has its own changes undone.
+                let settling = self.sas_settling(&t.sas_mark);
                 let outcome = body(&t);
+                if outcome.is_ok() {
+                    kept.replace(settling.keep());
+                }
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
                 outcome.map_err(|failure| {
@@ -301,8 +313,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 })
             })
         });
-        if done.is_ok() {
-            sas.committed();
+        if done.is_err()
+            && let Some(mark) = kept.take()
+        {
+            // The body succeeded but the COMMIT failed.
+            self.sas_back_to(mark);
         }
         if let Some(saved) = saved {
             self.leave_scope(saved);

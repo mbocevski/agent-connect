@@ -24,7 +24,7 @@
 //! once it commits. A queued ceremony message waits in the outbox for its
 //! worker.
 
-use std::cell::{Cell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::sync::PoisonError;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -37,7 +37,7 @@ use super::tx::InTx;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::sas::run::{self, Code, Error, Host, Runs};
+use crate::sas::run::{self, Code, Error, Host, Mark, Runs};
 use crate::store::{self, MemberRow, groups, kv, members, outbox};
 
 /// The SAS runs' host over one of the node's transactions.
@@ -296,30 +296,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
     }
 }
 
-/// Settles the SAS runs when a node transaction ends ([`Node::sas_settling`]).
-pub(super) struct SasSettling<'n, T: Transport + 'static, M: Timer + 'static> {
-    node: &'n Node<T, M>,
-    committed: bool,
+/// Settles the SAS runs when a node transaction's body ends
+/// ([`Node::sas_settling`]): over that transaction's own mark.
+pub(super) struct SasSettling<'g, T: Transport + 'static, M: Timer + 'static> {
+    node: &'g Node<T, M>,
+    mark: &'g RefCell<Option<Mark>>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> SasSettling<'_, T, M> {
-    /// The transaction committed: the runs' changes stay.
-    pub(super) fn committed(mut self) {
-        self.committed = true;
+    /// The body succeeded: the runs' changes stay unless its COMMIT fails,
+    /// which is the caller's to settle with the mark returned.
+    pub(super) fn keep(self) -> Option<Mark> {
+        self.mark.take()
     }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Drop for SasSettling<'_, T, M> {
     fn drop(&mut self) {
-        let mark = self
-            .node
-            .sas_pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let (false, Some(mark)) = (self.committed, mark) {
-            let mut runs = self.node.sas.lock().unwrap_or_else(PoisonError::into_inner);
-            failed_on_rollback(&runs.back_to(mark));
+        if let Some(mark) = self.mark.take() {
+            self.node.sas_back_to(mark);
         }
     }
 }
@@ -368,10 +363,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // The first call in this transaction marks where it began, for
         // [`Node::sas_settling`] once it ends.
         {
-            let mut pending = self
-                .sas_pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut pending = t.sas_mark.borrow_mut();
             if pending.is_none() {
                 *pending = Some(runs.mark());
             }
@@ -388,17 +380,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         out
     }
 
-    /// A guard over one of the node's transactions ([`Node::transact`]):
-    /// unless it is told the transaction committed ([`SasSettling::committed`]),
-    /// its drop puts the runs back to where that transaction first changed
-    /// them ([`Runs::back_to`]), so they never run ahead of the store, a
-    /// rollback and a panic alike. Transactions on the node's database run
-    /// one at a time, so nothing else changed them meanwhile.
-    pub(super) fn sas_settling(&self) -> SasSettling<'_, T, M> {
-        SasSettling {
-            node: self,
-            committed: false,
-        }
+    /// A guard over the body of one of the node's transactions
+    /// ([`Node::transact`]), whose mark is `mark`: unless the body succeeded
+    /// ([`SasSettling::keep`]), its drop puts the runs back to where that
+    /// transaction first changed them ([`Runs::back_to`]), so they never run
+    /// ahead of the store, a failure and a panic alike. It drops while the
+    /// store is still the transaction's: transactions on the node's
+    /// database run one at a time, so nothing else changed the runs since.
+    pub(super) fn sas_settling<'g>(
+        &'g self,
+        mark: &'g RefCell<Option<Mark>>,
+    ) -> SasSettling<'g, T, M> {
+        SasSettling { node: self, mark }
+    }
+
+    /// Put the runs back to `mark` ([`Runs::back_to`]).
+    pub(super) fn sas_back_to(&self, mark: Mark) {
+        let mut runs = self.sas.lock().unwrap_or_else(PoisonError::into_inner);
+        failed_on_rollback(&runs.back_to(mark));
     }
 
     /// A received ceremony message, in the message's transaction
@@ -661,16 +660,11 @@ pub(super) mod tests {
         );
         assert!(start(false).is_err());
         assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run kept");
-        assert!(
-            node.sas_pending.lock().unwrap().is_none(),
-            "the mark settled"
-        );
         assert_eq!(count(&node, outbox), queued);
         assert_eq!(count(&node, "SELECT COUNT(*) FROM events"), events);
         let view = Value::from(&start(true).unwrap());
         assert_eq!(view["peer"], peer());
         assert_eq!(node.sas_runs().lock().unwrap().len(), 1, "the run kept");
-        assert!(node.sas_pending.lock().unwrap().is_none());
         // Its commitment queued, for the outbox worker.
         assert_eq!(count(&node, outbox), queued + 1);
         assert_eq!(
@@ -917,7 +911,7 @@ pub(super) mod tests {
     }
 
     /// A body that panics after a SAS call puts the runs back as a rollback
-    /// does: no run kept, no mark left for the next transaction.
+    /// does: no run kept, and the next transaction starts afresh.
     #[tokio::test]
     async fn a_panic_puts_the_runs_back() {
         let (_dir, node, group) = node();
@@ -936,8 +930,7 @@ pub(super) mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run kept");
-        assert!(node.sas_pending.lock().unwrap().is_none(), "no mark left");
-        // The next transaction starts from a clean mark.
+        // The next transaction keeps what it starts.
         start(&node, &group);
         assert_eq!(node.sas_runs().lock().unwrap().len(), 1);
     }
@@ -973,7 +966,6 @@ pub(super) mod tests {
             assert_eq!((got.kind, got.reason.as_str()), (kind, reason));
             assert_eq!(got.group_id.as_deref(), Some(group.as_str()));
             assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
-            assert!(node.sas_pending.lock().unwrap().is_none());
         }
     }
 
@@ -1020,7 +1012,6 @@ pub(super) mod tests {
         })
         .unwrap();
         assert!(node.sas_runs().lock().unwrap().is_empty());
-        assert!(node.sas_pending.lock().unwrap().is_none());
     }
 
     /// A step that spends a run's nonce (its send failed, so it ends) and
@@ -1245,5 +1236,71 @@ pub(super) mod tests {
         node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
         assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
         node.stop().await;
+    }
+
+    /// A transaction that fails puts the runs back before another one can
+    /// take the store: the next transaction never sees a run the failed
+    /// one started, and never has its own changes undone by it.
+    #[tokio::test]
+    async fn a_failed_transaction_settles_before_the_next_one_runs() {
+        use std::sync::mpsc;
+
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let (started, wait) = mpsc::channel();
+        let seen = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                node.transact(None, |t| {
+                    node.with_runs(t, Some(&group), |h, runs| {
+                        run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                        Ok(())
+                    })?;
+                    started.send(()).unwrap();
+                    Err::<(), _>(Failure {
+                        kind: Kind::Fails,
+                        group_id: None,
+                        reason: "test".into(),
+                    })
+                })
+            });
+            wait.recv().unwrap();
+            // Waits for the failed transaction's store lock, then looks.
+            node.transact(None, |_| Ok(node.sas_runs().lock().unwrap().len()))
+                .unwrap()
+        });
+        assert_eq!(seen, 0, "the failed start was put back first");
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
+    }
+
+    /// A body that succeeded whose COMMIT fails puts the runs back too: the
+    /// start it made is gone with the store's rows.
+    #[tokio::test]
+    async fn a_commit_that_fails_puts_the_runs_back() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let queued = count(&node, "SELECT COUNT(*) FROM outbox");
+        let got = node.transact(None, |t| {
+            node.with_runs(t, Some(&group), |h, runs| {
+                run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                Ok(())
+            })?;
+            t.stored(|tx| {
+                tx.poison();
+                Ok(())
+            })
+        });
+        assert!(got.is_err());
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run kept");
+        assert_eq!(
+            count(&node, "SELECT COUNT(*) FROM outbox"),
+            queued,
+            "nor its commitment"
+        );
     }
 }

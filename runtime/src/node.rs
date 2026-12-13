@@ -174,9 +174,6 @@ pub struct Node<T: Transport, M: Timer> {
     sas_ids: Rng,
     /// Wakes the SAS timer ([`Node::sas_worker`]).
     sas_wake: tokio::sync::Notify,
-    /// Where the runs were when the transaction under way first changed
-    /// them ([`Node::sas_settling`]).
-    sas_pending: Mutex<Option<crate::sas::run::Mark>>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -307,7 +304,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
             sas_wake: tokio::sync::Notify::new(),
-            sas_pending: Mutex::new(None),
         })
     }
 
