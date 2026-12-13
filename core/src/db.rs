@@ -450,6 +450,38 @@ mod tests {
         first_open(&ok, || panic!("opened again")).unwrap();
     }
 
+    /// `init_sqlite_checked` answers with the process's first open: when that
+    /// failed, it is an error that says why, not `Ok`. Run in a child process
+    /// (the first open is the process's one), where the outcome is set to a
+    /// failure before anything opens SQLite.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn init_sqlite_checked_gives_the_failure_of_the_first_open() {
+        const CHILD: &str = "AC_TEST_FIRST_OPEN_FAILED";
+        if std::env::var_os(CHILD).is_some() {
+            FIRST_OPEN.set(Err("it broke".to_owned())).unwrap();
+            let err = init_sqlite_checked().unwrap_err();
+            println!("checked={err}");
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "db::tests::init_sqlite_checked_gives_the_failure_of_the_first_open",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{:?}: {said}", out.status);
+        assert!(
+            said.contains("checked=") && said.contains("it broke"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn every_value_comes_back_exactly() {
         let dir = tempfile::tempdir().unwrap();

@@ -81,6 +81,46 @@ mod tests {
         assert!(said.contains("unwound=true"), "{said}");
     }
 
+    /// `report_to_stderr` writes one JSON line with the thread, file and line
+    /// and nothing of the message. Run in a child process, whose stderr is
+    /// read here.
+    #[test]
+    fn a_panic_is_written_to_stderr_as_one_json_line_without_its_message() {
+        const CHILD: &str = "AC_TEST_PANIC_STDERR_LINE";
+        if std::env::var_os(CHILD).is_some() {
+            install_hook(report_to_stderr);
+            let _ = std::thread::Builder::new()
+                .name("child-thread".into())
+                .spawn(|| panic!("secret message"))
+                .unwrap()
+                .join();
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panic::tests::a_panic_is_written_to_stderr_as_one_json_line_without_its_message",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!said.contains("secret message"), "{said}");
+        let line = said
+            .lines()
+            .find(|l| l.contains("\"event\""))
+            .unwrap_or_else(|| panic!("no report in {said}"));
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["event"], "panic");
+        assert_eq!(record["level"], "error");
+        assert_eq!(record["thread"], "child-thread");
+        assert_eq!(record["file"], file!());
+        assert!(record["line"].as_u64().unwrap() > 0);
+    }
+
     fn record(thread: &str, file: &str, line: u32) {
         REPORTED
             .lock()
