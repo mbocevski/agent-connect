@@ -9,6 +9,7 @@ address, so its link only retries."""
 
 from __future__ import annotations
 
+import base64
 import gc
 import json
 import random
@@ -193,6 +194,27 @@ def test_every_url_key_is_redacted(
     with pytest.raises(ValueError, match=refusal) as refused:
         ac.Node.open(
             json.dumps(tables).replace("{secret}", secret),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    assert secret not in str(refused.value), str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url", ["http://directory.example.org/v0?token={secret}", "directory.example.org/{secret}"]
+)
+def test_a_directory_url_is_redacted(tmp_path: Path, rng: random.Random, url: str) -> None:
+    """A [[directory]] table's URL is redacted as the relay's is: its key is
+    a URL key. Its keys are generated, so its refusal is the URL's."""
+    secret = "pw-" + "x" * 8
+    dk = ac.DirectoryKey._generate_for_testing(rng.getrandbits(63))
+    pub = base64.urlsafe_b64encode(dk.public_key).rstrip(b"=").decode()
+    directory = {"host": "directory.example.org", "keys": [pub], "url": url.format(secret=secret)}
+    with pytest.raises(ValueError, match=r"directory\.url") as refused:
+        ac.Node.open(
+            json.dumps({"directory": [directory]}),
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
