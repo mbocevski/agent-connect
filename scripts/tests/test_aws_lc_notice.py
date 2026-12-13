@@ -67,6 +67,34 @@ def test_the_shipped_text_is_the_crates_when_the_crate_is_downloaded() -> None:
     assert _same_text(SHIPPED, crate)
 
 
+def _registry_copies_by_listing() -> list[Path]:
+    """The recorded version's crate directories, found by listing the cache
+    and comparing names: no glob, so a wrong pattern in the lookup can't
+    hide here."""
+    version = RECORDED.read_text(encoding="utf-8").strip()
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    found: list[Path] = []
+    for index in sorted((home / "registry" / "src").glob("*")):
+        found.extend(
+            entry / "aws-lc" / "LICENSE"
+            for entry in sorted(index.iterdir())
+            if entry.name == f"aws-lc-sys-{version}"
+        )
+    return found
+
+
+def test_the_lookup_finds_the_crate_whenever_it_is_in_the_cache() -> None:
+    """The skip above must mean "not downloaded", never "looked wrongly": a
+    lookup that the cache can contradict fails here, where a skip would only
+    be counted."""
+    listed = _registry_copies_by_listing()
+    found = _registry_licence()
+    if not listed:
+        assert found is None
+        pytest.skip("aws-lc-sys is not in the cargo registry cache")
+    assert found == listed[0]
+
+
 def test_a_changed_licence_text_is_not_the_crates(tmp_path: Path) -> None:
     """The comparison can fail: a tampered copy differs from the original."""
     copy = tmp_path / "LICENSE"
