@@ -24,12 +24,32 @@ paths = [
 # The listing drafts', steps', rounds', worker's and publish's vectors, and the
 # knocker's lookups, hold signed listing tokens, issued by a directory key and
 # with token ids from the seeds the files record
-# (scripts/gen_discovery_vectors.py): test inputs, not credentials.
+# (scripts/gen_discovery_vectors.py): test inputs, not credentials. Without an
+# exemption these files trip one rule, generic-api-key, on two shapes only:
+# - a `token_id` (22 base64url characters; 20 where the match is cut at a
+#   backslash), in the files and in tokens that gitleaks decodes from them;
+# - a `key` value (26 base64url characters) in a decoded token of the worker's
+#   vectors: a door's key, derived by `generate_door` in the generator from
+#   random.Random(SEED + 11), a seeded RNG, not a literal.
+# Each is allowed by the rule, the shape of what matched and the file; a real
+# key or token in these files, or any other rule's finding, is still caught.
 [[allowlists]]
-description = "runtime listing vectors"
+description = "runtime listing vectors: token ids"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^token_id":"[A-Za-z0-9_-]{20,22}"?$''']
 paths = [
     '''^testdata/runtime-(drafts|listing-plans|listing-rounds|listing-worker|listing-publish|knock-lookups)\.json$''',
 ]
+
+[[allowlists]]
+description = "runtime listing worker vectors: a key in a decoded token"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^key":"[A-Za-z0-9_-]{26}$''']
+paths = ['''^testdata/runtime-listing-worker\.json$''']
 
 # The standing rules' store, evaluation and service vectors hold the open rules' MAC
 # key and the HMACs under it, drawn from the generator's seeded RNG, and rule and
