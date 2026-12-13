@@ -25,7 +25,7 @@ use super::tx::InTx;
 use crate::floor::register::{self, ClientMember, Error, GrantError, Host};
 use crate::inbound::{Failure, Kind};
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
-use crate::platform::{Timer, Transport, Tx};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::{MemberRow, groups, members, outbox};
 
@@ -88,8 +88,16 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorHost<'b, 'a, T, M>
     }
 }
 
+/// A core failure as the register's: one of the transient kind (storage,
+/// keys, randomness, internal) says nothing about the message, so it is the
+/// store's and retried, as the Python's `_transient` reads it; any other
+/// fails the message alone.
 fn core(e: &agentconnect_core::Error) -> Error {
-    Error::Host(e.to_string())
+    if e.kind() == agentconnect_core::ErrorKind::Transient {
+        Error::Storage(StorageError::Backend(e.to_string()))
+    } else {
+        Error::Host(e.to_string())
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M> {
@@ -240,7 +248,7 @@ mod tests {
 
     use super::*;
     use crate::node::test_support::node;
-    use crate::platform::{SqlValue, Storage as _, StorageError};
+    use crate::platform::{SqlValue, Storage as _};
 
     /// The host's own answers, over the fixture's group: the core's policy
     /// in its order, its members and epoch, the store's groups and outbox;
@@ -339,7 +347,7 @@ mod tests {
     }
 
     /// The group's floor holder and register state, as stored.
-    fn floor_row(node: &crate::node::apply::tests::Native, group: &str) -> (SqlValue, Value) {
+    fn floor_row(node: &crate::node::test_support::Native, group: &str) -> (SqlValue, Value) {
         let rows = node
             .databases()
             .unwrap()
@@ -360,7 +368,7 @@ mod tests {
 
     /// The fixture's group with its floor moderated in epoch 0, its owner
     /// (this instance) the moderator, and the state's `joins` `joins`.
-    fn moderated(node: &crate::node::apply::tests::Native, group: &str, joins: &Value) {
+    fn moderated(node: &crate::node::test_support::Native, group: &str, joins: &Value) {
         node.databases()
             .unwrap()
             .store()
@@ -380,7 +388,7 @@ mod tests {
 
     /// A grant from this instance, in epoch `epoch` of the event.
     fn own_grant(
-        node: &crate::node::apply::tests::Native,
+        node: &crate::node::test_support::Native,
         epoch: Option<u64>,
     ) -> (Value, Map<String, Value>) {
         let me = node.me();
@@ -413,9 +421,10 @@ mod tests {
     }
 
     /// The grant's sender is the one MLS authenticated, never the inner's
-    /// claim: a stranger's grant that names this member moves nothing.
+    /// claim: a stranger's grant whose inner names the owner as its sender
+    /// is refused, and moves nothing.
     #[tokio::test]
-    async fn a_grant_is_judged_by_its_authenticated_sender() {
+    async fn a_grant_whose_inner_claims_the_owner_from_a_stranger_is_refused() {
         let (_dir, node, group) = node();
         moderated(&node, &group, &json!({}));
         let (_, inner) = own_grant(&node, Some(0));
@@ -443,5 +452,18 @@ mod tests {
             .unwrap_err();
         assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "FloorError"));
         assert_eq!(floor_row(&node, &group).0, SqlValue::Null);
+    }
+
+    /// A core failure of the transient kind is retried as the store's; any
+    /// other fails the message alone.
+    #[test]
+    fn a_transient_core_failure_is_retried() {
+        let transient = core(&agentconnect_core::Error::Rng);
+        assert!(matches!(transient, Error::Storage(_)), "{transient:?}");
+        let group = "g";
+        assert_eq!(failure(group, &transient).kind, Kind::Transient);
+        let refused = core(&agentconnect_core::Error::Malformed("policy"));
+        assert!(matches!(refused, Error::Host(_)), "{refused:?}");
+        assert_eq!(failure(group, &refused).kind, Kind::Fails);
     }
 }
