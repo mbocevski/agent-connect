@@ -20,7 +20,8 @@ out="${CARGO_TARGET_DIR:-target}"
 bindings="$out/runtime-wasm/nodejs"
 
 # The browser build has no native TLS: aws-lc (C code) must not be in its tree.
-if cargo tree --locked -p agentconnect-runtime-wasm --target "$target" | grep -E 'aws-lc|rustls'; then
+tree="$(cargo tree --locked -p agentconnect-runtime-wasm --target "$target")"
+if printf '%s\n' "$tree" | grep -E 'aws-lc|rustls'; then
     echo "wasm: the browser build's dependency tree contains aws-lc or rustls" >&2
     exit 1
 fi

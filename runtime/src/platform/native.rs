@@ -46,7 +46,7 @@ type Https = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 #[derive(Debug, Clone)]
 pub struct NativeTransport {
     http: Https,
-    /// The one TLS configuration, on the ring provider, for the WebSocket
+    /// The one TLS configuration, on the aws-lc-rs provider, for the WebSocket
     /// and HTTP alike: never the process's default provider, which another
     /// crate linking aws-lc would make ambiguous.
     tls: Arc<rustls::ClientConfig>,
@@ -69,6 +69,14 @@ fn chain(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 impl NativeTransport {
+    /// The TLS configuration every connection of this transport uses, so a
+    /// test can handshake with exactly what ships.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn tls_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.tls)
+    }
+
     /// A transport with the OS's root certificates.
     ///
     /// # Errors
