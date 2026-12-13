@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use agentconnect_runtime::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost, Revoked,
-    after_commit, follow_policy, on_removed, refresh, trust_state,
+    after_commit, check_leaves, follow_policy, on_leave_proposed, on_removed, refresh, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::invites::InviteRow;
@@ -143,7 +143,10 @@ impl PolicyHost for Host<'_> {
 
 impl InviteHost for Host<'_> {
     fn now(&self) -> i64 {
-        START
+        self.case
+            .get("now")
+            .and_then(Value::as_i64)
+            .unwrap_or(START)
     }
 
     fn invites(&self, status: &str) -> Result<Vec<InviteRow>, GroupError> {
@@ -494,6 +497,11 @@ impl FollowupHost for Host<'_> {
         self.call("approvals:pending".into());
         Ok(self.case["approvals"].as_bool().unwrap())
     }
+
+    fn forks_heard(&self, group_id: &str, mailbox: &str, epoch: i64) -> Result<(), GroupError> {
+        self.call(format!("heard:{group_id}:{mailbox}:{epoch}"));
+        Ok(())
+    }
 }
 
 fn strings(v: &[String]) -> String {
@@ -590,4 +598,41 @@ fn member_state_follows_a_commit_as_the_python_does() {
         );
         assert_eq!(ended, c["ended"].as_str().unwrap(), "case {i}");
     }
+}
+
+#[test]
+fn a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_does() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-leaves.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 120);
+    let mut failed = 0;
+    for (i, c) in cases.iter().enumerate() {
+        let case = &c["case"];
+        let host = host_for(case);
+        let gid = case["group_id"].as_str().unwrap();
+        let ended = if case["op"] == "check_leaves" {
+            // Python's float(due).
+            check_leaves(&host, gid).map(|due| due.map_or("null".to_owned(), |d| format!("{d}.0")))
+        } else {
+            block_on(on_leave_proposed(&host, gid, &load(&case["member"])))
+                .map(|()| "null".to_owned())
+        };
+        assert_eq!(
+            json!(host.calls.lock().unwrap().clone()),
+            c["calls"],
+            "case {i}: {case}"
+        );
+        let want = c["ended"].as_str().unwrap();
+        match ended {
+            Ok(ended) => assert_eq!(ended, want, "case {i}"),
+            // What the Python raised fails here, after the same calls.
+            Err(GroupError::Failed(_)) => {
+                assert!(want.starts_with(r#"{"error": "#), "case {i}: {want}");
+                failed += 1;
+            }
+            Err(e) => panic!("case {i}: {e:?}"),
+        }
+    }
+    assert!(failed >= 5, "{failed}");
 }

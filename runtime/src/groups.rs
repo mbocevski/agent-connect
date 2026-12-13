@@ -1826,6 +1826,180 @@ pub trait FollowupHost: MemberHost {
     ///
     /// The store's.
     fn pending_approval(&self, group_id: &str) -> Result<bool, GroupError>;
+
+    /// The fork watch heard `mailbox` in the stored `epoch` (`Forks.heard`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forks_heard(&self, group_id: &str, mailbox: &str, epoch: i64) -> Result<(), GroupError>;
+}
+
+/// How long each staying instance, after the lowest, waits its turn to
+/// commit the epoch's pending leaves (`LEAVE_COMMIT_GRACE_SECS`).
+pub const LEAVE_COMMIT_GRACE_SECS: i64 = 60;
+
+fn proposals_queued<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<bool, GroupError> {
+    for r in host.outbox()? {
+        if r.kind != "commit" || r.group_id.as_deref() != Some(group_id) {
+            continue;
+        }
+        // Python's (payload.get("intent") or {}).get("type"): a truthy
+        // intent that isn't an object fails.
+        let kind = match r.payload.get("intent") {
+            Some(i @ Json::Object(_)) => i.get("type"),
+            Some(i) if truthy(i) => {
+                return Err(GroupError::Failed(
+                    "a queued commit's intent isn't an object".into(),
+                ));
+            }
+            _ => None,
+        };
+        if is(kind, "proposals") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn corrupt_seen() -> GroupError {
+    GroupError::Failed("a leave_seen record without its time".into())
+}
+
+fn leaf_of(m: &Json) -> Result<i64, GroupError> {
+    m.get("leaf_index")
+        .and_then(py_int)
+        .ok_or_else(|| GroupError::Failed("a leaf without its index".into()))
+}
+
+/// Commit the group's pending leaves if this instance is the one to
+/// (`check_leaves`): the lowest leaf not itself leaving at once, the next
+/// one after [`LEAVE_COMMIT_GRACE_SECS`], and so on, counted from when the
+/// epoch's first leave proposal reached this instance. When to check
+/// again, or `None`.
+///
+/// # Errors
+///
+/// The store's or the core's, or a `leave_seen` record that can't be read.
+pub fn check_leaves<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Option<i64>, GroupError> {
+    match PolicyHost::group(host, group_id)? {
+        Some(g) if !g.out_of_sync => {}
+        // Its commits can't land: a retry would only fail again.
+        _ => return Ok(None),
+    }
+    let key = format!("leave_seen/{group_id}");
+    let pending = host.pending_leaves(group_id)?;
+    if pending.is_empty() {
+        if !host.kv(&key)?.unwrap_or_default().is_empty() {
+            host.kv_set(&key, "")?;
+        }
+        return Ok(None);
+    }
+    let now = InviteHost::now(host);
+    let epoch = host.epoch(group_id)?;
+    let text = host.kv(&key)?.filter(|t| !t.is_empty());
+    let mut seen = match text {
+        Some(t) => crate::pyjson::loads(t.as_bytes(), crate::limits::MAX_DEPTH)
+            .map_err(|e| GroupError::Failed(format!("{e:?}")))?,
+        None => Json::Null,
+    };
+    let current = seen
+        .get("epoch")
+        .is_some_and(|e| py_eq(e, &Json::Number(epoch.into())));
+    if !current {
+        seen = object(vec![
+            ("epoch", Json::Number(epoch.into())),
+            ("at", Json::Number(now.into())),
+        ]);
+        host.kv_set(&key, &crate::pyjson::dumps(&seen))?;
+    }
+    let leaving_leaves: Vec<i64> = pending.iter().map(leaf_of).collect::<Result<_, _>>()?;
+    let leaves = host.leaves(group_id)?;
+    let mut candidates: Vec<i64> = Vec::new();
+    for m in &leaves {
+        let leaf = leaf_of(m)?;
+        if !leaving_leaves.contains(&leaf) {
+            candidates.push(leaf);
+        }
+    }
+    candidates.sort_unstable();
+    let own = own_leaf(&leaves, host.mailbox());
+    let Some(position) = own.and_then(|o| candidates.iter().position(|c| *c == o)) else {
+        return Ok(None);
+    };
+    if leaving(host, group_id)? && !owner_must_transfer(host, group_id)? {
+        // Its own leave is queued or pending: the core refuses its commits.
+        // (The owner's kept instance, whose leave was dropped, commits.)
+        return Ok(None);
+    }
+    let at = seen.get("at").and_then(py_int).ok_or_else(corrupt_seen)?;
+    let turn = i64::try_from(position).map_err(|_| corrupt_seen())?;
+    let mut due = at.saturating_add(turn.saturating_mul(LEAVE_COMMIT_GRACE_SECS));
+    // Python's isinstance(tried, int): a bool is one, a float isn't.
+    let tried = match seen.get("tried") {
+        Some(Json::Bool(b)) => Some(i64::from(*b)),
+        Some(Json::Number(n)) => n.as_i64(),
+        _ => None,
+    };
+    if let Some(tried) = tried {
+        due = due.max(tried.saturating_add(LEAVE_COMMIT_GRACE_SECS));
+    }
+    if now < due {
+        return Ok(Some(due));
+    }
+    if !proposals_queued(host, group_id)? {
+        let intent = object(vec![("type", Json::String("proposals".into()))]);
+        host.enqueue("commit", Some(group_id), &object(vec![("intent", intent)]))?;
+        set(&mut seen, "tried", Json::Number(now.into()));
+        host.kv_set(&key, &crate::pyjson::dumps(&seen))?;
+    }
+    // Check again later: the commit may lose a race or fail.
+    Ok(Some(now.saturating_add(LEAVE_COMMIT_GRACE_SECS)))
+}
+
+/// Another member proposed its own removal (`on_leave_proposed`), in the
+/// journal entry's transaction: the fork watch heard it in the current
+/// epoch, the human hears who is leaving, and this instance commits the
+/// pending leaves if it is its turn.
+///
+/// # Errors
+///
+/// The store's or the core's, or a member without its identity,
+/// instance or mailbox.
+pub async fn on_leave_proposed<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    member: &Json,
+) -> Result<(), GroupError> {
+    let field = |k: &str| {
+        member
+            .get(k)
+            .map(py_str)
+            .ok_or_else(|| GroupError::Failed(format!("a leave proposal's member without {k}")))
+    };
+    if let Some(group) = PolicyHost::group(host, group_id)? {
+        // A proposal is only processed in the current epoch (SPEC 7.1).
+        host.forks_heard(group_id, &field("mailbox_id")?, group.epoch)?;
+    }
+    let data = object(vec![
+        ("identity", Json::String(field("identity")?)),
+        ("instance_id", Json::String(field("instance_id_hex")?)),
+    ]);
+    host.emit(group_id, "member_leaving", None, data).await?;
+    check_leaves(host, group_id)?;
+    if leaving(host, group_id)? && owner_must_transfer(host, group_id)? {
+        // Every owner instance proposed at once and this one, the lowest,
+        // stays (SPEC 9.2): its own leave is not pending any more.
+        blocked(host, group_id).await?;
+    }
+    host.wake();
+    Ok(())
 }
 
 fn ending<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<String>, GroupError> {
