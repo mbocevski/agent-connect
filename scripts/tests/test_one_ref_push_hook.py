@@ -47,9 +47,16 @@ def run_hook(
     [
         "origin",
         "origin\nfeat",
-        "-u\norigin\nfeat",
-        "origin\nHEAD:refs/heads/train/x",
+        # The forms this repository's scripts and docs use:
+        "-u\norigin\nfeat",  # just pr (scripts/pr.sh)
+        "--force-with-lease=refs/heads/feat:0123abc\norigin\nHEAD:refs/heads/feat",  # update-branch
+        "--force-with-lease=feat:0123abc\norigin\nfeat",  # the restack in AGENTS.md
+        "origin\nHEAD:refs/heads/train/20261213-152809-1-620",  # the merge train
+        "origin\nrefs/tags/v0.1.0a8",  # scripts/release-tag.sh
+        "--delete\norigin\nold",
         "origin\n:old",
+        "--no-verify\n--force\n--atomic\n--set-upstream\norigin\nfeat",
+        "-f\n-q\norigin\nfeat",
     ],
 )
 def test_a_push_of_one_ref_passes(args: str) -> None:
@@ -143,7 +150,7 @@ def test_a_real_git_push_of_two_branches_is_refused_and_of_one_is_not(tmp_path: 
 
     def push(*refs: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["git", "push", "origin", *refs],
+            ["git", "push", *refs],
             cwd=work,
             env=env,
             capture_output=True,
@@ -151,12 +158,25 @@ def test_a_real_git_push_of_two_branches_is_refused_and_of_one_is_not(tmp_path: 
             check=False,
         )
 
-    both = push("a", "b")
+    both = push("origin", "a", "b")
     assert both.returncode != 0
     assert "push one branch at a time" in both.stderr
-    assert push("--all").returncode != 0
-    assert push("a").returncode == 0
-    assert push("b").returncode == 0
+    assert push("origin", "--all").returncode != 0
+    assert push("origin", "a").returncode == 0
+    assert push("origin", "b").returncode == 0
+    # The forms the scripts use, through the same hook.
+    head = subprocess.run(
+        ["git", "rev-parse", "b"], cwd=work, env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    for argv in (
+        ["-u", "origin", "b"],
+        [f"--force-with-lease=refs/heads/b:{head}", "origin", "HEAD:refs/heads/b"],
+        ["origin", "HEAD:refs/heads/train/20261213-152809-1-620"],
+        ["origin", "--delete", "a"],
+        ["origin", ":b"],
+    ):
+        done = push(*argv)
+        assert done.returncode == 0, (argv, done.stderr)
 
 
 def test_the_hook_runs_first_among_the_pre_push_hooks() -> None:
