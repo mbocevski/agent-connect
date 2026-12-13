@@ -8,9 +8,10 @@
 //! An event raised in it ([`InTx::emit`]) is written in the transaction,
 //! with who may see it read from the same transaction, and handed to the
 //! events worker only once it commits; so is a wake of the delivery workers
-//! ([`InTx::wake_delivery`]). A body that fails rolls the whole of it back:
-//! nothing it wrote is kept, nothing it deferred runs, nobody is told, and
-//! what it counted in memory is given back ([`after_commit::on_rollback`]).
+//! ([`InTx::wake_delivery`]) or of the outbox ([`InTx::wake_outbox`]). A
+//! body that fails rolls the whole of it back: nothing it wrote is kept,
+//! nothing it deferred runs, nobody is told, and what it counted in memory
+//! is given back ([`after_commit::on_rollback`]).
 
 use std::cell::{Cell, RefCell, RefMut};
 
@@ -42,6 +43,8 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     pub(super) sas_mark: RefCell<Option<crate::sas::run::Mark>>,
     /// The groups to forget once it commits ([`Node::forget_group`]).
     forget: RefCell<Vec<String>>,
+    /// Whether to wake the outbox once it commits.
+    outbox: Cell<bool>,
 }
 
 impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
@@ -100,6 +103,11 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// ([`Node::forget_group`]); nothing if it rolls back.
     pub(super) fn forget_group_later(&self, group_id: &str) {
         self.forget.borrow_mut().push(group_id.to_owned());
+    }
+
+    /// Wake the outbox once it commits: a row was queued.
+    pub(super) fn wake_outbox(&self) {
+        self.outbox.set(true);
     }
 
     /// Lend the transaction to a host whose service asks for it whole
@@ -290,7 +298,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<R, Failure> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let failed = Cell::new(None);
-        let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
+        let (batch, wake, outbox) = (RefCell::new(Vec::new()), Cell::new(false), Cell::new(false));
         // A body that succeeded leaves its SAS mark here, for a COMMIT that
         // fails after the store's lock is released.
         let kept = RefCell::new(None);
@@ -307,6 +315,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     wake: Cell::new(false),
                     sas_mark: RefCell::new(None),
                     forget: RefCell::new(Vec::new()),
+                    outbox: Cell::new(false),
                 };
                 // The SAS runs go back with a body that fails or panics, while
                 // the store is still this transaction's: no other one sees them
@@ -319,6 +328,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
                 forget.replace(t.forget.take());
+                outbox.set(t.outbox.get());
                 outcome.map_err(|failure| {
                     failed.set(Some(failure));
                     StorageError::Backend("rolled back".into())
@@ -337,7 +347,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let done = done.map_err(|e| failed.take().unwrap_or_else(|| storage(e)))?;
         // Committed: the groups found gone are forgotten whatever happens
         // next, the adapters hear about its events, and the delivery
-        // workers wake.
+        // workers and the outbox wake.
         for group_id in forget.take() {
             self.forget_group(&group_id);
         }
@@ -346,6 +356,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if wake.get() {
             settle::Settle::wake_delivery(self);
+        }
+        if outbox.get() {
+            self.wake_outbox();
         }
         Ok(done)
     }

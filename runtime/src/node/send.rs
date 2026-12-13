@@ -1,0 +1,1213 @@
+//! Queueing a message on the node (`Engine.queue_message`, `_enqueue`): the
+//! host of [`send::queue_message`] over the caller's transaction ([`InTx`],
+//! lent whole), so a queued message and what it records commit with the
+//! route or the effects that queued it.
+//!
+//! The safety policy clears the message on that transaction, so its
+//! decision and its tier budget slot commit or roll back with the outbox
+//! row. The message's own writes (its hop, its task links, its audit row,
+//! its outbox row and its transcript) are one step, all or none
+//! ([`store::savepoint`]): a step that fails leaves nothing of it, even if
+//! the caller goes on and commits. A refused message's audit row is the
+//! caller's to keep: it is written whatever the caller does next, as the
+//! Python writes it outside the message's transaction. The outbox wakes once
+//! the caller's transaction commits ([`InTx::wake_outbox`]); the worker that
+//! seals and sends a queued row runs on the node later.
+//!
+//! What isn't ported yet is a seam, naming its port and failing the whole
+//! of it: a hold, when the group requires the human's approval (porter3),
+//! and the floor register a `moderated` floor's request asks (porter3). A
+//! question that can't fail and meets a store failure records it and
+//! answers the strict value; the message then fails on it.
+
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Map, Value};
+use tokio::sync::Notify;
+
+use super::Node;
+use super::inbound::{not_ported, storage};
+use super::tx::InTx;
+use crate::errors::ApiError;
+use crate::floor::addressed_to_me;
+use crate::inbound::Failure;
+use crate::limits::{TASK_UPDATE_KINDS, U32_MAX};
+use crate::make::{REQUEST_KINDS, request_task};
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::policy::{Decision, TERMINAL_STATES, acts_on, task_of, task_state};
+use crate::pyjson::{self, Json};
+use crate::send::{
+    self, Cleared, MAX_REPLY_TO, Message, QueueError, QueueHost, QueueTx, RecordSteps, Safety, Stop,
+};
+use crate::store::policy::{AuditRow, TranscriptKeep, TranscriptRow, audit_add, transcript_add};
+use crate::store::{self, GroupRow, inbox, members, outbox, tasks, trust};
+
+/// What queueing keeps on the node.
+#[derive(Default)]
+pub(super) struct SendState {
+    /// Wakes the outbox worker (`_outbox_wake`).
+    wake: Notify,
+    /// The outbox's wake-ups, for the node's own checks.
+    wakes: AtomicU64,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Wake the outbox worker: a row was queued.
+    pub(super) fn wake_outbox(&self) {
+        self.send.wakes.fetch_add(1, Ordering::SeqCst);
+        self.send.wake.notify_one();
+    }
+
+    /// How many times the outbox was woken.
+    #[must_use]
+    pub fn outbox_wakes(&self) -> u64 {
+        self.send.wakes.load(Ordering::SeqCst)
+    }
+}
+
+/// A store failure, as a queue's step reports it.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn stopped(e: StorageError) -> Stop {
+    Stop::Error(e.to_string())
+}
+
+/// `inner` as the policy and the task tables read it.
+fn as_map(inner: &Json) -> Map<String, Value> {
+    match serde_json::from_str::<Value>(&pyjson::dumps(inner)) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    }
+}
+
+/// The `reply_to` entries the runtime reads (`_refs`; SPEC §7.2).
+fn refs(inner: &Map<String, Value>) -> Vec<&str> {
+    match inner.get("reply_to") {
+        Some(Value::Array(refs)) => refs
+            .iter()
+            .take(MAX_REPLY_TO)
+            .filter_map(Value::as_str)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The identities a message names (`_named`): its `addressee`, else its
+/// `to` unless that is `["*"]`.
+fn named(inner: &Map<String, Value>) -> Vec<String> {
+    let strs = |list: &[Value]| list.iter().map(py_str).collect();
+    match (inner.get("addressee"), inner.get("to")) {
+        (Some(Value::Array(addressee)), _) => strs(addressee),
+        (_, Some(Value::Array(to))) if !to.iter().any(|t| t == "*") => strs(to),
+        _ => Vec::new(),
+    }
+}
+
+/// `str()` of a JSON value, as the Python reads a list's items.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => pyjson::dumps(&Json::from(other)),
+    }
+}
+
+/// The group's floor mode, as `str(policy.get("floor", "free"))` compares.
+fn floor_of(group: &GroupRow) -> &str {
+    match group.policy.get("floor") {
+        None => "free",
+        Some(Value::String(f)) => f.as_str(),
+        Some(_) => "",
+    }
+}
+
+/// The state, if this instance's task update triggers its requester as the
+/// requester's grant takes it (`_own_trigger`, SPEC §9.3).
+fn own_trigger_in(
+    tx: &dyn Tx,
+    group_id: &str,
+    inner: &Map<String, Value>,
+) -> Result<Option<String>, StorageError> {
+    let (state, task, refs) = (task_state(inner), task_of(inner), refs(inner));
+    let (Some(task), Some(first)) = (task, refs.first()) else {
+        return Ok(None);
+    };
+    if !acts_on(state.as_deref()) {
+        return Ok(None);
+    }
+    let entered = state.as_deref().unwrap_or("None");
+    Ok(tasks::answer_triggers(tx, group_id, first, task, entered)?
+        .then_some(state)
+        .flatten())
+}
+
+/// The steps of a queued message's transaction, over the caller's
+/// transaction lent whole.
+pub(super) struct Steps<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    tx: &'b mut dyn Tx,
+    me: String,
+    /// The port a seam hit, if one did: the first one.
+    seam: Cell<Option<&'static str>>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
+    pub(super) fn new(t: &'b InTx<'a, T, M>, tx: &'b mut dyn Tx) -> Self {
+        Self {
+            t,
+            tx,
+            me: t.node.me(),
+            seam: Cell::new(None),
+        }
+    }
+
+    /// The port a seam hit, if one did.
+    pub(super) fn seam(&self) -> Option<&'static str> {
+        self.seam.get()
+    }
+
+    fn hit(&self, port: &'static str) -> Stop {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+        Stop::Error(format!("not_ported: {port}"))
+    }
+
+    /// Whom a request this instance sends asks, and its instance hint
+    /// (`_request_asks`, SPEC §9.3).
+    fn request_asks(
+        &self,
+        group: &GroupRow,
+        kind: &str,
+        inner: &Map<String, Value>,
+    ) -> Result<(Vec<String>, Option<String>), Stop> {
+        let empty = Map::new();
+        let body = inner
+            .get("body")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let hint = body
+            .get("metadata")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("instance"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let floor = floor_of(group);
+        if floor == "moderated" {
+            // Its effective moderator and holder are the floor register's.
+            return Err(self.hit("floor: porter3"));
+        }
+        let asked: Vec<String> = members::of(&*self.tx, &group.group_id)
+            .map_err(stopped)?
+            .into_iter()
+            .map(|m| m.identity)
+            .filter(|identity| {
+                *identity != self.me
+                    && addressed_to_me(
+                        floor,
+                        inner,
+                        identity,
+                        hint.as_deref().unwrap_or_default(),
+                        None,
+                        None,
+                        None,
+                    )
+            })
+            .collect();
+        let Some(task) = request_task(kind, body) else {
+            return Ok((asked, hint));
+        };
+        match tasks::task_owner(&*self.tx, &group.group_id, task).map_err(stopped)? {
+            None => {
+                let named = named(inner);
+                Ok((
+                    asked.into_iter().filter(|m| named.contains(m)).collect(),
+                    hint,
+                ))
+            }
+            Some((owner, instance)) => {
+                if !asked.contains(&owner) || hint.as_ref().is_some_and(|h| *h != instance) {
+                    Ok((Vec::new(), hint))
+                } else {
+                    Ok((vec![owner], Some(instance)))
+                }
+            }
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M> {
+    fn record_hop(&mut self, group_id: &str, msg_id: &str, hop: i64, now: i64) -> Result<(), Stop> {
+        inbox::record_hop(self.tx, group_id, msg_id, hop, now).map_err(stopped)
+    }
+
+    /// A request: whom a peer's task updates answering it may trigger. A
+    /// task update: the request this instance's task answers, and whether
+    /// the update triggered its requester (`_record_task_links`).
+    fn record_task_links(
+        &mut self,
+        group: &GroupRow,
+        msg_id: &str,
+        kind: &str,
+        inner: &Json,
+        task_refs: &[String],
+    ) -> Result<(), Stop> {
+        let inner = as_map(inner);
+        let (group_id, now) = (group.group_id.as_str(), self.t.now_secs());
+        if REQUEST_KINDS.contains(&kind) {
+            let (asked, hint) = self.request_asks(group, kind, &inner)?;
+            let empty = Map::new();
+            let body = inner
+                .get("body")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+            tasks::record_request(
+                self.tx,
+                group_id,
+                msg_id,
+                request_task(kind, body),
+                &asked,
+                hint.as_deref(),
+                now,
+            )
+            .map_err(stopped)?;
+        }
+        if let (Some(task), Some(first)) = (task_of(&inner), task_refs.first()) {
+            tasks::record_answered(self.tx, group_id, task, first, now).map_err(stopped)?;
+            tasks::touch_task(self.tx, group_id, task, now).map_err(stopped)?;
+            let state = own_trigger_in(&*self.tx, group_id, &inner).map_err(stopped)?;
+            let terminal = state
+                .as_deref()
+                .is_some_and(|s| TERMINAL_STATES.contains(&s));
+            tasks::answered_asked(self.tx, group_id, first, task, state.as_deref(), terminal)
+                .map_err(stopped)?;
+        }
+        Ok(())
+    }
+
+    /// The decision's audit row, with its trims (`SafetyPolicy.audit`).
+    fn audit(
+        &mut self,
+        group_id: &str,
+        msg_id: &str,
+        kind: &str,
+        size: usize,
+        decision: &Decision,
+    ) -> Result<(), Stop> {
+        let row = AuditRow {
+            group_id,
+            at: self.t.now_secs(),
+            direction: "out",
+            sender: &self.me,
+            msg_id,
+            kind,
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            decision: decision.verdict.as_str(),
+            reason: &decision.reason,
+        };
+        audit_add(self.tx, &row, self.t.node.kept.audit).map_err(stopped)
+    }
+
+    /// Holding for the human's approval (`_hold_outbound`): porter3's holds.
+    fn hold(&mut self, _: &GroupRow, _: &Json, _: usize, _: &Cleared) -> Result<Vec<Json>, Stop> {
+        Err(self.hit("holds: porter3"))
+    }
+
+    /// `_enqueue`: the outbox wakes once the transaction commits.
+    fn enqueue(
+        &mut self,
+        kind: &str,
+        group_id: &str,
+        payload: &Json,
+        _: &Cleared,
+    ) -> Result<(), Stop> {
+        let now = self.t.now_secs();
+        outbox::enqueue(self.tx, kind, Some(group_id), payload, now).map_err(stopped)?;
+        self.t.wake_outbox();
+        Ok(())
+    }
+
+    /// The full message, if the group keeps a transcript
+    /// (`SafetyPolicy.transcribe`), with its trims.
+    fn transcribe(&mut self, group_id: &str, msg_id: &str, inner: &Json) -> Result<(), Stop> {
+        let settings = self.t.node.safety.settings(&*self.tx, group_id)?;
+        if settings.get("transcript").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
+        let kind = match inner.get("kind") {
+            Some(Json::String(kind)) => kind.as_str(),
+            _ => "None",
+        };
+        let row = TranscriptRow {
+            group_id,
+            at: self.t.now_secs(),
+            direction: "out",
+            sender: &self.me,
+            msg_id,
+            kind,
+            inner,
+        };
+        let keep = TranscriptKeep {
+            rows: knob("transcript_max_rows"),
+            sender_rows: knob("transcript_max_rows_per_sender"),
+            group_bytes: knob("transcript_max_group_bytes"),
+            total_bytes: self.t.node.kept.transcript_bytes,
+        };
+        transcript_add(self.tx, &row, keep).map_err(stopped)
+    }
+}
+
+/// What queueing a message on the node answers: queued (its msg id, and
+/// `queued` or `held`), refused (the caller's answer), or a failure that
+/// rolls the caller's transaction back (a seam's included).
+#[derive(Debug)]
+pub enum Queued {
+    /// Queued or held: the message's id, and which.
+    Done(String, &'static str),
+    /// Refused: the caller's answer.
+    Refused(ApiError),
+}
+
+/// [`send::queue_message`]'s host over the caller's transaction.
+struct Sender<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    me: String,
+    instance: String,
+    /// The port a seam hit, if one did: the first one.
+    seam: Cell<Option<&'static str>>,
+    /// A store failure a question that can't fail met, if one did.
+    failure: RefCell<Option<Failure>>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
+    fn hit(&self, port: &'static str) {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+    }
+
+    fn stored<R>(&self, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> Result<R, Stop> {
+        self.t.stored(f).map_err(|f| Stop::Error(f.reason))
+    }
+
+    /// The SPEC §10.3 hop of an agent message and the ids it replies to
+    /// (`_reply_hop`): one more than the largest of the messages it replies
+    /// to, and of the last that triggered this instance, never past a u32.
+    fn reply_hop(
+        tx: &dyn Tx,
+        group_id: &str,
+        reply_to: &[String],
+    ) -> Result<(i64, Vec<String>), Stop> {
+        let mut refs: Vec<String> = reply_to.iter().take(MAX_REPLY_TO).cloned().collect();
+        let asked: Vec<&str> = refs.iter().map(String::as_str).collect();
+        let hops = inbox::hops(tx, group_id, &asked).map_err(stopped)?;
+        let last = store::kv::get(tx, &format!("trigger_msg/{group_id}"))
+            .map_err(stopped)?
+            .unwrap_or_default();
+        let trigger = store::kv::get(tx, &format!("trigger_hop/{group_id}"))
+            .map_err(stopped)?
+            .unwrap_or_else(|| "0".into());
+        let mut hop = trigger
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| Stop::Error("trigger_hop".into()))?
+            .saturating_add(1);
+        if let Some(max) = hops.into_iter().max() {
+            hop = hop.max(max.saturating_add(1));
+        } else if refs.is_empty() && !last.is_empty() {
+            refs = vec![last];
+        }
+        Ok((hop.min(i64::try_from(U32_MAX).unwrap_or(i64::MAX)), refs))
+    }
+
+    /// `reply_to` for an agent's task update sent without one
+    /// (`_task_request`): the request whose task it is, else the last
+    /// message from the addressee that triggered this instance.
+    fn task_request(
+        tx: &dyn Tx,
+        group_id: &str,
+        kind: &str,
+        body: &Map<String, Value>,
+        addressee: Option<&[String]>,
+    ) -> Result<Option<Vec<String>>, Stop> {
+        if !TASK_UPDATE_KINDS.contains(&kind) {
+            return Ok(None);
+        }
+        if let Some(task) = body
+            .get("taskId")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            && let Some(known) = tasks::answered_request(tx, group_id, task).map_err(stopped)?
+        {
+            return Ok(Some(vec![known]));
+        }
+        if let Some(first) = addressee.and_then(<[String]>::first) {
+            let last =
+                store::kv::get(tx, &format!("trigger_from/{group_id}/{first}")).map_err(stopped)?;
+            if let Some(last) = last.filter(|l| !l.is_empty()) {
+                return Ok(Some(vec![last]));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T, M> {
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn instance_id(&self) -> &str {
+        &self.instance
+    }
+
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop> {
+        self.stored(|tx| store::groups::get(tx, group_id))
+    }
+
+    /// Whether a connection in the group is ending (`Store.auto_ending`).
+    fn auto_ending(&self, group_id: &str) -> Result<bool, Stop> {
+        Ok(!self.stored(|tx| trust::ending(tx, group_id))?.is_empty())
+    }
+
+    /// An agent's message's hop, the ids it replies to and the task ones
+    /// among them (`_agent_refs`): a task update that replies only to the
+    /// last trigger (a bystander's, maybe) names none.
+    fn agent_refs(
+        &self,
+        group_id: &str,
+        kind: &str,
+        body: &Json,
+        reply_to: Option<&[String]>,
+        addressee: Option<&[String]>,
+    ) -> Result<(i64, Vec<String>, Vec<String>), QueueError> {
+        let body = as_map(body);
+        let tx = self.t.lend();
+        let named = match reply_to {
+            Some(refs) if !refs.is_empty() => Some(refs.to_vec()),
+            _ => Self::task_request(&**tx, group_id, kind, &body, addressee)?,
+        };
+        let named_any = named.as_ref().is_some_and(|n| !n.is_empty());
+        let (hop, mut refs) =
+            Self::reply_hop(&**tx, group_id, named.as_deref().unwrap_or_default())?;
+        if !named_any && TASK_UPDATE_KINDS.contains(&kind) {
+            refs = Vec::new();
+        }
+        let task_refs = if named_any { refs.clone() } else { Vec::new() };
+        Ok((hop, refs, task_refs))
+    }
+
+    /// The next per-instance inner `seq` (`Store.next_seq`), in the
+    /// caller's transaction.
+    fn next_seq(&self) -> Result<i64, Stop> {
+        self.stored(|tx| {
+            let n = store::kv::get(tx, "inner_seq")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                + 1;
+            store::kv::set(tx, "inner_seq", &n.to_string())?;
+            Ok(n)
+        })
+    }
+
+    /// Whether the task update triggers its requester (`_own_trigger`): a
+    /// store failure is the strict answer (no: the rates count it), and
+    /// fails the message.
+    fn own_trigger(&self, group_id: &str, inner: &Json) -> bool {
+        let inner = as_map(inner);
+        match self.t.stored(|tx| own_trigger_in(tx, group_id, &inner)) {
+            Ok(state) => state.is_some(),
+            Err(failure) => {
+                self.failure.borrow_mut().get_or_insert(failure);
+                false
+            }
+        }
+    }
+
+    fn safety(&self) -> &Safety {
+        &self.t.node.safety
+    }
+
+    /// A refused message's audit row (no msg id), with its trims: the
+    /// caller's transaction keeps it.
+    fn audit_refused(
+        &self,
+        group_id: &str,
+        kind: &str,
+        size: usize,
+        decision: &Decision,
+    ) -> Result<(), Stop> {
+        let row = AuditRow {
+            group_id,
+            at: self.t.now_secs(),
+            direction: "out",
+            sender: &self.me,
+            msg_id: "",
+            kind,
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            decision: decision.verdict.as_str(),
+            reason: &decision.reason,
+        };
+        let keep = self.t.node.kept.audit;
+        self.stored(|tx| audit_add(tx, &row, keep))
+    }
+
+    fn new_msg_id(&self) -> String {
+        self.t.node.new_msg_id()
+    }
+
+    /// The steps run on the caller's transaction, lent whole, as one step
+    /// of it: all of them or none.
+    fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Json>, Stop> {
+        let mut tx = self.t.lend();
+        let stop = RefCell::new(None);
+        let seam = Cell::new(None);
+        let done = store::savepoint(&mut **tx, |tx| {
+            let mut steps = Steps::new(self.t, tx);
+            let out = f(&mut steps);
+            seam.set(steps.seam());
+            out.map_err(|s| {
+                *stop.borrow_mut() = Some(s);
+                StorageError::Backend("a queue step failed".into())
+            })
+        });
+        if let Some(port) = seam.get() {
+            self.hit(port);
+        }
+        done.map_err(|e| stop.into_inner().unwrap_or_else(|| stopped(e)))
+    }
+
+    /// Only a hold tells events, and holds wait for porter3's port.
+    fn notify_soon(&self, _: Vec<Json>) {}
+
+    /// A human's `control.resume` starts the loop guard again
+    /// (`_reset_loop_guard`).
+    fn reset_loop_guard(&self, group_id: &str) -> Result<(), Stop> {
+        self.stored(|tx| crate::groups::reset_loop_guard(tx, group_id))
+    }
+
+    fn wake_outbox(&self) {
+        self.t.wake_outbox();
+    }
+
+    /// The policy clears the message on the caller's transaction, so its
+    /// decision and its budget slot commit with the outbox row.
+    fn lend_tx(
+        &self,
+        clear: &mut dyn FnMut(&mut dyn Tx) -> Result<Cleared, Stop>,
+    ) -> Result<Cleared, Stop> {
+        let mut tx = self.t.lend();
+        clear(&mut **tx)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
+    /// Queue `m` in this transaction (`Engine.queue_message`).
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a step whose port hasn't landed (named): the
+    /// caller's transaction rolls back.
+    pub(super) fn queue_message(&self, m: &Message) -> Result<Queued, Failure> {
+        let sender = Sender {
+            t: self,
+            me: self.node.me(),
+            instance: format!("{:016x}", self.node.instance().instance_id()),
+            seam: Cell::new(None),
+            failure: RefCell::new(None),
+        };
+        let queued = send::queue_message(&sender, m);
+        if let Some(port) = sender.seam.get() {
+            return Err(not_ported(port));
+        }
+        if let Some(failure) = sender.failure.into_inner() {
+            return Err(failure);
+        }
+        match queued {
+            Ok((msg_id, state)) => Ok(Queued::Done(msg_id, state)),
+            Err(QueueError::Refused(refusal)) => Ok(Queued::Refused(refusal)),
+            Err(QueueError::Stop(_)) => Err(storage("queue")),
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Queue `m` in a transaction of its own (`Engine.queue_message`); a
+    /// route queues in its own transaction (`InTx::queue_message`).
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a step whose port hasn't landed (named): nothing
+    /// is queued.
+    pub fn queue_message(&self, m: &Message) -> Result<Queued, Failure> {
+        self.transact(None, |t| t.queue_message(m))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::inbound::Kind;
+    use crate::node::test_support::{Native, node, query};
+    use crate::platform::{SqlValue, Storage as _};
+
+    fn control(group_id: &str, kind: &str, body: &Value) -> Message {
+        Message {
+            group_id: group_id.into(),
+            body: pyjson::loads(body.to_string().as_bytes(), 16).unwrap(),
+            to: None,
+            kind: kind.into(),
+            origin: "agent".into(),
+            reply_to: None,
+            internal: true,
+            addressee: None,
+            floor_grant: false,
+            daemon_control: true,
+            instance: None,
+        }
+    }
+
+    /// The agent's own message, as the local API queues it.
+    fn agents(group_id: &str, kind: &str, body: &Value) -> Message {
+        Message {
+            internal: false,
+            daemon_control: false,
+            ..control(group_id, kind, body)
+        }
+    }
+
+    fn text() -> Value {
+        json!({"parts": [{"text": "hi"}]})
+    }
+
+    fn write(node: &Native, sql: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    }
+
+    fn overrides(node: &Native, group: &str, values: &Value) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                store::policy::set_safety_overrides(tx, group, values.as_object().unwrap())
+            })
+            .unwrap();
+    }
+
+    /// Everything queueing may write.
+    fn written(node: &Native) -> Vec<Vec<Vec<SqlValue>>> {
+        [
+            "outbox",
+            "hops",
+            "kv",
+            "audit",
+            "transcript",
+            "task_requests",
+            "answered_tasks",
+            "tier_budgets",
+        ]
+        .iter()
+        .map(|table| query(node, &format!("SELECT * FROM {table}")))
+        .collect()
+    }
+
+    fn done(queued: Queued) -> (String, &'static str) {
+        match queued {
+            Queued::Done(msg_id, state) => (msg_id, state),
+            Queued::Refused(e) => panic!("refused: {} {}", e.code, e.message),
+        }
+    }
+
+    /// A refusal before the policy is the caller's answer, and nothing is
+    /// written.
+    #[tokio::test]
+    async fn a_refused_message_writes_nothing() {
+        let (_dir, node, _) = node();
+        let before = written(&node);
+        let queued = node
+            .queue_message(&control(
+                "no-such-group",
+                "control.capabilities",
+                &json!({}),
+            ))
+            .unwrap();
+        assert!(
+            matches!(&queued, Queued::Refused(e) if e.code == "not_found"),
+            "{queued:?}"
+        );
+        assert_eq!(written(&node), before);
+    }
+
+    /// The daemon's own control is cleared and recorded in the caller's
+    /// transaction: its outbox row, its audit row and its seq commit
+    /// together, and the outbox wakes only once they have.
+    #[tokio::test]
+    async fn a_daemon_control_is_queued_audited_and_wakes_the_outbox_after_the_commit() {
+        let (_dir, node, group) = node();
+        let wakes = node.outbox_wakes();
+        let (msg_id, state) = node
+            .transact(None, |t| {
+                let queued = t.queue_message(&control(
+                    &group,
+                    "control.pause",
+                    &json!({"reason": "loop_guard"}),
+                ))?;
+                assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+                Ok(queued)
+            })
+            .map(done)
+            .unwrap();
+        assert_eq!(state, "queued");
+        assert_eq!(node.outbox_wakes(), wakes + 1);
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT COUNT(*) FROM outbox WHERE kind = 'app' \
+                     AND json_extract(payload, '$.msg_id') = '{msg_id}'"
+                )
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT direction, sender, kind, decision FROM audit WHERE msg_id = '{msg_id}'"
+                )
+            ),
+            [["out", node.me().as_str(), "control.pause", "deliver"]
+                .map(|s| SqlValue::Text(s.into()))
+                .to_vec()]
+        );
+    }
+
+    /// The agent's message takes its hop from the last message that
+    /// triggered this instance and replies to it; a request records whom it
+    /// asked, and a group that keeps a transcript keeps it.
+    #[tokio::test]
+    async fn an_agent_request_replies_to_its_trigger_and_records_whom_it_asked() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"transcript": true}));
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                store::kv::set(tx, &format!("trigger_hop/{group}"), "4")?;
+                store::kv::set(tx, &format!("trigger_msg/{group}"), "m-in")
+            })
+            .unwrap();
+        let (msg_id, _) = done(
+            node.queue_message(&agents(&group, "a2a.message", &text()))
+                .unwrap(),
+        );
+        let payload = query(
+            &node,
+            &format!(
+                "SELECT payload FROM outbox WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        );
+        let SqlValue::Text(payload) = &payload[0][0] else {
+            panic!("no payload")
+        };
+        let payload: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["inner"]["hop"], 5);
+        assert_eq!(payload["inner"]["reply_to"], json!(["m-in"]));
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT hop FROM hops WHERE msg_id = '{msg_id}'")
+            ),
+            [vec![SqlValue::Integer(5)]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT asked FROM task_requests WHERE msg_id = '{msg_id}'")
+            ),
+            [vec![SqlValue::Text("[]".into())]],
+            "the group has no other member to ask"
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT direction, kind FROM transcript WHERE msg_id = '{msg_id}'")
+            ),
+            [["out", "a2a.message"]
+                .map(|s| SqlValue::Text(s.into()))
+                .to_vec()]
+        );
+    }
+
+    /// A message the policy refuses is the caller's answer, and its audit
+    /// row (no msg id) is kept when the caller's transaction commits.
+    #[tokio::test]
+    async fn a_refused_messages_audit_row_survives_the_callers_commit() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"sender_per_minute": 1}));
+        done(
+            node.queue_message(&agents(&group, "a2a.message", &text()))
+                .unwrap(),
+        );
+        let queued = node
+            .queue_message(&agents(&group, "a2a.message", &text()))
+            .unwrap();
+        assert!(
+            matches!(&queued, Queued::Refused(e) if e.code == "rate_limited"),
+            "{queued:?}"
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id, decision, reason FROM audit \
+                 WHERE direction = 'out' AND decision = 'drop'"
+            ),
+            [["", "drop", "rate_limited"]
+                .map(|s| SqlValue::Text(s.into()))
+                .to_vec()]
+        );
+    }
+
+    /// Every seam fails the whole of it: a hold and a moderated floor's
+    /// request each roll the caller's transaction back, nothing written, no
+    /// seq taken, no wake.
+    #[tokio::test]
+    async fn every_seam_rolls_the_queue_back() {
+        type Setup = fn(&Native, &str);
+        let held: Setup = |node, group| {
+            overrides(node, group, &json!({"require_approval": "outbound"}));
+        };
+        let moderated: Setup = |node, _| {
+            write(
+                node,
+                "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
+            );
+        };
+        for (name, setup, port) in [
+            ("a hold", held, "holds"),
+            ("a moderated floor", moderated, "floor"),
+        ] {
+            let (_dir, node, group) = node();
+            setup(&node, &group);
+            let (before, wakes) = (written(&node), node.outbox_wakes());
+            let failed = node
+                .queue_message(&agents(&group, "a2a.message", &text()))
+                .expect_err(name);
+            assert_eq!(failed.kind, Kind::WaitsUnbounded, "{name}");
+            assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
+            assert_eq!(written(&node), before, "{name}");
+            assert_eq!(node.outbox_wakes(), wakes, "{name}");
+        }
+    }
+
+    /// The message's own writes are one step of the caller's transaction: a
+    /// caller that goes on after a step failed and commits keeps nothing of
+    /// the message (its hop, its audit row, its task links), only what the
+    /// caller wrote itself.
+    #[tokio::test]
+    async fn a_failed_step_leaves_nothing_of_the_message_when_the_caller_commits() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"require_approval": "outbound"}));
+        let before = written(&node);
+        node.transact(None, |t| {
+            assert!(
+                t.queue_message(&agents(&group, "a2a.message", &text()))
+                    .is_err()
+            );
+            t.stored(|tx| store::kv::set(tx, "caller/own", "kept"))
+        })
+        .unwrap();
+        let mut after = written(&node);
+        // The caller's row, and the seq the message took before its steps,
+        // are the caller's transaction's; the rest is as before.
+        let kv = query(
+            &node,
+            "SELECT * FROM kv WHERE key NOT IN ('caller/own', 'inner_seq')",
+        );
+        after[2] = kv;
+        let mut expected = before;
+        expected[2] = query(
+            &node,
+            "SELECT * FROM kv WHERE key NOT IN ('caller/own', 'inner_seq')",
+        );
+        assert_eq!(after, expected);
+    }
+
+    /// The agent's task update answering a request this instance was asked
+    /// names that request, records the task it answers with, and triggers
+    /// its requester on a state it acts on (so the rates don't count it);
+    /// an update with no request to answer names none.
+    #[tokio::test]
+    async fn a_task_update_answers_its_request_and_triggers_its_requester() {
+        let (_dir, node, group) = node();
+        let now = node.now_secs();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tasks::record_asked(tx, &group, "req-in", None, "ac:v0:peer", now))
+            .unwrap();
+        let update = |state: &str| {
+            let mut m = agents(
+                &group,
+                "a2a.task_status",
+                &json!({"taskId": "t-1", "status": {"state": state}}),
+            );
+            m.reply_to = Some(vec!["req-in".into()]);
+            m
+        };
+        let (msg_id, _) = done(node.queue_message(&update("completed")).unwrap());
+        assert_eq!(
+            query(
+                &node,
+                "SELECT task_id, msg_id FROM answered_tasks WHERE task_id = 't-1'"
+            ),
+            [["t-1", "req-in"].map(|s| SqlValue::Text(s.into())).to_vec()]
+        );
+        let payload = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        );
+        assert_eq!(payload, [vec![SqlValue::Text(r#"["req-in"]"#.into())]]);
+        // Its task, by its id, when it names no request.
+        let (msg_id, _) = done(
+            node.queue_message(&agents(
+                &group,
+                "a2a.task_status",
+                &json!({"taskId": "t-1", "status": {"state": "working"}}),
+            ))
+            .unwrap(),
+        );
+        let payload = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        );
+        assert_eq!(payload, [vec![SqlValue::Text(r#"["req-in"]"#.into())]]);
+        // An update of an unknown task, with nobody to answer: none.
+        let (msg_id, _) = done(
+            node.queue_message(&agents(
+                &group,
+                "a2a.task_status",
+                &json!({"taskId": "t-9", "status": {"state": "working"}}),
+            ))
+            .unwrap(),
+        );
+        let payload = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        );
+        assert_eq!(payload, [vec![SqlValue::Null]]);
+    }
+
+    const PEER: &str = "ac:v0:peer";
+
+    fn asked(node: &Native, msg_id: &str) -> Vec<Vec<SqlValue>> {
+        query(
+            node,
+            &format!("SELECT asked, instance FROM task_requests WHERE msg_id = '{msg_id}'"),
+        )
+    }
+
+    fn queued(node: &Native, m: &Message) -> String {
+        done(node.queue_message(m).unwrap()).0
+    }
+
+    /// Whom a request asks (`_request_asks`): the other members it
+    /// triggers, narrowed by its instance hint; a cancel naming a task asks
+    /// only the member running it when this instance knows it (and none if
+    /// the hint names another instance), else only the members it names.
+    #[tokio::test]
+    async fn a_request_asks_the_members_it_triggers_and_a_cancel_its_tasks_runner() {
+        let (_dir, node, group) = node();
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, instances) \
+                 VALUES ('{group}', '{PEER}', '[{{\"instance_id\": \"000000000000000a\"}}]')"
+            ),
+        );
+        let text = |s: &str| SqlValue::Text(s.into());
+        let m = queued(
+            &node,
+            &agents(
+                &group,
+                "a2a.message",
+                &json!({"parts": [{"text": "hi"}], "metadata": {"instance": "000000000000000a"}}),
+            ),
+        );
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text(r#"["ac:v0:peer"]"#), text("000000000000000a")]]
+        );
+        // A cancel of a task this instance knows no runner of: the members
+        // it names.
+        let mut cancel = agents(&group, "a2a.task_cancel", &json!({"id": "t-1"}));
+        cancel.to = Some(vec![PEER.into()]);
+        let m = queued(&node, &cancel);
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text(r#"["ac:v0:peer"]"#), SqlValue::Null]]
+        );
+        let mut unnamed = agents(&group, "a2a.task_cancel", &json!({"id": "t-1"}));
+        unnamed.addressee = Some(vec!["ac:v0:someone".into()]);
+        let m = queued(&node, &unnamed);
+        assert_eq!(asked(&node, &m), [vec![text("[]"), SqlValue::Null]]);
+        // Its runner, once known; a hint at another instance asks nobody.
+        write(
+            &node,
+            &format!(
+                "INSERT INTO request_tasks (group_id, msg_id, responder, instance, task_id, at) \
+                 VALUES ('{group}', 'req-0', '{PEER}', '000000000000000a', 't-1', 0)"
+            ),
+        );
+        let m = queued(
+            &node,
+            &agents(&group, "a2a.task_cancel", &json!({"id": "t-1"})),
+        );
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text(r#"["ac:v0:peer"]"#), text("000000000000000a")]]
+        );
+        let elsewhere = agents(
+            &group,
+            "a2a.task_cancel",
+            &json!({"id": "t-1", "metadata": {"instance": "000000000000000b"}}),
+        );
+        let m = queued(&node, &elsewhere);
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text("[]"), text("000000000000000b")]]
+        );
+        // A floor that isn't a mode triggers nobody; none is `free`.
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.floor', 5)",
+        );
+        let m = queued(&node, &agents(&group, "a2a.message", &text_body()));
+        assert_eq!(asked(&node, &m), [vec![text("[]"), SqlValue::Null]]);
+        write(
+            &node,
+            "UPDATE groups SET policy = json_remove(policy, '$.floor')",
+        );
+        let m = queued(&node, &agents(&group, "a2a.message", &text_body()));
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text(r#"["ac:v0:peer"]"#), SqlValue::Null]]
+        );
+    }
+
+    fn text_body() -> Value {
+        text()
+    }
+
+    /// An agent's message replying to a message this instance knows is one
+    /// hop past it; a task update to an addressee replies to the addressee's
+    /// last message that triggered this instance.
+    #[tokio::test]
+    async fn an_agent_message_is_one_hop_past_what_it_replies_to() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                inbox::record_hop(tx, &group, "m-in", 7, 0)?;
+                store::kv::set(tx, &format!("trigger_from/{group}/{PEER}"), "m-from")
+            })
+            .unwrap();
+        let mut reply = agents(&group, "a2a.message", &text());
+        reply.reply_to = Some(vec!["m-in".into()]);
+        let m = queued(&node, &reply);
+        let inner = |node: &Native, m: &str| {
+            query(
+                node,
+                &format!(
+                    "SELECT json_extract(payload, '$.inner.hop'), \
+                     json_extract(payload, '$.inner.reply_to') FROM outbox \
+                     WHERE json_extract(payload, '$.msg_id') = '{m}'"
+                ),
+            )
+        };
+        assert_eq!(inner(&node, &m)[0][0], SqlValue::Integer(8));
+        let mut update = agents(
+            &group,
+            "a2a.task_status",
+            &json!({"taskId": "t-5", "status": {"state": "working"}}),
+        );
+        update.addressee = Some(vec![PEER.into()]);
+        let m = queued(&node, &update);
+        assert_eq!(
+            inner(&node, &m)[0][1],
+            SqlValue::Text(r#"["m-from"]"#.into())
+        );
+    }
+
+    /// A store that fails a question that can't fail (whether a task update
+    /// triggers its requester) fails the message, nothing queued; a trigger
+    /// hop that isn't a number fails it too.
+    #[tokio::test]
+    async fn a_store_failure_fails_the_queued_message() {
+        let (_dir, node, group) = node();
+        let mut update = agents(
+            &group,
+            "a2a.task_status",
+            &json!({"taskId": "t-1", "status": {"state": "completed"}}),
+        );
+        update.reply_to = Some(vec!["req-in".into()]);
+        write(&node, "DROP TABLE asked_requests");
+        let before = written(&node);
+        assert!(node.queue_message(&update).is_err());
+        assert_eq!(written(&node), before);
+        let (_dir, node, group) = super::super::test_support::node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| store::kv::set(tx, &format!("trigger_hop/{group}"), "x"))
+            .unwrap();
+        let failed = node
+            .queue_message(&agents(&group, "a2a.message", &text()))
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
+    }
+
+    /// A human's `control.resume` starts the loop guard again.
+    #[tokio::test]
+    async fn a_humans_resume_resets_the_loop_guard() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| store::kv::set(tx, &format!("loop_paused/{group}"), "1"))
+            .unwrap();
+        let resume = Message {
+            origin: "human".into(),
+            ..agents(&group, "control.resume", &json!({}))
+        };
+        done(node.queue_message(&resume).unwrap());
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'loop_paused/{group}'")
+            ),
+            [vec![SqlValue::Text("0".into())]]
+        );
+    }
+}
