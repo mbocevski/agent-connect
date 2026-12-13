@@ -143,6 +143,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Set what the start-up check found, once: nothing later in the
     /// process's life can turn the rules on without it.
     ///
+    /// A host sets it before [`Node::start`]: the start tells the human of
+    /// rules that count for nothing here, and an isolation not set yet
+    /// counts as the rules inactive.
+    ///
     /// # Errors
     ///
     /// [`IsolationSet`] on a second call.

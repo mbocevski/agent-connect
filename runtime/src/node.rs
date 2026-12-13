@@ -408,7 +408,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Box::pin(async move { node.sas_worker().await })
         });
         // SPEC 11.8's notices for the human: rules that count for nothing
-        // here (`announce_inert`).
+        // here (`announce_inert`), read from the isolation the host set
+        // before this start (`Node::set_isolation`).
         self.announce_inert();
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
