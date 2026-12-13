@@ -8355,14 +8355,18 @@ note = ""
 ["test_policy_regressions.py::test_a_full_count_queue_never_charges_a_sender_holding_nothing"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#full_count",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+    "runtime/tests/violations_vectors.rs::violations_are_counted_alerted_and_forgotten_as_the_python_does",
+]
 candidates = [
     "runtime/src/knocks/owner.rs::a_full_window_counts_nothing_more",
     "runtime/src/node/tier.rs::an_invalid_rule_counts_as_the_defaults_never_as_nothing",
     "runtime/tests/store_savepoints.rs::the_queue_helpers_are_all_or_nothing",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: its random runs must include a full count queue (max_held_per_group) and a sender holding nothing: hold_queue_full, no violation. Add a scripted case."
+note = "Two identities fill a queue of two; a third holding nothing is dropped hold_queue_full, which isn't a violation (the violations' list is the Python's)."
 
 ["test_policy_regressions.py::test_a_full_group_trims_from_the_top"]
 area = "policy_regressions"
@@ -8409,26 +8413,33 @@ note = ""
 ["test_policy_regressions.py::test_a_full_queue_charges_only_who_is_over_its_share"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#full_share",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+    "runtime/tests/violations_vectors.rs::violations_are_counted_alerted_and_forgotten_as_the_python_does",
+]
 candidates = [
     "core/src/policy.rs::a_policy_full_of_departed_voters_counters_accepts_an_emptying_raise",
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
     "testdata/runtime-queue.json",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: five identities holding 20 each fill the group's 100; an honest sender's message is hold_queue_full and never a violation."
+note = "Five identities fill the group's 100: an honest sender is dropped hold_queue_full, never a violation; one of the five is dropped hold_overflow, which is one; an outbound send is held in its own queue."
 
 ["test_policy_regressions.py::test_a_sender_holding_nothing_is_never_charged_for_its_first_message"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#tiny_share",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_held_messages_expire_silently_with_an_event",
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
     "harness/tests/test_safety_policy.py::test_an_oversize_message_is_dropped_and_audited_without_its_body",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: forty senders each holding one byte shrink the share below a 500-byte first message, which still isn't a violation."
+note = "Forty one-byte holds shrink the byte share below a first message, which is held; the sender's next is dropped hold_overflow."
 
 ["test_policy_regressions.py::test_a_senders_flood_keeps_its_own_content_delivery"]
 area = "policy_regressions"
@@ -8483,14 +8494,18 @@ note = ""
 ["test_policy_regressions.py::test_a_trigger_of_a_pending_task_is_held_behind_it"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#task_window",
+    "testdata/runtime-held-queue.json#trigger_behind",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
     "harness/tests/test_task_requests.py::test_approving_a_held_trigger_releases_the_end_behind_it",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must hold a pending task's later update, then a trigger held behind it."
+note = "A pending task's later update is dropped task_pending and its trigger held (task_window); the trigger keeps the task pending from its first update's time (trigger_behind)."
 
 ["test_policy_regressions.py::test_an_explicit_kind_can_not_smuggle_other_members"]
 area = "policy_regressions"
@@ -8510,14 +8525,17 @@ note = ""
 ["test_policy_regressions.py::test_every_outbound_task_update_is_held"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#outbound",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: the agent's own task update is held each time, never task_pending."
+note = "Every outbound update of a task is held, never task_pending."
 
 ["test_policy_regressions.py::test_filler_before_an_injection_doesnt_keep_it_out_of_the_log"]
 area = "policy_regressions"
@@ -8534,14 +8552,17 @@ note = "A sender filling its whole share with harmless rows first still has its 
 ["test_policy_regressions.py::test_holds_are_capped_per_sender_group_and_bytes"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#every_cap",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: a case must reach each of the per-sender, per-group and byte caps, scripted where the random runs don't."
+note = "The per-sender, per-group and byte caps each reached."
 
 ["test_policy_regressions.py::test_known_card_fields_are_kept_in_shape"]
 area = "policy_regressions"
@@ -8573,26 +8594,32 @@ note = ""
 ["test_policy_regressions.py::test_no_inbound_approval_covers_outbound_sends"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#outbound",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves",
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: approving the agent's own task covers none of its later outbound updates; each is held."
+note = "An outbound task's updates are held after the human approved the task."
 
 ["test_policy_regressions.py::test_one_identity_can_not_fill_the_queue_with_replicas"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#replicas",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_scenarios.py::test_replicas_of_one_identity",
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
     "harness/tests/test_safety_policy.py::test_an_honest_replica_pair_gets_a_rate_each",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: one identity's five instances together stay within the per-identity cap."
+note = "One identity's five instances share its cap."
 
 ["test_policy_regressions.py::test_own_replicas_inbound_do_not_use_the_outbound_identity_window"]
 area = "policy_regressions"
@@ -8678,38 +8705,47 @@ note = "A group at its cap of 1000: an honest member's 120 rows, the oldest the 
 ["test_policy_regressions.py::test_task_approval_covers_inbound_updates_until_the_window_closes"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#task_window",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves",
     "harness/tests/test_task_requests.py::test_with_inbound_approval_a_quick_tasks_end_follows_the_decision",
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must show an approved task's update one second before its window ends covered, and one on its end held."
+note = "An approved task's update passes one second before its window ends and is held at its end, and an ended approved task is forgotten, so its next update is a first one again."
 
 ["test_policy_regressions.py::test_task_decisions_apply_to_later_updates"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#task_window",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must decide tasks approved and rejected, then hold their later updates by those decisions."
+note = "A pending task's later update is dropped task_pending, an approved one's passes and a rejected one's is dropped task_rejected."
 
 ["test_policy_regressions.py::test_task_updates_are_held_once_per_task"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#per_task",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
     "harness/tests/test_unsolicited_task_updates.py::test_an_unsolicited_task_update_is_context_only",
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: 300 updates of each of 30 tasks give 30 holds, the rest task_pending or rate_limited."
+note = "Thirty tasks, each its own sender's: one hold per task, its later updates task_pending."
 
 ["test_policy_regressions.py::test_task_updates_count_against_identity_and_group_caps"]
 area = "policy_regressions"
@@ -8753,14 +8789,17 @@ note = ""
 ["test_policy_regressions.py::test_the_byte_share_shrinks_with_more_senders"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#shrinks",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
 candidates = [
     "core/src/policy.rs::a_policy_of_exactly_the_limit_is_written_and_one_byte_more_is_not",
     "core/src/policy.rs::freshness_needs_more_identities_than_k_when_set",
     "core/src/policy.rs::a_policy_with_more_admins_than_a_group_has_members_is_not_written_but_is_read",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: the byte share is the group's bytes divided by the senders waiting, smaller with each sender."
+note = "The byte share shrinks as a second sender waits."
 
 ["test_policy_regressions.py::test_the_card_and_cancel_schemas_follow_a2a"]
 area = "policy_regressions"
@@ -8777,14 +8816,18 @@ note = "It pins the schemas' card and cancel field lists to the A2A SDK's JSON n
 ["test_policy_regressions.py::test_the_global_byte_cap_still_drops_a_first_message_without_a_violation"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#byte_cap",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+    "runtime/tests/violations_vectors.rs::violations_are_counted_alerted_and_forgotten_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_an_oversize_message_is_dropped_and_audited_without_its_body",
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "runtime/src/policy/tests.rs::a_full_hold_queue_drops_a_task_update_without_a_violation",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: another sender's 900 bytes leave no room for a 500-byte first message under a 1024-byte cap: dropped, no violation."
+note = "The global byte cap drops a first message hold_queue_full, which isn't a violation."
 
 ["test_policy_regressions.py::test_the_group_caps_task_updates"]
 area = "policy_regressions"
@@ -8836,14 +8879,18 @@ note = ""
 ["test_policy_regressions.py::test_the_task_cover_ends_with_its_own_window"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#task_window",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+    "runtime/tests/policy_vectors.rs::check_changes_answers_as_the_python",
+]
 candidates = [
     "runtime/src/limits/tests.rs::unrequested_task_updates_get_the_message_rate_in_windows_of_their_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: a scripted case must end an approved task's cover on task_approval_window_secs, not approval_ttl_secs."
+note = "An approved task's cover ends with task_approval_window_secs, not the approval's time to live (task_window); the knob's 1..3600 bound is check_changes' (the policy vectors)."
 
 ["test_policy_regressions.py::test_the_transcript_byte_caps_spare_the_other_groups"]
 area = "policy_regressions"
@@ -8886,14 +8933,18 @@ note = ""
 ["test_policy_regressions.py::test_two_identities_can_not_fill_the_held_bytes_uncharged"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-queue.json#two_fill",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+    "runtime/tests/violations_vectors.rs::violations_are_counted_alerted_and_forgotten_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_held_items_edge_cases",
     "core/src/policy.rs::floor_switch_counts_identities_not_instances",
     "harness/tests/test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole",
 ]
-note = "The held queue's decision (SafetyPolicy._hold), on the node: add a scripted case: two identities filling the held bytes over three minutes are charged past their share."
+note = "Two identities sending 250 KB holds over three minutes: four held each, the rest dropped hold_overflow, a violation."
 
 ["test_policy_regressions.py::test_unknown_fields_are_stripped_not_punished"]
 area = "policy_regressions"
