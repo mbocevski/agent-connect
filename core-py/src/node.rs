@@ -1,0 +1,261 @@
+//! The Rust runtime's node as the Python hosts open it (ADR-011 §3,
+//! phase 3): [`Node`] opens a data directory on the node
+//! (`agentconnect_runtime::node`), starts its workers on the binding's
+//! tokio runtime, and stops it, closing both databases and releasing the
+//! data directory's lock before its awaitable resolves.
+//!
+//! The node runs on the binding's own tokio runtime, as the delivery
+//! boundary does ([`crate::runtime`]): starting it spawns its workers and
+//! returns, and no tokio worker takes the GIL.
+//!
+//! **Keys.** Until the persistent keystores are ported, the node opens with
+//! `volatile_keys`: the secrets it needs to open, held in memory. A secret
+//! the node writes while it runs is lost when it stops. No host starts a
+//! node this way; the binding's tests do.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use agentconnect_core::clock::SystemClock;
+use agentconnect_runtime::config::Config;
+use agentconnect_runtime::data_dir::Holder;
+use agentconnect_runtime::identity::IdentityError;
+use agentconnect_runtime::node::api::Isolation;
+use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
+use agentconnect_runtime::platform::{
+    KeyStore, MemoryKeyStore, NativeTransport, StorageError, TokioSpawn, TokioTimer,
+};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use zeroize::Zeroizing;
+
+use crate::{DataDirLockedError, SchemaTooNewError};
+
+type Native = RustNode<NativeTransport, TokioTimer>;
+
+fn rt() -> &'static tokio::runtime::Runtime {
+    pyo3_async_runtimes::tokio::get_runtime()
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why the node didn't open, by kind: never a key, a path's content or a
+/// message.
+fn open_error(e: &NodeError) -> PyErr {
+    match e {
+        NodeError::Lock(_) => {
+            DataDirLockedError::new_err("another runtime holds the data directory")
+        }
+        NodeError::Storage(StorageError::UnknownSchema { found, known }) => {
+            SchemaTooNewError::new_err(format!(
+                "the database is at schema version {found}, newer than this runtime's {known}"
+            ))
+        }
+        NodeError::Identity(IdentityError::DbKeyMissing) => {
+            PyValueError::new_err("the database key isn't among the keys")
+        }
+        NodeError::NoRelay => PyValueError::new_err("the config names no relay"),
+        NodeError::Identity(_) => PyRuntimeError::new_err("the identity didn't load"),
+        NodeError::Storage(_) => PyRuntimeError::new_err("a database didn't open"),
+        NodeError::Core(e) => PyRuntimeError::new_err(format!("core: {}", e.kind().as_str())),
+        NodeError::Relay(_) => PyRuntimeError::new_err("the relay link didn't open"),
+        NodeError::Rng(_) => PyRuntimeError::new_err("no randomness"),
+        NodeError::Tokens(_) => PyRuntimeError::new_err("the local API's tokens didn't load"),
+    }
+}
+
+/// Who holds the lock, as its note names it.
+fn holder(name: &str) -> PyResult<Holder> {
+    match name {
+        "daemon" => Ok(Holder::Daemon),
+        "embedded" => Ok(Holder::Embedded),
+        "mcp" => Ok(Holder::Mcp),
+        _ => Err(PyValueError::new_err("holder is daemon, embedded or mcp")),
+    }
+}
+
+/// The keys the node opens with, held in memory only: each secret is
+/// copied into a buffer wiped when the store drops it. The caller's bytes
+/// are the caller's; the binding keeps no copy of its own outside the
+/// store.
+fn volatile(keys: &Bound<'_, PyDict>) -> PyResult<MemoryKeyStore> {
+    let store = MemoryKeyStore::new();
+    for (name, secret) in keys.iter() {
+        let name: String = name.extract()?;
+        let secret = secret
+            .cast::<PyBytes>()
+            .map_err(|_| PyValueError::new_err("each key is bytes"))?;
+        let secret = Zeroizing::new(secret.as_bytes().to_vec());
+        store
+            .put(&name, &secret)
+            .map_err(|_| PyRuntimeError::new_err("a key couldn't be kept"))?;
+    }
+    Ok(store)
+}
+
+/// A node, as a Python host opens it.
+#[pyclass(module = "agentconnect_core._native")]
+pub struct Node {
+    node: Mutex<Option<Arc<Native>>>,
+    config: Config,
+    started: Mutex<bool>,
+}
+
+#[pymethods]
+impl Node {
+    /// Open the data directory the config names, from the config file's
+    /// tables as the host parsed them (`tables_json`, a JSON object),
+    /// `config_path` and `environ` as the config reads them, and whether a
+    /// root-owned file gave them (`root_owned`).
+    ///
+    /// `volatile_keys` are the secrets the node opens with (the database
+    /// key, the identity), held in memory only: **a secret the node writes
+    /// while it runs is lost when it stops.** For tests until the
+    /// persistent keystores are ported; no host starts a node with them.
+    ///
+    /// Raises `DataDirLockedError` when another runtime holds the data
+    /// directory, `SchemaTooNewError` for a database newer than this
+    /// runtime, `ValueError` for a config or keys it can't use, and
+    /// `RuntimeError` otherwise.
+    #[staticmethod]
+    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, holder="daemon"))]
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    fn open(
+        py: Python<'_>,
+        tables_json: &str,
+        config_path: PathBuf,
+        root_owned: bool,
+        environ: BTreeMap<String, String>,
+        volatile_keys: &Bound<'_, PyDict>,
+        holder: &str,
+    ) -> PyResult<Self> {
+        let tables: serde_json::Map<String, serde_json::Value> = serde_json::from_str(tables_json)
+            .map_err(|_| PyValueError::new_err("tables_json is a JSON object"))?;
+        let config = Config::from_tables(&tables, root_owned, &config_path, &environ)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
+        let options = Options {
+            testing: None,
+            holder: self::holder(holder)?,
+            keystore_kind: "volatile",
+            backoff_rng: None,
+        };
+        let opened = py.detach(|| {
+            let _entered = rt().enter();
+            let transport = NativeTransport::new().map_err(|_| None)?;
+            RustNode::open(
+                &config,
+                keys,
+                Arc::new(SystemClock),
+                Arc::new(TokioTimer),
+                Arc::new(transport),
+                options,
+            )
+            .map_err(Some)
+        });
+        let node = match opened {
+            Ok(node) => node,
+            Err(Some(e)) => return Err(open_error(&e)),
+            Err(None) => return Err(PyRuntimeError::new_err("no transport")),
+        };
+        Ok(Self {
+            node: Mutex::new(Some(Arc::new(node))),
+            config,
+            started: Mutex::new(false),
+        })
+    }
+
+    /// This node's identity.
+    #[getter]
+    fn me(&self) -> PyResult<String> {
+        Ok(self.running()?.me())
+    }
+
+    /// Whether the node is open: started or not, and not yet stopped.
+    #[getter]
+    fn is_open(&self) -> bool {
+        lock(&self.node).is_some()
+    }
+
+    /// Start the node: set what the host's start-up check found (the
+    /// rules count, a restricted tier is served), then run its workers and
+    /// its listing manager. The isolation is set first, as the start reads
+    /// it (rules that count for nothing here are told to the human).
+    ///
+    /// Raises `RuntimeError` when the node was started already or stopped.
+    fn start(&self, rules_active: bool, serves_restricted: bool) -> PyResult<()> {
+        let node = self.running()?;
+        let mut started = lock(&self.started);
+        if *started {
+            return Err(PyRuntimeError::new_err("a node starts once"));
+        }
+        node.set_isolation(Isolation {
+            rules_active,
+            serves_restricted,
+        })
+        .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))?;
+        let spawn = TokioSpawn::new(rt().handle().clone());
+        {
+            let _entered = rt().enter();
+            node.start(&spawn);
+            node.start_listings(&self.config, &spawn)
+                .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
+        }
+        *started = true;
+        Ok(())
+    }
+
+    /// Stop the node: its workers end, both databases close and the data
+    /// directory's lock is released, all before the awaitable resolves.
+    /// Stopping a stopped node does nothing.
+    fn stop<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let node = lock(&self.node).take();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            if let Some(node) = node {
+                stopped(node).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let state = if lock(&self.node).is_none() {
+            "stopped"
+        } else if *lock(&self.started) {
+            "running"
+        } else {
+            "open"
+        };
+        format!("Node({state})")
+    }
+}
+
+impl Node {
+    fn running(&self) -> PyResult<Arc<Native>> {
+        lock(&self.node)
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("the node is stopped"))
+    }
+}
+
+/// Stop `node` and wait until nothing holds it: its databases close and the
+/// lock goes with the last reference.
+async fn stopped(node: Arc<Native>) {
+    node.stop().await;
+    drop(node);
+}
+
+impl Drop for Node {
+    /// A node dropped without being stopped is stopped here, before the
+    /// drop returns: no worker is left inside SQLCipher when the
+    /// interpreter exits.
+    fn drop(&mut self) {
+        if let Some(node) = lock(&self.node).take() {
+            rt().block_on(stopped(node));
+        }
+    }
+}

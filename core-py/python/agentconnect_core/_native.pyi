@@ -1,4 +1,5 @@
 import builtins
+import os
 from collections.abc import Awaitable
 from typing import Any, final, override
 
@@ -14,6 +15,8 @@ class AgentConnectError(ValueError):
     kind: str
 
 class CoreError(Exception): ...
+class DataDirLockedError(RuntimeError): ...
+class SchemaTooNewError(RuntimeError): ...
 
 @final
 class Identity:
@@ -114,6 +117,29 @@ class Runtime:
     def live_handlers(self) -> int: ...
     def stats(self) -> dict[str, int | bool]: ...
     def aclose(self, grace: float = 5.0) -> Awaitable[bool]: ...
+
+@final
+class Node:
+    """A node of the Rust runtime on one data directory (ADR-011 phase 3)."""
+    @staticmethod
+    def open(
+        tables_json: str,
+        *,
+        config_path: str | os.PathLike[str],
+        root_owned: bool,
+        environ: dict[str, str],
+        volatile_keys: dict[str, bytes],
+        holder: str = "daemon",
+    ) -> Node:
+        """``volatile_keys`` are held in memory only: a secret the node
+        writes while it runs is lost when it stops. For tests until the
+        persistent keystores; no host starts a node with them."""
+    @property
+    def me(self) -> str: ...
+    @property
+    def is_open(self) -> bool: ...
+    def start(self, rules_active: bool, serves_restricted: bool) -> None: ...
+    def stop(self) -> Awaitable[None]: ...
 
 @final
 class SasNonce:
