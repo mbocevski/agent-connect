@@ -375,7 +375,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A build takes 2 to 5 minutes and the scan under a minute; a hung step
+      # used to run to the job's limit and lose its log. Step limits fail it
+      # in minutes, with the log.
       - run: docker buildx build --load --platform linux/${{ matrix.arch }} -t ac-${{ matrix.component }}:ci -f ${{ matrix.component }}/Dockerfile .
+        timeout-minutes: 12
       # Run the image: print the binary's NEEDED libraries and wait for /healthz,
       # which proves the loader finds libgcc_s on this architecture.
       - run: scripts/smoke-image.sh ${{ matrix.component }} ac-${{ matrix.component }}:ci linux/${{ matrix.arch }}
@@ -386,6 +390,7 @@ jobs:
       # unchanged tree must not block merges. Nightly scans the same images.
       - if: matrix.arch == 'amd64'
         uses: ./.github/actions/scan-image
+        timeout-minutes: 8
         with:
           image: ac-${{ matrix.component }}:ci
           category: image-${{ matrix.component }}
