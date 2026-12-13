@@ -199,6 +199,32 @@ pub fn lent_savepoint<C: ?Sized, R, E: From<StorageError>>(
     })
 }
 
+/// [`savepoint`] for a host whose methods each borrow the transaction for
+/// themselves (a node host over a lent transaction): `on_tx` lends it to
+/// open the step and to close it, and `f` runs between, free to use the
+/// host's other methods.
+///
+/// # Errors
+///
+/// What `f` returned, or the savepoint's [`StorageError`]
+/// ([`StorageError::Aborted`] when the transaction is poisoned).
+#[cfg(feature = "native")]
+pub(crate) fn borrowed_savepoint<R, E: From<StorageError>>(
+    mut on_tx: impl FnMut(&mut dyn FnMut(&mut dyn Tx)),
+    f: impl FnOnce() -> Result<R, E>,
+) -> Result<R, E> {
+    // What the step leaves for after the commit goes with its writes.
+    crate::after_commit::step(|| {
+        let mut opened = None;
+        on_tx(&mut |tx| opened = Some(open_step(tx)));
+        let name = opened.ok_or_else(|| StorageError::Backend("no transaction lent".into()))??;
+        let out = f();
+        let mut closed = Ok(());
+        on_tx(&mut |tx| closed = close_step(tx, &name, out.is_ok()));
+        step_answer(out, closed)
+    })
+}
+
 fn t(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
 }

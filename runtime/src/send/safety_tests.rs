@@ -72,10 +72,10 @@ fn safety(overrides: Value, tier: bool, asked: Arc<Mutex<Vec<String>>>) -> Safet
         }),
         Box::new(move |_, r| {
             asked.lock().unwrap().push(r.group_id.to_owned());
-            Some(Decision {
+            Ok(Some(Decision {
                 verdict: Verdict::HoldForApproval,
                 reason: "require_approval".into(),
-            })
+            }))
         }),
         // A spent tier budget in `g-spent`; the store fails in `g-broken`.
         Box::new(|_, m| match m.group_id() {
@@ -296,7 +296,7 @@ fn counting(asked: Arc<Mutex<usize>>) -> Safety {
         clock,
         Box::new(|_, _| Ok(Map::new())),
         Box::new(|_, _| None),
-        Box::new(|_, _| None),
+        Box::new(|_, _| Ok(None)),
         Box::new(move |_, m| {
             *asked.lock().unwrap() += 1;
             Ok(m.group_id() != "g-spent")
@@ -485,7 +485,7 @@ fn a_rolled_back_message_gives_its_tier_budget_back() {
         Box::new(|_, group_id| {
             (group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap())
         }),
-        Box::new(|_, _| None),
+        Box::new(|_, _| Ok(None)),
         Box::new(move |tx, b| {
             crate::budget::tier_budget(
                 &TxBudgets {
@@ -560,7 +560,7 @@ fn over_the_store(approval: &'static str, queue: Decision) -> Safety {
         Box::new(|_, group_id| {
             (group_id == "g").then(|| crate::tier::restricted_limits(None).unwrap())
         }),
-        Box::new(move |_, _| Some(queue.clone())),
+        Box::new(move |_, _| Ok(Some(queue.clone()))),
         Box::new(|tx, b| {
             crate::budget::tier_budget(
                 &TxBudgets {
@@ -791,13 +791,39 @@ fn a_store_error_giving_a_slot_back_stops_the_caller() {
         clock,
         Box::new(|_, _| Ok(overrides_of(&json!({"require_approval": "both"})))),
         Box::new(|_, _| None),
-        Box::new(|_, _| Some(Decision::drop("hold_overflow"))),
+        Box::new(|_, _| Ok(Some(Decision::drop("hold_overflow")))),
         Box::new(|_, _| Ok(true)),
         Box::new(|_, _| Err(Stop::Transient)),
     );
     // Sent and received alike: the failure propagates, so the caller's
     // transaction rolls back (the take with it) instead of committing a slot
     // that was meant to go back.
+    assert_eq!(
+        s.clear(&mut NoTx, &outbound("g", "a2a.message", 40))
+            .unwrap_err(),
+        Stop::Transient
+    );
+    assert_eq!(
+        s.inbound(&mut NoTx, &received("g", "hi"), "d1", None, &mut || false)
+            .unwrap_err(),
+        Stop::Transient
+    );
+}
+
+#[test]
+fn a_store_error_in_the_held_queue_stops_the_caller() {
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+    let s = Safety::new(
+        Settings::default(),
+        clock,
+        Box::new(|_, _| Ok(overrides_of(&json!({"require_approval": "both"})))),
+        Box::new(|_, _| None),
+        Box::new(|_, _| Err(Stop::Transient)),
+        Box::new(|_, _| Ok(true)),
+        Box::new(|_, _| Ok(())),
+    );
+    // Never delivered on a queue that could not be read: the caller stops,
+    // and its transaction rolls back.
     assert_eq!(
         s.clear(&mut NoTx, &outbound("g", "a2a.message", 40))
             .unwrap_err(),

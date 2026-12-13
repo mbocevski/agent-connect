@@ -399,7 +399,7 @@ pub fn hold_id(group_id: &str, direction: &str, msg_id: &str) -> String {
 }
 
 /// The item the drop path reads, from a full row.
-fn held_of(row: &HeldRow) -> Held {
+pub(crate) fn held_of(row: &HeldRow) -> Held {
     Held {
         hold_id: row.hold_id.clone(),
         group_id: row.group_id.clone(),
