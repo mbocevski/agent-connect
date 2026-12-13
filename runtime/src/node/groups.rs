@@ -50,6 +50,9 @@ const CARD: &str = "agent card: designer N3c";
 /// Closing an invite: its secret, its join requests and its revocation at
 /// the relay.
 const INVITES: &str = "invites on the node: porter2";
+/// What a core error that would repeat on every try reads as: the message
+/// fails alone (Python's `_transient`).
+const CORE_REFUSED: &str = "core refused: ";
 
 /// The groups' host over a message's transaction.
 pub(super) struct GroupsHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -59,8 +62,6 @@ pub(super) struct GroupsHost<'b, 'a, T: Transport + 'static, M: Timer + 'static>
     seam: Cell<Option<&'static str>>,
     /// The random source failed for a message id.
     no_randomness: Cell<bool>,
-    /// The core refused for a reason that would repeat on every try.
-    core_refused: Cell<bool>,
 }
 
 /// A leaf as the core-py's `members()` gives it, the fields the groups
@@ -97,7 +98,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             mailbox: t.node.mailbox(),
             seam: Cell::new(None),
             no_randomness: Cell::new(false),
-            core_refused: Cell::new(false),
         }
     }
 
@@ -125,15 +125,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
                 reason: "no_randomness".into(),
             };
         }
-        if self.seam.get().is_none() && self.core_refused.get() {
-            // Python's `_transient`: only the core's transient kind is
-            // tried again; any other fails the message alone.
-            return Failure {
-                kind: Kind::Fails,
-                group_id: Some(group_id.to_owned()),
-                reason: "CoreError".into(),
-            };
-        }
         group_failure(self.seam.get(), group_id, e)
     }
 
@@ -145,12 +136,14 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     }
 
     /// The core's failure: one of the transient kind may pass if tried
-    /// again; any other is noted, to fail the message alone.
-    fn core(&self, e: &agentconnect_core::Error) -> GroupError {
-        if e.kind() != agentconnect_core::ErrorKind::Transient {
-            self.core_refused.set(true);
+    /// again; any other is marked ([`CORE_REFUSED`]) so that, if it is what
+    /// the groups answer with, the message fails alone.
+    fn core(e: &agentconnect_core::Error) -> GroupError {
+        if e.kind() == agentconnect_core::ErrorKind::Transient {
+            GroupError::Failed(format!("core: {}", e.kind().as_str()))
+        } else {
+            GroupError::Failed(format!("{CORE_REFUSED}{}", e.kind().as_str()))
         }
-        GroupError::Failed(format!("core: {}", e.kind().as_str()))
     }
 
     /// The random source failed for a message id: noted, so the answer
@@ -175,7 +168,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         group_id: &str,
         f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
     ) -> Result<R, GroupError> {
-        self.in_core(group_id, f).map_err(|e| self.core(&e))
+        self.in_core(group_id, f).map_err(|e| Self::core(&e))
     }
 
     /// [`GroupsHost::with_group`], the core's error as it is. A node that
@@ -227,6 +220,11 @@ pub(super) fn group_failure(seam: Option<&str>, group_id: &str, e: GroupError) -
         return not_ported(port);
     }
     match e {
+        GroupError::Failed(why) if why.starts_with(CORE_REFUSED) => Failure {
+            kind: Kind::Fails,
+            group_id: Some(group_id.to_owned()),
+            reason: "CoreError".into(),
+        },
         GroupError::Corrupt(what) => storage(StorageError::Corrupt(what)),
         GroupError::Refused(refused) => Failure {
             kind: Kind::Fails,
@@ -638,6 +636,17 @@ mod tests {
         let refused = crate::errors::ApiError::new(409, "gone", "x");
         let failed = group_failure(None, &group, GroupError::Refused(refused));
         assert_eq!((failed.kind, failed.reason.as_str()), (Kind::Fails, "gone"));
+        // Only what the groups answer with decides: a core refusal a
+        // service met and got past doesn't make a later store failure
+        // fail the message for good.
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let _ = h.epoch(&unknown);
+            let failure = h.failure(&group, GroupError::Failed("disk".into()));
+            assert_eq!(failure.kind, Kind::Transient);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// Each service another port owns is a seam: it fails, and the first
@@ -840,7 +849,10 @@ mod tests {
             );
             // A transient core error may pass if tried again: retried.
             let h = GroupsHost::new(t);
-            let e = h.core(&agentconnect_core::Error::Internal("busy"));
+            let e =
+                GroupsHost::<crate::platform::NativeTransport, crate::platform::TokioTimer>::core(
+                    &agentconnect_core::Error::Internal("busy"),
+                );
             let failure = h.failure(&group, e);
             assert_eq!(failure.kind, Kind::Transient);
             Ok(())

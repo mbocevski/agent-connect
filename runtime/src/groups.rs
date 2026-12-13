@@ -1587,13 +1587,18 @@ pub fn record_departures<H: MemberHost + ?Sized>(
         .filter(|(k, _)| roles.contains(k) && !granted.contains(k))
         .cloned()
         .collect();
-    let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
     let mut newly: Vec<&String> = removed
         .iter()
         .filter(|i| !present.contains(i) && roles.contains(i))
         .collect();
     newly.sort();
     newly.dedup();
+    // Read only when someone departed, as the Python's `int(summary["epoch"])`
+    // in its loop: a summary without one is corrupt, and fails alone.
+    let epoch = match newly.first() {
+        Some(_) => summary_epoch(summary)?,
+        None => 0,
+    };
     for identity in newly {
         match record.iter_mut().find(|(k, _)| k == identity) {
             Some(entry) => entry.1 = epoch,
@@ -1870,6 +1875,15 @@ fn proposals_queued<H: FollowupHost + ?Sized>(
 
 fn corrupt_seen() -> GroupError {
     GroupError::Corrupt("kv.leave_seen".into())
+}
+
+/// A commit summary's epoch, as the Python's `int(summary["epoch"])`: one
+/// missing or not an integer is a corrupt summary, which fails alone.
+fn summary_epoch(summary: &Json) -> Result<i64, GroupError> {
+    summary
+        .get("epoch")
+        .and_then(py_int)
+        .ok_or_else(|| GroupError::Corrupt("a commit summary without its epoch".into()))
 }
 
 fn leaf_of(m: &Json) -> Result<i64, GroupError> {
@@ -2276,10 +2290,10 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
     let was_ending = ending(host, group_id)?;
     let before = host.forks_others(group_id)?;
     refresh(host, group_id)?;
-    let epoch = summary.get("epoch").and_then(py_int).unwrap_or_default();
-    // A summary's epoch is never negative; a corrupt one fails.
+    let epoch = summary_epoch(summary)?;
+    // A summary's epoch is never negative; a corrupt one fails alone.
     let epoch_u64 = u64::try_from(epoch)
-        .map_err(|_| GroupError::Failed("a commit's epoch is negative".into()))?;
+        .map_err(|_| GroupError::Corrupt("a commit's epoch is negative".into()))?;
     host.forks_after_commit(group_id, epoch_u64, own, &before)?;
     if let Some(env) = env {
         let hinted = env

@@ -306,16 +306,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.leave_scope(saved);
         }
         let done = done.map_err(|e| failed.take().unwrap_or_else(|| storage(e)))?;
-        // Committed: the adapters hear about its events, and the delivery
+        // Committed: the groups found gone are forgotten whatever happens
+        // next, the adapters hear about its events, and the delivery
         // workers wake.
+        for group_id in forget.take() {
+            self.forget_group(&group_id);
+        }
         for event in batch.take() {
             emit::queue(self, &event)?;
         }
         if wake.get() {
             settle::Settle::wake_delivery(self);
-        }
-        for group_id in forget.take() {
-            self.forget_group(&group_id);
         }
         Ok(done)
     }
