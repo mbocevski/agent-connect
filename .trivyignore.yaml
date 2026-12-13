@@ -8,4 +8,7 @@
 #   - id: CVE-2099-0001
 #     statement: "relay image, libfoo 1.2: not reachable, no fix in Debian 12 yet"
 #     expired_at: 2099-01-01
-vulnerabilities: []
+vulnerabilities:
+  - id: CVE-2026-136270
+    statement: "relay and directory images, libc6 2.36-9+deb12u14 from the distroless base-nossl-debian12 nonroot image: fixed in Debian 12 as deb12u15, but the nonroot digest we pin is still the upstream head, so there is no rebuilt base to move to. Remove this entry in the PR that bumps the base image digest."
+    expired_at: 2026-12-27
