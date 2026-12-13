@@ -16,6 +16,14 @@
 # exactly that commit with a clean tree, and runs them for any other commit or
 # a tree with changes. Nothing here skips tests: it moves them before the push.
 #
+# Don't edit the checkout while the tests run. A tracked file written during the
+# run keeps the commit from being recorded (below), but a change made and undone
+# between two looks, or a file written in a way that keeps its modification time,
+# would not be seen: the tests would have run on other content than the commit's.
+# The local tier is a convenience gate, not the authority: CI runs the full
+# tests on every PR head and train branch. Running them in a separate checkout
+# would catch it, and cost a full rebuild of the workspace on every push.
+#
 # A tree that isn't clean isn't tested here (what would be tested is not what is
 # pushed): the hook runs the tests when the push comes, as it always did.
 #
