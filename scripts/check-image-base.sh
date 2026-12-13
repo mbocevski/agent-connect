@@ -13,14 +13,14 @@ image=${2:?image}
 platform=${3:-}
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-dockerfile="$here/$component/Dockerfile"
+dockerfile="${AC_DOCKERFILE:-$here/$component/Dockerfile}" # AC_DOCKERFILE: for tests
 [ -f "$dockerfile" ] || {
     echo "no $dockerfile" >&2
     exit 2
 }
 
 # The last stage's base: the last FROM line.
-base=$(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { ref = $i; break } } END { print ref }' "$dockerfile")
+base=$(awk 'toupper($1) == "FROM" { ref = ""; for (i = 2; i <= NF; i++) if ($i !~ /^--/) { ref = $i; break } } END { print ref }' "$dockerfile")
 case "$base" in
 *@sha256:*) ;;
 *)
