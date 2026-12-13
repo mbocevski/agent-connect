@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import json
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -197,3 +198,35 @@ async def test_a_start_that_fails_part_way_is_never_run_again(
         node.start(rules_active=False, serves_restricted=False)
     await node.stop()
     assert not node.is_open
+
+
+_EXIT_WITH_A_NODE_OPEN = """
+import json, sys
+import agentconnect_core as ac
+data = sys.argv[1]
+tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+          "daemon": {"data_dir": data}}
+node = ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
+                    root_owned=False, environ={}, volatile_keys={})
+node.start(rules_active=False, serves_restricted=False)
+print("started", flush=True)
+"""
+
+
+def test_python_exiting_with_a_node_open_stops_it_cleanly(tmp_path: Path) -> None:
+    """An interpreter that exits with a node still running drops it while
+    it finalises: the drop's stop, waiting without the GIL, neither hangs nor
+    crashes the exit, and the data directory's lock is released."""
+    data = tmp_path / "data"
+    done = subprocess.run(
+        [sys.executable, "-c", _EXIT_WITH_A_NODE_OPEN, str(data)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
+    # The lock is free: the next open gets as far as the database, whose
+    # key went with the volatile keys.
+    with pytest.raises(ValueError, match="database key"):
+        _open(data)
