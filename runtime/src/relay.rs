@@ -851,11 +851,23 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
     /// ahead of the clock (it was wrong once, then put right) is dropped:
     /// the relay refuses a `ts` more than 300 s off.
     ///
+    /// # Lock order
+    ///
+    /// `last`, then the store (`on_ts`'s transaction), never the reverse.
+    /// A thread already in a store transaction holds the store's lock, so it
+    /// is refused before it would wait for `last`: waiting there, it could
+    /// hang against another thread that holds `last` and waits for the
+    /// store.
+    ///
     /// # Errors
     ///
-    /// [`RelayError::TsNotKept`] when `on_ts` couldn't store it: it is
-    /// never used, and the next one is later still.
+    /// [`RelayError::TsNotKept`] when `on_ts` couldn't store it (it is
+    /// never used, and the next one is later still), or when this thread is
+    /// inside a store transaction.
     pub fn next_ts(&self) -> Result<u64, RelayError> {
+        if crate::platform::in_transaction() {
+            return Err(RelayError::TsNotKept("inside a store transaction".into()));
+        }
         let now = unix_seconds(self.clock.as_ref());
         let mut last = self.last_ts.lock().unwrap_or_else(PoisonError::into_inner);
         let mut following = *last + 1;

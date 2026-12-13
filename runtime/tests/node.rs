@@ -381,6 +381,51 @@ async fn a_rest_call_inside_a_store_transaction_is_refused_not_hung() {
     node.stop().await;
 }
 
+/// The lock order holds across threads (`last`, then the store, never the
+/// reverse): one thread making REST calls from inside store transactions,
+/// refused each time, and another making them outside, both finish. The
+/// bound only catches a hang; it waits on nothing else.
+#[tokio::test]
+async fn rest_calls_inside_and_outside_transactions_at_once_never_hang() {
+    use agentconnect_runtime::platform::Storage as _;
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node =
+        Arc::new(open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap());
+    let (finished, done) = std::sync::mpsc::channel();
+    let inside = {
+        let (node, finished) = (Arc::clone(&node), finished.clone());
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                let got = node
+                    .databases()
+                    .unwrap()
+                    .store()
+                    .transaction(|_| Ok(node.rest().next_ts()))
+                    .unwrap();
+                assert!(got.is_err(), "refused inside a transaction");
+            }
+            finished.send("inside").unwrap();
+        })
+    };
+    let outside = {
+        let node = Arc::clone(&node);
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                assert!(node.rest().next_ts().is_ok());
+            }
+            finished.send("outside").unwrap();
+        })
+    };
+    for _ in 0..2 {
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("both threads finish: no lock cycle");
+    }
+    inside.join().unwrap();
+    outside.join().unwrap();
+    node.stop().await;
+}
+
 /// Requests at once store their `ts` in the order they took them: after
 /// two threads' calls, however they interleaved, a restart signs above
 /// every one of them, never one already used.
