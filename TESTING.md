@@ -487,7 +487,9 @@ scenarios are in `harness/tests/`.
   on the Rust runtime (a Rust test, a harness scenario or a shared vector
   case), or to the gap a new test must close, in
   `daemon/tests/coverage-transfer.toml`: `just coverage-map --write` adds
-  new tests and keeps what was reviewed, and `just coverage-map` checks
+  new tests and keeps every existing entry as it is, its suggested
+  candidates included (`--write --refresh-candidates` suggests them again
+  for the unreviewed entries), and `just coverage-map` checks
   every reference resolves and counts each status. A test of code that
   stays in Python (the CLI, the host's gate, the route table) is marked
   `rewrite`: it is rewritten without the Python runtime, not deleted with

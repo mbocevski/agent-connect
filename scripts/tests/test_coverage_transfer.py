@@ -90,6 +90,26 @@ def test_writing_again_keeps_what_a_reviewer_wrote(tmp_path: Path) -> None:
     assert out["test_a.py::test_new"]["area"] == "a"
 
 
+def test_writing_again_keeps_the_candidates_of_an_unreviewed_entry_unless_asked() -> None:
+    """A write for one area leaves every other entry as it was: the pool
+    moves with every Rust test added, and regenerating each unreviewed
+    entry's suggestions would touch rows nobody reviewed."""
+    test = "test_a.py::test_new"
+    tests = {test: "uses Engine"}
+    kept = {test: {"status": "unreviewed", "candidates": ["runtime/src/a.rs::old"]}}
+    pool = {"runtime/src/b.rs::new": {"new"}}
+    assert cm.generate(tests, kept, pool)[test]["candidates"] == ["runtime/src/a.rs::old"]
+    refreshed = cm.generate(tests, kept, pool, refresh_candidates=True)
+    assert refreshed[test]["candidates"] == ["runtime/src/b.rs::new"]
+    reviewed = {test: dict(kept[test], status="gap", note="what a test must show")}
+    still = cm.generate(tests, reviewed, pool, refresh_candidates=True)
+    assert still[test]["candidates"] == ["runtime/src/a.rs::old"]
+
+
+def test_refreshing_candidates_is_only_for_a_write() -> None:
+    assert cm.main(["--refresh-candidates"]) == 2
+
+
 def test_the_check_names_each_problem(tmp_path: Path) -> None:
     _tree(tmp_path)
     rust, harness = cm.rust_tests(tmp_path), cm.harness_tests(tmp_path)
