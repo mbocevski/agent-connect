@@ -525,6 +525,15 @@ what happened to it instead (`409 already_decided`: "the held message was
 already approved"). It never answers `rejected` for a message that was
 delivered or sent.
 
+A held message's content goes when it is decided or expires: it is
+removed from its row and overwritten in the database. Right after the
+decision is saved, the daemon also empties the database's write-ahead log
+(the `-wal` file, encrypted like the database), where a copy could
+otherwise remain. It never waits to do so: if another process (a backup
+tool, say) has the database open at that moment, the copy stays in the log
+until a later attempt succeeds, at the next decision or the next retention
+pass, which runs at most once a minute while frames arrive.
+
 A decided or expired hold is kept 7 days, then deleted; the audit log
 keeps its record for `policy.audit_retention_days`. So are decided join
 requests once their invite is no longer open, unless a connection a rule

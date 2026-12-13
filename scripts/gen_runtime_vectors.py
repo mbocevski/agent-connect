@@ -4239,6 +4239,7 @@ def _trim_calls(case: dict[str, Any]) -> dict[str, Any]:
             events_purge=lambda *, before, keep: call(f"events_purge:{before}:{keep}"),
             attempts_purge=lambda *, before: call(f"attempts_purge:{before}"),
             purge_settled=lambda before: call(f"purge_settled:{before}"),
+            checkpoint=lambda: call("checkpoint") or True,
             purge_settled_inbox=lambda before, keep=(): call(
                 f"purge_settled_inbox:{before}:{json.dumps(list(keep))}"
             ),
@@ -6631,6 +6632,7 @@ def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         _record=record,
         _notify=notify,
         _held_wake=types.SimpleNamespace(set=lambda: calls.append("wake")),
+        _checkpoint_decided=lambda: calls.append("checkpoint"),
     )
     for name in ("_drop_hold", "_task_holds", "_audit_hold", "_held_event"):
         setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))

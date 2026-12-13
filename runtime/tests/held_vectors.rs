@@ -153,6 +153,10 @@ impl Holding for Engine<'_> {
         self.calls.borrow_mut().push("wake".into());
     }
 
+    fn checkpoint(&self) {
+        self.calls.borrow_mut().push("checkpoint".into());
+    }
+
     fn notify<'a>(&'a self, event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
         let text = |key: &str| match event.get(key) {
             Some(Json::String(s)) => s.clone(),

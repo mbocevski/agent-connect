@@ -2393,6 +2393,9 @@ class Engine:
             # Held messages, join approvals and sends, once settled, on the
             # same horizon (Store.purge_settled says what stays).
             self.store.purge_settled(now - HOP_MEMORY_SECS)
+            # Last: what was deleted (a decided held message's content among
+            # it) leaves the write-ahead log too, by the next pass at most.
+            self.store.checkpoint()
 
     def hidden_from_agent(self, group_id: str | None) -> bool:
         """Whether the agent can't see this group: an approved knock's group
@@ -4925,6 +4928,7 @@ class Engine:
                         self._release_inbound(queued)
                         self._audit_hold(queued, "approved")
             self._audit_hold(item, "approved")
+        self._checkpoint_decided()
         self._notify_soon(events)
         self._delivery_wake.set()
         self._held_wake.set()
@@ -5013,8 +5017,26 @@ class Engine:
                 events.append(
                     self._record(group_id, "send_failed", f"hold={hold_id}/{status}", data)
                 )
+        self._checkpoint_decided()
         self._held_wake.set()
         return [e for e in events if e is not None]
+
+    def _checkpoint_decided(self) -> None:
+        """A hold was decided and its content dropped from its row: empty
+        the write-ahead log now, not at the next retention pass, which an
+        idle daemon may not run for a long time. After the transaction
+        commits (inside :meth:`_apply`, once it has; inside another, the
+        outermost caller's call does it). Best effort and never waiting
+        (:meth:`Store.checkpoint`): a failure is logged by type only, the
+        decision stands, and the retention pass tries again."""
+
+        def checkpoint() -> None:
+            try:
+                self.store.checkpoint()
+            except Exception as e:
+                LOG.warning("checkpoint_failed", error=type(e).__name__)
+
+        self._defer(checkpoint)
 
     async def reject_message(self, hold_id: str) -> dict[str, Any]:
         """Human-gated: drop a held message. Nothing tells the peer; an

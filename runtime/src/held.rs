@@ -128,6 +128,15 @@ pub trait Holding {
     /// rollback, so a hold rolled back with its savepoint wakes nothing.
     fn wake(&self);
 
+    /// A hold was decided and its content dropped from its row: empty the
+    /// store's write-ahead log, so no copy stays there until the next
+    /// retention pass (`_checkpoint_decided`). Called after the decision's
+    /// transaction; one called inside another (a task's queued update, a
+    /// journal entry's dropped holds) runs once the outermost commits. Best
+    /// effort and never waiting for another connection: a failure is
+    /// logged by type only and the decision stands.
+    fn checkpoint(&self);
+
     /// Hand an event to the adapters.
     fn notify<'a>(&'a self, event: &'a Json) -> BoxFuture<'a, Result<(), Failure>>;
 }
@@ -238,6 +247,7 @@ pub fn drop_hold<H: Holding + ?Sized>(
         Ok(events.unwrap_or_default())
     })?;
     if decided {
+        host.checkpoint();
         host.wake();
     }
     Ok(events)
@@ -676,6 +686,7 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
     if !decided {
         return Err(already_decided(host, hold_id)?);
     }
+    host.checkpoint();
     host.released();
     Ok(Approved {
         answer: crate::json_object! {
