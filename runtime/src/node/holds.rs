@@ -134,11 +134,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
     /// effort, never waiting for another connection; a failure is logged
     /// by its kind only, and the decision stands.
     fn checkpoint(&self) {
-        let Some(databases) = self.t.node.databases() else {
-            return;
-        };
+        // The transaction under way holds the databases: they are there.
+        let databases = self.t.node.databases();
         crate::after_commit::after_commit(Box::new(move || {
-            if databases.store().checkpoint().is_err() {
+            if databases.is_some_and(|d| d.store().checkpoint().is_err()) {
                 tracing::warn!(error = "StorageError", "held_checkpoint_failed");
             }
         }));
@@ -442,5 +441,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*ran.lock().unwrap(), vec!["undone", "kept"]);
+    }
+
+    /// A delivery whose sender isn't text is held under an empty sender, as
+    /// nothing the Python's typed delivery could carry; and a group whose
+    /// stored safety overrides can't be read has no approval window to give.
+    #[tokio::test]
+    async fn a_delivery_without_its_sender_and_unreadable_overrides() {
+        let (_dir, node, group) = node();
+        let bare = Json::from(&json!({"inner": {"kind": "a2a.message"}}));
+        node.transact(None, |t| {
+            hold_inbound(t, &group, ("mb-peer", "m-bare"), &bare, 1)
+        })
+        .unwrap();
+        assert_eq!(
+            count(&node, "SELECT sender || '|' || instance FROM held"),
+            SqlValue::Text("|".into())
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO group_safety (group_id, settings) VALUES (?, 'not json')",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        node.transact(None, |t| {
+            assert!(NodeHolds::new(t).approval_ttl(&group).is_err());
+            Ok(())
+        })
+        .unwrap();
     }
 }

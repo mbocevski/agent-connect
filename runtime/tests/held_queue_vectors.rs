@@ -193,3 +193,31 @@ fn the_held_queue_answers_what_the_python_does_step_by_step() {
         assert_eq!(last, run["tables"], "run {r}");
     }
 }
+
+/// A task state the store holds that is none of the three (`pending`,
+/// `approved`, `rejected`) decides nothing, as the Python's `if` chain
+/// passes it: the caps decide, and a first update is held.
+#[test]
+fn a_task_state_of_no_kind_decides_nothing() {
+    let (_dir, store) = open();
+    let settings = Settings::of(&serde_json::Map::new()).unwrap();
+    let inner =
+        json!({"kind": "a2a.task_status", "body": {"taskId": "t1", "status": {"state": "w"}}});
+    let got = store
+        .transaction(|tx| {
+            tasks::set_task_state(tx, "g", "ac:v0:a", "t1", "paused", 100)?;
+            let request = HoldRequest {
+                group_id: "g",
+                sender: "ac:v0:a",
+                instance: "i",
+                inner: inner.as_object().unwrap(),
+                size: 10,
+                settings: &settings,
+                trigger: false,
+                direction: "in",
+            };
+            held::hold_for_approval(tx, 110, &request)
+        })
+        .unwrap();
+    assert_eq!(got.map(|d| d.reason), Some("require_approval".into()));
+}
