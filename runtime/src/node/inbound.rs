@@ -143,7 +143,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The core's pending journal entries.
     fn journal_pending(&self) -> Result<Vec<JournalEntry>, String> {
         let databases = self.databases().ok_or("stopped")?;
-        let client = lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         client.journal_pending().map_err(|e| e.to_string())
     }
 
@@ -471,7 +474,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
 
     fn consume(&self, key: &str, group_id: Option<&[u8]>) -> Result<(), String> {
         let databases = self.databases().ok_or("stopped")?;
-        let client = lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         client
             .journal_consume(group_id, key)
             .map(drop)
@@ -499,7 +505,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
 
     fn delete_group(&self, group_id: &[u8]) -> Result<(), String> {
         let databases = self.databases().ok_or("stopped")?;
-        let client = lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match client.load_group(group_id).map_err(|e| e.to_string())? {
             Some(group) => group.delete(&client).map_err(|e| e.to_string()),
             None => Ok(()),

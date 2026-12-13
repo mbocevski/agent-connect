@@ -128,6 +128,45 @@ pub fn in_transaction() -> bool {
     OPEN.with(|open| open.get() > 0)
 }
 
+thread_local! {
+    /// The core client locks held on this thread ([`core_client_held`]).
+    static CORE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Why a store transaction is refused under the core's client lock.
+pub const UNDER_CORE_LOCK: &str = "a store transaction under the core's client lock";
+
+/// Whether this thread holds the core's client lock ([`CoreHeld`]).
+#[must_use]
+pub fn core_client_held() -> bool {
+    CORE.with(|held| held.get() > 0)
+}
+
+/// Marks the core's client lock held on this thread for as long as it
+/// lives. The client lock is a leaf: nothing is taken while it is held, a
+/// store transaction least of all (the order is a store transaction, then
+/// the client lock). So a transaction asked for under it is refused with
+/// [`UNDER_CORE_LOCK`] at once, where waiting could deadlock against a
+/// thread that took them the right way round. Not `Send`: it stays on the
+/// thread that counted it, as the guard it goes with does.
+#[derive(Debug)]
+pub struct CoreHeld(std::marker::PhantomData<*const ()>);
+
+impl CoreHeld {
+    /// Count the lock held from now on.
+    #[must_use]
+    pub fn enter() -> Self {
+        CORE.with(|held| held.set(held.get() + 1));
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for CoreHeld {
+    fn drop(&mut self) {
+        CORE.with(|held| held.set(held.get().saturating_sub(1)));
+    }
+}
+
 /// Counts a transaction open on this thread for as long as it lives,
 /// however its body ends (an error, a panic).
 #[cfg(feature = "sqlite")]
@@ -216,6 +255,9 @@ impl Sql {
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
+        if core_client_held() {
+            return Err(StorageError::Backend(UNDER_CORE_LOCK.into()));
+        }
         let mut conn = self.lock();
         let _open = Open::enter();
         // IMMEDIATE: the write lock is taken at the start, so a transaction

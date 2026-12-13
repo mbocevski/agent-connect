@@ -12,10 +12,32 @@
 //! The ported paths join the node as their hosts land: today it runs the
 //! relay link, under the supervisor every worker runs under (a worker that
 //! ends is logged as `worker_died` and started again after a backoff).
+//!
+//! # Lock order
+//!
+//! The node takes its locks in one order:
+//!
+//! 1. a worker's own tokio lock (the inbound frames, the listing manager's
+//!    pass, the knocker's send, the outbox scheduler);
+//! 2. the knocks' Welcome-and-lapse lock;
+//! 3. the REST client's timestamp lock;
+//! 4. a store transaction;
+//! 5. the in-memory state a transaction updates (SAS runs, introductions,
+//!    violations, rate counts, event causes);
+//! 6. the core's client lock.
+//!
+//! A lock is never taken while one later in this list is held. The core's
+//! client lock and the leaf locks (door keys, knock windows, the relay
+//! link, the keystore) take nothing while held; the client lock enforces
+//! it ([`CoreClient`]): a store transaction asked for under it is refused,
+//! never waited for. A store transaction is a synchronous closure: nothing
+//! in it awaits, and no relay request or REST call is made inside it (the
+//! REST client refuses one, `TsNotKept`). Only a worker's own tokio lock
+//! may be held across an await or a relay call.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
 use agentconnect_core::provider::SqliteStore;
@@ -27,7 +49,8 @@ use crate::config::Config;
 use crate::data_dir::{DAEMON_DB, DataDir, DataDirLock, Holder, LockError, MLS_DB};
 use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_instance};
 use crate::platform::{
-    Clock, KeyStore, Spawn, SqlCipherStorage, Storage as _, StorageError, Task, Timer, Transport,
+    Clock, CoreHeld, KeyStore, Spawn, SqlCipherStorage, Storage as _, StorageError, Task, Timer,
+    Transport,
 };
 use crate::relay::{
     FRAME_QUEUE, FRAME_QUEUE_BYTES, FrameReceiver, RelayError, RelayLink, RelayRest, frame_channel,
@@ -122,7 +145,7 @@ pub enum NodeError {
 /// [`Drop`]'s, not the fields': both are closed there, then the lock goes.
 pub struct Databases {
     // `Some` until dropped: `Drop` takes them out to close them first.
-    client: Option<Mutex<Client<SqliteStore>>>,
+    client: Option<CoreClient>,
     store: Option<SqlCipherStorage>,
     lock: DataDirLock,
 }
@@ -150,12 +173,58 @@ impl Databases {
             .unwrap_or_else(|| unreachable!("open until dropped"))
     }
 
-    /// The core's client, over the MLS store.
+    /// The core's client, over the MLS store, behind its lock: a leaf
+    /// ([`CoreClient`]).
     #[must_use]
-    pub fn client(&self) -> &Mutex<Client<SqliteStore>> {
+    pub fn client(&self) -> &CoreClient {
         self.client
             .as_ref()
             .unwrap_or_else(|| unreachable!("open until dropped"))
+    }
+}
+
+/// The core's client behind its lock. The lock is a leaf (the module's
+/// lock order): while its guard lives, this thread is marked
+/// ([`CoreHeld`]), and a store transaction asked for is refused rather
+/// than waited for.
+pub struct CoreClient(Mutex<Client<SqliteStore>>);
+
+impl CoreClient {
+    /// Lock the client, as [`Mutex::lock`].
+    ///
+    /// # Errors
+    ///
+    /// A poisoned lock, with its guard, as [`Mutex::lock`].
+    pub fn lock(&self) -> LockResult<ClientGuard<'_>> {
+        let held = |guard| ClientGuard {
+            guard,
+            _held: CoreHeld::enter(),
+        };
+        self.0
+            .lock()
+            .map(held)
+            .map_err(|poisoned| PoisonError::new(held(poisoned.into_inner())))
+    }
+}
+
+/// The core's client, locked: the thread is marked for as long as it
+/// lives. Not `Send`, as the guard it wraps.
+pub struct ClientGuard<'a> {
+    guard: MutexGuard<'a, Client<SqliteStore>>,
+    _held: CoreHeld,
+}
+
+impl std::ops::Deref for ClientGuard<'_> {
+    type Target = Client<SqliteStore>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ClientGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
     }
 }
 
@@ -328,7 +397,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             frames_tx,
         )?;
         let databases = Arc::new(Databases {
-            client: Some(Mutex::new(client)),
+            client: Some(CoreClient(Mutex::new(client))),
             store: Some(daemon),
             lock: held,
         });
@@ -880,6 +949,31 @@ mod tests {
         );
         stop.send_replace(true);
         assert!(poll(run.as_mut()).is_ready());
+
+    /// The core's client lock is a leaf on the node: a store transaction
+    /// asked for while this thread holds it is refused at once, never
+    /// waited for. Released, the transaction runs; taken inside a
+    /// transaction (the right order), the client lock is held as before.
+    #[test]
+    fn the_core_client_lock_takes_no_store_transaction() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let databases = node.databases().unwrap();
+        {
+            let _client = databases.client().lock().unwrap();
+            let refused = databases.store().transaction(|_| Ok(()));
+            assert!(
+                matches!(&refused, Err(StorageError::Backend(why)) if why == crate::platform::UNDER_CORE_LOCK),
+                "{refused:?}"
+            );
+        }
+        assert!(databases.store().transaction(|_| Ok(())).is_ok());
+        databases
+            .store()
+            .transaction(|_| {
+                let _client = databases.client().lock().unwrap();
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
