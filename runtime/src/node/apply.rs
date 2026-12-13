@@ -1172,20 +1172,56 @@ mod tests {
             assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
             assert_eq!(inbox(&node), before, "{name}: nothing kept");
         }
-        // A summary whose epoch is negative fails before any port.
-        let mut corrupt = commit.clone();
-        corrupt["epoch"] = json!(-1);
+        // A summary whose epoch is negative or missing is corrupt: it fails
+        // the message alone, before any port, never retried.
+        let negative = {
+            let mut c = commit.clone();
+            c["epoch"] = json!(-1);
+            c
+        };
+        let missing = {
+            let mut c = commit.clone();
+            c.as_object_mut().unwrap().remove("epoch");
+            c
+        };
+        for (name, corrupt) in [("negative", negative), ("missing", missing)] {
+            let failed = node
+                .apply("receive", &env(&group, name), false, |a| {
+                    Some(
+                        run_to_end(a.after_commit(&corrupt, false))
+                            .unwrap()
+                            .map(|()| String::new()),
+                    )
+                })
+                .unwrap_err();
+            assert_eq!(
+                (failed.kind, failed.reason.as_str()),
+                (Kind::Fails, "CorruptRow"),
+                "{name}"
+            );
+            assert_eq!(inbox(&node), before, "{name}");
+        }
+    }
+
+    /// A follow-up that answers as if it went through after a service it
+    /// reached was a seam still waits for that port, nothing kept.
+    #[tokio::test]
+    async fn a_seam_hit_on_the_way_wins_over_an_answer_that_went_through() {
+        let (_dir, node, group) = node();
         let failed = node
-            .apply("receive", &env(&group, "m-neg"), false, |a| {
+            .apply("receive", &env(&group, "m"), false, |a| {
+                a.record("done", None, None).unwrap();
                 Some(
-                    run_to_end(a.after_commit(&corrupt, false))
-                        .unwrap()
-                        .map(|()| String::new()),
+                    a.groups(|h| {
+                        let _ = crate::groups::FollowupHost::sas_on_epoch_changed(h, &group, "c");
+                        Some(Ok(()))
+                    })
+                    .map(|()| "done".to_owned()),
                 )
             })
             .unwrap_err();
-        assert_eq!(failed.reason, "a commit's epoch is negative");
-        assert_eq!(inbox(&node), before);
+        assert_eq!(failed.kind, Kind::WaitsUnbounded);
+        assert!(failed.reason.contains("SAS"), "{}", failed.reason);
     }
 
     /// A groups' follow-up that would suspend inside the transaction fails
