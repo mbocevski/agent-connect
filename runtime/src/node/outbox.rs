@@ -384,10 +384,16 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         ready(Err(seam("the floor's events")))
     }
 
-    /// A ceremony row can't be sealed before the SAS host lands, so none
-    /// fails for good before then.
-    fn sas_send_failed(&self, _: &Json, _: &str) {
-        let _ = seam("the SAS host");
+    /// The SAS runs hear of it (`Sas.on_send_failed`), in a transaction
+    /// of their own. Its failure is logged: the row has failed already.
+    fn sas_send_failed(&self, sas: &Json, code: &str) {
+        let meta = Value::from(sas);
+        let told = self
+            .node
+            .transact(None, |t| self.node.sas_send_failed(t, &meta, code));
+        if let Err(failure) = told {
+            tracing::warn!(reason = %failure.reason, "sas_send_failed_unheard");
+        }
     }
 
     /// A removal is a commit: none runs before the node's commit host.
@@ -442,6 +448,16 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
         lock(&self.seam).is_some()
     }
 
+    /// Record that a step the run needs failed (the SAS runs' store): as a
+    /// seam, nothing more is stored or sent, and the row is postponed.
+    fn stop(&self, reason: &str) {
+        let mut first = lock(&self.seam);
+        if first.is_none() {
+            tracing::warn!(reason, "outbox_step_failed");
+            *first = Some("a failed step");
+        }
+    }
+
     /// What the run answered, unless it reached a seam: then the row waits.
     fn answer(&self, ran: Result<Ran, Stop>) -> Result<Ran, Stop> {
         if self.hit_any() {
@@ -492,31 +508,49 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         groups::update_due(group, &instance, self.node.now_secs())
     }
 
-    /// The SAS host's: until it lands, the Update isn't deferred, and its
-    /// commit waits for the commit host anyway.
-    fn sas_defer(&self, _: &str) -> bool {
-        self.hit("the SAS host's deferral");
-        false
+    /// Whether a SAS run under way defers the cadence Update (`Sas.defer`),
+    /// in a transaction of its own: a run it ends goes with it. One that
+    /// fails defers it, and the row is postponed.
+    fn sas_defer(&self, group_id: &str) -> bool {
+        self.node
+            .transact(None, |t| self.node.sas_defer(t, group_id))
+            .unwrap_or_else(|failure| {
+                self.stop(&failure.reason);
+                true
+            })
     }
 
-    /// The SAS host's: a ceremony message waits for it.
-    fn sas_stale(&self, _: &Json, _: u64) -> bool {
-        self.hit("the SAS host");
-        true
+    /// Whether a queued ceremony message is dropped instead of sealed in
+    /// `epoch` (`Sas.stale`): the runs alone, under their lock.
+    fn sas_stale(&self, sas: &Json, epoch: u64) -> bool {
+        self.node.sas_stale(&Value::from(sas), epoch)
     }
 
     fn has_pending_proposals(&self, group_id: &str) -> Result<bool, Stop> {
         self.core(group_id, |_, g| Ok(g.has_pending_proposals()))
     }
 
+    /// A message was sealed (`Sas.on_sealed`), right after the seal's
+    /// transaction committed, as the Python calls it: in one of its own.
+    /// One that fails postpones the row before it is sent.
     fn sas_on_sealed(&self, sas: Option<&Json>) {
-        if sas.is_some() {
-            self.hit("the SAS host");
+        let meta = sas.map(Value::from);
+        let told = self
+            .node
+            .transact(None, |t| self.node.sas_sealed(t, meta.as_ref()));
+        if let Err(failure) = told {
+            self.stop(&failure.reason);
         }
     }
 
-    fn sas_on_sent(&self, _: &Json) {
-        self.hit("the SAS host");
+    /// The relay took a ceremony message (`Sas.on_sent`), in a transaction
+    /// of its own. One that fails postpones the row.
+    fn sas_on_sent(&self, sas: &Json) {
+        let meta = Value::from(sas);
+        let told = self.node.transact(None, |t| self.node.sas_sent(t, &meta));
+        if let Err(failure) = told {
+            self.stop(&failure.reason);
+        }
     }
 
     fn floor_confirmed(&self, _: &str, _: &str) -> Result<(), Stop> {
@@ -981,8 +1015,19 @@ pub(super) mod tests {
         app.forget_refusals(1);
         let _ = app.refused(1, "internal");
         app.sas_on_sealed(None);
-        assert!(!app.hit_any(), "an ordinary message isn't the SAS host's");
+        assert!(!app.hit_any(), "an ordinary message isn't the SAS runs'");
         app.sas_on_sent(&Json::Null);
+        assert!(
+            !app.hit_any(),
+            "a meta that names no run is nothing to them"
+        );
+        assert!(!app.sas_stale(&json_object! {"epoch": 0_i64}, 0));
+        assert!(
+            app.sas_stale(&json_object! {"epoch": 0_i64}, 1),
+            "another epoch's"
+        );
+        assert!(!app.sas_defer(&group), "no run under way");
+        app.hit("groups");
         assert!(app.hit_any());
         assert_eq!(
             app.answer(Ok(Ran::Done)),
@@ -1047,10 +1092,11 @@ pub(super) mod tests {
             Ok::<_, crate::inbound::Failure>(())
         })
         .unwrap();
-        // A ceremony message's seal is the SAS host's.
+        // A ceremony seal goes to the SAS runs, which a meta naming no run
+        // leaves as they are.
         let ceremony = App::new(&node);
         ceremony.sas_on_sealed(Some(&Json::Null));
-        assert!(ceremony.hit_any());
+        assert!(!ceremony.hit_any());
         // A known group whose freshness can't be judged (a rule without its
         // identities, which the core wouldn't sign) holds the row, never
         // sends a possibly stale group's content.
@@ -1194,7 +1240,6 @@ pub(super) mod tests {
         };
         let cases: Vec<(&str, Change)> = vec![
             ("a floor grant", set("floor", "true")),
-            ("a ceremony message", set("sas", r#"{"run": "r"}"#)),
             ("a due cadence Update", Box::new(due)),
             ("a commit", kind("commit")),
             ("a leave proposal", kind("proposal")),
@@ -1267,5 +1312,82 @@ pub(super) mod tests {
             )
             .await;
         assert!(matches!(emitted, Err(Stop::Error(_))), "{emitted:?}");
+    }
+
+    /// Start a SAS run with the peer the SAS tests use, as the human's
+    /// route does: its commitment is queued for the outbox.
+    fn start_run(node: &Memory, group: &str) {
+        use crate::node::sas::tests::{peer, with_peer};
+        use crate::tokens::HumanDigest;
+        with_peer(node, group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        node.transact(None, |t| {
+            node.with_runs(t, Some(group), |h, runs| {
+                crate::sas::run::start(&human, h, runs, group, &peer(), None, false).unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
+
+    /// A SAS run's ceremony message is queued with a wake, as the Python's
+    /// `_enqueue` sets it: the outbox worker, idle with nothing queued,
+    /// sends it with no other wake, and once the relay took it the row is
+    /// done and the run hears so.
+    #[tokio::test]
+    async fn a_queued_ceremony_message_is_sent_without_another_wake() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let worker = node.outbox_worker();
+        let body = async {
+            // Idle: nothing queued yet.
+            for _ in 0..1_000 {
+                tokio::task::yield_now().await;
+            }
+            let wakes = node.outbox_wakes();
+            start_run(&node, &group);
+            assert_eq!(node.outbox_wakes(), wakes + 1, "woken by the run's start");
+            let frame = next(&mut peer).await;
+            assert_eq!(frame["t"], "send");
+            let msg_id = frame["env"]["msg_id"].as_str().unwrap().to_owned();
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            for _ in 0..10_000 {
+                if row(&node, &msg_id)[0] == SqlValue::Text("done".into()) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            msg_id
+        };
+        let msg_id = tokio::select! {
+            () = worker => panic!("the worker stopped"),
+            msg_id = body => msg_id,
+        };
+        // Done: the relay took it (its `sas` meta scrubbed with the row).
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// A ceremony message queued in another epoch than the group's is
+    /// dropped unsent (`Sas.stale`): nothing reaches the relay, and its row
+    /// fails, the runs told.
+    #[tokio::test]
+    async fn a_ceremony_message_of_another_epoch_is_dropped_unsent() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let msg_id = queue(&node, &group);
+        write(
+            &node,
+            &format!(
+                "UPDATE outbox SET payload = json_set(payload, '$.sas', \
+                 json('{{\"run\": \"r\", \"kind\": \"control.sas_commit\", \"epoch\": 9}}')) \
+                 WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        );
+        step(&node).await;
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
+        assert!(matches!(
+            peer.from_runtime.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
     }
 }
