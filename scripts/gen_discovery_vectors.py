@@ -2421,6 +2421,8 @@ def _add_cases(world: _AddWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - one
     step("build_add", 1, group_id=gid(1), built=built)
     step("build_add", 1, group_id=gid(1), core="key_package_reused")
     step("build_add", 1, group_id=gid(2), built=built)
+    # The last second it may still be added (`>` its lapse less the margin).
+    step("build_add", 1, at=now + 3_540, group_id=gid(1), built=built)
     step("build_add", 1, at=now + 3_541, group_id=gid(1), built=built)
     step("build_add", 99, group_id=gid(1), built=built)
     # The Welcome: a retry the relay asks for (the outbox pauses, or tries
@@ -2429,6 +2431,8 @@ def _add_cases(world: _AddWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - one
     payload(add_row(1), 1, **welcome)
     step("after_add", 1, seq=add_row(1), group_id=gid(1), refuse="rate_limited")
     step("after_add", 1, seq=add_row(1), group_id=gid(1), refuse="internal")
+    # The relay's quota for the knocker: sent again later, never failed.
+    step("after_add", 1, seq=add_row(1), group_id=gid(1), refuse="quota_exceeded")
     step("after_add", 1, seq=add_row(1), group_id=gid(1), failpoint="knock_add.after_welcome")
     step("after_add", 1, seq=add_row(1), group_id=gid(1))
     step("after_add", 1, seq=add_row(1), group_id=gid(1))
