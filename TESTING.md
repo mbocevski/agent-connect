@@ -482,7 +482,13 @@ scenarios are in `harness/tests/`.
   The contract tests in `daemon/tests` take the `runtime_api` fixture, the
   runtime under test's public surface, on the `python` and `rust` runtimes;
   `scripts/classify_tests.py` keeps `daemon/tests/contract.toml`, the list
-  of which tests are contract.
+  of which tests are contract. Before the Python runtime is deleted, each
+  `python_internal` test there is mapped to what covers the same behaviour
+  on the Rust runtime (a Rust test, a harness scenario or a shared vector
+  case), or to the gap a new test must close, in
+  `daemon/tests/coverage-transfer.toml`: `just coverage-map --write` adds
+  new tests and keeps what was reviewed, and `just coverage-map` checks
+  every reference resolves and counts each status.
 - **Waits.** `node.wait(predicate)` wakes on a change pulse from any node of
   the cluster, since predicates often read another node's state, and it
   clears the pulses before checking, so no change is missed. A frame through

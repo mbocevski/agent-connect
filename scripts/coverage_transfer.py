@@ -1,0 +1,267 @@
+"""The coverage-transfer map: for each ``python_internal`` test in
+``daemon/tests`` (``daemon/tests/contract.toml``, ``scripts/classify_tests.py``),
+what covers the same behaviour on the Rust runtime, so nothing only those
+tests pin is lost when the Python runtime is deleted (ADR-011, phase 3).
+
+``daemon/tests/coverage-transfer.toml`` has one entry per such test:
+
+* ``area``: the test's module, without ``test_``;
+* ``reaches``: what made it ``python_internal`` (from the classification);
+* ``status``: ``unreviewed``; ``covered``, with ``covered_by`` naming what
+  covers it; ``gap``, with a ``note`` saying what a new test must show; or
+  ``obsolete``, with a ``note`` saying why there is no behaviour to keep;
+* ``covered_by``: references, each one of
+  ``<path>.rs::<test fn>`` (a Rust test), ``harness/tests/<file>.py::<test>``
+  (a harness scenario) or ``testdata/<file>.json#<case name>`` (a shared
+  vector case);
+* ``candidates``: what the generator suggests for a reviewer to check:
+  Rust tests, harness scenarios and vector files ranked by how many words
+  their names share with the test's. Only a suggestion: it is kept as it
+  was once an entry is reviewed.
+
+``python scripts/coverage_transfer.py --write`` writes the file again,
+keeping each entry's ``status``, ``covered_by`` and ``note``, adding new
+tests as ``unreviewed`` and dropping those no longer ``python_internal``.
+``--check`` (the default) fails if the file's tests aren't the
+classification's, if a status is unknown, if a ``covered`` entry names
+nothing or something that doesn't exist, or if a ``gap`` or ``obsolete``
+entry has no note; it prints the count of each status.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+#: One test's entry in the map.
+Entry = dict[str, Any]
+
+ROOT = Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "daemon" / "tests" / "contract.toml"
+OUT = ROOT / "daemon" / "tests" / "coverage-transfer.toml"
+#: Where Rust tests are looked for.
+RUST_ROOTS = ("runtime/src", "runtime/tests", "core/src", "core/tests", "core-py/src")
+HARNESS = "harness/tests"
+TESTDATA = "testdata"
+STATUSES = ("unreviewed", "covered", "gap", "obsolete")
+#: How many candidates an entry suggests, and the least score one needs.
+CANDIDATES = 3
+MIN_SCORE = 0.3
+#: taplo's column width (``taplo.toml``), which the written file keeps to.
+COLUMNS = 100
+#: Words that say nothing about the behaviour a test pins.
+_STOP_WORDS = (
+    "a an the is are be been its it it's to of in on and or as for with by at from that this "
+    "these those when then than not no but if so test tests do does doesn't don't isn't "
+    "aren't can can't one two any all each every only still also has have gets get got "
+    "into out over after before while what which who whose"
+)
+STOP = frozenset(_STOP_WORDS.split())
+#: The shortest word whose plural "s" is taken off.
+STEM_FROM = 5
+
+RUST_TEST = re.compile(
+    r"#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
+)
+PY_TEST = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)", re.MULTILINE)
+
+HEADER = """\
+# The coverage-transfer map (ADR-011, phase 3): for each python_internal test
+# in daemon/tests, what covers the same behaviour on the Rust runtime.
+# Written by scripts/coverage_transfer.py --write, which keeps each entry's
+# status, covered_by and note; edit those three by hand.
+#
+# status: unreviewed | covered (covered_by names it) | gap (note: what a new
+# test must show) | obsolete (note: why there is no behaviour to keep).
+# covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" or
+# "testdata/<file>.json#<case name>".
+# candidates: the generator's suggestions, by shared words; check them.
+"""
+
+
+def words(name: str) -> set[str]:
+    """The meaningful words of a test's or a file's name, lightly stemmed."""
+    out: set[str] = set()
+    for part in re.findall(r"[a-z0-9]+", name.lower()):
+        w = str(part)
+        if not w or w in STOP or w.isdigit():
+            continue
+        out.add(w[:-1] if len(w) >= STEM_FROM and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def score(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / math.sqrt(len(a) * len(b))
+
+
+def rust_tests(root: Path = ROOT) -> dict[str, set[str]]:
+    """``<path>::<fn>`` of every Rust test, with its words."""
+    out: dict[str, set[str]] = {}
+    for top in RUST_ROOTS:
+        for path in sorted((root / top).rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            for name in RUST_TEST.findall(path.read_text(encoding="utf-8")):
+                out[f"{rel}::{name}"] = words(name)
+    return out
+
+
+def harness_tests(root: Path = ROOT) -> dict[str, set[str]]:
+    """``<path>::<test>`` of every harness scenario, with its words."""
+    out: dict[str, set[str]] = {}
+    for path in sorted((root / HARNESS).rglob("test_*.py")):
+        rel = path.relative_to(root).as_posix()
+        for name in PY_TEST.findall(path.read_text(encoding="utf-8")):
+            out[f"{rel}::{name}"] = words(name.removeprefix("test_"))
+    return out
+
+
+def vector_files(root: Path = ROOT) -> dict[str, set[str]]:
+    """Every shared vector file, with the words of its name."""
+    return {
+        path.relative_to(root).as_posix(): words(path.stem)
+        for path in sorted((root / TESTDATA).rglob("*.json"))
+        if "manifest.d" not in path.parts and path.name != "MANIFEST.json"
+    }
+
+
+def internal_tests(contract: Path = CONTRACT) -> dict[str, str]:
+    """The ``python_internal`` tests and what each reaches."""
+    return dict(tomllib.loads(contract.read_text(encoding="utf-8"))["python_internal"])
+
+
+def area_of(test: str) -> str:
+    return test.split("::", 1)[0].removesuffix(".py").removeprefix("test_")
+
+
+def candidates(test: str, pool: dict[str, set[str]]) -> list[str]:
+    """The best-scoring references for ``test``: its own words, with a
+    bonus for a reference whose path shares a word with the test's module."""
+    module, name = test.split("::", 1)
+    mine, area = words(name.removeprefix("test_")), words(area_of(module))
+    ranked = []
+    for ref, theirs in pool.items():
+        s = score(mine, theirs)
+        if s and area & words(ref.split("::", 1)[0].rsplit("/", 1)[-1]):
+            s += 0.2
+        if s >= MIN_SCORE:
+            ranked.append((-s, ref))
+    return [ref for _, ref in sorted(ranked)[:CANDIDATES]]
+
+
+def generate(
+    tests: dict[str, str], kept: dict[str, Entry], pool: dict[str, set[str]]
+) -> dict[str, Entry]:
+    """The map's entries: ``kept``'s reviewed fields over fresh ones."""
+    out = {}
+    for test in sorted(tests):
+        old = kept.get(test, {})
+        reviewed = old.get("status", "unreviewed") != "unreviewed"
+        out[test] = {
+            "area": area_of(test),
+            "reaches": tests[test],
+            "status": old.get("status", "unreviewed"),
+            "covered_by": list(old.get("covered_by", [])),
+            "note": old.get("note", ""),
+            "candidates": list(old["candidates"])
+            if reviewed and "candidates" in old
+            else candidates(test, pool),
+        }
+    return out
+
+
+def render(entries: dict[str, Entry]) -> str:
+    lines = [HEADER]
+    for test, e in entries.items():
+        lines.append(f"[{json.dumps(test)}]")
+        for key in ("area", "reaches", "status"):
+            lines.append(f"{key} = {json.dumps(e[key])}")
+        for key in ("covered_by", "candidates"):
+            lines.extend(_array(key, e[key]))
+        lines.append(f"note = {json.dumps(e['note'])}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _array(key: str, items: list[str]) -> list[str]:
+    """``key = [...]`` as taplo formats it (``taplo.toml``): on one line
+    when it fits the column width, else one item a line."""
+    one = f"{key} = [{', '.join(json.dumps(i) for i in items)}]"
+    if len(one) <= COLUMNS:
+        return [one]
+    return [f"{key} = [", *(f"    {json.dumps(i)}," for i in items), "]"]
+
+
+def resolves(ref: str, rust: dict[str, set[str]], harness: dict[str, set[str]], root: Path) -> bool:
+    """Whether ``ref`` names a Rust test, a harness scenario or a vector case
+    that exists."""
+    if ref in rust or ref in harness:
+        return True
+    file, sep, case = ref.partition("#")
+    path = root / file
+    if not sep or not case or not file.startswith(f"{TESTDATA}/") or not path.is_file():
+        return False
+    return json.dumps(case) in path.read_text(encoding="utf-8")
+
+
+def problems(
+    entries: dict[str, Entry],
+    tests: dict[str, str],
+    rust: dict[str, set[str]],
+    harness: dict[str, set[str]],
+    root: Path = ROOT,
+) -> list[str]:
+    """Why the map is wrong, one line each; nothing when it is right."""
+    out = [f"{t}: not mapped (run --write)" for t in sorted(set(tests) - set(entries))]
+    out += [
+        f"{t}: no longer python_internal (run --write)" for t in sorted(set(entries) - set(tests))
+    ]
+    for test, e in entries.items():
+        status, refs, note = e.get("status"), e.get("covered_by", []), e.get("note", "")
+        if status not in STATUSES:
+            out.append(f"{test}: unknown status {status!r}")
+        elif status == "covered" and not refs:
+            out.append(f"{test}: covered by nothing")
+        elif status in ("gap", "obsolete") and not note.strip():
+            out.append(f"{test}: {status} without a note")
+        out += [
+            f"{test}: {ref} doesn't exist" for ref in refs if not resolves(ref, rust, harness, root)
+        ]
+    return out
+
+
+def counts(entries: dict[str, Entry]) -> dict[str, int]:
+    tally = dict.fromkeys(STATUSES, 0)
+    for e in entries.values():
+        if e.get("status") in tally:
+            tally[e["status"]] += 1
+    return tally
+
+
+def main(argv: list[str]) -> int:
+    tests = internal_tests()
+    kept = tomllib.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {}
+    rust, harness = rust_tests(), harness_tests()
+    if argv == ["--write"]:
+        entries = generate(tests, kept, rust | harness | vector_files())
+        OUT.write_text(render(entries), encoding="utf-8")
+    elif argv in ([], ["--check"]):
+        entries = kept
+    else:
+        print("usage: coverage_transfer.py [--check | --write]", file=sys.stderr)
+        return 2
+    found = problems(entries, tests, rust, harness)
+    for line in found:
+        print(line, file=sys.stderr)
+    print(", ".join(f"{n} {status}" for status, n in counts(entries).items()))
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

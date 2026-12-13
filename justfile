@@ -89,6 +89,10 @@ vectors:
 contract:
     uv run --no-project python scripts/check_manifest.py
 
+# The python_internal tests mapped to their Rust coverage (daemon/tests/coverage-transfer.toml): checks it; --write adds new tests and keeps what was reviewed
+coverage-map *args:
+    uv run --no-project python scripts/coverage_transfer.py {{args}}
+
 # Postgres for the directory's store comes from compose.test.yaml (loopback only);
 # the demos and the malicious relay double run in demo/compose.yaml.
 # Integration tier: the directory's Postgres store, the relay binary's connection limits on real time, the docker demos, the malicious relay
