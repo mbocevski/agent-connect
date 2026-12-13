@@ -1032,6 +1032,15 @@ mod tests {
         let ceremony = App::new(&node);
         ceremony.sas_on_sealed(Some(&Json::Null));
         assert!(ceremony.hit_any());
+        // A known group whose freshness can't be judged (a rule without its
+        // identities, which the core wouldn't sign) holds the row, never
+        // sends a possibly stale group's content.
+        assert!(!queue.holds(&row, &group), "a group without the rule");
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.freshness', json('{\"interval\": 60}'))",
+        );
+        assert!(queue.holds(&row, &group), "a rule that can't be judged");
         // Freshness that can't be read holds the row; a store failure is
         // retried.
         write(&node, "DROP TABLE groups");
