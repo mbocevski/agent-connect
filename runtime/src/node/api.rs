@@ -105,6 +105,37 @@ impl From<crate::rules::revoke::RevokeError> for Stop {
     }
 }
 
+impl From<crate::floor::register::GrantError> for Stop {
+    fn from(e: crate::floor::register::GrantError) -> Self {
+        use crate::floor::register::{Error, GrantError};
+        match e {
+            GrantError::Refused(e) => Self::Refused(e),
+            GrantError::Failed(Error::Storage(e)) => Self::Storage(e),
+            GrantError::Failed(e) => Self::Storage(StorageError::Backend(e.to_string())),
+        }
+    }
+}
+
+impl From<crate::succession::SuccessionError> for Stop {
+    fn from(e: crate::succession::SuccessionError) -> Self {
+        match e {
+            crate::succession::SuccessionError::Api(e) => Self::Refused(e),
+            crate::succession::SuccessionError::Storage(e) => Self::Storage(e),
+        }
+    }
+}
+
+impl From<crate::sas::run::RunError> for Stop {
+    fn from(e: crate::sas::run::RunError) -> Self {
+        use crate::sas::run::{Error, RunError};
+        match e {
+            RunError::Refused(e) => Self::Refused(e),
+            RunError::Failed(Error::Storage(e)) => Self::Storage(e),
+            RunError::Failed(e) => Self::Storage(StorageError::Backend(e.to_string())),
+        }
+    }
+}
+
 impl From<crate::introductions::IntroductionError> for Stop {
     fn from(e: crate::introductions::IntroductionError) -> Self {
         match e {

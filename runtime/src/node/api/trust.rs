@@ -9,14 +9,21 @@ use crate::listing::plan::withdrawable;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::rules::{self, DisableOptions, connections, revoke};
+use crate::sas::run as sas;
 use crate::store::listings;
 use crate::store::trust::{self as store, RuleRow};
 use crate::tokens::Human;
 
 use super::super::Node;
 use super::super::introductions::IntroHost;
+use super::super::tx::InTx;
+use super::Caller;
 use super::Stop;
-use super::hosts::{ApiHost, RulesNode};
+use super::hosts::{ApiHost, FloorNode, GROUPS, RulesNode, SuccessionNode};
+use crate::emit::Recording as _;
+use crate::floor::register as floor;
+use crate::platform::StorageError;
+use crate::succession;
 
 /// A rule as the routes show it (`Store._rule`): its columns, its caps and
 /// fields as JSON.
@@ -305,5 +312,538 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             (answer, host.seam())
         })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `POST /v0/groups/{gid}/floor` (`Engine.grant_floor`, and the agent's
+    /// `grant_floor`): grant the floor of a moderated group to `holder`, or
+    /// release it. Either token; the agent's, only in a group it sees.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `not_moderated` or `not_permitted`, `501 not_ported`
+    /// once the grant passes them (the send path), or `500 internal`.
+    pub fn grant_floor(
+        &self,
+        caller: &Caller<'_>,
+        group_id: &str,
+        holder: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = Self::grant_on(t, &host, caller, group_id, holder, |_| {});
+            (answer, host.seam())
+        })
+    }
+
+    /// The floor grant's body over the route's transaction; `seen` sees the
+    /// floor's host once the grant is done.
+    fn grant_on(
+        t: &InTx<'_, T, M>,
+        host: &ApiHost<'_, '_, T, M>,
+        caller: &Caller<'_>,
+        group_id: &str,
+        holder: Option<&str>,
+        seen: impl FnOnce(&FloorNode<'_, '_, '_, T, M>),
+    ) -> Result<Json, Stop> {
+        let shown = match caller {
+            Caller::Human(_) => Ok(true),
+            Caller::Agent => t.hidden_from_agent(Some(group_id)).map(|h| !h),
+            Caller::Restricted => t.visible_to_restricted(group_id),
+        };
+        match shown {
+            Err(e) => Err(Stop::Storage(StorageError::Backend(e.reason))),
+            Ok(false) => Err(Stop::Refused(ApiError::new(
+                404,
+                "not_found",
+                "no such active group",
+            ))),
+            Ok(true) => {
+                let origin = if matches!(caller, Caller::Human(_)) {
+                    "human"
+                } else {
+                    "agent"
+                };
+                let mut f = FloorNode::new(host);
+                let granted = floor::grant(&mut f, group_id, holder, origin);
+                seen(&f);
+                granted.map_err(Stop::from)
+            }
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `GET /v0/groups/{gid}/succession` (`SuccessionService.status`).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn succession_status(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::status(human, h, group_id))
+    }
+
+    /// `POST /v0/groups/{gid}/succession/vote` (`SuccessionService.vote`).
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn succession_vote(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        new_owner: &str,
+        old_owner: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::vote(human, h, group_id, new_owner, old_owner))
+    }
+
+    /// `POST /v0/groups/{gid}/succession/withdraw`
+    /// (`SuccessionService.withdraw`): `{status}`.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn succession_withdraw(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::withdraw(human, h, group_id).map(status))
+    }
+
+    /// `POST /v0/groups/{gid}/succession/present`
+    /// (`SuccessionService.present`): `{status}`.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    pub fn succession_present(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.succession_route(|h| succession::present(human, h, group_id).map(status))
+    }
+
+    fn succession_route(
+        &self,
+        f: impl FnOnce(&SuccessionNode<'_, '_, '_, T, M>) -> Result<Json, succession::SuccessionError>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = f(&SuccessionNode::new(&host)).map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+}
+
+/// Labels that differ lead to the mismatch action: the groups' port's,
+/// so the route waits for it. Any other answer stands.
+fn mismatch_waits<T: Transport + 'static, M: Timer + 'static>(
+    out: Result<Json, Stop>,
+    host: &ApiHost<'_, '_, T, M>,
+) -> Result<Json, Stop> {
+    match out {
+        Ok(out) if matches!(out.get("outcome"), Some(Json::String(o)) if o == "mismatch") => {
+            Err(Stop::Storage(host.hit(GROUPS)))
+        }
+        out => out,
+    }
+}
+
+/// `{"status": …}`, as the Python routes answer a commit's.
+fn status(s: String) -> Json {
+    Json::Object(vec![("status".into(), Json::String(s))])
+}
+
+/// `INSTANCE_ID_RULE`: what the start route asks of an instance id.
+const INSTANCE_ID_RULE: &str = "must be an instance id: 16 lowercase hex characters";
+
+fn lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn bad_request(message: &str) -> Stop {
+    Stop::Refused(ApiError::new(400, "bad_request", message))
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `POST /v0/groups/{gid}/members/{identity}/sas` (`Engine.sas_start`).
+    ///
+    /// # Errors
+    ///
+    /// The run's refusal, or `500 internal`.
+    pub fn sas_start(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        identity: &str,
+        instance: Option<&str>,
+        acknowledge: bool,
+    ) -> Result<Json, ApiError> {
+        if instance.is_some_and(|i| !lower_hex(i, 16)) {
+            return Err(ApiError::new(
+                400,
+                "bad_request",
+                format!("instance {INSTANCE_ID_RULE}"),
+            ));
+        }
+        self.sas_route(group_id, |h, runs| {
+            sas::start(human, h, runs, group_id, identity, instance, acknowledge)
+        })
+    }
+
+    /// `GET /v0/groups/{gid}/sas/runs/{run}` (`Engine.sas_run`).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn sas_run(&self, human: &Human<'_>, group_id: &str, run: &str) -> Result<Json, ApiError> {
+        self.sas_route(group_id, |h, runs| sas::view(human, h, runs, group_id, run))
+    }
+
+    /// `POST /v0/groups/{gid}/sas/runs/{run}/peer-started`.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn sas_peer_started(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        run: &str,
+    ) -> Result<Json, ApiError> {
+        self.sas_route(group_id, |h, runs| {
+            sas::peer_started(human, h, runs, group_id, run)
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/sas/runs/{run}/cancel` (`Engine.sas_cancel`).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn sas_cancel(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        run: &str,
+    ) -> Result<Json, ApiError> {
+        self.sas_route(group_id, |h, runs| {
+            sas::cancel(human, h, runs, group_id, run)
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/sas/runs/{run}/labels` (`Engine.sas_labels`):
+    /// labels that differ lead to the mismatch action, the groups' port's.
+    ///
+    /// # Errors
+    ///
+    /// `bad_request`, the run's refusal, `501 not_ported` for a mismatch,
+    /// or `500 internal`.
+    pub fn sas_labels(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        run: &str,
+        labels: (&str, &str),
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = if !lower_hex(labels.0, 8) || !lower_hex(labels.1, 8) {
+                Err(bad_request("labels are 8 lowercase hex characters"))
+            } else {
+                let out = self.sas_on_route(t, group_id, |h, runs| {
+                    sas::labels(human, h, runs, group_id, run, labels)
+                });
+                mismatch_waits(out, &host)
+            };
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/sas/mismatch` (`Engine.sas_mismatch`): the
+    /// groups' port's action. Never refused; nothing is touched until that
+    /// port is here.
+    ///
+    /// # Errors
+    ///
+    /// `501 not_ported`.
+    pub fn sas_mismatch(
+        &self,
+        _human: &Human<'_>,
+        _group_id: &str,
+        _run: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer: Result<Json, Stop> = Err(Stop::Storage(host.hit(GROUPS)));
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/members/{identity}/verify`
+    /// (`Engine.mark_verified`): the member verified by the run the human
+    /// compared, or the flag cleared. `{verified}`.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `bad_request`, the run's refusal, or `500 internal`.
+    pub fn verify_member(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        identity: &str,
+        verified: bool,
+        run: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let me = self.me();
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = (|| {
+                let active = t
+                    .stored(|tx| crate::store::groups::get(tx, group_id))
+                    .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?
+                    .is_some_and(|g| g.status == "active");
+                let missing = |what: &str| Stop::Refused(ApiError::new(404, "not_found", what));
+                if !active {
+                    return Err(missing("no such active group"));
+                }
+                if identity == me {
+                    return Err(missing("no such member"));
+                }
+                if verified {
+                    let run =
+                        run.ok_or_else(|| bad_request("marking verified needs the run compared"))?;
+                    self.sas_on_route(t, group_id, |h, runs| {
+                        sas::confirm(human, h, runs, group_id, run, identity).map(|()| Json::Null)
+                    })?;
+                } else {
+                    let found = t
+                        .stored(|tx| {
+                            crate::store::membership::set_verified(
+                                tx, group_id, identity, false, None,
+                            )
+                        })
+                        .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    if !found {
+                        return Err(missing("no such member"));
+                    }
+                }
+                t.wake_delivery();
+                Ok(Json::Object(vec![(
+                    "verified".into(),
+                    Json::Bool(verified),
+                )]))
+            })();
+            (answer, host.seam())
+        })
+    }
+
+    /// A SAS route's body over the runs, in the route's transaction.
+    fn sas_route(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&mut dyn sas::Host, &mut sas::Runs) -> Result<Json, sas::RunError>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| (self.sas_on_route(t, group_id, f), None))
+    }
+
+    /// One step of a SAS route over the runs, through the node's SAS host
+    /// ([`Node::with_runs`]) on the route's transaction: the run's refusal
+    /// is the route's, a failure the store's. A route that rolls back puts
+    /// the runs back with it ([`Node::transact`]).
+    fn sas_on_route(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        f: impl FnOnce(&mut dyn sas::Host, &mut sas::Runs) -> Result<Json, sas::RunError>,
+    ) -> Result<Json, Stop> {
+        match self.with_runs(t, Some(group_id), |h, runs| Ok(f(h, runs))) {
+            Ok(answer) => answer.map_err(Stop::from),
+            Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::test_support::{Native, node};
+    use crate::platform::Storage as _;
+    use crate::sas::run::{Error as RunFailure, RunError};
+    use crate::succession::SuccessionError;
+    use crate::tokens::HumanDigest;
+
+    const TOKEN: &str = "human token";
+
+    fn run_sql(node: &Native, sql: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    }
+
+    fn internal(e: &ApiError) {
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    }
+
+    /// A commit's answer, as the Python routes give it.
+    #[test]
+    fn a_commits_status_is_the_pythons() {
+        assert_eq!(
+            Value::from(&status("committing".into())),
+            json!({"status": "committing"})
+        );
+    }
+
+    /// Labels that differ wait for the groups' port, named; any other
+    /// answer, a refusal included, stands.
+    #[tokio::test]
+    async fn labels_that_differ_wait_for_the_groups_port() {
+        let (_dir, node, _group) = node();
+        let _ = node.transact(None, |t| {
+            let host = ApiHost::new(t);
+            let mismatch = Json::from(&json!({"outcome": "mismatch"}));
+            assert!(matches!(
+                mismatch_waits(Ok(mismatch), &host),
+                Err(Stop::Storage(_))
+            ));
+            assert_eq!(host.seam(), Some(GROUPS));
+            let same = Json::from(&json!({"outcome": "same"}));
+            assert_eq!(mismatch_waits(Ok(same.clone()), &host).ok(), Some(same));
+            let refused = mismatch_waits(Err(bad_request("no")), &host);
+            assert!(matches!(refused, Err(Stop::Refused(_))));
+            Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+        });
+    }
+
+    /// A SAS run's step that fails, whether through the store, the core or
+    /// the node's SAS host, is the store's failure: `500 internal`.
+    #[tokio::test]
+    async fn a_sas_steps_failure_is_internal() {
+        let (_dir, node, group) = node();
+        let failures = [
+            RunFailure::Storage(StorageError::Backend("disk".into())),
+            RunFailure::Core("refused".into()),
+        ];
+        for failure in failures {
+            let e = node
+                .route(|t| {
+                    let answer =
+                        node.sas_on_route(t, &group, |_, _| Err(RunError::Failed(failure)));
+                    (answer, None)
+                })
+                .unwrap_err();
+            internal(&e);
+        }
+        // The host can't record the event it tells: the step fails.
+        let e = node
+            .route(|t| {
+                t.lend().execute("DROP TABLE events", &[]).unwrap();
+                let answer = node.sas_on_route(t, &group, |h, _| {
+                    h.tell(&group, "sas_started", Json::Object(vec![]));
+                    Ok(Json::Null)
+                });
+                (answer, None)
+            })
+            .unwrap_err();
+        internal(&e);
+    }
+
+    /// The succession's store failure is the route's `500 internal`.
+    #[tokio::test]
+    async fn a_succession_store_failure_is_internal() {
+        let (_dir, node, _group) = node();
+        let e = node
+            .succession_route(|_| {
+                Err(SuccessionError::Storage(StorageError::Backend(
+                    "disk".into(),
+                )))
+            })
+            .unwrap_err();
+        internal(&e);
+    }
+
+    /// A grant that passes its checks reaches the send path labelled with
+    /// who asked: the human's as "human", an agent's, the restricted
+    /// tier's included, as "agent", never "human" (a peer never holds a
+    /// human's message back). The fixture's group, moderated by a commit
+    /// of its own, and a tier group for the restricted tier.
+    #[tokio::test]
+    async fn a_floor_grant_reaches_the_send_path_labelled_with_who_asked() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let (_dir, node, group) = node();
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let raw = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+            let mut g = client.load_group(&raw).unwrap().unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.floor = agentconnect_core::policy::Floor::Moderated;
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        let callers = [
+            (Caller::Human(digest.admit(TOKEN).unwrap()), "human", false),
+            (Caller::Agent, "agent", false),
+            (Caller::Restricted, "agent", true),
+        ];
+        for (caller, want, tier) in callers {
+            if tier {
+                run_sql(&node, "UPDATE groups SET tier = 1");
+            }
+            let _ = node.transact(None, |t| {
+                let host = ApiHost::new(t);
+                let mut granted = None;
+                let answer = Native::grant_on(t, &host, &caller, &group, None, |f| {
+                    granted = f.granted_as().map(str::to_owned);
+                });
+                assert!(answer.is_err(), "{want}: the send path is a seam");
+                assert_eq!(host.seam(), Some(super::super::hosts::SEND), "{want}");
+                assert_eq!(granted.as_deref(), Some(want));
+                Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+            });
+        }
+    }
+
+    /// The restricted tier's agent sees only a tier group: the fixture's
+    /// isn't one. A group row that can't be read stops the grant.
+    #[tokio::test]
+    async fn the_floor_route_shows_the_restricted_tier_only_its_groups() {
+        let (_dir, node, group) = node();
+        let e = node
+            .grant_floor(&Caller::Restricted, &group, None)
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+        run_sql(&node, "UPDATE groups SET tier = 'yes'");
+        internal(
+            &node
+                .grant_floor(&Caller::Restricted, &group, None)
+                .unwrap_err(),
+        );
+    }
+
+    /// Clearing a member's verification: one that isn't a member is
+    /// `404`; a group row or a member row the store can't read or write
+    /// is `500 internal`.
+    #[tokio::test]
+    async fn clearing_a_verification_answers_for_the_member() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let (_dir, node, group) = node();
+        let e = node
+            .verify_member(&human, &group, "ac:v0:nobody", false, None)
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+        run_sql(&node, "DROP TABLE members");
+        internal(
+            &node
+                .verify_member(&human, &group, "ac:v0:nobody", false, None)
+                .unwrap_err(),
+        );
+        run_sql(&node, "UPDATE groups SET tier = 'yes'");
+        internal(
+            &node
+                .verify_member(&human, &group, "ac:v0:nobody", false, None)
+                .unwrap_err(),
+        );
     }
 }

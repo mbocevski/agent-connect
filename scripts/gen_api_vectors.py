@@ -181,6 +181,7 @@ TRUST_TABLES = {
     ),
     "audit": "SELECT * FROM audit ORDER BY rowid",
     "kv": "SELECT * FROM kv WHERE key LIKE 'rules/%' OR key LIKE 'introductions/%' ORDER BY key",
+    "members": "SELECT * FROM members ORDER BY group_id, identity",
 }
 
 
@@ -228,10 +229,8 @@ class TrustRun:
                 result = await result
             step["result"] = result
         except Exception as e:
-            reply = error_reply(e)
-            if reply is None:
-                raise
-            status, code, message = reply
+            # As `ApiServer._run` answers: an unexpected failure is a 500.
+            status, code, message = error_reply(e) or (500, "internal", "internal error")
             step["error"] = {"status": status, "code": code, "message": message}
             result = None
         step["tables"] = _digest(_tables(self.engine.store))
@@ -319,6 +318,42 @@ class TrustRun:
             )
         await self.connections(group)
         await _more_connections(self, group)
+        # Succession: the status of a group, and of one there isn't; the
+        # human's vote, withdrawal and present commit.
+        succession = self.engine.succession
+        for gid in (group, "CCCCCCCCCCCCCCCCCCCCCA"):
+            await self.call("succession", {"group_id": gid}, lambda g=gid: succession.status(g))
+        others = {"group_id": group, "new_owner": _who("peer"), "old_owner": None}
+        await self.call(
+            "succession_vote", others, lambda: succession.vote(group, _who("peer"), None)
+        )
+        for op, f in (
+            ("succession_withdraw", succession.withdraw),
+            ("succession_present", succession.present),
+        ):
+            await self.call(op, {"group_id": group}, lambda f=f: {"status": f(group)})
+        # The floor: a group whose floor isn't moderated, one the store has
+        # and the core doesn't, and one there isn't, granted by the human and
+        # by the agent.
+        engine = self.engine
+        BBB_TIER = "BBBBBBBBBBBBBBBBBBBBBA"  # noqa: N806 - the restricted tier's group
+        for gid, holder, origin in (
+            (group, None, "human"),
+            (group, _who("peer"), "agent"),
+            (BBB_TIER, None, "agent"),
+            ("AAAAAAAAAAAAAAAAAAAAAA", None, "human"),
+            ("CCCCCCCCCCCCCCCCCCCCCA", None, "human"),
+        ):
+            args = {"group_id": gid, "holder": holder, "origin": origin}
+            await self.call(
+                "floor",
+                args,
+                lambda g=gid, h=holder, o=origin: (
+                    engine.grant_floor(g, h, origin="human")
+                    if o == "human"
+                    else self.rt.agent.grant_floor(g, h)
+                ),
+            )
 
     async def connections(self, group: str) -> None:
         """A peer a rule let into the fixture's group by a knock, and another
@@ -589,6 +624,81 @@ async def _more_connections(run: TrustRun, group: str) -> None:
     await run.call("connections", {}, connections)
 
 
+async def _sas(run: TrustRun, group: str) -> None:
+    """A SAS run with a member of the fixture's group: started, viewed, its
+    labels refused until there is a code, the member verified and cleared,
+    and, last, the human's mismatch and cancel. A run's id is the runtime's
+    random draw: the vectors write ``<run>`` for it."""
+    engine, peer = run.engine, _who("peer")
+    started: dict[str, str] = {}
+
+    async def call(op: str, args: dict[str, Any], f: Any) -> Any:
+        answer = await run.call(op, args, f)
+        step = run.steps[-1]
+        step["tables"] = None
+        if "result" in step and started:
+            text = json.dumps(step["result"]).replace(started["id"], "<run>")
+            step["result"] = json.loads(text)
+        return answer
+
+    await call("sas_run", {"group_id": group, "run": "nope"}, lambda: engine.sas_run(group, "nope"))
+    gone = "CCCCCCCCCCCCCCCCCCCCCA"
+    await call(
+        "sas_start",
+        {"group_id": gone, "identity": peer, "instance": None, "acknowledge": False},
+        lambda: engine.sas_start(gone, peer, None, False),
+    )
+    await call(
+        "verify",
+        {"group_id": gone, "identity": peer, "verified": False, "run": None},
+        lambda: engine.mark_verified(gone, peer, False, None) or {"verified": False},
+    )
+    view = await call(
+        "sas_start",
+        {"group_id": group, "identity": peer, "instance": None, "acknowledge": False},
+        lambda: engine.sas_start(group, peer, None, False),
+    )
+    started["id"] = view["run"]
+    run.steps[-1]["result"] = json.loads(json.dumps(view).replace(view["run"], "<run>"))
+    rid = started["id"]
+    on_run = {"group_id": group, "run": "<run>"}
+    await call("sas_run", on_run, lambda: engine.sas_run(group, rid))
+    await call("sas_peer_started", on_run, lambda: engine.sas_peer_started(group, rid))
+    for mine, yours in (("zz", "yy"), ("0123abcd", "89abcdef")):
+        await call(
+            "sas_labels",
+            {**on_run, "self": mine, "peer": yours},
+            lambda m=mine, y=yours: engine.sas_labels(group, rid, m, y),
+        )
+    for who, verified, which in (
+        (peer, True, "<run>"),
+        (peer, False, None),
+        (engine.me, True, "<run>"),
+    ):
+        args = {"group_id": group, "identity": who, "verified": verified, "run": which}
+        await call(
+            "verify",
+            args,
+            lambda w=who, v=verified, r=which: (
+                engine.mark_verified(group, w, v, rid if r else None) or {"verified": v}
+            ),
+        )
+    await call("sas_cancel", on_run, lambda: engine.sas_cancel(group, rid))
+
+    async def mismatch() -> dict[str, Any]:
+        return {"status": await engine.sas_mismatch(group, None)}
+
+    await call("sas_mismatch", {"group_id": group, "run": None}, mismatch)
+
+
+async def _settled(rt: Runtime) -> None:
+    """Wait for the engine's background tasks (the events the SAS runs
+    record), so none outlives the store or lands after the tables are
+    read."""
+    while pending := list(rt._engine._background):
+        await asyncio.gather(*pending)
+
+
 async def _trust_run() -> dict[str, Any]:
     log.configure(logging.WARNING)  # the runtime's info lines aren't the vectors'
     seed = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["seed"]
@@ -613,7 +723,16 @@ async def _trust_run() -> dict[str, Any]:
         )
         run = TrustRun(rt)
         await run.run()
+        await _settled(rt)
         tables = _tables(rt._engine.store)
+        # Last, as answers alone: a run's start queues its commitment at
+        # once here, with a fresh nonce, where the Rust node's SAS timer
+        # will, and the mismatch makes the daemon leave the group.
+        group = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["group_id"]
+        await _sas(run, group)
+        # The SAS runs record their events from background tasks: done
+        # before the store closes, never racing it.
+        await _settled(rt)
         await rt.stop(flush=0)
         return {"start": START, "steps": run.steps, "tables": tables}
 

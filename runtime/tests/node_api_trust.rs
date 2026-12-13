@@ -5,9 +5,9 @@
 //! Python's after every call. The Python side is
 //! `daemon/tests/test_api_vectors.py`.
 //!
-//! The introduce route waits for the groups' port (porter2): it answers
-//! `501 not_ported` here where the Python refused, and leaves every table
-//! as it was.
+//! The introduce route and the succession's vote, withdrawal and present
+//! commit wait for the groups' port (porter2): they answer `501 not_ported`
+//! here where the Python answered, and leave every table as it was.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 type Native = Node<NativeTransport, TokioTimer>;
 
 /// The tables the trust routes write, as the generator reads them.
-const TABLES: [(&str, &str); 8] = [
+const TABLES: [(&str, &str); 9] = [
     ("trust_rules", "SELECT * FROM trust_rules ORDER BY name"),
     (
         "auto_connections",
@@ -63,6 +63,10 @@ const TABLES: [(&str, &str); 8] = [
     (
         "kv",
         "SELECT * FROM kv WHERE key LIKE 'rules/%' OR key LIKE 'introductions/%' ORDER BY key",
+    ),
+    (
+        "members",
+        "SELECT * FROM members ORDER BY group_id, identity",
     ),
 ];
 
@@ -120,17 +124,18 @@ fn digest(tables: &Value) -> String {
     ))
 }
 
+fn token(kind: &str) -> String {
+    b64(&Rng::for_test(&format!("node-api-trust/{kind}"))
+        .array::<32>()
+        .unwrap())
+}
+
 /// A copy of the fixture, its tokens made from the run's seed.
 fn open() -> (tempfile::TempDir, Native, String) {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
     }
-    let token = |kind: &str| {
-        b64(&Rng::for_test(&format!("node-api-trust/{kind}"))
-            .array::<32>()
-            .unwrap())
-    };
     let human = token("human");
     for (file, text) in [
         (HUMAN_TOKEN_FILE, human.clone()),
@@ -223,8 +228,28 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
         panic!("the human token admits the human");
     };
     let mut seen_event_ids = std::collections::BTreeSet::new();
+    let mut checked_tables = false;
+    // The run the node started: the vectors write `<run>` for its id, a
+    // random draw in either runtime.
+    let mut run_id: Option<String> = None;
     for (i, step) in v["steps"].as_array().unwrap().iter().enumerate() {
-        let a = &step["args"];
+        // The SAS steps carry answers alone: the tables are the Python's
+        // just before them.
+        if step.get("tables").is_some_and(Value::is_null) && !checked_tables {
+            assert_eq!(
+                store_tables(&node),
+                v["tables"],
+                "the tables before the SAS steps"
+            );
+            checked_tables = true;
+        }
+        let args = match &run_id {
+            Some(id) => {
+                serde_json::from_str(&step["args"].to_string().replace("<run>", id)).unwrap()
+            }
+            None => step["args"].clone(),
+        };
+        let a = &args;
         let s = |k: &str| a[k].as_str().unwrap();
         let flag = |k: &str| a[k].as_bool().unwrap();
         let before = store_tables(&node);
@@ -287,6 +312,64 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                     .collect();
                 node.trust_revoke_introduced(&human, s("introducer"), &expect)
             }
+            "floor" => {
+                let human_token = matches!(s("origin"), "human");
+                let presented = Presented::new(token(if human_token { "human" } else { "agent" }));
+                let access = Access {
+                    human: false,
+                    restricted: false,
+                };
+                let caller = node.admit(Some(&presented), access, peer).unwrap();
+                node.grant_floor(&caller, s("group_id"), a["holder"].as_str())
+            }
+            "sas_start" => node.sas_start(
+                &human,
+                s("group_id"),
+                s("identity"),
+                a["instance"].as_str(),
+                flag("acknowledge"),
+            ),
+            "sas_run" => node.sas_run(&human, s("group_id"), s("run")),
+            "sas_peer_started" => node.sas_peer_started(&human, s("group_id"), s("run")),
+            "sas_labels" => {
+                node.sas_labels(&human, s("group_id"), s("run"), (s("self"), s("peer")))
+            }
+            "sas_cancel" => node.sas_cancel(&human, s("group_id"), s("run")),
+            "verify" => node.verify_member(
+                &human,
+                s("group_id"),
+                s("identity"),
+                flag("verified"),
+                a["run"].as_str(),
+            ),
+            "sas_mismatch" => {
+                // The groups' port's action: refused before anything.
+                let e = node
+                    .sas_mismatch(&human, s("group_id"), a["run"].as_str())
+                    .expect_err("the mismatch waits for the groups' port");
+                assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "step {i}");
+                assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
+                continue;
+            }
+            "succession" => node.succession_status(&human, s("group_id")),
+            op @ ("succession_vote" | "succession_withdraw" | "succession_present") => {
+                let got = match op {
+                    "succession_vote" => node.succession_vote(
+                        &human,
+                        s("group_id"),
+                        s("new_owner"),
+                        a["old_owner"].as_str(),
+                    ),
+                    "succession_withdraw" => node.succession_withdraw(&human, s("group_id")),
+                    _ => node.succession_present(&human, s("group_id")),
+                };
+                // The groups' port first (`_refuse_if_ending`): refused
+                // before anything, and nothing written.
+                let e = got.expect_err("the succession's writes wait for the groups' port");
+                assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "step {i}");
+                assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
+                continue;
+            }
             "introduce" => {
                 let asker = if s("origin") == "human" {
                     Asker::Human(&human)
@@ -308,27 +391,39 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             Ok(answer) => json!({"result": Value::from(&answer)}),
             Err(e) => json!({"error": refusal(&e)}),
         };
+        if step["op"] == "sas_start"
+            && let Some(id) = got["result"]["run"].as_str()
+        {
+            run_id = Some(id.to_owned());
+        }
+        let got: Value = match &run_id {
+            Some(id) => {
+                serde_json::from_str(&got.to_string().replace(id.as_str(), "<run>")).unwrap()
+            }
+            None => got,
+        };
         let want = step
             .get("result")
             .map_or_else(|| json!({"error": step["error"]}), |r| json!({"result": r}));
         assert_eq!(got, want, "step {i}: {}", step["op"]);
         let now = store_tables(&node);
-        assert_eq!(
-            digest(&now),
-            step["tables"].as_str().unwrap(),
-            "step {i}: {}",
-            step["op"]
-        );
-        // A route that queued something for the relay wakes the sender once
-        // it commits (`Engine._enqueue`).
+        if let Some(tables) = step["tables"].as_str() {
+            assert_eq!(digest(&now), tables, "step {i}: {}", step["op"]);
+        }
+        // A trust route that queued something for the relay wakes the
+        // sender once it commits (`Engine._enqueue`). A SAS step queues its
+        // ceremony message for the outbox worker, which the node's SAS host
+        // doesn't wake: its wake lands with the outbox worker.
         let rows = |t: &Value| t["outbox"].as_array().unwrap().len();
         let queued = rows(&now) > rows(&before);
-        assert_eq!(
-            node.delivery_wakes() > wakes,
-            queued,
-            "step {i}: {}",
-            step["op"]
-        );
+        if !checked_tables {
+            assert_eq!(
+                node.delivery_wakes() > wakes,
+                queued,
+                "step {i}: {}",
+                step["op"]
+            );
+        }
         // A refusal keeps nothing.
         if step.get("error").is_some() {
             assert_eq!(now, before, "step {i}: a refusal keeps nothing");
@@ -345,8 +440,8 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             }
         }
     }
+    assert!(checked_tables, "the SAS steps come last");
     let end = store_tables(&node);
-    assert_eq!(end, v["tables"]);
     assert_eq!(
         seen_event_ids.len(),
         end["events"].as_array().unwrap().len(),
@@ -820,5 +915,71 @@ async fn a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off() {
         .transaction(|tx| tx.query("SELECT enabled FROM trust_rules WHERE name = 'door'", &[]))
         .unwrap();
     assert_eq!(enabled[0][0], SqlValue::Integer(0), "the rule is off");
+    node.stop().await;
+}
+
+/// A grant that passes every check is queued by the send path: it waits
+/// for that port, and nothing is kept. The fixture's group, which this
+/// daemon alone is in, moderated by a commit of its own first.
+#[tokio::test]
+async fn a_floor_grant_rolls_back_at_the_send_path() {
+    let (_dir, node, token, group) = opened_with_rules();
+    {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let raw = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        let mut g = client.load_group(&raw).unwrap().unwrap();
+        let mut policy = g.policy().unwrap();
+        policy.floor = agentconnect_core::policy::Floor::Moderated;
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+    }
+    let (presented, _, peer) = human!(node, token);
+    let access = Access {
+        human: false,
+        restricted: false,
+    };
+    let caller = node.admit(Some(&presented), access, peer).unwrap();
+    rolls_back(&node, "send: porter2", || {
+        node.grant_floor(&caller, &group, None)
+    });
+    // And to a member that isn't one: refused before the send path.
+    let e = node
+        .grant_floor(&caller, &group, Some("ac:v0:nobody"))
+        .unwrap_err();
+    assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+    node.stop().await;
+}
+
+/// A run's start for an instance id that isn't one: refused before
+/// anything, as the engine refuses it; nor does a start the run refuses
+/// keep a run.
+#[tokio::test]
+async fn a_sas_start_for_a_malformed_instance_is_refused() {
+    let (_dir, node, token, group) = opened_with_rules();
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    for bad in ["XYZ", "0123456789ABCDEF", "0123456789abcde"] {
+        let e = node
+            .sas_start(&human, &group, PEER, Some(bad), false)
+            .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str(), e.message.as_str()),
+            (
+                400,
+                "bad_request",
+                "instance must be an instance id: 16 lowercase hex characters"
+            )
+        );
+    }
+    assert!(node.sas_runs().lock().unwrap().is_empty());
+    // A start the run refuses (no such active group) keeps no run either.
+    let gone = node
+        .sas_start(&human, "CCCCCCCCCCCCCCCCCCCCCA", PEER, None, false)
+        .unwrap_err();
+    assert_eq!((gone.status, gone.code.as_str()), (404, "not_found"));
+    assert!(node.sas_runs().lock().unwrap().is_empty());
     node.stop().await;
 }
