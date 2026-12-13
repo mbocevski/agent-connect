@@ -2870,8 +2870,11 @@ note = ""
 ["test_knocks.py::test_32_knocks_wait_on_a_door_at_most"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/config_vectors.rs::every_case_matches_the_python",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/knocks.json",
@@ -2882,8 +2885,10 @@ note = ""
 ["test_knocks.py::test_a_bad_introduction_is_dropped_silently"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/introductions.json",
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
@@ -2894,80 +2899,82 @@ note = ""
 ["test_knocks.py::test_a_bad_name_or_note_leaves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::a_door_key_that_does_not_seal_leaves_nothing_behind",
     "runtime/tests/pinned_transport.rs::a_name_that_resolves_to_loopback_leaves_nothing_to_dial",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'bad_note' (not merged yet): flip to covered when it merges. a display name of two lines and an empty note need cases too"
 
 ["test_knocks.py::test_a_bad_row_doesnt_stop_the_timer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass",
     "runtime/tests/knock_owner_vectors.rs::an_unreadable_ledger_stops_the_start",
     "core/src/knock.rs::the_owner_checks_stop_at_their_bounds",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (a rule's approval that fails in the pass goes to the human) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_card_held_while_a_connection_ended_goes_out_once_it_has"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
     "harness/tests/test_knocks.py::test_a_welcome_refused_for_now_goes_once_after_a_restart",
     "runtime/tests/node_api_trust.rs::a_held_card_stays_while_another_connection_ends",
 ]
-note = ""
+note = "an Agent Card held while a connection ends must go to the group once, to '*', when the last ending connection is gone"
 
 ["test_knocks.py::test_a_change_to_a_disabled_pinned_rule_moves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_lapsed_knock_and_changes_nothing",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
 ]
-note = ""
+note = "a change to a disabled pinned rule, even outside the mode, must preview no moves and not widen, leaving the connection as it was"
 
 ["test_knocks.py::test_a_claim_that_isnt_vouched_goes_to_the_human_not_to_open"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::no_claim_is_no_field",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (settle to the human with the check's answer) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
     "testdata/runtime-knock-approve.json",
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
 ]
-note = ""
+note = "the wait is pinned by the owner vectors (pending check); the vouch settling it is pinned by the knock timer port's runtime-knock-pass.json steps (settle, owner_domain_pass) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_clock_ahead_at_boot_forgets_no_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
@@ -2978,8 +2985,11 @@ note = ""
 ["test_knocks.py::test_a_clock_that_jumped_ahead_doesnt_keep_purging_the_ledger"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::an_unreadable_ledger_stops_the_start",
     "core/src/knock.rs::the_ledger_persists_and_never_evicts_a_live_entry",
@@ -2990,8 +3000,10 @@ note = ""
 ["test_knocks.py::test_a_connection_ends_when_its_lifetime_passes"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
@@ -3002,32 +3014,35 @@ note = ""
 ["test_knocks.py::test_a_connection_is_revoked_after_a_revocation_and_a_failed_fetch"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/listing/owner.rs::a_broken_file_is_a_failed_fetch",
     "harness/tests/test_rules_auto.py::test_a_pinned_connection_is_revoked_like_any_other",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
 ]
-note = ""
+note = "a revoking fetch folded into the history, then an unreachable file: the connection's next re-check must end it (owner_domain_revoked)"
 
 ["test_knocks.py::test_a_connection_made_before_its_mailbox_was_kept_uses_its_knock_row"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::create_knock_at_uses_the_given_ts",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "a connection without a kept mailbox must fall back to its knock row's mailbox for the instances it removes"
 
 ["test_knocks.py::test_a_connection_still_being_made_isnt_moved"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#moves",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
@@ -3038,8 +3053,11 @@ note = ""
 ["test_knocks.py::test_a_connection_with_no_known_instance_can_still_be_ended_as_a_whole"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
@@ -3050,8 +3068,10 @@ note = ""
 ["test_knocks.py::test_a_connection_without_a_lifetime_doesnt_end"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "harness/tests/test_fail_alone.py::test_only_an_unavailable_keystore_waits_without_end",
@@ -3062,8 +3082,11 @@ note = ""
 ["test_knocks.py::test_a_ct_that_isnt_base64_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/envelope_vectors.rs::envelopes_are_judged_as_the_python_judges_them",
+    "runtime/tests/receive_vectors.rs::malformed_envelopes_are_dropped_as_the_python_drops_them",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "harness/tests/test_envelope_validation.py::test_an_envelope_whose_kind_isnt_its_content_is_dropped",
@@ -3074,32 +3097,35 @@ note = ""
 ["test_knocks.py::test_a_decision_left_by_a_crash_is_carried_out_by_the_timer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
     "core/src/provider.rs::a_backup_left_by_a_crash_is_restored",
     "runtime/src/platform/timer.rs::the_native_timer_sleeps_for_what_is_left",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (pass with an auto knock carried out) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_decision_left_by_a_crash_is_carried_out_exactly_once"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
     "core/src/provider.rs::a_backup_left_by_a_crash_is_restored",
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
 ]
-note = ""
+note = "approve_auto of a request no longer auto is pinned by the approve vectors; repeated passes making one group, one Add and one event are pinned by the knock timer port's runtime-knock-pass.json steps (pass) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_directory_at_its_live_mark_limit_gets_no_new_listing_recorded"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
+    "runtime/tests/knock_lookups_vectors.rs::a_new_listing_from_a_directory_at_its_mark_limit_is_refused",
+]
 candidates = [
     "runtime/tests/knock_lookups_vectors.rs::a_new_listing_from_a_directory_at_its_mark_limit_is_refused",
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
@@ -3110,8 +3136,10 @@ note = ""
 ["test_knocks.py::test_a_disabled_owner_domain_rule_fetches_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/owner_domain_schedule_vectors.rs::which_domains_are_due_is_the_pythons",
+]
 candidates = [
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
@@ -3122,8 +3150,11 @@ note = ""
 ["test_knocks.py::test_a_disabled_rule_approves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
@@ -3134,8 +3165,11 @@ note = ""
 ["test_knocks.py::test_a_domain_no_rule_allows_is_never_fetched"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/owner_domain_schedule_vectors.rs::which_domains_are_due_is_the_pythons",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
@@ -3146,20 +3180,23 @@ note = ""
 ["test_knocks.py::test_a_door_key_the_core_refuses_leaves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::a_door_key_that_does_not_seal_leaves_nothing_behind",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_used_key_package",
     "core/src/knock.rs::doors_round_trip_and_hide_their_key",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'bad_door_key' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_doors_32_count_knocks_a_rule_decided"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_requests_vectors.rs::knock_requests_answer_and_store_what_the_python_does",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -3170,8 +3207,11 @@ note = ""
 ["test_knocks.py::test_a_failed_add_inside_a_transaction_that_rolls_back_deletes_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::a_failed_event_rolls_the_decision_back",
     "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
@@ -3182,44 +3222,47 @@ note = ""
 ["test_knocks.py::test_a_failed_approvals_group_stays_gone_past_the_purge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
     "harness/tests/test_rule_group_close.py::test_a_group_whose_removal_failed_stays_held",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
 ]
-note = ""
+note = "the group deleted is pinned by the approve vectors' add_failed; nothing of it after the week's purge is pinned by the knock timer port's runtime-knock-pass.json steps (purge) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_failed_fetch_doesnt_stop_an_approval_a_vouch_made"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
     "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
 ]
-note = ""
+note = "rule_stands must stay true when a fetch fails within the grace of the vouch that approved"
 
 ["test_knocks.py::test_a_file_narrowed_to_one_listing_revokes_only_the_other"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::a_welcome_whose_other_leaf_is_not_the_listing_identity_is_refused",
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
 ]
-note = ""
+note = "a file narrowed to one listing must end only the connection on the other listing, told once with does_not_vouch"
 
 ["test_knocks.py::test_a_flood_makes_one_fetch_per_domain_per_five_minutes"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/owner_domain_schedule_vectors.rs::which_domains_are_due_is_the_pythons",
+    "runtime/tests/owner_domain_schedule_vectors.rs::fetching_what_is_due_stores_and_tells_as_the_python_does",
+]
 candidates = [
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
@@ -3229,8 +3272,10 @@ note = ""
 ["test_knocks.py::test_a_flood_of_introductions_from_one_sender_is_rate_limited"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_rate_limited_welcome_pauses_every_group",
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
@@ -3241,8 +3286,11 @@ note = ""
 ["test_knocks.py::test_a_full_ledger_drops_without_forgetting"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
+]
 candidates = [
     "core/tests/join_ledger.rs::a_full_join_ledger_refuses_without_evicting",
     "harness/tests/test_join_replay.py::test_a_full_ledger_drops_new_requests_and_keeps_live_ones",
@@ -3253,8 +3301,8 @@ note = ""
 ["test_knocks.py::test_a_good_welcome_joins"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["harness/tests/test_knocks.py::test_knock_approve_and_talk"]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "harness/tests/test_crash_consistency.py::test_a_welcome_joins_once",
@@ -3265,8 +3313,8 @@ note = ""
 ["test_knocks.py::test_a_join_request_cant_take_a_knocks_request_id"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/envelope_vectors.rs::envelopes_are_judged_as_the_python_judges_them"]
 candidates = [
     "testdata/runtime-knock-requests.json",
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
@@ -3277,8 +3325,10 @@ note = ""
 ["test_knocks.py::test_a_knock_from_this_identity_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "testdata/knocks.json",
@@ -3289,8 +3339,10 @@ note = ""
 ["test_knocks.py::test_a_knock_group_that_goes_closes_its_invites"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
     "testdata/knocks.json",
@@ -3301,8 +3353,10 @@ note = ""
 ["test_knocks.py::test_a_knock_id_used_before_is_dropped_past_the_ledgers_window"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "testdata/knocks.json",
@@ -3313,20 +3367,23 @@ note = ""
 ["test_knocks.py::test_a_knock_is_queued_with_its_secret"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_verified_knock_restores_from_its_secret_bytes",
     "core/src/knock.rs::doors_knocks_and_secrets_print_their_ids_only",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'knocked' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_knock_older_than_the_introduction_doesnt_match"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/introductions_store_vectors.rs::the_introductions_table_is_the_pythons_call_by_call",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
@@ -3337,8 +3394,11 @@ note = ""
 ["test_knocks.py::test_a_knock_on_an_unknown_door_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/knock_owner_vectors.rs::a_door_gone_meanwhile_is_unknown",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
@@ -3349,20 +3409,24 @@ note = ""
 ["test_knocks.py::test_a_knock_on_another_listing_doesnt_mask_a_revocation"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_welcome_from_another_identity_than_the_listing_is_refused",
 ]
-note = ""
+note = "a fetch made for a knock on another listing must not keep alive a connection the file no longer vouches for"
 
 ["test_knocks.py::test_a_knock_only_a_full_open_door_matched_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#per_identity",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "core/src/knock.rs::a_knock_opens_and_verifies",
@@ -3373,68 +3437,70 @@ note = ""
 ["test_knocks.py::test_a_knock_queued_too_long_isnt_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_known_group_id_is_refused_without_a_journal_too",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'stale' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_knock_refused_unprocessed_is_sent_again"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'paused' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_knock_that_never_left_isnt_taken_as_maybe_delivered"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_with_a_floor_or_roles_add_knocker_never_builds_is_refused",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json cases 'resent', 'rate_limited_after_sent' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_knock_with_no_answer_lapses"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_a_rejected_knock_sends_nothing_and_lapses_as_no_answer",
     "testdata/knocks.json",
     "runtime/tests/knock_requests_vectors.rs::knock_requests_answer_and_store_what_the_python_does",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-welcome.json cases 'lapsed', 'lapsed_after_sent' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_knock_without_a_fresh_fetch_keeps_waiting"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_known_group_id_is_refused_without_a_journal_too",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (settle still pending) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_knocker_added_already_is_removed_when_the_approval_fails"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
@@ -3445,8 +3511,10 @@ note = ""
 ["test_knocks.py::test_a_lifetime_end_and_a_departure_are_told_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -3457,20 +3525,22 @@ note = ""
 ["test_knocks.py::test_a_lifetime_passed_by_the_reveal_removes_the_knocker"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_knock_from_the_future",
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add of a connection past its lifetime) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_lifetime_that_passes_before_the_reveal_withdraws_the_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
@@ -3481,8 +3551,10 @@ note = ""
 ["test_knocks.py::test_a_listing_named_in_the_entry_vouches"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/owner_domains_vectors.rs::owner_domain_checks_answer_and_store_what_the_python_does",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
@@ -3493,32 +3565,36 @@ note = ""
 ["test_knocks.py::test_a_lowered_lifetime_shortens_a_live_connection"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "core/src/knock.rs::the_ledger_persists_and_never_evicts_a_live_entry",
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
 ]
-note = ""
+note = "a rule change lowering lifetime_secs must end a live connection at approved_at plus the new lifetime"
 
 ["test_knocks.py::test_a_lying_directory_gets_nothing_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
 ]
-note = ""
+note = "inspect's refusals are pinned by runtime-knock-lookups.json (bad_signature, mismatch, token_invalid, door_expired, no_door, wrong_relay); an expired token as token_invalid, and knock() refusing each with nothing built or queued, are pinned by the knocker port's runtime-knock-send.json case 'no_door' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_malformed_knock_envelope_is_dropped_without_an_event"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/envelope_vectors.rs::envelopes_are_judged_as_the_python_judges_them",
+    "runtime/tests/receive_vectors.rs::malformed_envelopes_are_dropped_as_the_python_drops_them",
+    "runtime/tests/receive_vectors.rs::envelopes_are_routed_as_the_python_routes_them",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -3529,20 +3605,23 @@ note = ""
 ["test_knocks.py::test_a_negative_verdict_stays_through_a_failed_fetch_until_a_vouch"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
     "harness/tests/test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through",
     "runtime/tests/knock_owner_vectors.rs::a_failed_event_rolls_the_decision_back",
 ]
-note = ""
+note = "after a revoking or non-vouching fetch, failed fetches must keep the negative standing (revoked) within the last vouch's grace, and only a later vouch clear it"
 
 ["test_knocks.py::test_a_new_rule_doesnt_get_back_the_days_ceiling_a_disabled_one_used"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#daily_ceiling",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
@@ -3553,20 +3632,24 @@ note = ""
 ["test_knocks.py::test_a_pin_moves_a_knock_connection_older_than_its_knock_row"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = ""
+note = "a pin must move a live knock connection whose knock row was purged"
 
 ["test_knocks.py::test_a_pinned_identity_is_approved_before_any_domain_fetch"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
@@ -3577,8 +3660,11 @@ note = ""
 ["test_knocks.py::test_a_pinned_identitys_knock_is_approved_by_the_pinned_rule"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -3589,8 +3675,12 @@ note = ""
 ["test_knocks.py::test_a_pinned_peer_with_a_live_connection_isnt_dropped_at_a_full_open_door"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#per_identity",
+    "testdata/runtime-trust-evaluation.json#connected",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -3601,40 +3691,47 @@ note = ""
 ["test_knocks.py::test_a_raised_or_removed_lifetime_doesnt_extend_a_live_connection"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "core/src/knock.rs::the_ledger_persists_and_never_evicts_a_live_entry",
     "harness/tests/test_rules_auto.py::test_an_attached_session_doesnt_get_a_message_whose_connection_ended",
 ]
-note = ""
+note = "a rule change raising or removing lifetime_secs must leave a live connection's end where it was"
 
 ["test_knocks.py::test_a_recheck_that_finds_a_revocation_removes_the_peer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = ["core/src/provider.rs::every_delete_and_remove_removes"]
 note = ""
 
 ["test_knocks.py::test_a_refused_knock_ends_and_its_keys_go"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'refused_for_good' (not merged yet): flip to covered when it merges. each of door_not_open, rate_limited, too_large and bad_request ends the knock"
 
 ["test_knocks.py::test_a_relay_quota_on_a_rules_group_counts_as_a_cap"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#relay_quota",
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
     "harness/tests/test_knocks.py::test_a_welcome_the_relay_refuses_for_now_holds_up_no_other_group",
@@ -3645,44 +3742,47 @@ note = ""
 ["test_knocks.py::test_a_relays_own_words_never_reach_an_event"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::joining_refuses_a_listing_of_its_own_identity",
     "harness/tests/test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through",
     "runtime/tests/knock_owner_vectors.rs::a_failed_event_rolls_the_decision_back",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'refused_for_good' (not merged yet): flip to covered when it merges. the code mapping alone is pinned by knock_lookups_vectors.rs::the_helpers_answer_as_the_pythons_do (relay_codes)"
 
 ["test_knocks.py::test_a_removed_knockers_group_stays_hidden_and_keeps_its_origin"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
     "core/src/provider.rs::a_removed_member_keeps_no_key_pairs_of_the_group",
 ]
-note = ""
+note = "the group's hidden state and origin must outlive the request row's purge: pinned by the knock timer port's runtime-knock-pass.json steps (purge) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_removed_rule_keeps_its_connections_lifetime"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "testdata/runtime-rule-connections.json",
 ]
-note = ""
+note = "a connection whose rule was deleted must still end at its lifetime"
 
 ["test_knocks.py::test_a_replay_is_dropped_across_a_restart"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
+]
 candidates = [
     "harness/tests/test_join_replay.py::test_a_replay_after_a_restart_is_dropped",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
@@ -3693,8 +3793,10 @@ note = ""
 ["test_knocks.py::test_a_replayed_introduction_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "harness/tests/test_join_replay.py::test_a_lapsed_request_replayed_is_dropped",
@@ -3705,20 +3807,23 @@ note = ""
 ["test_knocks.py::test_a_resend_answered_rate_limited_counts_as_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_a_rate_limited_welcome_pauses_every_group",
     "harness/tests/test_daemon_failures.py::test_a_rate_limited_frame_is_sent_again",
     "harness/tests/test_fail_alone.py::test_failures_count_against_the_sender_after_its_rate",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'rate_limited_after_sent' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_restricted_pin_moves_the_connection_but_keeps_its_group_in_the_tier"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#restricted_pin",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
@@ -3729,20 +3834,22 @@ note = ""
 ["test_knocks.py::test_a_revocation_counts_after_the_knock_row_is_purged"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = ""
+note = "past the knock row's purge, the connection's own domain and listing must drive its detail and its re-check's revocation"
 
 ["test_knocks.py::test_a_revocation_is_told_once_through_a_failed_fetch_and_a_second_revocation"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "harness/tests/test_knocks.py::test_a_received_knock_is_recorded_once",
@@ -3753,8 +3860,10 @@ note = ""
 ["test_knocks.py::test_a_revocation_seen_before_the_add_withdraws_the_approval"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
@@ -3765,20 +3874,23 @@ note = ""
 ["test_knocks.py::test_a_revoke_after_the_knock_row_is_purged_removes_the_knocks_instance"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = ""
+note = "past the knock row's purge, a revoke must remove exactly the instance of the connection's own kept mailbox"
 
 ["test_knocks.py::test_a_revoked_knock_connection_removes_only_its_own_instances"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
@@ -3789,8 +3901,12 @@ note = ""
 ["test_knocks.py::test_a_rollback_to_an_older_listing_is_refused"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#rolled_back",
+    "testdata/runtime-knock-lookups.json#moved_forward",
+]
 candidates = [
     "core/src/group/knock_tests.rs::a_welcome_from_another_identity_than_the_listing_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_whose_owner_is_not_the_listing_identity_is_refused",
@@ -3801,8 +3917,11 @@ note = ""
 ["test_knocks.py::test_a_rolled_back_record_rebuilds_the_ledger"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/knock_owner_vectors.rs::a_store_failure_rolls_the_knock_back",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
     "runtime/tests/store_savepoints.rs::a_step_that_panics_is_rolled_back",
@@ -3813,20 +3932,20 @@ note = ""
 ["test_knocks.py::test_a_rule_approves_a_knock_and_the_knocker_is_auto"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
     "testdata/runtime-knock-approve.json",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
 ]
-note = ""
+note = "the decision is pinned by the owner vectors (a rule's approval); the reveal and the agent's view of an auto member (trust, anchor, trust_state, no rule name) are pinned by the knock-add port's runtime-knock-add.json steps (approve_auto, after_add stands) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_rule_change_that_fails_after_withdrawing_keeps_the_knocks_group"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
@@ -3837,8 +3956,10 @@ note = ""
 ["test_knocks.py::test_a_rule_disabled_before_its_approval_leaves_the_knock_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -3849,20 +3970,22 @@ note = ""
 ["test_knocks.py::test_a_rule_disabled_before_the_group_is_shown_removes_the_knocker"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add stands false) (not merged yet): flip to covered when it merges. the connection's end is pinned by rule_connections_vectors.rs"
 
 ["test_knocks.py::test_a_rule_disabled_during_a_crash_leaves_the_knock_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -3873,32 +3996,34 @@ note = ""
 ["test_knocks.py::test_a_rule_narrowed_before_the_reveal_removes_the_knocker"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add stands false) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_rule_replaced_under_its_name_during_a_crash_sends_the_knock_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
 ]
-note = ""
+note = "the replaced rule is pinned by runtime-trust-evaluation.json scenario remade; the knock going to the human on the next pass is in the knock timer port runtime-knock-pass.json steps (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_rule_whose_approval_cant_be_made_leaves_the_knock_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -3909,8 +4034,10 @@ note = ""
 ["test_knocks.py::test_a_rules_decision_lapses_with_its_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
@@ -3921,32 +4048,40 @@ note = ""
 ["test_knocks.py::test_a_rules_knock_approval_is_told_and_audited_for_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
 ]
-note = ""
+note = "a rule's knock approval must record auto_approved (rule, anchor, source, ids, fingerprint, expires_at; no name or note) and an audit row, both human events"
 
 ["test_knocks.py::test_a_rules_uses_count_even_when_its_approval_fails"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
 ]
-note = ""
+note = "a rule's use must stay counted after its approval fails (add_failed): the next knock under a cap of one waits for the human"
 
 ["test_knocks.py::test_a_search_goes_only_to_a_pinned_directory"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#search_unknown",
+    "testdata/runtime-knock-lookups.json#search_bad_host",
+    "testdata/runtime-knock-lookups.json#search_not_a_host",
+    "testdata/runtime-knock-lookups.json#search_q_long",
+    "testdata/runtime-knock-lookups.json#search_none_pinned",
+    "testdata/runtime-knock-lookups.json#search_two_pinned",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
     "harness/tests/test_knocks.py::test_a_welcome_refused_for_now_goes_once_after_a_restart",
@@ -3957,8 +4092,12 @@ note = ""
 ["test_knocks.py::test_a_search_keeps_only_what_names_a_listing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#search_odd",
+    "testdata/runtime-knock-lookups.json#search_truncated",
+]
 candidates = [
     "core/src/listing/mod.rs::listing_names_are_ascii_slugs",
     "testdata/listings.json",
@@ -3969,20 +4108,24 @@ note = ""
 ["test_knocks.py::test_a_search_names_listings_to_inspect_and_drops_the_badge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/listing/mod.rs::listing_names_are_ascii_slugs",
     "runtime/src/policy/tests.rs::drops",
     "testdata/listings.json",
 ]
-note = ""
+note = "a search result carrying the directory's owner badge and organization must reach the agent without either, and the directory may be named in any case; the result's fields are pinned by runtime-knock-lookups.json 'search'"
 
 ["test_knocks.py::test_a_search_result_is_cut_to_a_listings_caps"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#search",
+    "testdata/runtime-knock-lookups.json#search_odd",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
@@ -3993,8 +4136,12 @@ note = ""
 ["test_knocks.py::test_a_search_the_directory_fails_is_a_directory_error"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#search_no_results",
+    "testdata/runtime-knock-lookups.json#search_down",
+]
 candidates = [
     "core/src/provider.rs::a_directory_that_cant_be_flushed_is_an_error",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
@@ -4005,8 +4152,11 @@ note = ""
 ["test_knocks.py::test_a_sender_failing_checks_is_cut_off_for_the_hour"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/src/knocks/owner.rs::a_window_forgets_what_is_a_span_old",
+]
 candidates = [
     "core/src/knock.rs::owner_checks_1_to_3",
     "core/src/knock.rs::owner_checks_4_and_5",
@@ -4017,8 +4167,10 @@ note = ""
 ["test_knocks.py::test_a_used_key_package_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_used_key_package",
     "core/src/group/knock_tests.rs::a_pending_add_that_loses_its_epoch_releases_the_key_package",
@@ -4029,20 +4181,23 @@ note = ""
 ["test_knocks.py::test_a_verified_member_is_removed_at_its_lifetime_too"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_group_roles.py::test_a_removed_member_closes_its_invites",
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
     "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
 ]
-note = ""
+note = "end_due must remove a member the human verified once its rule's lifetime passes"
 
 ["test_knocks.py::test_a_waiting_knock_counts_toward_the_door_and_lapses"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_requests_vectors.rs::knock_requests_answer_and_store_what_the_python_does",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/knocks.json",
@@ -4053,68 +4208,71 @@ note = ""
 ["test_knocks.py::test_a_waiting_knock_left_to_a_full_open_door_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (settle dropped at an open door's cap) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_welcome_from_a_broken_owner_is_refused"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::a_welcome_whose_owner_is_not_the_listing_identity_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
 ]
-note = ""
+note = "the wrong-group Welcome is pinned by harness test_a_welcome_for_the_wrong_group_ends_the_knock, and a mismatching Welcome (knock_failed welcome_invalid, relay_misbehaviour knock_welcome_mismatch, no group, secret gone) by runtime-knock-welcome.json case mismatch (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_welcome_the_relay_can_take_later_is_retried"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_a_welcome_the_relay_refuses_for_now_holds_up_no_other_group",
     "core/src/knock.rs::knock_welcome_wrap",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add refused rate_limited, internal, quota_exceeded) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_welcome_the_relay_refuses_fails_the_approval"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
     "harness/tests/test_knocks.py::test_a_welcome_the_relay_refuses_for_now_holds_up_no_other_group",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add refused not_member) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_a_welcome_too_late_for_the_knocker_isnt_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_known_group_id_is_refused_without_a_journal_too",
     "core/src/group/knock_tests.rs::a_knock_welcome_with_a_floor_or_roles_add_knocker_never_builds_is_refused",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add past the knocker's deadline) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_abandon_cancels_a_removal_not_yet_sent_and_waits_for_one_that_is"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "harness/tests/test_rules_auto.py::test_abandoning_cancels_a_removal_still_waiting_to_go",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
     "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
@@ -4125,8 +4283,11 @@ note = ""
 ["test_knocks.py::test_abandoning_an_ending_connection_resumes_sends_and_keeps_the_peer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_knocks.py::test_a_rejected_knock_sends_nothing_and_lapses_as_no_answer",
@@ -4137,44 +4298,46 @@ note = ""
 ["test_knocks.py::test_an_accepted_knock_is_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'sent' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_add_is_built_only_for_its_own_waiting_group"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_knock_from_its_own_identity",
     "runtime/src/send/safety_tests.rs::a_group_is_decided_on_its_own_settings",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (build_add for another group and for no waiting request) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_add_past_the_lapse_is_not_built"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_knock_from_the_future",
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (build_add at the lapse less the margin) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_add_that_cant_be_built_fails_the_approval"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
@@ -4185,8 +4348,12 @@ note = ""
 ["test_knocks.py::test_an_agents_introduction_lets_a_knock_into_the_tier"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#restricted",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "testdata/knocks.json",
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
@@ -4197,32 +4364,34 @@ note = ""
 ["test_knocks.py::test_an_agents_own_capabilities_never_leave_while_a_connection_ends"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
 ]
-note = ""
+note = "an agent's own control.capabilities must be refused while a connection ends, through the engine and the agent API, queueing nothing"
 
 ["test_knocks.py::test_an_approval_isnt_carried_out_after_a_revocation_and_a_failed_fetch"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_failed_in_a_step_rolled_back_tells_nothing",
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
 ]
-note = ""
+note = "rule_stands must be false after a revoking fetch then a failed one, and true again after a later vouch"
 
 ["test_knocks.py::test_an_approval_lapses_at_ts_plus_an_hour"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
@@ -4233,20 +4402,22 @@ note = ""
 ["test_knocks.py::test_an_approval_that_fails_for_now_is_retried_by_the_timer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
 ]
-note = ""
+note = "a rule's approval that fails for now must leave the knock auto (not the human's) and the next pass approve it: pinned by the knock timer port's runtime-knock-pass.json steps (pass) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_approved_knock_that_never_got_its_welcome_fails_at_the_deadline"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
     "core/src/group/knock_tests.rs::a_knock_welcome_with_a_floor_or_roles_add_knocker_never_builds_is_refused",
@@ -4257,67 +4428,71 @@ note = ""
 ["test_knocks.py::test_an_approved_knocks_group_keeps_its_origin_past_the_purge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
 ]
-note = ""
+note = "the origin is pinned by harness test_knock_approve_and_talk; past the request row's purge is pinned by the knock timer port's runtime-knock-pass.json steps (purge) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
 ]
-note = ""
+note = "verifying an auto member must leave its auto_connections row unchanged, and group_info must show trust verified with the rule's anchor, auto_members 0"
 
 ["test_knocks.py::test_an_enable_moves_a_connection_and_a_narrowing_change_moves_none"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_lapsed_knock_and_changes_nothing",
 ]
-note = ""
+note = "an enable's preview must name the move (widens) and need isolation outside the mode; a narrowing change must move nothing; runtime-trust-service.json 'gate' pins the refusals only"
 
 ["test_knocks.py::test_an_ended_knocks_frame_isnt_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "the send frame of a knock that ended (lapsed) before it ran must answer failed and send nothing; no send vector step has a knock ended before its frame"
 
 ["test_knocks.py::test_an_ended_knocks_keypackage_keys_are_gone_from_the_core"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
     "testdata/knocks.json",
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
 ]
-note = ""
+note = "after a lapse or a refusal the knock's KeyPackage keys must be gone from the core (a Welcome for it can't be joined): pinned by the knocker port's runtime-knock-welcome.json case 'lapsed' (not merged yet): flip to covered when it merges. and send case 'refused_for_good'"
 
 ["test_knocks.py::test_an_introduced_identity_is_approved_when_it_knocks"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
     "testdata/knocks.json",
@@ -4328,8 +4503,12 @@ note = ""
 ["test_knocks.py::test_an_introduced_peer_cant_introduce_until_it_is_pinned"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#one_hop_and_open",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
@@ -4340,8 +4519,10 @@ note = ""
 ["test_knocks.py::test_an_introducer_the_human_revoked_here_is_ignored"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -4352,8 +4533,10 @@ note = ""
 ["test_knocks.py::test_an_introducer_who_leaves_voids_its_introductions"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/introductions.json",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
@@ -4364,8 +4547,8 @@ note = ""
 ["test_knocks.py::test_an_introduction_an_agent_asked_for_is_ignored"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "harness/tests/test_loop_guard.py::test_an_agent_resume_is_ignored",
     "testdata/introductions.json",
@@ -4376,20 +4559,22 @@ note = ""
 ["test_knocks.py::test_an_introduction_decides_a_knock_that_waited_for_its_domain"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (settle approved with an introduction used) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_introduction_dies_with_the_instance_that_signed_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/introductions.json",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
@@ -4400,8 +4585,10 @@ note = ""
 ["test_knocks.py::test_an_introduction_from_a_peer_no_rule_lists_is_ignored"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/introductions.json",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -4412,8 +4599,10 @@ note = ""
 ["test_knocks.py::test_an_introduction_without_its_object_or_outside_the_mode_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "runtime/src/node/sas.rs::a_message_without_an_epoch_is_dropped",
@@ -4424,8 +4613,12 @@ note = ""
 ["test_knocks.py::test_an_open_rule_connects_an_identity_once_a_day"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#per_identity",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
@@ -4436,8 +4629,12 @@ note = ""
 ["test_knocks.py::test_an_open_rule_connects_any_knocker_into_the_tier"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#restricted",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -4448,8 +4645,8 @@ note = ""
 ["test_knocks.py::test_an_open_rule_opens_its_own_listing_only"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "core/src/group/knock_tests.rs::joining_refuses_a_listing_of_its_own_identity",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -4460,20 +4657,23 @@ note = ""
 ["test_knocks.py::test_an_unmatched_welcome_is_ignored"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-welcome.json cases 'no_knock', 'not_ours' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_an_unpinned_identitys_knock_waits_for_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -4484,8 +4684,12 @@ note = ""
 ["test_knocks.py::test_an_unproven_anchor_goes_to_the_human_and_tries_no_later_rule"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#walk",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
@@ -4496,8 +4700,11 @@ note = ""
 ["test_knocks.py::test_an_unverified_introducer_is_ignored_unless_the_rule_allows_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+    "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
+]
 candidates = [
     "harness/tests/test_floor.py::test_grants_the_policy_does_not_allow_are_ignored",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
@@ -4508,56 +4715,59 @@ note = ""
 ["test_knocks.py::test_approvals_list_the_automatic_ones_for_the_human_only"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
 ]
-note = ""
+note = "the local API's port: GET /v0/approvals gives the human the automatic entries, the agent none"
 
 ["test_knocks.py::test_approve_creates_the_group_and_queues_the_add"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
     "testdata/runtime-knock-approve.json",
 ]
-note = ""
+note = "the approval (group, frame, knock_add row, event, second approve refused) is pinned by the approve vectors; the Add built for it (welcome, routing to the knock's mailbox) is pinned by the knock-add port's runtime-knock-add.json steps (build_add) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_concurrent_knocks_keep_the_hourly_limit"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'limits' (not merged yet): flip to covered when it merges. knocks started together must count against each other"
 
 ["test_knocks.py::test_concurrent_knocks_keep_the_outgoing_limit"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'limits' (not merged yet): flip to covered when it merges. knocks started together must count against each other"
 
 ["test_knocks.py::test_events_of_the_hidden_window_reach_the_agent_once_the_knocker_is_in"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
+    "harness/tests/test_knocks.py::test_knock_approve_and_talk",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
     "harness/tests/test_headless.py::test_events_reach_the_sdk_once_with_their_ids",
@@ -4568,8 +4778,11 @@ note = ""
 ["test_knocks.py::test_every_bad_vector_is_dropped_silently"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/knock_owner_vectors.rs::a_door_gone_meanwhile_is_unknown",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
     "harness/tests/test_join_replay.py::test_a_rejected_request_replayed_is_dropped_silently",
@@ -4580,56 +4793,61 @@ note = ""
 ["test_knocks.py::test_expired_introductions_dont_count_and_the_timer_purges_them"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/introductions.json",
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
     "harness/tests/test_freshness.py::test_hoarded_beacons_released_late_dont_count",
 ]
-note = ""
+note = "rows past expiry plus 300 s counting for nothing is pinned by introductions_vectors.rs; the timer due for their purge is pinned by the knock timer port's runtime-knock-pass.json steps (next_due) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_frames_for_an_unknown_group_are_parked_while_a_knock_waits"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
 ]
-note = ""
+note = "the park itself is pinned by receive_vectors.rs (may_join); that a waiting knock makes may_join true is pinned by the knocker port's runtime-knock-send.json cases 'knocked', 'sent' (not merged yet): flip to covered when it merges (their 'waiting' steps)"
 
 ["test_knocks.py::test_history_a_connection_rests_on_is_kept_however_old_it_is"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
     "harness/tests/test_knocks.py::test_a_knock_on_the_old_door_lands_after_a_renewal",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (purge of the owner domains' history) (not merged yet): flip to covered when it merges. a history row a live connection rests on must be kept however old"
 
 ["test_knocks.py::test_history_rows_of_strangers_the_domain_doesnt_vouch_for_are_purged"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (purge of the owner domains' history) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_inspect_shows_the_listing_as_untrusted"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#inspect_plain",
+    "testdata/runtime-knock-lookups.json#ref_1",
+    "testdata/runtime-knock-lookups.json#ref_2",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
@@ -4640,8 +4858,12 @@ note = ""
 ["test_knocks.py::test_inspects_cant_evict_the_rollback_mark_of_a_listing_knocked_on"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
+    "runtime/tests/listings_seen.rs::the_limit_counts_only_live_marks_that_nothing_pins",
+    "testdata/runtime-knock-lookups.json#rolled_back",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
     "runtime/tests/listings_seen.rs::inspecting_other_directories_cant_evict_a_live_rollback_mark",
@@ -4652,8 +4874,11 @@ note = ""
 ["test_knocks.py::test_inspects_elsewhere_cant_evict_the_live_rollback_mark_of_one_inspected"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_seen.rs::inspecting_other_directories_cant_evict_a_live_rollback_mark",
+    "testdata/runtime-knock-lookups.json#rolled_back_after_many",
+]
 candidates = [
     "runtime/tests/listings_seen.rs::inspecting_other_directories_cant_evict_a_live_rollback_mark",
     "core/src/knock.rs::the_ledger_persists_and_never_evicts_a_live_entry",
@@ -4664,8 +4889,11 @@ note = ""
 ["test_knocks.py::test_its_own_listing_isnt_knocked_on"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#self_knock",
+]
 candidates = [
     "core/src/group/knock_tests.rs::joining_refuses_a_listing_of_its_own_identity",
     "core/src/group/knock_tests.rs::a_journalled_knock_join_replays_only_for_its_own_knock_and_listing",
@@ -4676,8 +4904,8 @@ note = ""
 ["test_knocks.py::test_knock_envelope_shapes"]
 area = "knocks"
 reaches = "uses b64 from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/envelope_vectors.rs::envelopes_are_judged_as_the_python_judges_them"]
 candidates = [
     "harness/tests/test_envelope_validation.py::test_envelope_shapes",
     "testdata/knocks.json",
@@ -4688,8 +4916,8 @@ note = ""
 ["test_knocks.py::test_knocks_and_their_counts_are_the_humans"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks"]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
@@ -4700,8 +4928,12 @@ note = ""
 ["test_knocks.py::test_knocks_over_a_doors_minute_budget_arent_opened"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/src/knocks/owner.rs::a_window_forgets_what_is_a_span_old",
+    "runtime/src/knocks/owner.rs::a_full_window_counts_nothing_more",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/knocks.json",
@@ -4712,8 +4944,10 @@ note = ""
 ["test_knocks.py::test_leave_keeps_the_connection_and_tells_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_api.py::test_half_sent_connections_dont_keep_the_human_out",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
@@ -4724,32 +4958,37 @@ note = ""
 ["test_knocks.py::test_listing_references"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
 ]
-note = ""
+note = "refs with a query, a fragment, userinfo, a trailing slash or a path other than /a/ must be bad_listing_ref without a directory call; the ref_* lookup cases pin http://, bad slugs, hosts and an unknown directory only"
 
 ["test_knocks.py::test_local_knock_limits"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json cases 'already_pending', 'door_repeat', 'limits' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_missing_and_withdrawn_listings"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#not_found",
+    "testdata/runtime-knock-lookups.json#withdrawn",
+    "testdata/runtime-knock-lookups.json#directory_down",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
@@ -4760,28 +4999,30 @@ note = ""
 ["test_knocks.py::test_more_bad_references"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = ["core/src/operator.rs::bad_terms_are_errors"]
-note = ""
+note = "a port out of range (host:99999) must be bad_listing_ref; a slug starting with '-' is pinned by runtime-knock-lookups.json 'ref_12'"
 
 ["test_knocks.py::test_no_ninth_knock_can_wait_so_every_welcome_is_tried"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "testdata/knocks.json",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'limits' (not merged yet): flip to covered when it merges. the default of 8 is pinned by config_vectors.rs; nine knocks started together must queue eight"
 
 ["test_knocks.py::test_one_introducer_cant_fill_the_ledger_for_the_others"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::an_unreadable_ledger_stops_the_start",
     "harness/tests/test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through",
@@ -4792,20 +5033,22 @@ note = ""
 ["test_knocks.py::test_one_open_knock_per_identity_whoever_decides_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/knocks.json",
 ]
-note = ""
+note = "one open knock per identity is pinned by the requests, owner and approve vectors; the rule-decided half is in the knock timer port runtime-knock-pass.json steps (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_one_pending_knock_per_identity_and_a_full_door"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
@@ -4816,8 +5059,10 @@ note = ""
 ["test_knocks.py::test_one_unused_introduction_per_identity_and_eight_per_introducer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/introductions.json",
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
@@ -4828,32 +5073,35 @@ note = ""
 ["test_knocks.py::test_only_a_leave_notice_and_capabilities_go_out_while_a_connection_ends"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
     "harness/tests/test_knocks.py::test_a_welcome_for_the_wrong_group_ends_the_knock",
 ]
-note = ""
+note = "while a connection ends, the daemon's own capabilities and leave notice must still go out and an Agent Card be held"
 
 ["test_knocks.py::test_only_the_human_names_a_claim_on_one_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
     "core/src/knock.rs::no_claim_is_no_field",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json cases 'agent_claims', 'claim_named', 'claim_bad' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_outside_the_mode_a_claim_is_never_fetched"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/owner_domain_schedule_vectors.rs::which_domains_are_due_is_the_pythons",
+]
 candidates = [
     "core/src/knock.rs::no_claim_is_no_field",
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
@@ -4864,8 +5112,12 @@ note = ""
 ["test_knocks.py::test_outside_the_mode_a_rule_approves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
@@ -4876,8 +5128,11 @@ note = ""
 ["test_knocks.py::test_outside_the_mode_the_pinned_rule_approves_no_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
     "testdata/runtime-knock-approve.json",
@@ -4888,8 +5143,13 @@ note = ""
 ["test_knocks.py::test_past_a_trusted_rules_cap_knocks_wait_for_the_human_and_it_hears_once"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#windows",
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "harness/tests/test_knocks.py::test_a_received_knock_is_recorded_once",
@@ -4900,8 +5160,11 @@ note = ""
 ["test_knocks.py::test_pinning_a_tier_peer_is_the_way_out_and_reveals_its_group"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#moves",
+]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
@@ -4912,8 +5175,11 @@ note = ""
 ["test_knocks.py::test_pinning_moves_a_connection_another_rule_made_and_keeps_its_trust"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#moves",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "testdata/runtime-rule-connections.json",
@@ -4924,8 +5190,12 @@ note = ""
 ["test_knocks.py::test_pinning_moves_a_domain_connection_and_the_domain_no_longer_governs_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#moves",
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
@@ -4936,20 +5206,22 @@ note = ""
 ["test_knocks.py::test_purpose_is_one_line_and_for_knocks_only"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::knock_text_rejects_line_format_and_private_characters",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "a purpose of two lines is refused in the approve vectors; approve must also refuse one over 500 characters, one with a bidi control (U+202E), and an unknown request id, each with bad_request"
 
 ["test_knocks.py::test_reject_drops_the_secret_and_tells_nobody_else"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/policy.rs::a_succession_drops_the_old_owner_from_the_admins_and_nobody_else",
     "runtime/src/policy/tests.rs::drops",
@@ -4960,20 +5232,23 @@ note = ""
 ["test_knocks.py::test_removing_a_rule_fails_its_built_knock_add_though_it_is_made_again"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_knock_from_the_future",
 ]
-note = ""
+note = "the built Add marked withdrawn is pinned by runtime-trust-service.json 'disable_and_remove'; its failing at the reveal though a rule of the name is made again is pinned by the knock-add port's runtime-knock-add.json steps (refused_after_add of a withdrawn knock) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_removing_a_rule_fails_its_knock_though_it_is_made_again"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#disable_and_remove",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
@@ -4984,8 +5259,10 @@ note = ""
 ["test_knocks.py::test_revoke_needs_a_live_connection_and_names_only_enabled_rules"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
@@ -4996,20 +5273,23 @@ note = ""
 ["test_knocks.py::test_rule_uses_no_window_counts_are_purged"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
     "core/src/knock.rs::create_knock_at_uses_the_given_ts",
 ]
-note = ""
+note = "pinned by the knock timer port's runtime-knock-pass.json steps (purge of a day of rule uses) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_rules_are_tried_from_the_most_specific_anchor"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#order",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
@@ -5020,8 +5300,11 @@ note = ""
 ["test_knocks.py::test_seven_days_without_a_vouching_fetch_counts_as_revoked"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "runtime/tests/owner_domains_vectors.rs::owner_domain_checks_answer_and_store_what_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/introductions_agent_limits.rs::without_a_race_the_agent_introduces_and_counts_it",
@@ -5032,32 +5315,35 @@ note = ""
 ["test_knocks.py::test_the_agent_cant_send_a_raw_introduction"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
     "testdata/introductions.json",
 ]
-note = ""
+note = "a send of kind control.introduction must be refused, naming the kind"
 
 ["test_knocks.py::test_the_agent_may_be_kept_from_knocking"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_mcp.py::test_knocks_follow_agent_may_knock",
     "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
     "core/src/knock.rs::a_knock_ts_may_be_the_largest_safe_integer",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json cases 'agent_not_allowed', 'agent_allowed' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_the_agents_event_sequence_has_no_gaps_for_the_humans_events"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python",
+    "harness/tests/test_knocks.py::test_knock_approve_and_talk",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "harness/tests/test_embedded.py::test_the_human_names_the_embedded_agent_with_agent",
@@ -5068,8 +5354,10 @@ note = ""
 ["test_knocks.py::test_the_approval_shows_what_this_daemon_knows_of_the_knocker"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
@@ -5080,20 +5368,23 @@ note = ""
 ["test_knocks.py::test_the_claim_is_the_humans_and_rides_on_every_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
     "core/src/knock.rs::no_claim_is_no_field",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'claimed' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_the_daily_ceiling_holds_the_pinned_rule_too"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#daily_ceiling",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
@@ -5104,32 +5395,34 @@ note = ""
 ["test_knocks.py::test_the_disable_route_takes_only_end_connections"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_rules_auto.py::test_leaving_isnt_held_by_a_connection_that_cant_end",
     "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
 ]
-note = ""
+note = "the local API's port: the disable and revoke routes refuse bodies with other fields or types"
 
 ["test_knocks.py::test_the_human_can_read_what_an_agent_knocked_on"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_embedded.py::test_the_human_names_the_embedded_agent_with_agent",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'knocked' (not merged yet): flip to covered when it merges. the knocks list must give the listing's fingerprint, owner state, name and description, marked untrusted"
 
 ["test_knocks.py::test_the_human_ends_an_introducers_connections_after_seeing_them"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -5140,56 +5433,58 @@ note = ""
 ["test_knocks.py::test_the_human_lists_live_connections_and_the_agent_cant"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user",
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_envelope_validation.py::test_the_agent_cant_leave_while_a_close_waits_for_the_human",
 ]
-note = ""
+note = "the local API's port: GET /v0/trust/connections is the human's only, and lists live then ending connections"
 
 ["test_knocks.py::test_the_human_sees_the_pins_label_and_the_agent_doesnt"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "harness/tests/test_embedded.py::test_the_human_names_the_embedded_agent_with_agent",
 ]
-note = ""
+note = "a pin's label must be the auto_approved event's and the automatic list's detail, and never appear in the agent's group_info"
 
 ["test_knocks.py::test_the_humans_listing_status_counts_knocks"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
 ]
-note = ""
+note = "the local API's port: GET /v0/listing gives the human pending_knocks and knocks_dropped, the agent neither"
 
 ["test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::owner_checks_1_to_3",
     "core/src/knock.rs::owner_checks_4_and_5",
     "testdata/runtime-knock-owner.json",
 ]
-note = ""
+note = "the agent's view is pinned by harness test_knock_approve_and_talk; the request row's display name cleared once the Welcome went is pinned by the knock-add port's runtime-knock-add.json steps (after_add sent) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_the_ledger_loads_past_a_lowered_capacity"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
+]
 candidates = [
     "core/src/knock.rs::stored_doors_are_checked_on_load",
     "runtime/tests/knock_owner_vectors.rs::an_unreadable_ledger_stops_the_start",
@@ -5200,56 +5495,61 @@ note = ""
 ["test_knocks.py::test_the_listing_must_be_the_one_shown"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/listing/manager/tests.rs::a_listing_that_must_exist_and_does_not_is_an_error",
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json cases 'changed', 'inspected_too_long_ago' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_the_local_api_routes_knocks_by_token"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = ""
+note = "the local API's port: the search, inspect and knock routes by token, their body checks, and GET /v0/listing"
 
 ["test_knocks.py::test_the_open_anchor_is_never_the_agents"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "harness/tests/test_sas_runs.py::test_agents_never_see_a_run_or_a_code",
 ]
-note = ""
+note = "the agent's group_info must show anchor None for an open-rule member while the human's automatic list says open"
 
 ["test_knocks.py::test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::owner_checks_1_to_3",
     "core/src/knock.rs::owner_checks_4_and_5",
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
 ]
-note = ""
+note = "the guarded fetch answers blocked for a private address (ownerfile_vectors.rs owner_files_are_fetched_as_the_python_fetches_them); the node knock timer fetching over it is not merged yet: flip to covered when it merges"
 
 ["test_knocks.py::test_the_owner_domain_is_checked_by_this_runtime"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+    "testdata/runtime-knock-lookups.json#owner_unchecked",
+    "testdata/runtime-knock-lookups.json#owner_unreachable",
+    "testdata/runtime-knock-lookups.json#owner_vouches",
+]
 candidates = [
     "testdata/runtime-owner-domains.json",
     "testdata/runtime-knock-owner.json",
@@ -5260,8 +5560,11 @@ note = ""
 ["test_knocks.py::test_the_owners_agent_sees_the_group_only_once_the_knocker_is_in"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_knocks.py::test_knock_approve_and_talk",
+    "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
+]
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
@@ -5272,20 +5575,24 @@ note = ""
 ["test_knocks.py::test_the_timer_lapses_approvals_and_purges"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
 ]
-note = ""
+note = "lapsing is pinned by the approve vectors' expire_due; the pass's next_due and its purge of the ledger and of week-old requests are pinned by the knock timer port's runtime-knock-pass.json steps (next_due, purge) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_the_vector_knock_waits_for_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
+    "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "core/src/vectors.rs::knock_vectors",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
@@ -5296,32 +5603,32 @@ note = ""
 ["test_knocks.py::test_the_welcome_goes_to_the_knocks_mailbox_and_the_secret_goes"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (after_add sent) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_two_knocks_at_once_under_a_cap_of_one_get_one_approval"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "harness/tests/test_knocks.py::test_a_received_knock_is_recorded_once",
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
 ]
-note = ""
+note = "two knocks decided at once under a cap of one must get one approval and tell each cap once"
 
 ["test_knocks.py::test_unpinning_stops_the_next_knock_being_approved"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
     "testdata/knocks.json",
@@ -5332,8 +5639,11 @@ note = ""
 ["test_knocks.py::test_withdraw_fails_a_knock_the_rule_decided_before_its_approval"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#disable_and_remove",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
@@ -5344,8 +5654,11 @@ note = ""
 ["test_knocks.py::test_withdraw_fails_a_knock_whose_add_waits_and_ends_with_the_connections"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "testdata/runtime-trust-service.json#disable_and_remove",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
@@ -5356,32 +5669,35 @@ note = ""
 ["test_knocks.py::test_withdraw_leaves_a_built_add_to_the_check_after_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/knock.rs::owner_checks_1_to_3",
     "core/src/knock.rs::owner_checks_4_and_5",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
 ]
-note = ""
+note = "pinned by the knock-add port's runtime-knock-add.json steps (refused_after_add of a withdrawn knock) (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_without_a_claim_a_knock_carries_none"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
     "core/src/knock.rs::no_claim_is_no_field",
 ]
-note = ""
+note = "pinned by the knocker port's runtime-knock-send.json case 'knocked' (not merged yet): flip to covered when it merges"
 
 ["test_knocks.py::test_without_a_restricted_endpoint_an_agents_introduction_waits"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#restricted",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
     "testdata/introductions.json",
@@ -5392,8 +5708,11 @@ note = ""
 ["test_knocks.py::test_without_a_restricted_endpoint_an_open_rule_approves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+    "testdata/runtime-trust-evaluation.json#restricted",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
@@ -5404,8 +5723,11 @@ note = ""
 ["test_knocks.py::test_without_withdraw_a_disabled_rules_knock_goes_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-trust-service.json#disable_and_remove",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
