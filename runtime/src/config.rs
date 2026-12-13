@@ -396,11 +396,26 @@ fn py_path(s: &str) -> PathBuf {
 
 /// `os.path.abspath`: absolute (from the working directory) and normalized,
 /// `..` included.
-fn abspath(path: &Path) -> PathBuf {
+fn abspath(path: &Path) -> Result<PathBuf> {
+    abspath_in(path, std::env::current_dir)
+}
+
+/// [`abspath`], from the working directory `cwd` reads. A relative path when
+/// it can't be read is an error, as `os.getcwd()` raises: never left
+/// relative, to be taken from wherever the process is later.
+fn abspath_in(path: &Path, cwd: impl FnOnce() -> std::io::Result<PathBuf>) -> Result<PathBuf> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
+        match cwd() {
+            Ok(dir) => dir.join(path),
+            Err(e) => {
+                return refuse(format!(
+                    "config file: the working directory can't be read ({})",
+                    e.kind()
+                ));
+            }
+        }
     };
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -408,11 +423,11 @@ fn abspath(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            Component::CurDir => {}
+            // No `.` is left: the path is absolute, and its components drop them.
             c => out.push(c),
         }
     }
-    out
+    Ok(out)
 }
 
 fn home(environ: &Environ) -> String {
@@ -1084,7 +1099,7 @@ impl Config {
                 &path.to_string_lossy(),
                 environ,
                 "config file",
-            )?);
+            )?)?;
             Some(file.parent().map_or_else(PathBuf::new, Path::to_path_buf))
         };
         let load = Load { environ, base };
@@ -1395,7 +1410,29 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::split;
+    use std::path::{Path, PathBuf};
+
+    use super::{abspath_in, split};
+
+    /// `os.path.abspath` of a relative path when the working directory can't
+    /// be read: an error, as `os.getcwd()` raises, never the path left
+    /// relative; an absolute path doesn't ask.
+    #[test]
+    fn a_relative_path_needs_the_working_directory() {
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        for relative in ["./x/config.toml", "x/config.toml", "../x"] {
+            assert!(abspath_in(Path::new(relative), gone).is_err(), "{relative}");
+        }
+        let here = || Ok(PathBuf::from("/srv/ac"));
+        assert_eq!(
+            abspath_in(Path::new("./x/../config.toml"), here).unwrap(),
+            PathBuf::from("/srv/ac/config.toml")
+        );
+        assert_eq!(
+            abspath_in(Path::new("/etc/./ac/config.toml"), gone).unwrap(),
+            PathBuf::from("/etc/ac/config.toml")
+        );
+    }
 
     /// `urlsplit`'s bracket rules, for every URL the config splits: the
     /// directory checks mask some (userinfo, a zone that is never dialled),

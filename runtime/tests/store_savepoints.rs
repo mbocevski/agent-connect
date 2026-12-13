@@ -853,6 +853,31 @@ fn the_policy_purges_are_all_or_nothing() {
     );
 }
 
+/// A stored entry whose size isn't a number: the purge refuses it, and the
+/// caller that goes on and commits keeps nothing of it.
+#[test]
+fn a_purge_over_a_size_that_is_not_one_is_refused_and_keeps_nothing() {
+    let keys = test_keys();
+    let (_dir, store) = fresh_store(&keys);
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner, \
+                 size) VALUES ('g', 1, 'in', 'ac:v0:a', 'm1', 'a2a.message', '{}', 'many')",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let before = store.transaction(|tx| Ok(every_table(&*tx))).unwrap();
+    let refused = store
+        .transaction(|tx| Ok(policy::transcript_purge(tx, "g", 100).is_err()))
+        .unwrap();
+    assert!(refused, "a size that isn't a number is refused");
+    let after = store.transaction(|tx| Ok(every_table(&*tx))).unwrap();
+    assert_eq!(after, before, "nothing kept");
+}
+
 #[test]
 fn the_queue_helpers_are_all_or_nothing() {
     let payload = obj(&[("group_id", text("g"))]);
