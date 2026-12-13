@@ -204,16 +204,19 @@ pub(super) fn accept<T: Transport + 'static, M: Timer + 'static>(
     let sender = &event["sender"];
     let text = |k: &str| sender.get(k).and_then(Value::as_str).unwrap_or_default();
     let (identity, instance) = (text("identity"), text("instance_id_hex"));
-    let epoch = event
-        .get("epoch")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
+    // `int(event["epoch"])`: an event without one fails the message, never
+    // judged as epoch 0.
+    let Some(epoch) = event.get("epoch").and_then(Value::as_u64) else {
+        return Err(failure(group_id, &Error::Host("no epoch".into())));
+    };
     let mut host = FloorHost::new(t);
-    // A seam it hit is the message's to wait for, whatever it failed as.
-    register::accept(&mut host, group_id, epoch, identity, instance, inner).map_err(|e| {
-        host.seam()
-            .map_or_else(|| failure(group_id, &e), not_ported)
-    })
+    let accepted = register::accept(&mut host, group_id, epoch, identity, instance, inner);
+    // A seam it hit is the message's to wait for, whatever it answered:
+    // what it wrote rolls back, and nothing is sent.
+    match host.seam() {
+        Some(port) => Err(not_ported(port)),
+        None => accepted.map_err(|e| failure(group_id, &e)),
+    }
 }
 
 /// The register's failure as the node reports it: the store's is
@@ -333,5 +336,112 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// The group's floor holder and register state, as stored.
+    fn floor_row(node: &crate::node::apply::tests::Native, group: &str) -> (SqlValue, Value) {
+        let rows = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT holder, state FROM floor_state WHERE group_id = ?",
+                    &[SqlValue::Text(group.into())],
+                )
+            })
+            .unwrap();
+        let state = match &rows[0][1] {
+            SqlValue::Text(t) => serde_json::from_str(t).unwrap(),
+            _ => Value::Null,
+        };
+        (rows[0][0].clone(), state)
+    }
+
+    /// The fixture's group with its floor moderated in epoch 0, its owner
+    /// (this instance) the moderator, and the state's `joins` `joins`.
+    fn moderated(node: &crate::node::apply::tests::Native, group: &str, joins: &Value) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE floor_state SET state = json_set(state, \
+                     '$.facts.0.mode', 'moderated', '$.joins', json(?)) WHERE group_id = ?",
+                    &[
+                        SqlValue::Text(joins.to_string()),
+                        SqlValue::Text(group.into()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    }
+
+    /// A grant from this instance, in epoch `epoch` of the event.
+    fn own_grant(
+        node: &crate::node::apply::tests::Native,
+        epoch: Option<u64>,
+    ) -> (Value, Map<String, Value>) {
+        let me = node.me();
+        let instance = format!("{:016x}", node.instance().instance_id());
+        let inner = json!({"kind": "control.floor", "sender": me,
+            "body": {"holder": me, "counter": 1}});
+        let mut event = json!({"sender": {"identity": me, "instance_id_hex": instance}});
+        if let Some(epoch) = epoch {
+            event["epoch"] = json!(epoch);
+        }
+        (event, inner.as_object().unwrap().clone())
+    }
+
+    /// A grant that moves what instances that joined later were told needs
+    /// a copy sent to them: the send path's seam, so the message waits for
+    /// its port and nothing is kept.
+    #[tokio::test]
+    async fn a_grant_that_needs_a_copy_waits_for_the_send_path() {
+        let (_dir, node, group) = node();
+        let later = json!({"1": {"identities": ["ac:v0:later"], "copier": true}});
+        moderated(&node, &group, &later);
+        let before = floor_row(&node, &group);
+        let (event, inner) = own_grant(&node, Some(0));
+        let got = node
+            .transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap_err();
+        assert_eq!(got.kind, Kind::WaitsUnbounded, "{got:?}");
+        assert!(got.reason.starts_with("not_ported"), "{got:?}");
+        assert_eq!(floor_row(&node, &group), before, "nothing kept");
+    }
+
+    /// The grant's sender is the one MLS authenticated, never the inner's
+    /// claim: a stranger's grant that names this member moves nothing.
+    #[tokio::test]
+    async fn a_grant_is_judged_by_its_authenticated_sender() {
+        let (_dir, node, group) = node();
+        moderated(&node, &group, &json!({}));
+        let (_, inner) = own_grant(&node, Some(0));
+        let event = json!({"epoch": 0,
+            "sender": {"identity": "ac:v0:stranger", "instance_id_hex": "00000000000000aa"}});
+        node.transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap();
+        assert_eq!(floor_row(&node, &group).0, SqlValue::Null, "no holder");
+        // The member's own grant does move it.
+        let (event, inner) = own_grant(&node, Some(0));
+        node.transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap();
+        assert_eq!(floor_row(&node, &group).0, SqlValue::Text(node.me()));
+    }
+
+    /// An event without its epoch fails the message, as the Python's
+    /// `int(event["epoch"])` raises: never judged as epoch 0.
+    #[tokio::test]
+    async fn a_grant_without_its_epoch_fails_the_message() {
+        let (_dir, node, group) = node();
+        moderated(&node, &group, &json!({}));
+        let (event, inner) = own_grant(&node, None);
+        let got = node
+            .transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap_err();
+        assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "FloorError"));
+        assert_eq!(floor_row(&node, &group).0, SqlValue::Null);
     }
 }
