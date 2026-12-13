@@ -148,6 +148,46 @@ def test_test_code_opens_connections_through_the_helpers_too() -> None:
     assert offenders == [], f"open the connection with agentconnect_core::db's helpers: {offenders}"
 
 
+#: What may come before a pool in a relay test: the set-up itself, or the
+#: store's own open, which runs it.
+RELAY_TEST_CALLS = ("init_sqlite();", "init_sqlite_checked()", "SqliteStore::open(")
+#: A pool or connection a relay test makes, and `open_when`, which takes the
+#: set-up's answer as an argument and so skips the set-up.
+RELAY_TEST_OPEN = re.compile(ANY_OPEN.pattern + r"|\bopen_when\(")
+
+
+def _relay_test_code() -> dict[str, str]:
+    out = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "relay" / "tests").glob("*.rs"))
+    }
+    for path in sorted((ROOT / "relay" / "src").glob("*.rs")):
+        tests = path.read_text(encoding="utf-8").split("#[cfg(test)]\nmod tests", 1)
+        if len(tests) == 2:
+            out[f"{path.relative_to(ROOT).as_posix()} (tests)"] = tests[1]
+    return out
+
+
+def test_relay_tests_set_openssl_up_before_they_make_a_pool() -> None:
+    """A test that makes a pool first in its process lets SQLCipher initialise
+    OpenSSL with its exit-time cleanup on, and the test binary can die at exit
+    after the test passed (SIGSEGV on macOS, in CI). A relay test that opens a
+    pool itself, or calls `open_when` (which takes the set-up's answer as an
+    argument), calls `init_sqlite` first, or goes through `SqliteStore::open`."""
+    opening, missing = [], []
+    for rel, text in _relay_test_code().items():
+        for body in FUNCTION.split(_code(text)):
+            found = RELAY_TEST_OPEN.search(body)
+            if found is None or body.lstrip().startswith(("//", "use ")):
+                continue
+            name = f"{rel}: {body.split('(', 1)[0].strip()}"
+            opening.append(name)
+            if not any(call in body[: found.start()] for call in RELAY_TEST_CALLS):
+                missing.append(name)
+    assert len(opening) >= 4, opening
+    assert missing == [], f"call agentconnect_core::db::init_sqlite() first: {missing}"
+
+
 def test_nothing_opens_a_connection_another_way() -> None:
     assert [rel for rel, text in _sources().items() if HIDDEN.search(_code(text))] == []
 
