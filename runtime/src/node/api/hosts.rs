@@ -444,9 +444,19 @@ pub(super) struct FloorNode<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'stat
     me: String,
     instance: String,
     mailbox: String,
+    /// The origin a grant was handed to the send path with, for the tests
+    /// to see what the seam was given.
+    #[cfg(test)]
+    granted_as: Option<String>,
 }
 
 impl<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorNode<'c, 'b, 'a, T, M> {
+    /// The origin the grant was handed to the send path with, if one was.
+    #[cfg(test)]
+    pub(super) fn granted_as(&self) -> Option<&str> {
+        self.granted_as.as_deref()
+    }
+
     pub(super) fn new(host: &'c ApiHost<'b, 'a, T, M>) -> Self {
         let node = host.t.node;
         Self {
@@ -455,6 +465,8 @@ impl<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorNode<'c, 'b, '
             me: node.me(),
             instance: format!("{:016x}", node.instance().instance_id()),
             mailbox: node.mailbox(),
+            #[cfg(test)]
+            granted_as: None,
         }
     }
 
@@ -578,8 +590,14 @@ impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '
         &mut self,
         _group_id: &str,
         _body: Json,
-        _origin: &str,
+        origin: &str,
     ) -> Result<String, floor::GrantError> {
+        // The send path labels the grant with it.
+        let _ = origin;
+        #[cfg(test)]
+        {
+            self.granted_as = Some(origin.to_owned());
+        }
         Err(floor::GrantError::Failed(floor::Error::Storage(
             self.host.hit(SEND),
         )))

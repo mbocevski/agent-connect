@@ -691,6 +691,14 @@ async def _sas(run: TrustRun, group: str) -> None:
     await call("sas_mismatch", {"group_id": group, "run": None}, mismatch)
 
 
+async def _settled(rt: Runtime) -> None:
+    """Wait for the engine's background tasks (the events the SAS runs
+    record), so none outlives the store or lands after the tables are
+    read."""
+    while pending := list(rt._engine._background):
+        await asyncio.gather(*pending)
+
+
 async def _trust_run() -> dict[str, Any]:
     log.configure(logging.WARNING)  # the runtime's info lines aren't the vectors'
     seed = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["seed"]
@@ -715,12 +723,16 @@ async def _trust_run() -> dict[str, Any]:
         )
         run = TrustRun(rt)
         await run.run()
+        await _settled(rt)
         tables = _tables(rt._engine.store)
         # Last, as answers alone: a run's start queues its commitment at
         # once here, with a fresh nonce, where the Rust node's SAS timer
         # will, and the mismatch makes the daemon leave the group.
         group = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["group_id"]
         await _sas(run, group)
+        # The SAS runs record their events from background tasks: done
+        # before the store closes, never racing it.
+        await _settled(rt)
         await rt.stop(flush=0)
         return {"start": START, "steps": run.steps, "tables": tables}
 

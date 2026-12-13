@@ -332,30 +332,45 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<Json, ApiError> {
         self.route(|t| {
             let host = ApiHost::new(t);
-            let shown = match caller {
-                Caller::Human(_) => Ok(true),
-                Caller::Agent => t.hidden_from_agent(Some(group_id)).map(|h| !h),
-                Caller::Restricted => t.visible_to_restricted(group_id),
-            };
-            let answer = match shown {
-                Err(e) => Err(Stop::Storage(StorageError::Backend(e.reason))),
-                Ok(false) => Err(Stop::Refused(ApiError::new(
-                    404,
-                    "not_found",
-                    "no such active group",
-                ))),
-                Ok(true) => {
-                    let origin = if matches!(caller, Caller::Human(_)) {
-                        "human"
-                    } else {
-                        "agent"
-                    };
-                    let mut f = FloorNode::new(&host);
-                    floor::grant(&mut f, group_id, holder, origin).map_err(Stop::from)
-                }
-            };
+            let answer = Self::grant_on(t, &host, caller, group_id, holder, |_| {});
             (answer, host.seam())
         })
+    }
+
+    /// The floor grant's body over the route's transaction; `seen` sees the
+    /// floor's host once the grant is done.
+    fn grant_on(
+        t: &InTx<'_, T, M>,
+        host: &ApiHost<'_, '_, T, M>,
+        caller: &Caller<'_>,
+        group_id: &str,
+        holder: Option<&str>,
+        seen: impl FnOnce(&FloorNode<'_, '_, '_, T, M>),
+    ) -> Result<Json, Stop> {
+        let shown = match caller {
+            Caller::Human(_) => Ok(true),
+            Caller::Agent => t.hidden_from_agent(Some(group_id)).map(|h| !h),
+            Caller::Restricted => t.visible_to_restricted(group_id),
+        };
+        match shown {
+            Err(e) => Err(Stop::Storage(StorageError::Backend(e.reason))),
+            Ok(false) => Err(Stop::Refused(ApiError::new(
+                404,
+                "not_found",
+                "no such active group",
+            ))),
+            Ok(true) => {
+                let origin = if matches!(caller, Caller::Human(_)) {
+                    "human"
+                } else {
+                    "agent"
+                };
+                let mut f = FloorNode::new(host);
+                let granted = floor::grant(&mut f, group_id, holder, origin);
+                seen(&f);
+                granted.map_err(Stop::from)
+            }
+        }
     }
 }
 
@@ -745,6 +760,48 @@ mod tests {
             })
             .unwrap_err();
         internal(&e);
+    }
+
+    /// A grant that passes its checks reaches the send path labelled with
+    /// who asked: the human's as "human", an agent's, the restricted
+    /// tier's included, as "agent", never "human" (a peer never holds a
+    /// human's message back). The fixture's group, moderated by a commit
+    /// of its own, and a tier group for the restricted tier.
+    #[tokio::test]
+    async fn a_floor_grant_reaches_the_send_path_labelled_with_who_asked() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let (_dir, node, group) = node();
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let raw = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+            let mut g = client.load_group(&raw).unwrap().unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.floor = agentconnect_core::policy::Floor::Moderated;
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        let callers = [
+            (Caller::Human(digest.admit(TOKEN).unwrap()), "human", false),
+            (Caller::Agent, "agent", false),
+            (Caller::Restricted, "agent", true),
+        ];
+        for (caller, want, tier) in callers {
+            if tier {
+                run_sql(&node, "UPDATE groups SET tier = 1");
+            }
+            let _ = node.transact(None, |t| {
+                let host = ApiHost::new(t);
+                let mut granted = None;
+                let answer = Native::grant_on(t, &host, &caller, &group, None, |f| {
+                    granted = f.granted_as().map(str::to_owned);
+                });
+                assert!(answer.is_err(), "{want}: the send path is a seam");
+                assert_eq!(host.seam(), Some(super::super::hosts::SEND), "{want}");
+                assert_eq!(granted.as_deref(), Some(want));
+                Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+            });
+        }
     }
 
     /// The restricted tier's agent sees only a tier group: the fixture's
