@@ -8,8 +8,9 @@ the card) are checked against keys the user pinned in a JWKS file
 * ``verified``: a signature checks out with a pinned key.
 * ``unsigned``: the card has no signature.
 * ``unverified``: signed, but with no pinned key for it.
-* ``invalid``: signed with a pinned key, and no signature checks out. An
-  invalid card is not used.
+* ``invalid``: signed with a pinned key, and no signature checks out, or
+  with more than ``schemas.MAX_SIGNATURES`` signatures (none of them checked).
+  An invalid card is not used.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from jwt.exceptions import PyJWKError, PyJWTError
 from jwt.utils import base64url_decode
 
 from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
+from agentconnect.schemas import MAX_SIGNATURES
 
 # Asymmetric only: a symmetric (HS*) key in a JWKS would let anyone holding
 # it forge cards, and accepting HS* invites algorithm confusion.
@@ -78,6 +80,10 @@ def signature_status(card: AgentCard, keys: Mapping[str, PyJWK]) -> str:
         return "unsigned"
     if not any(kid in keys for kid in _kids(card) if kid is not None):
         return "unverified"
+    # A card the content check (SPEC 10.2) would refuse for its signatures
+    # is never verified: each one checked hashes the whole card again.
+    if len(card.signatures) > MAX_SIGNATURES:
+        return "invalid"
 
     def key_for(kid: str | None, _jku: str | None) -> PyJWK:
         if kid is None or kid not in keys:

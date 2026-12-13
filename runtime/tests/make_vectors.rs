@@ -62,6 +62,8 @@ fn fields(m: &Inbound) -> String {
 struct Runtime<'a> {
     a: &'a Value,
     calls: Mutex<Vec<String>>,
+    /// How many times the card was checked (`card_problem`).
+    card_checks: Mutex<usize>,
 }
 
 impl Runtime<'_> {
@@ -128,6 +130,7 @@ impl Making for Runtime<'_> {
         self.a["card_changed"].as_bool().unwrap()
     }
     fn card_problem(&self, _: &Map<String, Value>, _: &[u8]) -> String {
+        *self.card_checks.lock().unwrap() += 1;
         self.a["card_problem"].as_str().unwrap().into()
     }
     fn floor_ignores(&self, epoch: u64, identity: &str, _: &str, _: &Map<String, Value>) -> bool {
@@ -201,6 +204,7 @@ fn messages_are_made_into_the_pythons_deliveries() {
         let rt = Runtime {
             a: &case["answers"],
             calls: Mutex::new(Vec::new()),
+            card_checks: Mutex::new(0),
         };
         let plaintext = case["plaintext"].as_str().unwrap();
         let event = serde_json::json!({
@@ -242,4 +246,35 @@ fn messages_are_made_into_the_pythons_deliveries() {
         assert_eq!(text.as_deref(), want["delivery"].as_str(), "{case}");
     }
     log_hygiene::check(&v, &["message_dropped"]);
+}
+
+/// What the content check (or a group's ending) refuses never reaches the
+/// card check: a card over the signature limit is dropped before any of its
+/// signatures is verified, so the work spent on one is bounded by the
+/// limit.
+#[test]
+fn a_message_refused_before_the_policy_is_never_card_checked() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-make.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut refused_cards = 0;
+    for case in v["cases"].as_array().unwrap() {
+        let answers = &case["answers"];
+        if decision(&answers["ending"]).is_none() && decision(&answers["admit"]).is_none() {
+            continue;
+        }
+        let rt = Runtime {
+            a: answers,
+            calls: Mutex::new(Vec::new()),
+            card_checks: Mutex::new(0),
+        };
+        let plaintext = case["plaintext"].as_str().unwrap();
+        let event = serde_json::json!({
+            "epoch": 3,
+            "sender": {"identity": case["identity"], "instance_id_hex": "0a"},
+        });
+        let _ = make(&rt, "m1", &event, plaintext.as_bytes(), false);
+        assert_eq!(*rt.card_checks.lock().unwrap(), 0, "{case}");
+        refused_cards += usize::from(plaintext.contains("a2a.agent_card"));
+    }
+    assert!(refused_cards > 0, "a refused card is among the cases");
 }

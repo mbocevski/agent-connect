@@ -162,8 +162,10 @@ What the policy checks, in order:
    `raw`) or a known field of the wrong type is `malformed`, dropped, and
    counts as a violation. An Agent Card is checked, never rewritten:
    a card the A2A types can't parse is `malformed` (dropped, a violation),
-   so a signature is never skipped because it couldn't be read. Its
-   signature is then verified, on the card as received, against the
+   so a signature is never skipped because it couldn't be read. A card
+   over the limits below (at most 4 signatures) is refused before any of
+   its signatures is verified, so the work spent on one card is bounded.
+   Its signature is then verified, on the card as received, against the
    keys pinned in `a2a.card_keys_file`, and a card that fails is dropped
    (`bad_signature`, a violation). Every known A2A v1.0 field is then kept
    exactly as sent, newlines in descriptions included, so a signature

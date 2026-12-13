@@ -21,6 +21,7 @@
 [python_internal]
 "test_a2a_adapter.py::test_a_cancel_delivered_as_context_does_not_cancel" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_card_naming_another_endpoint_is_refused" = "uses Store from agentconnect.store"
+"test_a2a_adapter.py::test_a_card_over_the_signature_cap_is_invalid_unchecked" = "uses MAX_SIGNATURES from agentconnect.schemas"
 "test_a2a_adapter.py::test_a_card_with_a_broken_url_is_refused_and_the_adapter_keeps_running" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_card_without_json_rpc_is_refused_and_the_adapter_keeps_running" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_connection_the_agent_closed_while_idle_is_no_failure" = "uses Store from agentconnect.store"

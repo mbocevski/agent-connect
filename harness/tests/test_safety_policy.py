@@ -25,6 +25,7 @@ from agentconnect.a2a_adapter import cards, convert
 from agentconnect.adapter import Event
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import DaemonError, new_msg_id
+from agentconnect.schemas import MAX_SIGNATURES
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import (
     WAIT,
@@ -806,6 +807,35 @@ async def test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_droppe
     (row,) = [r for r in a.daemon.store.audit(gid) if r["msg_id"] == forged]
     assert row["reason"] == "bad_signature"
     assert a.daemon.safety.violations(gid, b.me) == 1
+
+
+async def test_a_card_over_the_signature_limit_is_dropped_before_any_check(
+    cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private, jwk = es256_jwk("k1")
+    keys = tmp_path / "card-keys.json"
+    keys.write_text(json.dumps({"keys": [jwk]}), encoding="utf-8")
+    a = await cluster.node("a", a2a_card_keys_file=keys)
+    gid = a.daemon.create_group("Ops", "Cards")
+    await a.idle()
+    b = await cluster.node("b")
+    await cluster.invite(a, b, gid)
+    checked: list[object] = []
+
+    def counted(*args: object) -> str:
+        checked.append(args)
+        return "verified"
+
+    monkeypatch.setattr(cards, "signature_status", counted)
+    # Good signatures under the pinned kid, one more than a card may carry:
+    # the content check drops it before any is verified.
+    card = signed_card(private, "k1")
+    card["signatures"] = card["signatures"] * (MAX_SIGNATURES + 1)
+    sent = raw_send(b, gid, card, "a2a.agent_card")
+    assert await settled(a, b, sent) == "dropped"
+    (row,) = [r for r in a.daemon.store.audit(gid) if r["msg_id"] == sent]
+    assert row["reason"] == "malformed"
+    assert checked == []
 
 
 async def test_withdrawing_a_decided_or_unknown_send_does_nothing(group: GroupFixture) -> None:
