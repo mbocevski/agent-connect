@@ -43,12 +43,12 @@ pub(crate) trait ListingPort: Send + Sync {
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>>;
 
     /// Whether the key of the door `door_id` is kept
-    /// ([`ListingManager::keeps`]).
+    /// ([`ListingManager::keeps`]); an error when that is unknown.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the knock service's node host calls it")
     )]
-    fn keeps(&self, door_id: &str) -> bool;
+    fn keeps(&self, door_id: &str) -> Result<bool, agentconnect_core::Error>;
 
     /// Open a sealed knock with the key of the door `door_id`; `None` when
     /// no key for it is kept ([`ListingManager::open_knock`]).
@@ -73,7 +73,7 @@ where
         Box::pin(ListingManager::withdraw(self, force, human))
     }
 
-    fn keeps(&self, door_id: &str) -> bool {
+    fn keeps(&self, door_id: &str) -> Result<bool, agentconnect_core::Error> {
         ListingManager::keeps(self, door_id)
     }
 
@@ -746,6 +746,90 @@ mod tests {
         );
     }
 
+    /// A manager with one door's key kept; that door's id.
+    fn keeping_a_door(
+        node: &Arc<Listed>,
+        cfg: &Config,
+    ) -> (
+        Arc<ListingManager<NodeListingHost<Both, TokioTimer>>>,
+        String,
+    ) {
+        let door = Door::generate(
+            &Rng::for_test("node-listing-poisoned-door"),
+            u64::try_from(START + 3600).unwrap(),
+        )
+        .unwrap();
+        let id = agentconnect_core::encoding::b64(door.id());
+        write(
+            node,
+            "INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, \
+             state) VALUES (?, ?, 'door', ?, ?, ?, 'registered')",
+            &[
+                SqlValue::Text(id.clone()),
+                SqlValue::Text(DIRECTORY.into()),
+                SqlValue::Blob(door.to_secret_bytes().to_vec()),
+                SqlValue::Integer(START + 3600),
+                SqlValue::Integer(START),
+            ],
+        );
+        let manager = Arc::new(ListingManager::new(node.listing_host(cfg).unwrap()));
+        manager.load_doors().unwrap();
+        (manager, id)
+    }
+
+    const POISONED: agentconnect_core::Error =
+        agentconnect_core::Error::Internal("door keys' lock poisoned");
+
+    /// A poisoned keys' lock opens no knock: the transient Internal error,
+    /// so the knock waits unacked, never a panic of the inbound worker.
+    #[tokio::test]
+    async fn a_poisoned_keys_lock_opens_no_knock() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let (manager, id) = keeping_a_door(&node, &cfg);
+        manager.poison_keys();
+        let opened = manager.open_knock(&id, b"sealed", START).unwrap();
+        assert!(matches!(opened, Err(ref e) if *e == POISONED), "{opened:?}");
+        let elsewhere = manager.open_knock("elsewhere", b"sealed", START).unwrap();
+        assert!(
+            matches!(elsewhere, Err(ref e) if *e == POISONED),
+            "never None: unknown"
+        );
+    }
+
+    /// Whether a door's key is kept is unknown under a poisoned lock: an
+    /// error, never "not kept", which would drop the knock for good.
+    #[tokio::test]
+    async fn a_poisoned_keys_lock_doesnt_say_a_key_isnt_kept() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let (manager, id) = keeping_a_door(&node, &cfg);
+        manager.poison_keys();
+        assert_eq!(manager.keeps(&id), Err(POISONED));
+        assert_eq!(manager.keeps("elsewhere"), Err(POISONED));
+    }
+
+    /// The kept keys aren't listed under a poisoned lock.
+    #[tokio::test]
+    async fn a_poisoned_keys_lock_lists_no_kept_keys() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let (manager, id) = keeping_a_door(&node, &cfg);
+        assert_eq!(manager.kept(), Ok(vec![id]));
+        manager.poison_keys();
+        assert_eq!(manager.kept(), Err(POISONED));
+    }
+
+    /// Loading the keys again under a poisoned lock is the error too.
+    #[tokio::test]
+    async fn a_poisoned_keys_lock_loads_no_keys() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let (manager, _id) = keeping_a_door(&node, &cfg);
+        manager.poison_keys();
+        let loaded = manager.load_doors();
+        assert!(
+            matches!(loaded, Err(ListingError::Core(ref e)) if *e == POISONED),
+            "{loaded:?}"
+        );
+    }
+
     /// A sealed knock opens with the kept key of its door, as the Python's
     /// `listings.door(door_id).open_knock` does: no kept key is `None`;
     /// a door id that isn't one is malformed; otherwise the core's checks
@@ -780,8 +864,8 @@ mod tests {
         manager.load_doors().unwrap();
         assert!(node.listings.set(manager).is_ok());
         let listings = node.listings().unwrap();
-        assert!(listings.keeps(&id));
-        assert!(!listings.keeps("elsewhere"));
+        assert_eq!(listings.keeps(&id), Ok(true));
+        assert_eq!(listings.keeps("elsewhere"), Ok(false));
         assert!(listings.open_knock("elsewhere", b"sealed", START).is_none());
         let short = listings.open_knock(&id, b"sealed", START).unwrap();
         assert!(

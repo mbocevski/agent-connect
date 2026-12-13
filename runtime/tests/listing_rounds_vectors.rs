@@ -567,7 +567,11 @@ async fn replay(v: &Value) {
             .map(|e| e[2].clone())
             .collect();
         assert_eq!(json!(queued), json!(ids), "{name}: queued");
-        assert_eq!(json!(manager.kept()), case["kept"], "{name}: keys kept");
+        assert_eq!(
+            json!(manager.kept().unwrap()),
+            case["kept"],
+            "{name}: keys kept"
+        );
         let retries: Map<String, Value> = manager
             .close_retries()
             .into_iter()
