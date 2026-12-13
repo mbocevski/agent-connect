@@ -349,22 +349,9 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
         let link = Arc::clone(self.node.link());
-        Box::pin(async move {
-            match link.request(&Value::from(&frame), msg_id, || {}).await {
-                Ok(_) => Ok(Ok(())),
-                Err(RelayError::Refused {
-                    code,
-                    current_epoch,
-                    ..
-                }) => Ok(Err(Refusal {
-                    code,
-                    current_epoch,
-                })),
-                Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
-                // Another request with this id is waiting: not now.
-                Err(_) => Err(Stop::Transient),
-            }
-        })
+        Box::pin(
+            async move { relay_answer(link.request(&Value::from(&frame), msg_id, || {}).await) },
+        )
     }
     /// Showing a group to the agent (`release_agent_events`) isn't ported:
     /// the row waits for it.
@@ -387,6 +374,26 @@ fn rule_knock<H: KnockOwnerHost + ?Sized>(
     host.store().transaction(|tx| {
         Ok(crate::store::knocks::get(tx, request_id)?.is_some_and(|r| r.rule.is_some()))
     })
+}
+
+/// The relay's answer to a request, as the Add's hook reads it: taken,
+/// refused (its code and the group's epoch, for the hook to decide), the
+/// link down (the row waits for it), or another request on the id still
+/// waiting (not now).
+fn relay_answer(answer: Result<Value, RelayError>) -> Result<Result<(), Refusal>, Stop> {
+    match answer {
+        Ok(_) => Ok(Ok(())),
+        Err(RelayError::Refused {
+            code,
+            current_epoch,
+            ..
+        }) => Ok(Err(Refusal {
+            code,
+            current_epoch,
+        })),
+        Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
+        Err(RelayError::Pending(_)) => Err(Stop::Transient),
+    }
 }
 
 /// Python's `str()` of an intent's request id.
@@ -1187,5 +1194,36 @@ mod tests {
         );
         execute(&node, "UPDATE knock_requests SET knock = 'not bytes'", &[]);
         assert_eq!(build_add(&node, &gid, &intent()), Err(NotBuilt::Other));
+    }
+
+    /// The relay's answer, as the Add's hook reads it: taken; refused,
+    /// with its code and the group's epoch now; the link down, so the row
+    /// waits for it; another request on the id still waiting, so not now.
+    #[test]
+    fn the_relays_answer_to_an_add_is_read_as_the_hook_needs() {
+        assert_eq!(
+            relay_answer(Ok(serde_json::json!({"t": "accepted"}))),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            relay_answer(Err(RelayError::Refused {
+                code: "epoch_conflict".into(),
+                detail: "x".into(),
+                current_epoch: Some(4),
+                retry_after: None,
+            })),
+            Ok(Err(Refusal {
+                code: "epoch_conflict".into(),
+                current_epoch: Some(4),
+            }))
+        );
+        assert_eq!(
+            relay_answer(Err(RelayError::NotConnected("down".into()))),
+            Err(Stop::NotConnected)
+        );
+        assert_eq!(
+            relay_answer(Err(RelayError::Pending("m-1".into()))),
+            Err(Stop::Transient)
+        );
     }
 }
