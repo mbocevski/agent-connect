@@ -43,6 +43,11 @@ checked against them.
   ``release``, ``_propose_again``, ``_alone_now``) over a recording
   stand-in engine (``runtime/tests/group_members_vectors.rs``).
 
+* ``testdata/runtime-group-leaves.json``: another member's leave proposal
+  and the commit of pending leaves (``GroupService.on_leave_proposed``,
+  ``check_leaves``) over a recording stand-in engine
+  (``runtime/tests/group_members_vectors.rs``).
+
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
 can't drift from the Python.
 
@@ -75,6 +80,7 @@ INVITE_OPS_OUT = ROOT / "testdata" / "runtime-group-invites.json"
 EVENTS_OUT = ROOT / "testdata" / "runtime-group-events.json"
 MEMBERS_OUT = ROOT / "testdata" / "runtime-group-members.json"
 FOLLOWUP_OUT = ROOT / "testdata" / "runtime-group-followup.json"
+LEAVES_OUT = ROOT / "testdata" / "runtime-group-leaves.json"
 INVITE_API_OUT = ROOT / "testdata" / "runtime-group-invite-api.json"
 SEED = 2026_12_05
 START = 1_735_689_600  # 2025-01-01T00:00:00Z, the fake clocks' start
@@ -2285,6 +2291,218 @@ def followup_vectors() -> dict[str, Any]:
     return {"cases": [{"case": case, **_followup_run(case)} for case in cases]}
 
 
+def _leave_seen(rng: random.Random, epoch: int) -> str:
+    """A ``leave_seen`` record: none, this epoch's or an earlier one's,
+    tried or not, and the shapes a corrupt one could have."""
+    at = START - rng.choice([0, 30, 60, 90, 200])
+    tried = START - rng.choice([0, 30, 59, 61, 120])
+    return rng.choice(
+        [
+            "",
+            "",
+            json.dumps({"epoch": epoch, "at": at}),
+            json.dumps({"epoch": epoch, "at": at}),
+            json.dumps({"epoch": epoch, "at": at, "tried": tried}),
+            json.dumps({"epoch": epoch, "at": at, "tried": tried}),
+            json.dumps({"epoch": epoch - 1, "at": at, "tried": tried}),
+            json.dumps({"epoch": float(epoch), "at": str(at), "x": 1}),
+            json.dumps({"epoch": epoch, "at": at + 0.5, "tried": float(tried)}),
+            json.dumps({"epoch": epoch, "at": at, "tried": True}),
+            "[1]",
+            "null",
+        ]
+    )
+
+
+def _leaves_case(rng: random.Random) -> dict[str, Any]:
+    case = _members_case(rng)
+    epoch = case["epoch"]
+    indices = sorted({int(m["leaf_index"]) for m in case["leaves"]})
+    pending = rng.sample(indices, rng.randint(0, min(2, len(indices))))
+    if rng.random() < 0.1:
+        pending.append(9)
+    member = _instance(rng, rng.choice([ME, *MEMBERS])) | {
+        "mailbox_id": rng.choice([MAILBOX, "m2", "m3"])
+    }
+    outbox = list(case["outbox"])
+    if rng.random() < 0.25:
+        outbox.append(
+            {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "proposals"}}}
+        )
+    if rng.random() < 0.1:
+        outbox.append({"kind": "commit", "group_id": "g2", "payload": {"intent": None}})
+    return case | {
+        "op": rng.choice(["check_leaves"] * 3 + ["leave_proposed"] * 2),
+        "now": START + rng.choice([0, 0, 30, 60, 61, 120]),
+        "member": member,
+        "pending_leaves": pending,
+        "outbox": outbox,
+        "proposal": False,
+        "kv": case["kv"]
+        | {
+            f"leave_seen/{GROUP}": _leave_seen(rng, epoch),
+            f"leave_blocked/{GROUP}": rng.choice(["", "", "blocked", "timeout"]),
+            f"leaving_since/{GROUP}": "7",
+        },
+    }
+
+
+def _scripted_leaves(base: dict[str, Any]) -> list[dict[str, Any]]:
+    """Paths the random cases rarely reach: the lowest staying instance
+    committing at once, the second one waiting out its grace and then
+    committing, a commit tried already, and the owner's kept instance,
+    whose own leave was dropped, committing and blocked."""
+    leaves = [
+        {
+            "identity": "ac:v0:alice",
+            "instance_id_hex": "01" * 8,
+            "mailbox_id": "m2",
+            "leaf_index": 0,
+        },
+        {"identity": ME, "instance_id_hex": "00" * 8, "mailbox_id": MAILBOX, "leaf_index": 1},
+        {"identity": "ac:v0:bob", "instance_id_hex": "02" * 8, "mailbox_id": "m3", "leaf_index": 2},
+    ]
+    common = base | {
+        "op": "check_leaves",
+        "stored_epoch": 3,
+        "epoch": 3,
+        "out_of_sync": False,
+        "policy": json.dumps({"owner": "ac:v0:alice", "admins": []}),
+        "leaves": leaves,
+        "outbox": [],
+        "now": START,
+    }
+    kv = {f"leaving/{GROUP}": "", f"leave_blocked/{GROUP}": "", f"leaving_since/{GROUP}": "7"}
+    seen = {"epoch": 3, "at": START - 60}
+    owner_kv = kv | {f"leaving/{GROUP}": "1", f"leave_seen/{GROUP}": json.dumps(seen)}
+    owner_kept = common | {
+        "op": "leave_proposed",
+        "policy": json.dumps({"owner": ME, "admins": []}),
+        "leaves": [
+            *leaves,
+            {**leaves[1], "instance_id_hex": "03" * 8, "mailbox_id": "m4", "leaf_index": 3},
+        ],
+        "pending_leaves": [2, 3],
+        "member": {"identity": ME, "instance_id_hex": "03" * 8, "mailbox_id": "m4"},
+        "kv": owner_kv,
+    }
+    twin = {**leaves[0], "mailbox_id": "m5", "leaf_index": 1}
+    bad_intent = {"kind": "commit", "group_id": GROUP, "payload": {"intent": "x"}}
+    proposals = {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "proposals"}}}
+    no_at = json.dumps({"epoch": 3, "tried": START})
+    due = common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen)}}
+    return [
+        # A leaf index the core repeats: this instance's turn is its first.
+        common
+        | {
+            "leaves": [twin, *leaves],
+            "pending_leaves": [2],
+            "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen | {"at": START - 70})},
+        },
+        # An old try doesn't bring this instance's turn forward.
+        common
+        | {
+            "pending_leaves": [2],
+            "kv": kv
+            | {
+                f"leave_seen/{GROUP}": json.dumps(
+                    {"epoch": 3, "at": START - 30, "tried": START - 200}
+                )
+            },
+        },
+        due | {"outbox": [{"kind": "commit", "group_id": GROUP, "payload": {"intent": ""}}]},
+        due | {"leaves": [*leaves, {"identity": "ac:v0:carol", "mailbox_id": "m6"}]},
+        due | {"outbox": [bad_intent]},
+        due | {"outbox": [proposals, bad_intent]},
+        due | {"outbox": [{**bad_intent, "group_id": "g2"}]},
+        common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": no_at}},
+        common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": "{"}},
+        common
+        | {
+            "pending_leaves": [2],
+            "kv": kv | {f"leave_seen/{GROUP}": json.dumps({"epoch": 3, "at": "x"})},
+        },
+        common
+        | {
+            "op": "leave_proposed",
+            "pending_leaves": [],
+            "member": {"identity": ME, "instance_id_hex": "03" * 8},
+        },
+        common
+        | {
+            "op": "leave_proposed",
+            "pending_leaves": [],
+            "member": {"mailbox_id": "m4", "instance_id_hex": "03" * 8},
+        },
+        common | {"pending_leaves": [0], "kv": kv | {f"leave_seen/{GROUP}": ""}},
+        common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": ""}},
+        common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen)}},
+        common
+        | {
+            "pending_leaves": [2],
+            "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen | {"tried": START - 10})},
+        },
+        common | {"pending_leaves": [], "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen)}},
+        common
+        | {"pending_leaves": [0], "kv": kv | {f"leaving/{GROUP}": "1", f"leave_seen/{GROUP}": ""}},
+        owner_kept,
+        owner_kept | {"kv": owner_kv | {f"leave_blocked/{GROUP}": "blocked"}},
+    ]
+
+
+def _leaves_run(case: dict[str, Any]) -> dict[str, Any]:
+    import asyncio  # noqa: PLC0415
+
+    from agentconnect.runtime.groups import GroupService  # noqa: PLC0415
+
+    rec = _Calls()
+    service = _member_service(case, rec)
+    e = service._engine
+    now = case["now"]
+
+    async def emit(group_id: str, kind: str, *, cause: str | None = None, **data: Any) -> None:
+        rec.call(f"emit:{group_id}:{kind}:{cause}:{json.dumps(data)}")
+
+    async def heard(group: Any, mailbox: str, epoch: int) -> None:
+        rec.call(f"heard:{group.group_id}:{mailbox}:{epoch}")
+
+    e.emit = emit
+    e.now = lambda: now
+    e.forks = types.SimpleNamespace(heard=heard)
+    e.client.pending_leaves = lambda gid: (
+        rec.call(f"pending_leaves:{_b64(gid)}"),
+        [{"leaf_index": n} for n in case["pending_leaves"]],
+    )[1]
+    service._now = lambda: now
+    for name in (
+        "on_leave_proposed",
+        "check_leaves",
+        "_proposals_queued",
+        "owner_must_transfer",
+        "_blocked",
+    ):
+        setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    out: Any = None
+    try:
+        if case["op"] == "check_leaves":
+            out = service.check_leaves(GROUP)
+        else:
+            asyncio.run(service.on_leave_proposed(GROUP, dict(case["member"])))
+    except (AttributeError, KeyError, TypeError, ValueError) as err:
+        # A record or a member that can't be read fails the message.
+        out = {"error": type(err).__name__}
+    return {"calls": rec.calls, "ended": json.dumps(out)}
+
+
+def leaves_vectors() -> dict[str, Any]:
+    """Another member's leave proposal and the commit of pending leaves, for
+    ``testdata/runtime-group-leaves.json``."""
+    rng = random.Random(SEED + 11)  # noqa: S311 - test vectors, not secrets
+    cases = [_leaves_case(rng) for _ in range(120)]
+    cases += _scripted_leaves(_leaves_case(rng))
+    return {"cases": [{"case": case, **_leaves_run(case)} for case in cases]}
+
+
 def _scripted_followups(base: dict[str, Any]) -> list[dict[str, Any]]:
     """Paths the random cases rarely reach: a knock's group left alone by
     the commit that ended its connection, kept by a waiting approval, and a
@@ -2455,6 +2673,7 @@ def outputs() -> dict[Path, str]:
         EVENTS_OUT: render(events_vectors()),
         MEMBERS_OUT: render(members_vectors()),
         FOLLOWUP_OUT: render(followup_vectors()),
+        LEAVES_OUT: render(leaves_vectors()),
         INVITE_API_OUT: render(invite_api_vectors()),
     }
 
