@@ -989,15 +989,26 @@ class KnockService:
     def add_failed(self, request_id: str, code: str) -> None:
         """The approved knock can't be completed: the approval fails, its
         secret goes, and the group is ended (or, if the knocker was added,
-        it is removed again). The human hears of it; the knocker doesn't."""
+        it is removed again). A group that holds any other instance (another
+        identity a human invited, or a replica of this one) isn't this
+        instance's alone: it is kept. The human hears of it; the knocker
+        doesn't."""
         engine, store = self._engine, self._store
         req = store.knock_request(request_id)
         if req is None:
             return
         group_id = req["group_id"]
         group = None if group_id is None else store.group(str(group_id))
-        added = group is not None and any(
-            m.identity == req["identity"] for m in store.members(group.group_id)
+        members = [] if group is None else store.members(group.group_id)
+        added = any(m.identity == req["identity"] for m in members)
+        mine = engine.instance.instance_id_hex
+        # Another identity, or another instance of this one: not this
+        # instance's alone to delete.
+        shared = any(m.identity != engine.me for m in members) or any(
+            str(i.get("instance_id")) != mine
+            for m in members
+            if m.identity == engine.me
+            for i in m.instances
         )
         events, end = [], False
         with store.tx():
@@ -1015,7 +1026,7 @@ class KnockService:
                         group.group_id,
                         {"intent": {"type": "remove", "identity": str(req["identity"])}},
                     )
-                else:
+                elif not shared:
                     # Nobody else was ever in it: it goes, here and in the core.
                     # Any invite it had is closed like a leaver's: revoked at
                     # the relay, its secret forgotten, its row gone after.

@@ -1313,6 +1313,43 @@ async def test_a_knocker_added_already_is_removed_when_the_approval_fails(world:
     assert [r.payload["intent"]["identity"] for r in remove] == [request["identity"]]
 
 
+async def failed_with(
+    world: World, others: Callable[[str, str], dict[str, Any]]
+) -> tuple[Node, str]:
+    """An approved knock's group holding this instance and `others(me,
+    this instance's id)`, its approval then failed: the owner, and the
+    group's id."""
+    owner = world.node("owner")
+    request, _ = await held(world, owner)
+    gid = owner.engine.approve(request["request_id"])["group_id"]
+    me, mine = owner.engine.me, owner.engine.instance.instance_id_hex
+    members = {me: ("owner", [{"instance_id": mine}])} | others(me, mine)
+    owner.engine.store.set_members(gid, members)
+    owner.knocks.add_failed(request["request_id"], "too_late")
+    return owner, str(gid)
+
+
+async def test_a_failed_approval_keeps_a_group_another_identity_is_in(world: World) -> None:
+    """Another identity in the knock's group (a human invited it before the
+    Add): the group isn't this instance's alone, so a failed approval
+    keeps it. The failure is still told."""
+    invited = {"ac:v0:invited": ("member", [{"instance_id": "00000000000000bb"}])}
+    owner, gid = await failed_with(world, lambda me, mine: invited)
+    assert owner.engine.store.group(gid) is not None
+    (failed,) = owner.events("knock_approval_failed")
+    assert failed["code"] == "too_late"
+
+
+async def test_a_failed_approval_keeps_a_group_a_replica_is_in(world: World) -> None:
+    """Another instance of this identity in the knock's group (a replica
+    provisioned before the Add): kept too."""
+    replica = {"instance_id": "00000000000000cc"}
+    owner, gid = await failed_with(
+        world, lambda me, mine: {me: ("owner", [{"instance_id": mine}, replica])}
+    )
+    assert owner.engine.store.group(gid) is not None
+
+
 async def test_an_add_is_built_only_for_its_own_waiting_group(world: World) -> None:
     owner = world.node("owner")
     request, _ = await held(world, owner)

@@ -269,6 +269,9 @@ impl KnockOwnerHost for Host {
     fn me(&self) -> String {
         self.me.clone()
     }
+    fn instance_id_hex(&self) -> String {
+        unreachable!("no approval fails here")
+    }
     fn limits(&self) -> OwnerLimits {
         self.limits
     }

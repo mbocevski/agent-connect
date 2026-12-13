@@ -173,6 +173,10 @@ impl Recording for Engine {
 /// The data-directory fixture's group.
 const FIXTURE_GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 
+/// A knock's row as the vectors keep it: whether its secret is kept, not
+/// its bytes.
+const KNOCK_ROWS: &str = "SELECT request_id, knock_id, door_id, directory, name, identity, mailbox_id, kp_ref, display_name, note, ts, lapses_at, received_at, status, group_id, purpose, decided_at, rule, anchor, rule_hash, owner_domain, owner_check, intro_id, knock IS NOT NULL FROM knock_requests ORDER BY request_id";
+
 type Log = Arc<Mutex<Vec<Value>>>;
 
 /// The runtime around the owner's approvals: the step's script, and every
@@ -242,6 +246,9 @@ impl KnockOwnerHost for Host {
     }
     fn me(&self) -> String {
         self.me.clone()
+    }
+    fn instance_id_hex(&self) -> String {
+        self.config["instance_id_hex"].as_str().unwrap().to_owned()
     }
     fn limits(&self) -> OwnerLimits {
         OwnerLimits {
@@ -469,7 +476,8 @@ fn rows(tx: &dyn Tx, sql: &str) -> Value {
 
 fn tables(tx: &dyn Tx) -> Value {
     json!({
-        "knock_requests": rows(tx, "SELECT * FROM knock_requests ORDER BY request_id"),
+        // The knock's secret kept, or not; never its bytes.
+        "knock_requests": rows(tx, KNOCK_ROWS),
         // The fixture's own group and the two rows it queued aside.
         "groups": rows(
             tx,
@@ -560,7 +568,11 @@ fn host(store: Store<SqlCipherStorage>, setup: &Value) -> Host {
         store,
         now: AtomicI64::new(setup["now"].as_i64().unwrap()),
         me: setup["ids"]["me"].as_str().unwrap().to_owned(),
-        config: setup["config"].clone(),
+        config: {
+            let mut config = setup["config"].clone();
+            config["instance_id_hex"] = setup["instance_id_hex"].clone();
+            config
+        },
         step: Mutex::new(Value::Null),
         log: Arc::new(Mutex::new(Vec::new())),
         made: AtomicU8::new(0),
@@ -669,6 +681,7 @@ fn the_owner_approves_knocks_as_the_python_does() {
     setup(&store, &v["setup"]);
     let owner = OwnerKnocks::new(host(store, &v["setup"])).unwrap();
     let steps = field(&text, "steps");
+    let mut expected = serde_json::Map::new();
     for (i, step) in v["steps"].as_array().unwrap().iter().enumerate() {
         let want_step = item(steps, i);
         let host = owner.host();
@@ -741,8 +754,13 @@ fn the_owner_approves_knocks_as_the_python_does() {
                 assert_eq!(event_id, &id, "step {i}: the event's id is its cause's");
             }
         }
+        // A step records only the tables it changed: the rest are as the
+        // step before left them, and every one is compared.
+        for (k, v) in step["tables"].as_object().unwrap() {
+            expected.insert(k.clone(), v.clone());
+        }
         let got = host.store.transaction(|tx| Ok(tables(tx))).unwrap();
-        assert_eq!(got, step["tables"], "step {i}: the tables");
+        assert_eq!(got, Value::Object(expected.clone()), "step {i}: the tables");
     }
 }
 

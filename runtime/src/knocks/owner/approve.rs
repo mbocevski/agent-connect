@@ -92,6 +92,15 @@ fn known(tx: &dyn Tx, identity: &str) -> Result<Json, StorageError> {
     ]))
 }
 
+/// Python's `str()` of a member instance's `instance_id`.
+fn instance_id(instance: &Value) -> String {
+    match instance.get("instance_id") {
+        None | Some(Value::Null) => "None".into(),
+        Some(Value::String(id)) => id.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
 /// A knock's audit row: metadata only (`_audit`).
 fn audit<H: KnockOwnerHost + ?Sized>(
     host: &H,
@@ -137,7 +146,9 @@ fn close_invites<H: KnockOwnerHost + ?Sized>(
 
 /// The approved knock can't be completed (`add_failed`): the approval
 /// fails, its secret goes, and its group is ended (or, if the knocker was
-/// added, it is removed again). The human hears of it; the knocker
+/// added, it is removed again). A group that holds any other instance
+/// (another identity a human invited, or a replica of this one) isn't this
+/// instance's alone: it is kept. The human hears of it; the knocker
 /// doesn't. Nothing for a request that is gone or already decided.
 ///
 /// It runs in the caller's transaction, all of it or none: a rule change's
@@ -170,12 +181,20 @@ fn fail<H: KnockOwnerHost + ?Sized>(
         None => None,
         Some(group_id) => groups::get(tx, group_id)?,
     };
-    let added = match &group {
-        None => false,
-        Some(g) => members::of(tx, &g.group_id)?
-            .iter()
-            .any(|m| m.identity == req.identity),
+    let members = match &group {
+        None => Vec::new(),
+        Some(g) => members::of(tx, &g.group_id)?,
     };
+    let added = members.iter().any(|m| m.identity == req.identity);
+    // Another identity, or another instance of this one: not this
+    // instance's alone to delete.
+    let (me, mine) = (host.me(), host.instance_id_hex());
+    let shared = members.iter().any(|m| m.identity != me)
+        || members
+            .iter()
+            .filter(|m| m.identity == me)
+            .flat_map(|m| m.instances.iter())
+            .any(|i| instance_id(i) != mine);
     let now = host.now();
     let decision = Decision {
         expect: &["pending", "auto", "approving"],
@@ -202,7 +221,7 @@ fn fail<H: KnockOwnerHost + ?Sized>(
                 )]);
                 outbox::enqueue(tx, "commit", Some(&g.group_id), &payload, now)?;
                 host.wake_outbox();
-            } else {
+            } else if !shared {
                 // Nobody else was ever in it: it goes, here and in the
                 // core. Any invite it had is closed like a leaver's.
                 membership::delete(tx, &g.group_id)?;

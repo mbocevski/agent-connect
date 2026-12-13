@@ -243,6 +243,11 @@ impl KnockOwnerHost for Host {
     fn me(&self) -> String {
         self.me.clone()
     }
+    /// The approval world's instance (`APPROVE_INSTANCE` in the generator),
+    /// which the Add's world inherits.
+    fn instance_id_hex(&self) -> String {
+        "00000000000000aa".into()
+    }
     fn limits(&self) -> OwnerLimits {
         OwnerLimits {
             failures_per_hour: 2,
@@ -496,7 +501,14 @@ fn rows(tx: &dyn Tx, sql: &str) -> Value {
 
 fn tables(tx: &dyn Tx) -> Value {
     json!({
-        "knock_requests": rows(tx, "SELECT * FROM knock_requests ORDER BY request_id"),
+        // The knock's secret kept, or not; never its bytes.
+        "knock_requests": rows(
+            tx,
+            "SELECT request_id, knock_id, door_id, directory, name, identity, mailbox_id, kp_ref, \
+             display_name, note, ts, lapses_at, received_at, status, group_id, purpose, decided_at, \
+             rule, anchor, rule_hash, owner_domain, owner_check, intro_id, knock IS NOT NULL \
+             FROM knock_requests ORDER BY request_id",
+        ),
         // The fixture's own group and the two rows it queued aside.
         "groups": rows(
             tx,
