@@ -12,6 +12,9 @@ from __future__ import annotations
 import gc
 import json
 import random
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -125,3 +128,72 @@ def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
             environ={},
             volatile_keys={},
         )
+
+
+def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path) -> None:
+    """A config error quotes the value it refused; a URL's password and
+    query (a token, say) don't cross to Python, its host does."""
+    secret, token = "pw-" + "x" * 8, "tok-" + "y" * 8
+    url = f"wss://agent:{secret}@relay.example.org/v0?token={token} "
+    tables = {"relay": {"url": url, "host": "relay.example.org"}}
+    with pytest.raises(ValueError, match=r"relay\.example\.org") as refused:
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    text = str(refused.value)
+    assert secret not in text, text
+    assert token not in text, text
+    assert "[redacted]@" in text, text
+
+
+def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
+    """Another Python thread runs while a node is dropped: the drop waits for
+    the node's stop with the GIL released. The switch interval is set past
+    the test's length, so that thread runs only when this one lets go."""
+    node = _open(tmp_path / "data")
+    node.start(rules_active=False, serves_restricted=False)
+    count, done = [0], threading.Event()
+
+    def spin() -> None:
+        while not done.is_set():
+            count[0] += 1
+            time.sleep(0)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(60.0)
+    worker = threading.Thread(target=spin)
+    try:
+        worker.start()
+        time.sleep(0.05)  # it starts while this thread sleeps
+        before = count[0]
+        del node
+        gc.collect()
+        during = count[0] - before
+    finally:
+        done.set()
+        sys.setswitchinterval(interval)
+        worker.join()
+    assert during > 0, "the other thread never ran while the node was dropped"
+
+
+async def test_a_start_that_fails_part_way_is_never_run_again(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A start whose listings fail (their doors can't be read) may have
+    spawned the node's workers; a second start is refused rather than
+    spawning them again, and the node still stops."""
+    data, key = tmp_path / "data", rng.randbytes(32)
+    node = _open(data, {"db_key": key})
+    db = ac.Database(str(data / "daemon.sqlite3"), key)
+    db.execute_script("DROP TABLE doors;")
+    db.close()
+    with pytest.raises(RuntimeError, match="listings didn't start"):
+        node.start(rules_active=False, serves_restricted=False)
+    with pytest.raises(RuntimeError, match="starts once"):
+        node.start(rules_active=False, serves_restricted=False)
+    await node.stop()
+    assert not node.is_open

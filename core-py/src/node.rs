@@ -68,6 +68,42 @@ fn open_error(e: &NodeError) -> PyErr {
     }
 }
 
+/// `text` with each URL's credentials and query left out: a config error
+/// quotes the value it refused, and a relay or webhook URL may carry a
+/// password (`user:pass@`) or a token in its query. The scheme, host, port
+/// and path stay, so the error still says which URL it was.
+fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        out.push_str(before);
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(after.len());
+        let (url, tail) = after.split_at(end);
+        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let (authority, path) = url.split_at(authority_end);
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("[redacted]@");
+                out.push_str(&authority[at + 1..]);
+            }
+            None => out.push_str(authority),
+        }
+        match path.find(['?', '#']) {
+            Some(q) => {
+                out.push_str(&path[..q]);
+                out.push_str("?[redacted]");
+            }
+            None => out.push_str(path),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Who holds the lock, as its note names it.
 fn holder(name: &str) -> PyResult<Holder> {
     match name {
@@ -138,7 +174,7 @@ impl Node {
         let tables: serde_json::Map<String, serde_json::Value> = serde_json::from_str(tables_json)
             .map_err(|_| PyValueError::new_err("tables_json is a JSON object"))?;
         let config = Config::from_tables(&tables, root_owned, &config_path, &environ)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| PyValueError::new_err(redact_urls(&e.to_string())))?;
         let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
         let options = Options {
             testing: None,
