@@ -203,6 +203,39 @@ fn core_failure(e: agentconnect_core::Error) -> StorageError {
     StorageError::Backend(format!("policy: {}", e.kind().as_str()))
 }
 
+/// Why the succession's part of a commit's follow-up stopped.
+#[derive(Debug)]
+pub(super) enum Stop {
+    /// It reached a port the node doesn't hold yet.
+    Seam(&'static str),
+    /// The store failed.
+    Store(StorageError),
+}
+
+/// A merged commit's follow-up (`Succession.after_commit`), over the
+/// commit's transaction: a succession is told to the human with the voters
+/// it carried, and kept votes that no longer pass go. A seam it hit stops
+/// it whatever it answered.
+pub(super) fn after_commit_on<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    summary: &Json,
+) -> Result<(), Stop> {
+    let host = SuccessionNode::new(t);
+    let done = crate::succession::after_commit(&host, group_id, &serde_json::Value::from(summary));
+    stopped(done, host.seam())
+}
+
+/// What the succession answered, unless a seam was hit: then that port,
+/// whatever the answer.
+fn stopped(done: Result<(), StorageError>, seam: Option<&'static str>) -> Result<(), Stop> {
+    match (done, seam) {
+        (_, Some(port)) => Err(Stop::Seam(port)),
+        (Ok(()), None) => Ok(()),
+        (Err(e), None) => Err(Stop::Store(e)),
+    }
+}
+
 /// A received `control.succession_vote` (`Succession.on_message`), over the
 /// message's transaction: its sender as MLS authenticated it. A seam the
 /// succession hit rolls the message back whatever it answered.
@@ -591,6 +624,106 @@ mod tests {
             query(&node, "SELECT state FROM inbox WHERE msg_id = 'v-again'"),
             [vec![SqlValue::Text("done".into())]]
         );
+    }
+
+    /// A merged commit's summary: no policy change unless `policy` says.
+    fn summary(policy: Option<(&str, &str)>, committer: &str) -> Json {
+        let mut s = json!({"epoch": 5, "committer": {"identity": committer},
+            "policy_changed": policy.is_some()});
+        if let Some((previous, now)) = policy {
+            s["previous_policy"] = json!(previous);
+            s["policy"] = json!(now);
+        }
+        Json::from(&s)
+    }
+
+    /// After a commit, a kept vote that no longer passes goes
+    /// (`Succession.after_commit`): its voter stopped being an admin.
+    #[tokio::test]
+    async fn a_commit_lets_the_kept_votes_that_no_longer_pass_go() {
+        let (_dir, node, group) = node();
+        let voter = Identity::generate(&Rng::for_test("node-succession-after")).unwrap();
+        let policy = with_admin(&node, &group, &voter.id());
+        let gid: [u8; 16] = b64_decode(&group, "group_id").unwrap().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote = SuccessionVote::sign(&voter, &policy, &gid, &voter.id(), now, 3600).unwrap();
+        let vote: Value = serde_json::from_slice(&vote.to_json()).unwrap();
+        receive(&node, &group, "v-1", &voter.id(), &json!({"vote": vote})).await;
+        let kept = || count(&node, "SELECT COUNT(*) FROM succession_votes");
+        assert_eq!(kept(), SqlValue::Integer(1));
+        // Still an admin: the vote stays.
+        node.transact(None, |t| {
+            after_commit_on(t, &group, &summary(None, PEER)).unwrap();
+            Ok::<(), Failure>(())
+        })
+        .unwrap();
+        assert_eq!(kept(), SqlValue::Integer(1));
+        let other = Identity::generate(&Rng::for_test("node-succession-other")).unwrap();
+        with_admin(&node, &group, &other.id());
+        node.transact(None, |t| {
+            after_commit_on(t, &group, &summary(None, PEER)).unwrap();
+            Ok::<(), Failure>(())
+        })
+        .unwrap();
+        assert_eq!(kept(), SqlValue::Integer(0));
+    }
+
+    /// A commit that replaced the owner by succession (the round raised,
+    /// the owner changed, by another than the old owner) is told to the
+    /// human, with the voters it carried, in the commit's transaction.
+    #[tokio::test]
+    async fn a_succession_commit_is_told_to_the_human() {
+        let (_dir, node, group) = node();
+        let previous = r#"{"owner": "ac:v0:old"}"#;
+        let now = r#"{"owner": "ac:v0:new", "succession_round": 1}"#;
+        node.transact(None, |t| {
+            after_commit_on(t, &group, &summary(Some((previous, now)), "ac:v0:new")).unwrap();
+            Ok::<(), Failure>(())
+        })
+        .unwrap();
+        assert_eq!(
+            query(&node, "SELECT data FROM events WHERE type = 'owner_succeeded'"),
+            [vec![SqlValue::Text(
+                r#"{"old_owner": "ac:v0:old", "new_owner": "ac:v0:new", "by": "ac:v0:new", "voters": [], "epoch": 5}"#.into()
+            )]]
+        );
+        // The old owner's own commit is no succession.
+        let (_dir2, other, group) = super::super::test_support::node();
+        other
+            .transact(None, |t| {
+                after_commit_on(t, &group, &summary(Some((previous, now)), "ac:v0:old")).unwrap();
+                Ok::<(), Failure>(())
+            })
+            .unwrap();
+        assert_eq!(
+            count(
+                &other,
+                "SELECT COUNT(*) FROM events WHERE type = 'owner_succeeded'"
+            ),
+            SqlValue::Integer(0)
+        );
+    }
+
+    /// The store's failure is the store's; a seam stops it whatever it
+    /// answered.
+    #[tokio::test]
+    async fn a_commits_follow_up_stops_on_the_store_or_a_seam() {
+        let (_dir, node, group) = node();
+        let _ = node.transact(None, |t| {
+            t.lend()
+                .execute("DROP TABLE succession_votes", &[])
+                .unwrap();
+            let stopped = after_commit_on(t, &group, &summary(None, PEER));
+            assert!(matches!(stopped, Err(Stop::Store(_))), "{stopped:?}");
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+        for done in [Ok(()), Err(StorageError::Backend("disk".into()))] {
+            assert!(matches!(
+                stopped(done, Some(SENDING)),
+                Err(Stop::Seam(SENDING))
+            ));
+        }
+        assert!(matches!(stopped(Ok(()), None), Ok(())));
     }
 
     /// A seam wins over whatever the succession answered; without one, its

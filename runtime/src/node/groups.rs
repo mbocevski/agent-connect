@@ -37,8 +37,6 @@ use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
 use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
 
-/// A succession after a commit (`Succession.after_commit`).
-const SUCCESSION: &str = "succession";
 /// What a core error that would repeat on every try reads as: the message
 /// fails alone (Python's `_transient`).
 const CORE_REFUSED: &str = "core refused: ";
@@ -180,6 +178,15 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         match host.seam() {
             Some(port) => Err(self.hit(port)),
             None => out,
+        }
+    }
+
+    /// The groups' error for where a service of the node's stopped: a seam
+    /// it hit is this host's.
+    fn stopped(&self, stop: super::succession::Stop) -> GroupError {
+        match stop {
+            super::succession::Stop::Seam(port) => self.hit(port),
+            super::succession::Stop::Store(e) => GroupError::from(e),
         }
     }
 
@@ -607,8 +614,13 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         }))
     }
 
-    fn succession_after_commit<'r>(&'r self, _: &'r str, _: &'r Json) -> Followup<'r> {
-        ready(Err(self.hit(SUCCESSION)))
+    /// A succession told and the kept votes checked again
+    /// (`Succession.after_commit`), in the commit's transaction.
+    fn succession_after_commit<'r>(&'r self, group_id: &'r str, summary: &'r Json) -> Followup<'r> {
+        ready(
+            super::succession::after_commit_on(self.t, group_id, summary)
+                .map_err(|stop| self.stopped(stop)),
+        )
     }
 
     /// The floor register, over the commit's transaction: a seam the send
@@ -910,6 +922,34 @@ mod tests {
         });
     }
 
+    /// Where a service of the node's stopped, as the groups see it: a seam
+    /// it hit is this host's, the store's failure a failure.
+    #[tokio::test]
+    async fn a_seam_a_service_of_the_nodes_hit_is_the_groups_hosts() {
+        use super::super::succession::Stop;
+        let (_dir, node, group) = node();
+        let _ = node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let failed = h.stopped(Stop::Store(StorageError::Backend("disk".into())));
+            assert!(matches!(failed, GroupError::Failed(_)), "{failed:?}");
+            assert_eq!(h.seam(), None);
+            let _ = h.stopped(Stop::Seam("x: port"));
+            assert_eq!(h.seam(), Some("x: port"));
+            // The succession's follow-up failing through the store.
+            t.lend()
+                .execute("DROP TABLE succession_votes", &[])
+                .unwrap();
+            let summary = Json::from(&serde_json::json!({"epoch": 1, "policy_changed": false}));
+            let followed =
+                crate::node::apply::run_to_end(h.succession_after_commit(&group, &summary));
+            assert!(
+                matches!(followed, Some(Err(GroupError::Failed(_)))),
+                "{followed:?}"
+            );
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+    }
+
     /// A removed leaf the summary can't name is corrupt: the message fails
     /// alone.
     #[tokio::test]
@@ -1086,34 +1126,22 @@ mod tests {
         .unwrap();
     }
 
-    /// Each service another port owns is a seam: it fails, and the first
-    /// one hit is the port the message waits for.
+    /// A seam a service hits is named, the first one, and the message waits
+    /// for that port; an empty notice is nothing to tell.
     #[tokio::test]
-    async fn each_unported_service_is_a_seam_naming_its_port() {
+    async fn the_first_seam_hit_is_the_one_named() {
         let (_dir, node, group) = node();
         node.transact(None, |t| {
-            let seam_of = |h: &GroupsHost<'_, '_, _, _>| h.seam();
-            let check = |port: &str, call: &dyn Fn(&GroupsHost<'_, '_, _, _>) -> bool| {
-                let h = GroupsHost::new(t);
-                assert!(call(&h), "{port} fails");
-                assert_eq!(h.seam(), Some(port), "{port}");
-                let failure = h.failure(&group, GroupError::Failed(String::new()));
-                assert_eq!(failure.kind, Kind::NotServed, "{port}");
-                assert!(failure.reason.contains(port), "{port}");
-            };
-            let run = |f: Followup<'_>| crate::node::apply::run_to_end(f).unwrap().is_err();
-            check(SUCCESSION, &|h| {
-                run(h.succession_after_commit(&group, &Json::Null))
-            });
-            // The first seam hit is the one named.
             let h = GroupsHost::new(t);
             let _ = h.hit_for_tests();
-            let _ = crate::node::apply::run_to_end(h.succession_after_commit(&group, &Json::Null));
+            let _ = h.hit("later");
             assert_eq!(h.seam(), Some("tests"));
-            // An empty notice is nothing to tell.
+            let failure = h.failure(&group, GroupError::Failed(String::new()));
+            assert_eq!(failure.kind, Kind::NotServed);
+            assert!(failure.reason.contains("tests"));
             let h = GroupsHost::new(t);
             h.notify_soon(Vec::new());
-            assert_eq!(seam_of(&h), None);
+            assert_eq!(h.seam(), None);
             Ok(())
         })
         .unwrap();
