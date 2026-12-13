@@ -566,6 +566,12 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
     /// The steps run on the caller's transaction, lent whole, as one step
     /// of it: all of them or none.
     fn record(&self, f: &mut RecordSteps<'_>) -> Result<Vec<Json>, Stop> {
+        // A question that failed on the way (the message id, its own
+        // trigger): nothing of the message is written, even if the caller
+        // goes on and commits.
+        if self.failure.borrow().is_some() {
+            return Err(Stop::Transient);
+        }
         let mut tx = self.t.lend();
         let stop = RefCell::new(None);
         let seam = Cell::new(None);
@@ -1328,13 +1334,13 @@ mod tests {
 
     /// A message id the random source can't give is none, never a fixed
     /// one (two sends would share it at the relay); a queued message then
-    /// fails, nothing written.
+    /// fails, and nothing of it is written, even if the caller commits.
     #[tokio::test]
     async fn a_msg_id_the_random_source_cant_give_fails_the_message() {
         assert_eq!(super::super::events::msg_id_of::<()>(Err(())), None);
         let id = super::super::events::msg_id_of(Ok::<_, ()>([7_u8; 16])).unwrap();
         assert_eq!(id.len(), 22, "16 bytes, base64url");
-        let (_dir, node, _) = node();
+        let (_dir, node, group) = node();
         let failed = node
             .transact(None, |t| {
                 let sender = sender(t);
@@ -1343,6 +1349,23 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(failed.kind, Kind::Transient);
+        let before = written(&node);
+        node.transact(None, |t| {
+            let sender = sender(t);
+            let _ = sender.msg_id_or_fail(None);
+            let writes = sender.record(&mut |steps| {
+                steps.record_hop(&group, "", 1, 0)?;
+                Ok(Vec::new())
+            });
+            assert_eq!(writes, Err(Stop::Transient));
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
+        assert_eq!(
+            written(&node),
+            before,
+            "nothing written though the caller committed"
+        );
     }
 
     /// A human's `control.resume` starts the loop guard again.
