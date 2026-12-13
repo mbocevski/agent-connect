@@ -744,4 +744,35 @@ mod tests {
         let after = after_add(&node, 1, &row, &intent(), &mut payload).await;
         assert!(matches!(after, Err(Stop::Error(_))), "after_add: {after:?}");
     }
+
+    /// A store error that may pass (here a missing table, which the store
+    /// reads as one) postpones each hook rather than failing the knock:
+    /// failing it would remove a knocker an approval added, over a store
+    /// that answers again a moment later.
+    #[tokio::test]
+    async fn a_store_error_that_may_pass_postpones_the_knock() {
+        let (_dir, node, group) = node();
+        seed(&node, "approving", &group, None);
+        let row = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::groups::get(tx, &group))
+            .unwrap()
+            .unwrap();
+        execute(&node, "DROP TABLE knock_requests", &[]);
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        assert_eq!(
+            build_add(&node, &gid, &intent()),
+            Err(NotBuilt::Retry(Stop::Transient))
+        );
+        assert_eq!(add_failed(&node, "kn-1", "failed"), Err(Stop::Transient));
+        let mut payload = crate::pyjson::loads(
+            br#"{"intent": {"type": "knock_add", "request_id": "kn-1"}}"#,
+            64,
+        )
+        .unwrap();
+        let after = after_add(&node, 1, &row, &intent(), &mut payload).await;
+        assert_eq!(after, Err(Stop::Transient));
+    }
 }
