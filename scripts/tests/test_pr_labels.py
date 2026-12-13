@@ -158,6 +158,7 @@ def test_a_variable_set_by_hand_is_not_changed_by_a_label(tmp_path: Path, value:
     assert result.returncode == 0, result.stderr
     assert f"skips={value},true,unset" in _calls(tmp_path)
 
+
 @pytest.mark.parametrize("version", ["0.1.0a8", "1.2.3", "0.2.0rc1", "0.2.0b2"])
 def test_a_release_pr_is_opened_against_its_release_branch(tmp_path: Path, version: str) -> None:
     """`just release-branch` makes `release/<version>` on GitHub and
