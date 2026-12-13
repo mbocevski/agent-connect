@@ -216,6 +216,8 @@ const INDEX_FROM: usize = 16;
 thread_local! {
     /// The keys compared by searching, on this thread.
     pub(crate) static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The keys found through an index, on this thread.
+    pub(crate) static LOOKED_UP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl KeyIndex {
@@ -226,7 +228,11 @@ impl KeyIndex {
     /// Where `key` is in `members`, if it is.
     pub(crate) fn find<V>(&self, members: &[(String, V)], key: &str) -> Option<usize> {
         match &self.0 {
-            Some(index) => index.get(key).copied(),
+            Some(index) => {
+                #[cfg(test)]
+                LOOKED_UP.with(|n| n.set(n.get() + 1));
+                index.get(key).copied()
+            }
             None => members.iter().position(|(k, _)| {
                 #[cfg(test)]
                 COMPARED.with(|n| n.set(n.get() + 1));
@@ -528,6 +534,7 @@ mod tests {
     fn a_wide_object_loads_in_time_linear_in_its_keys() {
         let text = wide(30_000);
         COMPARED.with(|n| n.set(0));
+        LOOKED_UP.with(|n| n.set(0));
         let Json::Object(members) = loads(text.as_bytes(), limits::MAX_PAYLOAD_DEPTH).unwrap()
         else {
             panic!("an object");
@@ -539,6 +546,11 @@ mod tests {
             ("k29999".to_owned(), Json::Number(29_999.into()))
         );
         assert!(compared <= 16 * 17 / 2, "{compared} keys compared");
+        let looked_up = LOOKED_UP.with(std::cell::Cell::get);
+        assert!(
+            looked_up >= 30_000 - 17,
+            "{looked_up} keys looked up: a search?"
+        );
     }
 
     /// Past the index's start, a repeated key still keeps its first place
