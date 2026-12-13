@@ -9,15 +9,17 @@ use crate::listing::plan::withdrawable;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::rules::{self, DisableOptions, connections, revoke};
+use crate::sas::run as sas;
 use crate::store::listings;
 use crate::store::trust::{self as store, RuleRow};
 use crate::tokens::Human;
 
 use super::super::Node;
 use super::super::introductions::IntroHost;
+use super::super::tx::InTx;
 use super::Caller;
 use super::Stop;
-use super::hosts::{ApiHost, FloorNode, RulesNode, SuccessionNode};
+use super::hosts::{ApiHost, FloorNode, GROUPS, RulesNode, SuccessionNode};
 use crate::emit::Recording as _;
 use crate::floor::register as floor;
 use crate::platform::StorageError;
@@ -417,4 +419,222 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 /// `{"status": …}`, as the Python routes answer a commit's.
 fn status(s: String) -> Json {
     Json::Object(vec![("status".into(), Json::String(s))])
+}
+
+/// `INSTANCE_ID_RULE`: what the start route asks of an instance id.
+const INSTANCE_ID_RULE: &str = "must be an instance id: 16 lowercase hex characters";
+
+fn lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn bad_request(message: &str) -> Stop {
+    Stop::Refused(ApiError::new(400, "bad_request", message))
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `POST /v0/groups/{gid}/members/{identity}/sas` (`Engine.sas_start`).
+    ///
+    /// # Errors
+    ///
+    /// The run's refusal, or `500 internal`.
+    pub fn sas_start(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        identity: &str,
+        instance: Option<&str>,
+        acknowledge: bool,
+    ) -> Result<Json, ApiError> {
+        if instance.is_some_and(|i| !lower_hex(i, 16)) {
+            return Err(ApiError::new(
+                400,
+                "bad_request",
+                format!("instance {INSTANCE_ID_RULE}"),
+            ));
+        }
+        self.sas_route(group_id, |h, runs| {
+            sas::start(human, h, runs, group_id, identity, instance, acknowledge)
+        })
+    }
+
+    /// `GET /v0/groups/{gid}/sas/runs/{run}` (`Engine.sas_run`).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn sas_run(&self, human: &Human<'_>, group_id: &str, run: &str) -> Result<Json, ApiError> {
+        self.sas_route(group_id, |h, runs| sas::view(human, h, runs, group_id, run))
+    }
+
+    /// `POST /v0/groups/{gid}/sas/runs/{run}/peer-started`.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn sas_peer_started(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        run: &str,
+    ) -> Result<Json, ApiError> {
+        self.sas_route(group_id, |h, runs| {
+            sas::peer_started(human, h, runs, group_id, run)
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/sas/runs/{run}/cancel` (`Engine.sas_cancel`).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn sas_cancel(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        run: &str,
+    ) -> Result<Json, ApiError> {
+        self.sas_route(group_id, |h, runs| {
+            sas::cancel(human, h, runs, group_id, run)
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/sas/runs/{run}/labels` (`Engine.sas_labels`):
+    /// labels that differ lead to the mismatch action, the groups' port's.
+    ///
+    /// # Errors
+    ///
+    /// `bad_request`, the run's refusal, `501 not_ported` for a mismatch,
+    /// or `500 internal`.
+    pub fn sas_labels(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        run: &str,
+        labels: (&str, &str),
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = if !lower_hex(labels.0, 8) || !lower_hex(labels.1, 8) {
+                Err(bad_request("labels are 8 lowercase hex characters"))
+            } else {
+                match self.sas_on_route(t, group_id, |h, runs| {
+                    sas::labels(human, h, runs, group_id, run, labels)
+                }) {
+                    // Labels that differ: the mismatch action, the groups'
+                    // port's.
+                    Ok(out)
+                        if matches!(out.get("outcome"), Some(Json::String(o)) if o == "mismatch") =>
+                    {
+                        Err(Stop::Storage(host.hit(GROUPS)))
+                    }
+                    out => out,
+                }
+            };
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/sas/mismatch` (`Engine.sas_mismatch`): the
+    /// groups' port's action. Never refused; nothing is touched until that
+    /// port is here.
+    ///
+    /// # Errors
+    ///
+    /// `501 not_ported`.
+    pub fn sas_mismatch(
+        &self,
+        _human: &Human<'_>,
+        _group_id: &str,
+        _run: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer: Result<Json, Stop> = Err(Stop::Storage(host.hit(GROUPS)));
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/members/{identity}/verify`
+    /// (`Engine.mark_verified`): the member verified by the run the human
+    /// compared, or the flag cleared. `{verified}`.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `bad_request`, the run's refusal, or `500 internal`.
+    pub fn verify_member(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        identity: &str,
+        verified: bool,
+        run: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let me = self.me();
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = (|| {
+                let active = t
+                    .stored(|tx| crate::store::groups::get(tx, group_id))
+                    .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?
+                    .is_some_and(|g| g.status == "active");
+                let missing = |what: &str| Stop::Refused(ApiError::new(404, "not_found", what));
+                if !active {
+                    return Err(missing("no such active group"));
+                }
+                if identity == me {
+                    return Err(missing("no such member"));
+                }
+                if verified {
+                    let run =
+                        run.ok_or_else(|| bad_request("marking verified needs the run compared"))?;
+                    self.sas_on_route(t, group_id, |h, runs| {
+                        sas::confirm(human, h, runs, group_id, run, identity).map(|()| Json::Null)
+                    })?;
+                } else {
+                    let found = t
+                        .stored(|tx| {
+                            crate::store::membership::set_verified(
+                                tx, group_id, identity, false, None,
+                            )
+                        })
+                        .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    if !found {
+                        return Err(missing("no such member"));
+                    }
+                }
+                t.wake_delivery();
+                Ok(Json::Object(vec![(
+                    "verified".into(),
+                    Json::Bool(verified),
+                )]))
+            })();
+            (answer, host.seam())
+        })
+    }
+
+    /// A SAS route's body over the runs, in the route's transaction.
+    fn sas_route(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&mut dyn sas::Host, &mut sas::Runs) -> Result<Json, sas::RunError>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| (self.sas_on_route(t, group_id, f), None))
+    }
+
+    /// One step of a SAS route over the runs, through the node's SAS host
+    /// ([`Node::with_runs`]) on the route's transaction: the run's refusal
+    /// is the route's, a failure the store's. A route that rolls back puts
+    /// the runs back with it ([`Node::transact`]).
+    fn sas_on_route(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        f: impl FnOnce(&mut dyn sas::Host, &mut sas::Runs) -> Result<Json, sas::RunError>,
+    ) -> Result<Json, Stop> {
+        match self.with_runs(t, Some(group_id), |h, runs| Ok(f(h, runs))) {
+            Ok(answer) => answer.map_err(Stop::from),
+            Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
+        }
+    }
 }

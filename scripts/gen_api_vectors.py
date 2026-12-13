@@ -181,6 +181,7 @@ TRUST_TABLES = {
     ),
     "audit": "SELECT * FROM audit ORDER BY rowid",
     "kv": "SELECT * FROM kv WHERE key LIKE 'rules/%' OR key LIKE 'introductions/%' ORDER BY key",
+    "members": "SELECT * FROM members ORDER BY group_id, identity",
 }
 
 
@@ -623,6 +624,73 @@ async def _more_connections(run: TrustRun, group: str) -> None:
     await run.call("connections", {}, connections)
 
 
+async def _sas(run: TrustRun, group: str) -> None:
+    """A SAS run with a member of the fixture's group: started, viewed, its
+    labels refused until there is a code, the member verified and cleared,
+    and, last, the human's mismatch and cancel. A run's id is the runtime's
+    random draw: the vectors write ``<run>`` for it."""
+    engine, peer = run.engine, _who("peer")
+    started: dict[str, str] = {}
+
+    async def call(op: str, args: dict[str, Any], f: Any) -> Any:
+        answer = await run.call(op, args, f)
+        step = run.steps[-1]
+        step["tables"] = None
+        if "result" in step and started:
+            text = json.dumps(step["result"]).replace(started["id"], "<run>")
+            step["result"] = json.loads(text)
+        return answer
+
+    await call("sas_run", {"group_id": group, "run": "nope"}, lambda: engine.sas_run(group, "nope"))
+    gone = "CCCCCCCCCCCCCCCCCCCCCA"
+    await call(
+        "sas_start",
+        {"group_id": gone, "identity": peer, "instance": None, "acknowledge": False},
+        lambda: engine.sas_start(gone, peer, None, False),
+    )
+    await call(
+        "verify",
+        {"group_id": gone, "identity": peer, "verified": False, "run": None},
+        lambda: engine.mark_verified(gone, peer, False, None) or {"verified": False},
+    )
+    view = await call(
+        "sas_start",
+        {"group_id": group, "identity": peer, "instance": None, "acknowledge": False},
+        lambda: engine.sas_start(group, peer, None, False),
+    )
+    started["id"] = view["run"]
+    run.steps[-1]["result"] = json.loads(json.dumps(view).replace(view["run"], "<run>"))
+    rid = started["id"]
+    on_run = {"group_id": group, "run": "<run>"}
+    await call("sas_run", on_run, lambda: engine.sas_run(group, rid))
+    await call("sas_peer_started", on_run, lambda: engine.sas_peer_started(group, rid))
+    for mine, yours in (("zz", "yy"), ("0123abcd", "89abcdef")):
+        await call(
+            "sas_labels",
+            {**on_run, "self": mine, "peer": yours},
+            lambda m=mine, y=yours: engine.sas_labels(group, rid, m, y),
+        )
+    for who, verified, which in (
+        (peer, True, "<run>"),
+        (peer, False, None),
+        (engine.me, True, "<run>"),
+    ):
+        args = {"group_id": group, "identity": who, "verified": verified, "run": which}
+        await call(
+            "verify",
+            args,
+            lambda w=who, v=verified, r=which: (
+                engine.mark_verified(group, w, v, rid if r else None) or {"verified": v}
+            ),
+        )
+    await call("sas_cancel", on_run, lambda: engine.sas_cancel(group, rid))
+
+    async def mismatch() -> dict[str, Any]:
+        return {"status": await engine.sas_mismatch(group, None)}
+
+    await call("sas_mismatch", {"group_id": group, "run": None}, mismatch)
+
+
 async def _trust_run() -> dict[str, Any]:
     log.configure(logging.WARNING)  # the runtime's info lines aren't the vectors'
     seed = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["seed"]
@@ -648,6 +716,11 @@ async def _trust_run() -> dict[str, Any]:
         run = TrustRun(rt)
         await run.run()
         tables = _tables(rt._engine.store)
+        # Last, as answers alone: a run's start queues its commitment at
+        # once here, with a fresh nonce, where the Rust node's SAS timer
+        # will, and the mismatch makes the daemon leave the group.
+        group = json.loads((ROOT / "testdata" / "data-dir.json").read_text())["group_id"]
+        await _sas(run, group)
         await rt.stop(flush=0)
         return {"start": START, "steps": run.steps, "tables": tables}
 

@@ -125,6 +125,17 @@ impl From<crate::succession::SuccessionError> for Stop {
     }
 }
 
+impl From<crate::sas::run::RunError> for Stop {
+    fn from(e: crate::sas::run::RunError) -> Self {
+        use crate::sas::run::{Error, RunError};
+        match e {
+            RunError::Refused(e) => Self::Refused(e),
+            RunError::Failed(Error::Storage(e)) => Self::Storage(e),
+            RunError::Failed(e) => Self::Storage(StorageError::Backend(e.to_string())),
+        }
+    }
+}
+
 impl From<crate::introductions::IntroductionError> for Stop {
     fn from(e: crate::introductions::IntroductionError) -> Self {
         match e {
