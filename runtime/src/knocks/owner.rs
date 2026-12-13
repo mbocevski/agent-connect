@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::knock_request_id;
+use crate::after_commit;
 use crate::config::{MAX_KNOCK_FAILURES_PER_HOUR, MAX_KNOCKS_OPENED_PER_MINUTE};
 use crate::emit::{self, Causes, Event, InTx, Recording, stored};
 use crate::envelope::inbox_sender;
@@ -32,6 +33,10 @@ use crate::store::knocks::{self, Decision, KnockRequestRow};
 use crate::store::{doors, inbox};
 use crate::tokens::Human;
 use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
+
+mod approve;
+
+pub use approve::{ADD_MARGIN_SECS, GIVE_UP_SECS, add_failed};
 
 /// Senders and doors with a rate window, at most (`MAX_TRACKED`).
 pub const MAX_TRACKED: usize = 10_000;
@@ -421,6 +426,49 @@ pub trait KnockOwnerHost: Send + Sync {
         group_id: &str,
         identity: &str,
     ) -> Result<Option<(Option<i64>, Option<i64>)>, StorageError>;
+    /// A new group in the core, for an approved knock: its id
+    /// (`client.create_group`).
+    ///
+    /// # Errors
+    ///
+    /// The core's, for a name or purpose it refuses.
+    fn create_group(&self, name: &str, purpose: &str) -> Result<Vec<u8>, CoreError>;
+    /// Delete a group from the core now, a failure ignored
+    /// (`client.delete_group`): its rows were never kept.
+    fn delete_group(&self, group_id: &[u8]);
+    /// [`Self::delete_group`] once the transaction under way commits; never
+    /// on a rollback (`store.after_commit`).
+    fn delete_group_soon(&self, group_id: &[u8]);
+    /// Re-read a new group's members, roles, policy and epoch from the core
+    /// into `tx`, and keep its creator (`_refresh`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError>;
+    /// The adapter column of a new group (`config.default_adapter`).
+    fn default_adapter(&self) -> String;
+    /// This runtime's display name in a new group (`config.display_name`).
+    fn display_name(&self) -> String;
+    /// A new message id (`new_msg_id`).
+    fn new_msg_id(&self) -> String;
+    /// Wake the outbox (`_outbox_wake`).
+    fn wake_outbox(&self);
+    /// Wake the invites' timer (`GroupService.wake`).
+    fn wake_invites(&self);
+    /// A rule's approval, for the human (`rules.approved`,
+    /// [`crate::rules::connections::approved`]), in `tx`: the events to tell
+    /// once it commits.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn rule_approved(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        request_id: &str,
+    ) -> Result<Vec<Event>, StorageError>;
 }
 
 /// What became of a received knock (`_record`'s outcome).
@@ -461,7 +509,8 @@ impl From<StorageError> for Abort {
 }
 
 /// Run `body` in one transaction, its events recorded in it and told once
-/// it commits.
+/// it commits; what it leaves for after the commit
+/// ([`after_commit::after_commit`]) runs then, never on a rollback.
 fn in_tx<H: KnockOwnerHost + ?Sized, T>(
     host: &H,
     body: impl FnOnce(&mut dyn Tx, &mut Vec<Event>) -> Result<T, Abort>,
@@ -469,14 +518,16 @@ fn in_tx<H: KnockOwnerHost + ?Sized, T>(
     let mut failed = None;
     let mut batch = Vec::new();
     let mut body = Some(body);
-    let done = host.store().transaction(|tx| {
-        let run = body.take().expect("a transaction body runs once");
-        run(tx, &mut batch).map_err(|a| match a {
-            Abort::Storage(e) => e,
-            Abort::Event(f) => {
-                failed = Some(f);
-                StorageError::Backend("rolled back".into())
-            }
+    let done = after_commit::transaction(|| {
+        host.store().transaction(|tx| {
+            let run = body.take().expect("a transaction body runs once");
+            run(tx, &mut batch).map_err(|a| match a {
+                Abort::Storage(e) => e,
+                Abort::Event(f) => {
+                    failed = Some(f);
+                    StorageError::Backend("rolled back".into())
+                }
+            })
         })
     });
     if let Some(f) = failed {

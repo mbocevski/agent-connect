@@ -454,6 +454,37 @@ impl KnockOwnerHost for Host {
             self.step("ends_at").as_i64(),
         )))
     }
+    // Approving a knock: runtime/tests/knock_approve_vectors.rs.
+    fn create_group(&self, _: &str, _: &str) -> Result<Vec<u8>, CoreError> {
+        unreachable!("no knock is approved here")
+    }
+    fn delete_group(&self, _: &[u8]) {
+        unreachable!("no knock is approved here")
+    }
+    fn delete_group_soon(&self, _: &[u8]) {
+        unreachable!("no knock is approved here")
+    }
+    fn refresh(&self, _: &mut dyn Tx, _: &str) -> Result<(), StorageError> {
+        unreachable!("no knock is approved here")
+    }
+    fn default_adapter(&self) -> String {
+        unreachable!("no knock is approved here")
+    }
+    fn display_name(&self) -> String {
+        unreachable!("no knock is approved here")
+    }
+    fn new_msg_id(&self) -> String {
+        unreachable!("no knock is approved here")
+    }
+    fn wake_outbox(&self) {
+        unreachable!("no knock is approved here")
+    }
+    fn wake_invites(&self) {
+        unreachable!("no knock is approved here")
+    }
+    fn rule_approved(&self, _: &mut dyn Tx, _: &str, _: &str) -> Result<Vec<Event>, StorageError> {
+        unreachable!("no knock is approved here")
+    }
 }
 
 fn cell(v: &SqlValue) -> Value {
