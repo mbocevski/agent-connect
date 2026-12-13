@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 use crate::errors::{ApiError, status_for};
 use crate::pyjson::Json;
 
+mod cadence;
+pub use cadence::{UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold};
+
 /// The fields a policy change may set (`POLICY_FIELDS`), as a request
 /// names them.
 pub const POLICY_FIELDS: [&str; 10] = [

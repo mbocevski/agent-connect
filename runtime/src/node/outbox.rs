@@ -1,0 +1,1116 @@
+//! The node's outbox worker (`Engine._outbox`): it waits for the relay
+//! link, takes the next queued row that may run ([`Scheduler`]), runs it
+//! ([`worker::step`]) and records how it ended. The worker's logic is
+//! [`crate::worker`], [`crate::send::run_app`], [`crate::commit`] and
+//! [`crate::frame`]; this is their host on the node.
+//!
+//! The node keeps these rules for every host method:
+//!
+//! - **One short transaction per store method** ([`Node::transact`]):
+//!   events are handed on after it commits.
+//! - **No relay request inside a transaction**, and the core's client lock
+//!   is never held across an await.
+//! - **A port not landed yet postpones the row** (a seam, logged
+//!   `not_ported`): never fails it. A question a seam answers without a way
+//!   to fail records the seam; from then on the run's seal transaction
+//!   rolls back, nothing is sent, and the run's answer is a postponement,
+//!   whatever it answered.
+//! - **A store error is retried** ([`Stop::Transient`]), never a refusal.
+//! - **Lock order:** a store transaction, then the core's client lock
+//!   (sealing reads the epoch with the ciphertext inside the transaction
+//!   that stores it); nothing takes them the other way round.
+//!
+//! Application messages go end to end: sealed in the group's current
+//! epoch under the client lock, stored with their envelope in one
+//! transaction, then sent. What still waits for its port: frames (the
+//! invites', joins' and knocks' ports), commits and the cadence Update (the
+//! node's commit host), leave proposals (groups), a floor grant (the
+//! floor), a ceremony message (the SAS host).
+
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
+
+use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::rng::Rng;
+use serde_json::Value;
+
+use super::Node;
+use crate::freshness::{self, FreshRead};
+use crate::groups;
+use crate::outbox::{Queue, Refused, Scheduler};
+use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+use crate::pyjson::{self, Json};
+use crate::relay::RelayError;
+use crate::send::{self, AppHost, BoxFuture, Ran, SealSteps, SealTx, Stop};
+use crate::store::outbox::{self, OutboxRow};
+use crate::store::{self, GroupRow, members, membership};
+use crate::worker::{self, Sched, WorkerHost};
+
+fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A uniform draw in `[0, 1)` from `rng`; 1.0 (the slower choice) if the
+/// source fails, as [`crate::backoff::Backoff`] draws its jitter.
+fn unit(rng: &Rng) -> f64 {
+    rng.array::<8>().map_or(1.0, |b| {
+        f64::from_bits(0x3FF0_0000_0000_0000 | (u64::from_be_bytes(b) >> 12)) - 1.0
+    })
+}
+
+/// What the outbox worker keeps on the node.
+pub(super) struct OutboxState {
+    sched: Mutex<Scheduler>,
+}
+
+impl OutboxState {
+    /// The scheduler, its jitter drawn from `rng`.
+    pub(super) fn new(rng: Rng) -> Self {
+        Self {
+            sched: Mutex::new(Scheduler::new(Box::new(move || unit(&rng)))),
+        }
+    }
+}
+
+/// A store failure, as a host method reports it: retried.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn retried(_: StorageError) -> Stop {
+    tracing::warn!("outbox_store_failed");
+    Stop::Transient
+}
+
+/// A port not landed yet: the row waits for it.
+fn seam(port: &'static str) -> Stop {
+    tracing::warn!(owner = port, "not_ported");
+    Stop::Transient
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The time, unix seconds with milliseconds.
+    fn now_f64(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let ms = self.clock.unix_millis() as f64;
+        ms / 1000.0
+    }
+
+    /// One short transaction of the store, its failure retried.
+    fn outbox_stored<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, Stop> {
+        let databases = self.databases().ok_or(Stop::Transient)?;
+        databases.store().transaction(f).map_err(retried)
+    }
+
+    /// The outbox worker (`Engine._outbox`): turns until a store failure the
+    /// worker can't take (then the supervisor starts it again after a
+    /// backoff).
+    pub(super) async fn outbox_worker(&self) {
+        loop {
+            let mut sched = NodeSched { node: self };
+            let host = Worker { node: self };
+            if let Err(stop) = worker::step(&host, &mut sched).await {
+                tracing::warn!(error = ?stop_code(&stop), "outbox_step_failed");
+                return;
+            }
+        }
+    }
+}
+
+/// A [`Stop`] by its kind only, for the logs: a store error's text stays
+/// out of them.
+fn stop_code(stop: &Stop) -> &'static str {
+    match stop {
+        Stop::NotConnected => "not_connected",
+        Stop::RateLimited => "rate_limited",
+        Stop::Transient => "transient",
+        Stop::Error(_) => "error",
+    }
+}
+
+// -- the scheduler over the store ----------------------------------------------
+
+/// Freshness's reads on the node, each in its own transaction.
+struct NodeFresh<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> NodeFresh<'_, T, M> {
+    fn read<R>(
+        &self,
+        f: impl FnOnce(&dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let databases = self
+            .node
+            .databases()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        databases.store().transaction(|tx| f(&*tx))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> FreshRead for NodeFresh<'_, T, M> {
+    fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.read(|tx| store::kv::get(tx, key))
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, StorageError> {
+        self.read(|tx| store::groups::get(tx, group_id))
+    }
+
+    fn groups(&self) -> Result<Vec<GroupRow>, StorageError> {
+        self.read(store::groups::all)
+    }
+
+    fn members(&self, group_id: &str) -> Result<Vec<store::MemberRow>, StorageError> {
+        self.read(|tx| members::of(tx, group_id))
+    }
+
+    fn me(&self) -> String {
+        self.node.me()
+    }
+
+    fn instance_id_hex(&self) -> String {
+        format!("{:016x}", self.node.instance().instance_id())
+    }
+
+    fn now(&self) -> f64 {
+        self.node.now_f64()
+    }
+}
+
+/// The queue the scheduler reads, over the store.
+struct NodeQueue<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> NodeQueue<'_, T, M> {
+    fn read<R>(
+        &self,
+        f: impl FnOnce(&dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        NodeFresh { node: self.node }.read(f)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
+    fn next(&self) -> Result<Option<OutboxRow>, StorageError> {
+        self.read(outbox::next)
+    }
+
+    fn lanes(&self) -> Result<Vec<(i64, Option<String>)>, StorageError> {
+        self.read(outbox::lanes)
+    }
+
+    fn row(&self, seq: i64) -> Result<Option<OutboxRow>, StorageError> {
+        self.read(|tx| outbox::get(tx, seq))
+    }
+
+    fn stale(&self) -> Result<BTreeSet<String>, StorageError> {
+        freshness::stale(&NodeFresh { node: self.node })
+    }
+
+    /// A group whose freshness can't be read holds the row.
+    fn holds(&self, row: &OutboxRow, group_id: &str) -> bool {
+        let fresh = NodeFresh { node: self.node };
+        match fresh.group(group_id) {
+            Ok(Some(group)) => freshness::holds(&fresh, row, &group).unwrap_or(true),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+}
+
+/// The worker's scheduling over the node's [`Scheduler`].
+struct NodeSched<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Sched for NodeSched<'_, T, M> {
+    fn next_row(&mut self) -> Result<Option<OutboxRow>, StorageError> {
+        let node = self.node;
+        let (now, connections, caught_up) =
+            (node.now_f64(), node.link.connections(), node.drained());
+        lock(&node.outbox.sched).next_row(&NodeQueue { node }, now, connections, caught_up)
+    }
+
+    fn postpone(&mut self, seq: i64) {
+        let now = self.node.now_f64();
+        lock(&self.node.outbox.sched).postpone(seq, now);
+    }
+
+    fn pause(&mut self) {
+        let now = self.node.now_f64();
+        lock(&self.node.outbox.sched).pause(now);
+    }
+
+    fn finished(&mut self, seq: i64, done: bool) {
+        lock(&self.node.outbox.sched).finished(seq, done);
+    }
+
+    fn due(&self) -> Option<f64> {
+        lock(&self.node.outbox.sched).due(self.node.now_f64())
+    }
+}
+
+// -- the worker's host -----------------------------------------------------------
+
+/// [`worker::step`]'s host on the node.
+struct Worker<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+}
+
+fn ready<'a, R: Send + 'a>(value: R) -> BoxFuture<'a, R> {
+    Box::pin(async move { value })
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M> {
+    fn wait_connected(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.node.link.wait_connected())
+    }
+
+    /// A new row (the outbox woken), or `due`.
+    fn idle(&self, due: Option<f64>) -> BoxFuture<'_, ()> {
+        let node = self.node;
+        Box::pin(async move {
+            let woken = node.outbox_woken();
+            match due {
+                Some(due) => {
+                    let at = UNIX_EPOCH + Duration::from_secs_f64(due.max(0.0));
+                    tokio::select! {
+                        () = woken => {}
+                        () = node.timer.sleep_until(at) => {}
+                    }
+                }
+                None => woken.await,
+            }
+        })
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop> {
+        self.node
+            .outbox_stored(|tx| store::groups::get(tx, group_id))
+    }
+
+    /// Frames: the invites', joins' and knocks' ports.
+    fn run_frame<'a>(&'a self, _: &'a OutboxRow) -> BoxFuture<'a, Result<Ran, Stop>> {
+        ready(Err(seam("outbox frames: invites, joins and knocks")))
+    }
+
+    fn run_app<'a>(
+        &'a self,
+        row: &'a OutboxRow,
+        group: GroupRow,
+    ) -> BoxFuture<'a, Result<Ran, Stop>> {
+        Box::pin(async move {
+            let app = App::new(self.node);
+            let ran = send::run_app(&app, row, group).await;
+            app.answer(ran)
+        })
+    }
+
+    /// Commits: the node's commit host.
+    fn run_commit<'a>(
+        &'a self,
+        _: &'a OutboxRow,
+        _: &'a GroupRow,
+    ) -> BoxFuture<'a, Result<Ran, Stop>> {
+        ready(Err(seam("commits: the node's commit host")))
+    }
+
+    /// Leave proposals: groups.
+    fn run_proposal<'a>(
+        &'a self,
+        _: &'a OutboxRow,
+        _: &'a GroupRow,
+    ) -> BoxFuture<'a, Result<Ran, Stop>> {
+        ready(Err(seam("leave proposals: groups")))
+    }
+
+    /// The row's state; a floor grant's write taken back is the floor's
+    /// (its row could not be sealed before then).
+    fn finish_row(
+        &self,
+        seq: i64,
+        state: &str,
+        unsent: Option<(&str, &str)>,
+    ) -> Result<Option<Json>, Stop> {
+        if unsent.is_some() {
+            return Err(seam("the floor's unsent grant"));
+        }
+        self.node
+            .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
+        Ok(None)
+    }
+
+    fn fail_unreadable(&self) -> Result<Option<i64>, StorageError> {
+        let databases = self
+            .node
+            .databases()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        databases.store().transaction(outbox::fail_unreadable)
+    }
+
+    /// Only the floor's events come here (its unsent grant): its port.
+    fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
+        ready(Err(seam("the floor's events")))
+    }
+
+    /// A ceremony row can't be sealed before the SAS host lands, so none
+    /// fails for good before then.
+    fn sas_send_failed(&self, _: &Json, _: &str) {
+        let _ = seam("the SAS host");
+    }
+
+    /// A removal is a commit: none runs before the node's commit host.
+    fn removal_failed(&self, _: &str, _: &str, _: &str) -> Result<(), Stop> {
+        Err(seam("the rules' removal_failed: groups"))
+    }
+
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        let emitted = self
+            .node
+            .transact(None, |t| t.emit(Some(group_id), kind, None, &data))
+            .map_err(|_| Stop::Transient);
+        ready(emitted)
+    }
+
+    fn pulse(&self) {
+        crate::emit::Recording::pulse(self.node);
+    }
+}
+
+// -- an application message's run ---------------------------------------------
+
+/// [`send::run_app`]'s host on the node, for one run of one row. A seam it
+/// hits is recorded ([`App::hit`]): from then on nothing is stored or
+/// sent, and the run's answer is a postponement.
+struct App<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+    mailbox: String,
+    seam: Mutex<Option<&'static str>>,
+}
+
+impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
+    fn new(node: &'n Node<T, M>) -> Self {
+        Self {
+            node,
+            mailbox: node.mailbox(),
+            seam: Mutex::new(None),
+        }
+    }
+
+    /// Record that the run reached `port`'s seam.
+    fn hit(&self, port: &'static str) {
+        let mut first = lock(&self.seam);
+        if first.is_none() {
+            let _ = seam(port);
+            *first = Some(port);
+        }
+    }
+
+    fn hit_any(&self) -> bool {
+        lock(&self.seam).is_some()
+    }
+
+    /// What the run answered, unless it reached a seam: then the row waits.
+    fn answer(&self, ran: Result<Ran, Stop>) -> Result<Ran, Stop> {
+        if self.hit_any() {
+            return Err(Stop::Transient);
+        }
+        ran
+    }
+
+    /// The group's state in the core, under the client lock.
+    fn core<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(
+            &agentconnect_core::Client<agentconnect_core::provider::SqliteStore>,
+            &mut agentconnect_core::Group,
+        ) -> Result<R, agentconnect_core::Error>,
+    ) -> Result<R, Stop> {
+        let gid = b64_decode(group_id, "group_id").map_err(|_| Stop::Error("group_id".into()))?;
+        let databases = self.node.databases().ok_or(Stop::Transient)?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut group = client
+            .load_group(&gid)
+            .map_err(|_| Stop::Transient)?
+            .ok_or_else(|| Stop::Error("no such group in the core".into()))?;
+        f(&client, &mut group).map_err(|_| Stop::Transient)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    fn now(&self) -> i64 {
+        self.node.now_secs()
+    }
+
+    fn epoch(&self, group_id: &str) -> Result<u64, Stop> {
+        self.core(group_id, |_, g| Ok(g.epoch()))
+    }
+
+    /// SPEC §3.1's cadence (`GroupService.update_due`).
+    fn update_due(&self, group: &GroupRow) -> bool {
+        let instance = format!("{:016x}", self.node.instance().instance_id());
+        groups::update_due(group, &instance, self.node.now_secs())
+    }
+
+    /// The SAS host's: until it lands, the Update isn't deferred, and its
+    /// commit waits for the commit host anyway.
+    fn sas_defer(&self, _: &str) -> bool {
+        self.hit("the SAS host's deferral");
+        false
+    }
+
+    /// The SAS host's: a ceremony message waits for it.
+    fn sas_stale(&self, _: &Json, _: u64) -> bool {
+        self.hit("the SAS host");
+        true
+    }
+
+    fn has_pending_proposals(&self, group_id: &str) -> Result<bool, Stop> {
+        self.core(group_id, |_, g| Ok(g.has_pending_proposals()))
+    }
+
+    fn sas_on_sealed(&self, sas: Option<&Json>) {
+        if sas.is_some() {
+            self.hit("the SAS host");
+        }
+    }
+
+    fn sas_on_sent(&self, _: &Json) {
+        self.hit("the SAS host");
+    }
+
+    fn floor_confirmed(&self, _: &str, _: &str) -> Result<(), Stop> {
+        Err(seam("the floor's confirmation"))
+    }
+
+    /// The seal steps in one transaction; rolled back whole if a seam was
+    /// reached on the way, so nothing is stored for a run that waits.
+    fn seal_tx(&self, f: &mut SealSteps<'_>) -> Result<Option<Json>, Stop> {
+        if self.hit_any() {
+            return Err(Stop::Transient);
+        }
+        let stopped = Mutex::new(None);
+        let done = self.node.transact(None, |t| {
+            let mut tx = t.lend();
+            let mut steps = Seal {
+                app: self,
+                tx: &mut **tx,
+            };
+            let out = f(&mut steps);
+            let out = match out {
+                Ok(_) if self.hit_any() => Err(Stop::Transient),
+                other => other,
+            };
+            out.map_err(|stop| {
+                *lock(&stopped) = Some(stop);
+                crate::inbound::Failure {
+                    kind: crate::inbound::Kind::Transient,
+                    group_id: None,
+                    reason: "seal".into(),
+                }
+            })
+        });
+        done.map_err(|_| lock(&stopped).take().unwrap_or(Stop::Transient))
+    }
+
+    /// Only the floor's events come here: its port.
+    fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
+        ready(Err(seam("the floor's events")))
+    }
+
+    /// Sent outside any transaction. Nothing goes once a seam was reached.
+    fn request<'a>(
+        &'a self,
+        frame: Json,
+        msg_id: &'a str,
+    ) -> BoxFuture<'a, Result<Result<(), String>, Stop>> {
+        Box::pin(async move {
+            if self.hit_any() {
+                return Err(Stop::Transient);
+            }
+            let frame: Value = serde_json::from_str(&pyjson::dumps(&frame))
+                .map_err(|_| Stop::Error("frame".into()))?;
+            match self.node.link.request(&frame, msg_id, || {}).await {
+                Ok(_) => Ok(Ok(())),
+                Err(RelayError::Refused { code, .. }) => Ok(Err(code)),
+                Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
+                // Nothing reached the relay: an answer still owed, or a
+                // timestamp the store couldn't keep (the store's, retried).
+                Err(RelayError::Pending(_) | RelayError::TsNotKept(_)) => Err(Stop::Transient),
+                // A frame on the link is never signed; were it refused one,
+                // it fails alone rather than retrying a refusal.
+                Err(RelayError::NotSigned(_)) => Err(Stop::Error("not_signed".into())),
+            }
+        })
+    }
+
+    fn refused(&self, seq: i64, code: &str) -> Refused {
+        lock(&self.node.outbox.sched).refused(seq, code)
+    }
+
+    fn forget_refusals(&self, seq: i64) {
+        lock(&self.node.outbox.sched).forget(seq);
+    }
+
+    /// What a group's refusal does to it: groups.
+    fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
+        ready(Err(seam("a group's refusal: groups")))
+    }
+
+    fn bump_messages(&self, group_id: &str) -> Result<(), Stop> {
+        self.node
+            .outbox_stored(|tx| membership::bump_messages(tx, group_id))
+    }
+
+    fn enqueue(&self, kind: &str, group_id: &str, payload: &Json, now: i64) -> Result<i64, Stop> {
+        let seq = self
+            .node
+            .outbox_stored(|tx| outbox::enqueue(tx, kind, Some(group_id), payload, now))?;
+        self.node.wake_outbox();
+        Ok(seq)
+    }
+
+    fn update_outbox(
+        &self,
+        seq: i64,
+        payload: Option<&Json>,
+        state: Option<&str>,
+    ) -> Result<(), Stop> {
+        self.node
+            .outbox_stored(|tx| outbox::update(tx, seq, payload, state))
+    }
+
+    fn outbox_row(&self, seq: i64) -> Result<Option<OutboxRow>, Stop> {
+        self.node.outbox_stored(|tx| outbox::get(tx, seq))
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop> {
+        self.node
+            .outbox_stored(|tx| store::groups::get(tx, group_id))
+    }
+
+    /// The cadence Update's commit: the node's commit host.
+    fn run_commit<'a>(
+        &'a self,
+        _: &'a OutboxRow,
+        _: &'a GroupRow,
+    ) -> BoxFuture<'a, Result<String, Stop>> {
+        self.hit("the cadence Update: the node's commit host");
+        ready(Err(Stop::Transient))
+    }
+}
+
+/// The seal transaction's steps over the lent transaction.
+struct Seal<'s, 'n, T: Transport + 'static, M: Timer + 'static> {
+    app: &'s App<'n, T, M>,
+    tx: &'s mut dyn Tx,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, T, M> {
+    /// The floor's: a grant waits for it.
+    fn floor_seal(&mut self, _: &str, _: &mut Json, _: u64) -> Result<Option<Json>, Stop> {
+        self.app.hit("the floor's seal");
+        Err(Stop::Transient)
+    }
+
+    /// A beacon's body is the epoch it goes in and this instance's clock
+    /// (`Freshness.seal`).
+    fn freshness_seal(&mut self, inner: &mut Json, epoch: u64) {
+        if inner.get("kind") != Some(&Json::String(freshness::BEACON.into())) {
+            return;
+        }
+        let body = Json::Object(vec![
+            ("epoch".into(), Json::Number(epoch.into())),
+            ("at".into(), Json::Number(self.app.node.now_secs().into())),
+        ]);
+        if let Json::Object(members) = inner {
+            match members.iter_mut().find(|(k, _)| k == "body") {
+                Some(member) => member.1 = body,
+                None => members.push(("body".into(), body)),
+            }
+        }
+    }
+
+    /// Sealed in the group's current epoch, read with the ciphertext under
+    /// the one client lock.
+    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop> {
+        self.app.core(group_id, |client, g| {
+            Ok((g.seal(client, plaintext)?, g.epoch()))
+        })
+    }
+
+    fn store_payload(&mut self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        outbox::update(self.tx, seq, Some(payload), None).map_err(retried)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    use super::*;
+    use crate::json_object;
+    use crate::node::Queued;
+    use crate::node::test_support::node_with;
+    use crate::platform::{
+        FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError,
+    };
+    use crate::send::Message;
+
+    type Memory = Node<MemoryTransport, ManualTimer>;
+
+    fn say(peer: &Peer, frame: &Value) {
+        peer.to_runtime.send(frame.to_string()).unwrap();
+    }
+
+    async fn next(peer: &mut Peer) -> Value {
+        serde_json::from_str(&peer.from_runtime.recv().await.unwrap()).unwrap()
+    }
+
+    fn write(node: &Memory, sql: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    }
+
+    fn query(node: &Memory, sql: &str) -> Vec<Vec<SqlValue>> {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(sql, &[]))
+            .unwrap()
+    }
+
+    /// A node over the data-directory fixture whose relay link is up (the
+    /// handshake answered), past the wait for the reconnect's drain, its
+    /// group's cadence Update not due; the relay's end.
+    async fn connected() -> (tempfile::TempDir, Memory, String, Peer) {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        // The timer follows the fake clock: the link's request timeouts
+        // fire only when a test moves it.
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+        let link = Arc::clone(&node.link);
+        tokio::spawn(async move { link.run().await });
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        let nonce = Rng::for_test("outbox-relay")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        say(
+            &peer,
+            &json!({"t": "challenge", "nonce": agentconnect_core::encoding::b64(&nonce)}),
+        );
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(&peer, &json!({"t": "ready", "mailbox_id": node.mailbox()}));
+        node.link.wait_connected().await;
+        // The wait for the drain starts with the connection, and is past
+        // after `APP_HOLD_SECS`.
+        let (now, connections) = (node.now_f64(), node.link.connections());
+        lock(&node.outbox.sched).app_messages_held(now, connections, node.drained());
+        clock.advance(Duration::from_secs(61));
+        let now = node.now_secs();
+        write(
+            &node,
+            &format!("UPDATE groups SET last_own_commit_at = {now}, msgs_since_commit = 0"),
+        );
+        // Only the test's own rows.
+        write(&node, "DELETE FROM outbox");
+        (dir, node, group, peer)
+    }
+
+    fn message(group: &str) -> Message {
+        Message {
+            group_id: group.into(),
+            body: pyjson::loads(br#"{"parts": [{"text": "hi"}]}"#, 16).unwrap(),
+            to: None,
+            kind: "a2a.message".into(),
+            origin: "agent".into(),
+            reply_to: None,
+            internal: false,
+            addressee: None,
+            floor_grant: false,
+            daemon_control: false,
+            instance: None,
+        }
+    }
+
+    fn queue(node: &Memory, group: &str) -> String {
+        match node.queue_message(&message(group)).unwrap() {
+            Queued::Done(msg_id, "queued") => msg_id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn step(node: &Memory) {
+        worker::step(&Worker { node }, &mut NodeSched { node })
+            .await
+            .unwrap();
+    }
+
+    fn row(node: &Memory, msg_id: &str) -> Vec<SqlValue> {
+        query(
+            node,
+            &format!(
+                "SELECT state, json_extract(payload, '$.env') IS NOT NULL FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        )
+        .remove(0)
+    }
+
+    /// The agent's message goes end to end: sealed in the group's current
+    /// epoch, stored with its envelope, sent outside any transaction, and,
+    /// once the relay took it, done and counted toward the cadence.
+    #[tokio::test]
+    async fn an_agents_message_is_sealed_stored_sent_and_done() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            let frame = next(&mut peer).await;
+            assert_eq!(frame["t"], "send");
+            let env = frame["env"].clone();
+            assert_eq!(
+                (
+                    env["kind"].as_str(),
+                    env["group_id"].as_str(),
+                    env["msg_id"].as_str()
+                ),
+                (
+                    Some("application"),
+                    Some(group.as_str()),
+                    Some(msg_id.as_str())
+                )
+            );
+            assert_eq!(env["sender"], node.mailbox());
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            env
+        };
+        let ((), env) = tokio::join!(step(&node), relay);
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("done".into()), SqlValue::Integer(0)]
+        );
+        assert_eq!(
+            query(&node, "SELECT msgs_since_commit FROM groups"),
+            [vec![SqlValue::Integer(1)]]
+        );
+        assert!(env["ct"].as_str().is_some_and(|ct| !ct.is_empty()));
+    }
+
+    /// The relay's answers to a sent message: "not now" keeps it queued (a
+    /// paused budget pauses the whole outbox, anything else postpones its
+    /// lane); an epoch conflict seals it again in the epoch the group is at
+    /// and sends it; a refusal for good waits for what the group does about
+    /// it (groups' port), queued.
+    #[tokio::test]
+    async fn the_relays_answers_keep_the_row_or_send_it_again() {
+        for (code, state, paused) in [
+            ("rate_limited", "queued", true),
+            ("over_budget", "queued", false),
+            ("forbidden", "queued", false),
+        ] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let msg_id = queue(&node, &group);
+            let relay = async {
+                let frame = next(&mut peer).await;
+                assert_eq!(frame["t"], "send");
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": msg_id, "code": code, "detail": ""}),
+                );
+            };
+            tokio::join!(step(&node), relay);
+            assert_eq!(
+                row(&node, &msg_id)[0],
+                SqlValue::Text(state.into()),
+                "{code}"
+            );
+            let held = lock(&node.outbox.sched).state();
+            assert_eq!(
+                held.throttled_until > 0.0,
+                paused,
+                "{code}: the outbox paused"
+            );
+            assert_eq!(
+                held.postponed.is_empty(),
+                paused,
+                "{code}: its lane postponed"
+            );
+        }
+        let (_dir, node, group, mut peer) = connected().await;
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            let first = next(&mut peer).await;
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 0}),
+            );
+            let again = next(&mut peer).await;
+            assert_eq!(
+                again["env"]["msg_id"], first["env"]["msg_id"],
+                "the same message, sealed again"
+            );
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// With nothing queued the worker waits until a row is queued; a store
+    /// it can't read at all ends the worker (its supervisor starts it again
+    /// after a backoff).
+    #[tokio::test]
+    async fn the_worker_idles_until_woken_and_ends_on_a_store_it_cant_read() {
+        let (_dir, node, _, _peer) = connected().await;
+        node.wake_outbox();
+        step(&node).await;
+        write(&node, "DROP TABLE outbox");
+        node.outbox_worker().await;
+        assert_eq!(
+            [
+                Stop::NotConnected,
+                Stop::RateLimited,
+                Stop::Transient,
+                Stop::Error(String::new())
+            ]
+            .iter()
+            .map(stop_code)
+            .collect::<Vec<_>>(),
+            ["not_connected", "rate_limited", "transient", "error"]
+        );
+    }
+
+    /// The host methods no row reaches before their ports land answer as
+    /// those ports will: the store's and the core's reads; the floor's,
+    /// the SAS host's and the groups' questions are seams, recorded or
+    /// postponing; a beacon is filled with the epoch it goes in and the
+    /// time.
+    #[tokio::test]
+    async fn the_host_methods_answer_or_wait_for_their_ports() {
+        let (_dir, node, group, _peer) = connected().await;
+        let fresh = NodeFresh { node: &node };
+        assert!(fresh.kv_get("no such key").unwrap().is_none());
+        assert_eq!(
+            fresh.group(&group).unwrap().map(|g| g.group_id),
+            Some(group.clone())
+        );
+        assert_ne!(fresh.members(&group).unwrap().len(), 0);
+        assert_eq!(fresh.me(), node.me());
+        assert_eq!(fresh.instance_id_hex().len(), 16);
+        assert!((fresh.now() - node.now_f64()).abs() < 1.0);
+        let queue = NodeQueue { node: &node };
+        let row = OutboxRow {
+            seq: 1,
+            kind: "app".into(),
+            group_id: Some(group.clone()),
+            payload: Json::Object(Vec::new()),
+            state: "queued".into(),
+        };
+        assert!(!queue.holds(&row, "no such group"));
+        let _ = queue.holds(&row, &group);
+        NodeSched { node: &node }.pause();
+        assert!(lock(&node.outbox.sched).state().throttled_until > 0.0);
+        let worker = Worker { node: &node };
+        assert_eq!(worker.fail_unreadable().unwrap(), None);
+        assert_eq!(worker.notify(Json::Null).await, Err(Stop::Transient));
+        worker.sas_send_failed(&Json::Null, "x");
+        assert_eq!(
+            worker.removal_failed(&group, "ac:v0:p", "x"),
+            Err(Stop::Transient)
+        );
+        assert_eq!(
+            worker.finish_row(1, "failed", Some((&group, "m"))),
+            Err(Stop::Transient)
+        );
+        worker
+            .emit(
+                &group,
+                "send_failed",
+                json_object! {"msg_id": "m", "code": "x"},
+            )
+            .await
+            .unwrap();
+        let app = App::new(&node);
+        assert!(!app.has_pending_proposals(&group).unwrap());
+        assert_eq!(
+            app.epoch("AAAA").unwrap_err(),
+            Stop::Error("no such group in the core".into())
+        );
+        assert_eq!(
+            app.group(&group).unwrap().map(|g| g.group_id),
+            Some(group.clone())
+        );
+        assert!(app.outbox_row(1).unwrap().is_none());
+        assert_eq!(app.floor_confirmed(&group, "m"), Err(Stop::Transient));
+        assert_eq!(app.notify(Json::Null).await, Err(Stop::Transient));
+        assert_eq!(
+            app.on_group_refused(&group, "x").await,
+            Err(Stop::Transient)
+        );
+        app.forget_refusals(1);
+        let _ = app.refused(1, "internal");
+        app.sas_on_sealed(None);
+        assert!(!app.hit_any(), "an ordinary message isn't the SAS host's");
+        app.sas_on_sent(&Json::Null);
+        assert!(app.hit_any());
+        assert_eq!(
+            app.answer(Ok(Ran::Done)),
+            Err(Stop::Transient),
+            "a seam's run waits"
+        );
+        assert_eq!(
+            app.request(Json::Null, "m").await,
+            Err(Stop::Transient),
+            "nothing is sent once a seam was hit"
+        );
+        assert_eq!(app.seal_tx(&mut |_| Ok(None)), Err(Stop::Transient));
+    }
+
+    /// A beacon is filled with the epoch it goes in and the time as it is
+    /// sealed; a ceremony seal is the SAS host's; freshness that can't be
+    /// read holds the row; a store failure is retried; a link that is down
+    /// runs the row again after the reconnect.
+    #[tokio::test]
+    async fn a_beacon_is_filled_and_failures_wait() {
+        let (_dir, node, group, _peer) = connected().await;
+        let queue = NodeQueue { node: &node };
+        let row = OutboxRow {
+            seq: 1,
+            kind: "app".into(),
+            group_id: Some(group.clone()),
+            payload: Json::Object(Vec::new()),
+            state: "queued".into(),
+        };
+        // A beacon is filled as it is sealed; anything else is left.
+        node.transact(None, |t| {
+            let mut tx = t.lend();
+            let fresh_app = App::new(&node);
+            let mut seal = Seal {
+                app: &fresh_app,
+                tx: &mut **tx,
+            };
+            let mut beacon =
+                pyjson::loads(br#"{"kind": "control.beacon", "body": {}}"#, 8).unwrap();
+            seal.freshness_seal(&mut beacon, 4);
+            assert_eq!(
+                pyjson::dumps(beacon.get("body").unwrap()),
+                format!(r#"{{"epoch": 4, "at": {}}}"#, node.now_secs())
+            );
+            let mut bare = json_object! {"kind": "control.beacon"};
+            seal.freshness_seal(&mut bare, 1);
+            assert!(bare.get("body").is_some());
+            let mut other = pyjson::loads(br#"{"kind": "a2a.message", "body": {}}"#, 8).unwrap();
+            seal.freshness_seal(&mut other, 4);
+            assert_eq!(pyjson::dumps(other.get("body").unwrap()), "{}");
+            Ok::<_, crate::inbound::Failure>(())
+        })
+        .unwrap();
+        // A ceremony message's seal is the SAS host's.
+        let ceremony = App::new(&node);
+        ceremony.sas_on_sealed(Some(&Json::Null));
+        assert!(ceremony.hit_any());
+        // Freshness that can't be read holds the row; a store failure is
+        // retried.
+        write(&node, "DROP TABLE groups");
+        assert!(queue.holds(&row, &group));
+        let plain = App::new(&node);
+        assert_eq!(plain.group(&group), Err(Stop::Transient));
+        // A link that is down: the row runs again after the reconnect.
+        node.link.stop();
+        assert_eq!(
+            plain.request(Json::Object(Vec::new()), "m").await,
+            Err(Stop::NotConnected)
+        );
+    }
+
+    /// Every row whose port hasn't landed waits, queued, postponed after its
+    /// backoff: nothing is stored for it and nothing reaches the relay.
+    #[tokio::test]
+    async fn every_seam_postpones_its_row_and_sends_nothing() {
+        type Setup = fn(&Memory, &str, &str);
+        type Change = Box<dyn Fn(&Memory, &str, &str)>;
+        let set = |key: &'static str, value: &'static str| -> Change {
+            Box::new(move |node, _, msg_id| {
+                write(
+                    node,
+                    &format!(
+                        "UPDATE outbox SET payload = json_set(payload, '$.{key}', json('{value}')) \
+                         WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                    ),
+                );
+            })
+        };
+        let due: Setup = |node, _, _| write(node, "UPDATE groups SET last_own_commit_at = 0");
+        let kind = |k: &'static str| -> Change {
+            Box::new(move |node, _, msg_id| {
+                write(
+                    node,
+                    &format!(
+                        "UPDATE outbox SET kind = '{k}' WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                    ),
+                );
+            })
+        };
+        let cases: Vec<(&str, Change)> = vec![
+            ("a floor grant", set("floor", "true")),
+            ("a ceremony message", set("sas", r#"{"run": "r"}"#)),
+            ("a due cadence Update", Box::new(due)),
+            ("a commit", kind("commit")),
+            ("a leave proposal", kind("proposal")),
+            ("a frame", kind("frame")),
+        ];
+        for (name, setup) in cases {
+            let (_dir, node, group, mut peer) = connected().await;
+            let msg_id = queue(&node, &group);
+            setup(&node, &group, &msg_id);
+            step(&node).await;
+            assert_eq!(
+                row(&node, &msg_id),
+                [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+                "{name}: still queued, nothing stored"
+            );
+            let seq = query(
+                &node,
+                &format!(
+                    "SELECT seq FROM outbox WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                ),
+            );
+            let SqlValue::Integer(seq) = seq[0][0] else {
+                panic!("seq")
+            };
+            let postponed = lock(&node.outbox.sched).state().postponed;
+            assert_eq!(
+                postponed.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+                [seq],
+                "{name}: its row postponed"
+            );
+            assert!(
+                matches!(peer.from_runtime.try_recv(), Err(TryRecvError::Empty)),
+                "{name}: nothing sent"
+            );
+        }
+    }
+}

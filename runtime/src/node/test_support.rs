@@ -40,7 +40,13 @@ pub(crate) fn node_on_keys<M: crate::platform::Timer + 'static>(
     timer: Arc<M>,
     keys: Arc<dyn KeyStore>,
 ) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
-    node_set_up(clock, timer, keys, |_| {})
+    node_set_up(
+        clock,
+        timer,
+        keys,
+        Arc::new(NativeTransport::new().unwrap()),
+        |_| {},
+    )
 }
 
 /// [`node_on`] with its config changed by `configure` before it opens.
@@ -49,15 +55,40 @@ pub(crate) fn node_configured<M: crate::platform::Timer + 'static>(
     timer: Arc<M>,
     configure: impl FnOnce(&mut Config),
 ) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
-    node_set_up(clock, timer, Arc::new(MemoryKeyStore::new()), configure)
+    node_set_up(
+        clock,
+        timer,
+        Arc::new(MemoryKeyStore::new()),
+        Arc::new(NativeTransport::new().unwrap()),
+        configure,
+    )
 }
 
-fn node_set_up<M: crate::platform::Timer + 'static>(
+/// [`node`] on `clock`, `timer` and `transport`.
+pub(crate) fn node_with<
+    T: crate::platform::Transport + 'static,
+    M: crate::platform::Timer + 'static,
+>(
+    clock: Arc<FakeClock>,
+    timer: Arc<M>,
+    transport: Arc<T>,
+) -> (tempfile::TempDir, Node<T, M>, String) {
+    node_set_up(
+        clock,
+        timer,
+        Arc::new(MemoryKeyStore::new()),
+        transport,
+        |_| {},
+    )
+}
+
+fn node_set_up<T: crate::platform::Transport + 'static, M: crate::platform::Timer + 'static>(
     clock: Arc<FakeClock>,
     timer: Arc<M>,
     keys: Arc<dyn KeyStore>,
+    transport: Arc<T>,
     configure: impl FnOnce(&mut Config),
-) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
+) -> (tempfile::TempDir, Node<T, M>, String) {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
     let expected: Value =
         serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -88,7 +119,7 @@ fn node_set_up<M: crate::platform::Timer + 'static>(
         keys,
         clock,
         timer,
-        Arc::new(NativeTransport::new().unwrap()),
+        transport,
         Options {
             testing: Some(Seeded::new(expected["seed"].as_u64().unwrap())),
             ..Options::default()

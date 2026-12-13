@@ -306,6 +306,12 @@ impl Scheduler {
         self.throttled_until = now + pause;
     }
 
+    /// Forget row `seq`'s "not now" answers: the cadence Update's own row,
+    /// once it ran (`_refusals.pop`).
+    pub fn forget(&mut self, seq: i64) {
+        self.refusals.remove(&seq);
+    }
+
     /// Row `seq` ran to an end: `done` if it went through, which resets the
     /// shared backoff.
     pub fn finished(&mut self, seq: i64, done: bool) {

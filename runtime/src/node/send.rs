@@ -66,6 +66,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.send.wake.notify_one();
     }
 
+    /// Resolves once the outbox is woken (at once if it was woken since
+    /// the worker last waited).
+    pub(super) fn outbox_woken(&self) -> tokio::sync::futures::Notified<'_> {
+        self.send.wake.notified()
+    }
+
     /// How many times the outbox was woken.
     #[must_use]
     pub fn outbox_wakes(&self) -> u64 {
