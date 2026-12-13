@@ -1240,7 +1240,7 @@ candidates = [
     "runtime/tests/floor_rules_vectors.rs::the_facts_are_the_pythons",
     "testdata/runtime-floor-grant.json",
 ]
-note = "floor_write over seeded facts: refusals with no facts, a sender that may not grant or a non-member holder, copies and their keys, and 38 copies from a later epoch refused."
+note = "floor_write over seeded facts: refusals with no facts, a sender that may not grant or a non-member holder, copies and their keys, and copies from a later epoch refused."
 
 ["test_floor.py::test_a_legacy_summary_tells_a_floor_change_from_the_kept_facts"]
 area = "floor"
@@ -1268,7 +1268,7 @@ candidates = [
     "core/src/healthcheck.rs::nothing_listening_fails",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
 ]
-note = "The register scenarios' unsent_gone steps: an own grant's send failing after the group went answers nothing and takes nothing back."
+note = "The register scenarios' unsent steps after the group went: an own grant's send failing then answers nothing and takes nothing back."
 
 ["test_floor.py::test_moderated_triggers_the_holder_and_the_effective_moderator"]
 area = "floor"
