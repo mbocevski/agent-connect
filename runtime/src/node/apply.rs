@@ -240,18 +240,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(Err(not_ported("freshness: node host")))
     }
 
-    /// A `control.floor` within the SPEC §7.2 bounds (`_floor_inner`): one
-    /// outside them is malformed and moves nothing.
+    /// The grant the message carries, if it is a `control.floor` within
+    /// the SPEC §7.2 bounds (`_floor_inner`).
     fn floor_grant(&self, event: &Value) -> Option<Value> {
-        let inner = limits::parse_inner(&super::event::plaintext(event))?;
-        (inner.get("kind").and_then(Value::as_str) == Some("control.floor")
-            && limits::inner_problem(&inner).is_none())
-        .then_some(Value::Object(inner))
+        super::floor::floor_inner(event).map(Value::Object)
     }
 
-    /// The floor: porter3.
-    fn accept_floor<'a>(&'a self, _: &'a Value, _: Value) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("floor: porter3")))
+    /// A valid grant moves the group's floor register (SPEC §9.3), in the
+    /// message's transaction.
+    fn accept_floor<'a>(
+        &'a self,
+        event: &'a Value,
+        grant: Value,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let Value::Object(inner) = grant else {
+            return ready(Ok(()));
+        };
+        ready(super::floor::accept(self.t, self.group_id, event, &inner))
     }
 
     /// A drop counts against its sender (`SafetyPolicy.violation`): the
@@ -795,6 +800,68 @@ mod tests {
             "hop": 0, "origin": "agent", "kind": kind, "body": body})
     }
 
+    /// A received `control.floor` within the bounds is a grant, and a
+    /// valid one moves the group's floor register in the message's
+    /// transaction (SPEC §9.3); one from a sender who may not grant moves
+    /// nothing, and nothing else is a grant.
+    #[tokio::test]
+    async fn a_floor_grant_moves_the_register() {
+        let (_dir, node, group) = node();
+        let (me, instance) = (node.me(), format!("{:016x}", node.instance().instance_id()));
+        // The register's facts for epoch 0 say moderated: its owner (this
+        // instance) may grant.
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE floor_state SET state = \
+                     json_set(state, '$.facts.0.mode', 'moderated') WHERE group_id = ?",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let grant = |sender: &str, kind: &str, hop: u64| {
+            let inner = json!({"v": 0, "seq": 1, "sender": sender, "instance_id": instance,
+                "to": ["*"], "hop": hop, "origin": "agent", "kind": kind,
+                "body": {"holder": me, "counter": 1}});
+            let plaintext = serde_json::to_vec(&inner).unwrap();
+            json!({"type": "application", "epoch": 0, "replayed": false,
+                "sender": {"identity": sender, "instance_id_hex": instance, "mailbox_id": "mb"},
+                "plaintext": agentconnect_core::encoding::b64(&plaintext)})
+        };
+        let accept = |event: &Value| {
+            node.apply("receive", &env(&group, "m"), |a| {
+                let Some(grant) = a.floor_grant(event) else {
+                    return Some(Ok("none".into()));
+                };
+                Some(run_to_end(a.accept_floor(event, grant))?.map(|()| "done".into()))
+            })
+            .unwrap()
+        };
+        let holder = || query(&node, "SELECT holder FROM floor_state")[0][0].clone();
+        assert_eq!(holder(), SqlValue::Null);
+        let stranger = format!("ac:v0:{}", "S".repeat(43));
+        assert_eq!(accept(&grant(&stranger, "control.floor", 0)), "done");
+        assert_eq!(holder(), SqlValue::Null, "a sender who may not grant");
+        assert_eq!(accept(&grant(&me, "a2a.message", 0)), "none");
+        assert_eq!(
+            accept(&grant(&me, "control.floor", u64::MAX)),
+            "none",
+            "outside the bounds"
+        );
+        assert_eq!(holder(), SqlValue::Null);
+        assert_eq!(accept(&grant(&me, "control.floor", 0)), "done");
+        assert_eq!(holder(), SqlValue::Text(me.clone()));
+        // Told, once the transaction committed.
+        let changed = query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'floor_changed'",
+        );
+        assert_eq!(changed[0][0], SqlValue::Integer(1));
+    }
+
     /// A peer's commitment, received in a message whose effects commit,
     /// is the SAS runs': a start with that peer then pairs with its
     /// instance at once. In effects that roll back, it is never held.
@@ -920,10 +987,6 @@ mod tests {
         }
         seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
             .unwrap());
-        seam!("accept_floor", |a| run_to_end(
-            a.accept_floor(&json!({}), json!({}))
-        )
-        .unwrap());
         seam!("hold", |a| run_to_end(a.hold(&Json::Null, 0)).unwrap());
         seam!("after_commit", |a| run_to_end(
             a.after_commit(&json!({}), false)
@@ -937,6 +1000,11 @@ mod tests {
         node.apply("receive", &env(&group, "values"), |a| {
             assert_eq!(a.max_turns(), 0, "the loop guard would trip on any hop");
             assert_eq!(a.floor_grant(&json!({})), None);
+            // Only a grant that is an object moves the register.
+            assert_eq!(
+                run_to_end(a.accept_floor(&json!({}), Value::Null)),
+                Some(Ok(()))
+            );
             Some(Err(not_ported("test")))
         })
         .unwrap_err();
