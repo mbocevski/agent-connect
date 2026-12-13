@@ -6,6 +6,7 @@
 //! does nothing unless [`CHILD`] names a directory, and then aborts inside
 //! a transaction (no unwinding, no destructors, as a `SIGKILL` would).
 
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -86,7 +87,12 @@ fn a_failpoint_inside_a_transaction_leaves_the_database_as_it_was() {
 fn a_reopen_after_a_killed_write_is_consistent() {
     let dir = tempfile::tempdir().unwrap();
     made(dir.path());
-    let status = Command::new(std::env::current_exe().unwrap())
+    // The child aborts, which would make the system write a core dump of the
+    // whole test process on every run (and some hosts keep them): its core
+    // limit is 0, so it dies the same way and leaves nothing.
+    let status = Command::new("sh")
+        .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
         .args([
             "a_child_that_dies",
             "--exact",
@@ -102,6 +108,8 @@ fn a_reopen_after_a_killed_write_is_consistent() {
         .status()
         .unwrap();
     assert!(!status.success(), "the child died in its transaction");
+    // By the abort (SIGABRT is 6 on Linux and macOS), not by `sh` failing.
+    assert_eq!(status.signal(), Some(6), "{status:?}");
     // Its uncommitted pages reached the WAL before it died.
     let wal = std::fs::metadata(dir.path().join(format!("{DB}-wal"))).unwrap();
     assert!(wal.len() > 512 * 1024, "{} bytes in the WAL", wal.len());
