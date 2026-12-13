@@ -713,6 +713,17 @@ pub struct RateLimiter {
     order: BTreeMap<u64, Key>,
     stamp: u64,
     sweep_at: usize,
+    /// What the calls since [`RateLimiter::taken`] last drained counted, so
+    /// a caller can give it back ([`RateLimiter::give_back`]); `None`: not
+    /// recorded.
+    taken: Option<Vec<Taken>>,
+}
+
+/// One count a [`RateLimiter`] took: its window and its time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    key: Key,
+    at: f64,
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -734,6 +745,34 @@ impl RateLimiter {
             order: BTreeMap::new(),
             stamp: 0,
             sweep_at: SWEEP_FLOOR,
+            taken: None,
+        }
+    }
+
+    /// This limiter, recording what it counts until drained
+    /// ([`RateLimiter::taken`]).
+    #[must_use]
+    pub fn recording(mut self) -> Self {
+        self.taken = Some(Vec::new());
+        self
+    }
+
+    /// What it counted since the last call (none unless recording).
+    pub fn taken(&mut self) -> Vec<Taken> {
+        self.taken.as_mut().map_or_else(Vec::new, std::mem::take)
+    }
+
+    /// Give back counts it took: each comes out of its window, if the
+    /// window still holds it. A count is never given back twice: the caller
+    /// gives back what [`RateLimiter::taken`] handed it, once.
+    pub fn give_back(&mut self, taken: &[Taken]) {
+        for Taken { key, at } in taken {
+            if let Some((times, _)) = self.seen.get_mut(key)
+                // The very value it pushed: compared bit for bit.
+                && let Some(i) = times.iter().rposition(|t| t.to_bits() == at.to_bits())
+            {
+                times.remove(i);
+            }
         }
     }
 
@@ -844,6 +883,12 @@ impl RateLimiter {
                 .or_insert_with(|| (VecDeque::new(), 0))
                 .0
                 .push_back(now);
+            if let Some(taken) = self.taken.as_mut() {
+                taken.push(Taken {
+                    key: key.clone(),
+                    at: now,
+                });
+            }
         }
         true
     }

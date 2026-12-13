@@ -9,7 +9,8 @@
 //! with who may see it read from the same transaction, and handed to the
 //! events worker only once it commits; so is a wake of the delivery workers
 //! ([`InTx::wake_delivery`]). A body that fails rolls the whole of it back:
-//! nothing it wrote is kept, nothing it deferred runs and nobody is told.
+//! nothing it wrote is kept, nothing it deferred runs, nobody is told, and
+//! what it counted in memory is given back ([`after_commit::on_rollback`]).
 
 use std::cell::{Cell, RefCell, RefMut};
 

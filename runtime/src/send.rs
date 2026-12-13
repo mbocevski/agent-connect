@@ -821,7 +821,7 @@ type Scripted = dyn Fn(&Outbound) -> Decision + Send + Sync;
 /// ```
 pub struct Safety {
     defaults: Settings,
-    limiter: Mutex<RateLimiter>,
+    limiter: Arc<Mutex<RateLimiter>>,
     overrides: Box<Overrides>,
     tier_limits: Box<TierLimits>,
     hold: Box<HeldQueue>,
@@ -861,7 +861,7 @@ impl Safety {
     ) -> Self {
         Self {
             defaults,
-            limiter: Mutex::new(RateLimiter::new(clock, MAX_KEYS)),
+            limiter: Arc::new(Mutex::new(RateLimiter::new(clock, MAX_KEYS).recording())),
             overrides,
             tier_limits,
             hold,
@@ -975,6 +975,20 @@ impl Safety {
                 .with_refund(&mut refund);
             f(&mut policy, &mut hold)
         };
+        // What it counted is the caller's transaction's: given back unless
+        // that commits (a seam rolled it back, it failed, it panicked), so a
+        // message the relay delivers again never spends its sender's rate
+        // twice. A rate-limit drop commits: it counted nothing.
+        let taken = limiter.taken();
+        if !taken.is_empty() {
+            let limiter = Arc::clone(&self.limiter);
+            crate::after_commit::on_rollback(Box::new(move || {
+                // A limiter left poisoned isn't decided on again.
+                if let Ok(mut limiter) = limiter.lock() {
+                    limiter.give_back(&taken);
+                }
+            }));
+        }
         failure.into_inner().map_or(Ok(out), Err)
     }
 

@@ -948,6 +948,57 @@ mod tests {
         assert_eq!((node.acks_sent(), node.delivery_wakes()), (acks, wakes));
     }
 
+    /// A message the node can't finish yet (held for approval: a seam) is
+    /// redelivered by the relay, unacked, and decided again each time. Each
+    /// attempt's rate count is given back with its rolled-back transaction,
+    /// so the message is never dropped as rate-limited for its own
+    /// redeliveries, and keeps waiting for its port; the sender's rate is
+    /// whole for its other messages, and a real rate drop still counts.
+    #[tokio::test]
+    async fn a_message_waiting_on_a_seam_spends_none_of_its_senders_rate() {
+        let (_dir, node, group) = node();
+        overrides(
+            &node,
+            &group,
+            &json!({"require_approval": "inbound", "sender_per_minute": 3}),
+        );
+        let (before, acks) = (written(&node), node.acks_sent());
+        for attempt in 1..=6 {
+            let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                failed.reason, "not_ported:holds: porter3",
+                "attempt {attempt}"
+            );
+        }
+        assert_eq!(
+            (written(&node), node.acks_sent()),
+            (before, acks),
+            "nothing kept or acked"
+        );
+        // The whole rate is left: three messages pass, a fourth doesn't.
+        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        for msg_id in ["m-2", "m-3", "m-4", "m-5"] {
+            receive(&node, &group, msg_id, &event_of(&message(), false), true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id, decision, reason FROM audit WHERE direction = 'in' ORDER BY seq"
+            ),
+            [
+                ["m-2", "deliver", ""],
+                ["m-3", "deliver", ""],
+                ["m-4", "deliver", ""],
+                ["m-5", "drop", "rate_limited"],
+            ]
+            .map(|r| r.map(|s| SqlValue::Text(s.into())).to_vec())
+        );
+    }
+
     /// A restricted tier's message over its connection's daily budget is
     /// dropped as `tier_budget`, recorded and audited, and the human hears
     /// the budget is used up.

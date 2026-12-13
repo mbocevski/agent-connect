@@ -1202,10 +1202,11 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     // nothing recorded or counted, and the first's entry stays pending. The
     // first's own bytes again are its event, replayed, and counted no more.
     // (a) Once the first is recorded, a third with the same msg id is
-    // settled and acked, never decided again. Of the sender's rate (3 here)
-    // only the first attempts of `m-1` and of `m-reuse` were spent (an
-    // attempt is counted before its seam rolls it back, as the Python
-    // counts a message whose facts fail): it has room for exactly one more.
+    // settled and acked, never decided again. None of the sender's rate (1
+    // here) was spent: an attempt that a seam rolled back gave its count
+    // back (the first attempts of `m-1` and `m-reuse`), and the replay that
+    // recorded `m-reuse` isn't counted, as a replay never is. It has room
+    // for exactly one more.
     let sql = |text: &str| {
         databases
             .store()
@@ -1216,7 +1217,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     databases
         .store()
         .transaction(|tx| {
-            let Value::Object(limits) = json!({"sender_per_minute": 3}) else {
+            let Value::Object(limits) = json!({"sender_per_minute": 1}) else {
                 unreachable!()
             };
             agentconnect_runtime::store::policy::set_safety_overrides(tx, &group_id, &limits)
