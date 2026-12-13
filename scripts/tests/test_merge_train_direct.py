@@ -197,6 +197,10 @@ elif args[:2] == ["run", "list"]:
     for pr in state.values():
         if sha == pr["head"]:
             if pr.get("runs_fail"):
+                if pr["runs_fail"] is not True:
+                    # A number: fail that many times, then answer.
+                    pr["runs_fail"] -= 1
+                    save()
                 print("HTTP 502", file=sys.stderr)
                 sys.exit(1)
             print(json.dumps(take(pr, "runs") if "runs" in pr else []))
@@ -413,8 +417,11 @@ def test_a_cancelled_check_counts_as_failed(train: Train) -> None:
     assert train.recipes() == []
 
 
-def run_of(run: int, workflow: str = "ci") -> dict[str, Any]:
-    return {"databaseId": run, "workflowName": workflow}
+def run_of(run: int, workflow: str = "ci", started: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"databaseId": run, "workflowName": workflow}
+    if started is not None:
+        out["startedAt"] = started
+    return out
 
 
 def check_of(name: str, bucket: str, run: int) -> dict[str, str]:
@@ -1387,3 +1394,168 @@ def test_the_recipe_runs_the_script_beside_its_justfile() -> None:
     assert (
         'update-branch pr:\n    "{{ justfile_directory() }}/scripts/update-branch.sh" {{ pr }}\n'
     ) in justfile
+
+
+# -- a re-run of the older run is the current one --------------------------------------
+#
+# `startedAt` of a run is the start of its latest attempt: a re-run starts it again.
+# The run whose latest attempt started last is the current one, whatever its id.
+
+EARLIER = "2026-12-13T10:00:00Z"
+LATER = "2026-12-13T11:00:00Z"
+
+
+def test_a_green_rerun_of_the_lower_numbered_run_counts(train: Train) -> None:
+    """Two runs of ci on the head; the older was cancelled, then re-run and passed.
+    gh reports the required checks from the re-run, which has the lower id."""
+    train.prs(
+        p1={
+            "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
+            "checks": [[check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED]],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+    assert "waiting for" not in result.stdout
+
+
+def test_the_cancelled_run_of_the_higher_id_says_nothing_beside_a_green_rerun(
+    train: Train,
+) -> None:
+    train.prs(
+        p1={
+            "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
+            "checks": [
+                [
+                    check_of("ci-ok", "cancel", 2),
+                    check_of("ci-ok", "pass", 1),
+                    check_of("lint", "pass", 1),
+                    SCANNED,
+                ]
+            ],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+
+
+def test_a_failure_in_the_rerun_that_started_last_stops_the_train(train: Train) -> None:
+    train.prs(
+        p1={
+            "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
+            "checks": [
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED],
+            ],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "lint" in result.stderr
+    assert train.recipes() == []
+
+
+def test_a_pass_in_the_run_a_rerun_replaced_doesnt_count(train: Train) -> None:
+    """The higher id passed, but the lower one was re-run since and is pending."""
+    train.prs(
+        p1={
+            "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
+            "checks": [[check_of("ci-ok", "pass", 2), SCANNED]],
+        }
+    )
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert train.recipes() == []
+
+
+def test_runs_that_started_together_are_told_apart_by_id(train: Train) -> None:
+    train.prs(
+        p1={
+            "runs": [[run_of(1, started=LATER), run_of(2, started=LATER)]],
+            "checks": [[check_of("ci-ok", "cancel", 1), check_of("ci-ok", "pass", 2), SCANNED]],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["merge 1"]
+
+
+def test_another_workflows_runs_are_judged_on_their_own_start(train: Train) -> None:
+    train.prs(
+        p1={
+            "runs": [
+                [
+                    run_of(5, "ci", started=EARLIER),
+                    run_of(4, "ci", started=LATER),
+                    run_of(9, "codeql", started=EARLIER),
+                ]
+            ],
+            "checks": [
+                [
+                    check_of("ci-ok", "pass", 4),
+                    check_of("lint", "pass", 4),
+                    check_of("CodeQL", "pass", 9),
+                ]
+            ],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+
+
+# -- a wait that makes no progress says what it waits for ------------------------------
+
+
+def test_a_wait_names_the_required_check_that_is_missing(train: Train) -> None:
+    without = [check_of("lint", "pass", 1), SCANNED]
+    train.prs(
+        p1={
+            "runs": [[run_of(1)]],
+            "checks": [without, without, [check_of("ci-ok", "pass", 1), *without]],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("waiting for ci-ok (missing)") == 1
+
+
+def test_a_long_wait_says_so_again_every_fourth_poll(train: Train) -> None:
+    without = [check_of("lint", "pass", 1), SCANNED]
+    stuck = [without] * 9
+    train.prs(
+        p1={"runs": [[run_of(1)]], "checks": [*stuck, [check_of("ci-ok", "pass", 1), *without]]}
+    )
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    # Polls 1 (the list is new), 4 and 8 of the nine that lack it.
+    assert result.stdout.count("waiting for ci-ok (missing)") == 3
+
+
+def test_a_wait_names_a_pending_required_check_and_the_scan(train: Train) -> None:
+    pending = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "pass"}]
+    train.prs(p1={"checks": [pending, GREEN]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert "waiting for ci-ok (pending), CodeQL (missing)" in result.stdout
+
+
+def test_a_timeout_names_what_it_was_waiting_for(train: Train) -> None:
+    train.prs(p1={"runs": [[run_of(1)]], "checks": [[check_of("lint", "pass", 1)]]})
+    result = train.run("1", timeout=0)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert "still waiting for ci-ok (missing), CodeQL (missing)" in result.stderr
+
+
+def test_checks_that_cant_be_read_are_said_to_be_unreadable_after_a_few_polls(
+    train: Train,
+) -> None:
+    """The listing of runs fails for five polls, then answers."""
+    train.prs(p1={"runs_fail": 5, "runs": [[run_of(1)]], "checks": [GREEN]})
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    # Said once, at the fourth poll; the fifth is silent and the sixth reads.
+    assert result.stdout.count("the checks can't be read; still waiting") == 1
+    assert train.recipes() == ["merge 1"]

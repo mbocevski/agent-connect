@@ -280,15 +280,20 @@ update_branch() {
 
 # The PR's checks without those of a superseded run, one that a newer run of the
 # same workflow has replaced on this head: a cancelled one says nothing, and a pass
-# in one doesn't count for the commits now being tested. Prints nothing if the
-# runs can't be read, which the caller treats as pending.
+# in one doesn't count for the commits now being tested. The newer run is the one
+# whose latest attempt started last (`startedAt` is the start of the latest
+# attempt: a run that was re-run starts again), and the run id only breaks a tie,
+# or decides when no start is known. A re-run of the older run is the current one,
+# and its checks, which `gh pr checks` reports, count. Prints nothing if the runs
+# can't be read, which the caller treats as pending.
 current_checks() {
     local listed runs
     # gh exits non-zero while checks are pending, and on a network error.
     listed="$(gh pr checks "$pr" --json name,bucket,link 2>/dev/null || true)"
-    runs="$(gh run list --commit "$head" --limit 100 --json databaseId,workflowName 2>/dev/null)" || return 1
+    runs="$(gh run list --commit "$head" --limit 100 --json databaseId,workflowName,startedAt 2>/dev/null)" || return 1
     jq -c --argjson runs "$runs" '
-        ($runs | group_by(.workflowName) | map(max_by(.databaseId).databaseId)) as $newest
+        ($runs | group_by(.workflowName)
+            | map(max_by([(.startedAt // ""), .databaseId]).databaseId)) as $newest
         | ($runs | map(.databaseId)) as $known
         | map(select(
             (((.link // "") | capture("/actions/runs/(?<id>[0-9]+)") | .id | tonumber)? // null) as $id
@@ -399,11 +404,12 @@ rerun_unstarted() {
 # enough.
 wait_for_checks() {
     local start="$SECONDS" checks failed pending required missing check bucket
-    local unawaited scan_needed gate running reruns=0 rerun_asked=""
+    local unawaited scan_needed gate running reruns=0 rerun_asked="" lacking="" told="" polls=0
     gate="$(jq -Rn '[inputs | select(length > 0 and (startswith("#") | not))]' <"$root/.github/required-checks.txt")" \
         || stop "couldn't read .github/required-checks.txt"
     choose_unawaited
     while :; do
+        polls=$((polls + 1))
         if view; then
             if [[ "$head" == "$expected" ]]; then
                 rebased=0
@@ -426,15 +432,22 @@ wait_for_checks() {
                      | length' <<<"$checks")"
                 missing=0
                 required=0
+                lacking=""
                 while IFS= read -r check; do
                     [[ -z "$check" || "$check" == \#* ]] && continue
                     required=1
                     bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
-                    [[ "$bucket" == "pass" ]] || missing=1
+                    [[ "$bucket" == "pass" ]] || { missing=1; lacking="${lacking:+$lacking, }$check ($bucket)"; }
                 done <"$root/.github/required-checks.txt"
                 if [[ "$scan_needed" == 1 ]]; then
                     bucket="$(jq -r --arg n "$scan_result" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks")"
-                    [[ "$bucket" == "pass" ]] || missing=1
+                    [[ "$bucket" == "pass" ]] || { missing=1; lacking="${lacking:+$lacking, }$scan_result ($bucket)"; }
+                fi
+                # A wait that makes no progress says what it waits for: when the
+                # list changes, and every fourth poll while it doesn't.
+                if [[ -n "$lacking" ]] && { [[ "$lacking" != "$told" ]] || ((polls % 4 == 0)); }; then
+                    step checks "waiting for $lacking"
+                    told="$lacking"
                 fi
                 if [[ -z "$failed" && "$pending" == 0 && "$missing" == 0 && "$required" == 1 ]]; then
                     running="$(jq -r --arg scans "$scans" --arg waited "$waited" \
@@ -442,10 +455,13 @@ wait_for_checks() {
                     [[ -z "$running" ]] || step checks "not waiting for what the gates don't need: $running"
                     return 0
                 fi
+            elif [[ "$rebased" == 0 ]] && ((polls % 4 == 0)); then
+                # gh pr checks or gh run list failed, or answered with nothing usable.
+                step checks "the checks can't be read; still waiting"
             fi
         fi
         if ((SECONDS - start >= timeout_secs)); then
-            stop "timed out after ${timeout_secs}s waiting for checks"
+            stop "timed out after ${timeout_secs}s waiting for checks${lacking:+; still waiting for $lacking}"
         fi
         sleep "$poll_secs"
     done
