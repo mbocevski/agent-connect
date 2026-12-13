@@ -10,7 +10,7 @@
 //!
 //! What isn't on the node yet is a seam: the send path, which a copy of
 //! the floor for instances that joined, and a grant of this instance's,
-//! go out through (porter2). A seam records which port it hit
+//! go out through. A seam records which port it hit
 //! ([`FloorHost::seam`]) and fails, so the transaction rolls back and the
 //! message waits for that port.
 
@@ -20,6 +20,7 @@ use std::sync::PoisonError;
 use agentconnect_core::encoding::b64_decode;
 use serde_json::{Map, Value};
 
+use super::Node;
 use super::inbound::not_ported;
 use super::tx::InTx;
 use crate::floor::register::{self, ClientMember, Error, GrantError, Host};
@@ -27,10 +28,11 @@ use crate::inbound::{Failure, Kind};
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
+use crate::send::Stop;
 use crate::store::{MemberRow, groups, members, outbox};
 
 /// The send path: a copy of the floor, and a grant of this instance's.
-const SEND: &str = "send: porter2";
+const SEND: &str = "send path";
 
 /// The floor register's host over one of the node's transactions.
 pub(super) struct FloorHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -227,6 +229,43 @@ pub(super) fn accept<T: Transport + 'static, M: Timer + 'static>(
     }
 }
 
+/// The relay took this instance's `control.floor` `msg_id`
+/// (`FloorService.confirmed`), in a transaction of its own: for the outbox
+/// worker once the relay accepted the row. The write is final, and the
+/// instances that joined since it was sealed get a copy if it changes the
+/// settled value. A seam it hits (a copy goes through the send path) and a
+/// store failure postpone the row (`Stop::Transient`); a stored state it
+/// can't read fails it.
+///
+/// # Errors
+///
+/// [`Stop::Transient`] or [`Stop::Error`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the node's outbox worker calls it once the relay took a row"
+    )
+)]
+pub(super) fn floor_confirmed<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    group_id: &str,
+    msg_id: &str,
+) -> Result<(), Stop> {
+    node.transact(None, |t| {
+        let mut host = FloorHost::new(t);
+        let done = register::confirmed(&mut host, group_id, msg_id);
+        match host.seam() {
+            Some(port) => Err(not_ported(port)),
+            None => done.map_err(|e| failure(group_id, &e)),
+        }
+    })
+    .map_err(|f| match f.kind {
+        Kind::Fails => Stop::Error(f.reason),
+        _ => Stop::Transient,
+    })
+}
+
 /// The register's failure as the node reports it: the store's is
 /// transient, the rest fail the message alone.
 fn failure(group_id: &str, e: &Error) -> Failure {
@@ -283,7 +322,7 @@ mod tests {
             assert!(matches!(host.epoch("not base64!"), Err(Error::Host(_))));
             assert!(host.queue_copy(&group, Json::Null, Vec::new()).is_err());
             assert!(host.queue_grant(&group, Json::Null, "human").is_err());
-            assert_eq!(host.seam(), Some(SEND));
+            assert_eq!(host.seam(), Some("send path"));
             Ok(())
         })
         .unwrap();
@@ -416,7 +455,7 @@ mod tests {
             .transact(None, |t| accept(t, &group, &event, &inner))
             .unwrap_err();
         assert_eq!(got.kind, Kind::WaitsUnbounded, "{got:?}");
-        assert!(got.reason.starts_with("not_ported"), "{got:?}");
+        assert_eq!(got.reason, "not_ported:send path", "{got:?}");
         assert_eq!(floor_row(&node, &group), before, "nothing kept");
     }
 
@@ -465,5 +504,87 @@ mod tests {
         let refused = core(&agentconnect_core::Error::Malformed("policy"));
         assert!(matches!(refused, Error::Host(_)), "{refused:?}");
         assert_eq!(failure(group, &refused).kind, Kind::Fails);
+    }
+
+    /// The group's floor register state, with `pending` this instance's
+    /// own grant `msg_id` at `[epoch, counter, me, instance]`, and `joins`.
+    fn pending_grant(node: &crate::node::test_support::Native, group: &str, joins: &Value) {
+        let me = node.me();
+        let instance = format!("{:016x}", node.instance().instance_id());
+        let pending = json!({"m-own": [0, 1, me, instance]});
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE floor_state SET state = json_set(state, \
+                     '$.facts.0.mode', 'moderated', '$.pending', json(?), '$.joins', json(?)) \
+                     WHERE group_id = ?",
+                    &[
+                        SqlValue::Text(pending.to_string()),
+                        SqlValue::Text(joins.to_string()),
+                        SqlValue::Text(group.into()),
+                    ],
+                )
+                .map(drop)?;
+                // Its write, which counts once it is no longer pending.
+                let key = crate::floor::Key {
+                    epoch: 0,
+                    counter: 1,
+                    sender: me.clone(),
+                    instance: instance.clone(),
+                };
+                crate::store::floor::add_write(
+                    tx,
+                    group,
+                    &key,
+                    crate::floor::WriteKind::Grant,
+                    Some(&me),
+                )
+                .map(drop)
+            })
+            .unwrap();
+    }
+
+    /// Once the relay took this instance's grant, it is no longer pending.
+    /// A msg id that isn't one of its pending grants, and a group with no
+    /// floor row, change nothing.
+    #[tokio::test]
+    async fn a_confirmed_grant_is_no_longer_pending() {
+        let (_dir, node, group) = node();
+        pending_grant(&node, &group, &json!({}));
+        floor_confirmed(&node, &group, "m-other").unwrap();
+        assert!(floor_row(&node, &group).1["pending"].get("m-own").is_some());
+        floor_confirmed(&node, &group, "m-own").unwrap();
+        assert_eq!(floor_row(&node, &group).1["pending"], json!({}));
+        floor_confirmed(&node, "no-such-group", "m-own").unwrap();
+    }
+
+    /// A confirmation that changes what instances that joined later were
+    /// told needs a copy, the send path's seam: the row is postponed, and
+    /// nothing is kept. A state it can't read fails the row.
+    #[tokio::test]
+    async fn a_confirmation_needing_a_copy_is_postponed() {
+        let (_dir, node, group) = node();
+        let later = json!({"1": {"identities": ["ac:v0:later"], "copier": true}});
+        pending_grant(&node, &group, &later);
+        let before = floor_row(&node, &group);
+        assert_eq!(
+            floor_confirmed(&node, &group, "m-own"),
+            Err(Stop::Transient)
+        );
+        assert_eq!(floor_row(&node, &group), before, "nothing kept");
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE floor_state SET state = '{\"facts\": 5}'", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        assert!(matches!(
+            floor_confirmed(&node, &group, "m-own"),
+            Err(Stop::Error(_))
+        ));
     }
 }
