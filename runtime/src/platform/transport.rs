@@ -43,7 +43,12 @@ pub enum TransportError {
 }
 
 /// One HTTP request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the method, the URL's origin, the header names and the
+/// body's length, never a header value, the URL's path or query, or the
+/// body: a request carries credentials and content, and a `{:?}` in a log or
+/// a failed assertion must not print them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     /// `GET`, `POST`, `DELETE`.
     pub method: String,
@@ -56,7 +61,10 @@ pub struct HttpRequest {
 }
 
 /// One HTTP response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the status, the header names and the body's length, never a
+/// header value or the body.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// The status code.
     pub status: u16,
@@ -64,6 +72,41 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+/// The scheme and host of a URL, without credentials, port, path or query.
+fn origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<not a URL>".into();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}")
+}
+
+fn names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("origin", &origin(&self.url))
+            .field("header_names", &names(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("header_names", &names(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpResponse {
@@ -232,6 +275,70 @@ impl Transport for MemoryTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request() -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            url: "https://user:pw@directory.example.org:8443/v0/listings?token=s3cret-query#frag"
+                .into(),
+            headers: vec![
+                ("authorization".into(), "Bearer s3cret-header".into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: b"s3cret-body".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_requests_debug_names_its_headers_and_counts_its_body_and_nothing_else() {
+        let shown = format!("{:?}", request());
+        assert!(shown.contains("POST"), "{shown}");
+        assert!(shown.contains("authorization"), "{shown}");
+        assert!(shown.contains("content-type"), "{shown}");
+        assert!(shown.contains("body_len: 11"), "{shown}");
+        assert!(
+            shown.contains("https://directory.example.org:8443"),
+            "{shown}"
+        );
+        for secret in [
+            "s3cret",
+            "Bearer",
+            "application/json",
+            "user",
+            "pw@",
+            "/v0/listings",
+            "frag",
+        ] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(!format!("{:#?}", request()).contains("s3cret"));
+    }
+
+    #[test]
+    fn a_responses_debug_names_its_headers_and_counts_its_body_and_nothing_else() {
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![("set-cookie".into(), "session=s3cret-cookie".into())],
+            body: b"s3cret-body".to_vec(),
+        };
+        let shown = format!("{response:?}");
+        assert!(shown.contains("status: 200"), "{shown}");
+        assert!(shown.contains("set-cookie"), "{shown}");
+        assert!(shown.contains("body_len: 11"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(!format!("{response:#?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn a_url_that_is_not_one_shows_nothing_of_itself() {
+        let mut r = request();
+        r.url = "s3cret-not-a-url".into();
+        let shown = format!("{r:?}");
+        assert!(
+            shown.contains("<not a URL>") && !shown.contains("s3cret"),
+            "{shown}"
+        );
+    }
 
     #[tokio::test]
     async fn a_memory_connection_carries_frames_both_ways_and_closes() {

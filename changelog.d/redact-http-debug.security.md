@@ -1,0 +1,1 @@
+- The runtime's `Debug` output for an HTTP request or response shows the method, the URL's origin, the header names and the body length only, never a header value, a URL path or query, or a body, and a failed inbound frame is logged with its type only when the runtime knows that type.
