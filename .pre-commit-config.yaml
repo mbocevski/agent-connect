@@ -190,6 +190,13 @@ repos:
         entry: uv run --no-project python scripts/classify_tests.py
         files: ^(daemon/tests/.*\.(py|toml)|scripts/classify_tests\.py)$
         pass_filenames: false
+      - id: coverage-map
+        priority: 10
+        name: python_internal tests mapped to their Rust coverage (daemon/tests/coverage-transfer.toml)
+        language: system
+        entry: uv run --no-project python scripts/coverage_transfer.py
+        files: ^(daemon/tests/(contract|coverage-transfer)\.toml|scripts/coverage_transfer\.py)$
+        pass_filenames: false
       - id: ty
         priority: 20
         name: ty check
