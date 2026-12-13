@@ -18,7 +18,7 @@ use agentconnect_runtime::store::policy::{
     self, AuditKeep, AuditRow, TranscriptKeep, TranscriptRow,
 };
 use agentconnect_runtime::store::queue::{self, Audience};
-use agentconnect_runtime::store::{events, inbox, outbox, settled, tasks};
+use agentconnect_runtime::store::{events, inbox, knocks, outbox, settled, tasks};
 use sha2::{Digest, Sha256};
 
 fn testdata(name: &str) -> PathBuf {
@@ -182,6 +182,27 @@ fn a_transcript_entry_is_all_or_nothing() {
         |tx| policy::transcript_add(tx, &row("m1"), keep),
         // Its insert, its total, and a trim of the entry before it.
         |tx| policy::transcript_add(tx, &row("m2"), keep),
+    );
+}
+
+/// A listing seen: the check of its directory's live marks, its row, then
+/// the pruning by age and by each directory's cap (a row seen long ago, its
+/// mark spent, is pruned).
+#[test]
+fn a_listing_seen_is_all_or_nothing() {
+    let (now, keep_since) = (1_800_000_000, 1_800_000_000 - 90 * 86_400);
+    let row = |name: &str, seen_at: i64, hw_issued_at: Option<i64>| knocks::SeenRow {
+        directory: "directory.example.org".into(),
+        name: name.into(),
+        hw_issued_at,
+        seen_at,
+        ..knocks::SeenRow::default()
+    };
+    all_or_nothing(
+        "put_seen",
+        |tx| knocks::put_seen(tx, &row("old", keep_since - 1, None), 0, keep_since - 1).map(drop),
+        // A new listing with a live mark, so its directory's marks are counted.
+        |tx| knocks::put_seen(tx, &row("new", now, Some(now)), keep_since, now).map(drop),
     );
 }
 
