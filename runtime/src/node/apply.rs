@@ -1565,6 +1565,36 @@ mod tests {
             Err::<(), _>(not_ported("test: roll back"))
         })
         .unwrap_err();
+        // The core refuses to sign an introduction with no lifetime; a store that
+        // can't read the group is an internal error; an agent's day of
+        // introductions that can't be read is corrupt, and refuses.
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            let unknown = [7; 16];
+            let origin = agentconnect_core::introduction::Origin::Human;
+            let someone = identity_for("someone");
+            let core = host.create_introduction(&unknown, &someone, &introduced, 0, 0, origin);
+            assert!(core.is_err());
+            t.stored(|tx| kv::set(tx, &format!("introductions/agent_sent/{group}"), "{}"))?;
+            let corrupt = introductions::introduce(&host, Asker::Agent, &group, &introduced, false);
+            assert!(corrupt.is_err());
+            t.stored(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))?;
+            assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 500);
+            Err::<(), _>(not_ported("test: roll back"))
+        })
+        .unwrap_err();
+        // A message id the random source couldn't make: the id is empty, and
+        // the queueing fails, so nothing goes out under it.
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            assert_eq!(host.msg_id().len(), 22, "the random source works");
+            let inner = host.inner("k", &Json::Null, &[], "agent", 0);
+            assert_eq!(host.no_msg_id(), "");
+            let queued = host.transaction(&mut |tx| host.enqueue_app(tx, &group, &inner, ""));
+            assert!(queued.is_err());
+            Err::<(), _>(not_ported("test: roll back"))
+        })
+        .unwrap_err();
     }
 
     /// What a received introduction counted is given back when its

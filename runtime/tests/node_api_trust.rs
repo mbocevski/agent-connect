@@ -5,8 +5,9 @@
 //! Python's after every call. The Python side is
 //! `daemon/tests/test_api_vectors.py`.
 //!
-//! The introduce route and the succession's vote, withdrawal and present
-//! commit wait for the groups' port (porter2): they answer `501 not_ported`
+//! A human's introduction in an active group waits for the group's
+//! freshness on the node, and the succession's vote, withdrawal and
+//! present commit wait for the groups' port: they answer `501 not_ported`
 //! here where the Python answered, and leave every table as it was.
 
 use std::collections::BTreeMap;
@@ -381,12 +382,19 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                 };
                 let got =
                     node.introduce(asker, s("group_id"), s("identity"), flag("confirm_stale"));
-                // The groups' port first: refused before anything, and
-                // nothing written.
-                let e = got.expect_err("introduce waits for the groups' port");
-                assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "step {i}");
-                assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
-                continue;
+                // A human's introduction in an active group asks whether the
+                // group is stale, which waits for freshness on the node:
+                // refused before anything, and nothing written. Everything
+                // else answers as the Python does.
+                if let Err(e) = &got
+                    && e.status == 501
+                {
+                    assert_eq!(s("origin"), "human", "step {i}");
+                    assert!(e.message.contains("freshness"), "step {i}: {e:?}");
+                    assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
+                    continue;
+                }
+                got
             }
             other => panic!("an operation: {other}"),
         };
