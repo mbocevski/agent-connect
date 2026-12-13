@@ -1119,3 +1119,26 @@ fn a_stored_group_id_that_is_not_one_fails_closed() {
         "{log:?}"
     );
 }
+
+/// A rule gone since it decided (its re-check scripted to stand): its knock's
+/// group is the restricted tier's, never the main agent's.
+#[test]
+fn a_gone_rules_knock_is_the_restricted_tiers() {
+    let (_dir, owner, setup) = fresh();
+    seed(
+        &owner,
+        setup["ids"]["alice"].as_str().unwrap(),
+        "auto",
+        Some("no-such-rule"),
+        "",
+    );
+    script(&owner, json!({"stands": true}));
+    owner.approve_auto("kn-1").unwrap();
+    assert_eq!(status(&owner), "approving");
+    let tiers = owner
+        .host()
+        .store
+        .transaction(|tx| Ok(rows(tx, "SELECT tier FROM groups WHERE hidden = 1")))
+        .unwrap();
+    assert_eq!(tiers, json!([[1]]));
+}
