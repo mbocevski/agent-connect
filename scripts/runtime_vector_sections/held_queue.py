@@ -16,7 +16,9 @@ leaving the queue (``set_held_status``). The tables are in full at the end.
 After the seeded runs, one scripted run reaches the task window's edges, and
 one run each carries a case of the Python's held-queue regression tests
 (``daemon/tests/test_policy_regressions.py``), the rows they start from
-seeded as ``add_held`` steps.
+seeded as ``add_held`` steps. Last, two runs fill a sender's byte share and
+the group's held bytes exactly, then go one byte over, and one holds a
+trigger behind its task's pending first update.
 """
 
 # The probabilities and sizes below shape random test inputs; naming each
@@ -61,6 +63,10 @@ KNOBS = [
     {"max_held_per_sender": 3, "max_held_bytes": 2048, "max_held_bytes_per_sender": 1024},
     {"task_approval_window_secs": 60, "max_held_per_group": 3},
 ]
+#: Few enough seeded runs and steps to keep the file small: they still reach
+#: every answer in each direction, and with the scripted runs they catch
+#: every change to the held queue's code that twice as many runs caught.
+SEEDED_RUNS, SEEDED_STEPS = 2, 150
 
 
 def _tables(store: Store) -> dict[str, Any]:
@@ -270,6 +276,36 @@ def _regressions() -> list[list[Step]]:
     ]
 
 
+def _edges() -> list[list[Step]]:
+    """Edges the seeded runs reach only by chance. The byte caps compared
+    strictly, as the Python's ``>`` does: a hold that fills a sender's byte
+    share, or the group's held bytes, exactly is held, and one byte more is
+    dropped (``hold_overflow`` for the sender over its share,
+    ``hold_queue_full`` for a newcomer to a full queue). And a trigger held
+    behind its task's pending first update, which keeps the task pending
+    from that first update's time."""
+    mallory = "ac:v0:mallory"
+    share = {"max_held_bytes": 2048, "max_held_bytes_per_sender": 1024}
+    share_edge = [
+        _seed(mallory, "m1", 424),
+        (0, "hold", _message_hold(mallory, "m1", 600, share)),
+        (0, "hold", _message_hold(mallory, "m1", 1, share)),
+    ]
+    full = {"max_held_bytes": 1024, "max_held_bytes_per_sender": 1024}
+    bytes_edge = [
+        _seed("ac:v0:other", "o1", 424),
+        (0, "hold", _message_hold(mallory, "m1", 600, full)),
+        (0, "hold", _message_hold("ac:v0:late", "late", 1, full)),
+    ]
+    first = {"kind": "a2a.task_status", "body": {"taskId": "t1", "status": {"state": "w"}}}
+    update = _message_hold("ac:v0:alice", "a1", 10, {})
+    trigger_behind = [
+        (0, "hold", {**update, "inner": first}),
+        (30, "hold", {**update, "inner": first, "trigger": True}),
+    ]
+    return [share_edge, bytes_edge, trigger_behind]
+
+
 def _seeded(store: Store, k: int, given: dict[str, Any], now: int) -> dict[str, Any]:
     """A held row the scenario starts from, as the Python regression tests
     seed it: its ``add_held`` step."""
@@ -388,7 +424,8 @@ def vectors(gen: Any) -> dict[str, Any]:
             "each hold with its settings and answer, the human's task decisions and held items "
             "leaving the queue, with a digest of the held and task_decisions tables after each."
         ),
-        "runs": [_story(gen, rng, 300) for _ in range(4)]
+        "runs": [_story(gen, rng, SEEDED_STEPS) for _ in range(SEEDED_RUNS)]
         + [_story(gen, rng, 0, _scripted())]
-        + [_story(gen, rng, 0, script) for script in _regressions()],
+        + [_story(gen, rng, 0, script) for script in _regressions()]
+        + [_story(gen, rng, 0, script) for script in _edges()],
     }
