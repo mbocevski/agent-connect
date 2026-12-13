@@ -464,7 +464,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 /// A worker that panics, while being made or run, is caught and the same:
 /// logged as `worker_panicked` with its name only (the panic's payload may
 /// carry data, so it is never logged) and started again after `backoff`, so
-/// the task it shares with other workers goes on.
+/// the task it shares with other workers goes on. Only a worker still
+/// running as the node stops is dropped outside the catch, by the stop: a
+/// panic as it is dropped then goes on, but the node is stopping anyway.
 pub async fn supervised<M: Timer>(
     name: &'static str,
     worker: impl Fn() -> Task,
