@@ -71,29 +71,25 @@ pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageEr
 ///
 /// # Errors
 ///
-/// [`StorageError::Backend`].
+/// [`StorageError::Backend`], or [`StorageError::Aborted`] when its step
+/// can't be rolled back ([`crate::store::savepoint`]: the caller's
+/// transaction is then poisoned, and keeps nothing).
 pub fn give_back(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<(), StorageError> {
     // All or none, as the take: a store error between two writes takes back
     // the first, even if the caller then commits.
-    tx.execute("SAVEPOINT tier_budget_give_back", &[])?;
-    let written = items.iter().try_for_each(|item| {
-        tx.execute(
-            "UPDATE tier_budgets SET used = MAX(used - ?, 0) WHERE key = ? AND day = ?",
-            &[
-                SqlValue::Integer(item.amount),
-                SqlValue::Text(item.key.clone()),
-                SqlValue::Integer(day),
-            ],
-        )
-        .map(drop)
-    });
-    if let Err(e) = written {
-        tx.execute("ROLLBACK TO tier_budget_give_back", &[])?;
-        tx.execute("RELEASE tier_budget_give_back", &[])?;
-        return Err(e);
-    }
-    tx.execute("RELEASE tier_budget_give_back", &[])?;
-    Ok(())
+    crate::store::savepoint(tx, |tx| {
+        items.iter().try_for_each(|item| {
+            tx.execute(
+                "UPDATE tier_budgets SET used = MAX(used - ?, 0) WHERE key = ? AND day = ?",
+                &[
+                    SqlValue::Integer(item.amount),
+                    SqlValue::Text(item.key.clone()),
+                    SqlValue::Integer(day),
+                ],
+            )
+            .map(drop)
+        })
+    })
 }
 
 /// Forget the budgets last used before `before_day` (`tier_budget_purge`).
