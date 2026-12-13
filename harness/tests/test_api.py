@@ -620,13 +620,20 @@ async def test_api_hardening(
 ) -> None:
     api = await serve(cluster, "h", sockdir, auto_approve=False)
     addr = str(api.server.address)
-    monkeypatch.setattr("agentconnect.runtime.api.HEADER_TIMEOUT", 0.3)
+    # The first connection must still be waiting when the test looks for it, and
+    # on a slow runner a stall of the loop can be longer than a short timeout: it
+    # gets a long one, and only the second, whose 408 the test waits for, a short one.
+    monkeypatch.setattr("agentconnect.runtime.api.HEADER_TIMEOUT", 60.0)
     monkeypatch.setattr("agentconnect.runtime.api.MAX_PENDING", 1)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
     reader, writer = await asyncio.open_unix_connection(addr)
     writer.write(b"GET /v0/status HTTP/1.1\r\n")
     await writer.drain()
-    await until(lambda: len(api.server._pending) == 1)
+    try:
+        await until(lambda: len(api.server._pending) == 1)
+    except TimeoutError:
+        pytest.fail(f"the first connection was never pending: {len(api.server._pending)} are")
+    monkeypatch.setattr("agentconnect.runtime.api.HEADER_TIMEOUT", 0.3)
     # A connection that hasn't sent its request yet gives way to a new one
     # when no room is left (503)...
     r2, w2 = await asyncio.open_unix_connection(addr)
