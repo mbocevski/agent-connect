@@ -74,14 +74,14 @@ note = "Leans on the module-level Store import only; pins that a pooled keep-ali
 ["test_a2a_adapter.py::test_a_full_old_seen_file_imports_in_one_transaction_at_adapter_start"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_heard_of_an_event",
     "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_took_a_message",
     "harness/tests/test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list",
 ]
-note = ""
+note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
 
 ["test_a2a_adapter.py::test_a_msg_id_from_another_sender_is_not_a_redelivery"]
 area = "a2a_adapter"
@@ -166,10 +166,10 @@ note = "Leans on the module-level Store import only; pins that an exception in t
 ["test_a2a_adapter.py::test_an_old_plain_seen_file_moves_into_the_encrypted_database"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = ["core/src/provider.rs::the_database_file_holds_no_plaintext"]
-note = ""
+note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
 
 ["test_a2a_adapter.py::test_an_unreachable_agent_is_logged_with_what_failed_underneath"]
 area = "a2a_adapter"
@@ -197,10 +197,10 @@ note = "Leans on the module-level Store import only; pins that an agent that nev
 ["test_a2a_adapter.py::test_an_unreadable_old_seen_file_is_deleted_all_the_same"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
 
 ["test_a2a_adapter.py::test_context_is_batched_and_bounded"]
 area = "a2a_adapter"
