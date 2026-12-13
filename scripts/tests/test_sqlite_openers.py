@@ -36,20 +36,31 @@ ANY_OPEN = re.compile(
 #: opening a connection, whatever the pool, the options or the alias it comes
 #: from (``Pool::<Sqlite>::connect``, a parsed ``SqliteConnectOptions``, an
 #: aliased ``SqlitePoolOptions``). A heuristic guard: it reads the text, so
-#: exotic aliasing beyond this goes unseen.
+#: exotic aliasing beyond this goes unseen: a pool made through a trait object
+#: or a type the file never names as SQLite, a macro defined in another file.
 SQLX_SQLITE = re.compile(
-    r"\bSqlite(?:Pool|Connect|Connection)\w*|\bPool::<Sqlite>|\bsqlx::sqlite\b"
+    r"\bSqlite(?:Pool|Connect|Connection)\w*|\bPool::<Sqlite>|\bsqlx::sqlite\b|\bSqlite\b"
 )
 CONNECT = re.compile(r"::connect\(|\.connect\(|\bconnect_with\(|\bconnect_lazy\(")
 #: An alias hides what a type is: not used for the SQLite types.
 ALIASED = re.compile(r"\bSqlite(?:Pool|Connect|Connection)\w* as\b")
 
 
+USE_LINES = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?use [^;]*;", re.MULTILINE)
+
+
+def _segments(text: str) -> list[str]:
+    """The code of ``text`` split at its functions, with each segment's `use`
+    lines taken out: what comes before the first function (a macro, a static)
+    is looked at too."""
+    return [USE_LINES.sub("", body) for body in FUNCTION.split(_code(text))]
+
+
 def _first_open(file_text: str, body: str) -> re.Match[str] | None:
     """Where ``body`` first opens a connection: a known constructor, or, in a
     file that uses sqlx's SQLite types, any ``connect`` call."""
     found = [m for m in (ANY_OPEN.search(body),) if m]
-    if SQLX_SQLITE.search(file_text):
+    if SQLX_SQLITE.search(_code(file_text)):
         found += [m for m in (CONNECT.search(body),) if m]
     return min(found, key=lambda m: m.start()) if found else None
 
@@ -129,9 +140,9 @@ def _code(text: str) -> str:
 def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
     opening, missing = [], []
     for rel, text in _sources().items():
-        for body in FUNCTION.split(_code(text)):
+        for body in _segments(text):
             found = _first_open(text, body)
-            if found is None or body.lstrip().startswith(("//", "use ")):
+            if found is None:
                 continue
             name = f"{rel}: {body.split('(', 1)[0].strip()}"
             if name == f"{HELPERS}: init_sqlite":
@@ -196,12 +207,12 @@ def _unprepared(rel: str, text: str) -> tuple[list[str], list[str]]:
     with no set-up before the first open."""
     opening: list[str] = []
     missing: list[str] = []
-    for body in FUNCTION.split(_code(text)):
+    for body in _segments(text):
         found = _first_open(text, body)
         when = OPEN_WHEN.search(body)
         if when is not None and (found is None or when.start() < found.start()):
             found = when
-        if found is None or body.lstrip().startswith(("//", "use ")):
+        if found is None:
             continue
         name = f"{rel}: {body.split('(', 1)[0].strip()}"
         opening.append(name)
@@ -252,6 +263,32 @@ async fn t() {
 use sqlx::sqlite::SqlitePool;
 async fn t() {
     let _pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+}
+""",
+    "pool options of Sqlite": """
+use sqlx::{pool::PoolOptions, Sqlite};
+async fn t() {
+    let _pool = PoolOptions::<Sqlite>::new().connect("sqlite::memory:").await.unwrap();
+}
+""",
+    "a generic helper": """
+use sqlx::Sqlite;
+async fn pool_of<D: sqlx::Database>(url: &str) -> sqlx::Pool<D> {
+    sqlx::Pool::<D>::connect(url).await.unwrap()
+}
+async fn t() {
+    let _pool = pool_of::<Sqlite>("sqlite::memory:").await;
+}
+""",
+    "a macro before the first function": """
+use sqlx::sqlite::SqlitePoolOptions;
+macro_rules! pool {
+    () => {
+        SqlitePoolOptions::new().connect("sqlite::memory:").await.unwrap()
+    };
+}
+async fn t() {
+    let _pool = pool!();
 }
 """,
     "open_when": """
