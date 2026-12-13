@@ -12,7 +12,9 @@
 # (/proc, or ps where there is no /proc). Without PRE_COMMIT_TO_REF nothing
 # is being pushed (the hook was run by hand) and it passes. AC_PUSH_ARGS (the
 # push's arguments after `git push`, one per line) replaces the lookup, for
-# tests.
+# tests. With no refspec on the command line, the configuration decides: a
+# `remote.<name>.push`, or a push.default that pushes more than the current
+# branch (matching, nothing, anything unknown), stops the push too.
 set -uo pipefail
 
 fail() {
@@ -83,6 +85,21 @@ done <<<"$pushed"
 if [[ "${#positional[@]}" -gt 2 ]]; then
     fail "this push carries ${#positional[@]} refspecs minus the remote, and the other hooks see only the first"
 fi
-if [[ "${#positional[@]}" -eq 2 && "${positional[1]}" == *'*'* ]]; then
-    fail "the refspec '${positional[1]}' is a pattern"
+if [[ "${#positional[@]}" -eq 2 ]]; then
+    if [[ "${positional[1]}" == *'*'* ]]; then
+        fail "the refspec '${positional[1]}' is a pattern"
+    fi
+    exit 0
 fi
+
+# No refspec on the command line: git pushes what the configuration says, which
+# can be several refs.
+remote="${PRE_COMMIT_REMOTE_NAME:-${positional[0]:-origin}}"
+if [[ -n "$(git config --get-all "remote.$remote.push" 2>/dev/null)" ]]; then
+    fail "remote.$remote.push in the git configuration names the refs this push carries"
+fi
+default="$(git config push.default 2>/dev/null || true)"
+case "$default" in
+"" | simple | current | upstream | tracking) ;;
+*) fail "push.default=$default pushes more than the current branch" ;;
+esac
