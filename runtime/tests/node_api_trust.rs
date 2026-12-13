@@ -146,7 +146,7 @@ fn open() -> (tempfile::TempDir, Native, String) {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let keys = MemoryKeyStore::new();
+    let keys = Arc::new(MemoryKeyStore::new());
     keys.put(
         DB_KEY,
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
@@ -164,7 +164,7 @@ fn open() -> (tempfile::TempDir, Native, String) {
     cfg.relay_host = "relay.test".to_owned();
     let node = Node::open(
         &cfg,
-        &keys,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
         Arc::new(FakeClock::new(Duration::from_secs(1_735_689_600))) as Arc<dyn Clock>,
         Arc::new(TokioTimer),
         Arc::new(NativeTransport::new().unwrap()),

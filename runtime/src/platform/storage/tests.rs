@@ -402,3 +402,31 @@ fn without_waiting_restores_the_busy_timeout_however_it_ends() {
     assert!(panicked.is_err());
     assert_eq!(busy_timeout(&conn), 5000);
 }
+
+/// A transaction marks its thread while it runs (so a store write a
+/// callback would make refuses instead of waiting on the same lock), and
+/// the mark goes however it ends: committed, failed or panicked. Another
+/// thread never sees it.
+#[test]
+fn a_transaction_marks_its_thread_while_it_runs() {
+    let store = MemoryStorage::new();
+    assert!(!in_transaction());
+    let inside = store
+        .transaction(|_| {
+            Ok((
+                in_transaction(),
+                std::thread::spawn(in_transaction).join().unwrap(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(inside, (true, false), "this thread, not another");
+    assert!(!in_transaction(), "committed");
+    let failed: Result<(), _> = store.transaction(|_| Err(StorageError::Backend("x".into())));
+    assert!(failed.is_err());
+    assert!(!in_transaction(), "failed");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.transaction(|_| -> Result<(), StorageError> { panic!("injected") });
+    }));
+    assert!(panicked.is_err());
+    assert!(!in_transaction(), "panicked");
+}

@@ -115,6 +115,39 @@ pub trait Storage: Send + Sync {
     ) -> Result<R, StorageError>;
 }
 
+thread_local! {
+    /// The store transactions open on this thread ([`in_transaction`]).
+    static OPEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a store transaction is open on this thread. A connection's lock
+/// isn't reentrant: what would open another transaction (a store write a
+/// callback makes) refuses on it rather than wait for itself.
+#[must_use]
+pub fn in_transaction() -> bool {
+    OPEN.with(|open| open.get() > 0)
+}
+
+/// Counts a transaction open on this thread for as long as it lives,
+/// however its body ends (an error, a panic).
+#[cfg(feature = "sqlite")]
+struct Open;
+
+#[cfg(feature = "sqlite")]
+impl Open {
+    fn enter() -> Self {
+        OPEN.with(|open| open.set(open.get() + 1));
+        Self
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.with(|open| open.set(open.get().saturating_sub(1)));
+    }
+}
+
 /// Why a poisoned transaction ([`Tx::poison`]) didn't commit.
 pub const POISONED: &str = "a step's writes couldn't be rolled back, so nothing is kept";
 
@@ -184,6 +217,7 @@ impl Sql {
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         let mut conn = self.lock();
+        let _open = Open::enter();
         // IMMEDIATE: the write lock is taken at the start, so a transaction
         // never fails half-way for want of it. Dropped without a commit (an
         // error, a panic) it rolls back.
