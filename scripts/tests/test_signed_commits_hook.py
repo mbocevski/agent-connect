@@ -74,7 +74,11 @@ class Work:
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
 
     def hook(self, **env: str) -> subprocess.CompletedProcess[str]:
-        run_env = dict(self.env) | {"PRE_COMMIT_TO_REF": self.git("rev-parse", "HEAD")} | env
+        run_env = (
+            dict(self.env)
+            | {"PRE_COMMIT_TO_REF": self.git("rev-parse", "HEAD"), "AC_PUSH_ARGS": "origin"}
+            | env
+        )
         return subprocess.run(
             ["bash", str(HOOK)],
             cwd=self.dir,
@@ -186,6 +190,123 @@ def test_without_the_remotes_main_it_stops_and_says_to_fetch(work: Work) -> None
 
 def test_deleting_a_branch_pushes_nothing(work: Work) -> None:
     assert work.hook(PRE_COMMIT_TO_REF="0" * 40).returncode == 0
+
+
+def _malformed(work: Work, subject: str) -> str:
+    """A commit on top of HEAD whose gpgsig header is not a signature: `git
+    log` dies at it with a fatal error."""
+    tree = work.git("rev-parse", "HEAD^{tree}")
+    parent = work.git("rev-parse", "HEAD")
+    raw = (
+        f"tree {tree}\nparent {parent}\nauthor T <t@example.com> 1 +0000\n"
+        f"committer T <t@example.com> 1 +0000\ngpgsig not a signature \n\n{subject}\n"
+    )
+    made = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+        cwd=work.dir,
+        env=work.env,
+        input=raw,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    work.git("update-ref", "HEAD", made)
+    return made
+
+
+def test_a_commit_git_log_cannot_list_stops_the_push_and_hides_nothing(work: Work) -> None:
+    """A commit whose signature header is garbage makes `git log` fail, and
+    the unsigned commit below it must not go unseen because of that."""
+    work.commit("unsigned below", signed=False)
+    _malformed(work, "garbage signature header")
+    assert (
+        subprocess.run(
+            ["git", "log", "--format=%G?", "HEAD"], cwd=work.dir, env=work.env, check=False
+        ).returncode
+        != 0
+    )
+    done = work.hook()
+    assert done.returncode == 1
+    assert "can't list the commits" in done.stderr
+
+
+def test_a_pushed_ref_that_names_no_commit_stops_the_push(work: Work) -> None:
+    work.commit("one", signed=True)
+    for ref in ("f" * 40, "no-such-branch"):
+        done = work.hook(PRE_COMMIT_TO_REF=ref)
+        assert done.returncode == 1, ref
+        assert "names no commit" in done.stderr
+
+
+def test_every_refspec_of_the_push_is_checked_not_only_the_first(work: Work) -> None:
+    first = work.git("rev-parse", "HEAD")
+    work.git("checkout", "-q", "-b", "a")
+    work.commit("on a, signed", signed=True)
+    work.git("checkout", "-q", "main")
+    work.git("checkout", "-q", "-b", "b")
+    work.commit("on b, unsigned", signed=False)
+    assert first
+    args = "origin\na\nb"
+    # prek hands the hook the first ref only: a.
+    first_ref = work.git("rev-parse", "a")
+    done = work.hook(PRE_COMMIT_TO_REF=first_ref, AC_PUSH_ARGS=args)
+    assert done.returncode == 1
+    assert "on b, unsigned" in done.stderr
+    assert "on a, signed" not in done.stderr
+    # The same push of the signed branch alone passes.
+    assert work.hook(PRE_COMMIT_TO_REF=first_ref, AC_PUSH_ARGS="origin\na").returncode == 0
+    # Flags and patterns that carry refs the hook can't list stop the push.
+    for odd in ("--all\norigin", "origin\nrefs/heads/*:refs/heads/*", "--mirror\norigin"):
+        done = work.hook(PRE_COMMIT_TO_REF=first_ref, AC_PUSH_ARGS=odd)
+        assert done.returncode == 1, odd
+
+
+def _install_prek_like_hook(work: Work) -> Path:
+    """A git pre-push hook that does what prek does: runs ours once, with the
+    first pushed ref only, and nothing on stdin."""
+    remote = work.tmp / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    work.git("remote", "add", "origin", str(remote))
+    hook = work.dir / ".git" / "hooks" / "pre-push"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "read -r _ sha _ _\n"
+        'PRE_COMMIT_TO_REF="$sha" PRE_COMMIT_REMOTE_NAME=origin '
+        f'bash "{HOOK}" </dev/null\n',
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    return remote
+
+
+def test_a_real_push_of_two_branches_is_refused_when_only_the_second_is_unsigned(
+    work: Work,
+) -> None:
+    _install_prek_like_hook(work)
+    work.git("checkout", "-q", "-b", "a")
+    work.commit("on a, signed", signed=True)
+    work.git("checkout", "-q", "main")
+    work.git("checkout", "-q", "-b", "b")
+    work.commit("on b, unsigned", signed=False)
+
+    def push(*refs: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "push", "origin", *refs],
+            cwd=work.dir,
+            env=work.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    both = push("a", "b")
+    assert both.returncode != 0
+    assert "on b, unsigned" in both.stderr
+    assert work.git("ls-remote", "origin", "a") == ""
+    assert push("a").returncode == 0
+    assert work.git("ls-remote", "origin", "a") != ""
+    assert push("b").returncode != 0
+    assert push("--all").returncode != 0
 
 
 def test_the_hook_is_in_the_pre_push_stage() -> None:
