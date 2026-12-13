@@ -24,7 +24,7 @@ use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::node::api::Isolation;
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
 use agentconnect_runtime::platform::{
-    KeyStore, MemoryKeyStore, NativeTransport, StorageError, TokioSpawn, TokioTimer,
+    KeyStore, MemoryKeyStore, NativeTransport, StorageError, TokioSpawn, TokioTimer, url_origin,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -68,14 +68,14 @@ fn open_error(e: &NodeError) -> PyErr {
     }
 }
 
-/// `text` with the URLs it quotes cut down to their scheme, unless they
-/// can't hold a secret. A config error quotes the value it refused as
-/// Python's `repr` does, and a relay or webhook URL may carry a password
-/// (`user:pass@`) or a token in its query or fragment. A refused URL is
-/// often malformed, so its parts are never guessed: a quoted value with a
-/// scheme and any of `@`, `?` or `#` becomes `'scheme://[redacted]'`;
-/// one with none of them can't hold a secret and stays whole. Every URL the
-/// config's errors name is quoted.
+/// `text` with each URL it quotes shown as the transport's `Debug` shows
+/// one ([`url_origin`]): its scheme and host when it is well formed and has
+/// no `@` after the scheme, else `<redacted>`. A config error quotes the
+/// value it refused as Python's `repr` does, and a relay or webhook URL may
+/// carry a password (`user:pass@`) or a token in its query. A refused URL
+/// is often malformed, so the value is taken whole, to the quote that
+/// closes it, and its parts are never guessed. Every URL the config's
+/// errors name is quoted.
 fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -102,14 +102,8 @@ fn redact_urls(text: &str) -> String {
                 break;
             }
         }
-        let value = &rest[scheme_at..end];
         out.push_str(&rest[..scheme_at]);
-        if value.contains(['@', '?', '#']) {
-            out.push_str(&rest[scheme_at..at + 3]);
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(value);
-        }
+        out.push_str(&url_origin(&rest[scheme_at..end]));
         rest = &rest[end..];
     }
     out.push_str(rest);

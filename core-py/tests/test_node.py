@@ -145,24 +145,37 @@ def _refused_relay_url(tmp_path: Path, url: str) -> str:
 
 @pytest.mark.parametrize("inside", ["", "/", "?", "#", "'", " ", '"', "'\\\"", "@"])
 def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path, inside: str) -> None:
-    """A config error quotes the value it refused; a URL's password and
-    query (a token, say) don't cross to Python, however the password is
+    """A config error quotes the value it refused; a URL with an `@` after
+    its scheme crosses to Python as `<redacted>`, however its password is
     spelled. The trailing space is why the URL is refused."""
     secret, token = "pw-" + "x" * 8, "tok-" + "y" * 8
     password = f"pa{inside}{secret}"
     text = _refused_relay_url(
         tmp_path, f"wss://agent:{password}@relay.example.org/v0?token={token} "
     )
-    assert "wss://[redacted]" in text, text
-    for kept_out in (secret, token, "agent"):
+    assert "<redacted>" in text, text
+    for kept_out in (secret, token, "agent", "relay.example.org"):
         assert kept_out not in text, text
 
 
-def test_a_refused_url_that_cant_hold_a_secret_is_quoted_whole(tmp_path: Path) -> None:
-    """Without userinfo, query or fragment, the refused URL is the error's
-    to quote, so the human can see what was wrong with it."""
-    text = _refused_relay_url(tmp_path, "wss://relay.example.org/v0 ")
-    assert "'wss://relay.example.org/v0 '" in text, text
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("wss://relay.example.org/v0 ", "'wss://relay.example.org'"),
+        ("wss://relay.example.org:8443/v0?token={token} ", "'wss://relay.example.org:8443'"),
+        ("wss://relay.example.org#{token} ", "'wss://relay.example.org'"),
+        ("wss://relay {token}.example.org/v0 ", "'<redacted>'"),
+    ],
+)
+def test_a_refused_url_without_credentials_shows_its_scheme_and_host(
+    tmp_path: Path, url: str, shown: str
+) -> None:
+    """Without an `@`, a refused URL shows its scheme and host when the host
+    is well formed, and nothing of its path, query or fragment."""
+    token = "tok-" + "y" * 8
+    text = _refused_relay_url(tmp_path, url.format(token=token))
+    assert shown in text, text
+    assert token not in text, text
 
 
 def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
