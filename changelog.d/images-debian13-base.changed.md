@@ -1,0 +1,1 @@
+- The relay and directory images run on distroless `base-nossl-debian13` instead of `base-nossl-debian12`, which distroless no longer rebuilds: it carried a vulnerable libc6 (CVE-2026-136270) that no rebuild would fix.

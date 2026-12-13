@@ -123,7 +123,7 @@ mapping and the recommended external review, is in
   `trivy-image-directory`, kept 30 days). The image scan is not part of the required `ci-ok`
   check, so a vulnerability database outage or a newly published CVE doesn't
   block unrelated merges.
-- Both images run on `gcr.io/distroless/base-nossl-debian12:nonroot`, pinned
+- Both images run on `gcr.io/distroless/base-nossl-debian13:nonroot`, pinned
   by tag and digest so Dependabot opens a PR when distroless rebuilds. The
   base has glibc and the CA bundle but no `libssl3`. The binaries need none:
   the directory uses rustls, and the relay's SQLCipher links a vendored,
@@ -132,7 +132,9 @@ mapping and the recommended external review, is in
   Rust binaries need (static libgcc doesn't remove that dependency), is
   copied from the build stage, under its multiarch directory, because the
   base lacks it. It comes from the pinned `rust:1.100.0-bookworm` builder and
-  is updated with it. It isn't a dpkg package in the final image, so Trivy
+  is updated with it. The builder (Debian 12, glibc 2.36) is older than the
+  base (Debian 13, glibc 2.41); a binary linked against the older glibc runs on
+  the newer one. It isn't a dpkg package in the final image, so Trivy
   doesn't track its CVEs there.
   Don't switch back to `cc` or `base` without checking for `libssl3`.
 - Accepted CVEs go in `.trivyignore.yaml` with a statement and an

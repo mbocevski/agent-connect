@@ -16,8 +16,11 @@ RUN AGENTCONNECT_REVISION="$REVISION" cargo build --release --locked -p agentcon
  && cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "/out/$d/"
 
 # base-nossl: glibc and the CA bundle, no libssl3. The binary links no system
-# OpenSSL (SQLCipher uses a vendored, static one); libgcc_s comes from the build stage.
-FROM gcr.io/distroless/base-nossl-debian12:nonroot@sha256:be40c00dfabd86576d92666e87e406714d5618342de1a0c213ad232de255172e
+# OpenSSL (SQLCipher uses a vendored, static one); libgcc_s comes from the build
+# stage. Debian 13: distroless stopped building the Debian 12 image in August
+# 2026, so it never got the glibc fix (CVE-2026-136270). The builder's older
+# glibc is fine: a binary linked against it runs on a newer one.
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 COPY --from=build /out/ /
 COPY --from=build /src/target/release/agentconnect-relay /usr/local/bin/agentconnect-relay
 COPY --from=build --chown=65532:65532 /data-skel /data
