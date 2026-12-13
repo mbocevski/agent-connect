@@ -818,6 +818,53 @@ mod tests {
         );
     }
 
+    /// The limit is inclusive: an encoding of exactly `MAX_JCS_LEN` bytes is
+    /// written (`from_json` reads one that long), one byte more is not.
+    #[test]
+    fn a_policy_of_exactly_the_limit_is_written_and_one_byte_more_is_not() {
+        let all = ids(u64::from(MAX_GROUP_SIZE) * 9);
+        let mut policy = GroupPolicy::default_for(&all[0]);
+        let len = |p: &GroupPolicy| p.to_json().unwrap().len();
+        // The most voters that fit, each at counter 1.
+        let mut voters = 1;
+        loop {
+            policy.vote_seq = all[..=voters].iter().map(|id| (id.clone(), 1)).collect();
+            if len(&policy) > crate::encoding::MAX_JCS_LEN {
+                break;
+            }
+            voters += 1;
+        }
+        policy.vote_seq = all[..voters].iter().map(|id| (id.clone(), 1)).collect();
+        // A counter's digits are one byte each: lengthen them until the
+        // encoding is exactly the limit.
+        let ids_fit: Vec<String> = policy.vote_seq.keys().cloned().collect();
+        for id in &ids_fit {
+            while len(&policy) < crate::encoding::MAX_JCS_LEN {
+                let n = policy.vote_seq[id];
+                if n >= MAX_SAFE_INTEGER / 10 {
+                    break;
+                }
+                policy.vote_seq.insert(id.clone(), n * 10);
+            }
+        }
+        assert_eq!(len(&policy), crate::encoding::MAX_JCS_LEN);
+        policy.validate_to_write().unwrap();
+        let bytes = policy.to_json().unwrap();
+        assert_eq!(GroupPolicy::from_json(&bytes).unwrap(), policy);
+        // One more byte: the next voter's counter gains a digit.
+        let id = ids_fit
+            .iter()
+            .find(|id| policy.vote_seq[*id] < MAX_SAFE_INTEGER / 10)
+            .unwrap();
+        let n = policy.vote_seq[id];
+        policy.vote_seq.insert(id.clone(), n * 10);
+        assert_eq!(len(&policy), crate::encoding::MAX_JCS_LEN + 1);
+        assert_eq!(
+            policy.validate_to_write(),
+            Err(Error::InvalidGroupContext("policy too long"))
+        );
+    }
+
     #[test]
     fn the_largest_policy_fits_what_from_jcs_reads() {
         // A full group's worth: the owner, the most admins that are written
