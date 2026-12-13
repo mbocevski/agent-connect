@@ -188,7 +188,7 @@ pub fn still_matching(
         // Fields that aren't the kind's shape: the Python's `match` raises
         // on them, so the revoke fails rather than leave a rule unnamed.
         let holds = anchor(spec, &Value::from(&rule.fields), &request)
-            .map_err(|_| backend("unreadable rule fields"))?;
+            .map_err(|_| StorageError::Corrupt("trust_rules.fields".into()))?;
         if holds == Anchor::Holds {
             out.push(rule.name);
         }

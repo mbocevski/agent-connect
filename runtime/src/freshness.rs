@@ -191,12 +191,12 @@ fn freshness_of(policy: &Value) -> Result<Option<&serde_json::Map<String, Value>
     let f = match policy.get("freshness") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(f)) => f,
-        Some(_) => return Err(StorageError::Backend("corrupt policy: freshness".into())),
+        Some(_) => return Err(StorageError::Corrupt("groups.policy".into())),
     };
     if f.contains_key("interval") || f.contains_key("anchor") {
         Ok(Some(f))
     } else {
-        Err(StorageError::Backend("corrupt policy: freshness".into()))
+        Err(StorageError::Corrupt("groups.policy".into()))
     }
 }
 
@@ -204,7 +204,7 @@ fn freshness_of(policy: &Value) -> Result<Option<&serde_json::Map<String, Value>
 fn whole(f: &serde_json::Map<String, Value>, key: &str) -> Result<i64> {
     f.get(key)
         .and_then(Value::as_i64)
-        .ok_or_else(|| StorageError::Backend(format!("corrupt policy: freshness.{key}")))
+        .ok_or_else(|| StorageError::Corrupt("groups.policy".into()))
 }
 
 /// What the rules read from the runtime.
@@ -288,7 +288,7 @@ pub fn load(host: &dyn FreshRead, group_id: &str) -> Result<Option<State>> {
     }
     State::from_json(&raw)
         .map(Some)
-        .ok_or_else(|| StorageError::Backend(format!("unreadable kv: {KEY}{group_id}")))
+        .ok_or_else(|| StorageError::Corrupt("kv.freshness".into()))
 }
 
 /// The identities whose beacons count now (`_counted`): a credit still
@@ -1006,6 +1006,49 @@ mod tests {
         }
         let anchored = group(json!({"freshness": {"anchor": "a"}}));
         assert!(anchor_problem(&h, &anchored).is_err());
+    }
+
+    /// A corrupt stored policy or state is an unreadable row, named by
+    /// where it is and never its value: the beacon that reads it fails
+    /// alone (`CorruptRow`), never retried, and the next one is heard.
+    #[test]
+    fn a_corrupt_policy_or_state_fails_its_beacon_alone() {
+        let h = host(false);
+        let body = Json::from(&json!({"epoch": 2, "at": 1_000}));
+        for policy in [
+            json!({"freshness": 5}),
+            json!({"freshness": {}}),
+            json!({"freshness": {"interval": 60}}),
+        ] {
+            let g = group(policy.clone());
+            assert_eq!(
+                is_stale(&h, &g).unwrap_err(),
+                StorageError::Corrupt("groups.policy".into()),
+                "{policy}"
+            );
+            let failed = block(on_beacon(&h, &g, "ac:v0:ann", 2, &body)).unwrap_err();
+            assert_eq!(
+                (failed.kind, failed.reason.as_str()),
+                (crate::inbound::Kind::Fails, "CorruptRow"),
+                "{policy}"
+            );
+        }
+        let g = group(json!({"freshness": {"interval": 60, "identities": 1}}));
+        h.kv.lock()
+            .unwrap()
+            .insert(format!("{KEY}g"), r#"{"members": 5}"#.into());
+        assert_eq!(
+            load(&h, "g").unwrap_err(),
+            StorageError::Corrupt("kv.freshness".into())
+        );
+        let failed = block(on_beacon(&h, &g, "ac:v0:ann", 2, &body)).unwrap_err();
+        assert_eq!(
+            (failed.kind, failed.reason.as_str()),
+            (crate::inbound::Kind::Fails, "CorruptRow")
+        );
+        // The next beacon, once the state is readable, is heard.
+        h.kv.lock().unwrap().clear();
+        block(on_beacon(&h, &g, "ac:v0:ann", 2, &body)).unwrap();
     }
 
     #[test]

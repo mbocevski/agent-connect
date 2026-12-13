@@ -788,6 +788,7 @@ fn an_approval_whose_audit_fails_tells_no_one() {
 /// A rule whose fields aren't its kind's shape (an empty pin list) fails
 /// the list of rules that still match a connection, as the Python's
 /// `match` raises on it: never a rule left out of what the human is told.
+/// The row is unreadable, named by where it is, so its reader fails alone.
 #[test]
 fn a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list() {
     let (_dir, h) = lifetime_host("{}");
@@ -800,7 +801,7 @@ fn a_rule_whose_fields_arent_its_kinds_shape_fails_the_still_matching_list() {
         })
         .unwrap();
     assert!(
-        matches!(&got, Err(StorageError::Backend(why)) if why == "unreadable rule fields"),
+        matches!(&got, Err(StorageError::Corrupt(why)) if why == "trust_rules.fields"),
         "{got:?}"
     );
 }
