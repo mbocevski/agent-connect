@@ -21,6 +21,13 @@ updates:
     ignore:
       - dependency-name: unicode-normalization
       - dependency-name: unicode-properties
+      # rustls 0.23.48 deprecates `crypto::ring::default_provider` ("no
+      # support for post-quantum algorithms"), which fails clippy with
+      # `-D warnings`. The post-quantum provider is aws-lc-rs, whose
+      # aws-lc-sys carries the OpenSSL licence, which deny.toml doesn't
+      # allow. Hold rustls at 0.23.47 until that is decided.
+      - dependency-name: rustls
+        versions: [">=0.23.48"]
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
