@@ -1121,6 +1121,8 @@ mod tests {
     /// What the groups do with a commit, a removal or a leave proposal, on
     /// the node's transaction: the follow-up rolls back whole at the first
     /// service another port owns, and the message waits for that port.
+    /// A commit passes the rule connections (`instances_gone`) and waits
+    /// at the succession.
     #[tokio::test]
     async fn a_commit_and_a_removal_wait_for_the_first_port_they_reach() {
         let (_dir, node, group) = node();
@@ -1132,8 +1134,8 @@ mod tests {
         });
         let removal = json!({"type": "removed", "committer": peer(), "left": []});
         for (name, from_relay, port) in [
-            ("commit", false, "rule connections"),
-            ("relayed", true, "rule connections"),
+            ("commit", false, "succession"),
+            ("relayed", true, "succession"),
             ("removed", false, "holds"),
         ] {
             let failed = node

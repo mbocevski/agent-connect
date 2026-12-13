@@ -36,20 +36,20 @@ pub(super) const KNOCKS: &str = "knocks: porter";
 /// deliveries).
 pub(super) const DELIVERIES: &str = "deliveries: porter2";
 /// The send path's (`Engine._queue_card`).
-pub(super) const CARD: &str = "agent card: porter2";
+pub(in crate::node) const CARD: &str = "agent card: porter2";
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
 }
 
 /// The connection and revoke paths' host over a route's transaction.
-pub(super) struct ApiHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+pub(in crate::node) struct ApiHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     pub(super) t: &'b InTx<'a, T, M>,
     seam: Cell<Option<&'static str>>,
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
-    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+    pub(in crate::node) fn new(t: &'b InTx<'a, T, M>) -> Self {
         Self {
             t,
             seam: Cell::new(None),
@@ -57,7 +57,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
     }
 
     /// The port a seam hit, if one did: the first one.
-    pub(super) fn seam(&self) -> Option<&'static str> {
+    pub(in crate::node) fn seam(&self) -> Option<&'static str> {
         self.seam.get()
     }
 
