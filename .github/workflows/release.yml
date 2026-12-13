@@ -160,6 +160,8 @@ jobs:
           mkdir -p dist
           cp target/release/agentconnect-relay "dist/agentconnect-relay-$TARGET"
           cp target/release/agentconnect-directory "dist/agentconnect-directory-$TARGET"
+          # The licence texts of the C code built into the binaries (aws-lc).
+          cp third-party-licences/aws-lc-LICENSE "dist/third-party-licences-aws-lc-$TARGET.txt"
       - name: Core wheel
         uses: ./.github/actions/core-wheel
         with:

@@ -289,7 +289,7 @@ impl HttpsFetcher {
         http.enforce_http(false);
         http.set_connect_timeout(Some(FETCH_TIMEOUT));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())?
+            .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())?
             .https_only()
             .enable_http1()
             .wrap_connector(http);

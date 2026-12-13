@@ -1,0 +1,1 @@
+- Add post-quantum key exchange to the TLS of the directory and the native runtime: they use rustls with the aws-lc-rs provider, which offers the X25519MLKEM768 hybrid group first (rustls's default order) and falls back to X25519, and the images, wheels and release binaries carry the licence text of the aws-lc code built into them.

@@ -363,7 +363,8 @@ changed since the decision.
 On publish and every 6 hours the directory fetches
 `https://<owner_domain>/.well-known/agentconnect.json`: HTTPS on port 443, the
 system roots, no redirects, no proxies, `application/json`, at most 64 KiB,
-5 s in all. Names that resolve only to loopback, private, link-local, ULA or
+5 s in all. The TLS is rustls with the aws-lc-rs provider, which offers the
+X25519MLKEM768 hybrid key exchange first and falls back to X25519. Names that resolve only to loopback, private, link-local, ULA or
 other special-use addresses are never connected to. Each fetch is recorded
 in the core's history (`OwnerChecks::record`) and the state is the core's
 `owner_state`: `checking` (no fetch has finished), `verified` (vouched within

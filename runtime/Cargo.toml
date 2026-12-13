@@ -67,6 +67,7 @@ agentconnect-runtime = { path = ".", features = ["testing"] }
 agentconnect-core = { workspace = true, features = ["test-hooks"] }
 agentconnect-relay = { path = "../relay" }
 proptest.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
