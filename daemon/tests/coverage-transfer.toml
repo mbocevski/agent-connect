@@ -2039,7 +2039,7 @@ candidates = [
     "testdata/runtime-group-invites.json",
     "harness/tests/test_crash_consistency.py::test_an_invite_whose_registration_crashed_is_revoked",
 ]
-note = "a gone group's invite must be revoked and then its requests forgotten, in that order, on the node; each half is pinned alone, the node code joining them is not on main"
+note = "a node test must show, for a gone group's unexpired invite, the relay's revocation before its requests are forgotten (the ledger rows, and the join ledger in memory once the node keeps one), then the invite row removed; the node keeps no join ledger in memory yet"
 
 ["test_join_ledger.py::test_a_gone_groups_invite_the_relay_keeps_refusing_goes_at_its_expiry"]
 area = "join_ledger"
