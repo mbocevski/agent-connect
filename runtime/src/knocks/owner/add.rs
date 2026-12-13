@@ -44,7 +44,7 @@ impl From<Failure> for BuildError {
 
 /// A failure, as the outbox reads it: one that may pass is tried again,
 /// any other fails the row.
-fn stop(f: Failure) -> Stop {
+pub(crate) fn stop(f: Failure) -> Stop {
     match f.kind {
         Kind::Fails => Stop::Error(f.reason),
         Kind::Transient | Kind::WaitsUnbounded | Kind::Kept => Stop::Transient,

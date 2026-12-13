@@ -398,9 +398,20 @@ fn request_id_of(intent: &Json) -> String {
     }
 }
 
-/// A store failure, as the outbox reads it: tried again.
-fn retry(_: Failure) -> Stop {
-    Stop::Transient
+/// A store failure, as the outbox reads it (`owner::add::stop`): one that may
+/// pass is tried again, any other (a row the store can't read) fails the
+/// row rather than coming back on every pass.
+fn stored(e: StorageError) -> Stop {
+    owner::add::stop(crate::emit::stored(e))
+}
+
+/// A failure the build met, as the commit worker reads it: one that may
+/// pass postpones the row, any other fails the intent (`not_built`).
+fn not_built(f: Failure) -> NotBuilt {
+    match owner::add::stop(f) {
+        Stop::Error(_) => NotBuilt::Other,
+        stop => NotBuilt::Retry(stop),
+    }
 }
 
 /// The node's `build` for a `knock_add` intent (`_build`'s knock branch):
@@ -424,12 +435,12 @@ pub(super) fn build_add<T: Transport + 'static, M: Timer + 'static>(
             tracing::info!(port = RULES, "not_ported");
             return Err(NotBuilt::Retry(Stop::Transient));
         }
-        Err(_) => return Err(NotBuilt::Retry(Stop::Transient)),
+        Err(e) => return Err(not_built(crate::emit::stored(e))),
     }
     match owner::build_add(&host, gid, intent) {
         Ok(built) => Ok(built),
         Err(BuildError::Gone(_) | BuildError::Core(_)) => Err(NotBuilt::Other),
-        Err(BuildError::Failed(f)) => Err(NotBuilt::Retry(retry(f))),
+        Err(BuildError::Failed(f)) => Err(not_built(f)),
     }
 }
 
@@ -438,7 +449,7 @@ pub(super) fn build_add<T: Transport + 'static, M: Timer + 'static>(
 ///
 /// # Errors
 ///
-/// [`Stop::Transient`]: the store's, tried again.
+/// The store's, as [`stored`] reads it.
 pub(super) fn add_failed<T: Transport + 'static, M: Timer + 'static>(
     node: &Node<T, M>,
     request_id: &str,
@@ -449,7 +460,7 @@ pub(super) fn add_failed<T: Transport + 'static, M: Timer + 'static>(
         host.store
             .transaction(|tx| owner::add_failed(&host, tx, request_id, code))
     })
-    .map_err(|_| Stop::Transient)?;
+    .map_err(stored)?;
     host.flush();
     Ok(())
 }
@@ -472,7 +483,7 @@ pub(super) fn after_add<'a, T: Transport + 'static, M: Timer + 'static>(
         let host = NodeKnockHost::new(node).ok_or(Stop::Transient)?;
         // A rule's knock is never added on the node yet (see `build_add`);
         // one added elsewhere waits here rather than being removed again.
-        if rule_knock(&host, &request_id_of(intent)).map_err(|_| Stop::Transient)? {
+        if rule_knock(&host, &request_id_of(intent)).map_err(stored)? {
             tracing::info!(port = RULES, "not_ported");
             return Err(Stop::Transient);
         }
@@ -701,5 +712,36 @@ mod tests {
         assert_eq!(waits, Err(Stop::Transient));
         assert_eq!(status(&node), "approving");
         assert!(in_core(&node, &group), "its group untouched");
+    }
+
+    /// A knock row the store can't read fails alone, as every other store
+    /// failure that won't pass does: the build fails the intent, and the
+    /// failure and the after-Add hooks fail the row. Retried, it would come
+    /// back on every pass and hold its group's commits.
+    #[tokio::test]
+    async fn a_corrupt_knock_row_fails_rather_than_waiting() {
+        let (_dir, node, group) = node();
+        seed(&node, "approving", &group, None);
+        let row = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::groups::get(tx, &group))
+            .unwrap()
+            .unwrap();
+        execute(&node, "UPDATE knock_requests SET lapses_at = 'x'", &[]);
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
+        assert_eq!(build_add(&node, &gid, &intent()), Err(NotBuilt::Other));
+        assert!(
+            matches!(add_failed(&node, "kn-1", "failed"), Err(Stop::Error(_))),
+            "add_failed"
+        );
+        let mut payload = crate::pyjson::loads(
+            br#"{"intent": {"type": "knock_add", "request_id": "kn-1"}}"#,
+            64,
+        )
+        .unwrap();
+        let after = after_add(&node, 1, &row, &intent(), &mut payload).await;
+        assert!(matches!(after, Err(Stop::Error(_))), "after_add: {after:?}");
     }
 }

@@ -34,7 +34,7 @@ use crate::store::{doors, inbox};
 use crate::tokens::Human;
 use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 
-mod add;
+pub(crate) mod add;
 mod approve;
 
 pub use add::{BuildError, after_add, build_add, refused_after_add};
