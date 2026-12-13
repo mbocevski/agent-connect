@@ -34,6 +34,8 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     batch: RefCell<Vec<emit::Event>>,
     /// Whether to wake the delivery workers once it commits.
     wake: Cell<bool>,
+    /// The groups to forget once it commits ([`Node::forget_group`]).
+    forget: RefCell<Vec<String>>,
 }
 
 impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
@@ -81,6 +83,12 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// Wake the delivery workers once it commits.
     pub(super) fn wake_delivery(&self) {
         self.wake.set(true);
+    }
+
+    /// Forget `group_id`, which is gone, once it commits
+    /// ([`Node::forget_group`]); nothing if it rolls back.
+    pub(super) fn forget_group_later(&self, group_id: &str) {
+        self.forget.borrow_mut().push(group_id.to_owned());
     }
 
     /// Lend the transaction to a host whose service asks for it whole
@@ -272,6 +280,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let failed = Cell::new(None);
         let (batch, wake) = (RefCell::new(Vec::new()), Cell::new(false));
+        let forget = RefCell::new(Vec::new());
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
@@ -281,10 +290,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     now: self.now_secs(),
                     batch: RefCell::new(Vec::new()),
                     wake: Cell::new(false),
+                    forget: RefCell::new(Vec::new()),
                 };
                 let outcome = body(&t);
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
+                forget.replace(t.forget.take());
                 outcome.map_err(|failure| {
                     failed.set(Some(failure));
                     StorageError::Backend("rolled back".into())
@@ -302,6 +313,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if wake.get() {
             settle::Settle::wake_delivery(self);
+        }
+        for group_id in forget.take() {
+            self.forget_group(&group_id);
         }
         Ok(done)
     }

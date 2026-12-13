@@ -147,7 +147,9 @@ fn answer(got: Result<Value, GroupError>) -> Value {
             assert_eq!(e.status, agentconnect_runtime::errors::status_for(&e.code));
             json!({ "error": e.code, "message": e.message })
         }
-        Err(GroupError::Failed(why)) => panic!("a failure the Python didn't have: {why}"),
+        Err(GroupError::Failed(why) | GroupError::Corrupt(why)) => {
+            panic!("a failure the Python didn't have: {why}")
+        }
     }
 }
 

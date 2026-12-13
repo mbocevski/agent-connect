@@ -872,6 +872,15 @@ impl Safety {
         }
     }
 
+    /// Forget a group's rate windows: it ended (`SafetyPolicy.forget_group`'s
+    /// limiter; the violation counters are [`crate::violations`]').
+    pub fn forget_group(&self, group_id: &str) {
+        self.limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_group(group_id);
+    }
+
     /// A safety policy that answers `decide` for every message, for a test
     /// of the code around the policy.
     #[cfg(any(test, feature = "testing"))]

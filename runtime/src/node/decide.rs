@@ -1063,14 +1063,15 @@ mod tests {
                 application(&inner_of("control.beacon", &json!({"epoch": 0, "at": 0}))),
                 "freshness",
             ),
-            ("a commit", plain, json!({"type": "commit"}), "groups"),
-            ("a removal", plain, json!({"type": "removed"}), "groups"),
+            // The groups' follow-up waits for the first service it reaches
+            // that the node doesn't hold yet.
             (
-                "a leave proposal",
+                "a commit",
                 plain,
-                json!({"type": "leave_proposed"}),
-                "groups",
+                json!({"type": "commit"}),
+                "rule connections",
             ),
+            ("a removal", plain, json!({"type": "removed"}), "holds"),
         ];
         for (name, setup, event, port) in cases {
             let (_dir, node, group) = node();

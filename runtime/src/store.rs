@@ -254,6 +254,16 @@ pub mod kv {
         )
         .map(drop)
     }
+
+    /// Forget what is kept under `key` (`Store.kv_delete`).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn delete(tx: &mut dyn Tx, key: &str) -> Result<(), StorageError> {
+        tx.execute("DELETE FROM kv WHERE key = ?", &[t(key)])
+            .map(drop)
+    }
 }
 
 /// A row of `groups` (`agentconnect.store.GroupRow`).

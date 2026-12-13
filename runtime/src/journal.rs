@@ -251,6 +251,25 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
 /// summaries report leaves (`SUMMARY_REPORTS_LEAVES`).
 pub const SUMMARY_REPORTS_LEAVES: &str = "left_reported";
 
+/// Whether the pending journal entry under `key` was written by a daemon
+/// from before [`SUMMARY_REPORTS_LEAVES`] (`_journalled_by_an_older_daemon`):
+/// its summary may predate the core's `left`, which then reads back empty.
+/// `pending` is the core's pending entries, each its key and context bytes;
+/// the first under `key` answers. A context that isn't JSON, or not an
+/// object, is not an older daemon's.
+#[must_use]
+pub fn older_daemon<'e>(pending: impl IntoIterator<Item = (&'e str, &'e [u8])>, key: &str) -> bool {
+    let Some((_, context)) = pending.into_iter().find(|(k, _)| *k == key) else {
+        return false;
+    };
+    match crate::pyjson::loads(context, crate::limits::MAX_PAYLOAD_DEPTH) {
+        Ok(ctx @ Json::Object(_)) => !ctx
+            .get(SUMMARY_REPORTS_LEAVES)
+            .is_some_and(crate::pyjson::truthy),
+        _ => false,
+    }
+}
+
 /// What finishing a journal entry after a restart needs
 /// (`engine.journal_context`): the envelope without its ciphertext, whether
 /// it came from the relay, the join's invite or knock if any, and the
