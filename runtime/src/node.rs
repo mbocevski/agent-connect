@@ -13,8 +13,10 @@
 //! relay link, under the supervisor every worker runs under (a worker that
 //! ends is logged as `worker_died` and started again after a backoff).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 
 use agentconnect_core::provider::SqliteStore;
 use agentconnect_core::{Client, Identity, Instance, Rng};
@@ -562,6 +564,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
 /// Run `worker` until `stop` says so: if it ever returns, it is logged as
 /// `worker_died` and started again after `backoff` (`Engine._supervised`).
+/// A worker that panics, while being made or run, is caught and the same:
+/// logged as `worker_panicked` with its name only (the panic's payload may
+/// carry data, so it is never logged) and started again after `backoff`, so
+/// the task it shares with other workers goes on. Only a worker still
+/// running as the node stops is dropped outside the catch, by the stop: a
+/// panic as it is dropped then goes on, but the node is stopping anyway.
 pub async fn supervised<M: Timer>(
     name: &'static str,
     worker: impl Fn() -> Task,
@@ -571,20 +579,44 @@ pub async fn supervised<M: Timer>(
     mut backoff: Backoff,
 ) {
     loop {
-        tokio::select! {
+        let panicked = tokio::select! {
             // The stop first: a worker that returns because the node stops
             // (the link does) didn't die.
             biased;
             _ = stop.wait_for(|s| *s) => return,
-            () = worker() => {}
+            panicked = caught(catch_unwind(AssertUnwindSafe(&worker))) => panicked,
+        };
+        if panicked {
+            tracing::error!(worker = name, "worker_panicked");
+        } else {
+            tracing::error!(worker = name, reason = "returned", "worker_died");
         }
-        tracing::error!(worker = name, reason = "returned", "worker_died");
         let at = clock.now() + backoff.next_duration();
         tokio::select! {
             () = timer.sleep_until(at) => {}
             _ = stop.wait_for(|s| *s) => return,
         }
     }
+}
+
+/// Run the worker made (or the panic making it) to its end: whether it
+/// panicked, in a poll or as its future is dropped after it. The payload is
+/// dropped unread.
+async fn caught(made: std::thread::Result<Task>) -> bool {
+    let Ok(mut task) = made else {
+        return true;
+    };
+    let panicked = std::future::poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) => Poll::Ready(false),
+            Err(_) => Poll::Ready(true),
+        }
+    })
+    .await;
+    // A future written by hand may panic as it is dropped, even after a poll
+    // that panicked.
+    catch_unwind(AssertUnwindSafe(move || drop(task))).is_err() || panicked
 }
 
 #[cfg(test)]
@@ -653,6 +685,153 @@ mod tests {
         // second start (the select makes the worker's future, unpolled).
         assert!(poll(run.as_mut()).is_ready());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    /// A worker that panics is caught: logged as `worker_panicked` with its
+    /// name only (never the panic's payload), started again after the
+    /// backoff, and then runs; a worker supervised beside it in the same
+    /// task keeps running, never unwound with it. A panic while making the
+    /// worker is caught too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_that_panics_is_restarted_and_its_neighbour_runs_on() {
+        use crate::log::{Collector, Record};
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let (starts, done, other) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (counted, finished) = (Arc::clone(&starts), Arc::clone(&done));
+        let panicky = move || -> Task {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(n, 1, "the second start panics making its worker");
+            let finished = Arc::clone(&finished);
+            Box::pin(async move {
+                assert_ne!(n, 0, "secret-payload: the first run panics");
+                finished.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            })
+        };
+        let ran = Arc::clone(&other);
+        let neighbour = move || -> Task {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        };
+        let (stop, stopped) = watch::channel(false);
+        let backoff = || Backoff::new(1.0, 60.0, 2.0, Rng::for_test("supervisor")).unwrap();
+        let both = async {
+            tokio::join!(
+                supervised(
+                    "panicky",
+                    panicky,
+                    stopped.clone(),
+                    clock.as_ref(),
+                    &timer,
+                    backoff()
+                ),
+                supervised(
+                    "neighbour",
+                    neighbour,
+                    stopped.clone(),
+                    clock.as_ref(),
+                    &timer,
+                    backoff()
+                ),
+            )
+        };
+        tokio::pin!(both);
+        let records = Arc::new(Mutex::new(Vec::<Record>::new()));
+        let kept = Arc::clone(&records);
+        let collector = Collector::new(tracing::Level::TRACE, move |r| {
+            kept.lock().unwrap().push(r);
+        });
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        tracing::subscriber::with_default(collector, || {
+            assert!(poll(both.as_mut()).is_pending());
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert_eq!(other.load(Ordering::SeqCst), 1, "its neighbour ran");
+            // Two backoffs: the second start panics too, while being made.
+            for _ in 0..2 {
+                timer.advance(Duration::from_secs(61));
+                assert!(poll(both.as_mut()).is_pending());
+            }
+            assert_eq!(starts.load(Ordering::SeqCst), 3, "started again each time");
+            assert_eq!(done.load(Ordering::SeqCst), 1, "and then it runs");
+            assert_eq!(other.load(Ordering::SeqCst), 3, "its neighbour ran on");
+            stop.send_replace(true);
+            assert!(
+                poll(both.as_mut()).is_ready(),
+                "both end when the node stops"
+            );
+        });
+        std::panic::set_hook(quiet);
+        let records = records.lock().unwrap();
+        let panicked: Vec<_> = records
+            .iter()
+            .filter(|r| r.event == "worker_panicked")
+            .collect();
+        assert_eq!(panicked.len(), 2);
+        for record in panicked {
+            assert_eq!(record.level, tracing::Level::ERROR);
+            assert_eq!(
+                record.fields,
+                [("worker".to_owned(), serde_json::json!("panicky"))],
+                "the name only"
+            );
+        }
+        assert!(
+            !records
+                .iter()
+                .any(|r| format!("{:?}", r.fields).contains("secret-payload")),
+            "no panic payload is logged"
+        );
+    }
+
+    /// A worker that panics, and whose future panics again as it is
+    /// dropped after the poll, is caught both times: never unwinding the
+    /// task the supervisor runs in. (An `async` block drops what it holds
+    /// while its panic unwinds, where a second panic aborts whatever
+    /// catches it; a future written by hand can keep it until it is
+    /// dropped.)
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_that_panics_as_it_is_dropped_is_caught() {
+        struct Twice;
+        impl std::future::Future for Twice {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                panic!("the run panics");
+            }
+        }
+        impl Drop for Twice {
+            fn drop(&mut self) {
+                panic!("the drop panics");
+            }
+        }
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let worker = || -> Task { Box::pin(Twice) };
+        let (stop, stopped) = watch::channel(false);
+        let backoff = Backoff::new(1.0, 60.0, 2.0, Rng::for_test("supervisor")).unwrap();
+        let run = supervised("w", worker, stopped, clock.as_ref(), &timer, backoff);
+        tokio::pin!(run);
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            poll(run.as_mut()).is_pending()
+        }));
+        std::panic::set_hook(quiet);
+        assert_eq!(
+            polled.ok(),
+            Some(true),
+            "caught, and waiting out the backoff"
+        );
+        stop.send_replace(true);
+        assert!(poll(run.as_mut()).is_ready());
     }
 
     fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
