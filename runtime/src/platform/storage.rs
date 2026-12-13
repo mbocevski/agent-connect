@@ -32,10 +32,14 @@ pub enum StorageError {
     /// database.
     #[error("the database key doesn't open this file")]
     WrongKey,
-    /// The file is at a schema version this runtime doesn't know. The
-    /// runtime doesn't migrate: the Python store owns the migrations
-    /// (ADR-011, phase 1).
-    #[error("database schema version {found}; this runtime knows only {known}")]
+    /// The file is at a schema version this runtime doesn't know: a newer
+    /// build migrated it (a downgrade since). The message tells the human
+    /// what happened and what to do, in the Python store's words.
+    #[error(
+        "the database was written by a newer AgentConnect (database schema {found}; this \
+         version knows {known}): run the newer version, or restore the data directory from \
+         before the upgrade"
+    )]
     UnknownSchema {
         /// The file's version (`PRAGMA user_version`).
         found: i64,

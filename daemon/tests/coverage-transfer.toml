@@ -10646,8 +10646,9 @@ note = "delete_group_data and delete_group replayed with the held, approvals and
 ["test_store_retention.py::test_decided_approvals_go_once_their_invite_is_closed"]
 area = "store_retention"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
+    "testdata/runtime-retention.json#approving",
     "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
 ]
 candidates = [
@@ -10655,7 +10656,7 @@ candidates = [
     "harness/tests/test_wal_decision.py::test_an_approval_empties_the_log_at_once",
     "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
 ]
-note = "The settled-purge vectors keep a pending approval and one an auto-connection names, and purge approved, rejected, expired and failed ones of a closed or gone invite, never of an open one. No case has an approving approval: a new case must show one of a closed invite stays, as only the four decided statuses go."
+note = "The settled-purge vectors keep a pending approval and one an auto-connection names, and purge approved, rejected, expired and failed ones of a closed or gone invite, never of an open one; the approving case keeps an approval still being approved beside a decided one that goes."
 
 ["test_store_retention.py::test_settled_held_rows_go_after_the_retention"]
 area = "store_retention"
@@ -10688,9 +10689,10 @@ note = "Outbox rows of every state but queued (sent, failed) go once created bef
 ["test_store_schema.py::test_a_file_a_newer_version_stamped_is_refused_and_left_as_it_is"]
 area = "store_schema"
 reaches = "uses SchemaTooNewError from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
     "testdata/runtime-store-schema.json#newer",
+    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
     "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
 ]
 candidates = [
@@ -10698,7 +10700,7 @@ candidates = [
     "runtime/src/store/schema.rs::a_version_is_an_integer_or_an_error",
     "runtime/tests/store_schema_vectors.rs::a_new_file_is_private",
 ]
-note = "A newer file is refused with its version and the known one, and its contents and version are left as they were. The message isn't pinned: the Python says the file is newer than this version knows, the Rust error only 'database schema version N; this runtime knows only M'. A test must show the refusal tells the human the file is newer."
+note = "A newer file is refused with its version and the known one, its contents and version left as they were, and the refusal says, in the Python store's words after the file's path, that a newer AgentConnect wrote it and what to do."
 
 ["test_store_schema.py::test_a_file_from_before_the_version_is_migrated_and_stamped"]
 area = "store_schema"
@@ -10732,17 +10734,18 @@ note = "A new file holds the current version."
 ["test_store_schema.py::test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows"]
 area = "store_schema"
 reaches = "uses SCHEMA_VERSION from agentconnect.store"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/tests/data_dir.rs::the_runtime_knows_the_python_stores_schema_version",
     "runtime/tests/data_dir.rs::it_reads_both_databases_and_writes_in_a_transaction",
+    "runtime/tests/data_dir.rs::a_data_directory_holds_no_key_files",
 ]
 candidates = [
     "testdata/data-dir.json",
     "runtime/src/store/schema.rs::a_version_is_an_integer_or_an_error",
     "harness/tests/test_storage_at_rest.py::test_the_data_directory_holds_no_plaintext",
 ]
-note = "The fixture's version and its group row are pinned. Not that the directory holds only README.md and the two databases (no key files) and that its README names its generator: a test must list the directory."
+note = "The fixture's version and its group row; the directory holds only its README (naming its generator) and the two databases, no key files."
 
 ["test_store_schema.py::test_the_schema_record_is_current"]
 area = "store_schema"
