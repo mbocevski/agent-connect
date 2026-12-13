@@ -177,7 +177,7 @@ def no_fsync(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "fsync", lambda _fd: None)
 
 
-# A Unix socket's path is limited to about 100 bytes, and the tests nest a
+# A Unix socket's path is limited to about 100 bytes (bytes, not characters), and the tests nest a
 # socket a few levels below their directory.
 _SOCKET_ROOT_MAX = 40
 
@@ -188,7 +188,7 @@ def short_tmp_base() -> str:
     file system keeps its sockets and the files beside them off the disk),
     unless that path is too long to hold a socket (macOS's is), then ``/tmp``."""
     base = tempfile.gettempdir()
-    return base if len(base) <= _SOCKET_ROOT_MAX else "/tmp"  # noqa: S108
+    return base if len(os.fsencode(base)) <= _SOCKET_ROOT_MAX else "/tmp"  # noqa: S108
 
 
 @pytest.fixture
