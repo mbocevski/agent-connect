@@ -17,11 +17,10 @@
 //! and so is what a commit, a removal or a leave proposal does to the
 //! groups ([`super::groups`]).
 //! What the node doesn't run yet fails closed, each naming its port, so the
-//! transaction rolls back and the message waits unacked: the floor
-//! (the floor) among the messages the daemon keeps to itself, a hold (the holds), a beacon (freshness's node
-//! host), the loop guard's trip (the send path's queue), and the services
-//! the groups' follow-up reaches that other ports own ([`super::groups`]
-//! names each).
+//! transaction rolls back and the message waits unacked: the floor, a
+//! hold (the holds), a beacon (freshness's node host), the loop guard's
+//! trip (the send path's queue), and the services the groups' follow-up
+//! reaches that other ports own ([`super::groups`] names each).
 
 use std::cell::{Cell, RefMut};
 use std::future::Future;

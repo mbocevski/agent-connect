@@ -5,7 +5,7 @@
 //! The receive side is the node's: the group's policy read from the core,
 //! the vote kept, its event recorded and its audit row written through the
 //! transaction. What isn't ported yet is a seam: the group timer a quorum
-//! wakes (porter2), and the local API's vote, withdraw and present routes,
+//! wakes, and the local API's vote, withdraw and present routes,
 //! which sign and send (the send path). A seam records which port it hit
 //! ([`SuccessionNode::seam`]) and fails, so the transaction rolls back and
 //! the message waits for that port.
@@ -28,7 +28,7 @@ use crate::succession::{KIND, Sender, SuccessionHost};
 /// The port of what the succession sends: its routes' votes and commits.
 const SENDING: &str = "send: the send path";
 /// The port of the group timer a quorum wakes.
-const GROUP_TIMER: &str = "group timer: porter2";
+const GROUP_TIMER: &str = "group timer";
 
 /// The succession's host over a message's transaction.
 pub(super) struct SuccessionNode<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -133,7 +133,7 @@ impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNo
     }
 
     /// `Groups.wake`: the group timer, which commits a quorum's
-    /// succession after its delay (porter2).
+    /// succession after its delay.
     fn wake_groups(&self) {
         let _ = self.hit(GROUP_TIMER);
     }
