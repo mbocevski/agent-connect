@@ -6129,8 +6129,14 @@ note = ""
 ["test_listing.py::test_a_crash_while_publishing_resumes_on_restart"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
+    "testdata/runtime-listing-rounds.json#already_registered",
+    "testdata/runtime-listing-rounds.json#pending_registering",
+    "testdata/runtime-listing-rounds.json#pending_registered",
+    "runtime/tests/listing_rounds_vectors.rs::a_failed_step_leaves_the_row_as_it_was",
+]
 candidates = [
     "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
     "harness/tests/test_headless.py::test_sse_resume_survives_a_daemon_restart",
@@ -6141,8 +6147,8 @@ note = ""
 ["test_listing.py::test_a_crash_while_withdrawing_resumes_on_restart"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#step_withdrawing"]
 candidates = [
     "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
     "harness/tests/test_headless.py::test_sse_resume_survives_a_daemon_restart",
@@ -6153,20 +6159,26 @@ note = ""
 ["test_listing.py::test_a_directory_dropped_from_the_config_is_reported"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/node.rs::a_dropped_node_releases_the_directory_after_its_databases",
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
     "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
 ]
-note = ""
+note = "A worker renewal of a published listing whose directory was dropped from the config: the listing goes stale with code unknown_directory and keeps a retry time (it is retried, not stopped). The round cases pin only the interactive refusal and other 400 refusals on renewal; add a worker round case for this one."
 
 ["test_listing.py::test_a_directory_that_doesnt_answer_gets_the_same_bytes_again"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-publish.json#publish_retrying",
+    "testdata/runtime-listing-rounds.json#timeout",
+    "testdata/runtime-listing-worker.json#step_retry_waits",
+    "testdata/runtime-listing-rounds.json#pending_registered",
+    "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
+]
 candidates = [
     "core/tests/listing_props.rs::no_single_byte_change_is_accepted",
     "runtime/tests/listings_vectors.rs::listing_and_door_calls_answer_and_store_what_the_python_store_does",
@@ -6177,8 +6189,8 @@ note = ""
 ["test_listing.py::test_a_door_is_never_longer_than_the_token"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#renew_token_left"]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
     "testdata/listing-tokens.json",
@@ -6189,8 +6201,12 @@ note = ""
 ["test_listing.py::test_a_door_that_wont_close_is_retried_with_a_backoff"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#withdraw_close_fails",
+    "testdata/runtime-listing-worker.json#step_sweep",
+    "runtime/tests/listing_plans_vectors.rs::the_next_due_time_is_the_pythons",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "runtime/src/delivery/tests.rs::close_ends_the_supervisors_backoff",
@@ -6201,8 +6217,14 @@ note = ""
 ["test_listing.py::test_a_door_the_relay_couldnt_close_is_closed_after_a_restart"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#withdraw_close_fails",
+    "testdata/runtime-listing-worker.json#withdraw_timeout",
+    "testdata/runtime-listing-worker.json#step_sweep",
+    "testdata/runtime-listing-worker.json#step_withdrawing",
+    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_starts_from_the_row_the_python_picks",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
@@ -6213,8 +6235,8 @@ note = ""
 ["test_listing.py::test_a_door_whose_key_doesnt_load_is_dropped"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#unreadable_key"]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "core/src/knock.rs::stored_doors_are_checked_on_load",
@@ -6225,8 +6247,10 @@ note = ""
 ["test_listing.py::test_a_full_agent_card_is_refused_by_its_extra_fields"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/drafts_vectors.rs::publish_requests_are_drafted_as_the_python_drafts_them",
+]
 candidates = [
     "harness/tests/test_daemon_flows.py::test_agent_cards_are_exchanged",
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
@@ -6237,8 +6261,11 @@ note = ""
 ["test_listing.py::test_a_full_door_quota_closes_the_oldest_retiring_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#quota_frees_oldest_retiring",
+    "testdata/runtime-listing-rounds.json#quota_frees_unused",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
@@ -6249,8 +6276,12 @@ note = ""
 ["test_listing.py::test_a_long_relay_outage_replaces_the_waiting_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#relay_down_worker",
+    "testdata/runtime-listing-rounds.json#pending_half_life",
+    "testdata/runtime-listing-rounds.json#pending_at_half_life",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
@@ -6261,8 +6292,8 @@ note = ""
 ["test_listing.py::test_a_lost_registration_answer_never_forgets_the_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#relay_down"]
 candidates = [
     "runtime/tests/listings_vectors.rs::listing_and_door_calls_answer_and_store_what_the_python_store_does",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
@@ -6273,8 +6304,8 @@ note = ""
 ["test_listing.py::test_a_lost_seq_is_recovered_from_the_listing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#withdraw_stale_seq"]
 candidates = [
     "testdata/listings.json",
     "testdata/listing-tokens.json",
@@ -6285,20 +6316,23 @@ note = ""
 ["test_listing.py::test_a_refused_first_publish_closes_its_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
 ]
-note = ""
+note = "a refused first publish must close its door, and the refused row must not block another listing; the second half is unpinned"
 
 ["test_listing.py::test_a_refused_listing_that_was_signed_can_be_withdrawn"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_starts_from_the_row_the_python_picks",
+    "testdata/runtime-listing-worker.json#withdraw",
+]
 candidates = [
     "testdata/listings.json",
     "testdata/listing-tokens.json",
@@ -6309,8 +6343,13 @@ note = ""
 ["test_listing.py::test_a_refused_renewal_stops_renewing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#renew_token_revoked",
+    "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
+    "testdata/runtime-listing-worker.json#step_door_expired",
+    "runtime/tests/listing_rounds_vectors.rs::the_limits_and_tables_are_the_pythons",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "core/tests/listing_props.rs::renewal_never_changes_the_content",
@@ -6321,8 +6360,11 @@ note = ""
 ["test_listing.py::test_a_refused_republish_keeps_a_stale_or_expired_listing_as_it_was"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
+    "testdata/runtime-listing-publish.json#publish_over_published_refused",
+]
 candidates = [
     "testdata/listings.json",
     "runtime/tests/listing_plans_vectors.rs::an_expired_token_ends_the_listing_as_in_the_python",
@@ -6333,8 +6375,8 @@ note = ""
 ["test_listing.py::test_a_refused_republish_keeps_the_published_listing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-publish.json#publish_over_published_refused"]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_listing_is_published_as_the_python_records_it",
     "testdata/listings.json",
@@ -6345,8 +6387,8 @@ note = ""
 ["test_listing.py::test_a_relay_clock_behind_ours_gets_a_shorter_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#shortened"]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
@@ -6357,8 +6399,12 @@ note = ""
 ["test_listing.py::test_a_relay_that_doesnt_register_the_door_publishes_nothing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#relay_down",
+    "testdata/runtime-listing-rounds.json#quota_twice",
+    "runtime/tests/listing_rounds_vectors.rs::the_limits_and_tables_are_the_pythons",
+]
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
@@ -6369,20 +6415,20 @@ note = ""
 ["test_listing.py::test_a_renewal_refused_for_another_reason_is_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/tests/group.rs::a_request_from_another_mailbox_is_refused",
 ]
-note = ""
+note = "a renewal the directory refuses for another reason (an unknown directory code among them) must leave the listing stale with that code in its event and a retry time; no renewal case has such a code"
 
 ["test_listing.py::test_a_republish_drops_a_renewal_still_waiting"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-publish.json#publish_over_retry"]
 candidates = [
     "runtime/src/policy/tests.rs::drops",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
@@ -6393,8 +6439,12 @@ note = ""
 ["test_listing.py::test_a_republish_that_fails_leaves_a_withdrawn_listing_withdrawn"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
+    "testdata/runtime-listing-publish.json#publish_over_retry_refused",
+    "runtime/tests/listing_plans_vectors.rs::the_next_due_time_is_the_pythons",
+]
 candidates = [
     "testdata/listings.json",
     "testdata/listing-tokens.json",
@@ -6405,8 +6455,13 @@ note = ""
 ["test_listing.py::test_a_republish_that_keeps_failing_warns_before_the_old_door_expires"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#step_door_expiring",
+    "testdata/runtime-listing-worker.json#step_door_expired",
+    "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
+    "runtime/tests/listing_plans_vectors.rs::the_status_is_what_the_python_shows",
+]
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
@@ -6417,8 +6472,11 @@ note = ""
 ["test_listing.py::test_a_retry_with_no_round_to_run_is_not_overdue"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#renew_token_ending",
+    "runtime/tests/listing_plans_vectors.rs::the_next_due_time_is_the_pythons",
+]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_round_goes_as_the_python_round_goes",
     "testdata/runtime-listing-rounds.json",
@@ -6429,8 +6487,8 @@ note = ""
 ["test_listing.py::test_a_signed_listing_whose_door_key_is_lost_is_signed_again"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#pending_key_gone"]
 candidates = [
     "testdata/listings.json",
     "runtime/tests/listings_vectors.rs::listing_and_door_calls_answer_and_store_what_the_python_store_does",
@@ -6441,8 +6499,11 @@ note = ""
 ["test_listing.py::test_a_signing_ts_far_ahead_of_the_clock_is_dropped"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/relay/tests.rs::rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead",
+    "runtime/tests/node.rs::the_rest_clients_last_ts_outlives_a_restart",
+]
 candidates = [
     "runtime/src/relay/tests.rs::rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead",
 ]
@@ -6451,28 +6512,31 @@ note = ""
 ["test_listing.py::test_a_stale_seq_that_isnt_ours_is_not_chased"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#withdraw_stale_seq_theirs",
+    "testdata/runtime-listing-worker.json#withdraw_stale_seq_unlisted",
+]
 candidates = []
 note = ""
 
 ["test_listing.py::test_a_transient_failure_while_renewing_is_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_transient_failure_in_handling_is_retried",
     "runtime/src/inbound/tests.rs::which_failures_are_retried",
     "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
 ]
-note = ""
+note = "a transient failure after a renewal is signed (listing.after_sign on a renewal) must be retried and recover; the failpoint test arms only a first publish"
 
 ["test_listing.py::test_a_withdraw_for_a_directory_no_longer_configured_says_so"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#withdraw_unknown_directory"]
 candidates = [
     "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
@@ -6483,20 +6547,20 @@ note = ""
 ["test_listing.py::test_a_withdrawal_that_is_never_taken_stops_blocking_and_can_be_forced"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
 ]
-note = ""
+note = "a preview must not be blocked by a listing row that is withdraw_failed or withdrawn_locally, and force must end a withdrawal that is never taken; nothing checks the holding states against the Python"
 
 ["test_listing.py::test_a_withdrawal_the_directory_refuses_is_done_locally"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#withdraw_refused"]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done",
     "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
@@ -6507,8 +6571,12 @@ note = ""
 ["test_listing.py::test_a_withdrawal_without_answer_is_resent_with_a_fresh_ts"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#withdraw_timeout",
+    "testdata/runtime-listing-worker.json#step_withdrawing",
+    "testdata/runtime-listing-worker.json#withdraw_close_fails",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
     "testdata/withdrawals.json",
@@ -6519,8 +6587,8 @@ note = ""
 ["test_listing.py::test_an_expired_token_closes_the_open_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#step_expires"]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::an_expired_token_ends_the_listing_as_in_the_python",
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
@@ -6531,8 +6599,11 @@ note = ""
 ["test_listing.py::test_an_expired_token_is_invalid"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/drafts_vectors.rs::publish_requests_are_drafted_as_the_python_drafts_them",
+    "testdata/listing-tokens.json#expired",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::an_expired_token_ends_the_listing_as_in_the_python",
     "testdata/listing-tokens.json",
@@ -6543,8 +6614,8 @@ note = ""
 ["test_listing.py::test_an_unreadable_accept_is_checked_against_the_listing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#unreadable_landed"]
 candidates = [
     "testdata/listings.json",
     "core/src/group/knock_tests.rs::a_replayed_knock_join_is_checked_against_the_listing",
@@ -6555,8 +6626,8 @@ note = ""
 ["test_listing.py::test_an_unreadable_accept_that_didnt_land_is_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-rounds.json#unreadable_not_landed"]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
     "runtime/src/inbound/tests.rs::which_failures_are_retried",
@@ -6566,8 +6637,11 @@ note = ""
 ["test_listing.py::test_auth_failed_on_a_close_keeps_the_door_until_it_is_closed"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#withdraw_close_fails",
+    "testdata/runtime-listing-worker.json#step_sweep",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "harness/tests/test_listing.py::test_the_local_api_keeps_publish_for_the_human",
@@ -6578,16 +6652,21 @@ note = ""
 ["test_listing.py::test_catch_up_after_a_long_stop"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = ["runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it"]
-note = ""
+note = "a step after a stop longer than a door lasts (nine days) must renew at once with a new current door, and the expired door and its key must be gone; the worker cases renew only when due"
 
 ["test_listing.py::test_directory_codes_and_owner_states_are_never_passed_through"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::owner_states_are_read_as_the_python_reads_them",
+    "runtime/tests/directory_vectors.rs::details_are_cleaned_as_the_python_cleans_them",
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+    "testdata/runtime-listing-rounds.json#unknown_refusal",
+]
 candidates = [
     "core/tests/listing_props.rs::renewal_never_changes_the_content",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
@@ -6598,8 +6677,11 @@ note = ""
 ["test_listing.py::test_door_queries_dont_read_private_keys"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listings_vectors.rs::listing_and_door_calls_answer_and_store_what_the_python_store_does",
+    "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
@@ -6610,32 +6692,36 @@ note = ""
 ["test_listing.py::test_failing_renewals_keep_at_most_three_doors_and_report_stale_once"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
 ]
-note = ""
+note = "renewals failing over several days must keep at most three doors and report stale once; only the parts (retry after an hour, replacing a pending door at half its life, door_expired) are pinned"
 
 ["test_listing.py::test_force_only_ends_a_withdrawal_and_says_so"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
     "testdata/withdrawals.json",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
 ]
-note = ""
+note = "force must end only a withdrawal under way and say so; a withdrawn_locally row must not block a new preview; nothing checks the holding states against the Python"
 
 ["test_listing.py::test_no_renewal_with_less_than_two_hours_of_token"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#renew_token_ending",
+    "testdata/runtime-listing-rounds.json#renew_token_left",
+    "runtime/tests/listing_rounds_vectors.rs::the_limits_and_tables_are_the_pythons",
+]
 candidates = [
     "testdata/listing-tokens.json",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
@@ -6646,8 +6732,12 @@ note = ""
 ["test_listing.py::test_not_now_answers_are_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#server_error",
+    "testdata/runtime-listing-rounds.json#timeout",
+    "runtime/tests/directory_vectors.rs::errors_are_classified_as_the_python_classifies_them",
+]
 candidates = [
     "runtime/src/frame.rs::not_now_is_the_refusals_answer",
     "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
@@ -6658,8 +6748,11 @@ note = ""
 ["test_listing.py::test_one_listing_per_runtime"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-publish.json#publish_second_listing",
+    "runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows",
+]
 candidates = [
     "testdata/runtime-listings.json",
     "testdata/runtime-listing-plans.json",
@@ -6670,8 +6763,8 @@ note = ""
 ["test_listing.py::test_overdue_work_runs_at_once"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/listing_plans_vectors.rs::the_next_due_time_is_the_pythons"]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::the_worker_runs_a_pass_when_woken",
     "runtime/src/after_commit.rs::an_action_that_queues_another_runs_it_at_once",
@@ -6682,8 +6775,10 @@ note = ""
 ["test_listing.py::test_preview_refusals"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/drafts_vectors.rs::publish_requests_are_drafted_as_the_python_drafts_them",
+]
 candidates = [
     "runtime/src/frame.rs::not_now_is_the_refusals_answer",
     "runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows",
@@ -6694,8 +6789,8 @@ note = ""
 ["test_listing.py::test_preview_shows_what_would_be_signed_and_sends_nothing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows"]
 candidates = [
     "runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows",
     "runtime/tests/listing_plans_vectors.rs::the_status_is_what_the_python_shows",
@@ -6706,8 +6801,8 @@ note = ""
 ["test_listing.py::test_preview_warns_about_groups_and_an_expiring_token"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows"]
 candidates = [
     "testdata/listing-tokens.json",
     "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
@@ -6718,8 +6813,11 @@ note = ""
 ["test_listing.py::test_preview_warns_of_a_human_approves_listing_while_a_rule_could_approve"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows",
+    "runtime/tests/drafts_vectors.rs::what_a_listing_promises_is_read_as_the_python_reads_it",
+]
 candidates = [
     "testdata/listings.json",
     "testdata/listing-tokens.json",
@@ -6730,8 +6828,8 @@ note = ""
 ["test_listing.py::test_publish_needs_the_human_token_and_withdraw_doesnt"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["harness/tests/test_listing.py::test_the_local_api_keeps_publish_for_the_human"]
 candidates = [
     "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
     "runtime/tests/listing_rounds_vectors.rs::the_human_publish_goes_as_the_pythons_goes",
@@ -6742,8 +6840,11 @@ note = ""
 ["test_listing.py::test_publish_needs_the_previewed_text"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-publish.json#publish_changed",
+    "testdata/runtime-listing-publish.json#publish_no_sha",
+]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "testdata/runtime-listing-publish.json",
@@ -6754,8 +6855,12 @@ note = ""
 ["test_listing.py::test_publish_registers_a_door_signs_and_posts"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-publish.json#publish_first",
+    "runtime/tests/listing_plans_vectors.rs::the_status_is_what_the_python_shows",
+    "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
+]
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
@@ -6766,8 +6871,11 @@ note = ""
 ["test_listing.py::test_publishing_again_after_withdrawing_uses_a_higher_seq"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
+    "testdata/runtime-listing-rounds.json#clock_behind",
+]
 candidates = [
     "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_that_cannot_be_signed_fails_and_stays_withdrawing",
@@ -6777,8 +6885,13 @@ note = ""
 ["test_listing.py::test_renewal_at_exactly_half_life"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#step_not_yet",
+    "testdata/runtime-listing-worker.json#step_renews",
+    "testdata/runtime-listing-rounds.json#renew",
+    "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "core/tests/listing_props.rs::renewal_never_changes_the_content",
@@ -6789,8 +6902,8 @@ note = ""
 ["test_listing.py::test_republishing_new_text_retires_the_old_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-publish.json#publish_over_published"]
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
@@ -6801,8 +6914,12 @@ note = ""
 ["test_listing.py::test_signed_relay_requests_never_repeat_across_restarts"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node.rs::the_rest_clients_last_ts_outlives_a_restart",
+    "runtime/src/relay/tests.rs::rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead",
+    "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
+]
 candidates = [
     "core/tests/listing_props.rs::renewal_never_changes_the_content",
     "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
@@ -6813,8 +6930,11 @@ note = ""
 ["test_listing.py::test_status_without_a_listing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_plans_vectors.rs::the_status_is_what_the_python_shows",
+    "runtime/tests/listing_plans_vectors.rs::the_next_due_time_is_the_pythons",
+]
 candidates = [
     "testdata/listings.json",
     "testdata/listing-tokens.json",
@@ -6825,8 +6945,10 @@ note = ""
 ["test_listing.py::test_the_clock_stepping_forward_then_back_keeps_signing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/relay/tests.rs::rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead",
+]
 candidates = [
     "harness/tests/test_listing.py::test_the_local_api_keeps_publish_for_the_human",
     "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
@@ -6837,8 +6959,8 @@ note = ""
 ["test_listing.py::test_the_owner_file_is_checked_and_its_entry_shown"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/drafts_vectors.rs::previews_are_what_the_python_shows"]
 candidates = [
     "testdata/owner-files.json",
     "core/src/listing/owner.rs::owner_file_urls",
@@ -6849,8 +6971,11 @@ note = ""
 ["test_listing.py::test_the_preview_hash_covers_the_token_and_the_directory"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/drafts_vectors.rs::publish_requests_are_drafted_as_the_python_drafts_them",
+    "testdata/runtime-listing-publish.json#publish_changed",
+]
 candidates = [
     "testdata/listing-tokens.json",
     "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
@@ -6861,8 +6986,13 @@ note = ""
 ["test_listing.py::test_the_token_warning_and_expiry"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
+    "runtime/tests/listing_plans_vectors.rs::an_expired_token_ends_the_listing_as_in_the_python",
+    "testdata/runtime-listing-worker.json#step_token_warning",
+    "testdata/runtime-listing-worker.json#step_expires",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::the_token_warning_and_door_checks_are_the_pythons",
     "core/src/listing/token.rs::token_expiry_and_lifetime",
@@ -6873,8 +7003,10 @@ note = ""
 ["test_listing.py::test_the_worker_passes_a_few_times_a_minute_at_most"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/listing/manager/tests.rs::the_worker_waits_for_what_is_due_and_never_spins",
+]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "testdata/runtime-listing-worker.json",
@@ -6885,8 +7017,12 @@ note = ""
 ["test_listing.py::test_the_worker_renews_on_its_own"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
+    "runtime/src/listing/manager/tests.rs::the_worker_waits_for_what_is_due_and_never_spins",
+    "runtime/tests/listing_rounds_vectors.rs::the_worker_runs_a_pass_when_woken",
+]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "testdata/runtime-listing-worker.json",
@@ -6897,8 +7033,11 @@ note = ""
 ["test_listing.py::test_the_worker_sets_one_timer_for_a_far_deadline"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::the_worker_runs_a_pass_when_woken",
+    "runtime/src/listing/manager/tests.rs::the_worker_waits_for_what_is_due_and_never_spins",
+]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "testdata/runtime-listing-worker.json",
@@ -6909,8 +7048,11 @@ note = ""
 ["test_listing.py::test_unknown_key_for_a_key_dropped_here_too_stops_renewing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#renew_unknown_key_unpinned",
+    "runtime/tests/listing_plans_vectors.rs::a_pinned_key_is_recognised_as_in_the_python",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "runtime/tests/listing_plans_vectors.rs::a_pinned_key_is_recognised_as_in_the_python",
@@ -6920,8 +7062,11 @@ note = ""
 ["test_listing.py::test_unknown_key_for_a_key_still_pinned_here_is_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-rounds.json#renew_unknown_key_pinned",
+    "runtime/tests/listing_plans_vectors.rs::a_pinned_key_is_recognised_as_in_the_python",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_pinned_key_is_recognised_as_in_the_python",
     "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
@@ -6932,8 +7077,12 @@ note = ""
 ["test_listing.py::test_withdraw_closes_every_door_before_withdrawing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-listing-worker.json#withdraw",
+    "testdata/runtime-listing-worker.json#withdraw_none",
+    "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
+]
 candidates = [
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
     "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
@@ -6944,8 +7093,8 @@ note = ""
 ["test_listing.py::test_withdraw_covers_a_publish_whose_answer_was_lost"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#withdraw"]
 candidates = [
     "harness/tests/test_listing.py::test_publish_then_withdraw_with_the_agent_token",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
@@ -6956,8 +7105,8 @@ note = ""
 ["test_listing.py::test_withdrawing_what_was_never_signed_sends_nothing"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-listing-worker.json#withdraw_nothing_signed"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing",
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_that_cannot_be_signed_fails_and_stays_withdrawing",
