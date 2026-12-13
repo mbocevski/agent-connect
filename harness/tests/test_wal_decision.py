@@ -17,8 +17,16 @@ Advance = Callable[[float], Awaitable[None]]
 
 
 def _watch(node: Node, hold_id: str) -> list[tuple[bool, str | None]]:
-    """Each checkpoint call: whether it ran inside a transaction, and the
-    hold's status then (its decision is committed by that point)."""
+    """Each checkpoint call of a decision: whether it ran inside a
+    transaction, and the hold's status then (its decision is committed by
+    that point). The retention pass, which checkpoints too and may run
+    whenever the clock moves, is held off, so every call counted is a
+    decision's."""
+
+    def no_pass(now: int) -> None:
+        del now
+
+    node.daemon._trim_tables = no_pass  # type: ignore[method-assign]
     store = node.daemon.store
     calls: list[tuple[bool, str | None]] = []
     real = store.checkpoint
