@@ -653,7 +653,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
             Ok(knocks::in_states(tx, &["pending", "auto", "checking"])?)
         })?;
         for r in waiting {
-            if now >= r.lapses_at || force == Some(r.request_id.as_str()) {
+            if knock_lapsed(now, r.lapses_at) || force == Some(r.request_id.as_str()) {
                 self.decide(&r, "expired", "knock_expired")?;
             }
         }
@@ -667,6 +667,13 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         }
         Ok(())
     }
+}
+
+/// Whether a knock waiting for a decision lapses at `now`: at its
+/// `lapses_at` (SPEC 6.6.4, `expire_due`). The one rule for the lapse and
+/// the daemon's status.
+pub(crate) fn knock_lapsed(now: i64, lapses_at: i64) -> bool {
+    now >= lapses_at
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub mod groups;
 pub(super) mod hosts;
 pub mod journal;
 mod safety;
+pub mod status;
 pub mod trust;
 
 use std::cell::Cell;
@@ -300,6 +301,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// `GET /v0/status` (`Engine.status`, and the agent's
+    /// `AgentApi.status`): for the human, or for the agent with what is
+    /// hidden from it left out ([`status::status`]). It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for the restricted tier's agent, which the route
+    /// doesn't let in, or `500 internal`.
+    pub fn status(&self, caller: &Caller<'_>) -> Result<crate::pyjson::Json, ApiError> {
+        let scope = match caller {
+            Caller::Human(_) => status::Scope::Human,
+            Caller::Agent => status::Scope::Agent,
+            Caller::Restricted => return Err(refuse(404, "not_found", "no such endpoint")),
+        };
+        let (me, fingerprint) = (self.me(), self.identity.fingerprint());
+        let (instance_id, mailbox_id) = (self.instance.cert().instance_id_hex(), self.mailbox());
+        let facts = status::Facts {
+            identity: &me,
+            fingerprint: &fingerprint,
+            instance_id: &instance_id,
+            mailbox_id: &mailbox_id,
+            relay_url: &self.relay_url,
+            keystore: self.keystore_kind,
+            connected: self.link.connected(),
+            now: self.now_secs(),
+        };
+        self.api_tx(|tx| status::status(tx, &facts, scope))
+    }
+
     /// Run a route's `body` in one transaction ([`Node::transact`]): what
     /// it writes, the events it raises and what it wakes are kept together
     /// on an answer, and dropped together on a refusal (as the Python's
@@ -503,5 +533,56 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The status says the node's own facts: its identity, mailbox,
+    /// instance, relay and keystore, and the link down. The restricted
+    /// tier's agent, which the route doesn't let in, gets none of it.
+    #[tokio::test]
+    async fn the_status_says_the_nodes_own_facts() {
+        let (_dir, node, _group) = node();
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        for caller in [Caller::Human(human), Caller::Agent] {
+            let got = serde_json::Value::from(&node.status(&caller).unwrap());
+            assert_eq!(got["identity"], node.me());
+            assert_eq!(got["fingerprint"], node.identity.fingerprint());
+            assert_eq!(got["instance_id"], node.instance().cert().instance_id_hex());
+            assert_eq!(got["mailbox_id"], node.mailbox());
+            assert_eq!(
+                got["relay"],
+                serde_json::json!({"url": "ws://127.0.0.1:9", "connected": false})
+            );
+            assert_eq!(got["keystore"], "file");
+        }
+        let refused = node.status(&Caller::Restricted).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+    }
+
+    /// A store the status can't read answers 500, never a partial status.
+    #[tokio::test]
+    async fn a_status_the_store_cant_read_is_a_failure() {
+        let (_dir, node, _group) = node();
+        node.tx(|tx| tx.execute("DROP TABLE held", &[]).map(drop))
+            .unwrap();
+        let refused = node.status(&Caller::Agent).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (500, "internal"));
+    }
+
+    /// A stored `last_online` that isn't a number is a corrupt store, as
+    /// Python's `int()` of it fails: the status answers 500.
+    #[tokio::test]
+    async fn a_last_online_that_isnt_a_number_is_a_failure() {
+        let (_dir, node, _group) = node();
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO kv (key, value) VALUES ('last_online', 'soon')",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let refused = node.status(&Caller::Agent).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (500, "internal"));
     }
 }

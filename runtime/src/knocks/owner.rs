@@ -37,6 +37,9 @@ use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 mod add;
 mod approve;
 
+#[cfg(feature = "native")]
+pub(crate) use approve::knock_lapsed;
+
 pub use add::{BuildError, after_add, build_add, refused_after_add};
 pub use approve::{ADD_MARGIN_SECS, GIVE_UP_SECS, add_failed};
 
