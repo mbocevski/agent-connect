@@ -529,6 +529,14 @@ mod tests {
                 ]
             );
             host.void_instances(&mut **tx, &group, &[]).unwrap();
+            let gone = Leaf {
+                identity: "ac:v0:p".into(),
+                instance: Instance {
+                    instance_id: "a".repeat(16),
+                    mailbox_id: None,
+                },
+            };
+            host.void_instances(&mut **tx, &group, &[gone]).unwrap();
             assert_eq!(host.seam(), None);
             assert!(host.add_failed(&mut **tx, "r", "why").is_err());
             assert_eq!(host.seam(), Some(KNOCKS));
@@ -546,8 +554,13 @@ mod tests {
         within(&node, |host| {
             let mut tx = host.t.lend();
             let data = Json::Object(vec![]);
-            let told = host.told(&mut NoWrites(&mut **tx), "connection_ended", "c", &data);
+            let mut no_writes = NoWrites(&mut **tx);
+            let told = host.told(&mut no_writes, "connection_ended", "c", &data);
             assert!(matches!(told, Err(StorageError::Backend(_))), "{told:?}");
+            // Reads still go through, and a poisoning reaches the
+            // transaction underneath (which `within` rolls back anyway).
+            assert_eq!(count(&no_writes, "SELECT 1 FROM groups"), 1);
+            no_writes.poison();
         });
         within(&node, |host| {
             host.emit("rule_changed", &Json::Object(vec![])).unwrap();
@@ -575,5 +588,22 @@ mod tests {
             };
             assert_eq!(rules.ends_at(&c).unwrap(), Some(10));
         });
+    }
+
+    /// A store failure that names a seam no host reported is still the
+    /// store's failure: `500 internal`, never `501 not_ported`, which only
+    /// a host's own seam answers.
+    #[tokio::test]
+    async fn an_unreported_seams_failure_is_internal() {
+        let (_dir, node, _group) = node();
+        for message in ["not_ported: knocks", "disk"] {
+            let e = node
+                .route(|_t| {
+                    let failed = StorageError::Backend(message.into());
+                    (Err::<(), _>(super::super::Stop::Storage(failed)), None)
+                })
+                .unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{message}");
+        }
     }
 }

@@ -21,7 +21,7 @@ use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::Seeded;
-use agentconnect_runtime::introductions::Asker;
+use agentconnect_runtime::introductions::{self, Asker};
 use agentconnect_runtime::node::api::{Access, Caller, Isolation, IsolationSet, Peer};
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
@@ -739,5 +739,32 @@ async fn an_unreadable_tier_profile_stops_the_connections_listing() {
         refusal(&stopped),
         json!({"status": 500, "code": "internal", "message": "internal error"})
     );
+    node.stop().await;
+}
+
+/// The human's list of groups whose agent may introduce, unreadable: the
+/// route stops (`500 internal`) and keeps nothing; it never reads as no
+/// group allowed.
+#[tokio::test]
+async fn an_unreadable_agent_allowance_stops_the_introductions_route() {
+    let (_dir, node, token, group) = opened_with_rules();
+    run_sql(
+        &node,
+        &[(
+            "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+            vec![txt(introductions::AGENT_ALLOWED_KEY), txt("not json")],
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    let stopped = node.agent_introductions(&human, &group, true).unwrap_err();
+    assert_eq!(
+        refusal(&stopped),
+        json!({"status": 500, "code": "internal", "message": "internal error"})
+    );
+    assert_eq!(store_tables(&node), before, "nothing kept");
     node.stop().await;
 }
