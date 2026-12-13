@@ -269,6 +269,8 @@ pub trait KnockOwnerHost: Send + Sync {
     fn now(&self) -> i64;
     /// This runtime's identity.
     fn me(&self) -> String;
+    /// This instance's id, hex (`instance.instance_id_hex`).
+    fn instance_id_hex(&self) -> String;
     /// The configured limits.
     fn limits(&self) -> OwnerLimits;
     /// Whether this runtime keeps door `door_id`'s key (`listings.door`).

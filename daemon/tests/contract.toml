@@ -290,6 +290,8 @@
 "test_knocks.py::test_a_door_key_the_core_refuses_leaves_nothing" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_doors_32_count_knocks_a_rule_decided" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_failed_add_inside_a_transaction_that_rolls_back_deletes_nothing" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_a_failed_approval_keeps_a_group_a_replica_is_in" = "uses Engine from agentconnect.runtime.engine"
+"test_knocks.py::test_a_failed_approval_keeps_a_group_another_identity_is_in" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_failed_approvals_group_stays_gone_past_the_purge" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_failed_fetch_doesnt_stop_an_approval_a_vouch_made" = "uses Engine from agentconnect.runtime.engine"
 "test_knocks.py::test_a_file_narrowed_to_one_listing_revokes_only_the_other" = "uses Engine from agentconnect.runtime.engine"

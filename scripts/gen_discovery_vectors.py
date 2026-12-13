@@ -1812,6 +1812,13 @@ def knock_owner_vectors() -> dict[str, Any]:
 
 APPROVE_NOW = OWNER_NOW + 10 * 86_400
 APPROVE_CONFIG = {"default_adapter": "a2a", "display_name": "Owner"}
+APPROVE_INSTANCE = "00000000000000aa"
+KNOCK_ROWS = (
+    "SELECT request_id, knock_id, door_id, directory, name, identity, mailbox_id, kp_ref, "
+    "display_name, note, ts, lapses_at, received_at, status, group_id, purpose, decided_at, "
+    "rule, anchor, rule_hash, owner_domain, owner_check, intro_id, knock IS NOT NULL "
+    "FROM knock_requests ORDER BY request_id"
+)
 FIXTURE_GROUP = "fIdXQ_h9VnIUKzSKeIp6xw"
 ENDED_GROUP = "ZW5kZWQtZ3JvdXAtLS0tLQ"
 
@@ -1834,6 +1841,8 @@ class _ApproveWorld(_OwnerWorld):
         log, world, engine = self.log, self, self.engine
         self.made = 0
         self.msg_ids = 0
+        # The tables as the step before left them.
+        self.last_tables: dict[str, Any] = {}
 
         def create_group(name: str, purpose: str) -> bytes:
             log.append(["create_group", name, purpose])
@@ -1863,6 +1872,7 @@ class _ApproveWorld(_OwnerWorld):
         engine.failpoints = types.SimpleNamespace(hit=hit)
         engine.config.default_adapter = APPROVE_CONFIG["default_adapter"]
         engine.config.display_name = APPROVE_CONFIG["display_name"]
+        engine.instance = types.SimpleNamespace(instance_id_hex=APPROVE_INSTANCE)
         engine._refresh = lambda group_id: log.append(["refresh", group_id])
         engine._outbox_wake = types.SimpleNamespace(set=lambda: log.append(["wake_outbox"]))
         engine._enqueue = types.MethodType(Engine._enqueue, engine)
@@ -1904,7 +1914,8 @@ def _approve_tables(store: Any) -> dict[str, Any]:
         return [[_cell(v) for v in row] for row in db.execute(sql)]
 
     return {
-        "knock_requests": rows("SELECT * FROM knock_requests ORDER BY request_id"),
+        # The knock's secret kept, or not; never its bytes.
+        "knock_requests": rows(KNOCK_ROWS),
         # The fixture's own group and the two rows it queued aside.
         "groups": rows(
             f"SELECT * FROM groups WHERE group_id != '{FIXTURE_GROUP}' ORDER BY group_id"  # noqa: S608 - a constant
@@ -1992,7 +2003,10 @@ def _run_approve_step(world: _ApproveWorld, step: dict[str, Any]) -> dict[str, A
     except RuntimeError as e:
         out["error"] = {"raised": type(e).__name__}
     out["log"] = list(world.log)
-    out["tables"] = _approve_tables(store)
+    # Only the tables this step changed: the rest are as the step before left them.
+    tables = _approve_tables(store)
+    out["tables"] = {k: v for k, v in tables.items() if world.last_tables.get(k) != v}
+    world.last_tables = tables
     return out
 
 
@@ -2184,6 +2198,24 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
     step("add_failed", 15, code="lapsed")
     seed(16, "grace", "c")
     step("add_failed", 16, code="rule_disabled")
+    # A group that holds another instance isn't this instance's alone: kept,
+    # with another identity a human invited, or a replica of this one; with
+    # this instance alone, it goes.
+    in_group = (
+        "INSERT INTO members (group_id, identity, display_name, role, verified, instances) "
+        "SELECT group_id, ?, 'Them', ?, 0, ? FROM knock_requests WHERE request_id = ?"
+    )
+    own = {"instance_id": APPROVE_INSTANCE}
+    for n, who, members in (
+        (17, "dave", [("ac:v0:invited", "member", [{"instance_id": "00000000000000bb"}])]),
+        (18, "erin", [(ids["me"], "owner", [own, {"instance_id": "00000000000000cc"}])]),
+        (19, "frank", [(ids["me"], "owner", [own])]),
+    ):
+        seed(n, who)
+        step("approve", n, purpose="Plans")
+        for identity, role, instances in members:
+            sql(in_group, identity, role, json.dumps(instances), rid(n))
+        step("add_failed", n, code="too_late")
     # Lapsed now: what waits for the human or a rule, and an Add that never
     # got its Welcome out (bob's, given up an hour and five minutes on).
     seed(12, "dave", status="pending", lapses_at=now + 100)
@@ -2215,6 +2247,7 @@ def knock_approve_vectors() -> dict[str, Any]:
                 "limits": OWNER_LIMITS,
                 "now": OWNER_NOW,
                 "config": APPROVE_CONFIG,
+                "instance_id_hex": APPROVE_INSTANCE,
             }
             steps = [_approve_step(world, step) for step in _approve_cases(world)]
         finally:
