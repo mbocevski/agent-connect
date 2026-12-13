@@ -1196,6 +1196,115 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     assert_eq!(kept.as_deref(), Some(watched.as_str()));
     assert_eq!(node.acks_sent(), acks + 1, "refused and acked");
 
+    // A peer reusing a msg id. (b) While the first message's journal entry
+    // is pending, a second with the same msg id and other bytes is refused
+    // by the core (its journal holds that key for other bytes): acked, with
+    // nothing recorded or counted, and the first's entry stays pending. The
+    // first's own bytes again are its event, replayed, and counted no more.
+    // (a) Once the first is recorded, a third with the same msg id is
+    // settled and acked, never decided again. Of the sender's rate (3 here)
+    // only the first attempts of `m-1` and of `m-reuse` were spent (an
+    // attempt is counted before its seam rolls it back, as the Python
+    // counts a message whose facts fail): it has room for exactly one more.
+    let sql = |text: &str| {
+        databases
+            .store()
+            .transaction(|tx| tx.execute(text, &[]).map(drop))
+            .unwrap();
+    };
+    sql("DELETE FROM kv WHERE key LIKE 'fork-watch/%'");
+    databases
+        .store()
+        .transaction(|tx| {
+            let Value::Object(limits) = json!({"sender_per_minute": 3}) else {
+                unreachable!()
+            };
+            agentconnect_runtime::store::policy::set_safety_overrides(tx, &group_id, &limits)
+        })
+        .unwrap();
+    let mut sealed = |text: &str| {
+        let inner = serde_json::to_vec(&json!({
+            "v": 0, "seq": 2, "sender": peer.instance().identity(),
+            "instance_id": peer.instance().cert().instance_id_hex(), "to": ["*"], "hop": 0,
+            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": text}]},
+        }))
+        .unwrap();
+        group.seal(&peer, &inner).unwrap()
+    };
+    let (first, second, third) = (sealed("first"), sealed("second"), sealed("third"));
+    let waits = node
+        .handle_env(&env("m-reuse", &sender, &first))
+        .await
+        .unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded, "the floor's port");
+    let acks = node.acks_sent();
+    node.handle_env(&env("m-reuse", &sender, &second))
+        .await
+        .unwrap();
+    assert_eq!(
+        node.acks_sent(),
+        acks + 1,
+        "the other bytes: refused, acked"
+    );
+    let reused = agentconnect_runtime::envelope::journal_key(&sender, "m-reuse");
+    assert_eq!(pending().iter().filter(|e| e.key == reused).count(), 1);
+    sql("UPDATE groups SET policy = json_set(policy, '$.floor', 'free')");
+    node.handle_env(&env("m-reuse", &sender, &first))
+        .await
+        .unwrap();
+    let delivery = |msg_id: &str| {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT state, json_extract(delivery, '$.body.parts[0].text') FROM inbox \
+                     WHERE msg_id = ?",
+                    &[SqlValue::Text(msg_id.into())],
+                )
+            })
+            .unwrap()
+    };
+    let recorded = [vec![
+        SqlValue::Text("pending".into()),
+        SqlValue::Text("first".into()),
+    ]];
+    assert_eq!(delivery("m-reuse"), recorded, "the first's event, replayed");
+    node.handle_env(&env("m-reuse", &sender, &third))
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery("m-reuse"),
+        recorded,
+        "recorded: settled, not decided"
+    );
+    assert_eq!(node.acks_sent(), acks + 3, "each acked");
+    let audited = || {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT msg_id, decision, reason FROM audit \
+                     WHERE direction = 'in' AND msg_id LIKE 'm-r%' ORDER BY seq",
+                    &[],
+                )
+            })
+            .unwrap()
+    };
+    for msg_id in ["m-rate-1", "m-rate-2"] {
+        node.handle_env(&env(msg_id, &sender, &sealed(msg_id)))
+            .await
+            .unwrap();
+    }
+    let row = |m: &str, d: &str, r: &str| [m, d, r].map(|s| SqlValue::Text(s.into())).to_vec();
+    assert_eq!(
+        audited(),
+        [
+            row("m-reuse", "deliver", ""),
+            row("m-rate-1", "deliver", ""),
+            row("m-rate-2", "drop", "rate_limited"),
+        ]
+    );
+
     // Settling a group that ended deletes it from the core.
     agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
     assert!(
