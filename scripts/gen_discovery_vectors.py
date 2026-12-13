@@ -4190,6 +4190,10 @@ class _Script:
 
     async def create_door(self, door_id: str, expires_at: int) -> None:
         answer = self.next("create_door", [door_id, expires_at])
+        if answer is not None and answer[0] == "ts_not_kept":
+            # The request's ts couldn't be stored: the store's error, raised
+            # before anything reaches the relay.
+            raise ac.AgentConnectError(answer[1])
         if answer is not None:
             raise RelayError(answer[0], answer[1])
 
@@ -4375,6 +4379,8 @@ def _round_case(  # noqa: PLR0912, PLR0915 - one case's state
                         case["answer"] = asyncio.run(m.withdraw())
             except ApiError as e:
                 case["error"] = {"status": e.status, "code": e.code, "message": str(e)}
+            except ac.AgentConnectError:
+                case["error"] = {"storage": True}
             case |= {
                 "doors_made": made,
                 "calls": script.calls,
@@ -4822,6 +4828,19 @@ def round_vectors() -> dict[str, Any]:
     specs += _withdraw_specs(w, renewal, current, retiring, refused)
     specs += _step_specs(w, renewal, current, retiring)
     specs += _publish_specs(w, renewal, current, refused)
+    # Last, so the cases before them keep their generated ids: a request
+    # whose ts the store couldn't keep is the store's failure, not the relay's.
+    specs += [
+        {
+            "name": "relay_ts_not_kept",
+            "interactive": True,
+            "script": {"create_door": [["ts_not_kept", "disk full"]]},
+        },
+        {
+            "name": "relay_ts_not_kept_worker",
+            "script": {"create_door": [["ts_not_kept", "disk full"]]},
+        },
+    ]
     signed_pending, _ = w.signed(
         seq=now - 5, issued_at=now - 5, door=w.door(now + 3 * day), owner_domain=None
     )

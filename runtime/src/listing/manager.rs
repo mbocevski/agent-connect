@@ -762,6 +762,12 @@ impl<H: ListingHost> ListingManager<H> {
         let door_id = door.door_id.clone();
         let e = match self.register(row, door).await {
             Ok(door) => return Ok(Some(door)),
+            // The request's ts couldn't be stored, so nothing reached the
+            // relay: the store's failure, as the Python's store error out of
+            // `_ts`, never an answer of the relay's.
+            Err(ListingError::Relay(RelayError::TsNotKept(why))) => {
+                return Err(StorageError::Backend(format!("relay ts not kept: {why}")).into());
+            }
             Err(ListingError::Relay(e)) => e,
             Err(other) => return Err(other),
         };
