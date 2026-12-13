@@ -37,7 +37,7 @@ use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 mod add;
 mod approve;
 
-pub use add::BuildError;
+pub use add::{BuildError, after_add, build_add, refused_after_add};
 pub use approve::{ADD_MARGIN_SECS, GIVE_UP_SECS, add_failed};
 
 /// Senders and doors with a rate window, at most (`MAX_TRACKED`).
@@ -1292,29 +1292,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         tx: &mut dyn Tx,
         row: &KnockRequestRow,
     ) -> Result<Request, StorageError> {
-        let owner_check = match row.owner_domain.as_deref() {
-            None => None,
-            Some(domain) => owner_domains::standing(
-                tx,
-                domain,
-                &row.identity,
-                &row.directory,
-                &row.name,
-                self.host.now(),
-            )?,
-        };
-        Ok(Request {
-            via: "knock".into(),
-            identity: row.identity.clone(),
-            directory: Some(row.directory.clone()),
-            name: Some(row.name.clone()),
-            owner_domain: row.owner_domain.clone(),
-            owner_check,
-            introductions: self
-                .host
-                .introductions_used_by(tx, row.intro_id.as_deref())?,
-            ..Request::default()
-        })
+        request_of(&self.host, tx, row)
     }
 
     /// Whether the rule that decided this knock still approves it, as it
@@ -1328,11 +1306,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         tx: &mut dyn Tx,
         row: &KnockRequestRow,
     ) -> Result<bool, StorageError> {
-        let request = self.request_of(tx, row)?;
-        // Python's `str()` of a missing value: no rule has that name.
-        let rule = row.rule.as_deref().unwrap_or("None");
-        let digest = row.rule_hash.as_deref().unwrap_or("None");
-        self.host.still_approves(tx, &request, rule, digest)
+        rule_stands(&self.host, tx, row)
     }
 
     /// Whether the connection a rule made for this knock is over
@@ -1342,15 +1316,78 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     ///
     /// The store's.
     pub fn expired(&self, tx: &dyn Tx, row: &KnockRequestRow) -> Result<bool, StorageError> {
-        let Some(group_id) = row.group_id.as_deref() else {
-            return Ok(false);
-        };
-        let Some((ended_at, ends)) = self.host.auto_connection_end(tx, group_id, &row.identity)?
-        else {
-            return Ok(false);
-        };
-        Ok(ended_at.is_some() || ends.is_some_and(|ends| self.host.now() >= ends))
+        expired(&self.host, tx, row)
     }
+}
+
+/// [`OwnerKnocks::request_of`] over `host` alone: what the commit worker's
+/// hooks use, which need none of the receiving side's state.
+///
+/// # Errors
+///
+/// The store's.
+pub fn request_of<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    row: &KnockRequestRow,
+) -> Result<Request, StorageError> {
+    let owner_check = match row.owner_domain.as_deref() {
+        None => None,
+        Some(domain) => owner_domains::standing(
+            tx,
+            domain,
+            &row.identity,
+            &row.directory,
+            &row.name,
+            host.now(),
+        )?,
+    };
+    Ok(Request {
+        via: "knock".into(),
+        identity: row.identity.clone(),
+        directory: Some(row.directory.clone()),
+        name: Some(row.name.clone()),
+        owner_domain: row.owner_domain.clone(),
+        owner_check,
+        introductions: host.introductions_used_by(tx, row.intro_id.as_deref())?,
+        ..Request::default()
+    })
+}
+
+/// [`OwnerKnocks::rule_stands`] over `host` alone.
+///
+/// # Errors
+///
+/// The store's, also for a rule that can't be read.
+pub fn rule_stands<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    row: &KnockRequestRow,
+) -> Result<bool, StorageError> {
+    let request = request_of(host, tx, row)?;
+    // Python's `str()` of a missing value: no rule has that name.
+    let rule = row.rule.as_deref().unwrap_or("None");
+    let digest = row.rule_hash.as_deref().unwrap_or("None");
+    host.still_approves(tx, &request, rule, digest)
+}
+
+/// [`OwnerKnocks::expired`] over `host` alone.
+///
+/// # Errors
+///
+/// The store's.
+pub fn expired<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &dyn Tx,
+    row: &KnockRequestRow,
+) -> Result<bool, StorageError> {
+    let Some(group_id) = row.group_id.as_deref() else {
+        return Ok(false);
+    };
+    let Some((ended_at, ends)) = host.auto_connection_end(tx, group_id, &row.identity)? else {
+        return Ok(false);
+    };
+    Ok(ended_at.is_some() || ends.is_some_and(|ends| host.now() >= ends))
 }
 
 /// Why a human's call on a knock failed.
