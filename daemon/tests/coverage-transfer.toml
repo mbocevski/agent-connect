@@ -1581,46 +1581,46 @@ note = ""
 ["test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
 ]
-note = ""
+note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer, and the Python AgentApi. Rewrite it against the route table and the binding's agent surface once the local API runs over the node."
 
 ["test_human_only_routes.py::test_provisioning_a_replica_is_the_clis_alone"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = ["harness/tests/test_scenarios.py::test_replicas_of_one_identity"]
-note = ""
+note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer, and the Python AgentApi. Rewrite it against the route table and the binding's agent surface once the local API runs over the node. It also lists the SDK's and the MCP tools' methods, which stay in Python."
 
 ["test_human_only_routes.py::test_rejoining_a_group_is_the_humans"]
 area = "human_only_routes"
 reaches = "uses ApiError from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "harness/tests/test_freshness.py::test_the_human_confirms_an_introduction_into_a_stale_group",
     "harness/tests/test_relay_limits.py::test_not_member_for_a_group_this_instance_is_in_tells_the_human",
 ]
-note = ""
+note = "The accept route takes rejoin from the human token alone, and no agent method, SDK call or MCP tool passes it. Rewrite it against the Python HTTP layer and the binding's agent surface; the node's accept takes rejoin only from a human caller."
 
 ["test_human_only_routes.py::test_role_and_ownership_routes_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
 ]
-note = ""
+note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer, and the Python AgentApi. Rewrite it against the route table and the binding's agent surface once the local API runs over the node."
 
 ["test_identity.py::test_addressee_names_who_is_triggered"]
 area = "identity"
@@ -1813,8 +1813,10 @@ note = ""
 ["test_introductions.py::test_a_bad_introductions_rule_is_refused"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
+]
 candidates = [
     "testdata/introductions.json",
     "harness/tests/test_introductions.py::test_an_introduction_in_a_group_of_three_is_refused_at_the_sender",
@@ -1825,8 +1827,8 @@ note = ""
 ["test_introductions.py::test_a_join_matches_only_on_an_or_introduced_invite"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "harness/tests/test_introductions.py::test_an_introduced_peer_joins_without_asking",
     "core/src/introduction.rs::introduced_is_neither_end",
@@ -1837,8 +1839,10 @@ note = ""
 ["test_introductions.py::test_accept_agent_is_a_field_the_rule_keeps"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
+]
 candidates = [
     "core/src/listing/card.rs::field_rules",
     "runtime/tests/introductions_store_vectors.rs::a_rule_whose_fields_arent_its_kinds_shape_picks_nothing",
@@ -1849,8 +1853,8 @@ note = ""
 ["test_introductions.py::test_an_introduction_matches_only_its_identity_from_a_listed_eligible_introducer"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does"]
 candidates = [
     "testdata/introductions.json",
     "testdata/runtime-introductions.json",
@@ -1861,8 +1865,10 @@ note = ""
 ["test_introductions.py::test_an_introductions_rule_lists_introducers_and_requires_them_verified"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
+]
 candidates = [
     "testdata/introductions.json",
     "runtime/src/introductions.rs::fields_not_of_the_kinds_shape_list_no_introducer",
@@ -1873,16 +1879,16 @@ note = ""
 ["test_introductions.py::test_at_most_sixteen_introducers"]
 area = "introductions"
 reaches = "uses MAX_INTRODUCERS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons"]
 candidates = ["runtime/src/introductions.rs::fields_not_of_the_kinds_shape_list_no_introducer"]
-note = ""
+note = "MAX_INTRODUCERS is checked as a constant, but no validate case lists 17 introducers (refused) or 16 (kept); the drawn lists stop at 4. Add both as fixed validate cases."
 
 ["test_introductions.py::test_narrowing_drops_introducers_or_requires_verification"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::narrowing_is_the_pythons"]
 candidates = [
     "runtime/src/policy/tests.rs::drops",
     "runtime/src/introductions.rs::fields_not_of_the_kinds_shape_list_no_introducer",
@@ -1893,8 +1899,8 @@ note = ""
 ["test_introductions.py::test_the_kinds_defaults"]
 area = "introductions"
 reaches = "uses INTRODUCTIONS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons"]
 candidates = [
     "runtime/src/introductions.rs::fields_not_of_the_kinds_shape_list_no_introducer",
     "runtime/src/limits/tests.rs::part_kinds",
@@ -6954,8 +6960,8 @@ note = ""
 ["test_policy.py::test_a_drop_beats_a_hold"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::a_drop_beats_a_hold"]
 candidates = [
     "runtime/src/policy/tests.rs::a_drop_beats_a_hold",
     "runtime/src/policy/tests.rs::drops",
@@ -6966,8 +6972,8 @@ note = ""
 ["test_policy.py::test_a_message_for_someone_else_is_context"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::a_message_for_someone_else_is_context"]
 candidates = [
     "runtime/src/policy/tests.rs::a_message_for_someone_else_is_context",
     "runtime/src/policy/tests.rs::past_the_loop_guard_a_message_is_context",
@@ -6978,8 +6984,8 @@ note = ""
 ["test_policy.py::test_a_message_for_this_member_is_delivered"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::a_message_for_this_member_is_delivered"]
 candidates = [
     "runtime/src/policy/tests.rs::a_message_for_this_member_is_delivered",
     "core/tests/group.rs::grace_window_message_from_a_just_removed_member_is_delivered",
@@ -6990,8 +6996,8 @@ note = ""
 ["test_policy.py::test_a_smaller_size_limit_for_one_sender"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::a_smaller_size_limit_for_one_sender"]
 candidates = [
     "runtime/src/policy/tests.rs::a_smaller_size_limit_for_one_sender",
     "harness/tests/test_limits_e2e.py::test_senders_refuse_to_break_the_limits",
@@ -7002,8 +7008,8 @@ note = ""
 ["test_policy.py::test_apply_changes_drops_empty_sender_entries"]
 area = "policy"
 reaches = "uses apply_changes from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::apply_changes_drops_empty_sender_entries"]
 candidates = [
     "runtime/src/policy/tests.rs::apply_changes_drops_empty_sender_entries",
     "runtime/src/policy/tests.rs::a_sender_override_of_no_limit_changes_no_limit",
@@ -7014,8 +7020,8 @@ note = ""
 ["test_policy.py::test_audit_purge_keeps_the_newest_rows"]
 area = "policy"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/safety_purge_vectors.rs::the_store_purges_as_the_python_store_does"]
 candidates = [
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "runtime/tests/store_savepoints.rs::a_purge_over_a_size_that_is_not_one_is_refused_and_keeps_nothing",
@@ -7026,8 +7032,8 @@ note = ""
 ["test_policy.py::test_audit_rows_hold_metadata_only"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
@@ -7038,8 +7044,8 @@ note = ""
 ["test_policy.py::test_config_policy_keys"]
 area = "policy"
 reaches = "uses Settings from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/config_vectors.rs::every_case_matches_the_python"]
 candidates = [
     "testdata/group-policy.json",
     "testdata/runtime-policy.json",
@@ -7050,8 +7056,8 @@ note = ""
 ["test_policy.py::test_content_problem_with_group_limits"]
 area = "policy"
 reaches = "uses Limits from agentconnect.limits"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::content_problems"]
 candidates = [
     "runtime/src/limits/tests.rs::content_problems",
     "runtime/tests/leaf_vectors.rs::inner_and_content_problems",
@@ -7062,8 +7068,8 @@ note = ""
 ["test_policy.py::test_decision_helpers"]
 area = "policy"
 reaches = "uses Decision from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::decision_helpers"]
 candidates = [
     "runtime/src/policy/tests.rs::decision_helpers",
     "runtime/tests/policy_vectors.rs::decision_sequences_answer_as_the_python",
@@ -7074,8 +7080,8 @@ note = ""
 ["test_policy.py::test_drops"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::drops"]
 candidates = [
     "runtime/src/policy/tests.rs::drops",
     "core/src/policy.rs::a_succession_drops_the_old_owner_from_the_admins_and_nobody_else",
@@ -7086,8 +7092,8 @@ note = ""
 ["test_policy.py::test_file_parts_when_allowed_and_their_cap"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::file_parts_when_allowed_and_their_cap"]
 candidates = [
     "runtime/src/policy/tests.rs::file_parts_when_allowed_and_their_cap",
     "runtime/src/limits/tests.rs::a_file_part_is_held_to_its_size_when_files_are_allowed",
@@ -7098,8 +7104,11 @@ note = ""
 ["test_policy.py::test_invalid_changes"]
 area = "policy"
 reaches = "uses PolicyError from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::invalid_changes",
+    "runtime/tests/policy_vectors.rs::check_changes_answers_as_the_python",
+]
 candidates = [
     "runtime/src/policy/tests.rs::invalid_changes",
     "core/src/policy.rs::policy_changes_follow_roles",
@@ -7110,8 +7119,8 @@ note = ""
 ["test_policy.py::test_outbound_approval_holds_agent_messages_only"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::outbound_approval_holds_agent_messages_only"]
 candidates = [
     "runtime/src/policy/tests.rs::outbound_approval_holds_agent_messages_only",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
@@ -7122,8 +7131,8 @@ note = ""
 ["test_policy.py::test_outbound_content_and_rate"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::outbound_content_and_rate"]
 candidates = [
     "runtime/src/policy/tests.rs::outbound_content_and_rate",
     "harness/tests/test_safety_policy.py::test_an_honest_replica_pair_gets_a_rate_each",
@@ -7134,8 +7143,8 @@ note = ""
 ["test_policy.py::test_past_the_loop_guard_a_message_is_context"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::past_the_loop_guard_a_message_is_context"]
 candidates = [
     "runtime/src/policy/tests.rs::past_the_loop_guard_a_message_is_context",
     "harness/tests/test_safety_policy.py::test_the_loop_guard_answers_whether_or_not_the_policy_dropped_the_message",
@@ -7146,8 +7155,8 @@ note = ""
 ["test_policy.py::test_purge_runs_at_most_once_a_minute"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/safety_purge_vectors.rs::the_policy_purges_when_the_python_purges"]
 candidates = [
     "harness/tests/test_offline_status.py::test_being_online_is_recorded_at_most_once_a_minute",
     "runtime/src/owner_domains.rs::bounded_runs_at_most_the_limit_at_once_and_keeps_the_order",
@@ -7158,8 +7167,8 @@ note = ""
 ["test_policy.py::test_rates_count_per_instance_with_an_identity_cap"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::rates_count_per_instance_with_an_identity_cap"]
 candidates = [
     "runtime/src/policy/tests.rs::rates_count_per_instance_with_an_identity_cap",
     "core/src/policy.rs::floor_switch_counts_identities_not_instances",
@@ -7170,8 +7179,8 @@ note = ""
 ["test_policy.py::test_rates_per_sender_with_an_override"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::rates_per_sender_with_an_override"]
 candidates = [
     "runtime/src/policy/tests.rs::rates_per_sender_with_an_override",
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
@@ -7182,8 +7191,10 @@ note = ""
 ["test_policy.py::test_repeated_violations_raise_one_alert_per_window"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/violations_vectors.rs::violations_are_counted_alerted_and_forgotten_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_envelope_validation.py::test_a_relay_flooding_malformed_envelopes_raises_one_alert_per_cause",
     "harness/tests/test_envelope_validation.py::test_a_relay_replaying_under_new_ids_raises_one_alert_per_cause",
@@ -7194,8 +7205,8 @@ note = ""
 ["test_policy.py::test_replays_and_the_reconnect_drain_are_not_counted"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::replays_and_the_reconnect_drain_are_not_counted"]
 candidates = [
     "runtime/src/policy/tests.rs::replays_and_the_reconnect_drain_are_not_counted",
     "core/src/policy.rs::an_anchor_isnt_counted_against_the_group_and_isnt_the_group",
@@ -7206,8 +7217,8 @@ note = ""
 ["test_policy.py::test_require_approval_holds_content_but_not_controls"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::require_approval_holds_content_but_not_controls"]
 candidates = [
     "runtime/src/policy/tests.rs::require_approval_holds_content_but_not_controls",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
@@ -7218,8 +7229,11 @@ note = ""
 ["test_policy.py::test_retention"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/safety_purge_vectors.rs::the_store_purges_as_the_python_store_does",
+    "runtime/tests/retention_vectors.rs::the_tables_are_trimmed_as_the_python_trims_them",
+]
 candidates = [
     "testdata/runtime-retention.json",
     "harness/tests/test_settled_retention.py::test_the_retention_pass_retires_settled_rows",
@@ -7230,8 +7244,11 @@ note = ""
 ["test_policy.py::test_settings_merge_group_and_sender_overrides"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/policy/tests.rs::settings_merge_group_and_sender_overrides",
+    "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
+]
 candidates = [
     "runtime/src/policy/tests.rs::settings_merge_group_and_sender_overrides",
     "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
@@ -7242,8 +7259,8 @@ note = ""
 ["test_policy.py::test_settings_of_refuses_a_null"]
 area = "policy"
 reaches = "uses PolicyError from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::settings_of_refuses_a_null"]
 candidates = [
     "runtime/src/policy/tests.rs::settings_of_refuses_a_null",
     "runtime/tests/policy_vectors.rs::settings_and_overrides_answer_as_the_python",
@@ -7254,8 +7271,8 @@ note = ""
 ["test_policy.py::test_task_updates_have_their_own_budget"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::task_updates_have_their_own_budget"]
 candidates = [
     "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
     "runtime/src/policy/tests.rs::task_updates_have_their_own_budget",
@@ -7266,8 +7283,8 @@ note = ""
 ["test_policy.py::test_the_group_rate"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::the_group_rate"]
 candidates = [
     "runtime/src/policy/tests.rs::the_group_rate",
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
@@ -7278,8 +7295,8 @@ note = ""
 ["test_policy.py::test_the_owner_may_close_and_the_human_may_resume"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::the_owner_may_close_and_the_human_may_resume"]
 candidates = [
     "runtime/src/policy/tests.rs::the_owner_may_close_and_the_human_may_resume",
     "core/src/policy.rs::owner_last_instance_may_not_leave_without_a_transfer",
@@ -7290,20 +7307,22 @@ note = ""
 ["test_policy.py::test_transcript_only_when_on"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = [
+    "runtime/tests/transcript_vectors.rs::the_transcript_is_the_pythons_after_every_entry",
+]
 candidates = [
     "testdata/runtime-transcript.json",
     "harness/tests/test_safety_policy.py::test_the_opt_in_transcript_is_kept_encrypted",
     "runtime/tests/store_savepoints.rs::a_transcript_entry_is_all_or_nothing",
 ]
-note = ""
+note = "The store's transcript is ported; the node's transcribe (the effects' host, N3b) is still a seam. When it lands, a test that a group's message is transcribed only once its transcript setting is on."
 
 ["test_policy.py::test_verification_gate"]
 area = "policy"
 reaches = "uses verification_holds from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::verification_gate"]
 candidates = [
     "runtime/src/policy/tests.rs::verification_gate",
     "harness/tests/test_daemon_flows.py::test_cards_wait_for_the_verification_gate",
@@ -8387,8 +8406,8 @@ note = ""
 ["test_restricted_endpoints.py::test_a_delivery_for_a_group_with_no_row_is_not_held_for_the_agent"]
 area = "restricted_endpoints"
 reaches = "reads private rt._engine._gated"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks"]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_whose_removal_failed_stays_held",
     "runtime/src/receive.rs::a_group_message_for_a_group_not_held_and_no_join_is_dropped",
@@ -8399,8 +8418,11 @@ note = ""
 ["test_restricted_endpoints.py::test_a_tier_group_goes_to_the_restricted_endpoint_only"]
 area = "restricted_endpoints"
 reaches = "uses AgentApi from agentconnect.runtime.agent"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
@@ -8411,8 +8433,11 @@ note = ""
 ["test_restricted_endpoints.py::test_a_tier_group_revealed_after_a_knock_releases_to_the_restricted_agent"]
 area = "restricted_endpoints"
 reaches = "uses AgentApi from agentconnect.runtime.agent"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
+    "runtime/tests/emit_vectors.rs::events_are_recorded_as_the_python_records_them",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
@@ -8423,8 +8448,10 @@ note = ""
 ["test_restricted_endpoints.py::test_a_tier_group_without_a_restricted_endpoint_holds_its_events"]
 area = "restricted_endpoints"
 reaches = "uses RESTRICTED_ENDPOINTS from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
+]
 candidates = [
     "testdata/runtime-group-events.json",
     "runtime/src/node/fresh.rs::a_group_without_freshness_is_not_stale",
@@ -8435,20 +8462,23 @@ note = ""
 ["test_restricted_endpoints.py::test_a_tier_groups_adapters_cant_be_pinned"]
 area = "restricted_endpoints"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "harness/tests/test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list",
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
 ]
-note = ""
+note = "Pinning a tier group's adapters is refused, whatever the list. The adapters route isn't on the node yet (the node API routes); pin it there."
 
 ["test_restricted_endpoints.py::test_an_event_for_a_group_with_no_row_is_the_humans_only"]
 area = "restricted_endpoints"
 reaches = "uses AgentApi from agentconnect.runtime.agent"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/apply.rs::a_hidden_groups_event_is_the_humans_and_nothing_deferred_wakes_nobody",
+    "runtime/tests/emit_vectors.rs::events_are_recorded_as_the_python_records_them",
+]
 candidates = [
     "testdata/runtime-group-events.json",
     "runtime/src/node/apply.rs::a_hidden_groups_event_is_the_humans_and_nothing_deferred_wakes_nobody",
@@ -8459,52 +8489,55 @@ note = ""
 ["test_restricted_endpoints.py::test_an_ordinary_group_cant_pin_a_restricted_endpoint"]
 area = "restricted_endpoints"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = []
-note = ""
+note = "Pinning a restricted endpoint to an ordinary group is 400 bad_request. The adapters route isn't on the node yet (the node API routes); pin it there."
 
 ["test_restricted_endpoints.py::test_each_adapter_sends_only_in_its_audiences_groups"]
 area = "restricted_endpoints"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "harness/tests/test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list",
     "harness/tests/test_daemon_failures.py::test_a_joiner_sends_its_capabilities_whatever_its_adapter",
 ]
-note = ""
+note = "An adapter's outbound handle sends only in its audience's groups: the restricted endpoint in tier groups, the others never there. Pin it with the adapters' outbound hook on the binding."
 
 ["test_restricted_endpoints.py::test_the_main_agents_card_never_speaks_for_a_tier_group"]
 area = "restricted_endpoints"
 reaches = "reads private rt._engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_daemon_flows.py::test_agent_cards_are_exchanged",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
 ]
-note = ""
+note = "A tier group's card and capabilities come from its restricted endpoints, never the main agent's card. Pin it with the node's card sending (the groups port)."
 
 ["test_restricted_endpoints.py::test_the_restricted_a2a_agents_tasks_are_apart"]
 area = "restricted_endpoints"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_sdk_task_followup.py::test_a_reply_to_input_required_continues_the_a2a_task",
     "runtime/src/policy/tests.rs::task_helpers",
     "testdata/a2a-parts.json",
 ]
-note = ""
+note = "The A2A adapter stays in Python: a restricted A2A adapter's task ids are kept apart from the main one's in the adapters' store. Rewrite it over the binding's adapter store handle."
 
 ["test_restricted_endpoints.py::test_without_a_restricted_endpoint_a_tier_group_is_held"]
 area = "restricted_endpoints"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
+]
 candidates = [
     "runtime/src/node/fresh.rs::a_group_without_freshness_is_not_stale",
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
@@ -8515,8 +8548,8 @@ note = ""
 ["test_restricted_profile.py::test_a_human_may_change_a_limit_up_to_its_ceiling_only"]
 area = "restricted_profile"
 reaches = "uses restricted_limits from agentconnect.runtime.tier"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons"]
 candidates = [
     "runtime/src/policy/tests.rs::a_sender_override_of_no_limit_changes_no_limit",
     "core/src/group/group_mode_tests.rs::an_update_may_not_change_its_instance_certificate",
@@ -8527,8 +8560,11 @@ note = ""
 ["test_restricted_profile.py::test_a_restricted_connection_lasts_no_longer_than_its_profile"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+    "runtime/tests/rule_connections_vectors.rs::a_tier_lifetime_too_long_to_add_never_ends",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::an_unreadable_tier_profile_stops_the_connections_listing",
 ]
@@ -8537,8 +8573,8 @@ note = ""
 ["test_restricted_profile.py::test_a_rules_caps_take_the_restricted_profiles_changes"]
 area = "restricted_profile"
 reaches = "uses _caps from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::caps_are_kept_or_refused_as_the_python_does"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/trust_rules_vectors.rs::a_rules_lifetime_notes_and_profile_are_the_pythons",
@@ -8549,20 +8585,20 @@ note = ""
 ["test_restricted_profile.py::test_a_tier_group_has_room_for_its_stranger_only"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
 ]
-note = ""
+note = "A tier group has room for one member beside this daemon (max_members 2), whatever its policy says. The approvals and joins hosts ask room(), which the node doesn't have yet (the groups port). Test it on the node when room() lands."
 
 ["test_restricted_profile.py::test_a_tier_group_with_no_rule_or_a_bad_one_gets_the_defaults"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/tier.rs::an_invalid_rule_counts_as_the_defaults_never_as_nothing"]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "harness/tests/test_review_t60.py::test_a_rule_decides_no_join_into_a_full_group",
@@ -8573,8 +8609,8 @@ note = ""
 ["test_restricted_profile.py::test_a_tier_groups_deliveries_say_so_and_carry_the_notice"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks"]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
@@ -8585,20 +8621,23 @@ note = ""
 ["test_restricted_profile.py::test_a_tier_groups_loop_guard_is_its_profiles"]
 area = "restricted_profile"
 reaches = "uses _max_turns from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "harness/tests/test_instance_hint.py::test_the_loop_guard_holds_for_hinted_replies",
 ]
-note = ""
+note = "A tier group's loop guard is the smaller of its policy's max_agent_turns and its profile's. The node's max_turns is a fail-closed placeholder (0) until the effects read the policy (N3b); add the tier's minimum with it."
 
 ["test_restricted_profile.py::test_a_tier_groups_settings_are_clamped_to_its_profile"]
 area = "restricted_profile"
 reaches = "uses Settings from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
+    "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
@@ -8609,8 +8648,8 @@ note = ""
 ["test_restricted_profile.py::test_a_used_up_connection_budget_drops_silently_and_tells_the_human_once"]
 area = "restricted_profile"
 reaches = "uses Inbound from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/budget_vectors.rs::the_tier_budgets_decide_as_the_python_does"]
 candidates = [
     "runtime/tests/store_wal.rs::another_connection_makes_it_give_up_at_once",
     "harness/tests/test_envelope_validation.py::test_a_flood_of_malformed_join_requests_tells_the_human_once",
@@ -8621,8 +8660,8 @@ note = ""
 ["test_restricted_profile.py::test_budgets_are_kept_in_the_store_across_a_restart"]
 area = "restricted_profile"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/budget_vectors.rs::the_tier_budgets_decide_as_the_python_does"]
 candidates = [
     "core/tests/group.rs::sqlite_store_persists_across_reopen",
     "runtime/src/send/safety_tests.rs::a_budget_the_store_fails_to_take_holds_nothing_and_stops",
@@ -8633,8 +8672,11 @@ note = ""
 ["test_restricted_profile.py::test_every_tier_group_gets_the_profiles_lifetime_whatever_made_it"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::a_tier_lifetime_too_long_to_add_never_ends",
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
@@ -8645,16 +8687,18 @@ note = ""
 ["test_restricted_profile.py::test_profile_changes_need_the_restricted_profile"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+]
 candidates = ["runtime/src/policy/tests.rs::invalid_changes"]
 note = ""
 
 ["test_restricted_profile.py::test_raising_a_restricted_limit_widens_a_rule"]
 area = "restricted_profile"
 reaches = "uses widens from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_rules_vectors.rs::widening_is_the_pythons"]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
@@ -8665,8 +8709,8 @@ note = ""
 ["test_restricted_profile.py::test_task_updates_have_their_own_budget"]
 area = "restricted_profile"
 reaches = "uses Inbound from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/budget_vectors.rs::the_tier_budgets_decide_as_the_python_does"]
 candidates = [
     "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
     "runtime/src/policy/tests.rs::task_updates_have_their_own_budget",
@@ -8677,8 +8721,8 @@ note = ""
 ["test_restricted_profile.py::test_the_endpoints_sends_have_a_budget"]
 area = "restricted_profile"
 reaches = "uses Outbound from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/budget_vectors.rs::the_tier_budgets_decide_as_the_python_does"]
 candidates = [
     "harness/tests/test_daemon_failures.py::test_busy_groups_share_the_relays_send_budget",
     "harness/tests/test_daemon_failures.py::test_relay_errors_on_sends",
@@ -8689,8 +8733,11 @@ note = ""
 ["test_restricted_profile.py::test_the_engine_applies_the_rules_profile_to_its_tier_group"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
+    "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
@@ -8701,8 +8748,8 @@ note = ""
 ["test_restricted_profile.py::test_the_profile_is_the_adrs_table"]
 area = "restricted_profile"
 reaches = "uses restricted_limits from agentconnect.runtime.tier"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_tier_vectors.rs::the_limits_table_is_the_pythons"]
 candidates = [
     "core/tests/sas_emoji_vector.rs::table_has_64_entries",
     "runtime/tests/listing_rounds_vectors.rs::the_limits_and_tables_are_the_pythons",
@@ -8713,8 +8760,8 @@ note = ""
 ["test_restricted_profile.py::test_the_rules_budgets_bound_all_its_connections"]
 area = "restricted_profile"
 reaches = "uses Inbound from agentconnect.policy"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/budget_vectors.rs::the_tier_budgets_decide_as_the_python_does"]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "harness/tests/test_rules_auto.py::test_the_kill_switch_ends_every_connection_of_a_rule",
@@ -8725,32 +8772,35 @@ note = ""
 ["test_restricted_tier.py::test_a_file_in_the_restricted_sockets_place_is_not_replaced"]
 area = "restricted_tier"
 reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_api.py::test_a_file_at_the_socket_path_is_not_replaced",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/owner-files.json",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_a_tier_group_is_invisible_to_the_main_agent"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
     "testdata/runtime-tier-budget.json",
 ]
-note = ""
+note = "The agent token's groups list, group info and send leave a tier group out (not_found). Those routes aren't on the node yet (the node API routes); pin it there."
 
 ["test_restricted_tier.py::test_a_tier_groups_events_leave_no_trace_for_the_main_agent"]
 area = "restricted_tier"
 reaches = "reads private rt._engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/emit_vectors.rs::events_are_recorded_as_the_python_records_them",
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
+]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
@@ -8761,88 +8811,90 @@ note = ""
 ["test_restricted_tier.py::test_each_token_answers_only_on_its_own_socket"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_each_token_streams_its_own_feed"]
 area = "restricted_tier"
 reaches = "uses SseStream from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
     "testdata/listing-tokens.json",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_outside_the_mode_the_restricted_token_is_refused"]
 area = "restricted_tier"
 reaches = "uses Connection from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_headless.py::test_a_wrong_token_is_refused",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/src/tokens.rs::a_token_off_by_one_character_anywhere_is_refused",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_stopping_doesnt_wait_out_an_idle_restricted_connection"]
 area = "restricted_tier"
 reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "harness/tests/test_rules_auto.py::test_an_attached_session_doesnt_get_a_message_whose_connection_ended",
     "harness/tests/test_commit_wedge.py::test_a_wait_spent_cut_off_from_the_relay_doesnt_count",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_the_main_agents_status_counts_no_held_send_of_a_tier_group"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
     "harness/tests/test_floor.py::test_an_agents_grants_count_against_its_send_rate",
 ]
-note = ""
+note = "The agent's status counts no held send of a tier group. The status route isn't on the node yet (the node API routes); pin it there."
 
 ["test_restricted_tier.py::test_the_restricted_socket_is_served_and_published"]
 area = "restricted_tier"
 reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = ["runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons"]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_the_restricted_token_has_its_own_request_cap"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_the_restricted_token_is_created_private"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node_api.rs::missing_token_files_are_made_private_and_a_readable_one_is_refused",
+]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/tests/node_api.rs::missing_token_files_are_made_private_and_a_readable_one_is_refused",
@@ -8853,43 +8905,43 @@ note = ""
 ["test_restricted_tier.py::test_the_restricted_token_reaches_only_its_allowlist"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/listing-tokens.json",
 ]
-note = ""
+note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
 ["test_restricted_tier.py::test_the_restricted_token_reads_the_tiers_events_by_its_own_sequence"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/emit_vectors.rs::events_are_recorded_as_the_python_records_them"]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/runtime-tier-budget.json",
 ]
-note = ""
+note = "The restricted token reads the tier's events by their own sequence, numbered apart from the agent's. The events are recorded so (emit vectors); the events route isn't on the node yet (the node API routes): pin the restricted token's answer there."
 
 ["test_restricted_tier.py::test_the_restricted_token_sees_only_tier_groups"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
 ]
-note = ""
+note = "The restricted token lists only tier groups and gets not_found for the others. The groups routes aren't on the node yet (the node API routes); pin it there."
 
 ["test_rule_evaluation.py::test_a_capped_trusted_anchor_waits_for_the_human"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human",
     "harness/tests/test_deliveries_api.py::test_long_polls_are_capped_and_the_human_gets_through",
@@ -8900,8 +8952,8 @@ note = ""
 ["test_rule_evaluation.py::test_a_decision_stands_only_for_the_rule_as_it_decided"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -8912,8 +8964,8 @@ note = ""
 ["test_rule_evaluation.py::test_a_disabled_rule_is_skipped_and_doesnt_stop_evaluation"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -8924,8 +8976,8 @@ note = ""
 ["test_rule_evaluation.py::test_a_join_to_a_group_where_a_rule_connected_the_identity_goes_to_the_human"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
@@ -8936,44 +8988,44 @@ note = ""
 ["test_rule_evaluation.py::test_a_kind_without_an_anchor_check_approves_nothing"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/tests/floor_rules_vectors.rs::a_write_kind_is_one_of_three",
     "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
 ]
-note = ""
+note = "It patches the Python's kind registry with a kind that has no anchor check. Rust's kinds are a fixed table in which each kind has its anchor (trust_anchors_vectors::the_anchors_and_their_names_are_the_pythons), so the state can't be built; a stored rule of a kind the table lacks approves nothing (the evaluation vectors' order scenario)."
 
 ["test_rule_evaluation.py::test_a_knock_only_a_capped_open_door_matched_is_dropped"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
 ]
-note = ""
+note = "The scenarios drop a knock only at an open door's per_identity cap. Add steps: an open door at its new_per_hour cap drops a knock it alone matched, and a join it matched isn't dropped (it waits for the human)."
 
 ["test_rule_evaluation.py::test_a_peer_a_rule_already_connected_isnt_dropped_at_a_capped_door"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "gap"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_message_from_before_a_rules_removal_isnt_delivered_after_it",
     "harness/tests/test_rule_group_close.py::test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it",
     "harness/tests/test_rules_auto.py::test_a_late_message_from_the_removed_rule_instance_is_dropped",
 ]
-note = ""
+note = "The per_identity scenario has a capped pinned rule keeping a knock from being dropped at a full door. Missing: the pinned rule skipped because it holds a live connection to the peer, with the door full: the knock waits for the human, not dropped. Add it as steps."
 
 ["test_rule_evaluation.py::test_a_relay_quota_reached_caps_every_rule_for_a_while"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -8984,8 +9036,8 @@ note = ""
 ["test_rule_evaluation.py::test_a_rule_approves_at_most_its_cap_in_a_rolling_window"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/src/knocks/owner.rs::a_window_saturates_at_its_cap",
@@ -8996,8 +9048,8 @@ note = ""
 ["test_rule_evaluation.py::test_a_rule_with_a_live_connection_to_the_identity_is_skipped"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
@@ -9008,8 +9060,8 @@ note = ""
 ["test_rule_evaluation.py::test_a_use_stored_in_the_future_counts_as_now"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_fail_alone_paths.py::test_counts_that_cant_be_stored_are_retried",
     "runtime/tests/trust_rules_vectors.rs::a_stored_lifetime_that_isnt_an_integer_is_pythons_int_or_an_error",
@@ -9020,8 +9072,8 @@ note = ""
 ["test_rule_evaluation.py::test_at_a_cap_the_next_rule_is_tried"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -9032,8 +9084,8 @@ note = ""
 ["test_rule_evaluation.py::test_below_the_daily_ceiling_rules_approve"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -9044,8 +9096,11 @@ note = ""
 ["test_rule_evaluation.py::test_each_kind_approves_only_when_its_anchor_holds"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
+    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
+]
 candidates = [
     "runtime/tests/trust_anchors_vectors.rs::each_kinds_anchor_holds_as_the_pythons_does",
     "runtime/tests/floor_rules_vectors.rs::a_write_kind_is_one_of_three",
@@ -9056,8 +9111,8 @@ note = ""
 ["test_rule_evaluation.py::test_evaluation_follows_the_rules_in_order_and_never_verifies"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -9068,8 +9123,8 @@ note = ""
 ["test_rule_evaluation.py::test_evaluation_stops_at_the_first_unproven_check"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "testdata/runtime-trust-evaluation.json",
     "runtime/src/ownerfile.rs::the_first_check_that_fails_answers",
@@ -9080,8 +9135,8 @@ note = ""
 ["test_rule_evaluation.py::test_open_connections_at_once"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
@@ -9092,8 +9147,8 @@ note = ""
 ["test_rule_evaluation.py::test_removing_a_rule_doesnt_give_back_the_daily_ceiling"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
@@ -9104,8 +9159,8 @@ note = ""
 ["test_rule_evaluation.py::test_the_daily_ceiling_counts_across_rules"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
@@ -9116,8 +9171,8 @@ note = ""
 ["test_rule_evaluation.py::test_uses_count_whether_or_not_the_connection_lasted"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
 candidates = [
     "testdata/runtime-rule-connections.json",
     "harness/tests/test_rules_auto.py::test_an_abandoned_connections_messages_are_delivered",
