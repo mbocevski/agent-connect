@@ -17,7 +17,7 @@ import pytest
 
 from agentconnect.adapter import Delivery
 from agentconnect.adapter import Event as AdapterEvent
-from agentconnect.sse import SUBSCRIBER_QUEUE, SseAdapter
+from agentconnect.sse import SseAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, api_token, serve_api
 from agentconnect_harness.headless import Headless, headless
 from agentconnect_sdk import AgentConnect, AgentConnectError, Event, Group, Message, TaskState
@@ -405,11 +405,15 @@ async def test_a_wrong_token_is_refused(cluster: Cluster, sockdir: Path) -> None
 
 
 async def test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A client that stops reading falls more than SUBSCRIBER_QUEUE events
     # behind: the daemon drops it and ends the stream once what was queued
-    # is written, so the client reconnects with Last-Event-ID.
+    # is written, so the client reconnects with Last-Event-ID. A short queue and
+    # events larger than the socket's buffer get there with few events: each
+    # one is a database commit, and 4096 of them took seconds.
+    queue = 8
+    monkeypatch.setattr("agentconnect.sse.SUBSCRIBER_QUEUE", queue)
     h = await headless(cluster, "slow", sockdir, mode="sse")
     hub = h.node.daemon.adapters["sse"]
     assert isinstance(hub, SseAdapter)
@@ -422,10 +426,10 @@ async def test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume(
     await writer.drain()
     head = await asyncio.wait_for(reader.readuntil(b": connected\n\n"), WAIT)
     assert head.startswith(b"HTTP/1.1 200")
-    published = 4 * SUBSCRIBER_QUEUE
+    published = 4 * queue
     for i in range(published):
         await hub.on_event(
-            None, AdapterEvent("epoch_changed", None, {"n": i, "pad": "x" * 512}, f"e{i}")
+            None, AdapterEvent("epoch_changed", None, {"n": i, "pad": "x" * 65_536}, f"e{i}")
         )
     got = await asyncio.wait_for(reader.read(-1), WAIT)  # until the daemon closes it
     writer.close()
