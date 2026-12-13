@@ -23,6 +23,11 @@
 #     <remote>/main gives, with nothing to resolve (`git merge-tree`). That is
 #     what "only rebased" means, and it is where a change that landed in
 #     another place than it had shows.
+# The other commit it doesn't run them for is one `just pr` or `just update-branch`
+# tested before the push (scripts/test-before-push.sh, which writes the commit's id
+# to <git dir>/ac-tested-push), as long as it is the commit pushed, what is checked
+# out, and the tree has no change or new file: the tests passed on exactly that.
+# Any other commit, a changed tree, or a marker that isn't one id runs the tests.
 # It says what it did either way, and notes a skip in the suite lock's log.
 # The tests' own output is shown when they fail.
 #
@@ -90,6 +95,20 @@ sha='^[0-9a-f]{40}$'
 main="refs/remotes/$remote/main"
 git rev-parse --quiet --verify "$main^{commit}" >/dev/null 2>&1 || run_tests "there is no $remote/main here"
 [[ "$(git rev-parse HEAD 2>/dev/null)" == "$new" ]] || run_tests "what is pushed is not what is checked out"
+
+# Tested before the push, by this very checkout, and nothing changed since.
+tested="$(git rev-parse --absolute-git-dir 2>/dev/null)/ac-tested-push"
+if [[ -f "$tested" && ! -L "$tested" && "$(head -c 100 "$tested" 2>/dev/null)" == "$new" ]]; then
+    changes="$(git status --porcelain --untracked-files=all 2>/dev/null; echo "done:$?")"
+    if [[ "$changes" == "done:0" ]]; then
+        {
+            printf '%s\tskipped=tested-before-push\tcwd=%s\tcommand=just test\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PWD" >>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"
+        } 2>/dev/null || true
+        echo "fast-tests: skipped the fast tier: ${new:0:12} passed it before the push (just pr / just update-branch), and the tree is clean."
+        exit 0
+    fi
+fi
 # What the remote has for the branch: the commit this repository last fetched
 # there (`just update-branch` fetches it and pins its push to it). Not what the
 # hook runner calls the remote's commit, PRE_COMMIT_FROM_REF: for a push that

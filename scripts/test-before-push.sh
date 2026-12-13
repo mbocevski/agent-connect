@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Run the pre-push fast tier BEFORE `git push` opens its connection, and record
+# the commit that passed. `just pr` and `just update-branch` call this.
+#
+# Why: git connects to the remote first and runs the pre-push hooks after, so a
+# push that waits for the suite lock holds an open SSH
+# connection for as long as the queue is, and GitHub closes it after a quarter
+# of an hour or so even with keepalives: the tests pass and the push is lost.
+# Here the tests run first, with no connection open.
+#
+# It runs the checkout's own pre-push hook (scripts/hooks/fast-tests.sh) with
+# the environment a push of HEAD to <branch> would give it, so the same rules
+# apply, the skip for a branch that was only rebased among them. When that
+# passes and the tree is as clean after as before, it writes HEAD's id to
+# <git dir>/ac-tested-push. The hook, when the push comes, skips the tests for
+# exactly that commit with a clean tree, and runs them for any other commit or
+# a tree with changes. Nothing here skips tests: it moves them before the push.
+#
+# A tree that isn't clean isn't tested here (what would be tested is not what is
+# pushed): the hook runs the tests when the push comes, as it always did.
+#
+# usage: scripts/test-before-push.sh <remote> <branch>
+set -euo pipefail
+
+# Hooks and wrappers export these; they would point git at the wrong repo.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+remote="${1:?usage: test-before-push.sh <remote> <branch>}"
+branch="${2:?usage: test-before-push.sh <remote> <branch>}"
+fail() { echo "test-before-push: $*" >&2; exit 1; }
+
+if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+    echo "test-before-push: the working tree isn't clean; the pre-push hook runs the tests when the push comes" >&2
+    exit 0
+fi
+
+root="$(git rev-parse --show-toplevel)"
+marker="$(git rev-parse --absolute-git-dir)/ac-tested-push"
+hook="$root/scripts/hooks/fast-tests.sh"
+[[ -f "$hook" ]] || fail "$hook is missing"
+head="$(git rev-parse HEAD)"
+
+# A marker from an earlier run says nothing about this one.
+rm -f "$marker"
+
+out="$(mktemp)"
+trap 'rm -f "$out"' EXIT
+(
+    cd "$root"
+    PRE_COMMIT_TO_REF="$head" PRE_COMMIT_REMOTE_BRANCH="refs/heads/$branch" \
+        PRE_COMMIT_REMOTE_NAME="$remote" bash "$hook"
+) | tee "$out"
+
+# Only a run of the tests is recorded. When the hook skipped them (a branch only
+# rebased onto main: it says so) there is nothing tested to remember, and the
+# hook will decide the same way when the push comes.
+if ! grep -q '^fast-tests: passed in ' "$out"; then
+    echo "test-before-push: the tests were not run for ${head:0:12}; nothing recorded"
+    exit 0
+fi
+
+# The tests ran on this commit, with nothing changed or added meanwhile.
+[[ "$(git rev-parse HEAD)" == "$head" ]] || fail "HEAD moved while the tests ran; not recording a tested commit"
+[[ -z "$(git status --porcelain --untracked-files=all)" ]] \
+    || fail "the working tree changed while the tests ran; not recording a tested commit"
+
+tmp="$(mktemp "$marker.XXXXXX")"
+printf '%s\n' "$head" >"$tmp"
+mv -f "$tmp" "$marker"
+echo "test-before-push: ${head:0:12} passed its tests; the push needn't run them again"

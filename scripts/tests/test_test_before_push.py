@@ -1,0 +1,304 @@
+"""The fast tier before the push (scripts/test-before-push.sh), and `just pr`
+waiting for the suite lock with no connection to GitHub open.
+
+Real repositories with a bare remote, the real pre-push hook and suite lock;
+a fake `just` says whether the tests ran, a fake `gh` answers `just pr`'s calls,
+and a `git` in front of the real one logs the push.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts"
+
+pytestmark = [
+    pytest.mark.skipif(
+        not all(shutil.which(tool) for tool in ("bash", "git", "flock")),
+        reason="needs bash, git and flock",
+    ),
+    pytest.mark.timeout(30),
+]
+
+FAKE_JUST = """#!/bin/sh
+echo "tests" >>"$LOG"
+echo "the tests' own output"
+exit "${JUST_STATUS:-0}"
+"""
+
+FAKE_GH = """#!/bin/sh
+case "$1 $2" in
+"label list") ;;
+"pr list")
+    case "$*" in
+    *headRefOid*) echo '[]' ;;
+    esac ;;
+"pr create") echo "https://example.com/pull/9" ;;
+esac
+"""
+
+REAL_GIT = shutil.which("git") or "git"
+FAKE_GIT = f"""#!/bin/sh
+case "$1" in
+push) echo "push" >>"$LOG" ;;
+esac
+exec {REAL_GIT} "$@"
+"""
+
+
+class Checkout:
+    def __init__(self, tmp: Path) -> None:
+        self.tmp = tmp
+        self.work = tmp / "work"
+        self.log = tmp / "log"
+        self.lock = tmp / "suite.lock"
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        for name, body in (("just", FAKE_JUST), ("gh", FAKE_GH), ("git", FAKE_GIT)):
+            tool = bin_dir / name
+            tool.write_text(body, encoding="utf-8")
+            tool.chmod(0o755)
+        subprocess.run(
+            ["git", "init", "-q", "--bare", "--initial-branch=main", str(tmp / "origin.git")],
+            check=True,
+        )
+        self.work.mkdir()
+        self.git("init", "-q", "--initial-branch=main")
+        for key, value in {
+            "user.name": "Test",
+            "user.email": "test@example.test",
+            "commit.gpgsign": "false",
+            "core.hooksPath": os.devnull,
+        }.items():
+            self.git("config", key, value)
+        # The checkout's own hook and lock: the real ones.
+        for rel in ("scripts/hooks/fast-tests.sh", "scripts/suite-lock.sh"):
+            (self.work / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / rel, self.work / rel)
+        self.commit("base.txt", "base\n", "chore: base")
+        self.git("remote", "add", "origin", str(tmp / "origin.git"))
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-qc", "feat")
+        self.commit("a.txt", "a\n", "feat: a")
+        self.git("fetch", "-q", "origin")
+
+    def env(self, **extra: str) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "PRE_COMMIT_", "SKIP_", "JUST_"))
+        }
+        env |= {
+            "PATH": f"{self.tmp / 'bin'}{os.pathsep}{env['PATH']}",
+            "LOG": str(self.log),
+            "AC_SUITE_LOCK": str(self.lock),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        return env | extra
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            [REAL_GIT, *args],
+            cwd=self.work,
+            env={k: v for k, v in self.env().items() if k != "LOG"},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def commit(self, rel: str, text: str, subject: str) -> str:
+        (self.work / rel).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-qm", subject)
+        return self.head()
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD")
+
+    @property
+    def marker(self) -> Path:
+        return self.work / ".git" / "ac-tested-push"
+
+    def run(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SCRIPTS / "test-before-push.sh"), "origin", "feat", *args],
+            cwd=self.work,
+            env=self.env(**extra),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def calls(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").split() if self.log.exists() else []
+
+    def hook(self) -> subprocess.CompletedProcess[str]:
+        """The pre-push hook, as the runner starts it for a push of HEAD to `feat`."""
+        return subprocess.run(
+            ["bash", str(self.work / "scripts" / "hooks" / "fast-tests.sh")],
+            cwd=self.work,
+            env=self.env(
+                PRE_COMMIT_TO_REF=self.head(),
+                PRE_COMMIT_REMOTE_BRANCH="refs/heads/feat",
+                PRE_COMMIT_REMOTE_NAME="origin",
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Checkout:
+    return Checkout(tmp_path)
+
+
+def test_the_tests_run_and_the_commit_that_passed_is_recorded(checkout: Checkout) -> None:
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    assert checkout.calls() == ["tests"]
+    assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
+    assert "passed its tests; the push needn't run them again" in result.stdout
+
+
+def test_the_hook_then_skips_the_tests_for_that_commit_and_only_for_it(
+    checkout: Checkout,
+) -> None:
+    assert checkout.run().returncode == 0
+    assert checkout.calls() == ["tests"]
+    # The push comes: the hook runs, and the tests do not run again.
+    skipped = checkout.hook()
+    assert skipped.returncode == 0, skipped.stderr
+    assert "passed it before the push" in skipped.stdout
+    assert checkout.calls() == ["tests"]
+    # A commit changed after its test run is tested again by the hook.
+    checkout.commit("b.txt", "b\n", "feat: b")
+    tested = checkout.hook()
+    assert tested.returncode == 0, tested.stderr
+    assert checkout.calls() == ["tests", "tests"]
+    assert "passed in" in tested.stdout
+
+
+def test_failing_tests_record_nothing_and_fail_the_script(checkout: Checkout) -> None:
+    result = checkout.run(JUST_STATUS="1")
+    assert result.returncode == 1
+    assert "fast-tests: failed (exit 1)" in result.stdout
+    assert not checkout.marker.exists()
+
+
+def test_a_marker_of_an_earlier_run_does_not_outlive_a_failed_one(checkout: Checkout) -> None:
+    assert checkout.run().returncode == 0
+    checkout.commit("b.txt", "b\n", "feat: b")
+    assert checkout.run(JUST_STATUS="1").returncode == 1
+    assert not checkout.marker.exists()
+    # So the hook, finding none, runs the tests for the new commit.
+    assert checkout.hook().returncode == 0
+    assert checkout.calls() == ["tests", "tests", "tests"]
+
+
+@pytest.mark.parametrize("change", ["modify", "untracked"])
+def test_a_tree_with_changes_isnt_tested_and_records_nothing(
+    checkout: Checkout, change: str
+) -> None:
+    if change == "modify":
+        (checkout.work / "a.txt").write_text("changed\n", encoding="utf-8")
+    else:
+        (checkout.work / "new.txt").write_text("new\n", encoding="utf-8")
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    assert "the working tree isn't clean" in result.stderr
+    assert checkout.calls() == []
+    assert not checkout.marker.exists()
+
+
+def test_a_tree_that_changes_during_the_tests_records_nothing(checkout: Checkout) -> None:
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\necho "hand-made" >"$PWD/during.txt"\n', encoding="utf-8"
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert "the working tree changed while the tests ran" in result.stderr
+    assert not checkout.marker.exists()
+
+
+def test_a_branch_only_rebased_is_not_marked_as_tested(checkout: Checkout) -> None:
+    """The hook skips it by itself, saying so; nothing ran, so nothing is recorded."""
+    checkout.git("push", "-q", "origin", "feat")
+    checkout.git("switch", "-q", "main")
+    checkout.commit("other.txt", "other\n", "feat: other on main")
+    checkout.git("push", "-q", "origin", "main")
+    checkout.git("switch", "-q", "feat")
+    checkout.git("fetch", "-q", "origin")
+    checkout.git("rebase", "-q", "--force-rebase", "origin/main")
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    assert checkout.calls() == []
+    assert "fast-tests: skipped the fast tier" in result.stdout
+    assert "nothing recorded" in result.stdout
+    assert not checkout.marker.exists()
+
+
+# -- `just pr` and `just update-branch` ------------------------------------------------
+
+
+def test_pr_waits_for_the_lock_before_it_connects_and_pushes_when_it_frees(
+    checkout: Checkout,
+) -> None:
+    checkout.lock.touch()
+    with checkout.lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # another run holds the suite lock
+        pr = subprocess.Popen(
+            ["bash", str(SCRIPTS / "pr.sh")],
+            cwd=checkout.work,
+            env=checkout.env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            time.sleep(2)
+            # Waiting for the lock: the tests haven't run and no push was started,
+            # so no connection to the remote is open.
+            assert pr.poll() is None
+            assert checkout.calls() == []
+            fcntl.flock(held, fcntl.LOCK_UN)
+            out, _ = pr.communicate(timeout=20)
+        finally:
+            if pr.poll() is None:
+                pr.kill()
+    assert pr.returncode == 0, out
+    assert checkout.calls() == ["tests", "push"]
+    assert "https://example.com/pull/9" in out
+    assert checkout.git("ls-remote", "origin", "refs/heads/feat").split()[0] == checkout.head()
+
+
+def test_pr_pushes_nothing_when_the_tests_fail(checkout: Checkout) -> None:
+    pr = subprocess.run(
+        ["bash", str(SCRIPTS / "pr.sh")],
+        cwd=checkout.work,
+        env=checkout.env(JUST_STATUS="1"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pr.returncode != 0
+    assert checkout.calls() == ["tests"]
+    assert checkout.git("ls-remote", "origin", "refs/heads/feat") == ""
+
+
+def test_pr_and_update_branch_run_the_tests_before_the_push() -> None:
+    for name in ("pr.sh", "update-branch.sh"):
+        text = (SCRIPTS / name).read_text(encoding="utf-8")
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        assert code.index("test-before-push.sh") < code.index("git push"), name
+        assert code.index("test-before-push.sh") < code.index("ssh-keepalive.sh"), name

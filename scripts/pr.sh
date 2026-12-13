@@ -8,6 +8,7 @@
 set -euo pipefail
 
 labels=("$@")
+here="$(cd "$(dirname "$0")" && pwd)"
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$branch" == "main" ]]; then
@@ -37,8 +38,12 @@ for label in ${labels[@]+"${labels[@]}"}; do
     esac
 done
 
+# The tests first, with no connection to GitHub open: waiting for the suite lock
+# with one open loses the push (scripts/test-before-push.sh).
+"$here/test-before-push.sh" origin "$branch"
+
 # shellcheck source=scripts/ssh-keepalive.sh
-source "$(dirname "$0")/ssh-keepalive.sh"
+source "$here/ssh-keepalive.sh"
 git push -u origin "$branch"
 
 label_args=() add_args=()

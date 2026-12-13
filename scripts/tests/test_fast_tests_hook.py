@@ -659,8 +659,9 @@ def test_the_tests_run_under_the_suite_lock(pushed: Pushed) -> None:
     assert pushed.tested()
     text = HOOK.read_text(encoding="utf-8")
     assert '"$root/scripts/suite-lock.sh" just test' in text
-    # Once in the header, once run, and once as the name a skip is noted under.
-    assert text.count("just test") == 3
+    # Once in the header, once run, and once as the name each of the two skips
+    # (a branch only rebased, a commit tested before the push) is noted under.
+    assert text.count("just test") == 4
     assert text.count('suite-lock.sh" just test') == 1
 
 
@@ -681,10 +682,14 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
         "PRE_COMMIT_REMOTE_NAME",
         "PRE_COMMIT_TO_REF",
     ]
-    assert code.count("exit 0") == 1
-    (noting,) = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
-    assert noting.rstrip().endswith('>>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"')
-    assert code.index("AC_SUITE_LOCK") > code.rindex("run_tests ")
+    # Two ways out without the tests, each noted in the lock's log: the
+    # rebase-only one, last, after every check that can send the push to the
+    # tests, and the one for a commit tested before the push (TESTED, below).
+    assert code.count("exit 0") == 2
+    notings = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
+    assert len(notings) == 2
+    assert all(n.rstrip().endswith('>>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"') for n in notings)
+    assert code.rindex("AC_SUITE_LOCK") > code.rindex("run_tests ")
 
 
 def test_the_patches_are_compared_to_the_byte() -> None:
@@ -857,3 +862,125 @@ def test_on_a_real_push_new_work_and_an_edited_rebase_are_tested(real: RealPushe
     said, tested = real.push("--force-with-lease")
     assert tested, said
     assert "is not the change" in said
+
+
+# -- the commit tested before the push -------------------------------------------------
+#
+# `just pr` and `just update-branch` run the tests before git opens a connection
+# (scripts/test-before-push.sh) and write the commit that passed to
+# <git dir>/ac-tested-push. The hook skips the tests for exactly that commit with
+# a clean tree, and for no other.
+
+
+def _mark(pushed: Pushed, text: str) -> Path:
+    marker = pushed.work / ".git" / "ac-tested-push"
+    marker.write_text(text, encoding="utf-8")
+    return marker
+
+
+def test_a_commit_tested_before_the_push_skips_the_tests_and_says_so(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _mark(pushed, pushed.head() + "\n")
+    result = pushed.hook()
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested()
+    assert (
+        f"fast-tests: skipped the fast tier: {pushed.head()[:12]} passed it before the push"
+    ) in result.stdout
+    (line,) = (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8").splitlines()
+    assert line.split("\t")[1] == "skipped=tested-before-push"
+
+
+def test_a_commit_changed_after_its_test_run_is_tested_again(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _mark(pushed, pushed.head() + "\n")
+    pushed.commit("d.txt", "d\n", "feat: d")  # a new commit
+    assert pushed.hook().returncode == 0
+    assert pushed.tested()
+
+
+def test_an_amended_commit_is_tested_again(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _mark(pushed, pushed.head() + "\n")
+    pushed.git("commit", "-q", "--amend", "-m", "feat: c, reworded")
+    assert pushed.hook().returncode == 0
+    assert pushed.tested()
+
+
+@pytest.mark.parametrize("change", ["modify", "stage", "untracked"])
+def test_a_tree_with_a_change_is_tested_even_for_the_marked_commit(
+    pushed: Pushed, change: str
+) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _mark(pushed, pushed.head() + "\n")
+    if change == "modify":
+        pushed.write("c.txt", "changed\n")
+    elif change == "stage":
+        pushed.write("c.txt", "changed\n")
+        pushed.git("add", "c.txt")
+    else:
+        pushed.write("new.txt", "not committed\n")
+    assert pushed.hook().returncode == 0
+    assert pushed.tested()
+
+
+def test_a_marker_that_is_not_the_commit_pushed_runs_the_tests(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    for text in (
+        pushed.old + "\n",  # another commit
+        "",
+        "not a commit id\n",
+        pushed.head()[:12] + "\n",  # a prefix
+        pushed.head() + " and more\n",
+        pushed.head() + "\n" + pushed.old + "\n",
+    ):
+        _mark(pushed, text)
+        log = pushed.tmp / "just.log"
+        log.unlink(missing_ok=True)
+        assert pushed.hook().returncode == 0
+        assert pushed.tested(), repr(text)
+
+
+def test_a_marker_that_is_a_link_is_not_followed(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    target = pushed.tmp / "elsewhere"
+    target.write_text(pushed.head() + "\n", encoding="utf-8")
+    (pushed.work / ".git" / "ac-tested-push").symlink_to(target)
+    assert pushed.hook().returncode == 0
+    assert pushed.tested()
+
+
+def test_a_marker_never_skips_what_is_not_checked_out(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    marked = pushed.head()
+    _mark(pushed, marked + "\n")
+    pushed.git("switch", "-q", "--detach", pushed.old)
+    result = pushed.hook(new=marked)
+    assert result.returncode == 0, result.stderr
+    assert pushed.tested()
+
+
+def test_a_push_to_a_branch_that_is_not_one_is_never_skipped_by_a_marker(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    _mark(pushed, pushed.head() + "\n")
+    result = pushed.hook(PRE_COMMIT_REMOTE_BRANCH="refs/heads/main")
+    assert result.returncode == 0
+    assert pushed.tested()
+    (pushed.tmp / "just.log").unlink()
+    result = pushed.hook(PRE_COMMIT_REMOTE_BRANCH="refs/tags/v1")
+    assert result.returncode == 0
+    assert pushed.tested()
+
+
+def test_only_the_script_writes_the_marker() -> None:
+    """Nothing but the tests-before-the-push script writes it: the hook reads it
+    and the other scripts call that one."""
+    writers = [
+        path.name
+        for path in sorted((REPO / "scripts").rglob("*.sh"))
+        if "ac-tested-push" in path.read_text(encoding="utf-8")
+    ]
+    assert writers == ["fast-tests.sh", "test-before-push.sh"]
+    for line in HOOK.read_text(encoding="utf-8").splitlines():
+        if "ac-tested-push" in line and not line.lstrip().startswith("#"):
+            assert ">" not in line.split("ac-tested-push")[1], line

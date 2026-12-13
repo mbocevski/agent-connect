@@ -152,6 +152,12 @@ def repo(tmp_path: Path, gnupghome: Path | None) -> Env:
     if e.signing:
         e.git("config", "user.signingkey", "Test <t@example.com>")
         e.git("config", "gpg.program", shutil.which("gpg") or "gpg")
+    # The checkout's own pre-push fast tier, which the tests before the push run:
+    # here it passes, as it does when the suite does.
+    hook = work / "scripts" / "hooks" / "fast-tests.sh"
+    hook.parent.mkdir(parents=True)
+    hook.write_text("#!/bin/sh\necho 'fast-tests: passed in 0 s'\n", encoding="utf-8")
+    e.git("add", "scripts/hooks/fast-tests.sh")
     e.commit("base.txt")
     e.git("push", "-q", "origin", "main")
     e.git("switch", "-q", "-c", "feat")
