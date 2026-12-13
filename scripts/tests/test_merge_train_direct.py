@@ -417,16 +417,25 @@ def test_a_cancelled_check_counts_as_failed(train: Train) -> None:
     assert train.recipes() == []
 
 
+WORKFLOW_IDS = {"ci": 11, "codeql": 22}
+
+
 def run_of(
     run: int,
     workflow: str = "ci",
     started: str | None = None,
-    workflow_id: int | None = None,
+    workflow_id: int | None = -1,
 ) -> dict[str, Any]:
+    """A run as `gh run list` gives it. Its workflow's id is the one of the name,
+    unless given; `None` leaves the field out, as an old `gh` would."""
     out: dict[str, Any] = {"databaseId": run, "workflowName": workflow}
     if started is not None:
         out["startedAt"] = started
-    if workflow_id is not None:
+    if workflow_id is None:
+        pass
+    elif workflow_id == -1:
+        out["workflowDatabaseId"] = WORKFLOW_IDS.get(workflow, 99)
+    else:
         out["workflowDatabaseId"] = workflow_id
     return out
 
@@ -1605,3 +1614,23 @@ def test_runs_of_one_workflow_id_are_still_judged_together(train: Train) -> None
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert train.recipes() == ["merge 1"]
+
+
+def test_a_run_without_a_workflow_id_is_never_superseded(train: Train) -> None:
+    """Not told apart by name, so not judged with another: both runs are kept, and
+    the failing check of the older one stops the train."""
+    train.prs(
+        p1={
+            "runs": [
+                [
+                    run_of(2, "ci", started=LATER, workflow_id=None),
+                    run_of(1, "ci", started=EARLIER, workflow_id=None),
+                ]
+            ],
+            "checks": [[check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED]],
+        }
+    )
+    result = train.run("1")
+    assert result.returncode == 1
+    assert "lint" in result.stderr
+    assert train.recipes() == []

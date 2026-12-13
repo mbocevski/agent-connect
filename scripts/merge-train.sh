@@ -279,7 +279,8 @@ update_branch() {
 }
 
 # The PR's checks without those of a superseded run, one that a newer run of the
-# same workflow (by its id: two workflows may share a name) has replaced on this head: a cancelled one says nothing, and a pass
+# same workflow (by its id: two workflows may share a name; a run that comes without
+# one is a workflow of its own, and never superseded) has replaced on this head: a cancelled one says nothing, and a pass
 # in one doesn't count for the commits now being tested. The newer run is the one
 # whose latest attempt started last (`startedAt` is the start of the latest
 # attempt: a run that was re-run starts again), and the run id only breaks a tie,
@@ -292,7 +293,7 @@ current_checks() {
     listed="$(gh pr checks "$pr" --json name,bucket,link 2>/dev/null || true)"
     runs="$(gh run list --commit "$head" --limit 100 --json databaseId,workflowDatabaseId,workflowName,startedAt 2>/dev/null)" || return 1
     jq -c --argjson runs "$runs" '
-        ($runs | group_by(.workflowDatabaseId // .workflowName)
+        ($runs | group_by(.workflowDatabaseId // ("run:" + (.databaseId | tostring)))
             | map(max_by([(.startedAt // ""), .databaseId]).databaseId)) as $newest
         | ($runs | map(.databaseId)) as $known
         | map(select(
