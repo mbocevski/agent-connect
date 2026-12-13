@@ -16,13 +16,14 @@
 # exactly that commit with a clean tree, and runs them for any other commit or
 # a tree with changes. Nothing here skips tests: it moves them before the push.
 #
-# Don't edit the checkout while the tests run. A tracked file written during the
-# run keeps the commit from being recorded (below), but a change made and undone
-# between two looks, or a file written in a way that keeps its modification time,
-# would not be seen: the tests would have run on other content than the commit's.
+# Don't edit the checkout while the tests run. A tracked file, or a directory
+# holding one, whose status changed during the run keeps the commit from being
+# recorded (below). What isn't seen: a change in a directory with no tracked file,
+# and a change that also resets the file's change time (which takes root or a
+# clock set back): the tests would have run on other content than the commit's.
 # The local tier is a convenience gate, not the authority: CI runs the full
 # tests on every PR head and train branch. Running them in a separate checkout
-# would catch it, and cost a full rebuild of the workspace on every push.
+# would catch more, and cost a full rebuild of the workspace on every push.
 #
 # A tree that isn't clean isn't tested here (what would be tested is not what is
 # pushed): the hook runs the tests when the push comes, as it always did.
@@ -73,13 +74,25 @@ fi
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] \
     || fail "the working tree changed while the tests ran; not recording a tested commit"
 # A tracked file changed and put back during the run leaves the status clean and
-# the tests having run on other content: a file written since the run began
-# (newer than $since, which was made just before it) is such a change, whatever
-# it holds now.
-# shellcheck disable=SC2016 # the loop is the inner bash's, and expands there
-newer='for f; do if [[ "$f" -nt "$SINCE" ]]; then echo "$f"; fi; done'
-touched="$(git -C "$root" ls-files -z | (cd "$root" && SINCE="$since" xargs -0 bash -c "$newer" bash) | sed -n 1p)"
-[[ -z "$touched" ]] || fail "$touched was written while the tests ran; not recording a tested commit"
+# the tests having run on other content, and so does a file made and removed in
+# a directory of tracked files (a module the tests import, say). So a tracked
+# file or a directory that holds one, whose status was changed since $since (made
+# just before the run) is such a change, whatever it holds now. The change time
+# is looked at, not the modification time: a file moved aside and back keeps its
+# modification time and not its change time.
+listing() {
+    local f dir
+    while IFS= read -r -d '' f; do
+        printf '%s\0' "$f"
+        dir="${f%/*}"
+        [[ "$dir" != "$f" ]] || dir=.
+        printf '%s\0' "$dir"
+    done < <(git -C "$root" ls-files -z)
+}
+# shellcheck disable=SC2016 # the command is the inner shell's, and expands there
+newer='find "$@" -prune -cnewer "$SINCE" -print'
+touched="$(listing | (cd "$root" && SINCE="$since" xargs -0 sh -c "$newer" sh) | sed -n 1p)"
+[[ -z "$touched" ]] || fail "$touched was changed while the tests ran; not recording a tested commit"
 
 tmp="$(mktemp "$marker.XXXXXX")"
 printf '%s\n' "$head" >"$tmp"

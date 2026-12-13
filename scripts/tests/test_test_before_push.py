@@ -316,7 +316,7 @@ def test_a_tracked_file_changed_and_put_back_during_the_run_records_nothing(
     result = checkout.run()
     assert result.returncode == 1
     assert checkout.git("status", "--porcelain") == ""
-    assert "a.txt was written while the tests ran" in result.stderr
+    assert "a.txt was changed while the tests ran" in result.stderr
     assert not checkout.marker.exists()
     # The hook, finding no marker, runs the tests for the commit when the push comes.
     assert checkout.hook().returncode == 0
@@ -342,6 +342,7 @@ def test_files_that_are_not_tracked_may_be_written_during_the_run(checkout: Chec
     (checkout.work / ".gitignore").write_text("out/\n", encoding="utf-8")
     checkout.git("add", ".gitignore")
     checkout.git("commit", "-qm", "chore: ignore out")
+    (checkout.work / "out").mkdir()  # as a build's output directory is, before a run
     working = checkout.tmp / "bin" / "just"
     working.write_text(
         '#!/bin/sh\necho tests >>"$LOG"\nmkdir -p "$PWD/out" && echo built >"$PWD/out/x"\n'
@@ -351,3 +352,41 @@ def test_files_that_are_not_tracked_may_be_written_during_the_run(checkout: Chec
     result = checkout.run()
     assert result.returncode == 0, result.stderr
     assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
+
+
+def test_a_tracked_file_moved_aside_and_back_during_the_run_records_nothing(
+    checkout: Checkout,
+) -> None:
+    """The file that comes back keeps its modification time, not its change time."""
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\n'
+        'mv "$PWD/a.txt" "$PWD/.aside" && echo broken >"$PWD/a.txt"\n'
+        'echo tests-ran-on-broken >>"$LOG"\nmv -f "$PWD/.aside" "$PWD/a.txt"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert checkout.git("status", "--porcelain") == ""
+    assert "was changed while the tests ran" in result.stderr
+    assert not checkout.marker.exists()
+
+
+@pytest.mark.parametrize("where", [".", "sub"])
+def test_a_file_made_and_removed_beside_tracked_files_during_the_run_records_nothing(
+    checkout: Checkout, where: str
+) -> None:
+    """A module the tests import, say: not tracked, gone again, so the status is clean."""
+    (checkout.work / "sub").mkdir()
+    checkout.commit("sub/m.txt", "m\n", "feat: m")
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        f'#!/bin/sh\necho tests >>"$LOG"\necho x >"$PWD/{where}/imported.py"\n'
+        f'rm "$PWD/{where}/imported.py"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert checkout.git("status", "--porcelain") == ""
+    assert "was changed while the tests ran" in result.stderr
+    assert not checkout.marker.exists()
