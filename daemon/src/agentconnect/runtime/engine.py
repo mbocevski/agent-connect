@@ -3452,9 +3452,12 @@ class Engine:
                 )
             if delivery is None:
                 self.store.record_inbox(sender, msg_id, group_id, "dropped", now)
-                alert = (
-                    None if replayed else self.safety.violation(group_id, identity, decision.reason)
-                )
+                # A replay counts too: it follows an attempt that failed, so
+                # its alert may have been rolled back with it. The counter
+                # isn't undone on a rollback here, so a replay after a
+                # transient failure counts twice: an alert can come early,
+                # never late.
+                alert = self.safety.violation(group_id, identity, decision.reason)
                 if alert is not None:
                     await self.emit(group_id, "repeated_violations", **alert)
                 return "dropped"

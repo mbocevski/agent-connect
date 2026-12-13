@@ -270,7 +270,9 @@ async fn application<E: Effects + ?Sized>(
     }
     let Some(delivery) = made.delivery else {
         e.record("dropped", None, None)?;
-        if !replayed && let Some(alert) = e.violation(identity, &made.decision.reason)? {
+        // A replay counts too: it follows an attempt that rolled back, whose
+        // count was given back (or a restart, which kept none).
+        if let Some(alert) = e.violation(identity, &made.decision.reason)? {
             e.emit("repeated_violations", alert).await?;
         }
         return Ok("dropped".into());

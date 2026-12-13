@@ -632,6 +632,9 @@ pub(super) fn decide<T: Transport + 'static, M: Timer + 'static>(
 #[cfg(test)]
 mod tests {
     use std::future::Future as _;
+    use std::sync::Arc;
+
+    use crate::effects::Effects as _;
 
     use serde_json::json;
 
@@ -1137,39 +1140,85 @@ mod tests {
 
     /// A drop for a violation counts against its sender, and the human
     /// hears when the count reaches the group's threshold, in the
-    /// Python's key order; a replayed drop isn't counted again.
+    /// Python's key order. A replayed drop counts too: on the node a replay
+    /// follows an attempt that rolled back, whose count was given back.
     #[tokio::test]
     async fn repeated_violations_alert_the_human_once_the_threshold_is_reached() {
         let (_dir, node, group) = node();
         overrides(&node, &group, &json!({"violation_threshold": 2}));
-        let mut malformed = message();
-        malformed["to"] = json!("not a list");
-        let alerts = |node: &Native| {
-            query(
-                node,
-                "SELECT data FROM events WHERE type = 'repeated_violations'",
-            )
-        };
-        receive(&node, &group, "v-1", &event_of(&malformed, false), true)
+        receive(&node, &group, "v-1", &event_of(&malformed(), false), true)
             .await
             .unwrap();
-        receive(&node, &group, "v-2", &event_of(&malformed, true), false)
+        assert_eq!(alerts(&node), Vec::<Vec<SqlValue>>::new());
+        receive(&node, &group, "v-2", &event_of(&malformed(), true), false)
+            .await
+            .unwrap();
+        assert_eq!(alerts(&node), [vec![SqlValue::Text(alert(2))]]);
+    }
+
+    fn malformed() -> Value {
+        let mut inner = message();
+        inner["to"] = json!("not a list");
+        inner
+    }
+
+    fn alerts(node: &Native) -> Vec<Vec<SqlValue>> {
+        query(
+            node,
+            "SELECT data FROM events WHERE type = 'repeated_violations' ORDER BY rowid",
+        )
+    }
+
+    fn alert(count: u32) -> String {
+        format!(
+            r#"{{"sender": "{PEER}", "count": {count}, "threshold": 2, "window_secs": 600, "last_reason": "malformed"}}"#
+        )
+    }
+
+    /// The attempt that crosses the violations threshold rolls back (here a
+    /// seam after it was counted): its count and its alert mark are given
+    /// back with it, so its replay counts it again and raises the alert, and
+    /// the alert of the next window isn't suppressed.
+    #[tokio::test]
+    async fn a_violations_alert_whose_attempt_rolled_back_is_raised_on_its_replay() {
+        let clock = Arc::new(crate::platform::FakeClock::new(
+            std::time::Duration::from_hours(482_136),
+        ));
+        let (_dir, node, group) = crate::node::test_support::node_on(
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        overrides(&node, &group, &json!({"violation_threshold": 2}));
+        receive(&node, &group, "v-1", &event_of(&malformed(), false), true)
+            .await
+            .unwrap();
+        // v-2's first attempt counts the violation, reaching the threshold,
+        // then rolls back.
+        let failed = node
+            .apply_for_test(&group, "v-2", |a| {
+                let alert = a.violation(PEER, "malformed").unwrap();
+                assert!(alert.is_some(), "the threshold was reached");
+                Some(Err(not_ported("test: a seam after the count")))
+            })
+            .unwrap_err();
+        assert!(failed.reason.starts_with("not_ported"));
+        assert_eq!(alerts(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
+        receive(&node, &group, "v-2", &event_of(&malformed(), true), false)
             .await
             .unwrap();
         assert_eq!(
             alerts(&node),
-            Vec::<Vec<SqlValue>>::new(),
-            "a replay isn't counted"
+            [vec![SqlValue::Text(alert(2))]],
+            "raised on its replay"
         );
-        receive(&node, &group, "v-3", &event_of(&malformed, false), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            alerts(&node),
-            [vec![SqlValue::Text(format!(
-                r#"{{"sender": "{PEER}", "count": 2, "threshold": 2, "window_secs": 600, "last_reason": "malformed"}}"#
-            ))]]
-        );
+        // A window later, the next crossing is alerted again.
+        clock.advance(std::time::Duration::from_secs(601));
+        for msg_id in ["v-3", "v-4"] {
+            receive(&node, &group, msg_id, &event_of(&malformed(), false), true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(alerts(&node).len(), 2, "the next window's alert");
     }
 
     /// A group that keeps a transcript keeps a delivered message's inner
