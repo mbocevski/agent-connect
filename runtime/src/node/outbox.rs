@@ -1016,6 +1016,28 @@ mod tests {
         );
     }
 
+    /// A node that stopped has no store to read: the queue's reads and the
+    /// worker's are the store's error, and a row is held.
+    #[tokio::test]
+    async fn a_stopped_node_reads_nothing_and_holds_its_rows() {
+        let (_dir, node, group, _peer) = connected().await;
+        node.stop().await;
+        let queue = NodeQueue { node: &node };
+        assert!(queue.next().is_err());
+        assert!(queue.lanes().is_err());
+        assert!(queue.row(1).is_err());
+        assert!(queue.stale().is_err());
+        let row = OutboxRow {
+            seq: 1,
+            kind: "app".into(),
+            group_id: Some(group.clone()),
+            payload: Json::Object(Vec::new()),
+            state: "queued".into(),
+        };
+        assert!(queue.holds(&row, &group));
+        assert!(Worker { node: &node }.fail_unreadable().is_err());
+    }
+
     /// A group whose freshness can't be judged (a rule without its
     /// identities, which the core wouldn't sign) is stale, and its content
     /// waits; every other group is judged on its own, so another group's
