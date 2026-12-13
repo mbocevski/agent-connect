@@ -542,6 +542,32 @@ mod tests {
         );
     }
 
+    /// A vote whose first attempt rolled back (a transient failure, a seam)
+    /// comes back from the core's journal as replayed. It has no inbox row
+    /// (that row is written with the handling), so it was never handled: it
+    /// is handled now, once, like a first delivery, never taken as done.
+    #[tokio::test]
+    async fn a_vote_whose_first_attempt_rolled_back_is_handled_on_its_replay() {
+        let (_dir, node, group) = node();
+        let inner = vote_of(PEER, &json!({}));
+        let rolled_back = node.transact(None, |t| {
+            on_vote(t, &group, PEER, &Json::from(&inner))?;
+            Err::<(), _>(not_ported("test: a transient failure"))
+        });
+        assert!(rolled_back.is_err());
+        assert_eq!(audited(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
+        let mut replayed = event_of(PEER, &inner);
+        replayed["replayed"] = json!(true);
+        receive::finish(&node, &env(&group, "v-again"), &replayed, true, "receive")
+            .await
+            .unwrap();
+        assert_eq!(audited(&node), [row(PEER, "drop", "succession:malformed")]);
+        assert_eq!(
+            query(&node, "SELECT state FROM inbox WHERE msg_id = 'v-again'"),
+            [vec![SqlValue::Text("done".into())]]
+        );
+    }
+
     /// A seam wins over whatever the succession answered; without one, its
     /// answer stands, a store failure as the store's.
     #[test]

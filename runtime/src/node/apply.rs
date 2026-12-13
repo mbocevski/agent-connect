@@ -148,10 +148,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// (`_daemon_only`): an introduction, a succession vote or a SAS
     /// ceremony message, each only within the SPEC §7.2 bounds (one outside
     /// them is any other message, which the delivery drops as malformed).
-    /// A replayed one is the daemon's but not handled again. An
-    /// introduction goes to the introductions, a succession vote to the
+    /// An introduction goes to the introductions, a succession vote to the
     /// succession, and a ceremony message to the SAS runs; none is answered
-    /// "not the daemon's".
+    /// "not the daemon's". A replayed one is handled too: the effects run
+    /// only for a message with no inbox row, which is written in the same
+    /// transaction as the handling, so a replay here is one whose earlier
+    /// handling rolled back (a transient failure, a seam), never one
+    /// handled already.
     fn daemon_only(&self, event: &Value) -> Result<bool, Failure> {
         let plaintext = super::event::plaintext(event);
         let Some(inner) = limits::parse_inner(&plaintext) else {
@@ -170,13 +173,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             k if SAS_KINDS.contains(&k) => DaemonOnly::Ceremony,
             _ => return Ok(false),
         };
-        if event
-            .get("replayed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Ok(true);
-        }
         match daemons {
             DaemonOnly::Introduction => self.introduction(event, &plaintext)?,
             DaemonOnly::SuccessionVote => self.succession_vote(event, &plaintext)?,
@@ -1059,8 +1055,8 @@ mod tests {
     /// with its audit row, here), a succession vote to the succession (which
     /// drops it, audited), and a SAS ceremony message to the SAS runs (which
     /// keep one that isn't shaped as a ceremony message to themselves, and
-    /// drop it); replayed, each is the daemon's and isn't handled again.
-    /// Nothing else is the daemon's: an agent message, one whose body names
+    /// drop it); replayed, each is handled the same way (its earlier
+    /// handling rolled back). Nothing else is the daemon's: an agent message, one whose body names
     /// a daemon kind, a daemon kind outside the bounds (the
     /// delivery drops it as malformed), or a kind spelled differently.
     #[tokio::test]
@@ -1080,7 +1076,10 @@ mod tests {
             daemon_only(intro.clone(), false).unwrap(),
             "the introductions'"
         );
-        assert!(daemon_only(intro, true).unwrap(), "replayed: the daemon's");
+        assert!(
+            daemon_only(intro, true).unwrap(),
+            "replayed: the introductions' too"
+        );
         let vote = inner_of("control.succession_vote", &json!({}));
         assert!(
             daemon_only(vote.clone(), false).unwrap(),
@@ -1090,7 +1089,7 @@ mod tests {
         for kind in crate::sas::SAS_KINDS {
             let ceremony = inner_of(kind, &json!({}));
             assert!(daemon_only(ceremony.clone(), false).unwrap(), "SAS");
-            assert!(daemon_only(ceremony, true).unwrap());
+            assert!(daemon_only(ceremony, true).unwrap(), "SAS, replayed too");
         }
         let agent = inner_of("a2a.message", &json!({"kind": "control.introduction"}));
         assert!(!daemon_only(agent, false).unwrap(), "an agent message");
