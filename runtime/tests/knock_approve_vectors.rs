@@ -1142,3 +1142,40 @@ fn a_gone_rules_knock_is_the_restricted_tiers() {
         .unwrap();
     assert_eq!(tiers, json!([[1]]));
 }
+
+/// An approval that fails inside a step of the caller's that is rolled back:
+/// nothing of it is kept, and neither the core's delete nor the notice goes
+/// out.
+#[test]
+fn an_approval_failed_in_a_step_rolled_back_tells_nothing() {
+    let (_dir, owner, setup) = fresh();
+    seed(
+        &owner,
+        setup["ids"]["alice"].as_str().unwrap(),
+        "pending",
+        None,
+        "",
+    );
+    script(&owner, json!({}));
+    owner.approve(&human(), "kn-1", Some("Plans")).unwrap();
+    script(&owner, json!({}));
+    let host = owner.host();
+    after_commit::transaction(|| {
+        host.store.transaction(|tx| {
+            let step: Result<(), StorageError> = agentconnect_runtime::store::savepoint(tx, |tx| {
+                owner::add_failed(host, tx, "kn-1", "relay_refused")?;
+                Err(StorageError::Backend("the caller's later write".into()))
+            });
+            assert!(step.is_err());
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(status(&owner), "approving");
+    let log = host.log.lock().unwrap().clone();
+    assert!(
+        !log.iter()
+            .any(|e| e[0] == "delete_group" || e[0] == "notify"),
+        "{log:?}"
+    );
+}
