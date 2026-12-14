@@ -905,6 +905,52 @@ async fn an_adapter_that_cant_withdraw_rolls_the_revoke_back() {
     node.stop().await;
 }
 
+/// A pending row whose stored delivery can't be read, from anyone, can't
+/// keep the human from cutting a sender off: the revoke goes through, and
+/// that row is dropped with the sender's, audited as `unreadable_delivery`
+/// with nothing of what it held. (The Python raises, and its revoke keeps
+/// nothing.)
+#[tokio::test]
+async fn an_unreadable_row_doesnt_block_the_revoke() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    run_sql(
+        &node,
+        &[(
+            "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+             VALUES (?, 'm-bad', ?, '{\"sender\": {}}', 'pending', ?)",
+            vec![txt(OTHER), txt(&group), SqlValue::Integer(START)],
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    let states = inbox_states(&node);
+    assert!(
+        states.contains(&("m-bad".into(), "dropped".into())),
+        "{states:?}"
+    );
+    assert!(states.contains(&("m-brought".into(), "dropped".into())));
+    let unreadable = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT sender, msg_id, kind, size FROM audit WHERE reason = 'unreadable_delivery'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        unreadable,
+        [vec![txt(""), txt("m-bad"), txt(""), SqlValue::Integer(0)]]
+    );
+    node.stop().await;
+}
+
 /// Abandoning the group's last ending connection releases a card a hold
 /// kept back (`card_after_hold`), in the abandon's own transaction: the
 /// hold's mark is cleared with it.

@@ -603,38 +603,60 @@ pub struct Dropped {
     pub size: usize,
 }
 
+/// What the end of a sender's connection drops of a group's pending rows
+/// ([`sent_by`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    /// The sender's, in order.
+    pub dropped: Vec<Dropped>,
+    /// Rows whose stored delivery can't be read, whoever sent them: they
+    /// can never be handed over, so they go too.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// A pending row whose stored delivery can't be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// Its place in the inbox.
+    pub seq: i64,
+    /// Its message id (the inbox row's).
+    pub msg_id: String,
+}
+
 /// Of a group's pending `rows`, those `identity` sent (only from its
 /// `instances`, when given), for the end of its connection to drop
-/// (`Engine.drop_pending_from`, `_drop_if_ending` with `sent_by`). A row
-/// without a delivery or a group is left alone.
-///
-/// # Errors
-///
-/// A stored delivery that can't be read (`Delivery.from_json` raises).
-pub fn sent_by(
-    rows: &[Row],
-    identity: &str,
-    instances: Option<&BTreeSet<String>>,
-) -> Result<Vec<Dropped>, Failure> {
-    let mut dropped = Vec::new();
+/// (`Engine.drop_pending_from`, `_drop_if_ending` with `sent_by`), and the
+/// ones whose stored delivery can't be read. A row without a delivery or a
+/// group is left alone. The Python raises on an unreadable row and the
+/// whole step fails, so one bad row would keep the human from cutting a
+/// sender off; here it is dropped with the rest.
+#[must_use]
+pub fn sent_by(rows: &[Row], identity: &str, instances: Option<&BTreeSet<String>>) -> Sent {
+    let mut sent = Sent::default();
     for row in rows {
         let (Some(delivery), Some(_)) = (row.delivery.as_ref(), row.group_id.as_ref()) else {
             continue;
         };
-        let stored = Stored::read(delivery)?;
+        let Ok(stored) = Stored::read(delivery) else {
+            sent.unreadable.push(Unreadable {
+                seq: row.seq,
+                msg_id: row.msg_id.clone(),
+            });
+            continue;
+        };
         if stored.identity != identity
             || instances.is_some_and(|only| !only.contains(&stored.instance_id))
         {
             continue;
         }
-        dropped.push(Dropped {
+        sent.dropped.push(Dropped {
             seq: row.seq,
             msg_id: row.msg_id.clone(),
             kind: stored.kind,
             size: chars(&pyjson::dumps(&Json::Object(stored.inner))),
         });
     }
-    Ok(dropped)
+    sent
 }
 
 /// Drop a pending delivery whose sender's connection is ending

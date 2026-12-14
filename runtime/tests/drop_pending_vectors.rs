@@ -1,5 +1,7 @@
 //! The end of a sender's connection drops the pending deliveries the Python
-//! engine drops, with the same audit fields (`runtime-drop-pending.json`).
+//! engine drops, with the same audit fields (`runtime-drop-pending.json`);
+//! and, where the Python raises on a stored delivery it can't read, drops
+//! that row too (deliberate).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -29,28 +31,32 @@ fn the_drops_are_the_pythons() {
             .as_array()
             .map(|a| a.iter().map(|i| i.as_str().unwrap().to_owned()).collect());
         let identity = case["identity"].as_str().unwrap();
-        match sent_by(&rows, identity, instances.as_ref()) {
-            Err(_) => {
-                raising += 1;
-                assert_eq!(case["raises"], true, "case {n}: refused, the Python didn't");
-            }
-            Ok(dropped) => {
-                assert!(case.get("raises").is_none(), "case {n}: the Python raised");
-                if !dropped.is_empty() {
-                    dropping += 1;
-                }
-                let got: Vec<Value> = dropped
-                    .iter()
-                    .map(|d| {
-                        json!({
-                            "seq": d.seq, "msg_id": d.msg_id, "kind": d.kind, "size": d.size,
-                            "sender": identity, "reason": "connection_ending",
-                        })
-                    })
-                    .collect();
-                assert_eq!(Value::from(got), case["dropped"], "case {n}: {case}");
-            }
+        let sent = sent_by(&rows, identity, instances.as_ref());
+        let unreadable: Vec<i64> = sent.unreadable.iter().map(|u| u.seq).collect();
+        let want: Vec<i64> = case["unreadable"]
+            .as_array()
+            .map(|a| a.iter().map(|s| s.as_i64().unwrap()).collect())
+            .unwrap_or_default();
+        assert_eq!(unreadable, want, "case {n}: the unreadable rows");
+        if !unreadable.is_empty() {
+            // Deliberate: the Python raises, and its step keeps nothing.
+            raising += 1;
+            assert_eq!(case["raises"], true, "case {n}: the Python read it");
         }
+        if !sent.dropped.is_empty() {
+            dropping += 1;
+        }
+        let got: Vec<Value> = sent
+            .dropped
+            .iter()
+            .map(|d| {
+                json!({
+                    "seq": d.seq, "msg_id": d.msg_id, "kind": d.kind, "size": d.size,
+                    "sender": identity, "reason": "connection_ending",
+                })
+            })
+            .collect();
+        assert_eq!(Value::from(got), case["dropped"], "case {n}: {case}");
     }
     assert!(
         dropping > 0 && raising > 0,

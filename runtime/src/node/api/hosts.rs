@@ -212,7 +212,8 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
     /// Drop what `identity` (only its `held` instances, when given) sent to
     /// the group that still waits for an adapter (`Engine.drop_pending_from`):
     /// each such pending delivery is dropped and audited as
-    /// `connection_ending`, and then every registered adapter gives back
+    /// `connection_ending` (a row whose delivery can't be read, from anyone,
+    /// as `unreadable_delivery`), and then every registered adapter gives back
     /// what it kept of that sender's ([`Adapter::withdraw`]), audited the
     /// same way. All of it is in the route's transaction, so no adapter is
     /// handed that sender's message after its connection ends, and a
@@ -235,9 +236,31 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
                 delivery: r.delivery,
             })
             .collect();
-        for gone in deliver::sent_by(&rows, identity, held).map_err(failure)? {
+        let sent = deliver::sent_by(&rows, identity, held);
+        for gone in sent.dropped {
             inbox::set_state(tx, gone.seq, "dropped")?;
             self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
+        }
+        // A row that can't be read is never handed over: it goes too, so it
+        // can't keep the human from cutting a sender off. Its sender, kind
+        // and size are unknown.
+        for gone in sent.unreadable {
+            inbox::set_state(tx, gone.seq, "dropped")?;
+            policy::audit_add(
+                tx,
+                &AuditRow {
+                    group_id,
+                    at: self.t.now_secs(),
+                    direction: "in",
+                    sender: "",
+                    msg_id: &gone.msg_id,
+                    kind: "",
+                    size: 0,
+                    decision: "drop",
+                    reason: "unreadable_delivery",
+                },
+                self.t.node.kept.audit,
+            )?;
         }
         let withdrawn = self
             .t

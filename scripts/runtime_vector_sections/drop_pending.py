@@ -11,7 +11,9 @@ its size in characters is the Python's ``len``); a row with no delivery, and
 a row with no group. For each: the identity whose connection ends and its
 instances (all of them, some, none), and the rows dropped, in order, with
 each one's audit fields; or that the Python raised, for a stored delivery
-it can't read.
+it can't read. A case with such a row has `raises` (the Python's answer:
+the step keeps nothing), `unreadable` (the rows the Rust drops for it,
+deliberately) and `dropped` as the Python drops them without that row.
 """
 
 # The probabilities below shape random test inputs; naming each one would
@@ -112,9 +114,6 @@ def _case(rng: random.Random) -> dict[str, Any]:
     instances = rng.choice(
         [None, None, [], [rng.choice(INSTANCES)], rng.sample(INSTANCES, 2), INSTANCES]
     )
-    dropped: list[int] = []
-    audits: list[dict[str, Any]] = []
-    engine = _engine(rows, dropped, audits)
     case: dict[str, Any] = {
         "rows": [
             {"seq": r.seq, "msg_id": r.msg_id, "group_id": r.group_id, "delivery": r.delivery}
@@ -123,13 +122,20 @@ def _case(rng: random.Random) -> dict[str, Any]:
         "identity": identity,
         "instances": instances,
     }
-    try:
-        Engine.drop_pending_from(
-            engine, GROUP, identity, None if instances is None else frozenset(instances)
-        )
-    except Exception:  # whatever the Python raises, the Rust refuses
-        case["raises"] = True
-        return case
+    only = None if instances is None else frozenset(instances)
+    if malformed:
+        # The Python raises on a row it can't read, and the step keeps
+        # nothing; the Rust drops that row too (`unreadable`) and the rest
+        # as the Python drops them without it.
+        try:
+            Engine.drop_pending_from(_engine(rows, [], []), GROUP, identity, only)
+        except Exception:  # whatever the Python raises
+            case["raises"] = True
+        case["unreadable"] = [r.seq for r in rows if r.msg_id == "m-bad"]
+        rows = [r for r in rows if r.msg_id != "m-bad"]
+    dropped: list[int] = []
+    audits: list[dict[str, Any]] = []
+    Engine.drop_pending_from(_engine(rows, dropped, audits), GROUP, identity, only)
     case["dropped"] = [
         {
             "seq": seq,
@@ -151,8 +157,9 @@ def vectors(gen: Any) -> dict[str, Any]:
             "Which of a group's pending deliveries the end of a sender's connection drops, as "
             "the Python engine decides it (Engine.drop_pending_from, _drop_if_ending with "
             "sent_by): seeded inbox rows, the identity and its instances (null: all), and the "
-            "rows dropped in order with each one's audit fields, or raises for a stored "
-            "delivery the Python can't read."
+            "rows dropped in order with each one's audit fields. For a stored delivery the "
+            "Python can't read: raises (the Python's answer), the unreadable rows the Rust "
+            "drops, and the drops without them."
         ),
         "cases": [_case(rng) for _ in range(120)],
     }
