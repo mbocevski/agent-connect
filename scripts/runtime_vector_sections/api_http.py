@@ -19,6 +19,7 @@ difference, and the Python's answer is kept here as the record of it.
 """
 
 import asyncio
+import json
 import socket
 import tempfile
 from datetime import UTC, datetime
@@ -30,7 +31,8 @@ from agentconnect.config import Config
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
-from agentconnect.runtime.api import MAX_HEADER
+from agentconnect.runtime.api import MAX_HEADER, ApiServer, Route
+from agentconnect.runtime.errors import ApiError
 
 FILE = "runtime-api-http.json"
 SEED = 678
@@ -188,14 +190,49 @@ async def _record(cases: list[dict[str, Any]]) -> None:
                 case["bytes"] = case["bytes"].decode("latin-1")
 
 
+# Bodies as a route's handler gets them (``ApiServer._run``): a repeated key
+# keeps its first place and takes its last value, at any depth.
+_BODIES = [
+    b"",
+    b"{}",
+    b'{"a": 1, "a": 2}',
+    b'{"b": 0, "a": 1, "b": 2}',
+    b'{"a": {"x": 1, "y": 0, "x": 2}, "a": {"y": 3}}',
+    b'{"a": [1, {"k": 1, "k": 2}]}',
+    b"[]",
+    b'"text"',
+    b"x",
+    b'{"a": 1} trailing',
+    b"\xff",
+]
+
+
+async def _bodies() -> list[dict[str, Any]]:
+    async def echo(_args: dict[str, str], data: dict[str, Any]) -> dict[str, Any]:
+        return data
+
+    route = Route("POST", "/", echo)
+    out = []
+    for body in _BODIES:
+        try:
+            _status, data = await ApiServer._run(route, {}, body)
+            answer: dict[str, Any] = {"data": json.dumps(data)}
+        except ApiError as e:
+            answer = {"status": e.status, "code": e.code, "message": str(e)}
+        out.append({"body": body.decode("latin-1"), **answer})
+    return out
+
+
 def vectors(gen: Any) -> dict[str, Any]:
     del gen
     cases = _cases()
     asyncio.run(_record(cases))
+    bodies = asyncio.run(_bodies())
     return {
         "about": (
             "what the local API's server answers before any route runs; bytes as latin-1 text"
         ),
         "max_header": MAX_HEADER,
         "cases": cases,
+        "bodies": bodies,
     }

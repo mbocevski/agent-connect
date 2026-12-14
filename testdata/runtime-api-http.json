@@ -23,5 +23,18 @@
 {"name":"extra_space","kind":"rust_refuses","bytes":"GET  /v0/status HTTP/1.1\r\n\r\n","answer":"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n{\"code\": \"not_found\", \"message\": \"no such endpoint\"}"},
 {"name":"unknown_version","kind":"rust_refuses","bytes":"GET /v0/status HTTP/2\r\n\r\n","answer":"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"auth_failed\", \"message\": \"missing bearer token\"}"},
 {"name":"two_authorizations","kind":"rust_refuses","bytes":"GET /v0/status HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n","answer":"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 51\r\nconnection: close\r\n\r\n{\"code\": \"auth_failed\", \"message\": \"invalid token\"}"}
+],
+"bodies": [
+{"body":"","data":"{}"},
+{"body":"{}","data":"{}"},
+{"body":"{\"a\": 1, \"a\": 2}","data":"{\"a\": 2}"},
+{"body":"{\"b\": 0, \"a\": 1, \"b\": 2}","data":"{\"b\": 2, \"a\": 1}"},
+{"body":"{\"a\": {\"x\": 1, \"y\": 0, \"x\": 2}, \"a\": {\"y\": 3}}","data":"{\"a\": {\"y\": 3}}"},
+{"body":"{\"a\": [1, {\"k\": 1, \"k\": 2}]}","data":"{\"a\": [1, {\"k\": 2}]}"},
+{"body":"[]","status":400,"code":"bad_request","message":"body must be a JSON object"},
+{"body":"\"text\"","status":400,"code":"bad_request","message":"body must be a JSON object"},
+{"body":"x","status":400,"code":"bad_request","message":"body is not JSON"},
+{"body":"{\"a\": 1} trailing","status":400,"code":"bad_request","message":"body is not JSON"},
+{"body":"ÿ","status":400,"code":"bad_request","message":"body is not JSON"}
 ]
 }

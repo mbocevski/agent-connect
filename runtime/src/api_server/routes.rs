@@ -1,0 +1,281 @@
+//! The local API's route table (`ROUTE_SPECS`): every route the server
+//! serves, who may call it and what it takes and returns, as data
+//! (`routes.json`, written from the Python's table by
+//! `scripts/gen_api_routes.py`). `docs/api.md` is generated from the same
+//! file.
+//!
+//! A route's path is matched as the Python matches it: exactly, its
+//! `{name}` segments each one or more of `A-Z a-z 0-9 _ : . -`, against the
+//! target's path before any `?`, undecoded. Only an origin-form target can
+//! match: an absolute-form one, or `*`, matches nothing.
+
+use std::sync::OnceLock;
+
+use crate::pyjson::{self, Json};
+
+/// The table, as the Python's `ROUTE_SPECS` writes it.
+const TABLE: &str = include_str!("routes.json");
+
+/// A part of a route's path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Segment {
+    /// Text matched as it is.
+    Literal(String),
+    /// A `{name}` parameter.
+    Param(String),
+}
+
+/// One route.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    /// Its method.
+    pub method: String,
+    /// Its path, `{name}` segments being parameters.
+    pub path: String,
+    /// The name of what serves it.
+    pub handler: String,
+    /// What it does, for `docs/api.md`.
+    pub summary: String,
+    /// Its body's shape, if it takes one.
+    pub request: Json,
+    /// Its answer's shape.
+    pub response: Json,
+    /// Its query parameters, in words.
+    pub query: String,
+    /// The human's token only.
+    pub human: bool,
+    /// The restricted tier's agent may call it too.
+    pub restricted: bool,
+    segments: Vec<Segment>,
+}
+
+fn text(v: &Json, key: &str) -> String {
+    match v.get(key) {
+        Some(Json::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn flag(v: &Json, key: &str) -> bool {
+    matches!(v.get(key), Some(Json::Bool(true)))
+}
+
+/// `path`'s literal text and `{name}` parameters.
+fn segments(path: &str) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        if open > 0 {
+            out.push(Segment::Literal(rest[..open].to_owned()));
+        }
+        out.push(Segment::Param(rest[open + 1..open + close].to_owned()));
+        rest = &rest[open + close + 1..];
+    }
+    if !rest.is_empty() {
+        out.push(Segment::Literal(rest.to_owned()));
+    }
+    out
+}
+
+/// The table, read once.
+///
+/// # Panics
+///
+/// If `routes.json` isn't the table `gen_api_routes.py` writes: a build
+/// that ships one is broken, which the tests catch first.
+#[must_use]
+pub fn table() -> &'static [Entry] {
+    static TABLE_ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
+    TABLE_ENTRIES.get_or_init(|| {
+        let Ok(Json::Array(routes)) = pyjson::loads(TABLE.as_bytes(), 64) else {
+            panic!("routes.json isn't a list of routes");
+        };
+        routes
+            .iter()
+            .map(|r| {
+                let path = text(r, "path");
+                Entry {
+                    method: text(r, "method"),
+                    segments: segments(&path),
+                    path,
+                    handler: text(r, "handler"),
+                    summary: text(r, "summary"),
+                    request: r.get("request").cloned().unwrap_or(Json::Null),
+                    response: r.get("response").cloned().unwrap_or(Json::Null),
+                    query: text(r, "query"),
+                    human: flag(r, "human"),
+                    restricted: flag(r, "restricted"),
+                }
+            })
+            .collect()
+    })
+}
+
+fn param_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-')
+}
+
+impl Entry {
+    /// `path`'s parameters, if it is this route's path.
+    #[must_use]
+    pub fn matches(&self, path: &str) -> Option<Vec<(String, String)>> {
+        let mut rest = path;
+        let mut params = Vec::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Literal(text) => rest = rest.strip_prefix(text.as_str())?,
+                Segment::Param(name) => {
+                    // The regex's class is greedy, and every literal after a
+                    // parameter starts outside it (pinned by a test), so a
+                    // parameter runs to the first character outside it.
+                    let end = rest.find(|c: char| !param_char(c)).unwrap_or(rest.len());
+                    let value = &rest[..end];
+                    if value.is_empty() {
+                        return None;
+                    }
+                    params.push((name.clone(), value.to_owned()));
+                    rest = &rest[value.len()..];
+                }
+            }
+        }
+        rest.is_empty().then_some(params)
+    }
+}
+
+/// Where a request goes: its route and parameters, or why nowhere.
+#[derive(Debug, PartialEq)]
+pub enum Found {
+    /// The route, its path's parameters and the query's.
+    Route(&'static Entry, Vec<(String, String)>, Vec<(String, String)>),
+    /// A route has this path but not this method: 405.
+    WrongMethod,
+    /// No route has this path: 404.
+    Nowhere,
+}
+
+/// The query's parameters as the Python splits them: on `&`, each on its
+/// first `=`, undecoded.
+#[must_use]
+pub fn query(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            (k.to_owned(), v.to_owned())
+        })
+        .collect()
+}
+
+/// The route for `method` and `target` (`_route`'s matching).
+#[must_use]
+pub fn find(method: &str, target: &str) -> Found {
+    let (path, query_text) = target.split_once('?').unwrap_or((target, ""));
+    let mut allowed = false;
+    for entry in table() {
+        let Some(params) = entry.matches(path) else {
+            continue;
+        };
+        allowed = true;
+        if entry.method == method {
+            return Found::Route(entry, params, query(query_text));
+        }
+    }
+    if allowed {
+        Found::WrongMethod
+    } else {
+        Found::Nowhere
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_holds_every_route_the_python_serves() {
+        let t = table();
+        assert_eq!(t.len(), 63);
+        assert_eq!(
+            (t[0].method.as_str(), t[0].path.as_str()),
+            ("GET", "/v0/status")
+        );
+        assert!(t.iter().all(|e| e.path.starts_with("/v0/")));
+    }
+
+    #[test]
+    fn a_path_is_matched_exactly_and_only_origin_form() {
+        let found = find("GET", "/v0/status");
+        assert!(matches!(found, Found::Route(e, _, _) if e.path == "/v0/status"));
+        assert_eq!(find("POST", "/v0/status"), Found::WrongMethod);
+        for target in [
+            "/v0/statuses",
+            "/v0/status/",
+            "http://evil/v0/status",
+            "*",
+            "/v0//status",
+            "/v0/%73tatus",
+            "",
+        ] {
+            assert_eq!(find("GET", target), Found::Nowhere, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_holds_only_its_characters() {
+        let groups = table()
+            .iter()
+            .find(|e| e.segments.len() > 2 && matches!(e.segments[1], Segment::Param(_)))
+            .expect("a route with a parameter");
+        let path = groups.path.replace(
+            &format!(
+                "{{{}}}",
+                match &groups.segments[1] {
+                    Segment::Param(n) => n.clone(),
+                    Segment::Literal(_) => unreachable!(),
+                }
+            ),
+            "a.B-c_9:z",
+        );
+        let params = groups.matches(&path).expect("matches");
+        assert_eq!(params[0].1, "a.B-c_9:z");
+        for bad in ["a%2Fb", "a b", "", "a/b", "\u{e9}"] {
+            let path = groups.path.replacen(
+                &groups.path[groups.path.find('{').unwrap()..=groups.path.find('}').unwrap()],
+                bad,
+                1,
+            );
+            assert_eq!(groups.matches(&path), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_query_is_split_as_the_python_splits_it() {
+        assert_eq!(
+            query("a=1&b&&c=x=y&a=2"),
+            [
+                ("a".into(), "1".into()),
+                ("b".into(), String::new()),
+                ("c".into(), "x=y".into()),
+                ("a".into(), "2".into()),
+            ]
+        );
+    }
+
+    /// Matching a parameter up to the first character outside its class is
+    /// the Python's regex only while no literal after a parameter starts
+    /// with one of its characters, which would let the regex backtrack.
+    #[test]
+    fn every_literal_after_a_parameter_starts_outside_its_class() {
+        for entry in table() {
+            for pair in entry.segments.windows(2) {
+                if let [Segment::Param(_), Segment::Literal(next)] = pair {
+                    assert!(!next.starts_with(param_char), "{}", entry.path);
+                }
+            }
+        }
+    }
+}

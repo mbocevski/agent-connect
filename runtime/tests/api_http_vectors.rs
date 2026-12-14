@@ -99,3 +99,35 @@ async fn the_server_answers_before_routing_as_the_python_does() {
     assert!(same >= 9 && refused >= 12, "{same} {refused}");
     server.stop().await;
 }
+
+/// A route's body is read as the Python's `_run` reads it: nothing is an
+/// empty object; a repeated key keeps its first place and takes its last
+/// value, at any depth and in either order; anything but an object is
+/// refused with the Python's message.
+#[test]
+fn a_body_is_read_as_the_python_reads_it() {
+    use agentconnect_runtime::api_server::router::read_body;
+    use agentconnect_runtime::pyjson::{self, Json};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-api-http.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let bodies = v["bodies"].as_array().unwrap();
+    assert!(bodies.len() >= 10);
+    for case in bodies {
+        let body = latin1(case["body"].as_str().unwrap());
+        match read_body(&body) {
+            Ok(data) => assert_eq!(
+                pyjson::dumps(&data),
+                case["data"].as_str().unwrap(),
+                "{case}"
+            ),
+            Err(answer) => {
+                assert_eq!(answer.status, case["status"], "{case}");
+                assert_eq!(
+                    answer.payload.get("message"),
+                    Some(&Json::String(case["message"].as_str().unwrap().into())),
+                    "{case}"
+                );
+            }
+        }
+    }
+}

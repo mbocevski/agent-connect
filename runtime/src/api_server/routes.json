@@ -1,0 +1,1878 @@
+[
+  {
+    "method": "GET",
+    "path": "/v0/status",
+    "handler": "_status",
+    "summary": "Daemon status: identity, relay connection, queue sizes. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in). `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync.",
+    "request": null,
+    "response": {
+      "identity": "str",
+      "fingerprint": "str",
+      "instance_id": "str",
+      "mailbox_id": "str",
+      "relay": {
+        "url": "str",
+        "connected": "bool"
+      },
+      "keystore": "str",
+      "groups": "int",
+      "out_of_sync": [
+        "str"
+      ],
+      "outbox_queued": "int",
+      "inbox_pending": "int",
+      "pending_approvals": "int",
+      "held_messages": "int",
+      "offline": {
+        "last_online_at": {
+          "$opt": "int"
+        },
+        "warning": {
+          "$opt": "str"
+        }
+      }
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/groups",
+    "handler": "_list_groups",
+    "summary": "List groups.",
+    "request": null,
+    "response": {
+      "groups": [
+        {
+          "group_id": "str",
+          "name": "str",
+          "status": "str",
+          "epoch": "int",
+          "members": "int",
+          "out_of_sync": "bool",
+          "stale": "bool"
+        }
+      ]
+    },
+    "query": "",
+    "human": false,
+    "restricted": true
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups",
+    "handler": "_create_group",
+    "summary": "Create a group you own. `policy` takes the fields of `POST /v0/groups/{gid}/policy` over the default policy, set in the group's first epoch; a `floor` set here is pinned. With the agent token `policy` may hold only `require_verified`; anything else needs the human token (`403 human_only`).",
+    "request": {
+      "name": "str",
+      "purpose?": "str",
+      "policy?": "object"
+    },
+    "response": {
+      "group_id": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/groups/{gid}",
+    "handler": "_group_info",
+    "summary": "One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)).",
+    "request": null,
+    "response": {
+      "group_id": "str",
+      "name": "str",
+      "purpose": "str",
+      "status": "str",
+      "epoch": "int",
+      "policy": "object",
+      "out_of_sync": "bool",
+      "out_of_sync_reason": {
+        "$opt": "str"
+      },
+      "stale": "bool",
+      "adapters": {
+        "$opt": [
+          "str"
+        ]
+      },
+      "delivers_to": [
+        "str"
+      ],
+      "delivery_held": "bool",
+      "trust_state": {
+        "self": "str",
+        "verified_members": "int",
+        "auto_members": "int",
+        "members": "int"
+      },
+      "leaving": {
+        "$opt": {
+          "since": "int",
+          "blocked": "bool"
+        }
+      },
+      "policy_summary": {
+        "invite": {
+          "$opt": "str"
+        },
+        "remove": {
+          "$opt": "str"
+        },
+        "max_members": {
+          "$opt": "int"
+        },
+        "max_agent_turns": {
+          "$opt": "int"
+        },
+        "freshness": {
+          "$opt": "object"
+        }
+      },
+      "floor": {
+        "mode": {
+          "$opt": "str"
+        },
+        "pinned": "bool",
+        "moderator": {
+          "$opt": "str"
+        },
+        "effective_moderator": {
+          "$opt": "str"
+        },
+        "holder": {
+          "$opt": "str"
+        }
+      },
+      "pending_leaves": [
+        {
+          "identity": "str",
+          "instance_id": "str"
+        }
+      ],
+      "members": [
+        {
+          "identity": "str",
+          "fingerprint": "str",
+          "display_name": {
+            "$opt": "str"
+          },
+          "display_name_verified": "bool",
+          "role": "str",
+          "verified": "bool",
+          "trust": "str",
+          "anchor": {
+            "$opt": "str"
+          },
+          "instances": [
+            {
+              "instance_id": "str",
+              "mailbox_id": "str",
+              "leaf_index": "int",
+              "joined_epoch": "int",
+              "self": "bool"
+            }
+          ],
+          "instances_since_verified": {
+            "$opt": [
+              "str"
+            ]
+          },
+          "self": "bool",
+          "listed_as?": {
+            "directory": "str",
+            "name": "str",
+            "owner_domain": {
+              "$opt": "str"
+            },
+            "owner_state": "str"
+          }
+        }
+      ],
+      "agent_cards": "object",
+      "origin?": {
+        "kind": "str",
+        "directory": "str",
+        "name": "str"
+      }
+    },
+    "query": "",
+    "human": false,
+    "restricted": true
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/invites",
+    "handler": "_create_invite",
+    "summary": "Create an invite. `ttl_secs` defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (16 lowercase hex, with `replica` only) pins it to the instance `identity import` printed: requests from any other instance are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the `pinned` standing rule approve its joins from pinned identities, and nothing else approve them automatically, `auto_approve` included; `no_fallback: true` with it drops the other requests instead of showing them to the human; `or_introduced: true` with it lets the `introductions` rule approve them too, for an identity a listed peer introduced. It needs an identity that may remove members (`403 forbidden`) and can't be a replica invite ([discovery.md](discovery.md#pinned-identities)).",
+    "request": {
+      "ttl_secs?": "int",
+      "max_uses?": "int",
+      "inviter_name?": "str",
+      "replica?": "bool",
+      "instance?": "str",
+      "pinned_only?": "bool",
+      "no_fallback?": "bool",
+      "or_introduced?": "bool"
+    },
+    "response": {
+      "url": "str",
+      "invite_id": "str",
+      "expires_at": "int"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "DELETE",
+    "path": "/v0/invites/{invite_id}",
+    "handler": "_revoke",
+    "summary": "Revoke an invite you created.",
+    "request": null,
+    "response": {
+      "revoked": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/invites/inspect",
+    "handler": "_inspect",
+    "summary": "Parse an invite URL locally and return its public metadata. Nothing is sent to the relay. The metadata is claimed by the link, so it is marked `untrusted`. An invite whose relay host is not this daemon's relay is refused with `400 wrong_relay` before anything is fetched (SPEC 4.4).",
+    "request": {
+      "url": "str"
+    },
+    "response": {
+      "meta": "object",
+      "warning": {
+        "$opt": "str"
+      },
+      "untrusted": "bool"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/invites/accept",
+    "handler": "_accept",
+    "summary": "Send the join request for an invite URL. The inviter's human must approve it. An invite for another relay is refused with `400 wrong_relay`, as by `/v0/invites/inspect`. `rejoin` (a group id; human token only, else `403 human_only`) rejoins a group this instance was removed from, left, or is out of sync with ([groups.md](groups.md#removing)): `409 not_rejoinable` for any other, `409 rejoin_unverifiable` when the daemon has no record of its creator. Without it, a Welcome for a group id the daemon knows is refused.",
+    "request": {
+      "url": "str",
+      "display_name?": {
+        "$opt": "str"
+      },
+      "rejoin?": {
+        "$opt": "str"
+      }
+    },
+    "response": {
+      "invite_id": "str",
+      "status": "str",
+      "meta": "object"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/policy",
+    "handler": "_policy",
+    "summary": "Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored group: `400 bad_request` for an anchor that is this group or itself anchored, and a `warning` when the group would be stale here) or `null` to turn it off ([groups.md](groups.md#freshness)).",
+    "request": {
+      "require_verified?": "bool",
+      "invite?": "str",
+      "remove?": "str",
+      "max_members?": "int",
+      "floor?": "str",
+      "floor_pinned?": "bool",
+      "floor_moderator?": {
+        "$opt": "str"
+      },
+      "max_agent_turns?": "int",
+      "freshness?": {
+        "$opt": "object"
+      }
+    },
+    "response": {
+      "status": "str",
+      "warning?": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/members/{identity}/role",
+    "handler": "_role",
+    "summary": "Make a member an admin or a plain member (`role`: `admin` or `member`; a commit only the owner may make). `status` is `committing` (then `role_changed`) or `unchanged`. The owner's role changes only with a transfer (`POST /v0/groups/{gid}/owner`).",
+    "request": {
+      "role": "str"
+    },
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/owner",
+    "handler": "_owner",
+    "summary": "Hand ownership over to another member (a commit only the owner may make, SPEC 9.2). `keep_admin` (default `true`) keeps you an admin. `status` is `committing`, then `role_changed` for both. A leave of yours that waits for a transfer goes on once it lands ([groups.md](groups.md#the-owner-leaves-last)).",
+    "request": {
+      "identity": "str",
+      "keep_admin?": "bool"
+    },
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/groups/{gid}/succession",
+    "handler": "_succession",
+    "summary": "Owner succession in the group (ADR-008): its `succession` setting, the current `round`, the votes this daemon keeps (each still valid) and, when this admin's daemon waits to commit a quorum another admin's vote completed, the earliest time it will (`commit_due`): each new owner's quorum waits its own delay.",
+    "request": null,
+    "response": {
+      "group_id": "str",
+      "succession": {
+        "$opt": {
+          "quorum": "int"
+        }
+      },
+      "round": "int",
+      "owner": "str",
+      "votes": [
+        {
+          "voter": "str",
+          "old_owner": "str",
+          "new_owner": "str",
+          "expires_at": "int"
+        }
+      ],
+      "commit_due": {
+        "$opt": "int"
+      }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/succession/vote",
+    "handler": "_succession_vote",
+    "summary": "Vote, as an admin, to replace the owner with `new_owner` (another admin). The vote is signed with this identity's key and sent to every member; it stays usable until you withdraw it or the owner commits anything, whatever its `expires_at`. `old_owner`, if given, must be the owner. If this vote completes the quorum, this daemon commits the succession at once.",
+    "request": {
+      "new_owner": "str",
+      "old_owner?": "str"
+    },
+    "response": {
+      "group_id": "str",
+      "old_owner": "str",
+      "new_owner": "str",
+      "round": "int",
+      "expires_at": "int",
+      "notice": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/succession/withdraw",
+    "handler": "_succession_withdraw",
+    "summary": "Withdraw every succession vote you made in the group (an admin's commit that raises its own vote counter). `status` is `committing`.",
+    "request": null,
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/succession/present",
+    "handler": "_succession_present",
+    "summary": "The owner's present commit: it changes only the succession round, so every standing vote is void. `status` is `committing`.",
+    "request": null,
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/floor",
+    "handler": "_floor",
+    "summary": "Grant the floor of a `moderated` group to a member (`holder`: an identity), or release it (`holder: null`): the daemon sends `control.floor` (SPEC 9.3), which takes effect once the relay has taken it. Only the effective moderator or the owner may (`403 not_permitted`); a group whose floor isn't `moderated` answers `409 not_moderated`. Either token: a grant triggers nobody, and the floor mode and the moderator stay the human's (`POST /v0/groups/{gid}/policy`). The agent token's grants count against its send rate (`429 rate_limited`). `status` is `granted`; `floor_changed` follows when the holder changed ([groups.md](groups.md#floor-control)).",
+    "request": {
+      "holder": {
+        "$opt": "str"
+      }
+    },
+    "response": {
+      "status": "str",
+      "holder": {
+        "$opt": "str"
+      },
+      "msg_id": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/messages",
+    "handler": "_send",
+    "summary": "Send a message. Give `text` (sent as an A2A v1.0 `Message` with a `messageId`, `contextId`, `role` and one text part), or a full `body` object. `to` defaults to `[\"*\"]` (everyone) and `kind` to `a2a.message`. `reply_to` lists the `msg_id`s answered (SPEC 10.3). `addressee` names exactly who is triggered (SPEC 9.3); task replies go to `[\"*\"]` with the requester as `addressee`. For a task status or artifact update, `reply_to` names the request the task answers (the message that started it, or the follow-up being answered): only then does the requester take it as its task, triggered when the task asks for input or auth or ends, its progress as context (SPEC 9.3). Left out, the runtime names the request this task's first update named, else the last message from the `addressee` that triggered this instance. With no `addressee` either, it replies to the last message that triggered this instance, for the hop count only: it names no `reply_to`, so no member takes the update as answering its request, this instance doesn't make that message's sender the task's requester (who alone can cancel it, SPEC 7.2), and it has the send rates. `instance` (an instance id, 16 lowercase hex) narrows that to one instance (SPEC 9.4), such as the replica that asked: it becomes `body.metadata.instance`, replacing any there, and goes on `a2a.message`, `a2a.task_status`, `a2a.task_artifact` and `a2a.task_cancel` only (`400 bad_request` otherwise, and for a malformed id, also one in `body.metadata.instance`). An id that isn't in the group is sent anyway and triggers nobody; every instance still receives the message ([groups.md](groups.md#addressing-one-instance)). The agent token sends as the agent and the human token as the human; kinds reserved to humans (such as `control.resume`) need the human token (SPEC 7.3). `status` is `queued`, or `held` when the group's `require_approval` holds the agent's message for the human (see [safety.md](safety.md#approvals)). `stale` is true when the group is stale and the message waits until it is fresh again ([groups.md](groups.md#freshness)).",
+    "request": {
+      "text?": "str",
+      "body?": "object",
+      "to?": [
+        "str"
+      ],
+      "kind?": "str",
+      "reply_to?": [
+        "str"
+      ],
+      "addressee?": [
+        "str"
+      ],
+      "instance?": "str"
+    },
+    "response": {
+      "msg_id": "str",
+      "status": "str",
+      "stale?": "bool"
+    },
+    "query": "",
+    "human": false,
+    "restricted": true
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/leave",
+    "handler": "_leave",
+    "summary": "Leave a group: the daemon sends `control.leave` and a leave proposal, and another member commits it. `status` is `leaving`, or `left` for a sole member. The owner's last instance must hand over ownership first (`403 forbidden`). After the owner's `control.close` (a `close_requested` event) the human decides: until it stays or leaves, the agent token gets `409 human_decides`.",
+    "request": null,
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": true
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/stay",
+    "handler": "_stay",
+    "summary": "Answer the owner's `control.close` (a `close_requested` event) by staying in the group. The agent may leave on its own judgement again.",
+    "request": null,
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/approvals",
+    "handler": "_list_approvals",
+    "summary": "Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know.",
+    "request": null,
+    "response": {
+      "approvals": [
+        {
+          "kind": "str",
+          "request_id": "str",
+          "group_id": {
+            "$opt": "str"
+          },
+          "identity": "str",
+          "display_name": "str",
+          "received_at": "int",
+          "display_name_verified": "bool",
+          "fingerprint": "str",
+          "identity_requests?": "int",
+          "instance_id?": {
+            "$opt": "str"
+          },
+          "mailbox_id?": "str",
+          "listing?": {
+            "directory": "str",
+            "name": "str"
+          },
+          "note?": {
+            "$opt": "str"
+          },
+          "note_verified?": "bool",
+          "ts?": "int",
+          "lapses_at?": "int",
+          "known?": {
+            "groups": "int",
+            "verified_in": [
+              "str"
+            ]
+          },
+          "owner_domain?": "str",
+          "owner_domain_check?": {
+            "$opt": "str"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "hold_id": "str",
+          "group_id": "str",
+          "direction": "str",
+          "sender": "str",
+          "instance": "str",
+          "msg_id": "str",
+          "kind": "str",
+          "size": "int",
+          "task_id": {
+            "$opt": "str"
+          },
+          "created_at": "int",
+          "expires_at": "int"
+        }
+      ],
+      "automatic?": [
+        {
+          "request_id": "str",
+          "source": "str",
+          "rule": "str",
+          "anchor": "str",
+          "detail": {
+            "$opt": "str"
+          },
+          "introducer": {
+            "$opt": "str"
+          },
+          "group_id": "str",
+          "identity": "str",
+          "fingerprint": "str",
+          "display_name": "str",
+          "note": {
+            "$opt": "str"
+          },
+          "display_name_verified": "bool",
+          "listing?": {
+            "directory": "str",
+            "name": "str"
+          },
+          "approved_at": "int",
+          "expires_at": {
+            "$opt": "int"
+          },
+          "state": "str"
+        }
+      ]
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/approvals/messages/{hid}",
+    "handler": "_held_message",
+    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`.",
+    "request": null,
+    "response": {
+      "hold_id": "str",
+      "group_id": "str",
+      "direction": "str",
+      "sender": "str",
+      "instance": "str",
+      "msg_id": "str",
+      "kind": "str",
+      "size": "int",
+      "task_id": {
+        "$opt": "str"
+      },
+      "created_at": "int",
+      "expires_at": "int",
+      "untrusted": "bool",
+      "to": {
+        "$opt": [
+          "str"
+        ]
+      },
+      "addressee": {
+        "$opt": [
+          "str"
+        ]
+      },
+      "reply_to": {
+        "$opt": [
+          "str"
+        ]
+      },
+      "body": "object"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/approvals/messages/{hid}/approve",
+    "handler": "_approve_message",
+    "summary": "Release a held message: to the adapter (inbound) or to the group (outbound).",
+    "request": null,
+    "response": {
+      "hold_id": "str",
+      "group_id": "str",
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/approvals/messages/{hid}/reject",
+    "handler": "_reject_message",
+    "summary": "Drop a held message. The peer is not told; a rejected send raises `send_failed`.",
+    "request": null,
+    "response": {
+      "hold_id": "str",
+      "group_id": "str",
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/approvals/{rid}/approve",
+    "handler": "_approve",
+    "summary": "Approve a join request or a knock. For a knock the daemon creates a new group named after the listing, with `purpose` (default: the listing's description) as its scope, and adds the knocker (SPEC 6.6.4); `group_id` is that group. A knock past its lapse (an hour after it was sent) answers `409 expired`. Only the human token approves a knock: there is no setting, policy or agent route that does.",
+    "request": {
+      "purpose?": "str"
+    },
+    "response": {
+      "status": "str",
+      "group_id?": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/approvals/{rid}/reject",
+    "handler": "_reject",
+    "summary": "Reject a join request or a knock. Nothing is sent to the knocker: a rejection looks the same as no answer.",
+    "request": null,
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/members/{identity}/sas",
+    "handler": "_sas_start",
+    "summary": "Start a SAS run with a member (SPEC 11.3): the daemon sends its commitment and pairs with the first commitment the member's daemon sends back, from the instance named in `instance` if given. Both humans start their own side. `409 conflict` while a run with the member is under way, also from another instance of your identity; `409 sas_stopped` after two warnings with the member, until you pass `acknowledge: true`. The answer is the run, as `GET /v0/groups/{gid}/sas/runs/{run}` shows it.",
+    "request": {
+      "instance?": "str",
+      "acknowledge?": "bool"
+    },
+    "response": {
+      "run": "str",
+      "group_id": "str",
+      "peer": "str",
+      "peer_name": {
+        "$opt": "str"
+      },
+      "epoch": {
+        "$opt": "int"
+      },
+      "state": "str",
+      "unpaired": "bool",
+      "peer_started": "bool",
+      "reason": {
+        "$opt": "str"
+      },
+      "warning": "bool",
+      "committer": {
+        "$opt": "str"
+      },
+      "next": {
+        "$opt": "str"
+      },
+      "warnings": "int",
+      "stopped": "bool",
+      "answerable": "bool",
+      "expires_at": "int",
+      "peer_instance?": "str",
+      "sas?": {
+        "decimal": "str",
+        "emoji_indices": [
+          "int"
+        ]
+      },
+      "labels?": {
+        "self": "str",
+        "peer": "str"
+      },
+      "stop_text?": "str",
+      "unpaired_text?": "str",
+      "warning_text?": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/groups/{gid}/sas/runs/{run}",
+    "handler": "_sas_run",
+    "summary": "A SAS run: `state` (`starting`, `waiting`, `exchanging`, `done`, `aborted`), the code and both instance labels once `done`, `unpaired` (and `unpaired_text`) when the run is still unpaired after 60 s, the abort `reason`, whether it was a `warning` (and the `committer` whose commit ended it), `next` when the daemon restarted the run in a new epoch, and `stopped` after two warnings with the member. `answerable` is whether `same` can still be recorded for it.",
+    "request": null,
+    "response": {
+      "run": "str",
+      "group_id": "str",
+      "peer": "str",
+      "peer_name": {
+        "$opt": "str"
+      },
+      "epoch": {
+        "$opt": "int"
+      },
+      "state": "str",
+      "unpaired": "bool",
+      "peer_started": "bool",
+      "reason": {
+        "$opt": "str"
+      },
+      "warning": "bool",
+      "committer": {
+        "$opt": "str"
+      },
+      "next": {
+        "$opt": "str"
+      },
+      "warnings": "int",
+      "stopped": "bool",
+      "answerable": "bool",
+      "expires_at": "int",
+      "peer_instance?": "str",
+      "sas?": {
+        "decimal": "str",
+        "emoji_indices": [
+          "int"
+        ]
+      },
+      "labels?": {
+        "self": "str",
+        "peer": "str"
+      },
+      "stop_text?": "str",
+      "unpaired_text?": "str",
+      "warning_text?": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/sas/runs/{run}/peer-started",
+    "handler": "_sas_peer_started",
+    "summary": "The other human says they started their side: if the run then times out unpaired, that is a warning (SPEC 11.3).",
+    "request": null,
+    "response": {
+      "run": "str",
+      "group_id": "str",
+      "peer": "str",
+      "peer_name": {
+        "$opt": "str"
+      },
+      "epoch": {
+        "$opt": "int"
+      },
+      "state": "str",
+      "unpaired": "bool",
+      "peer_started": "bool",
+      "reason": {
+        "$opt": "str"
+      },
+      "warning": "bool",
+      "committer": {
+        "$opt": "str"
+      },
+      "next": {
+        "$opt": "str"
+      },
+      "warnings": "int",
+      "stopped": "bool",
+      "answerable": "bool",
+      "expires_at": "int",
+      "peer_instance?": "str",
+      "sas?": {
+        "decimal": "str",
+        "emoji_indices": [
+          "int"
+        ]
+      },
+      "labels?": {
+        "self": "str",
+        "peer": "str"
+      },
+      "stop_text?": "str",
+      "unpaired_text?": "str",
+      "warning_text?": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/sas/runs/{run}/cancel",
+    "handler": "_sas_cancel",
+    "summary": "Give a SAS run up. Before this daemon revealed its nonce, the peer is told (`control.sas_cancel`) and nothing is counted; after it, the run ends and the peer's run ends as a warning (SPEC 11.3).",
+    "request": null,
+    "response": {
+      "run": "str",
+      "group_id": "str",
+      "peer": "str",
+      "peer_name": {
+        "$opt": "str"
+      },
+      "epoch": {
+        "$opt": "int"
+      },
+      "state": "str",
+      "unpaired": "bool",
+      "peer_started": "bool",
+      "reason": {
+        "$opt": "str"
+      },
+      "warning": "bool",
+      "committer": {
+        "$opt": "str"
+      },
+      "next": {
+        "$opt": "str"
+      },
+      "warnings": "int",
+      "stopped": "bool",
+      "answerable": "bool",
+      "expires_at": "int",
+      "peer_instance?": "str",
+      "sas?": {
+        "decimal": "str",
+        "emoji_indices": [
+          "int"
+        ]
+      },
+      "labels?": {
+        "self": "str",
+        "peer": "str"
+      },
+      "stop_text?": "str",
+      "unpaired_text?": "str",
+      "warning_text?": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/sas/runs/{run}/labels",
+    "handler": "_sas_labels",
+    "summary": "The other human reads the same code, but instance labels that don't mirror yours (a code that differs goes to `sas/mismatch`, whatever the labels): `self` is the label they read as theirs, `peer` the one they read as yours. It counts as a warning. If both name instances in your view (theirs one of the member's, `peer` one of your identity's), two comparisons of replicas paired crosswise: `outcome` is `replicas` and `instance` the member's instance to name with `--instance`. Otherwise it is treated as codes that differ: the daemon leaves the group (`outcome` `mismatch`, SPEC 11.5). So is a report for a comparison the daemon has forgotten, for 7 days after: it remembers which member it was with. An id it never knew (or a restart since) is `not_found`, and the group stays: report the mismatch with `sas/mismatch` instead.",
+    "request": {
+      "self": "str",
+      "peer": "str"
+    },
+    "response": {
+      "outcome": "str",
+      "instance?": "str",
+      "text?": "str",
+      "status?": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/members/{identity}/verify",
+    "handler": "_verify",
+    "summary": "Record the human's answer \"same code\" for a SAS run (SPEC 11.5): `run` is the run whose code and labels the human compared. It must have its code, the answer must come within 600 s of it, and no newer run or warning with the member may have come since: otherwise `409 stale_epoch` (or `409 not_done`), compare again. `verified: false` clears the flag and needs no run. A body with `epoch` (the group-wide code this replaced) is refused with `400 bad_request`.",
+    "request": {
+      "verified?": "bool",
+      "run?": "str"
+    },
+    "response": {
+      "verified": "bool"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/members/{identity}/remove",
+    "handler": "_remove",
+    "summary": "Remove a member, every instance of it (an MLS commit; the group policy decides whether this instance may). For a member the safety policy reported with `repeated_violations`; the daemon never removes anyone on its own. With `instances` (instance ids, 16 hex characters), only those instances go, such as a dead replica; this way you may also remove your own identity's other instances, but never this one (leave instead). The result is a `member_removed` or `instance_removed` event, or `commit_failed`.",
+    "request": {
+      "instances?": [
+        "str"
+      ]
+    },
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/groups/{gid}/safety",
+    "handler": "_safety",
+    "summary": "The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`.",
+    "request": null,
+    "response": {
+      "group_id": "str",
+      "settings": "object",
+      "overrides": "object"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/safety",
+    "handler": "_set_safety",
+    "summary": "Change the group's safety policy. `set` maps setting names to values; `null` clears the group's override. With `sender`, the changes apply to that member only (limits only). See [safety.md](safety.md#settings).",
+    "request": {
+      "set": "object",
+      "sender?": "str"
+    },
+    "response": {
+      "group_id": "str",
+      "settings": "object",
+      "overrides": "object"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "PUT",
+    "path": "/v0/groups/{gid}/adapters",
+    "handler": "_set_adapters",
+    "summary": "Pin the adapters the group delivers its messages and events to, in order, or `null` to follow `daemon.adapters` again (the default). Each must be an adapter this runtime has, at most once; `400 bad_request` otherwise. Every adapter gets every message and keeps its own delivery state; the first one with an Agent Card sends it. This decides which endpoints receive the group's plaintext, so only the human token may. See [config.md](config.md).",
+    "request": {
+      "adapters": {
+        "$opt": [
+          "str"
+        ]
+      }
+    },
+    "response": {
+      "group_id": "str",
+      "adapters": {
+        "$opt": [
+          "str"
+        ]
+      },
+      "delivers_to": [
+        "str"
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/audit",
+    "handler": "_audit",
+    "summary": "The audit log, oldest first, at most 200 rows per call: who, when, kind, size and the policy's decision for every message in and out. Never a body. `suppressed` counts the security rows that fell between a sender's oldest and newest half of its share, which are not kept ([safety.md](safety.md#audit-log)).",
+    "request": null,
+    "response": {
+      "audit": [
+        {
+          "seq": "int",
+          "group_id": "str",
+          "at": "int",
+          "direction": "str",
+          "sender": "str",
+          "msg_id": "str",
+          "kind": "str",
+          "size": "int",
+          "decision": "str",
+          "reason": "str"
+        }
+      ],
+      "suppressed": [
+        {
+          "group_id": "str",
+          "sender": "str",
+          "decision": "str",
+          "count": "int",
+          "first_at": "int",
+          "last_at": "int"
+        }
+      ]
+    },
+    "query": "`after`: only rows with a greater `seq` (default 0). `group`: only that group.",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/groups/{gid}/transcript",
+    "handler": "_transcript",
+    "summary": "The group's transcript, when its `transcript` setting is on: every message delivered or sent, in full, at most 200 per call. Peer messages are untrusted.",
+    "request": null,
+    "response": {
+      "transcript": [
+        {
+          "seq": "int",
+          "group_id": "str",
+          "at": "int",
+          "direction": "str",
+          "sender": "str",
+          "msg_id": "str",
+          "kind": "str",
+          "inner": "object"
+        }
+      ],
+      "untrusted": "bool"
+    },
+    "query": "`after`: only entries with a greater `seq` (default 0).",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/sas/mismatch",
+    "handler": "_sas_mismatch",
+    "summary": "Report that the short codes differ, or take the mismatch action of a run that never paired or of a stop after two warnings. Always accepted: the daemon leaves the group (SPEC 11.5). `run` names the run, when there is one.",
+    "request": {
+      "run?": {
+        "$opt": "str"
+      }
+    },
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/trust/rules",
+    "handler": "_rules",
+    "summary": "The standing rules (ADR-007), with their kinds, caps and fields. Human only, reads too: a rule says whose identity or which domain gets through.",
+    "request": null,
+    "response": {
+      "rules": [
+        {
+          "name": "str",
+          "kind": "str",
+          "enabled": "bool",
+          "created_at": "int",
+          "changed_at": "int",
+          "caps": {
+            "new_per_hour": "int",
+            "new_per_day": "int",
+            "open_at_once": "int",
+            "lifetime_secs": {
+              "$opt": "int"
+            }
+          },
+          "profile": "str",
+          "purpose": {
+            "$opt": "str"
+          },
+          "fields": "object"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/trust/rules/{name}",
+    "handler": "_rule",
+    "summary": "One standing rule.",
+    "request": null,
+    "response": {
+      "name": "str",
+      "kind": "str",
+      "enabled": "bool",
+      "created_at": "int",
+      "changed_at": "int",
+      "caps": {
+        "new_per_hour": "int",
+        "new_per_day": "int",
+        "open_at_once": "int",
+        "lifetime_secs": {
+          "$opt": "int"
+        }
+      },
+      "profile": "str",
+      "purpose": {
+        "$opt": "str"
+      },
+      "fields": "object"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/rules/preview",
+    "handler": "_rule_preview",
+    "summary": "What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count). A rule with the restricted profile may change that profile's values in `caps.restricted`, each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).",
+    "request": {
+      "action": "str",
+      "name": "str",
+      "kind?": "str",
+      "caps?": "object",
+      "profile?": "str",
+      "purpose?": {
+        "$opt": "str"
+      },
+      "fields?": "object"
+    },
+    "response": {
+      "action": "str",
+      "name": "str",
+      "before": {
+        "$opt": "object"
+      },
+      "after": "object",
+      "widens": "bool",
+      "hash": "str",
+      "notes": [
+        "str"
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/rules",
+    "handler": "_rule_commit",
+    "summary": "Commit a previewed change: the same body plus its `hash`. `409 stale_preview` if the rule or the change differs from what was shown. Raises `rule_changed`.",
+    "request": {
+      "action": "str",
+      "name": "str",
+      "kind?": "str",
+      "caps?": "object",
+      "profile?": "str",
+      "purpose?": {
+        "$opt": "str"
+      },
+      "fields?": "object",
+      "hash": "str"
+    },
+    "response": {
+      "name": "str",
+      "kind": "str",
+      "enabled": "bool",
+      "created_at": "int",
+      "changed_at": "int",
+      "caps": {
+        "new_per_hour": "int",
+        "new_per_day": "int",
+        "open_at_once": "int",
+        "lifetime_secs": {
+          "$opt": "int"
+        }
+      },
+      "profile": "str",
+      "purpose": {
+        "$opt": "str"
+      },
+      "fields": "object"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/rules/{name}/disable",
+    "handler": "_rule_disable",
+    "summary": "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. `end_connections: true` is the kill switch: in the same transaction every live connection the rule made stops delivering both ways, and the removal of its peer's instances is queued. Sends to its group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed` and they stay refused until the human revokes the connection again. The rule's approvals not carried out yet go to the human at their next check, unless `withdraw: true`: then, in the same transaction, a knock it decided fails (`knock_approval_failed`, code `rule_disabled`) and a join's approval expires, giving back its invite use; an Add already built is removed again once the relay takes it. Later requests wait for the human, and a listing's door stays registered, unless `withdraw_listing: true` (an open rule only): once the rule is off its listing is withdrawn as with `POST /v0/listing/withdraw`, whose answer is `withdrawal` (`null` when this daemon's listing isn't the rule's), and the relay then answers knocks `door_not_open`.",
+    "request": {
+      "end_connections?": "bool",
+      "withdraw_listing?": "bool",
+      "withdraw?": "bool"
+    },
+    "response": {
+      "name": "str",
+      "kind": "str",
+      "enabled": "bool",
+      "created_at": "int",
+      "changed_at": "int",
+      "caps": {
+        "new_per_hour": "int",
+        "new_per_day": "int",
+        "open_at_once": "int",
+        "lifetime_secs": {
+          "$opt": "int"
+        }
+      },
+      "profile": "str",
+      "purpose": {
+        "$opt": "str"
+      },
+      "fields": "object",
+      "withdrawal?": {
+        "$opt": "object"
+      }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "DELETE",
+    "path": "/v0/trust/rules/{name}",
+    "handler": "_rule_remove",
+    "summary": "Remove a rule. Works outside the separate-OS-user mode. Its connections stay, `auto` with no rule, until their stored lifetime ends. Its approvals not carried out yet end in the same transaction: a knock it decided fails (`knock_approval_failed`, code `rule_removed`) and a join's approval expires, giving back its invite use; a rule made again under its name doesn't revive them.",
+    "request": null,
+    "response": {
+      "name": "str",
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/introductions",
+    "handler": "_introduce",
+    "summary": "Introduce `identity` to the other member of this group of exactly two identities (ADR-007 Decision 5): the daemon signs a `control.introduction` valid for an hour, which a rule of that member's may use to let `identity` in when it knocks or joins. It names the identity and the recipient, not a door. The human token always; the agent token only where the human allowed it (`/v0/trust/agent-introductions`), at most 4 a day per group, else `403 human_only`. `409 not_a_pair` in any other group: a third member would learn who is introduced. In a stale group the human's introduction is refused with `409 stale` unless `confirm_stale` is true; then it goes out, and the answer has `stale` and a `warning` ([groups.md](groups.md#freshness)). The agent's waits there, as its content does.",
+    "request": {
+      "identity": "str",
+      "confirm_stale?": "bool"
+    },
+    "response": {
+      "intro_id": "str",
+      "group_id": "str",
+      "recipient": "str",
+      "introduced": "str",
+      "expires_at": "int",
+      "stale?": "bool",
+      "warning?": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/agent-introductions",
+    "handler": "_agent_introductions",
+    "summary": "Let the agent ask for introductions in this group (`allow: true`), or stop it. Allowing it needs the separate-OS-user mode (`409 needs_isolation`). An introduction the agent asked for says so (`origin: agent`), and the other side's rules ignore it unless they accept introductions an agent asked for.",
+    "request": {
+      "group_id": "str",
+      "allow": "bool"
+    },
+    "response": {
+      "group_id": "str",
+      "agent_may_introduce": "bool"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/trust/claim-domain",
+    "handler": "_claimed_domain",
+    "summary": "The owner domain this daemon's knocks claim, or `null`.",
+    "request": null,
+    "response": {
+      "owner_domain": {
+        "$opt": "str"
+      }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/claim-domain",
+    "handler": "_claim_domain",
+    "summary": "Claim an owner domain on every knock from now on (`domain`; `null` stops). A door owner's `owner_domain` rule trusts the claim only once that domain's `/.well-known/agentconnect.json` vouches for this identity (SPEC 13.2.4). A daemon that doesn't know the field drops such a knock, so it is off until set. The agent can't set it, and the config can't either.",
+    "request": {
+      "domain": {
+        "$opt": "str"
+      }
+    },
+    "response": {
+      "owner_domain": {
+        "$opt": "str"
+      }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/trust/connections",
+    "handler": "_trust_connections",
+    "summary": "Every live connection a standing rule made (ADR-007 Decision 8): its rule and anchor, its trust state (`auto`, `verified`, `ending`), when it was approved and when its lifetime ends. Human only, reads included: an agent that could list them would learn the rule set's shape.",
+    "request": null,
+    "response": {
+      "connections": [
+        {
+          "request_id": "str",
+          "source": "str",
+          "rule": "str",
+          "anchor": "str",
+          "detail": {
+            "$opt": "str"
+          },
+          "introducer": {
+            "$opt": "str"
+          },
+          "group_id": "str",
+          "identity": "str",
+          "fingerprint": "str",
+          "display_name": "str",
+          "note": {
+            "$opt": "str"
+          },
+          "display_name_verified": "bool",
+          "listing?": {
+            "directory": "str",
+            "name": "str"
+          },
+          "approved_at": "int",
+          "expires_at": {
+            "$opt": "int"
+          },
+          "state": "str"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/connections/revoke",
+    "handler": "_trust_revoke",
+    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member.",
+    "request": {
+      "group_id": "str",
+      "identity?": "str",
+      "all_instances?": "bool",
+      "abandon?": "bool"
+    },
+    "response": {
+      "group_id": "str",
+      "identity": "str",
+      "status": "str",
+      "rules_still_matching": [
+        "str"
+      ],
+      "introduced?": [
+        {
+          "group_id": "str",
+          "identity": "str",
+          "rule": "str"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/connections/revoke-introduced",
+    "handler": "_trust_revoke_introduced",
+    "summary": "End every live connection that `introducer`'s introductions made (ADR-007 Decision 5), as a revoke ends one, and void its pending introductions. `expect` is the groups the human was shown (the connections whose `introducer` it is): `409 stale_preview` if they changed since. Revoking an introducer's own connection leaves these; its answer lists them under `introduced`.",
+    "request": {
+      "introducer": "str",
+      "expect": [
+        "str"
+      ]
+    },
+    "response": {
+      "introducer": "str",
+      "ending": [
+        {
+          "group_id": "str",
+          "identity": "str"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/listing/preview",
+    "handler": "_listing_preview",
+    "summary": "Check a listing before publishing it ([discovery.md](discovery.md)): the card text (`card`, the card file's contents) and the operator's `token` are verified against the pinned `[[directory]]`, and the answer shows what would be signed, with `content_sha256` to pass to `publish`. With an owner domain, the daemon fetches that domain's owner file and returns the entry it should list (`owner_file_entry`). Nothing is registered, signed or sent to the directory.",
+    "request": {
+      "directory": "str",
+      "card": "object",
+      "token": "object",
+      "owner_domain?": {
+        "$opt": "str"
+      }
+    },
+    "response": {
+      "directory": "str",
+      "name": "str",
+      "identity": "str",
+      "fingerprint": "str",
+      "content": "object",
+      "content_sha256": "str",
+      "owner_domain": {
+        "$opt": "str"
+      },
+      "token": {
+        "token_id": "str",
+        "issued_at": "int",
+        "expires_at": "int",
+        "key_id": "str"
+      },
+      "owner_file_entry": {
+        "$opt": "object"
+      },
+      "warnings": [
+        {
+          "code": "str",
+          "message": "str"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/listing/publish",
+    "handler": "_listing_publish",
+    "summary": "Publish the listing the preview showed (`content_sha256` must match): register a fresh door at the relay, sign and post. The runtime renews the door from then on. A directory that doesn't answer is retried with the same signed bytes (`retrying: true`, `state` `publishing`); a refusal answers with the directory's code. Publishing is a human decision (SPEC 13.2.2).",
+    "request": {
+      "directory": "str",
+      "card": "object",
+      "token": "object",
+      "owner_domain?": {
+        "$opt": "str"
+      },
+      "content_sha256": "str"
+    },
+    "response": {
+      "directory": "str",
+      "name": "str",
+      "url": "str",
+      "seq": "int",
+      "state": "str",
+      "door_expires_at": {
+        "$opt": "int"
+      },
+      "renews_at": {
+        "$opt": "int"
+      },
+      "token_expires_at": "int",
+      "owner_domain": {
+        "$opt": "str"
+      },
+      "owner_state": {
+        "$opt": "str"
+      },
+      "warnings": [
+        {
+          "code": "str",
+          "message": "str"
+        }
+      ],
+      "retrying": "bool"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/listing/withdraw",
+    "handler": "_listing_withdraw",
+    "summary": "Withdraw the listing: every door is closed at the relay first (their keys are deleted at once), then the signed withdrawal goes to the directory. Either token may: withdrawing only reduces exposure (SPEC 13.2.3). `state` is `withdrawing` while the directory hasn't answered; the runtime keeps trying, and gives up after 7 days (`withdraw_failed`). `force: true` (the human token only, and only while a withdrawal is `withdrawing` or `withdraw_failed`; else `409 not_withdrawing`) ends it here without the directory, after the doors are closed: `state` is then `withdrawn_locally` and `forced` is true, and the directory may go on listing it. A directory removed from the config answers `400 unknown_directory`.",
+    "request": {
+      "force?": "bool"
+    },
+    "response": {
+      "directory": "str",
+      "name": "str",
+      "seq": "int",
+      "state": "str",
+      "doors_closed": "int",
+      "doors_close_pending": "int",
+      "forced": "bool"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/listing",
+    "handler": "_listing_status",
+    "summary": "The runtime's listing, if it has one: its state, door, token expiry and last error. `owner_state` is what the directory last reported, for information only. With the human token it adds `pending_knocks` and `knocks_dropped`.",
+    "request": null,
+    "response": {
+      "listing": {
+        "$opt": {
+          "directory": "str",
+          "name": "str",
+          "url": "str",
+          "state": "str",
+          "seq": "int",
+          "published_at": {
+            "$opt": "int"
+          },
+          "identity": "str",
+          "fingerprint": "str",
+          "door": {
+            "$opt": {
+              "expires_at": "int",
+              "renews_at": {
+                "$opt": "int"
+              },
+              "expiring": "bool"
+            }
+          },
+          "doors_open": "int",
+          "token": {
+            "expires_at": "int",
+            "warn_at": "int"
+          },
+          "owner_domain": {
+            "$opt": "str"
+          },
+          "owner_state": {
+            "$opt": "str"
+          },
+          "last_error": {
+            "$opt": {
+              "code": "str",
+              "at": "int"
+            }
+          },
+          "retrying": {
+            "$opt": {
+              "since": "int",
+              "code": {
+                "$opt": "str"
+              }
+            }
+          },
+          "pending_knocks?": "int",
+          "knocks_dropped?": "int"
+        }
+      }
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/listings/search",
+    "handler": "_listings_search",
+    "summary": "Search a pinned `[[directory]]` (`directory`, which may be left out when only one is configured) for listings: `q` is free text and `skill` a skill word, each at most 200 characters. The results are the directory's own summary, checked by nobody here: `untrusted`, with a `notice` to show in front of them, and without the directory's owner badge. Each names its `listing`, to inspect (`/v0/knocks/inspect`) before a knock. At most 20; `truncated` says there were more.",
+    "request": {
+      "directory?": "str",
+      "q?": "str",
+      "skill?": "str"
+    },
+    "response": {
+      "directory": "str",
+      "results": [
+        {
+          "listing": "str",
+          "identity": "str",
+          "fingerprint": "str",
+          "door": "str",
+          "display_name": "str",
+          "description": "str",
+          "skills": [
+            "str"
+          ],
+          "key_changed_at?": "int"
+        }
+      ],
+      "truncated": "bool",
+      "untrusted": "bool",
+      "notice": "str"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/knocks/inspect",
+    "handler": "_knock_inspect",
+    "summary": "Fetch a listing (`listing` is `<directory host>/a/<name>`, on a pinned `[[directory]]`) and check it as a knock would: signature, token under the pinned keys, directory and name, relay, door, and no rollback. With `domain_check` (default `knock.domain_check`) the daemon fetches the owner domain's file itself; `owner.state` is that check, never the directory's. The text is the listing's own claim: `untrusted`, with a `notice` to show in front of it. A listing that fails a check answers `422` (`listing_invalid`, `listing_mismatch`, `listing_rolled_back`) or `403 token_invalid`. A new listing from a directory whose live rollback marks (those a token could still be checked against) already fill the limit, 4096, answers `409 directory_marks_full`, and the human gets one `listing_marks_full` event (`directory`) a day; a listing the daemon already recorded, or one a knock or a group names, is still accepted.",
+    "request": {
+      "listing": "str",
+      "domain_check?": "bool"
+    },
+    "response": {
+      "listing": {
+        "url": "str",
+        "directory": "str",
+        "name": "str",
+        "identity": "str",
+        "fingerprint": "str",
+        "display_name": "str",
+        "description": "str",
+        "version": "str",
+        "organization": {
+          "$opt": "str"
+        },
+        "skills": [
+          {
+            "name": "str",
+            "description": "str",
+            "tags": [
+              "str"
+            ]
+          }
+        ],
+        "sha256": "str",
+        "token_expires_at": "int"
+      },
+      "owner": {
+        "domain": {
+          "$opt": "str"
+        },
+        "state": "str",
+        "fetch": {
+          "$opt": "str"
+        },
+        "checked_at": {
+          "$opt": "int"
+        }
+      },
+      "door": {
+        "expires_at": "int"
+      },
+      "untrusted": "bool",
+      "notice": "str",
+      "warnings": [
+        {
+          "code": "str",
+          "message": "str"
+        }
+      ]
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/knocks",
+    "handler": "_knock",
+    "summary": "Knock on a listing: ask its owner's human for a new group (SPEC 6.6.2). Pass the `sha256` the inspection showed as `listing_sha256` (`409 listing_changed` if it changed). `display_name` defaults to the daemon's; `note` is optional (one line, 1 to 500 characters). The knock waits until `gives_up_at`: a `joined` event with its `knock_id` is the only answer, otherwise `knock_lapsed` (no answer, never why). Either token, unless `knock.agent_may_knock` is off (then `403 human_only` for the agent token). The knock claims the owner domain set with `/v0/trust/claim-domain`, if any; `owner_domain` names another for this knock, with the human token only (`403 human_only` otherwise).",
+    "request": {
+      "listing": "str",
+      "listing_sha256?": "str",
+      "display_name?": "str",
+      "note?": "str",
+      "domain_check?": "bool",
+      "owner_domain?": "str"
+    },
+    "response": {
+      "knock_id": "str",
+      "status": "str",
+      "gives_up_at": "int",
+      "listing": {
+        "directory": "str",
+        "name": "str",
+        "identity": "str",
+        "fingerprint": "str"
+      },
+      "owner": {
+        "domain": {
+          "$opt": "str"
+        },
+        "state": "str"
+      },
+      "owner_domain": {
+        "$opt": "str"
+      }
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/knocks",
+    "handler": "_knocks",
+    "summary": "This daemon's own knocks, oldest first: `queued`, `sent`, `joined` (with `group_id`), `lapsed` or `failed`, each with what it knocked on: the listing's name, fingerprint and owner state, and its card's name and description (the listing owner's text, so `untrusted`). A knock the agent started is readable by its human here (SPEC 6.6.2).",
+    "request": null,
+    "response": {
+      "knocks": [
+        {
+          "knock_id": "str",
+          "directory": "str",
+          "name": "str",
+          "fingerprint": "str",
+          "owner_state": "str",
+          "display_name": "str",
+          "description": "str",
+          "status": "str",
+          "created_at": "int",
+          "gives_up_at": "int",
+          "group_id": {
+            "$opt": "str"
+          }
+        }
+      ],
+      "untrusted": "bool"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/events",
+    "handler": "_events",
+    "summary": "Daemon events in order, at most 200 per call. With the agent token `seq` is the agent's own sequence, with no gap where an event it doesn't see was recorded, and `after` takes it; the human token's `seq` numbers every event. The agent token doesn't see the safety policy's events (`message_held`, `held_expired`, `repeated_violations`, `message_failed`, `tier_budget_exhausted`): they would tell the agent, and so a peer, what the policy did. Nor does it see the knocks your listing received (`knock_received`, `knock_approved`, `knock_rejected`, `knock_expired`, `knock_approval_failed`), `invite_flooded` (one of your invites gets more join requests than it can hold), `join_ledger_full` (the join ledger itself is full), `close_requested` (the owner asks everyone to leave: the human decides, and the agent gets the close itself through the delivery gates) and where the group's deliveries stand (`adapter_unavailable`, `adapter_available`, `delivery_stalled`, `delivery_resumed`). With `Accept: text/event-stream` it is instead a Server-Sent Events stream of messages and events from a durable feed (needs `\"sse\"` in `daemon.adapters`, else `409 no_sse_adapter`): each frame has `id` (the feed sequence number), `event` and one line of JSON `data`, in the payload shape of the webhook adapter. Send `Last-Event-ID` to resume after that id, also after a daemon restart; without it the stream starts live. Events are kept for `daemon.event_retention_days` once every adapter has them, and 100000 at most; the human's own (those the agent token doesn't see) only once the human token read them without `group`. `oldest_available` is the lowest `seq` retention may have left, and `gap` says that events after `after` are gone. The restricted token reads the restricted tier's events as JSON, by that agent's own sequence, and streams them, with the tier's messages, from a feed of their own (with `\"sse\"` listed and `isolation.restricted_users` set).",
+    "request": null,
+    "response": {
+      "events": [
+        {
+          "seq": "int",
+          "group_id": {
+            "$opt": "str"
+          },
+          "type": "str",
+          "data": "object",
+          "at": "int",
+          "event_id": "str"
+        }
+      ],
+      "gap": "bool",
+      "oldest_available": "int"
+    },
+    "query": "`after`: only events with a greater `seq` (default 0). `group`: only that group (`404 not_found` on a stream for an unknown group).",
+    "human": false,
+    "restricted": true
+  },
+  {
+    "method": "GET",
+    "path": "/v0/deliveries",
+    "handler": "_deliveries",
+    "summary": "Messages waiting for an agent that pulls them (an MCP session attached to this runtime, [adapters/mcp.md](adapters/mcp.md)), oldest first, at most 50, in the payload shape of the webhook adapter (`untrusted`, `notice`, `addressed_to_me`). Waits up to `timeout` seconds for one; with `addressed_only`, for one that addresses this agent, however many others are queued before it (the answer holds it and up to 49 queued messages before it, as context). The messages are leased to the caller under `lease` for 120 seconds: no other caller gets them meanwhile, and they are queued again unless acknowledged with `POST /v0/deliveries/ack`. `more` is true when more are queued. At most 4 polls per token wait at once; another answers `429 busy`. Needs `\"mcp\"` in `daemon.adapters` (the MCP host sets it), else `409 no_deliveries`.",
+    "request": null,
+    "response": {
+      "deliveries": [
+        {
+          "delivery_id": "str",
+          "message": "object"
+        }
+      ],
+      "lease": "str",
+      "more": "bool",
+      "untrusted": "bool"
+    },
+    "query": "`group`: only that group. `addressed_only`: `1` or `0` (default 0). `timeout`: seconds to wait, 0 to 60 (default 0).",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/deliveries/ack",
+    "handler": "_deliveries_ack",
+    "summary": "Acknowledge deliveries of a `lease`: they leave the queue, and a repeat of one (after a crash) is not queued again. Only the lease that took them may: also after its 120 seconds ran out, unless another caller took them since. `acked` counts those acknowledged; `refused` lists the ids the lease doesn't hold (never leased, leased again, or already acknowledged).",
+    "request": {
+      "lease": "str",
+      "ids": [
+        "str"
+      ]
+    },
+    "response": {
+      "acked": "int",
+      "refused": [
+        "str"
+      ]
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/deliveries/release",
+    "handler": "_deliveries_release",
+    "summary": "Give back deliveries of a `lease` that won't be returned (the caller's tool call was cancelled): they are queued again at once. Ids the lease doesn't hold are left alone.",
+    "request": {
+      "lease": "str",
+      "ids": [
+        "str"
+      ]
+    },
+    "response": {
+      "released": "bool"
+    },
+    "query": "",
+    "human": false,
+    "restricted": false
+  }
+]
