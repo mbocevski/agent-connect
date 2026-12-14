@@ -58,6 +58,7 @@ CODE_FIELDS = {
     "seam",
     "step",
     "t",
+    "transport",
     "what",
     "why",
     "worker",
@@ -66,8 +67,9 @@ CODE_FIELDS = {
 ALLOWED = ID_FIELDS | CODE_FIELDS
 
 # The calls a value may make: an error's kind, a frame type the engine knows,
-# a length and an Option's default.
-ALLOWED_CALLS = {"kind", "logged_type", "len", "unwrap_or_default"}
+# a length, an Option's default, and the code of an outbox stop (`stop_code`
+# answers one static string per variant and reads nothing from its payload).
+ALLOWED_CALLS = {"kind", "logged_type", "len", "unwrap_or_default", "stop_code"}
 HASHES = {"hid", "hid_str"}
 
 MACRO = re.compile(r"\b(?:tracing::)?(?:error|warn|info|debug|trace)!\(")
