@@ -1898,6 +1898,15 @@ def _owner_cases(world: _OwnerWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 -
     return cases
 
 
+def _named(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``steps``, once each has a name of its own: a map row cites one by it."""
+    names = [step["name"] for step in steps]
+    if len(set(names)) != len(names):
+        twice = sorted({n for n in names if names.count(n) > 1})
+        raise ValueError(f"step names used twice: {twice}")
+    return steps
+
+
 def knock_owner_vectors() -> dict[str, Any]:
     """The owner's half of ``KnockService`` on a copy of the data-directory
     fixture, for ``testdata/runtime-knock-owner.json``."""
@@ -1919,7 +1928,7 @@ def knock_owner_vectors() -> dict[str, Any]:
             steps = [_owner_step(world, step) for step in _owner_cases(world)]
         finally:
             store.close()
-    return {"setup": setup, "steps": steps}
+    return {"setup": setup, "steps": _named(steps)}
 
 
 # -- the owner: approving a knock, and an approval that fails ------------------
@@ -2483,7 +2492,7 @@ def knock_approve_vectors() -> dict[str, Any]:
             steps = [_approve_step(world, step) for step in _approve_cases(world)]
         finally:
             store.close()
-    return {"setup": setup, "steps": steps}
+    return {"setup": setup, "steps": _named(steps)}
 
 
 # -- the owner: an approved knock's Add, and its Welcome ------------------------
