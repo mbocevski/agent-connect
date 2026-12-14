@@ -6227,7 +6227,18 @@ class Engine:
         intent = payload["intent"]
         try:
             out = self._build(unb64(group.group_id), intent)
-        except (ac.AgentConnectError, DaemonError) as e:
+        except (ac.CoreError, ac.AgentConnectError, DaemonError) as e:
+            if isinstance(e, ac.CoreError) or getattr(e, "kind", None) == "transient":
+                # A panic in the core, or a failure the core itself classifies
+                # as one that may pass (storage, keys, randomness, an internal
+                # failure): it says nothing about the change, so the row runs
+                # again on its backoff with the intent kept. It counts toward
+                # the row's tries as a "not now" does, so one that recurs
+                # fails the row once they run out rather than holding the
+                # group's later commits for ever. A refusal is never this
+                # kind, so it is never retried.
+                self._refused_for_now(row.seq, group.group_id, "transient")
+                LOG.warning("commit_build_retries_exhausted", intent=intent["type"])
             # Nothing left to do: the leaves were committed, or the policy
             # already says what the change asked for.
             benign = getattr(e, "kind", None) == "nothing_to_commit" or (

@@ -44,6 +44,9 @@ use crate::store::outbox::OutboxRow;
 /// coming, mark a group out of sync (SPEC §8.3).
 pub const NO_WINNER_LIMIT: u32 = 3;
 
+/// The "not now" a build that may pass counts toward the row's tries as.
+const TRANSIENT_BUILD: &str = "transient";
+
 /// The fail code of a row nobody needs to hear about.
 pub const BENIGN: &str = "benign";
 
@@ -116,10 +119,19 @@ pub enum NotBuilt {
     Refused,
     /// Anything else.
     Other,
-    /// Not now: what the builder reads failed in a way that may pass (a
-    /// store error). The row is postponed with this [`Stop`] and the intent
-    /// is kept, as the Python's `StorageError` out of `_build_commit`
-    /// reaches the outbox loop; never a refusal.
+    /// A failure the core itself says may pass (its `transient` kind:
+    /// storage, keys, randomness, an internal failure), or a panic in it.
+    /// It says nothing about the change, so the row runs again with the
+    /// intent kept, but it counts toward the row's tries as the relay's
+    /// "not now" does ([`CommitHost::refused`]): once they run out the row
+    /// fails, not built, so one that recurs can't hold the group's later
+    /// commits for ever (`_build_commit`). Never a refusal.
+    Transient,
+    /// Not now, uncounted: what the builder reads failed in the runtime's
+    /// own way that may pass (a store error, a node that stopped). The row
+    /// is postponed with this [`Stop`] and the intent is kept. The Python
+    /// runtime's outbox fails a row on such a store error instead; the Rust
+    /// answer is the one kept.
     Retry(Stop),
 }
 
@@ -697,6 +709,15 @@ fn build_commit<H: CommitHost + ?Sized>(
             let code = match why {
                 // Not now: postponed, nothing failed.
                 NotBuilt::Retry(stop) => return Err(stop),
+                // Not now, counted: postponed until the row's tries run out.
+                NotBuilt::Transient => match host.refused(row.seq, TRANSIENT_BUILD) {
+                    // A build's "not now" never pauses the whole outbox.
+                    Refused::Pause | Refused::Postpone => return Err(Stop::Transient),
+                    Refused::Fail => {
+                        tracing::warn!(intent = %py_str(intent.get("type")), "commit_build_retries_exhausted");
+                        "not_built"
+                    }
+                },
                 NotBuilt::Benign => BENIGN,
                 NotBuilt::Refused => "not_permitted",
                 NotBuilt::Other => "not_built",

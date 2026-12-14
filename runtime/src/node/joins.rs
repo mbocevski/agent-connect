@@ -546,6 +546,26 @@ mod tests {
             "{corrupt:?}"
         );
         assert_eq!(corrupt.not_built(), Some(NotBuilt::Other));
+        // The core's refusals, by its own kind: only one it says may pass
+        // runs the row again; a refusal never does.
+        for (error, want) in [
+            (agentconnect_core::Error::NothingToCommit, NotBuilt::Benign),
+            (
+                agentconnect_core::Error::Unauthorized("x"),
+                NotBuilt::Refused,
+            ),
+            (
+                agentconnect_core::Error::NotPermitted("x"),
+                NotBuilt::Refused,
+            ),
+            (agentconnect_core::Error::UnknownMember, NotBuilt::Other),
+            (
+                agentconnect_core::Error::Storage("disk".into()),
+                NotBuilt::Transient,
+            ),
+        ] {
+            assert_eq!(AddError::Core(error).not_built(), Some(want));
+        }
 
         let row = |invite_id: &str, expires_at: i64| InviteRow {
             invite_id: invite_id.into(),
