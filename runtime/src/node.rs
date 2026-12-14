@@ -91,13 +91,6 @@ mod knocks;
 mod listing;
 mod notify;
 mod outbox;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the outbox's app, commit and frame hosts call them"
-    )
-)]
 mod refusals;
 mod route;
 mod safety;
