@@ -26,7 +26,7 @@ use crate::rules::revoke::{QueuedRemoval, RevokeHost};
 use crate::store::introductions::{self as intro_store, Void};
 use crate::store::policy::{self, AuditRow};
 use crate::store::trust::AutoConnection;
-use crate::store::{invites, knocks, kv, members, outbox};
+use crate::store::{invites, knocks, members, outbox};
 use crate::trust::Introduced;
 
 /// The knock service's (`Knocks.add_failed`): ending a knock's approval
@@ -35,8 +35,6 @@ pub(super) const KNOCKS: &str = "knocks: porter";
 /// The delivery path's (`Engine._drop_if_ending` and the adapters' kept
 /// deliveries).
 pub(super) const DELIVERIES: &str = "deliveries: porter2";
-/// The send path's (`Engine._queue_card`).
-pub(in crate::node) const CARD: &str = "agent card: porter2";
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
@@ -182,17 +180,31 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
         Err(self.hit(DELIVERIES))
     }
 
-    /// A seam ([`CARD`]) when the group has a card held back
-    /// (`card_held/{group}`) and no connection in it is ending: the Python
-    /// sends it then.
+    /// A card held back while a connection in the group ended
+    /// (`card_held/{group}`) goes to the whole group once none is ending
+    /// (`card_after_hold`), queued in this transaction. Queueing it raises
+    /// nothing a node transaction tells after its commit; if it did, it
+    /// fails rather than lose that.
     fn card_after_hold(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-        if !crate::store::trust::ending(tx, group_id)?.is_empty() {
-            return Ok(());
+        let t = self.t.over(tx);
+        t.card_after_hold(group_id).map_err(|f| {
+            if f.kind == crate::inbound::Kind::Fails {
+                StorageError::Corrupt(f.reason)
+            } else {
+                StorageError::Backend(f.reason)
+            }
+        })?;
+        if t.outbox_woken() {
+            // The card's row goes out once the route's transaction commits.
+            self.t.wake_outbox();
         }
-        if kv::get(tx, &format!("card_held/{group_id}"))?.is_none() {
-            return Ok(());
+        if t.raised_nothing() {
+            Ok(())
+        } else {
+            Err(StorageError::Corrupt(
+                "a held card raised what only a node transaction tells".into(),
+            ))
         }
-        Err(self.hit(CARD))
     }
 
     fn audit(&self, tx: &mut dyn Tx, entry: &Audit) -> Result<(), StorageError> {
@@ -882,7 +894,7 @@ mod tests {
             assert!(host.add_failed(&mut **tx, "r", "why").is_err());
             assert_eq!(host.seam(), Some(KNOCKS));
             // A later seam doesn't replace the first.
-            let _ = host.hit(CARD);
+            let _ = host.hit(DELIVERIES);
             assert_eq!(host.seam(), Some(KNOCKS));
         });
     }
@@ -956,7 +968,7 @@ mod tests {
         let before = node.tx(|tx| Ok(count(&*tx, "SELECT 1 FROM kv"))).unwrap();
         let e = node
             .route(|t| {
-                let wrote = kv::set(&mut **t.lend(), "swallowed", "1");
+                let wrote = crate::store::kv::set(&mut **t.lend(), "swallowed", "1");
                 (wrote.map_err(super::super::Stop::Storage), Some(KNOCKS))
             })
             .unwrap_err();

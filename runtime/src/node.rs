@@ -60,10 +60,7 @@ use crate::tokens::{TokenError, Tokens};
 mod adapters;
 pub mod api;
 mod apply;
-#[allow(
-    dead_code,
-    reason = "the knocker's join and a rule connection's end call the other senders, next"
-)]
+#[allow(dead_code, reason = "the knocker's join calls send_capabilities, next")]
 mod capabilities;
 mod decide;
 mod event;

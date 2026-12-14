@@ -349,3 +349,38 @@ async fn a_failed_commit_keeps_neither_the_card_nor_its_hold() {
         .unwrap();
     assert_eq!(held, None, "no hold");
 }
+
+/// A card a connection's hold kept back goes from the routes' host
+/// (`ConnectionsHost::card_after_hold`) over the transaction it was lent:
+/// queued to the whole group in that transaction, its mark cleared, and the
+/// outbox woken once the route's transaction commits.
+#[tokio::test(flavor = "current_thread")]
+async fn the_routes_host_sends_a_held_card_in_the_lent_transaction() {
+    use crate::rules::connections::ConnectionsHost as _;
+
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    node.tx(|tx| crate::store::kv::set(tx, &crate::capabilities::held_key(&group), "1"))
+        .unwrap();
+    let (before, wakes) = (queued(&node).len(), node.outbox_wakes());
+    node.transact(None, |t| {
+        let host = crate::node::api::hosts::ApiHost::new(t);
+        let mut tx = t.lend();
+        host.card_after_hold(&mut **tx, &group).unwrap();
+        assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+        Ok(())
+    })
+    .unwrap();
+    let rows = queued(&node)[before..].to_vec();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["inner"]["kind"], "a2a.agent_card");
+    assert_eq!(rows[0].1["inner"]["to"], serde_json::json!(["*"]));
+    assert!(node.outbox_wakes() > wakes, "woken once it committed");
+    let held = node
+        .tx(|tx| crate::store::kv::get(tx, &crate::capabilities::held_key(&group)))
+        .unwrap();
+    assert_eq!(held, None);
+}

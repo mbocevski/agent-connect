@@ -110,6 +110,40 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.outbox.set(true);
     }
 
+    /// A transaction under way that a host was lent (`tx`), on the node's
+    /// own databases, for one of the node's services that runs only over a
+    /// transaction (the routes' host's held card). What it raises isn't
+    /// told after a commit, as this transaction never sees one: the caller
+    /// checks [`InTx::raised_nothing`].
+    /// The outbox wake it asks for is the caller's to carry over
+    /// ([`InTx::outbox_woken`]).
+    pub(super) fn over<'b>(&self, tx: &'b mut dyn Tx) -> InTx<'b, T, M>
+    where
+        'a: 'b,
+    {
+        InTx {
+            node: self.node,
+            databases: self.databases,
+            tx: RefCell::new(tx),
+            now: self.now,
+            batch: RefCell::new(Vec::new()),
+            wake: Cell::new(false),
+            outbox: Cell::new(false),
+            sas_mark: RefCell::new(None),
+            forget: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Whether it asked to wake the outbox once it commits.
+    pub(super) fn outbox_woken(&self) -> bool {
+        self.outbox.get()
+    }
+
+    /// Whether it raised no event, woke no delivery and forgot no group.
+    pub(super) fn raised_nothing(&self) -> bool {
+        self.batch.borrow().is_empty() && !self.wake.get() && self.forget.borrow().is_empty()
+    }
+
     /// Lend the transaction to a host whose service asks for it whole
     /// (`fn tx(&mut self) -> &mut dyn Tx`). While it is lent, raise events
     /// through it with [`InTx::emit_with`]: [`InTx::emit`] and
