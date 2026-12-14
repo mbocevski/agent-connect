@@ -5,19 +5,21 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agentconnect_relay::{Limits, Quotas, Relay, Server, ServerLimits, SqliteStore};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, DataDirLock, MLS_DB};
 use agentconnect_runtime::identity::Seeded;
+use agentconnect_runtime::log::{Collector, Record};
 use agentconnect_runtime::node::{Node, NodeError, Options};
 use agentconnect_runtime::platform::{
     Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, TokioSpawn, TokioTimer,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tracing::Level;
 
 const DB_KEY_LABEL: &[u8] = b"agentconnect/test/data-dir-db-key";
 const HOST: &str = "relay.test";
@@ -73,9 +75,17 @@ fn clock() -> Arc<FakeClock> {
 
 type Native = Node<NativeTransport, TokioTimer>;
 
-#[path = "common/records.rs"]
-mod logged;
-use logged::records;
+/// What the suite logged. One collector for the process: a thread's own
+/// (`set_default`) can miss an event whose callsite another test's thread
+/// registered first.
+fn records() -> &'static Mutex<Vec<Record>> {
+    static RECORDS: OnceLock<Mutex<Vec<Record>>> = OnceLock::new();
+    RECORDS.get_or_init(|| {
+        let collector = Collector::new(Level::INFO, |r| records().lock().unwrap().push(r));
+        tracing::subscriber::set_global_default(collector).unwrap();
+        Mutex::new(Vec::new())
+    })
+}
 
 fn open(
     cfg: &Config,
