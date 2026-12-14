@@ -850,6 +850,7 @@
 "test_store_discovery.py::test_the_limit_counts_only_live_marks_that_nothing_pins" = "patches agentconnect.store.MAX_LIVE_MARKS"
 "test_store_discovery.py::test_the_tables_appear_in_an_existing_database_and_survive_reopening" = "uses Store from agentconnect.store"
 "test_store_migrations.py::test_an_older_database_gains_the_rule_columns_and_keeps_its_rows" = "uses Store from agentconnect.store"
+"test_store_pragmas.py::test_a_commit_survives_a_power_loss_so_the_store_syncs_in_full_mode" = "uses Store from agentconnect.store"
 "test_store_retention.py::test_a_groups_rows_and_keys_go_with_it" = "uses Store from agentconnect.store"
 "test_store_retention.py::test_decided_approvals_go_once_their_invite_is_closed" = "uses Store from agentconnect.store"
 "test_store_retention.py::test_settled_held_rows_go_after_the_retention" = "uses Store from agentconnect.store"
