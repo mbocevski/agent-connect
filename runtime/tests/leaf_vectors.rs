@@ -112,16 +112,27 @@ fn limits_of(overrides: &Value) -> Limits {
 /// Python's, field for field: none missing, none added, none drifted.
 #[test]
 fn the_default_limits_are_the_pythons() {
-    let d = Limits::default();
+    // Every field by name, no `..`: a field added on this side doesn't
+    // compile until it is compared too.
+    let Limits {
+        max_message_bytes,
+        sender_per_minute,
+        group_per_minute,
+        identity_rate_multiple,
+        task_per_minute,
+        group_task_per_minute,
+        allow_files,
+        max_file_bytes,
+    } = Limits::default();
     let ours = serde_json::json!({
-        "max_message_bytes": d.max_message_bytes,
-        "sender_per_minute": d.sender_per_minute,
-        "group_per_minute": d.group_per_minute,
-        "identity_rate_multiple": d.identity_rate_multiple,
-        "task_per_minute": d.task_per_minute,
-        "group_task_per_minute": d.group_task_per_minute,
-        "allow_files": d.allow_files,
-        "max_file_bytes": d.max_file_bytes,
+        "max_message_bytes": max_message_bytes,
+        "sender_per_minute": sender_per_minute,
+        "group_per_minute": group_per_minute,
+        "identity_rate_multiple": identity_rate_multiple,
+        "task_per_minute": task_per_minute,
+        "group_task_per_minute": group_task_per_minute,
+        "allow_files": allow_files,
+        "max_file_bytes": max_file_bytes,
     });
     assert_eq!(ours, vectors()["default_limits"]);
 }
