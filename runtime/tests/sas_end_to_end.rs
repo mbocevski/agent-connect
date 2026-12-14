@@ -20,10 +20,12 @@ use agentconnect_core::rng::Rng;
 use agentconnect_core::sas::{self as core_sas, SasNonce};
 use agentconnect_core::{Identity, Invite, InviteMeta, MemoryStore};
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
-use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, Tx};
+use agentconnect_runtime::platform::{
+    KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError, Tx,
+};
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::label;
-use agentconnect_runtime::sas::run::{self, Code, Error, Host, Runs};
+use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
 use agentconnect_runtime::store::{MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Map, Value, json};
@@ -107,6 +109,10 @@ struct Side {
     queued: Vec<Queued>,
     told: Vec<(String, Value)>,
     ids: Rng,
+    /// The next call of this core operation fails with this error, once.
+    fail: Option<(&'static str, Error)>,
+    /// What a received message's step failed with.
+    errors: Vec<Error>,
 }
 
 impl Side {
@@ -118,6 +124,8 @@ impl Side {
             queued: Vec::new(),
             told: Vec::new(),
             ids: Rng::for_test(&format!("sas-e2e/{name}/ids")),
+            fail: None,
+            errors: Vec::new(),
         }
     }
 
@@ -142,6 +150,17 @@ struct RealHost<'a> {
 }
 
 impl RealHost<'_> {
+    /// The failure set for `op`, taken: it fails once.
+    fn fault(&mut self, op: &str) -> Result<(), Error> {
+        match self.side.fail.take() {
+            Some((at, e)) if at == op => Err(e),
+            other => {
+                self.side.fail = other;
+                Ok(())
+            }
+        }
+    }
+
     fn ours(&self, group_id: &str) -> Result<(), Error> {
         if group_id == self.side.group_id() {
             Ok(())
@@ -210,6 +229,7 @@ impl Host for RealHost<'_> {
     }
 
     fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
+        self.fault("has_pending_commit")?;
         self.ours(group_id)?;
         Ok(self.side.group.has_pending_commit())
     }
@@ -220,6 +240,7 @@ impl Host for RealHost<'_> {
     }
 
     fn sas_nonce(&mut self) -> Result<SasNonce, Error> {
+        self.fault("sas_nonce")?;
         SasNonce::generate(self.side.client.rng()).map_err(|e| core(&e))
     }
 
@@ -229,6 +250,7 @@ impl Host for RealHost<'_> {
         peer: &str,
         nonce: &SasNonce,
     ) -> Result<[u8; 32], Error> {
+        self.fault("sas_commitment")?;
         self.ours(group_id)?;
         Ok(self
             .side
@@ -245,6 +267,7 @@ impl Host for RealHost<'_> {
         peer_instance: u64,
         peer_nonce: &[u8; 32],
     ) -> Result<Code, Error> {
+        self.fault("sas_code")?;
         self.ours(group_id)?;
         let sas = self
             .side
@@ -273,6 +296,7 @@ impl Host for RealHost<'_> {
         peer: &str,
         nonce: &[u8; 32],
     ) -> Result<[u8; 32], Error> {
+        self.fault("expected_commitment")?;
         let gid = b64_decode(group_id, "group").map_err(|e| core(&e))?;
         Ok(core_sas::commitment(
             &gid,
@@ -411,7 +435,9 @@ fn deliver(
         let mut runs = std::mem::take(&mut to.runs);
         act(store, to, |h| {
             let group_id = h.side.group_id();
-            run::on_message(
+            // A step that fails is kept for the test, as the node would
+            // keep the message for another try.
+            if let Err(e) = run::on_message(
                 h,
                 &mut runs,
                 &group_id,
@@ -419,8 +445,9 @@ fn deliver(
                 &from_instance,
                 epoch,
                 &inner,
-            )
-            .unwrap();
+            ) {
+                h.side.errors.push(e);
+            }
         });
         to.runs = runs;
     }
@@ -507,6 +534,7 @@ fn exchange(a_to_b: Tamper, b_to_a: Tamper) -> (Value, Value, Side, Side) {
             break;
         }
     }
+    assert!(a.errors.is_empty() && b.errors.is_empty(), "no step failed");
     let (va, vb) = (
         view(store_a, &human, &mut a, &run_a),
         view(store_b, &human, &mut b, &run_b),
@@ -646,4 +674,193 @@ fn a_forked_view_never_pairs_and_its_code_would_differ() {
         )
         .unwrap();
     assert_ne!(at_a.decimal(), at_b.decimal());
+}
+
+fn disk() -> Error {
+    Error::Storage(StorageError::Backend("disk".into()))
+}
+
+/// `to` handles one message from `from`, sealed in `from`'s epoch.
+fn receive(
+    store: &Store<SqlCipherStorage>,
+    from: &Side,
+    to: &mut Side,
+    inner: &Map<String, Value>,
+) {
+    let (sender, instance, epoch) = (from.identity(), from.instance(), from.group.epoch());
+    let mut runs = std::mem::take(&mut to.runs);
+    act(store, to, |h| {
+        let group_id = h.side.group_id();
+        if let Err(e) = run::on_message(h, &mut runs, &group_id, &sender, &instance, epoch, inner) {
+            h.side.errors.push(e);
+        }
+    });
+    to.runs = runs;
+}
+
+/// The core refusing on the way to this instance's commitment (another
+/// epoch, a member gone) ends the run as failed: the human starts again.
+#[test]
+fn a_core_refusal_before_the_commitment_ends_the_run_failed() {
+    for op in ["has_pending_commit", "sas_nonce", "sas_commitment"] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        a.fail = Some((op, Error::Core("refused".into())));
+        let run_id = start(&store, &human, &mut a, &b.identity());
+        let got = view(&store, &human, &mut a, &run_id);
+        assert_eq!(
+            (&got["state"], &got["reason"]),
+            (&json!("aborted"), &json!("failed")),
+            "{op}: {got}"
+        );
+        assert!(a.queued.is_empty(), "{op}: nothing sent");
+    }
+}
+
+/// The store failing on the way to the commitment stops the step with the
+/// store's error, for the node to retry: the ceremony isn't ended for it.
+#[test]
+fn a_store_failure_before_the_commitment_is_the_steps_to_retry() {
+    for op in ["has_pending_commit", "sas_nonce", "sas_commitment"] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        a.fail = Some((op, disk()));
+        let peer = b.identity();
+        let mut runs = std::mem::take(&mut a.runs);
+        let got = act(&store, &mut a, |h| {
+            let group_id = h.side.group_id();
+            run::start(&human, h, &mut runs, &group_id, &peer, None, false)
+        });
+        assert!(
+            matches!(got, Err(RunError::Failed(Error::Storage(_)))),
+            "{op}: {got:?}"
+        );
+    }
+}
+
+/// The store failing while this side checks the peer's reveal or derives
+/// the code fails that message's step, for another try: the run isn't
+/// ended as if the epoch had changed or the reveal were bad.
+#[test]
+fn a_store_failure_checking_the_reveal_or_deriving_the_code_is_retried() {
+    for op in ["expected_commitment", "sas_code"] {
+        let (mut a, mut b, _clock) = pair_of_sides();
+        let (sa, sb) = (open(), open());
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (b_id, a_id) = (b.identity(), a.identity());
+        let run_a = start(&sa.1, &human, &mut a, &b_id);
+        start(&sb.1, &human, &mut b, &a_id);
+        a.fail = Some((op, disk()));
+        for _ in 0..6 {
+            let moved = deliver(&sa.1, &mut a, &mut b, Tamper::None)
+                + deliver(&sb.1, &mut b, &mut a, Tamper::None);
+            if moved == 0 {
+                break;
+            }
+        }
+        assert!(
+            matches!(a.errors.as_slice(), [Error::Storage(_)]),
+            "{op}: {:?}",
+            a.errors
+        );
+        assert!(a.fail.is_none(), "{op}: the failure was met");
+        let got = view(&sa.1, &human, &mut a, &run_a);
+        assert_ne!(got["state"], "aborted", "{op}: {got}");
+        assert!(
+            !a.told.iter().any(|(k, _)| k == "sas_code"),
+            "{op}: no code shown"
+        );
+    }
+}
+
+/// The human reporting a mismatch while the comparison is still under way
+/// ends the run as a mismatch.
+#[test]
+fn the_humans_mismatch_ends_a_run_under_way() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let run_id = start(&store, &human, &mut a, &b.identity());
+    let mut runs = std::mem::take(&mut a.runs);
+    act(&store, &mut a, |h| {
+        let group_id = h.side.group_id();
+        run::mismatch(&human, h, &mut runs, &group_id, Some(&run_id)).unwrap();
+    });
+    a.runs = runs;
+    let got = view(&store, &human, &mut a, &run_id);
+    assert_eq!(
+        (&got["state"], &got["reason"]),
+        (&json!("aborted"), &json!("mismatch")),
+        "{got}"
+    );
+}
+
+/// A commitment addressed to another member is none of this member's
+/// business: nothing held, told or sent.
+#[test]
+fn a_commitment_addressed_to_another_member_is_ignored() {
+    let (mut a, mut b, clock) = pair_of_sides();
+    let (sa, sb) = (open(), open());
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    start(&sa.1, &human, &mut a, &b.identity());
+    let mut commit = a
+        .queued
+        .iter()
+        .find(|q| q.inner["kind"] == "control.sas_commit")
+        .unwrap()
+        .inner
+        .clone();
+    let third = client("c", &clock).instance().identity().to_owned();
+    commit.insert("to".into(), json!([third]));
+    commit["body"]
+        .as_object_mut()
+        .unwrap()
+        .insert("peer".into(), json!(third));
+    receive(&sb.1, &a, &mut b, &commit);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    assert!(
+        b.told.is_empty() && b.queued.is_empty(),
+        "nothing told or sent"
+    );
+}
+
+/// The paired instance's commitment arriving again changes nothing: the
+/// run stays paired with it and sends nothing more.
+#[test]
+fn the_paired_commitment_arriving_again_is_ignored() {
+    let (mut a, mut b, _clock) = pair_of_sides();
+    let (sa, sb) = (open(), open());
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (b_id, a_id) = (b.identity(), a.identity());
+    start(&sa.1, &human, &mut a, &b_id);
+    let run_b = start(&sb.1, &human, &mut b, &a_id);
+    let commit = a
+        .queued
+        .iter()
+        .find(|q| q.inner["kind"] == "control.sas_commit")
+        .unwrap()
+        .inner
+        .clone();
+    deliver(&sa.1, &mut a, &mut b, Tamper::None);
+    let before = (
+        view(&sb.1, &human, &mut b, &run_b),
+        b.queued.len(),
+        b.told.len(),
+    );
+    receive(&sb.1, &a, &mut b, &commit);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    let after = (
+        view(&sb.1, &human, &mut b, &run_b),
+        b.queued.len(),
+        b.told.len(),
+    );
+    assert_eq!(before, after);
 }
