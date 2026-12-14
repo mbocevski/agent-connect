@@ -392,7 +392,8 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
             .node
             .transact(None, |t| self.node.sas_send_failed(t, &meta, code));
         if let Err(failure) = told {
-            tracing::warn!(reason = %failure.reason, "sas_send_failed_unheard");
+            // The kind only: a store failure's reason may carry its text.
+            tracing::warn!(kind = ?failure.kind, "sas_send_failed_unheard");
         }
     }
 
@@ -1383,12 +1384,27 @@ pub(super) mod tests {
                  WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
             ),
         );
-        step(&node).await;
+        // Dropped before it is sealed: a frame going out instead fails the
+        // test at once, never waiting for a relay that won't answer.
+        tokio::select! {
+            () = step(&node) => {}
+            frame = peer.from_runtime.recv() => panic!("sent: {frame:?}"),
+        }
         assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
         assert!(matches!(
             peer.from_runtime.try_recv(),
             Err(TryRecvError::Empty)
         ));
+    }
+
+    /// When whether a ceremony keeps the group's Update waiting can't be
+    /// read, it waits: a message that should wait behind a commit never goes
+    /// out because the SAS state couldn't be told.
+    #[tokio::test]
+    async fn a_deferral_that_cant_be_decided_waits() {
+        let (_dir, node, group, _peer) = connected().await;
+        node.stop().await;
+        assert!(AppHost::sas_defer(&App::new(&node), &group));
     }
 
     /// A ceremony message from the peer the SAS tests use, received as the
