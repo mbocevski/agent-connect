@@ -1519,17 +1519,38 @@ mod tests {
     async fn a_failing_step_after_the_commit_answers_its_result_and_wakes_the_workers() {
         let (_dir, node, group) = node();
         let (wakes, event_wakes) = (node.outbox_wakes(), node.event_wakes());
-        let answered = node.transact(None, |t| {
-            t.emit(Some(&group), "out_of_sync", None, &Json::Object(Vec::new()))?;
-            // The event is recorded; once committed, it can't be read back.
-            t.stored(|tx| {
-                tx.execute("ALTER TABLE events RENAME TO events_away", &[])
-                    .map(drop)
-            })?;
-            t.wake_outbox();
-            t.wake_delivery();
-            Ok::<_, crate::inbound::Failure>(())
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&records);
+        let collector =
+            crate::log::Collector::new(tracing::Level::INFO, move |r| sink.lock().unwrap().push(r));
+        let answered = tracing::subscriber::with_default(collector, || {
+            node.transact(None, |t| {
+                t.emit(Some(&group), "out_of_sync", None, &Json::Object(Vec::new()))?;
+                // The event is recorded; once committed, it can't be read back.
+                t.stored(|tx| {
+                    tx.execute("ALTER TABLE events RENAME TO events_away", &[])
+                        .map(drop)
+                })?;
+                t.wake_outbox();
+                t.wake_delivery();
+                Ok::<_, crate::inbound::Failure>(())
+            })
         });
+        // The hand-off's failure is logged with the event's type, never its
+        // content.
+        let records = std::mem::take(&mut *records.lock().unwrap());
+        let logged = records
+            .iter()
+            .find(|r| r.event == "event_not_handed_on")
+            .expect("the failed hand-off is logged");
+        assert!(
+            logged.fields.contains(&(
+                "event_type".to_owned(),
+                serde_json::Value::from("out_of_sync")
+            )),
+            "{:?}",
+            logged.fields
+        );
         // Committed: its result is answered, never the failure after it, so
         // a caller never repeats what is already recorded.
         assert_eq!(answered, Ok(()), "committed: its result");
