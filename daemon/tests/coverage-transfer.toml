@@ -9326,22 +9326,25 @@ note = ""
 ["test_relay_refusals.py::test_anything_else_keeps_the_proxy_from_the_environment"]
 area = "relay_refusals"
 reaches = "uses on_loopback from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/relay_proxy_vectors.rs::each_client_takes_the_proxy_the_python_takes"]
 candidates = ["core/src/net.rs::anything_else_is_no_node"]
-note = ""
+note = "The vectors record a relay at a name, at localhost.example.org, at 192.0.2.7, at 128.0.0.1 and at a non-loopback IPv6 address taking the proxy the environment names; a URL that isn't one is refused, never direct."
 
 ["test_relay_refusals.py::test_this_host_is_reached_directly"]
 area = "relay_refusals"
 reaches = "uses on_loopback from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/relay_proxy_vectors.rs::each_client_takes_the_proxy_the_python_takes",
+    "runtime/tests/relay_proxy.rs::a_loopback_relay_never_goes_through_the_proxy",
+]
 candidates = [
     "core/src/listing/mod.rs::canonical_hosts_and_text",
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
     "runtime/src/node/sas.rs::the_host_answers_for_the_node",
 ]
-note = ""
+note = "The vectors record a relay at localhost, 127.0.0.1, 127.8.9.10, 127.255.255.254, ::1 and ::ffff:127.0.0.1 reached directly by both clients, whatever the proxy variables, as relay.on_loopback answers; the node test reaches a 127.0.0.1 relay directly with every variable set."
 
 ["test_replica_invites.py::test_a_pinned_replica_invite_admits_only_its_instance"]
 area = "replica_invites"
