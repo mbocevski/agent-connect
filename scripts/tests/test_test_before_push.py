@@ -79,8 +79,13 @@ class Checkout:
             "core.hooksPath": os.devnull,
         }.items():
             self.git("config", key, value)
-        # The checkout's own hook and lock: the real ones.
-        for rel in ("scripts/hooks/fast-tests.sh", "scripts/suite-lock.sh"):
+        # The checkout's own hook, lock and the script that names its build
+        # directory: the real ones.
+        for rel in (
+            "scripts/hooks/fast-tests.sh",
+            "scripts/suite-lock.sh",
+            "scripts/target-dir.sh",
+        ):
             (self.work / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REPO / rel, self.work / rel)
         self.commit("base.txt", "base\n", "chore: base")
@@ -100,6 +105,8 @@ class Checkout:
             "PATH": f"{self.tmp / 'bin'}{os.pathsep}{env['PATH']}",
             "LOG": str(self.log),
             "AC_SUITE_LOCK": str(self.lock),
+            # Where the build directories' root is made, in place of /tmp.
+            "AC_TARGET_PARENT": str(self.tmp),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         }
