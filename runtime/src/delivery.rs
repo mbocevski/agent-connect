@@ -130,6 +130,36 @@ pub trait Adapter: Send + Sync + 'static {
     fn ignored_cancel(&self, group: &str) {
         let _ = group;
     }
+
+    /// What it accepts and its Agent Card, as they stand now
+    /// (`Adapter.capabilities`): the node reads them where the Python
+    /// runtime calls `capabilities()`, so an adapter whose card loads later
+    /// answers it from then on. Python's defaults unless it says otherwise.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+}
+
+/// What an adapter accepts and the Agent Card it speaks for its groups with
+/// (`agentconnect.adapter.Capabilities`, the fields the node sends).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capabilities {
+    /// The message kinds it accepts; a word that isn't a control word stays
+    /// out of `control.capabilities`.
+    pub accepts: Vec<String>,
+    /// Its Agent Card, if it has one: checked against the card's schema
+    /// when it is sent, never when it is set.
+    pub agent_card: Option<Json>,
+}
+
+impl Default for Capabilities {
+    /// Python's: `text` and `data`, and no card.
+    fn default() -> Self {
+        Self {
+            accepts: vec!["text".into(), "data".into()],
+            agent_card: None,
+        }
+    }
 }
 
 /// How the workers retry and time out.
