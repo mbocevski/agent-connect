@@ -10042,14 +10042,17 @@ note = "Pins that the SSE adapter answers RETRY for a group nobody listens to an
 ["test_sse.py::test_nothing_is_purged_from_an_empty_or_fresh_feed"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/store.rs::nothing_is_purged_from_an_empty_or_fresh_feed",
+    "runtime/tests/store.rs::a_feed_purge_with_nothing_to_drop_keeps_the_mark",
+]
 candidates = [
     "harness/tests/test_inbox_retention.py::test_nothing_is_purged_when_the_journal_cant_be_read",
     "harness/tests/test_headless.py::test_nothing_is_written_to_the_feed_without_the_sse_adapter",
     "runtime/tests/store.rs::a_feed_purge_with_nothing_to_drop_keeps_the_mark",
 ]
-note = "runtime/tests/store.rs::a_feed_purge_with_nothing_to_drop_keeps_the_mark pins a purge with nothing older and the kept mark; a new test must also show a purge of an empty feed returns 0, an item stamped exactly at the cut-off is kept, one a second past it goes, and the purge mark becomes its seq."
+note = ""
 
 ["test_sse.py::test_resume_replays_after_the_given_id"]
 area = "sse"

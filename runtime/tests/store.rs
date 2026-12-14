@@ -511,6 +511,33 @@ fn a_feed_purge_with_nothing_to_drop_keeps_the_mark() {
         .unwrap();
 }
 
+/// A purge of an empty feed drops nothing; one before an item's own time
+/// keeps it (the cut-off is strict), and one a second later drops it and
+/// sets the mark to its sequence (`test_nothing_is_purged_from_an_empty_or_fresh_feed`).
+#[test]
+fn nothing_is_purged_from_an_empty_or_fresh_feed() {
+    let (_dir, store) = open();
+    let p = agentconnect_runtime::pyjson::loads(br#"{"event": "message"}"#, 64).unwrap();
+    store
+        .transaction(|tx| {
+            assert_eq!(queue::feed_last(tx, Audience::Agent)?, 0, "an empty feed");
+            assert_eq!(
+                queue::feed_purge(tx, Audience::Agent, 1_000_000_000_000)?,
+                0
+            );
+            let seq = queue::feed_add(tx, Audience::Agent, "k", None, &p, 100, 10)?;
+            assert_eq!(
+                queue::feed_purge(tx, Audience::Agent, 100)?,
+                0,
+                "at its own time, kept"
+            );
+            assert_eq!(queue::feed_purge(tx, Audience::Agent, 101)?, 1);
+            assert_eq!(Some(queue::feed_purged(tx, Audience::Agent)?), seq);
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// A purge of events only the human sees moves only the overall mark.
 #[test]
 fn a_purge_of_events_the_agent_never_saw_moves_only_the_overall_mark() {
