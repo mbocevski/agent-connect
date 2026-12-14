@@ -88,6 +88,24 @@ pub struct Built {
     pub welcome: Option<Vec<u8>>,
 }
 
+impl From<agentconnect_core::group::CommitOut> for Built {
+    /// The core's commit as `_build` reads it (`commit_out`): its routing
+    /// as the binding's dict, `{"add": [...], "remove": [...]}`.
+    fn from(out: agentconnect_core::group::CommitOut) -> Self {
+        let names = |list: Vec<String>| Json::Array(list.into_iter().map(Json::String).collect());
+        Self {
+            epoch: out.epoch,
+            msg_id: out.msg_id,
+            routing: Json::Object(vec![
+                ("add".into(), names(out.routing.add)),
+                ("remove".into(), names(out.routing.remove)),
+            ]),
+            commit: out.commit,
+            welcome: out.welcome,
+        }
+    }
+}
+
 /// Why a commit wasn't built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotBuilt {
@@ -906,6 +924,28 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The core's commit reads as the binding's `commit_out` dict does:
+    /// routing as `{"add": [...], "remove": [...]}`, keys in that order.
+    #[test]
+    fn a_core_commit_reads_as_the_bindings_dict() {
+        let built = Built::from(agentconnect_core::group::CommitOut {
+            commit: vec![1, 2],
+            msg_id: "m-1".into(),
+            epoch: 4,
+            routing: agentconnect_core::group::Routing {
+                add: vec!["mb-a".into()],
+                remove: Vec::new(),
+            },
+            welcome: Some(vec![3]),
+        });
+        assert_eq!(
+            crate::pyjson::dumps(&built.routing),
+            r#"{"add": ["mb-a"], "remove": []}"#
+        );
+        assert_eq!((built.epoch, built.msg_id.as_str()), (4, "m-1"));
+        assert_eq!((built.commit, built.welcome), (vec![1, 2], Some(vec![3])));
+    }
     use crate::pyjson;
 
     fn json(text: &str) -> Json {
