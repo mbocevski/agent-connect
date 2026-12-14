@@ -60,6 +60,7 @@ pub mod api_server;
 pub mod approvals;
 pub mod backoff;
 pub mod budget;
+pub mod capabilities;
 #[cfg(feature = "native")]
 pub mod card_keys;
 pub mod commit;

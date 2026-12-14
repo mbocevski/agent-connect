@@ -1,0 +1,239 @@
+//! The node's senders of its capabilities and its own Agent Card, over a
+//! node with adapters started.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::CapabilitiesError;
+use crate::delivery::{Adapter, Capabilities, Handover, Outcome, Settings};
+use crate::node::test_support::{Native, node};
+use crate::platform::{Spawn, SqlValue, TokioSpawn};
+use crate::pyjson::Json;
+
+/// An adapter with the capabilities it is given, never delivered to.
+struct Fake {
+    name: &'static str,
+    capabilities: Capabilities,
+}
+
+impl Adapter for Fake {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn deliver(&self, _: &Json, _: &Json) -> Handover {
+        quiet()
+    }
+    fn on_event(&self, _: Option<&Json>, _: &crate::emit::Event) -> Handover {
+        quiet()
+    }
+    fn idle(&self) -> crate::delivery::BoxFuture<()> {
+        Box::pin(async {})
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+}
+
+fn quiet() -> Handover {
+    Handover {
+        outcome: Box::pin(async { Outcome::Ack }),
+        stopped: Box::pin(async {}),
+    }
+}
+
+/// A card the A2A form reads.
+fn card(name: &str) -> Json {
+    Json::from(&serde_json::json!({
+        "name": name,
+        "description": "Plans releases.",
+        "version": "1.0.0",
+        "supportedInterfaces": [{"url": "http://localhost/", "protocolBinding": "JSONRPC"}],
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [{"id": "plan", "name": "Plan", "description": "Plans.", "tags": ["plan"]}],
+    }))
+}
+
+fn capabilities(accepts: &[&str], card: Option<Json>) -> Capabilities {
+    Capabilities {
+        accepts: accepts.iter().map(|w| (*w).to_owned()).collect(),
+        agent_card: card,
+        answers: true,
+    }
+}
+
+/// A node, its group, and the adapters `adapters` started (none if empty).
+fn started(adapters: Vec<Fake>, start: bool) -> (tempfile::TempDir, Arc<Native>, String) {
+    let (dir, node, group) = node();
+    let node = Arc::new(node);
+    if start {
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let settings = Settings {
+            timeout: Duration::from_secs(10),
+            retry_base: Duration::from_secs(1),
+            retry_cap: Duration::from_secs(4),
+            cancel_grace: Duration::from_secs(5),
+        };
+        let list = adapters
+            .into_iter()
+            .map(|a| Arc::new(a) as Arc<dyn Adapter>)
+            .collect();
+        node.start_adapters(list, settings, Vec::new(), &spawn)
+            .unwrap();
+    }
+    (dir, node, group)
+}
+
+/// Each queued row's group and inner message (its kind, body and to).
+fn queued(node: &Native) -> Vec<(String, serde_json::Value)> {
+    node.tx(|tx| {
+        tx.query(
+            "SELECT group_id, payload FROM outbox WHERE group_id IS NOT NULL ORDER BY seq",
+            &[],
+        )
+    })
+    .unwrap()
+    .into_iter()
+    .map(|r| {
+        let (SqlValue::Text(g), SqlValue::Text(p)) = (&r[0], &r[1]) else {
+            panic!("{r:?}")
+        };
+        (g.clone(), serde_json::from_str(p).unwrap())
+    })
+    .collect()
+}
+
+/// The host's news of an adapter's capabilities: refused before the
+/// adapters start and for a name none is registered under; otherwise the
+/// snapshot is replaced whole, and nothing is sent for it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_hosts_news_replaces_a_registered_adapters_snapshot_whole() {
+    let (_dir, node, _group) = started(Vec::new(), false);
+    let news = capabilities(&["text"], Some(card("Planner")));
+    assert_eq!(
+        node.set_capabilities("a2a", news.clone()),
+        Err(CapabilitiesError::NotStarted)
+    );
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text", "data"], None),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    assert_eq!(
+        node.set_capabilities("sse", news.clone()),
+        Err(CapabilitiesError::Unknown)
+    );
+    let before = queued(&node).len();
+    node.set_capabilities("a2a", news.clone()).unwrap();
+    assert_eq!(queued(&node).len(), before, "nothing sent for the news");
+    let read = node
+        .transact(None, |t| {
+            t.stored(|tx| {
+                t.node
+                    .adapters
+                    .running
+                    .get()
+                    .unwrap()
+                    .registry
+                    .capabilities_of(tx, &group)
+            })
+        })
+        .unwrap();
+    assert_eq!(read, vec![("a2a".to_owned(), news)]);
+}
+
+/// What the group's adapters accept goes to the group asked for, once each
+/// word, a word that isn't a control word kept here; the card goes to the
+/// group asked for, to whom it was asked for, and to no other group.
+#[tokio::test(flavor = "current_thread")]
+async fn the_capabilities_and_the_card_go_to_the_group_asked_for_only() {
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text", "Data", "data"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    let before = queued(&node).len();
+    node.transact(None, |t| t.send_capabilities(&group))
+        .unwrap();
+    node.transact(None, |t| {
+        t.send_card(&group, &["ac:v0:newcomer".to_owned()])
+    })
+    .unwrap();
+    let rows = queued(&node)[before..].to_vec();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|(g, _)| *g == group),
+        "only the group asked for: {rows:?}"
+    );
+    let inner = |i: usize| rows[i].1["inner"].clone();
+    assert_eq!(inner(0)["kind"], "control.capabilities");
+    assert_eq!(
+        inner(0)["body"],
+        serde_json::json!({"adapters": [], "accepts": ["text", "data"]})
+    );
+    assert_eq!(inner(1)["kind"], "a2a.agent_card");
+    assert_eq!(inner(1)["body"]["name"], "Planner");
+    assert_eq!(inner(1)["to"], serde_json::json!(["ac:v0:newcomer"]));
+}
+
+/// Our own card goes to peers: one the A2A form doesn't read is never
+/// queued, whichever group asks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_the_form_refuses_is_never_queued_on_the_node() {
+    let bad = Json::from(&serde_json::json!({"name": 5}));
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(bad)),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    let before = queued(&node).len();
+    node.transact(None, |t| t.send_card(&group, &["*".to_owned()]))
+        .unwrap();
+    node.transact(None, |t| t.card_after_hold(&group)).unwrap();
+    assert_eq!(queued(&node).len(), before, "nothing queued");
+}
+
+/// A card the queue holds while a rule's connection in the group ends is
+/// kept back, and goes to the whole group once none is ending.
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_held_while_a_connection_ends_goes_once_it_is_over() {
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    let ending = |ending: Option<&str>| {
+        node.tx(|tx| {
+            tx.execute("DELETE FROM auto_connections", &[])?;
+            if let Some(e) = ending {
+                tx.execute(
+                    "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                     request_id, rule_hash, approved_at, ending) VALUES (?, 'ac:v0:x', 'r', \
+                     'owner_domain', 'knock', 'kn-0', 'h', 0, ?)",
+                    &[SqlValue::Text(group.clone()), SqlValue::Text(e.to_owned())],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    let held = || {
+        node.tx(|tx| crate::store::kv::get(tx, &crate::capabilities::held_key(&group)))
+            .unwrap()
+    };
+    ending(Some("revoked"));
+    let before = queued(&node).len();
+    node.transact(None, |t| t.send_card(&group, &["*".to_owned()]))
+        .unwrap();
+    assert_eq!(held(), Some("1".to_owned()), "kept back");
+    node.transact(None, |t| t.card_after_hold(&group)).unwrap();
+    assert_eq!(held(), Some("1".to_owned()), "still ending: kept");
+    ending(None);
+    node.transact(None, |t| t.card_after_hold(&group)).unwrap();
+    assert_eq!(held(), None);
+    let rows = queued(&node)[before..].to_vec();
+    assert_eq!(rows.len(), 1, "sent once, to the whole group: {rows:?}");
+    assert_eq!(rows[0].0, group);
+    assert_eq!(rows[0].1["inner"]["kind"], "a2a.agent_card");
+}

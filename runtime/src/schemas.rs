@@ -203,21 +203,22 @@ fn word(value: Option<&Value>, longest: usize) -> Shaped<Value> {
     }
 }
 
-/// A control word (a pause reason, an adapter name or an accepted part
-/// kind): `[a-z0-9._/-]{1,64}`, as the Python runtime's `CONTROL_WORD`.
-/// Any other makes the body malformed, and receivers drop it.
+/// Whether `s` is a control word (a pause reason, an adapter name or an
+/// accepted part kind): `[a-z0-9._/-]{1,64}`, as the Python runtime's
+/// `CONTROL_WORD`.
+#[must_use]
+pub fn is_control_word(s: &str) -> bool {
+    (1..=MAX_WORD).contains(&s.len())
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'/' | b'-')
+        })
+}
+
+/// A control word ([`is_control_word`]); any other makes the body
+/// malformed, and receivers drop it.
 fn control_word(value: Option<&Value>) -> Shaped<Value> {
     match value {
-        Some(Value::String(s))
-            if (1..=MAX_WORD).contains(&s.len())
-                && s.bytes().all(|b| {
-                    b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || matches!(b, b'.' | b'_' | b'/' | b'-')
-                }) =>
-        {
-            Ok(Value::String(s.clone()))
-        }
+        Some(Value::String(s)) if is_control_word(s) => Ok(Value::String(s.clone())),
         _ => Err(Malformed),
     }
 }

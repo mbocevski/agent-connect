@@ -60,6 +60,11 @@ use crate::tokens::{TokenError, Tokens};
 mod adapters;
 pub mod api;
 mod apply;
+#[allow(
+    dead_code,
+    reason = "the groups' newcomer and the knocker's join call the senders, next"
+)]
+mod capabilities;
 mod decide;
 mod event;
 mod events;
@@ -89,6 +94,7 @@ mod sas;
 mod send;
 mod storage;
 mod succession;
+pub use capabilities::CapabilitiesError;
 pub use send::Queued;
 #[cfg(test)]
 mod test_support;
