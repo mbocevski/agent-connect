@@ -110,6 +110,13 @@ pub trait Adapter: Send + Sync + 'static {
     /// Its name, as the group's adapter list names it.
     fn name(&self) -> &str;
 
+    /// It is one of the restricted tier's endpoints (`Adapter.restricted`):
+    /// a tier group's messages and events go to these only, and no other
+    /// group's ever do (ADR-007 Decision 6).
+    fn restricted(&self) -> bool {
+        false
+    }
+
     /// Hand `delivery` (framed, `Delivery.to_json`'s shape) in the group
     /// `view` describes over to a new handler.
     fn deliver(&self, view: &View, delivery: &Json) -> Handover;

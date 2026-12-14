@@ -105,3 +105,24 @@ pub(crate) fn query(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
         .transaction(|tx| tx.query(sql, &[]))
         .unwrap()
 }
+
+/// Every record the library's tests logged at `DEBUG` or above, from any
+/// thread. One collector for the process: a thread's own (`set_default`,
+/// `with_default`) misses records logged on a worker's thread, and can miss
+/// one whose callsite another test's thread registered first.
+pub(crate) fn log_records() -> &'static std::sync::Mutex<Vec<crate::log::Record>> {
+    static RECORDS: std::sync::OnceLock<std::sync::Mutex<Vec<crate::log::Record>>> =
+        std::sync::OnceLock::new();
+    RECORDS.get_or_init(|| {
+        let collector = crate::log::Collector::new(tracing::Level::DEBUG, |r| {
+            log_records()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(r);
+        });
+        // Another test may have set one first; then this test's records go
+        // there, and the asserts below find none, so it fails loudly.
+        let _ = tracing::subscriber::set_global_default(collector);
+        std::sync::Mutex::new(Vec::new())
+    })
+}

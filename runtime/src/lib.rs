@@ -114,6 +114,7 @@ pub mod send;
 pub mod settle;
 pub mod store;
 pub mod succession;
+pub mod targets;
 pub mod tier;
 pub mod tokens;
 pub mod trust;

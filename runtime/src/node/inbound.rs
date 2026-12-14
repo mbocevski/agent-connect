@@ -78,7 +78,7 @@ pub(super) fn not_ported(owner: &str) -> Failure {
     }
 }
 
-fn stopped() -> Failure {
+pub(super) fn stopped() -> Failure {
     Failure {
         kind: Kind::Transient,
         group_id: None,
