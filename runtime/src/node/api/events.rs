@@ -1,0 +1,205 @@
+//! `GET /v0/events` as JSON (`_events` without `Accept:
+//! text/event-stream`, and the agent's `AgentApi.events`): the events after
+//! `after`, at most [`PAGE`], with whether retention dropped some of them.
+//!
+//! The human reads every event by the table's `seq`, and reading them
+//! without a group marks them read, so retention may drop the human's own.
+//! The agent reads the events it may see by its own gap-free sequence, the
+//! restricted tier's agent the tier's by the tier's: neither sees the
+//! safety policy's events or the knocks, which never get their numbers.
+//! The event stream (`text/event-stream`) is the SSE adapter's, not this.
+
+use super::super::Node;
+use super::{ApiError, Caller, refuse};
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::store::events::{self, Event};
+
+/// The most events one call answers (`Store.events`' `limit`).
+pub(crate) const PAGE: i64 = 200;
+
+/// What the `after` query makes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum After {
+    /// An integer an `i64` holds.
+    Int(i64),
+    /// An integer past an `i64`, which no cursor is.
+    Huge,
+    /// Not an integer this route reads.
+    Bad,
+}
+
+/// The `after` query, read strictly: ASCII digits, an optional `+` or `-`
+/// before them, and around them only the spaces C's `isspace` knows (tab,
+/// line feed, vertical tab, form feed, carriage return and space). Python's
+/// `int()` reads the same strings the same way, a negative cursor included,
+/// but also takes underscores between digits, other scripts' digits and
+/// non-ASCII spaces: those are refused here, as a client sends none of
+/// them, and reading them would tie the route to a Python version's
+/// Unicode tables.
+pub(crate) fn cursor(raw: &str) -> After {
+    let s = raw.trim_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+    let (negative, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return After::Bad;
+    }
+    digits.parse::<i128>().map_or(After::Huge, |v| {
+        let v = if negative { -v } else { v };
+        i64::try_from(v).map_or(After::Huge, After::Int)
+    })
+}
+
+/// Who reads the events.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Reader {
+    /// The human: every event, by the table's `seq`.
+    Human,
+    /// The agent, by its own sequence.
+    Agent,
+    /// The restricted tier's agent, by the tier's sequence.
+    Restricted,
+}
+
+/// What the route reads and writes of the store.
+pub(crate) trait Feed {
+    /// The events after `after` for `reader`, at most [`PAGE`].
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn read(
+        &mut self,
+        reader: Reader,
+        after: i64,
+        group_id: Option<&str>,
+    ) -> Result<Vec<Event>, StorageError>;
+    /// The human has read every event up to `seq` (`events_read`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn mark_read(&mut self, seq: i64) -> Result<(), StorageError>;
+    /// The last number retention dropped in `reader`'s sequence.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn purged(&mut self, reader: Reader) -> Result<i64, StorageError>;
+}
+
+impl Feed for &mut dyn Tx {
+    fn read(
+        &mut self,
+        reader: Reader,
+        after: i64,
+        group_id: Option<&str>,
+    ) -> Result<Vec<Event>, StorageError> {
+        let tx: &dyn Tx = &**self;
+        match reader {
+            Reader::Human => events::all(tx, after, PAGE, group_id),
+            Reader::Agent => events::agent(tx, after, PAGE, group_id),
+            Reader::Restricted => events::restricted(tx, after, PAGE, group_id),
+        }
+    }
+
+    fn mark_read(&mut self, seq: i64) -> Result<(), StorageError> {
+        events::read(&mut **self, seq)
+    }
+
+    fn purged(&mut self, reader: Reader) -> Result<i64, StorageError> {
+        let tx: &dyn Tx = &**self;
+        match reader {
+            Reader::Human => Ok(events::purged(tx)?.0),
+            Reader::Agent => Ok(events::purged(tx)?.1),
+            Reader::Restricted => events::restricted_purged(tx),
+        }
+    }
+}
+
+/// An event as the API answers it (`Store._event`), its keys in that order.
+fn event_json(e: Event) -> Json {
+    let opt = |s: Option<String>| s.map_or(Json::Null, Json::String);
+    Json::Object(vec![
+        ("seq".into(), Json::Number(e.seq.into())),
+        ("group_id".into(), opt(e.group_id)),
+        ("type".into(), Json::String(e.kind)),
+        ("data".into(), e.data),
+        ("at".into(), Json::Number(e.at.into())),
+        ("event_id".into(), opt(e.event_id)),
+    ])
+}
+
+/// The JSON answer for `reader` (`_events`, `AgentApi.events`): the events
+/// after `after`, `gap` when retention dropped some of them, and the
+/// lowest number it may have left. The human's read of every group marks
+/// what it read.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn answer(
+    feed: &mut dyn Feed,
+    reader: Reader,
+    after: i64,
+    group_id: Option<&str>,
+) -> Result<Json, StorageError> {
+    let rows = feed.read(reader, after, group_id)?;
+    if let (Reader::Human, None, Some(last)) = (reader, group_id, rows.last()) {
+        // Read: retention may drop the human's own events now.
+        feed.mark_read(last.seq)?;
+    }
+    let purged = feed.purged(reader)?;
+    Ok(Json::Object(vec![
+        (
+            "events".into(),
+            Json::Array(rows.into_iter().map(event_json).collect()),
+        ),
+        ("gap".into(), Json::Bool(after < purged)),
+        ("oldest_available".into(), Json::Number((purged + 1).into())),
+    ]))
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `GET /v0/events` as JSON: the events after `after` (the query's,
+    /// read strictly: ASCII digits, a sign, and C's spaces around them;
+    /// none or empty is 0) for the caller,
+    /// only `group`'s when one is given and not empty.
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` for an `after` that isn't an integer, or is one
+    /// past an `i64`; `500 internal` for the store's failure.
+    pub fn events(
+        &self,
+        caller: &Caller<'_>,
+        after: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let after = match after
+            .filter(|a| !a.is_empty())
+            .map_or(After::Int(0), cursor)
+        {
+            After::Int(after) => after,
+            // As the API's catch-all answers `int()`'s ValueError. A cursor
+            // past an `i64` is the client's too: never a 500, where the
+            // Python's store raises on binding it.
+            After::Bad | After::Huge => {
+                return Err(refuse(400, "bad_request", "malformed request"));
+            }
+        };
+        let group = group.filter(|g| !g.is_empty());
+        let reader = match caller {
+            Caller::Human(_) => Reader::Human,
+            Caller::Agent => Reader::Agent,
+            Caller::Restricted => Reader::Restricted,
+        };
+        self.api_tx(|mut tx| answer(&mut tx, reader, after, group))
+    }
+}
+
+#[cfg(test)]
+mod tests;
