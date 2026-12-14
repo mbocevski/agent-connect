@@ -937,12 +937,14 @@ mod tests {
         }
     }
 
-    /// The node's held queue never declines a message `require_approval`
-    /// asks it to hold: declining is the answer for a task the human
-    /// approved, and delivers it. Until the holds' port lands, holding rolls
-    /// the message back: never delivered, nothing kept, not acked.
+    /// A first message under `require_approval` is held, never delivered:
+    /// the held queue declines (delivers) only a peer's task the human
+    /// approved, within its window. The hold commits with the message: its
+    /// inbox row held, the held item naming that row, the human told
+    /// `message_held`, and the copy at the relay acked. The delivery workers
+    /// aren't woken.
     #[tokio::test]
-    async fn required_approval_never_delivers_through_the_placeholder_held_queue() {
+    async fn a_first_message_under_require_approval_is_held_never_delivered() {
         let (_dir, node, group) = node();
         overrides(&node, &group, &json!({"require_approval": "inbound"}));
         let held = node.transact(None, |t| {
@@ -968,17 +970,42 @@ mod tests {
             Ok::<_, Failure>(deciding.inbound(&m))
         });
         assert_eq!(held.unwrap(), Decision::hold("require_approval"));
-        let (before, acks, wakes) = (written(&node), node.acks_sent(), node.delivery_wakes());
-        let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
+        let (acks, wakes) = (node.acks_sent(), node.delivery_wakes());
+        receive(&node, &group, "m-1", &event_of(&message(), false), true)
             .await
-            .unwrap_err();
-        assert_eq!(failed.reason, "not_ported:holds: porter3");
-        assert_eq!(written(&node), before, "nothing kept, no delivery");
-        assert_eq!((node.acks_sent(), node.delivery_wakes()), (acks, wakes));
+            .unwrap();
+        let seq = one(&node, "SELECT seq FROM inbox WHERE msg_id = 'm-1'");
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            [SqlValue::Text("held".into())]
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT direction, sender, msg_id, status, inbox_seq FROM held"
+            ),
+            [
+                SqlValue::Text("in".into()),
+                SqlValue::Text(PEER.into()),
+                SqlValue::Text("m-1".into()),
+                SqlValue::Text("pending".into()),
+                seq[0].clone(),
+            ]
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'message_held'"
+            ),
+            [SqlValue::Integer(1)]
+        );
+        assert_eq!(node.acks_sent(), acks + 1, "acked");
+        assert_eq!(node.delivery_wakes(), wakes, "never delivered");
     }
 
-    /// A message the node can't finish yet (held for approval: a seam) is
-    /// redelivered by the relay, unacked, and decided again each time. Each
+    /// A message the node can't finish yet (a moderated floor's triggers: a
+    /// seam) is redelivered by the relay, unacked, and decided again each
+    /// time. Each
     /// attempt's rate count is given back with its rolled-back transaction,
     /// so the message is never dropped as rate-limited for its own
     /// redeliveries, and keeps waiting for its port; the sender's rate is
@@ -986,19 +1013,23 @@ mod tests {
     #[tokio::test]
     async fn a_message_waiting_on_a_seam_spends_none_of_its_senders_rate() {
         let (_dir, node, group) = node();
-        overrides(
-            &node,
-            &group,
-            &json!({"require_approval": "inbound", "sender_per_minute": 3}),
-        );
+        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        let floor = |mode: &str| {
+            write(
+                &node,
+                &format!("UPDATE groups SET policy = json_set(policy, '$.floor', '{mode}')"),
+            );
+        };
+        floor("moderated");
         let (before, acks) = (written(&node), node.acks_sent());
         for attempt in 1..=6 {
             let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
                 .await
                 .unwrap_err();
-            assert_eq!(
-                failed.reason, "not_ported:holds: porter3",
-                "attempt {attempt}"
+            assert!(
+                failed.reason.starts_with("not_ported:") && failed.reason.contains("floor"),
+                "attempt {attempt}: {}",
+                failed.reason
             );
         }
         assert_eq!(
@@ -1007,7 +1038,7 @@ mod tests {
             "nothing kept or acked"
         );
         // The whole rate is left: three messages pass, a fourth doesn't.
-        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        floor("free");
         for msg_id in ["m-2", "m-3", "m-4", "m-5"] {
             receive(&node, &group, msg_id, &event_of(&message(), false), true)
                 .await
@@ -1092,9 +1123,6 @@ mod tests {
                 "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
             );
         };
-        let held: Setup = |node, group| {
-            overrides(node, group, &json!({"require_approval": "inbound"}));
-        };
         let mut far = message();
         far["hop"] = json!(25);
         let application = |inner: &Value| event_of(inner, false);
@@ -1121,7 +1149,6 @@ mod tests {
                 "floor",
             ),
             ("the loop guard", plain, application(&far), "loop guard"),
-            ("a hold", held, application(&message()), "holds"),
             (
                 "a beacon",
                 plain,

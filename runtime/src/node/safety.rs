@@ -11,11 +11,11 @@
 //!   can't be read clamps the settings to the restricted defaults, never
 //!   "not a tier" (an error gives the strict answer); the budgets' reader
 //!   stops instead, so the message waits.
-//! - The held queue holds every message `require_approval` asks it to
-//!   (`hold_for_approval`), never declines one: declining is the answer
-//!   for a task the human approved, which delivers it, and the task
-//!   decisions are the holds' port's. Holding then waits for that port
-//!   (`Effects::hold`), so the message rolls back and waits.
+//! - The held queue is the Python's (`hold_for_approval`,
+//!   [`crate::held::hold_for_approval`]) on the caller's transaction: it
+//!   declines a message (delivers it) only for a peer's task the human
+//!   approved, within its window. A store failure there holds the message
+//!   and stops the caller.
 //! - A tier's daily budgets are taken, and given back, in the caller's
 //!   transaction ([`budget::tier_budget`], [`budget::tier_refund`]).
 
@@ -35,7 +35,7 @@ use crate::emit::{self, Recording};
 use crate::inbound::Failure;
 use crate::limits::MAX_PAYLOAD_DEPTH;
 use crate::platform::{Clock, StorageError, Tx};
-use crate::policy::{Decision, Settings};
+use crate::policy::Settings;
 use crate::pyjson::{self, Json};
 use crate::send::{Safety, Stop};
 use crate::store::budgets::{self, Item};
@@ -105,12 +105,16 @@ pub(super) fn safety(config: &Config, clock: Arc<dyn Clock>) -> Safety {
         .map(|(k, v)| ((*k).to_owned(), v.clone()))
         .collect();
     let (take_clock, refund_clock) = (Arc::clone(&clock), Arc::clone(&clock));
+    let hold_clock = Arc::clone(&clock);
     Safety::new(
         Settings::default().merged(&knobs),
         clock,
         Box::new(|tx, group_id| store::policy::safety_overrides(tx, group_id).map_err(stopped)),
         Box::new(tier_limits),
-        Box::new(|_, _| Some(Decision::hold("require_approval"))),
+        Box::new(move |tx, r| {
+            let now = i64::try_from(hold_clock.unix_millis() / 1000).unwrap_or(i64::MAX);
+            crate::held::hold_for_approval(tx, now, r).map_err(stopped)
+        }),
         Box::new(move |tx, m| budget::tier_budget(&TxBudget::new(tx, take_clock.as_ref()), m)),
         Box::new(move |tx, m| budget::tier_refund(&TxBudget::new(tx, refund_clock.as_ref()), m)),
     )

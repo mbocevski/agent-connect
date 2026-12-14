@@ -816,8 +816,11 @@ pub(crate) type Overrides =
 /// A restricted tier's group's profile (`Engine.tier_limits`), or `None`.
 pub(crate) type TierLimits =
     dyn Fn(&dyn Tx, &str) -> Option<BTreeMap<&'static str, i64>> + Send + Sync;
-/// The held queue's answer on a message to hold (`SafetyPolicy._hold`).
-pub(crate) type HeldQueue = dyn Fn(&dyn Tx, &HoldRequest<'_>) -> Option<Decision> + Send + Sync;
+/// The held queue's answer on a message to hold (`SafetyPolicy._hold`),
+/// on the caller's transaction: what it writes (a task's first update
+/// pending) commits or rolls back with the message.
+pub(crate) type HeldQueue =
+    dyn Fn(&mut dyn Tx, &HoldRequest<'_>) -> Result<Option<Decision>, Stop> + Send + Sync;
 /// Whether a tier group's daily budgets take a message, taking from them
 /// if so (`Engine._tier_budget`, [`crate::budget::tier_budget`]).
 pub(crate) type Budgets = dyn Fn(&mut dyn Tx, Budgeted<'_>) -> Result<bool, Stop> + Send + Sync;
@@ -918,7 +921,7 @@ impl Safety {
                 clock,
                 Box::new(|_, _| Ok(serde_json::Map::new())),
                 Box::new(|_, _| None),
-                Box::new(|_, _| None),
+                Box::new(|_, _| Ok(None)),
                 Box::new(|_, _| Ok(true)),
                 Box::new(|_, _| Ok(())),
             )
@@ -983,7 +986,8 @@ impl Safety {
             .map_err(|_| Stop::Error("the rate limiter's lock is poisoned".into()))?;
         // A store failure taking the tier's budgets drops the message, so
         // nothing after the budgets runs, and then stops the caller. One
-        // giving a slot back stops it too.
+        // giving a slot back stops it too, and so does one in the held
+        // queue.
         let failure = RefCell::new(None);
         // The policy asks the budgets and the held queue in turn, never one
         // inside the other: they share the transaction.
@@ -999,7 +1003,14 @@ impl Safety {
                 *failure.borrow_mut() = Some(stop);
             }
         };
-        let mut hold = |r: &HoldRequest<'_>| (self.hold)(&**tx.borrow(), r);
+        // A store failure in the held queue holds the message (it is never
+        // delivered on it), and then stops the caller, as the budgets'.
+        let mut hold = |r: &HoldRequest<'_>| {
+            (self.hold)(&mut **tx.borrow_mut(), r).unwrap_or_else(|stop| {
+                *failure.borrow_mut() = Some(stop);
+                Some(Decision::hold("require_approval"))
+            })
+        };
         let out = {
             let mut policy = Policy::new(&settings, &mut limiter)
                 .with_budget(&mut budgets)

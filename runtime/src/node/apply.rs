@@ -284,9 +284,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ))
     }
 
-    /// A hold: porter3.
-    fn hold<'a>(&'a self, _: &'a Json, _: usize) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("holds: porter3")))
+    /// The message held for the human (`_hold_inbound`), in the message's
+    /// transaction.
+    fn hold<'a>(&'a self, delivery: &'a Json, size: usize) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(super::holds::hold_inbound(
+            self.t,
+            self.group_id,
+            (self.sender, self.msg_id),
+            delivery,
+            size,
+        ))
     }
 
     /// The full message, if the group keeps a transcript
@@ -1081,7 +1088,6 @@ mod tests {
         }
         seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
             .unwrap());
-        seam!("hold", |a| run_to_end(a.hold(&Json::Null, 0)).unwrap());
         node.apply("receive", &env(&group, "values"), false, |a| {
             assert_eq!(a.max_turns(), 0, "the loop guard would trip on any hop");
             assert_eq!(a.floor_grant(&json!({})), None);
