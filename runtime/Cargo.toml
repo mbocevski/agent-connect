@@ -12,6 +12,7 @@ publish.workspace = true
 agentconnect-core.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+base64ct.workspace = true
 futures-util = { workspace = true, optional = true }
 hmac.workspace = true
 http-body-util = { workspace = true, optional = true }
@@ -49,6 +50,7 @@ native = [
     "dep:hyper",
     "dep:hyper-rustls",
     "dep:hyper-util",
+    "dep:keyring",
     "dep:libc",
     "dep:nix",
     "dep:rustix",
@@ -70,6 +72,11 @@ testing = []
 # The adapter boundary's stand-in engine (delivery::memory), for core-py
 # until the Rust engine is assembled. Nothing else enables it.
 stand-in = []
+
+# The OS keyring (KeyringKeyStore): Secret Service on Linux, the Keychain
+# on macOS, the only platforms built (Windows is not supported).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+keyring = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Its own tests (tests/*.rs) build it with the test-only features.

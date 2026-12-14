@@ -69,12 +69,14 @@ pub trait KeyStore: Send + Sync {
     /// [`KeyStoreError::Backend`].
     fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
 
-    /// Keep `secret` under `name` only if there is nothing there yet, in
-    /// one step: `false` if there was, and nothing changes. Two runtimes
-    /// that each make a key at once can't both keep theirs: the one that
-    /// gets `false` reads the stored key instead. A file backend creates the
-    /// entry with `O_EXCL` (or the platform's equivalent), a keyring
-    /// backend with its own create-only call; never a check, then a write.
+    /// Keep `secret` under `name` only if there is nothing there yet:
+    /// `false` if there was, and nothing changes. Two writers that each make
+    /// a key at once can't both keep theirs: the one that gets `false`
+    /// reads the stored key instead. A file backend creates the entry in one
+    /// step (a link, which refuses an existing name). The OS keyring has no
+    /// create-only call, so a keyring backend reads, then writes: safe
+    /// because every writer of a data directory's entries holds its
+    /// exclusive lock (the runtimes, and the identity export and import).
     ///
     /// # Errors
     ///
