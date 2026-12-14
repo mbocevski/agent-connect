@@ -81,7 +81,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
         revoke: &mut (dyn Delay + Send),
     ) -> Result<Option<f64>, GroupError> {
-        crate::groups::revoke_closed_invites(&TimerInvites { node: self }, revoke).await
+        crate::groups::revoke_closed_invites(&NodeInvites { node: self }, revoke).await
     }
 
     fn timer_backoff(&self) -> Backoff {
@@ -122,7 +122,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// `f` in one short transaction of the runtime database.
-    fn stored<R>(
+    pub(super) fn stored<R>(
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, GroupError> {
@@ -165,12 +165,13 @@ fn kind(e: &GroupError) -> &'static str {
     }
 }
 
-/// The invites as the timer sees them: outside any transaction.
-struct TimerInvites<'n, T: Transport, M: Timer> {
-    node: &'n Node<T, M>,
+/// The invites as the timer and the invite routes see them: outside any
+/// transaction.
+pub(super) struct NodeInvites<'n, T: Transport, M: Timer> {
+    pub(super) node: &'n Node<T, M>,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> InviteHost for TimerInvites<'_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> InviteHost for NodeInvites<'_, T, M> {
     fn now(&self) -> i64 {
         self.node.now_secs()
     }
@@ -355,7 +356,7 @@ mod tests {
         assert!(!woken(&node), "taken once");
         crate::receive::Dispatching::wake_groups(&node);
         assert!(woken(&node), "outside a transaction: at once");
-        InviteHost::wake(&TimerInvites { node: &node });
+        InviteHost::wake(&NodeInvites { node: &node });
         assert!(woken(&node), "the timer's own host");
         node.stop().await;
     }
@@ -498,7 +499,7 @@ mod tests {
         // A revocation whose `ts` can't be stored never reaches the relay:
         // a failure that stops the pass, never a relay's code (which a
         // pass would take as revoked).
-        let revoked = TimerInvites { node: &node }.revoke_invite("i").await;
+        let revoked = NodeInvites { node: &node }.revoke_invite("i").await;
         assert_eq!(revoked, Err(RevokeFailure::Other("stopped".into())));
         assert_eq!(kind(&GroupError::Failed("x".into())), "Failed");
         assert_eq!(kind(&GroupError::Corrupt("x".into())), "Corrupt");

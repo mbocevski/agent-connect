@@ -192,6 +192,8 @@
 "test_introductions.py::test_at_most_sixteen_introducers" = "uses MAX_INTRODUCERS from agentconnect.runtime.trust"
 "test_introductions.py::test_narrowing_drops_introducers_or_requires_verification" = "uses INTRODUCTIONS from agentconnect.runtime.trust"
 "test_introductions.py::test_the_kinds_defaults" = "uses INTRODUCTIONS from agentconnect.runtime.trust"
+"test_invite_ttl.py::test_a_ttl_at_either_bound_is_taken" = "uses MAX_INVITE_TTL_SECS from agentconnect.runtime.api"
+"test_invite_ttl.py::test_a_ttl_outside_the_cores_bounds_is_a_bad_request" = "uses ApiError from agentconnect.runtime.api"
 "test_isolation.py::test_daemon_run_refuses_a_newer_database_without_a_traceback" = "uses SchemaTooNewError from agentconnect.store"
 "test_join_ledger.py::test_a_bad_signature_is_dropped_with_an_audit_row" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_a_clock_ahead_at_boot_forgets_nothing" = "uses Engine from agentconnect.runtime.engine"

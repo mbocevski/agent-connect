@@ -499,7 +499,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "POST",
         "/v0/groups/{gid}/invites",
         "_create_invite",
-        "Create an invite. `ttl_secs` defaults to 86400 and `max_uses` to 1; "
+        "Create an invite. `ttl_secs` (1 to 604800, 7 days) defaults to 86400 and "
+        "`max_uses` to 1; "
         "`inviter_name` defaults to the daemon's display name. `replica: true` (human "
         "token only, else `403 human_only`) makes it an invite for another instance of "
         "this identity: it is allowed whatever the group's `invite` says, and join requests "
@@ -1716,6 +1717,10 @@ def _str(body: dict[str, Any], key: str, default: str | None = None) -> str:
     return value
 
 
+# The longest an invite may last: the core's (`invite::MAX_TTL`, SPEC 4.3).
+MAX_INVITE_TTL_SECS = 7 * 86_400
+
+
 def _int(body: dict[str, Any], key: str, default: int) -> int:
     value = body.get(key, default)
     if not isinstance(value, int) or isinstance(value, bool):
@@ -1931,6 +1936,11 @@ class ApiServer:
             msg = "pinned_only, no_fallback and or_introduced are booleans"
             raise ApiError(400, "bad_request", msg)
         ttl_secs, max_uses = _int(b, "ttl_secs", 86_400), _int(b, "max_uses", 1)
+        if not 1 <= ttl_secs <= MAX_INVITE_TTL_SECS:
+            # The core's bounds (SPEC 4.3): a request outside them is the
+            # caller's mistake, never the daemon's failure.
+            msg = f"ttl_secs must be 1 to {MAX_INVITE_TTL_SECS} (7 days)"
+            raise ApiError(400, "bad_request", msg)
         if pinned_only or no_fallback or or_introduced:
             if p.get(SCOPE) != "human":
                 raise ApiError(403, "human_only", "a --pinned-only invite needs the human token")

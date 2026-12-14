@@ -1,0 +1,781 @@
+//! The invites' host on the node ([`InviteApiHost`]), for the invite routes
+//! (creating, revoking and inspecting an invite) over [`NodeInvites`], the
+//! group timer's host for closing them: outside any transaction, each store
+//! call its own short one, as the Python's store commits each, and the
+//! relay's REST calls awaited outside them.
+//!
+//! Accepting an invite isn't on the node yet: its join request, its join's
+//! record and its frame through the outbox answer their seam.
+
+use agentconnect_core::invite::{Invite, InviteLink};
+use futures_util::future::BoxFuture;
+
+use super::Node;
+use super::group_timer::NodeInvites;
+use crate::config::Config;
+use crate::errors::ApiError;
+use crate::groups::GroupError;
+use crate::invites::InviteApiHost;
+use crate::platform::{Timer, Transport};
+use crate::pyjson::Json;
+use crate::relay::RelayError;
+use crate::store::invites::{self, InviteRow, NewInvite};
+use crate::store::{kv, members};
+
+/// The port accepting an invite waits for on the node: its join request,
+/// the join's record and its frame through the outbox.
+const ACCEPT: &str = "invite acceptance";
+
+/// What the invites' host keeps on the node: what it reads of the
+/// configuration, and the invites being registered in this run
+/// (`_registering`).
+#[derive(Debug)]
+pub(super) struct InviteState {
+    /// `config.display_name`, an invite's inviter by default.
+    display_name: String,
+    /// `config.relay_host`, the relay an invite is for.
+    relay_host: String,
+    /// `policy.join_ledger_per_invite`.
+    join_ledger_per_invite: i64,
+    /// The invites being registered in this run.
+    registering: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl InviteState {
+    pub(super) fn of(config: &Config) -> Self {
+        Self {
+            registering: std::sync::Mutex::new(std::collections::HashSet::new()),
+            display_name: config.display_name.clone(),
+            relay_host: config.relay_host.clone(),
+            join_ledger_per_invite: config
+                .policy_limits
+                .iter()
+                .find(|(key, _)| *key == "join_ledger_per_invite")
+                .map_or(crate::config::MIN_JOIN_LEDGER_PER_INVITE, |(_, v)| *v),
+        }
+    }
+}
+
+/// The core's failure, as the API answers an error that isn't the
+/// daemon's: `500 internal`, by its kind.
+fn core(e: &agentconnect_core::Error) -> GroupError {
+    GroupError::Failed(format!("core: {}", e.kind().as_str()))
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'_, T, M> {
+    fn me(&self) -> String {
+        self.node.me()
+    }
+
+    fn instance_id_hex(&self) -> String {
+        self.node.instance().cert().instance_id_hex()
+    }
+
+    fn mailbox(&self) -> String {
+        self.node.mailbox()
+    }
+
+    fn display_name(&self) -> String {
+        self.node.invites.display_name.clone()
+    }
+
+    fn relay_host(&self) -> String {
+        self.node.invites.relay_host.clone()
+    }
+
+    fn require_rules_active(&self) -> Result<(), ApiError> {
+        if self.node.isolation().rules_active {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                409,
+                "needs_isolation",
+                crate::rules::NEEDS_ISOLATION,
+            ))
+        }
+    }
+
+    fn join_ledger_per_invite(&self) -> i64 {
+        self.node.invites.join_ledger_per_invite
+    }
+
+    /// `_join_capacity`: the core ledger's default capacity.
+    fn join_capacity(&self) -> i64 {
+        i64::try_from(agentconnect_core::ledger::DEFAULT_LEDGER_CAPACITY).unwrap_or(i64::MAX)
+    }
+
+    /// `client.create_invite(relay_host, ttl_secs)`.
+    fn new_invite(&self, ttl_secs: u64) -> Result<Invite, GroupError> {
+        let databases = self
+            .node
+            .databases()
+            .ok_or_else(|| GroupError::Failed("stopped".into()))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Invite::create(
+            client.rng(),
+            client.clock(),
+            &self.node.invites.relay_host,
+            std::time::Duration::from_secs(ttl_secs),
+        )
+        .map_err(|e| core(&e))
+    }
+
+    /// The group's leaves (`len(client.members(gid))`); a group the core
+    /// doesn't hold fails, as core-py's lookup raises.
+    fn member_count(&self, group_id: &str) -> Result<usize, GroupError> {
+        let gid =
+            agentconnect_core::encoding::b64_decode(group_id, "group_id").map_err(|e| core(&e))?;
+        let databases = self
+            .node
+            .databases()
+            .ok_or_else(|| GroupError::Failed("stopped".into()))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = client
+            .load_group(&gid)
+            .map_err(|e| core(&e))?
+            .ok_or_else(|| core(&agentconnect_core::Error::Malformed("unknown group id")))?;
+        group.members().map(|m| m.len()).map_err(|e| core(&e))
+    }
+
+    fn stored_members(&self, group_id: &str) -> Result<Vec<String>, GroupError> {
+        self.node.stored(|tx| {
+            Ok(members::of(tx, group_id)?
+                .into_iter()
+                .map(|m| m.identity)
+                .collect())
+        })
+    }
+
+    fn in_transaction(&self) -> bool {
+        crate::platform::in_transaction()
+    }
+
+    fn add_invite(&self, invite: &NewInvite<'_>) -> Result<(), GroupError> {
+        let now = self.node.now_secs();
+        self.node.stored(|tx| invites::add_invite(tx, invite, now))
+    }
+
+    fn delete_invite(&self, invite_id: &str) -> Result<(), GroupError> {
+        self.node.stored(|tx| invites::delete_invite(tx, invite_id))
+    }
+
+    fn invite(&self, invite_id: &str) -> Result<Option<InviteRow>, GroupError> {
+        self.node.stored(|tx| invites::invite(tx, invite_id))
+    }
+
+    fn put_secret(&self, name: &str, secret: &[u8]) -> Result<(), GroupError> {
+        self.node
+            .keys()
+            .put(name, secret)
+            .map_err(|_| GroupError::Failed("KeyStoreError".into()))
+    }
+
+    fn set_registering(&self, invite_id: &str, registering: bool) {
+        let mut set = super::lock(&self.node.invites.registering);
+        if registering {
+            set.insert(invite_id.to_owned());
+        } else {
+            set.remove(invite_id);
+        }
+    }
+
+    fn registering(&self, invite_id: &str) -> bool {
+        super::lock(&self.node.invites.registering).contains(invite_id)
+    }
+
+    /// The node runs no failpoints.
+    fn hit(&self, _: &str) -> Result<(), GroupError> {
+        Ok(())
+    }
+
+    fn register_invite<'a>(&'a self, meta: &'a Json) -> BoxFuture<'a, Result<(), RelayError>> {
+        // The service builds the metadata as an object.
+        let meta = serde_json::Value::from(meta)
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { self.node.rest().create_invite(meta).await.map(drop) })
+    }
+
+    fn relay_revoke<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), RelayError>> {
+        Box::pin(self.node.rest().revoke_invite(invite_id))
+    }
+
+    fn invite_meta<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<Json, RelayError>> {
+        Box::pin(async move {
+            let meta = self.node.rest().invite_meta(invite_id).await?;
+            Ok(Json::from(&meta))
+        })
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<String>, GroupError> {
+        self.node.stored(|tx| kv::get(tx, key))
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), GroupError> {
+        self.node.stored(|tx| kv::set(tx, key, value))
+    }
+
+    fn create_join_request(&self, _: &InviteLink, _: &str) -> Result<Vec<u8>, String> {
+        Err(format!("not_ported: {ACCEPT}"))
+    }
+
+    fn add_join(&self, _: &str, _: &Json, _: &str) -> Result<(), GroupError> {
+        Err(GroupError::Failed(format!("not_ported: {ACCEPT}")))
+    }
+
+    fn new_msg_id(&self) -> String {
+        self.node.new_msg_id().unwrap_or_default()
+    }
+
+    fn enqueue_frame(&self, _: Json) -> Result<(), GroupError> {
+        Err(GroupError::Failed(format!("not_ported: {ACCEPT}")))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The invites' host over this node.
+    pub(super) fn invites_host(&self) -> NodeInvites<'_, T, M> {
+        NodeInvites { node: self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The invite routes on the node, over the data-directory fixture and a
+    //! relay this test answers.
+
+    use std::sync::{Arc, Mutex};
+
+    use agentconnect_core::clock::FakeClock;
+    use serde_json::{Value, json};
+
+    use crate::groups::GroupError;
+    use crate::invites::InviteApiHost as _;
+    use crate::node::Node;
+    use crate::node::api::Caller;
+    use crate::node::test_support::node_over;
+    use crate::platform::{
+        HttpRequest, HttpResponse, KeyStore as _, ManualTimer, MemoryKeyStore, MemoryTransport,
+        SqlValue, Storage as _,
+    };
+    use crate::pyjson::Json;
+    use crate::tokens::HumanDigest;
+
+    type Answers = Arc<Mutex<Vec<(u16, Value)>>>;
+
+    struct World {
+        _dir: tempfile::TempDir,
+        node: Node<MemoryTransport, ManualTimer>,
+        relay: Arc<MemoryTransport>,
+        keys: Arc<MemoryKeyStore>,
+        group: String,
+        /// What the relay answers next, in order; then 200 `{}`.
+        answers: Answers,
+    }
+
+    fn world() -> World {
+        let answers: Answers = Arc::new(Mutex::new(Vec::new()));
+        let next = Arc::clone(&answers);
+        let (relay, _links) = MemoryTransport::new(move |_: &HttpRequest| {
+            let mut queue = next.lock().unwrap();
+            let (status, body) = if queue.is_empty() {
+                (200, json!({}))
+            } else {
+                queue.remove(0)
+            };
+            Ok(HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: body.to_string().into_bytes(),
+            })
+        });
+        let relay = Arc::new(relay);
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let (dir, node, group) = node_over(
+            Arc::clone(&clock),
+            Arc::new(ManualTimer::new(clock)),
+            Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
+            Arc::clone(&relay),
+        );
+        World {
+            _dir: dir,
+            node,
+            relay,
+            keys,
+            group,
+            answers,
+        }
+    }
+
+    fn body(v: &Value) -> Json {
+        Json::from(v)
+    }
+
+    fn answer(w: &World, status: u16, body: Value) {
+        w.answers.lock().unwrap().push((status, body));
+    }
+
+    fn requests(w: &World) -> Vec<(String, String)> {
+        w.relay
+            .requests()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.url
+                        .rsplit_once("/v0/")
+                        .map(|(_, p)| p.to_owned())
+                        .unwrap_or(r.url),
+                )
+            })
+            .collect()
+    }
+
+    fn status(w: &World, invite_id: &str) -> Option<String> {
+        let rows = w
+            .node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT status FROM invites WHERE invite_id = ?",
+                    &[SqlValue::Text(invite_id.into())],
+                )
+            })
+            .unwrap();
+        rows.first().map(|r| match &r[0] {
+            SqlValue::Text(t) => t.clone(),
+            other => format!("{other:?}"),
+        })
+    }
+
+    fn secret_kept(w: &World, invite_id: &str) -> bool {
+        w.keys
+            .get(&format!("invite/{invite_id}"))
+            .unwrap()
+            .is_some()
+    }
+
+    async fn created(w: &World, caller: &Caller<'_>, b: Value) -> Value {
+        Value::from(
+            &w.node
+                .create_invite(caller, &w.group, &body(&b))
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// The human's invite and the agent's are created, kept open with
+    /// their secrets, and registered at the relay with their public
+    /// metadata only; the answer carries the URL for the caller.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_invite_is_created_registered_and_answered() {
+        let w = world();
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        let made = created(&w, &human, json!({"ttl_secs": 600, "inviter_name": "Ann"})).await;
+        let id = made["invite_id"].as_str().unwrap().to_owned();
+        assert!(
+            made["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://relay.test/"),
+            "{made}"
+        );
+        assert_eq!(made["expires_at"], w.node.now_secs() + 600);
+        assert_eq!(status(&w, &id).as_deref(), Some("open"));
+        assert!(secret_kept(&w, &id));
+        assert_eq!(requests(&w), [("POST".to_owned(), "invites".to_owned())]);
+        let sent: Value = serde_json::from_slice(&w.relay.requests()[0].body).unwrap();
+        assert_eq!(
+            (&sent["invite_id"], &sent["inviter_name"]),
+            (&json!(id), &json!("Ann"))
+        );
+        assert!(!String::from_utf8_lossy(&w.relay.requests()[0].body).contains('#'));
+        let agents = created(&w, &Caller::Agent, json!({})).await;
+        assert_ne!(agents["invite_id"], made["invite_id"]);
+        // A replica invite, the human's: as plain to the relay.
+        let replica = created(&w, &human, json!({"replica": true})).await;
+        assert_eq!(
+            status(&w, replica["invite_id"].as_str().unwrap()).as_deref(),
+            Some("open")
+        );
+    }
+
+    /// A plain invite is the agent's API's, for the human too: a group the
+    /// agent doesn't see is no group. Nothing reaches the relay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_group_hidden_from_the_agent_takes_no_plain_invite() {
+        let w = world();
+        w.node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+                    &[SqlValue::Text(w.group.clone())],
+                )
+            })
+            .unwrap();
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        for caller in [Caller::Agent, human] {
+            let e = w
+                .node
+                .create_invite(&caller, &w.group, &body(&json!({})))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str(), e.message.as_str()),
+                (404, "not_found", "no such active group")
+            );
+        }
+        assert_eq!(requests(&w), Vec::<(String, String)>::new());
+    }
+
+    /// A registration the relay refuses is answered with its code; the
+    /// invite is revoked there and its row and secret are gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_registration_leaves_nothing_behind() {
+        let w = world();
+        answer(&w, 409, json!({"code": "quota", "detail": "too many"}));
+        let e = w
+            .node
+            .create_invite(&Caller::Agent, &w.group, &body(&json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (502, "relay"));
+        let calls = requests(&w);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        let id = calls[1].1.trim_start_matches("invites/").to_owned();
+        assert_eq!(calls[1].0, "DELETE");
+        assert_eq!(status(&w, &id), None);
+        assert!(!secret_kept(&w, &id));
+    }
+
+    /// Revoking an invite revokes it at the relay, marks it, and forgets
+    /// its secret; one this node doesn't hold is `404`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_invite_is_revoked_at_the_relay_then_forgotten() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let id = made["invite_id"].as_str().unwrap();
+        let done = w.node.revoke_invite(&Caller::Agent, id).await.unwrap();
+        assert_eq!(Value::from(&done), json!({"revoked": id}));
+        assert_eq!(
+            requests(&w)[1],
+            ("DELETE".to_owned(), format!("invites/{id}"))
+        );
+        assert_eq!(status(&w, id).as_deref(), Some("revoked"));
+        assert!(!secret_kept(&w, id));
+        let e = w
+            .node
+            .revoke_invite(&Caller::Agent, "no-such")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str(), e.message.as_str()),
+            (404, "not_found", "no such invite")
+        );
+    }
+
+    /// Inspecting a link asks the relay for its public metadata, marked
+    /// untrusted, with a warning for one closed; a link for another relay
+    /// is refused before anything is asked, and one the relay calls closed
+    /// is `invite_not_open`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_link_is_inspected_as_its_relay_answers() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().to_owned();
+        answer(
+            &w,
+            200,
+            json!({"status": "revoked", "group_name": "Fixture"}),
+        );
+        let shown = Value::from(
+            &w.node
+                .inspect_invite(&Caller::Agent, &body(&json!({"url": url})))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(shown["untrusted"], true);
+        assert_eq!(shown["meta"]["group_name"], "Fixture");
+        assert!(shown["warning"].is_string(), "{shown}");
+        assert_eq!(requests(&w)[1].0, "GET");
+        let other = url.replace("relay.test", "relay.example.org");
+        let e = w
+            .node
+            .inspect_invite(&Caller::Agent, &body(&json!({"url": other})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "wrong_relay"));
+        answer(&w, 404, json!({"code": "invite_not_open"}));
+        let e = w
+            .node
+            .inspect_invite(&Caller::Agent, &body(&json!({"url": url})))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "invite_not_open");
+        let e = w
+            .node
+            .inspect_invite(&Caller::Agent, &body(&json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.status, e.message.as_str()),
+            (400, "url must be a string")
+        );
+        assert_eq!(requests(&w).len(), 3);
+    }
+
+    /// The routes aren't the restricted tier's; a `ttl_secs` outside the
+    /// core's bounds is refused; a `--pinned-only` invite needs the
+    /// separate-OS-user mode.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_the_routes_refuse_or_fail() {
+        let w = world();
+        let tier = Caller::Restricted;
+        let e1 = w
+            .node
+            .create_invite(&tier, &w.group, &body(&json!({})))
+            .await
+            .unwrap_err();
+        let e2 = w.node.revoke_invite(&tier, "x").await.unwrap_err();
+        let e3 = w
+            .node
+            .inspect_invite(&tier, &body(&json!({"url": "x"})))
+            .await
+            .unwrap_err();
+        for e in [e1, e2, e3] {
+            assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+        }
+        // A ttl_secs outside the core's bounds is the caller's mistake, before
+        // the group is looked up.
+        for ttl in [json!(-1), json!(0), json!(604_801), json!(u64::MAX)] {
+            let e = w
+                .node
+                .create_invite(&Caller::Agent, "no-group", &body(&json!({"ttl_secs": ttl})))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str(), e.message.as_str()),
+                (400, "bad_request", "ttl_secs must be 1 to 604800 (7 days)"),
+                "{ttl}"
+            );
+        }
+        let missing = w
+            .node
+            .create_invite(&Caller::Agent, "no-group", &body(&json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status, 404);
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        let e = w
+            .node
+            .create_invite(&human, &w.group, &body(&json!({"pinned_only": true})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "needs_isolation"));
+        assert_eq!(requests(&w), Vec::<(String, String)>::new());
+    }
+
+    /// The host's parts: what accepting an invite needs isn't on the node
+    /// yet; the rest answers from the node.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_hosts_parts_answer_from_the_node() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let host = w.node.invites_host();
+        let link =
+            agentconnect_core::invite::InviteLink::parse(made["url"].as_str().unwrap()).unwrap();
+        assert!(
+            host.create_join_request(&link, "Jo")
+                .unwrap_err()
+                .starts_with("not_ported")
+        );
+        for e in [
+            host.add_join("i", &Json::Null, "Jo").unwrap_err(),
+            host.enqueue_frame(Json::Null).unwrap_err(),
+        ] {
+            assert!(
+                matches!(e, GroupError::Failed(ref why) if why.starts_with("not_ported")),
+                "{e:?}"
+            );
+        }
+        assert_ne!(host.new_msg_id(), "");
+        host.kv_set("k", "v").unwrap();
+        assert_eq!(host.kv_get("k").unwrap().as_deref(), Some("v"));
+        assert!(!host.registering("i"));
+        host.set_registering("i", true);
+        assert!(host.registering("i"));
+        host.set_registering("i", false);
+        assert!(!host.registering("i"));
+        assert_ne!(host.stored_members(&w.group).unwrap(), Vec::<String>::new());
+        assert!(host.member_count("AAAAAAAAAAAAAAAAAAAAAA").is_err());
+        assert!(!host.in_transaction());
+        assert_eq!(host.instance_id_hex().len(), 16);
+    }
+
+    /// Every value of every row the node's database holds, as text.
+    fn all_rows(w: &World) -> String {
+        let databases = w.node.databases().unwrap();
+        let store = databases.store();
+        let tables = store
+            .transaction(|tx| tx.query("SELECT name FROM sqlite_master WHERE type = 'table'", &[]))
+            .unwrap();
+        let mut text = String::new();
+        for table in tables {
+            let SqlValue::Text(name) = &table[0] else {
+                continue;
+            };
+            let rows = store
+                .transaction(|tx| tx.query(&format!("SELECT * FROM \"{name}\""), &[]))
+                .unwrap();
+            for row in rows {
+                for value in row {
+                    match value {
+                        SqlValue::Text(t) => text.push_str(&t),
+                        SqlValue::Blob(b) => text.push_str(&String::from_utf8_lossy(&b)),
+                        _ => {}
+                    }
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// A link's secret and creating, inspecting or failing to inspect it:
+    /// the secret is in the creator's answer alone, never in an error, a
+    /// log line, a request to the relay or a stored row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_invites_secret_reaches_only_the_caller_who_made_it() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let _logging = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::TRACE,
+            move |r: crate::log::Record| sink.lock().unwrap().push(r.line("t")),
+        ));
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().to_owned();
+        let secret = url.rsplit_once("s=").unwrap().1.to_owned();
+        assert!(secret.len() >= 40, "{url}");
+        let mut errors = Vec::new();
+        answer(&w, 200, json!({"status": "open"}));
+        w.node
+            .inspect_invite(&Caller::Agent, &body(&json!({"url": url})))
+            .await
+            .unwrap();
+        answer(
+            &w,
+            404,
+            json!({"code": "invite_not_open", "detail": "gone"}),
+        );
+        answer(&w, 503, json!({"code": "unavailable", "detail": "down"}));
+        for link in [
+            url.clone(),
+            url.clone(),
+            url.replace("relay.test", "relay.example.org"),
+            url.replace("v=0", "v=9"),
+            url.replace("/i/", "/x/"),
+        ] {
+            if let Err(e) = w
+                .node
+                .inspect_invite(&Caller::Agent, &body(&json!({"url": link})))
+                .await
+            {
+                errors.push(format!("{e:?} {}", e.message));
+            }
+        }
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        let requests: Vec<String> = w
+            .relay
+            .requests()
+            .into_iter()
+            .map(|r| {
+                format!(
+                    "{} {} {:?} {}",
+                    r.method,
+                    r.url,
+                    r.headers,
+                    String::from_utf8_lossy(&r.body)
+                )
+            })
+            .collect();
+        let logged = lines.lock().unwrap().join("\n");
+        for (seen, what) in [
+            (errors.join("\n"), "errors"),
+            (requests.join("\n"), "requests"),
+            (logged, "logs"),
+            (all_rows(&w), "rows"),
+        ] {
+            assert!(
+                !seen.contains(&secret),
+                "the secret is in the {what}: {seen}"
+            );
+        }
+    }
+
+    /// The agent's replica invite and `--pinned-only` ones (each of its
+    /// three flags) are refused, as the Python refuses them: nothing is
+    /// stored or sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_agent_is_refused_each_of_the_humans_invites() {
+        let w = world();
+        for (flags, message) in [
+            (
+                json!({"replica": true}),
+                "a replica invite needs the human token",
+            ),
+            (
+                json!({"pinned_only": true}),
+                "a --pinned-only invite needs the human token",
+            ),
+            (
+                json!({"no_fallback": true}),
+                "a --pinned-only invite needs the human token",
+            ),
+            (
+                json!({"or_introduced": true}),
+                "a --pinned-only invite needs the human token",
+            ),
+            (
+                json!({"replica": true, "pinned_only": true}),
+                "a --pinned-only invite needs the human token",
+            ),
+        ] {
+            let e = w
+                .node
+                .create_invite(&Caller::Agent, &w.group, &body(&flags))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str(), e.message.as_str()),
+                (403, "human_only", message),
+                "{flags}"
+            );
+        }
+        assert_eq!(requests(&w), Vec::<(String, String)>::new());
+        let rows = w
+            .node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query("SELECT 1 FROM invites", &[]))
+            .unwrap();
+        assert_eq!(rows.len(), 0);
+    }
+}

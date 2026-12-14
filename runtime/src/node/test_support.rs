@@ -82,6 +82,19 @@ pub(crate) fn node_with<
     )
 }
 
+/// [`node_on_keys`] over `transport`: a test's relay, for one.
+pub(crate) fn node_over<
+    T: crate::platform::Transport + 'static,
+    M: crate::platform::Timer + 'static,
+>(
+    clock: Arc<FakeClock>,
+    timer: Arc<M>,
+    keys: Arc<dyn KeyStore>,
+    transport: Arc<T>,
+) -> (tempfile::TempDir, Node<T, M>, String) {
+    node_set_up(clock, timer, keys, transport, |_| {})
+}
+
 fn node_set_up<T: crate::platform::Transport + 'static, M: crate::platform::Timer + 'static>(
     clock: Arc<FakeClock>,
     timer: Arc<M>,
