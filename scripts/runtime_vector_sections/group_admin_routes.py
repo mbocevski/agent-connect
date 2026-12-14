@@ -106,7 +106,16 @@ def vectors(gen: Any) -> dict[str, Any]:
     s = cast("Any", server)
     cases: list[dict[str, Any]] = []
     policy_keys = ["require_verified", "floor", "max_turns", "freshness", "succession"]
-    for body in _bodies(rng, policy_keys):
+    # An allowed change with another field beside it, in either order: the
+    # agent's is refused whole, as Python's key check does.
+    extra: list[dict[str, Any]] = [
+        {"require_verified": True, "floor": "free"},
+        {"floor": "free", "require_verified": True},
+        {"require_verified": True, "max_turns": 3},
+        # A field sorting after require_verified, whatever the reader's order.
+        {"require_verified": True, "succession": {"quorum": 1}},
+    ]
+    for body in [*extra, *_bodies(rng, policy_keys)]:
         for scope in ("human", "agent"):
             cases.append(
                 {
