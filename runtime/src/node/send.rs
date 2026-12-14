@@ -1402,6 +1402,54 @@ mod tests {
         );
     }
 
+    /// A commit that queues a row and forgets its group (found gone): the
+    /// group is forgotten first, then the outbox woken. Forgetting a group
+    /// drops nothing the store holds, so the row queued in that commit
+    /// stays, and the woken outbox finds no group in the core to seal for:
+    /// nothing goes out for a group the same commit forgot.
+    #[tokio::test]
+    async fn a_commit_that_forgets_a_group_keeps_its_row_and_wakes_the_outbox_after() {
+        let (_dir, node, group) = node();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        let in_core = |node: &Native| {
+            node.databases()
+                .unwrap()
+                .client()
+                .lock()
+                .unwrap()
+                .load_group(&gid)
+                .unwrap()
+                .is_some()
+        };
+        assert!(in_core(&node));
+        let wakes = node.outbox_wakes();
+        node.transact(None, |t| {
+            t.stored(|tx| {
+                tx.execute(
+                    "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                     VALUES ('app', ?, '{\"msg_id\": \"m-f\"}', 0)",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })?;
+            t.wake_outbox();
+            t.forget_group_later(&group);
+            assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+            Ok::<_, crate::inbound::Failure>(())
+        })
+        .unwrap();
+        assert!(!in_core(&node), "forgotten once it committed");
+        assert_eq!(node.outbox_wakes(), wakes + 1, "and the outbox woken");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE json_extract(payload, '$.msg_id') = 'm-f'"
+            )[0][0],
+            SqlValue::Integer(1),
+            "its row kept"
+        );
+    }
+
     /// A human's `control.resume` starts the loop guard again.
     #[tokio::test]
     async fn a_humans_resume_resets_the_loop_guard() {
