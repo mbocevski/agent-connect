@@ -573,8 +573,10 @@ pub fn would_hold(
 
 // -- hearing beacons -------------------------------------------------------------
 
-/// What hearing a beacon writes through the runtime.
-pub trait FreshHost: FreshRead + Sync {
+/// What hearing a beacon writes through the runtime. Not `Sync`: the
+/// node's host works over one of its transactions, which stays on its
+/// thread, and drives the hooks to their end there.
+pub trait FreshHost: FreshRead {
     /// Store `value` under `key` (`kv_set`).
     ///
     /// # Errors

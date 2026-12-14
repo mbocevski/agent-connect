@@ -291,6 +291,8 @@ pub struct Node<T: Transport, M: Timer> {
     send: send::SendState,
     /// The outbox worker's scheduling.
     outbox: outbox::OutboxState,
+    /// The freshness timer ([`Node::fresh_worker`]).
+    fresh: fresh::FreshState,
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
     /// Wakes the group timer (`GroupService.wake`).
@@ -517,6 +519,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             send: send::SendState::default(),
             outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),
+            fresh: fresh::FreshState::default(),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
@@ -713,6 +716,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "outbox", move || {
             let node = Arc::clone(&node);
             Box::pin(async move { node.outbox_worker().await })
+        });
+        // This instance's own beacons, and each group's freshness as credits
+        // lapse (SPEC 9.5).
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "freshness", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.fresh_worker().await })
         });
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
