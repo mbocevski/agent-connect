@@ -22,10 +22,6 @@ use crate::relay::RelayError;
 use crate::store::invites::{self, InviteRow, NewInvite};
 use crate::store::{kv, members};
 
-/// The port accepting an invite waits for on the node: its join request,
-/// the join's record and its frame through the outbox.
-const ACCEPT: &str = "invite acceptance";
-
 /// What the invites' host keeps on the node: what it reads of the
 /// configuration, and the invites being registered in this run
 /// (`_registering`).
@@ -222,20 +218,43 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         self.node.stored(|tx| kv::set(tx, key, value))
     }
 
-    fn create_join_request(&self, _: &InviteLink, _: &str) -> Result<Vec<u8>, String> {
-        Err(format!("not_ported: {ACCEPT}"))
+    /// Under the core's client lock, outside any store transaction (the
+    /// accept holds none); a refusal is the core's message, as the
+    /// binding's `AgentConnectError` carries it.
+    fn create_join_request(
+        &self,
+        link: &InviteLink,
+        display_name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let databases = self.node.databases().ok_or_else(|| "stopped".to_owned())?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        client
+            .create_join_request(link.secret(), display_name)
+            .and_then(|request| request.to_json())
+            .map_err(|e| e.to_string())
     }
 
-    fn add_join(&self, _: &str, _: &Json, _: &str) -> Result<(), GroupError> {
-        Err(GroupError::Failed(format!("not_ported: {ACCEPT}")))
+    fn add_join(&self, invite_id: &str, meta: &Json, display_name: &str) -> Result<(), GroupError> {
+        let now = self.node.now_secs();
+        self.node
+            .stored(|tx| invites::add_join(tx, invite_id, meta, display_name, now))
     }
 
     fn new_msg_id(&self) -> String {
         self.node.new_msg_id().unwrap_or_default()
     }
 
-    fn enqueue_frame(&self, _: Json) -> Result<(), GroupError> {
-        Err(GroupError::Failed(format!("not_ported: {ACCEPT}")))
+    /// One transaction, then the outbox's wake (`_enqueue`).
+    fn enqueue_frame(&self, payload: Json) -> Result<(), GroupError> {
+        let now = self.node.now_secs();
+        self.node.stored(|tx| {
+            crate::store::outbox::enqueue(tx, "frame", None, &payload, now).map(drop)
+        })?;
+        self.node.wake_outbox();
+        Ok(())
     }
 }
 
@@ -256,7 +275,6 @@ mod tests {
     use agentconnect_core::clock::FakeClock;
     use serde_json::{Value, json};
 
-    use crate::groups::GroupError;
     use crate::invites::InviteApiHost as _;
     use crate::node::Node;
     use crate::node::api::Caller;
@@ -373,6 +391,21 @@ mod tests {
             .get(&format!("invite/{invite_id}"))
             .unwrap()
             .is_some()
+    }
+
+    /// The one row's one column `sql` reads, as text.
+    fn column(w: &World, sql: &str) -> String {
+        let rows = w
+            .node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(sql, &[]))
+            .unwrap();
+        match &rows[0][0] {
+            SqlValue::Text(t) => t.clone(),
+            other => format!("{other:?}"),
+        }
     }
 
     async fn created(w: &World, caller: &Caller<'_>, b: Value) -> Value {
@@ -549,6 +582,124 @@ mod tests {
         assert_eq!(requests(&w).len(), 3);
     }
 
+    /// An invite is accepted as the Python accepts it: the relay says it is
+    /// open, the join's secret (its URL) is kept, the join starts pending and
+    /// its request goes out through the outbox as a `join` frame.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_invite_is_accepted_through_the_outbox() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().to_owned();
+        let invite_id = made["invite_id"].as_str().unwrap().to_owned();
+        answer(&w, 200, json!({"status": "open", "group_name": "Fixture"}));
+        let wakes = w.node.outbox_wakes();
+        let accepted = Value::from(
+            &w.node
+                .accept_invite(
+                    &Caller::Agent,
+                    &body(&json!({"url": url, "display_name": "Jo"})),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(accepted["invite_id"], invite_id);
+        assert_eq!(accepted["status"], "pending");
+        assert_eq!(accepted["meta"]["status"], "open");
+        let kept = w.keys.get(&format!("join/{invite_id}")).unwrap().unwrap();
+        assert_eq!(kept.as_slice(), url.as_bytes());
+        assert_eq!(
+            column(
+                &w,
+                &format!("SELECT status FROM joins WHERE invite_id = '{invite_id}'")
+            ),
+            "pending"
+        );
+        let row: Value = serde_json::from_str(&column(
+            &w,
+            &format!("SELECT payload FROM outbox WHERE json_extract(payload, '$.frame.invite_id') = '{invite_id}'"),
+        ))
+        .unwrap();
+        let frame = &row["frame"];
+        assert_eq!(
+            (frame["t"].as_str(), frame["invite_id"].as_str()),
+            (Some("join"), Some(invite_id.as_str()))
+        );
+        let env = &frame["env"];
+        assert_eq!(env["kind"], "join_request");
+        assert_eq!(env["sender"], w.node.mailbox());
+        assert_eq!(env["msg_id"], row["msg_id"]);
+        assert!(env["ct"].as_str().is_some_and(|ct| !ct.is_empty()));
+        assert_eq!(w.node.outbox_wakes(), wakes + 1);
+    }
+
+    /// The human accepts through the route as the agent does, and the
+    /// human's rejoin reaches the rejoin: a group this instance is still
+    /// in is refused before anything of the invite is kept.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_human_accepts_and_asks_to_rejoin_through_the_route() {
+        let w = world();
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().to_owned();
+        let invite_id = made["invite_id"].as_str().unwrap().to_owned();
+        let e = w
+            .node
+            .accept_invite(&human, &body(&json!({"url": url, "rejoin": w.group})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "not_rejoinable"));
+        assert!(w.keys.get(&format!("join/{invite_id}")).unwrap().is_none());
+        answer(&w, 200, json!({"status": "open"}));
+        let accepted = Value::from(
+            &w.node
+                .accept_invite(&human, &body(&json!({"url": url})))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(accepted["status"], "pending");
+    }
+
+    /// Accepting is refused, with nothing kept, for an invite that isn't
+    /// open, the agent's rejoin, and the restricted tier.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_accept_is_refused_with_nothing_kept() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().to_owned();
+        let invite_id = made["invite_id"].as_str().unwrap().to_owned();
+        answer(&w, 200, json!({"status": "exhausted"}));
+        let e = w
+            .node
+            .accept_invite(&Caller::Agent, &body(&json!({"url": url})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "invite_not_open"));
+        let e = w
+            .node
+            .accept_invite(
+                &Caller::Agent,
+                &body(&json!({"url": url, "rejoin": w.group})),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (403, "human_only"));
+        let e = w
+            .node
+            .accept_invite(&Caller::Restricted, &body(&json!({"url": url})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
+        assert!(w.keys.get(&format!("join/{invite_id}")).unwrap().is_none());
+        assert_eq!(
+            column(
+                &w,
+                "SELECT COUNT(*) FROM outbox WHERE json_extract(payload, '$.frame.t') = 'join'"
+            ),
+            "Integer(0)"
+        );
+    }
+
     /// The routes aren't the restricted tier's; a `ttl_secs` outside the
     /// core's bounds is refused; a `--pinned-only` invite needs the
     /// separate-OS-user mode.
@@ -601,8 +752,9 @@ mod tests {
         assert_eq!(requests(&w), Vec::<(String, String)>::new());
     }
 
-    /// The host's parts: what accepting an invite needs isn't on the node
-    /// yet; the rest answers from the node.
+    /// The host's parts answer from the node: a join request is the core's
+    /// JSON, a join is started pending, a frame row is queued and the outbox
+    /// woken.
     #[tokio::test(flavor = "current_thread")]
     async fn the_hosts_parts_answer_from_the_node() {
         let w = world();
@@ -610,20 +762,29 @@ mod tests {
         let host = w.node.invites_host();
         let link =
             agentconnect_core::invite::InviteLink::parse(made["url"].as_str().unwrap()).unwrap();
+        let request = host.create_join_request(&link, "Jo").unwrap();
+        let request: Value = serde_json::from_slice(&request).unwrap();
+        assert!(request.is_object(), "{request}");
         assert!(
-            host.create_join_request(&link, "Jo")
-                .unwrap_err()
-                .starts_with("not_ported")
+            host.create_join_request(&link, &"x".repeat(10_000))
+                .is_err()
         );
-        for e in [
-            host.add_join("i", &Json::Null, "Jo").unwrap_err(),
-            host.enqueue_frame(Json::Null).unwrap_err(),
-        ] {
-            assert!(
-                matches!(e, GroupError::Failed(ref why) if why.starts_with("not_ported")),
-                "{e:?}"
-            );
-        }
+        host.add_join("inv-j", &Json::Null, "Jo").unwrap();
+        assert_eq!(
+            column(&w, "SELECT status FROM joins WHERE invite_id = 'inv-j'"),
+            "pending"
+        );
+        let wakes = w.node.outbox_wakes();
+        host.enqueue_frame(body(&json!({"frame": {"t": "join"}, "msg_id": "m"})))
+            .unwrap();
+        assert_eq!(
+            column(
+                &w,
+                "SELECT kind FROM outbox WHERE json_extract(payload, '$.msg_id') = 'm'"
+            ),
+            "frame"
+        );
+        assert_eq!(w.node.outbox_wakes(), wakes + 1);
         assert_ne!(host.new_msg_id(), "");
         host.kv_set("k", "v").unwrap();
         assert_eq!(host.kv_get("k").unwrap().as_deref(), Some("v"));

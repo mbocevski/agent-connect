@@ -150,6 +150,46 @@ pub(crate) fn inspect(body: &Json) -> Result<Zeroizing<String>, ApiError> {
     }
 }
 
+/// What `_accept` reads of a request: the invite's URL (its secret in
+/// the fragment, wiped once read), an optional display name, and an
+/// optional group to rejoin.
+pub(crate) struct Accept {
+    pub(crate) url: Zeroizing<String>,
+    pub(crate) display_name: Option<String>,
+    pub(crate) rejoin: Option<String>,
+}
+
+/// `_accept`'s reading of `body`, in the Python's order: the display
+/// name's type, the rejoin's type, the human token for a rejoin, then the
+/// URL.
+///
+/// # Errors
+///
+/// `400 bad_request` for a field of the wrong type; `403 human_only` for
+/// a rejoin without the human token (`human` false).
+pub(crate) fn accept(body: &Json, human: bool) -> Result<Accept, ApiError> {
+    let display_name = match body.get("display_name") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(name)) => Some(name.clone()),
+        Some(_) => return Err(bad("display_name must be a string")),
+    };
+    let rejoin = match body.get("rejoin") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(group_id)) => Some(group_id.clone()),
+        Some(_) => return Err(bad("rejoin must be a group id")),
+    };
+    // A rejoin replaces what the daemon holds of a group (SPEC §9.1): the
+    // human's decision, never the agent's.
+    if rejoin.is_some() && !human {
+        return Err(refuse(403, "human_only", "a rejoin needs the human token"));
+    }
+    Ok(Accept {
+        url: inspect(body)?,
+        display_name,
+        rejoin,
+    })
+}
+
 /// An invite service's error, as the API answers it: a refusal as it is;
 /// anything else, `500 internal`.
 fn answered(e: GroupError) -> ApiError {
@@ -257,6 +297,43 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .map_err(answered)
     }
 
+    /// `POST /v0/invites/accept` (`_accept`): send the join request for
+    /// an invite URL, the join pending the inviter's human. `rejoin` (a
+    /// group id) rejoins a group this instance was removed from, left or is
+    /// out of sync with: the human's decision only.
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` for a field of the wrong type, a URL that isn't
+    /// an invite link, or a request the core refuses; `403 human_only` for
+    /// the agent's rejoin; `wrong_relay`, `invite_not_open`,
+    /// `not_rejoinable` or `rejoin_unverifiable`; `500 internal` for a
+    /// failure.
+    pub async fn accept_invite(&self, caller: &Caller<'_>, body: &Json) -> Result<Json, ApiError> {
+        if matches!(caller, Caller::Restricted) {
+            return Err(not_for_the_tier());
+        }
+        let human = match caller {
+            Caller::Human(proof) => Some(proof),
+            _ => None,
+        };
+        let Accept {
+            url,
+            display_name,
+            rejoin,
+        } = accept(body, human.is_some())?;
+        let host = self.invites_host();
+        let name = display_name.as_deref();
+        match (rejoin, human) {
+            (Some(group_id), Some(human)) => {
+                invites::rejoin_by_invite(&host, &url, name, &group_id, human).await
+            }
+            // `accept` refused a rejoin without the human token.
+            _ => invites::accept_invite(&host, &url, name).await,
+        }
+        .map_err(answered)
+    }
+
     /// Whether `group_id` is hidden from the agent's API (`AgentApi._shown`
     /// for the agent): an approved knock's group before the knocker is in,
     /// a tier group, or none at all.
@@ -271,7 +348,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{Create, create, inspect};
+    use super::{Create, accept, create, inspect};
     use crate::pyjson::Json;
     use crate::tokens::HumanDigest;
 
@@ -336,6 +413,20 @@ mod tests {
                         Value::Null,
                         json!([{"call": "inspect_invite", "args": [url.as_str()], "kw": {}}]),
                     ),
+                    Err(e) => (refusal(&e), json!([])),
+                },
+                "accept" => match accept(&body, human.is_some()) {
+                    Ok(a) => {
+                        let call = match &a.rejoin {
+                            Some(group_id) => {
+                                json!({"call": "rejoin", "args": [a.url.as_str(), a.display_name, group_id], "kw": {}})
+                            }
+                            None => {
+                                json!({"call": "accept_invite", "args": [a.url.as_str(), a.display_name], "kw": {}})
+                            }
+                        };
+                        (Value::Null, json!([call]))
+                    }
                     Err(e) => (refusal(&e), json!([])),
                 },
                 // The path's invite id, whatever the body holds.
