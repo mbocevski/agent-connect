@@ -38,6 +38,7 @@ use serde_json::Value;
 use super::Node;
 use crate::freshness;
 use crate::groups;
+use crate::inbound::Kind;
 use crate::outbox::{Queue, Refused, Scheduler};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
@@ -73,11 +74,16 @@ impl OutboxState {
     }
 }
 
-/// A store failure, as a host method reports it: retried.
+/// A store failure, as a host method reports it: retried, except what no
+/// retry passes (a corrupt row, a lock-order bug), which fails the row
+/// ([`Stop::of_storage`]).
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
-fn retried(_: StorageError) -> Stop {
-    tracing::warn!("outbox_store_failed");
-    Stop::Transient
+fn retried(e: StorageError) -> Stop {
+    let stop = Stop::of_storage(&e);
+    if stop == Stop::Transient {
+        tracing::warn!("outbox_store_failed");
+    }
+    stop
 }
 
 /// A port not landed yet: the row waits for it.
@@ -344,7 +350,11 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         let emitted = self
             .node
             .transact(None, |t| t.emit(Some(group_id), kind, None, &data))
-            .map_err(|_| Stop::Transient);
+            // What no retry passes (a lock-order refusal) fails the row.
+            .map_err(|f| match f.kind {
+                Kind::Fails => Stop::Error(f.reason),
+                _ => Stop::Transient,
+            });
         ready(emitted)
     }
 
@@ -1013,6 +1023,35 @@ mod tests {
         assert_eq!(
             plain.request(Json::Object(Vec::new()), "m").await,
             Err(Stop::NotConnected)
+        );
+    }
+
+    /// A row no reader can interpret fails alone, never retried: one
+    /// corrupt row would otherwise block its group's queue for good. A
+    /// lock-order refusal fails it the same way.
+    #[tokio::test]
+    async fn a_row_no_retry_can_read_fails_never_retried() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('app', '{group}', 'not json', 0)"
+            ),
+        );
+        let seq = match &query(&node, "SELECT MAX(seq) FROM outbox")[0][0] {
+            SqlValue::Integer(seq) => *seq,
+            other => panic!("{other:?}"),
+        };
+        let app = App::new(&node);
+        assert_eq!(app.outbox_row(seq), Err(Stop::Error("corrupt_row".into())));
+        assert_eq!(
+            retried(StorageError::LockOrder("under the client lock".into())),
+            Stop::Error("lock_order".into())
+        );
+        assert_eq!(
+            retried(StorageError::Backend("busy".into())),
+            Stop::Transient
         );
     }
 
