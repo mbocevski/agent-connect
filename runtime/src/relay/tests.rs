@@ -946,6 +946,7 @@ async fn a_full_channel_holds_the_link_and_loses_nothing() {
     let running = tokio::spawn(async move { runner.run().await });
     let peer = accept(&w, &mut incoming).await;
     link.wait_connected().await;
+    assert!(frames.is_empty(), "nothing waits yet");
     for seq in 0..10 {
         say(&peer, &json!({"t": "deliver", "seq": seq}));
     }
@@ -954,6 +955,7 @@ async fn a_full_channel_holds_the_link_and_loses_nothing() {
     }
     // Two wait in the channel; the link holds the third and reads no more.
     assert_eq!(frames.len(), 2);
+    assert!(!frames.is_empty());
     for seq in 0..10 {
         assert_eq!(frames.recv().await.unwrap()["seq"], seq);
     }

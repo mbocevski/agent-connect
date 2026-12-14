@@ -128,3 +128,24 @@ pub fn update_safety<H: SafetyHost + ?Sized>(
     host.set_overrides(group_id, &merged)?;
     shown(host, group_id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbound::Kind;
+
+    /// A failure of the store while a safety route ran is the route's
+    /// failure, whole: the same kind, group and reason.
+    #[test]
+    fn a_failure_of_the_store_is_the_routes_failure() {
+        let failure = Failure {
+            kind: Kind::Transient,
+            group_id: Some("g".into()),
+            reason: "StorageError".into(),
+        };
+        match SafetyError::from(failure.clone()) {
+            SafetyError::Failed(got) => assert_eq!(got, failure),
+            SafetyError::Refused(e) => panic!("refused: {e:?}"),
+        }
+    }
+}

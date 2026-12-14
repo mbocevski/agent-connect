@@ -871,13 +871,6 @@ impl<'a> Policy<'a> {
         self
     }
 
-    /// The same, public for the policy's own tests.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn with_refund_for_testing(self, refund: &'a mut TierRefund<'a>) -> Self {
-        self.with_refund(refund)
-    }
-
     /// This policy, with the restricted tier's daily budgets `budget`.
     #[cfg(not(any(test, feature = "testing")))]
     #[must_use]

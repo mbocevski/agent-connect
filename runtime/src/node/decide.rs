@@ -1292,6 +1292,87 @@ mod tests {
         out.unwrap()
     }
 
+    /// A task update that names no task, and an update of a task whose state
+    /// nobody acts on (it is working), are not addressed to this instance,
+    /// even from the peer this instance asked, and trigger nothing.
+    #[tokio::test]
+    async fn a_task_update_that_gives_nothing_to_act_on_addresses_nobody() {
+        let (_dir, node, group) = node();
+        let now = node.now_secs();
+        store(&node, |tx| {
+            tasks::record_request(tx, &group, "req-1", None, &[PEER], None, now)
+        });
+        let addressed = |msg_id: &str| {
+            let row = one(
+                &node,
+                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
+            );
+            let SqlValue::Text(delivery) = &row[0] else {
+                panic!("no delivery")
+            };
+            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
+        };
+        let mut nameless = inner_of(
+            "a2a.task_status",
+            &json!({"status": {"state": "input-required"}}),
+        );
+        nameless["reply_to"] = json!(["req-1"]);
+        let mut working = inner_of(
+            "a2a.task_status",
+            &json!({"taskId": "t-1", "status": {"state": "working"}}),
+        );
+        working["reply_to"] = json!(["req-1"]);
+        for (msg_id, inner) in [("n-0", nameless), ("w-0", working)] {
+            receive(&node, &group, msg_id, &event_of(&inner, false), true)
+                .await
+                .unwrap();
+            assert_eq!(addressed(msg_id), false, "{msg_id}");
+        }
+        assert_eq!(
+            query(
+                &node,
+                "SELECT triggered FROM request_tasks WHERE msg_id = 'req-1'"
+            ),
+            [vec![SqlValue::Text("[]".into())]],
+            "nothing triggered the request"
+        );
+    }
+
+    /// A policy with no `floor` is a free floor, so a message to everyone is
+    /// addressed to this instance. A `floor` that names no mode (a number) is
+    /// no floor mode: nothing is addressed to this instance, which holds
+    /// neither the moderator's role nor the floor.
+    #[tokio::test]
+    async fn a_policy_without_a_floor_is_free_and_one_without_a_mode_addresses_nobody() {
+        let (_dir, node, group) = node();
+        let addressed = |msg_id: &str| {
+            let row = one(
+                &node,
+                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
+            );
+            let SqlValue::Text(delivery) = &row[0] else {
+                panic!("no delivery")
+            };
+            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
+        };
+        write(
+            &node,
+            "UPDATE groups SET policy = json_remove(policy, '$.floor')",
+        );
+        receive(&node, &group, "m-free", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(addressed("m-free"), true);
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.floor', 7)",
+        );
+        receive(&node, &group, "m-none", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(addressed("m-none"), false);
+    }
+
     /// A task update answering a request of this instance that asked the
     /// peer is granted, triggers on a state the requester acts on (once),
     /// and records it entered; a cancel is addressed only from the task's

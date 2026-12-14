@@ -347,4 +347,25 @@ mod tests {
         assert!(!strict(Ok(false)));
         assert!(strict(Ok(true)));
     }
+
+    /// The view reads what the transaction holds: the node's groups, and
+    /// this instance's id as its certificate names it.
+    #[tokio::test]
+    async fn the_view_lists_the_groups_and_names_this_instance() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                let view = node.fresh_view(&*tx);
+                let ids: Vec<String> = view.groups()?.into_iter().map(|g| g.group_id).collect();
+                assert_eq!(ids, std::slice::from_ref(&group));
+                assert_eq!(
+                    view.instance_id_hex(),
+                    node.instance.cert().instance_id_hex()
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }
