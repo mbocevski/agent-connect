@@ -31,6 +31,10 @@ pub const MAX_HUMAN_REQUESTS: usize = 16;
 /// (`MAX_RESTRICTED_REQUESTS`).
 pub const MAX_RESTRICTED_REQUESTS: usize = 16;
 
+/// `Node::admit`'s refusal of the human token from a user the gate
+/// doesn't let use it (`PeerGate.human_allowed`).
+const HUMAN_REFUSED: &str = "the human token is not accepted from this user";
+
 /// How deep a request's body may nest.
 const BODY_DEPTH: usize = 64;
 
@@ -262,7 +266,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
             restricted_allowed: conn.restricted_allowed,
         };
         let token = bearer(head);
-        let scope = match self.node.admit(token.as_ref(), access, peer)? {
+        let admitted = self.node.admit(token.as_ref(), access, peer);
+        if let Err(e) = &admitted
+            && e.message == HUMAN_REFUSED
+        {
+            // As the Python's gate logs it: the user the human token was
+            // refused from, never the token.
+            if let Some(uid) = conn.peer {
+                tracing::warn!(uid, "api_human_refused");
+            } else {
+                tracing::warn!("api_human_refused");
+            }
+        }
+        let scope = match admitted? {
             Caller::Human(_) => Scope::Human,
             Caller::Agent => Scope::Agent,
             Caller::Restricted => Scope::Restricted,

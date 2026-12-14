@@ -248,3 +248,60 @@ async fn a_scope_past_its_cap_is_answered_busy() {
     drop(held.pop());
     assert!(router.route(&request, &MAIN).is_ok());
 }
+
+/// A human token refused for its user is logged as the Python's gate logs
+/// it, `api_human_refused` with the uid, and nothing else is: not the
+/// token, and not an agent's connection from that user.
+#[tokio::test]
+async fn a_refused_human_token_is_logged_with_its_user_only() {
+    use std::sync::Mutex;
+
+    use agentconnect_runtime::log::Collector;
+    use tracing::Level;
+
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let not_human = Conn {
+        restricted: false,
+        peer: Some(4242),
+        human_allowed: false,
+        restricted_allowed: false,
+    };
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let collector = Collector::new(Level::INFO, move |r| sink.lock().unwrap().push(r));
+    let (human, agent) = tracing::subscriber::with_default(collector, || {
+        let human = router.route(
+            &head(&format!(
+                "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.human
+            )),
+            &not_human,
+        );
+        let agent = router.route(
+            &head(&format!(
+                "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.agent
+            )),
+            &not_human,
+        );
+        (refused(human), agent.is_ok())
+    });
+    assert_eq!(
+        human,
+        (403, "the human token is not accepted from this user".into())
+    );
+    assert!(agent);
+    let records = std::mem::take(&mut *records.lock().unwrap());
+    let ours: Vec<_> = records
+        .iter()
+        .filter(|r| r.event == "api_human_refused")
+        .collect();
+    assert_eq!(ours.len(), 1);
+    assert_eq!(ours[0].level, Level::WARN);
+    assert_eq!(
+        ours[0].fields,
+        vec![("uid".to_owned(), serde_json::Value::from(4242))]
+    );
+    assert!(!ours[0].line("t").contains(&tokens.human));
+}
