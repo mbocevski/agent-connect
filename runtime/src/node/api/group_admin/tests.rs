@@ -271,3 +271,183 @@ async fn a_member_is_removed_by_a_queued_commit() {
         ]
     );
 }
+
+/// A peer that joins the fixture group's core through an invite of this
+/// instance's, and is in the store too: its identity.
+fn core_peer(node: &crate::node::test_support::Native, group: &str) -> String {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agentconnect_core::clock::FakeClock;
+    use agentconnect_core::group::Client;
+    use agentconnect_core::rng::Rng;
+    use agentconnect_core::{Identity, Invite, MemoryStore};
+
+    let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let (them, instance) = {
+        let client = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node/leave peer");
+        let id = Identity::generate(&rng).unwrap();
+        let inst = id.create_instance(&rng, client.clock()).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node/leave peer client"),
+            inst,
+            Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(&gid).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        (
+            joiner.instance().identity().to_owned(),
+            format!("{:016x}", joiner.instance().instance_id()),
+        )
+    };
+    node.tx(|tx| {
+        tx.execute(
+            "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, 'member', ?)",
+            &[
+                SqlValue::Text(group.into()),
+                SqlValue::Text(them.clone()),
+                SqlValue::Text(json!([{"instance_id": instance}]).to_string()),
+            ],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    them
+}
+
+/// Hand the core's ownership of the group over to `identity`, by a policy
+/// commit of this instance's.
+fn core_owner(node: &crate::node::test_support::Native, group: &str, identity: &str) {
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
+    let mut g = client.load_group(&gid).unwrap().unwrap();
+    let mut policy = g.policy().unwrap();
+    policy.owner = identity.into();
+    let out = g.set_policy(&client, &policy).unwrap();
+    g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+}
+
+fn kv_of(node: &crate::node::test_support::Native, key: &str) -> Option<String> {
+    node.tx(|tx| crate::store::kv::get(tx, key)).unwrap()
+}
+
+fn outbox_kinds(node: &crate::node::test_support::Native) -> Vec<String> {
+    query(node, "SELECT kind FROM outbox ORDER BY seq")
+        .iter()
+        .map(|r| match &r[0] {
+            SqlValue::Text(k) => k.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// A sole member's leave deletes the group, which drops its held messages
+/// first: that port isn't on the node yet, so the leave answers
+/// `not_ported` and changes nothing.
+#[tokio::test]
+async fn a_sole_members_leave_rolls_back_at_a_seam() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let before = outbox_kinds(&node);
+    let refused = node.leave(&human, &group).unwrap_err();
+    assert_eq!((refused.status, refused.code.as_str()), (501, "not_ported"));
+    let status = query(&node, "SELECT status FROM groups");
+    assert_eq!(status, [[SqlValue::Text("active".into())]]);
+    assert_eq!(outbox_kinds(&node), before, "nothing queued");
+}
+
+/// While the owner's close waits for the human, the agent may not leave
+/// (`409 human_decides`); a group hidden from the agent isn't there for
+/// either caller of this route.
+#[tokio::test]
+async fn the_agents_leave_waits_for_the_human_and_hidden_groups_arent_there() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    node.tx(|tx| crate::store::kv::set(tx, &format!("close_pending/{group}"), "1"))
+        .unwrap();
+    let refused = node.leave(&Caller::Agent, &group).unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (409, "human_decides")
+    );
+    node.tx(|tx| {
+        tx.execute(
+            "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+            &[SqlValue::Text(group.clone())],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    for caller in [&human, &Caller::Agent, &Caller::Restricted] {
+        let refused = node.leave(caller, &group).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+    }
+    assert_eq!(
+        kv_of(&node, &format!("close_pending/{group}")).as_deref(),
+        Some("1")
+    );
+}
+
+/// With a peer in the group, its owner must hand ownership over first
+/// (`403 forbidden`). A member that isn't the owner starts its leave:
+/// its flags, the `control.leave` notice and the leave proposal queued,
+/// and the owner's close answered; a second leave adds nothing.
+#[tokio::test]
+async fn a_member_starts_its_leave_once_and_the_owner_hands_over_first() {
+    let (_dir, node, group) = node();
+    let peer = core_peer(&node, &group);
+    let refused = node.leave(&Caller::Agent, &group).unwrap_err();
+    assert_eq!((refused.status, refused.code.as_str()), (403, "forbidden"));
+    core_owner(&node, &group, &peer);
+    node.tx(|tx| crate::store::kv::set(tx, &format!("close_pending/{group}"), "1"))
+        .unwrap();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    assert_eq!(status(&node.leave(&human, &group).unwrap()), "leaving");
+    assert_eq!(
+        kv_of(&node, &format!("leaving/{group}")).as_deref(),
+        Some("1")
+    );
+    assert!(kv_of(&node, &format!("leaving_since/{group}")).is_some());
+    assert_eq!(
+        kv_of(&node, &format!("leave_blocked/{group}")).as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        kv_of(&node, &format!("close_pending/{group}")).as_deref(),
+        Some("")
+    );
+    let kinds = outbox_kinds(&node);
+    assert_eq!(kinds.last().map(String::as_str), Some("proposal"));
+    let leave = query(&node, "SELECT payload FROM outbox WHERE kind != 'proposal'");
+    assert!(
+        leave
+            .iter()
+            .any(|r| matches!(&r[0], SqlValue::Text(t) if t.contains("control.leave"))),
+        "the notice: {leave:?}"
+    );
+    assert_eq!(
+        status(&node.leave(&Caller::Agent, &group).unwrap()),
+        "leaving"
+    );
+    assert_eq!(outbox_kinds(&node), kinds, "nothing new");
+}

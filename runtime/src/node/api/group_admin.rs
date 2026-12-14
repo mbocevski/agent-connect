@@ -15,12 +15,15 @@ use super::{Caller, Stop};
 use crate::errors::ApiError;
 use crate::freshness;
 use crate::group_routes::{
-    PolicyCall, owner_request, policy_request, remove_request, role_request,
+    LeavePlan, PolicyCall, leave_plan, owner_request, policy_request, remove_request, role_request,
 };
 use crate::groups;
+use crate::groups::{FollowupHost as _, GroupError};
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
+use crate::send::Message;
+use crate::store::{groups as group_rows, kv};
 use crate::tokens::Human;
 
 /// A group's change asked for by the agent, in a group it doesn't see.
@@ -223,6 +226,132 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             (answer, host.seam())
         })
     }
+
+    /// `POST /v0/groups/{gid}/leave` (`ApiServer._leave`, `AgentApi.leave`,
+    /// `Engine.leave`): leave the group, for any caller in a group the
+    /// agent's view shows (the restricted tier's agent, its tier's).
+    /// [`leave_plan`] decides: a sole member's group is gone at once
+    /// (`left`, and the relay may delete it); otherwise the leave starts
+    /// (`leaving`): its flags, the `control.leave` notice and the leave
+    /// proposal, queued in the route's transaction, and the group timer
+    /// woken once it commits. While the owner's close waits for the human,
+    /// only the human may leave. Any leave that answers ends that wait.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `409 human_decides`, `403 forbidden` (the owner must
+    /// hand ownership over first), `501 not_ported`, or `500 internal`.
+    pub fn leave(&self, caller: &Caller<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = GroupsHost::new(t);
+            let answer = self.leave_on(t, &host, caller, group_id);
+            (answer, host.seam())
+        })
+    }
+
+    fn leave_on(
+        &self,
+        t: &InTx<'_, T, M>,
+        host: &GroupsHost<'_, '_, T, M>,
+        caller: &Caller<'_>,
+        group_id: &str,
+    ) -> Result<Json, Stop> {
+        let human = matches!(caller, Caller::Human(_));
+        let stored = |f: &dyn Fn(&mut dyn crate::platform::Tx) -> Result<bool, StorageError>| {
+            t.stored(|tx| f(tx))
+                .map_err(|e| GroupError::Failed(e.reason))
+        };
+        let plan = leave_plan(
+            human,
+            // The agent's view, for the human too (`AgentApi._visible`).
+            || {
+                let viewer = if matches!(caller, Caller::Restricted) {
+                    Caller::Restricted
+                } else {
+                    Caller::Agent
+                };
+                shown(t, &viewer, group_id).map_err(|_| GroupError::Failed("shown".into()))
+            },
+            || {
+                stored(&|tx| {
+                    Ok(kv::get(tx, &format!("close_pending/{group_id}"))?
+                        .is_some_and(|v| !v.is_empty()))
+                })
+            },
+            || {
+                stored(&|tx| {
+                    Ok(group_rows::get(tx, group_id)?.is_some_and(|g| g.status == "active"))
+                })
+            },
+            || core_leaves(t, group_id).map(|n| n == 1),
+            || groups::owner_must_transfer(host, group_id),
+            || groups::leaving(host, group_id),
+        )?;
+        let status = match plan {
+            LeavePlan::Gone => {
+                let confirmed = json_object! {"confirmed": true};
+                super::super::apply::run_to_end(groups::gone(
+                    host, group_id, "left", None, confirmed,
+                ))
+                .ok_or_else(|| Stop::Storage(StorageError::Backend("suspended".into())))??;
+                groups::release(host, group_id)?;
+                "left"
+            }
+            LeavePlan::AlreadyLeaving => "leaving",
+            LeavePlan::Start => {
+                let now = t.now_secs().to_string();
+                t.stored(|tx| {
+                    kv::set(tx, &format!("leaving/{group_id}"), "1")?;
+                    kv::set(tx, &format!("leaving_since/{group_id}"), &now)?;
+                    kv::set(tx, &format!("leave_blocked/{group_id}"), "")
+                })
+                .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
+                // SPEC 7.3: a notice right before the proposal; it changes
+                // nothing.
+                t.queue_message(&Message {
+                    group_id: group_id.to_owned(),
+                    body: Json::Object(Vec::new()),
+                    to: None,
+                    kind: "control.leave".into(),
+                    origin: "agent".into(),
+                    reply_to: None,
+                    internal: true,
+                    addressee: None,
+                    floor_grant: false,
+                    daemon_control: false,
+                    instance: None,
+                })
+                .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
+                host.enqueue("proposal", Some(group_id), &Json::Object(Vec::new()))?;
+                self.wake_groups();
+                "leaving"
+            }
+        };
+        t.stored(|tx| kv::set(tx, &format!("close_pending/{group_id}"), ""))
+            .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
+        Ok(json_object! {"status": status})
+    }
+}
+
+/// How many leaves the core's group has (`len(client.members(gid))`): this
+/// instance alone is one.
+fn core_leaves<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<usize, GroupError> {
+    let core =
+        |e: agentconnect_core::Error| GroupError::Failed(format!("core: {}", e.kind().as_str()));
+    let gid = agentconnect_core::encoding::b64_decode(group_id, "group_id").map_err(core)?;
+    let client = t
+        .databases()
+        .client()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let group = client
+        .load_group(&gid)
+        .map_err(core)?
+        .ok_or_else(|| GroupError::Failed("core: unknown group".into()))?;
+    Ok(group.members().map_err(core)?.len())
 }
 
 #[cfg(test)]
