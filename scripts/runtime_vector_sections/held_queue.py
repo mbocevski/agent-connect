@@ -18,7 +18,9 @@ one run each carries a case of the Python's held-queue regression tests
 (``daemon/tests/test_policy_regressions.py``), the rows they start from
 seeded as ``add_held`` steps. Last, two runs fill a sender's byte share and
 the group's held bytes exactly, then go one byte over, and one holds a
-trigger behind its task's pending first update.
+trigger behind its task's pending first update. Each run has a ``name``:
+``seeded_<n>``, ``task_window``, or its case's (``full_count``,
+``share_edge`` and so on), for a reference to name it.
 """
 
 # The probabilities and sizes below shape random test inputs; naming each
@@ -177,7 +179,7 @@ def _seed(sender: str, instance: str, size: int, direction: str = "in") -> Step:
     )
 
 
-def _regressions() -> list[list[Step]]:
+def _regressions() -> dict[str, list[Step]]:
     """The cases of the Python's held-queue regression tests
     (``daemon/tests/test_policy_regressions.py``) at the queue's own level,
     each a run: a full count queue never charges a sender holding nothing;
@@ -262,21 +264,21 @@ def _regressions() -> list[list[Step]]:
         (0, "hold", _message_hold("ac:v0:third", "t/i1", 10, caps)),
         (0, "hold", _message_hold("ac:v0:fourth", "f/i1", 2000, caps)),
     ]
-    return [
-        full_count,
-        full_share,
-        tiny_share,
-        byte_cap,
-        two_fill,
-        shrinks,
-        replicas,
-        per_task,
-        outbound,
-        every_cap,
-    ]
+    return {
+        "full_count": full_count,
+        "full_share": full_share,
+        "tiny_share": tiny_share,
+        "byte_cap": byte_cap,
+        "two_fill": two_fill,
+        "shrinks": shrinks,
+        "replicas": replicas,
+        "per_task": per_task,
+        "outbound": outbound,
+        "every_cap": every_cap,
+    }
 
 
-def _edges() -> list[list[Step]]:
+def _edges() -> dict[str, list[Step]]:
     """Edges the seeded runs reach only by chance. The byte caps compared
     strictly, as the Python's ``>`` does: a hold that fills a sender's byte
     share, or the group's held bytes, exactly is held, and one byte more is
@@ -303,7 +305,11 @@ def _edges() -> list[list[Step]]:
         (0, "hold", {**update, "inner": first}),
         (30, "hold", {**update, "inner": first, "trigger": True}),
     ]
-    return [share_edge, bytes_edge, trigger_behind]
+    return {
+        "share_edge": share_edge,
+        "bytes_edge": bytes_edge,
+        "trigger_behind": trigger_behind,
+    }
 
 
 def _seeded(store: Store, k: int, given: dict[str, Any], now: int) -> dict[str, Any]:
@@ -424,8 +430,13 @@ def vectors(gen: Any) -> dict[str, Any]:
             "each hold with its settings and answer, the human's task decisions and held items "
             "leaving the queue, with a digest of the held and task_decisions tables after each."
         ),
-        "runs": [_story(gen, rng, SEEDED_STEPS) for _ in range(SEEDED_RUNS)]
-        + [_story(gen, rng, 0, _scripted())]
-        + [_story(gen, rng, 0, script) for script in _regressions()]
-        + [_story(gen, rng, 0, script) for script in _edges()],
+        "runs": [
+            {"name": f"seeded_{n + 1}", **_story(gen, rng, SEEDED_STEPS)}
+            for n in range(SEEDED_RUNS)
+        ]
+        + [{"name": "task_window", **_story(gen, rng, 0, _scripted())}]
+        + [
+            {"name": name, **_story(gen, rng, 0, script)}
+            for name, script in (_regressions() | _edges()).items()
+        ],
     }
