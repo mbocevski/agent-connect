@@ -106,6 +106,22 @@ pub fn safety_settings<H: SafetyHost + ?Sized>(
     shown(host, group_id)
 }
 
+/// A group's settings in force and its overrides, for the agent
+/// (`AgentApi.safety`): read only, the same answer as the human's. Its
+/// caller has already checked that the agent sees the group; a change stays
+/// the human's ([`update_safety`]).
+///
+/// # Errors
+///
+/// `not_found` for a group that isn't active; the store's failure.
+pub fn agent_safety_settings<H: SafetyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Json, SafetyError> {
+    active(host, group_id)?;
+    shown(host, group_id)
+}
+
 /// The human changes a group's overrides (`update_safety`): `null` clears
 /// one; with `sender`, only that sender's limits. Each value is checked;
 /// the first that fails refuses the whole change, and nothing is stored.
