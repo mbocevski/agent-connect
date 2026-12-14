@@ -67,14 +67,19 @@ HOSTILE = [
     "mbox\u2028",
     "mbox\x7f",
     "mbox\x85",
+    "mb\u202ecod.exe",
+    "mbox\u2067",
+    "mbox\u200b",
+    "mbox\ufeff",
+    "mbox\u2066x\u2069",
 ]
 
 
 @pytest.mark.parametrize("sender", HOSTILE)
 def test_a_hostile_sender_is_never_recorded_as_it_came(sender: str) -> None:
     """A sender a peer chose that is empty, longer than the envelope's 64
-    characters, or holds a control character or a line or paragraph
-    separator is recorded by a digest of it (the same text, the same record,
+    characters, or holds a control or format character or a line or
+    paragraph separator is recorded by a digest of it (the same text, the same record,
     so its redelivery is still recognised) and reported as ``invalid``."""
     env = {"sender": sender, "msg_id": "m", "kind": "application"}
     clean = _failed_env(env)

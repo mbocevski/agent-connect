@@ -520,11 +520,13 @@ def _retry_reason(e: BaseException) -> tuple[str | None, str]:
 
 def _bounded_sender(sender: str) -> bool:
     """Whether a peer's ``sender`` may be recorded as it came: within the
-    envelope's bound, with no control character or line or paragraph
-    separator, so no record or report it reaches holds a peer's line break
-    or terminal escape."""
+    envelope's bound, with no control character, no line or paragraph
+    separator and no format character (bidirectional overrides and isolates,
+    zero-width characters, the byte order mark), so no record or report it
+    reaches holds a peer's line break, terminal escape or text that displays
+    as something it isn't."""
     return 0 < len(sender) <= MAX_ID_LEN and not any(
-        unicodedata.category(c) == "Cc" or c in "\u2028\u2029" for c in sender
+        unicodedata.category(c) in ("Cc", "Cf") or c in "\u2028\u2029" for c in sender
     )
 
 
