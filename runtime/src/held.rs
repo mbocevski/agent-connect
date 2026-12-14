@@ -555,9 +555,16 @@ pub fn held_messages<H: HeldRoutes + ?Sized>(
     Ok(host
         .held_rows()?
         .iter()
-        .filter(|r| now < r.expires_at && direction.is_none_or(|d| d == r.direction))
+        .filter(|r| held_shown(r, now, direction))
         .map(|r| Json::Object(listed(r)))
         .collect())
+}
+
+/// Whether the human's list shows the held item `r` at `now`: within its
+/// window, and of `direction` (`in` or `out`) when one is asked for. The
+/// one rule for the list and the daemon's status.
+pub(crate) fn held_shown(r: &HeldRow, now: i64, direction: Option<&str>) -> bool {
+    now < r.expires_at && direction.is_none_or(|d| d == r.direction)
 }
 
 /// A pending item within its window (`_pending_hold`).

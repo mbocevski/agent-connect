@@ -1,0 +1,197 @@
+//! `GET /v0/status` (`Engine.status`, and the agent's `AgentApi.status`):
+//! this instance's identity and relay link, its queues and what waits for
+//! the human, and when it was last online.
+//!
+//! The counts are read, never written: Python's status expires the join
+//! requests past their hour and lapses the knocks that are due as it lists
+//! them, and the node's status leaves that to the lists and the knock timer.
+//! It counts with the same rules (`join_request_lapsed`,
+//! `knock_lapsed`, `held_shown`), so its answer is the one Python's
+//! status gives after its writes.
+//!
+//! For the agent, nothing counts a group hidden from it: an approved knock's
+//! group before the knocker is in, and the restricted tier's groups. Its
+//! `held_messages` counts its own held sends in the groups it sees, never a
+//! peer's message (SPEC 10.2), and its `pending_approvals` the join requests
+//! only: the agent doesn't learn of incoming knocks.
+
+use std::collections::HashSet;
+
+use crate::approvals::join_request_lapsed;
+use crate::held::held_shown;
+use crate::knocks::owner::knock_lapsed;
+use crate::platform::{StorageError, Tx};
+use crate::pyjson::Json;
+use crate::store::{groups, held, inbox, invites, knocks, kv, outbox};
+
+use super::super::events::{flags, hidden};
+
+/// How long the relay keeps a mailbox's messages (`MAILBOX_TTL_SECS`, 7 days).
+pub const MAILBOX_TTL_SECS: i64 = 7 * 86_400;
+/// From how long offline the status warns (`OFFLINE_WARN_SECS`, 5 days).
+pub const OFFLINE_WARN_SECS: i64 = 5 * 86_400;
+/// The `kv` key of when this instance last read its mailbox (`LAST_ONLINE`).
+pub const LAST_ONLINE: &str = "last_online";
+
+/// Who asks: the human sees everything; the agent what is its.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The human.
+    Human,
+    /// The main agent.
+    Agent,
+}
+
+/// What the status says of the node itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Facts<'a> {
+    /// The identity (`ac:v0:…`).
+    pub identity: &'a str,
+    /// Its fingerprint.
+    pub fingerprint: &'a str,
+    /// This instance's id, in hex.
+    pub instance_id: &'a str,
+    /// This instance's mailbox.
+    pub mailbox_id: &'a str,
+    /// The relay's origin: its configured URL's scheme and host, or a
+    /// placeholder (`platform::url_origin`), never a password or a token.
+    pub relay_url: &'a str,
+    /// The keystore's kind.
+    pub keystore: &'a str,
+    /// Whether the relay link is up.
+    pub connected: bool,
+    /// Now, in seconds.
+    pub now: i64,
+}
+
+/// The status (`Engine.status`, `AgentApi.status`).
+///
+/// # Errors
+///
+/// The store's, also for a stored `last_online` that isn't a number.
+pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, StorageError> {
+    let agent = scope == Scope::Agent;
+    let now = facts.now;
+    let all = groups::all(tx)?;
+    // The groups hidden from the agent, of those with a row: a request or a
+    // queued row of a group with none is still counted (`Engine.status`).
+    let unseen: HashSet<&str> = if agent {
+        all.iter()
+            .filter(|g| hidden(Some((g.hidden, g.tier))))
+            .map(|g| g.group_id.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let counted = |group: Option<&str>| group.is_none_or(|g| !unseen.contains(g));
+    let shown: Vec<_> = all.iter().filter(|g| counted(Some(&g.group_id))).collect();
+    let joins = invites::approvals(tx, "pending")?
+        .into_iter()
+        .filter(|a| !join_request_lapsed(now, a.received_at) && counted(Some(&a.group_id)))
+        .count();
+    let knocking = if agent {
+        0
+    } else {
+        knocks::in_states(tx, &["pending"])?
+            .into_iter()
+            .filter(|r| !knock_lapsed(now, r.lapses_at))
+            .count()
+    };
+    let queued = outbox::in_state(tx, "queued")?
+        .into_iter()
+        .filter(|r| counted(r.group_id.as_deref()))
+        .count();
+    let waiting = inbox::pending(tx, None, None, None, 0)?
+        .into_iter()
+        .filter(|r| counted(r.group_id.as_deref()))
+        .count();
+    let mut held_count = 0;
+    for r in held::held_items(tx, "pending")? {
+        if agent {
+            // Its own sends, in a group it sees (`AgentApi._shown`: a group
+            // with no row is hidden).
+            if held_shown(&r, now, Some("out")) && !hidden(flags(tx, &r.group_id)?) {
+                held_count += 1;
+            }
+        } else if held_shown(&r, now, None) {
+            held_count += 1;
+        }
+    }
+    let n = |v: usize| Json::Number(v.into());
+    let s = |v: &str| Json::String(v.to_owned());
+    Ok(Json::Object(vec![
+        ("identity".into(), s(facts.identity)),
+        ("fingerprint".into(), s(facts.fingerprint)),
+        ("instance_id".into(), s(facts.instance_id)),
+        ("mailbox_id".into(), s(facts.mailbox_id)),
+        (
+            "relay".into(),
+            Json::Object(vec![
+                ("url".into(), s(facts.relay_url)),
+                ("connected".into(), Json::Bool(facts.connected)),
+            ]),
+        ),
+        ("keystore".into(), s(facts.keystore)),
+        (
+            "groups".into(),
+            n(shown.iter().filter(|g| g.status == "active").count()),
+        ),
+        (
+            "out_of_sync".into(),
+            Json::Array(
+                shown
+                    .iter()
+                    .filter(|g| g.out_of_sync)
+                    .map(|g| s(&g.group_id))
+                    .collect(),
+            ),
+        ),
+        ("outbox_queued".into(), n(queued)),
+        ("inbox_pending".into(), n(waiting)),
+        ("pending_approvals".into(), n(joins + knocking)),
+        ("held_messages".into(), n(held_count)),
+        ("offline".into(), offline(tx, now, facts.connected)?),
+    ]))
+}
+
+/// `status.offline` (ADR-005 Decision 3, `Engine.offline`): when this
+/// instance was last online (now, while connected), and a warning as it
+/// nears or passes the relay's 7-day mailbox TTL.
+///
+/// # Errors
+///
+/// The store's, also for a stored value that isn't a number.
+pub fn offline(tx: &dyn Tx, now: i64, connected: bool) -> Result<Json, StorageError> {
+    let last = if connected {
+        Some(now)
+    } else {
+        match kv::get(tx, LAST_ONLINE)?.filter(|raw| !raw.is_empty()) {
+            Some(raw) => Some(
+                raw.parse::<i64>()
+                    .map_err(|_| StorageError::Corrupt("kv.last_online".into()))?,
+            ),
+            None => None,
+        }
+    };
+    let warning = match last {
+        Some(last) if now - last >= MAILBOX_TTL_SECS => Some(
+            "offline longer than the relay keeps messages (7 days): commits may be lost, \
+             and groups out of sync"
+                .to_owned(),
+        ),
+        Some(last) if now - last >= OFFLINE_WARN_SECS => {
+            let left = (last + MAILBOX_TTL_SECS - now).div_euclid(3600);
+            Some(format!(
+                "offline for days: the relay drops this mailbox's messages in {left} h"
+            ))
+        }
+        _ => None,
+    };
+    Ok(Json::Object(vec![
+        (
+            "last_online_at".into(),
+            last.map_or(Json::Null, |v| Json::Number(v.into())),
+        ),
+        ("warning".into(), warning.map_or(Json::Null, Json::String)),
+    ]))
+}

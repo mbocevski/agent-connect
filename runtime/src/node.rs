@@ -276,6 +276,8 @@ pub struct Node<T: Transport, M: Timer> {
     clock: Arc<dyn Clock>,
     timer: Arc<M>,
     keystore_kind: &'static str,
+    /// The relay's URL, as configured (`config.relay_url`), for the status.
+    relay_url: String,
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
     running: watch::Sender<usize>,
@@ -500,6 +502,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             clock,
             timer,
             keystore_kind: options.keystore_kind,
+            relay_url: config.relay_url.clone(),
             backoff_rng,
             stop: watch::Sender::new(false),
             running: watch::Sender::new(0),

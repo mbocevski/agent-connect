@@ -233,7 +233,7 @@ fn approved(
             return Ok(Err(refuse("expired", msg)));
         }
         let now = h.now();
-        if now.saturating_sub(approval.received_at) > APPROVAL_TIMEOUT_SECS {
+        if join_request_lapsed(now, approval.received_at) {
             invites::set_approval_status(tx, request_id, "expired")?;
             let msg = "the approval window (1 hour) has passed";
             return Ok(Err(refuse("expired", msg)));
@@ -399,6 +399,13 @@ fn join_request_of(
     })
 }
 
+/// Whether a join request received at `received_at` waited past its hour
+/// at `now` (`APPROVAL_TIMEOUT_SECS`): it expires rather than wait. The one
+/// rule for the approvals list, an approval and the daemon's status.
+pub(crate) fn join_request_lapsed(now: i64, received_at: i64) -> bool {
+    now.saturating_sub(received_at) > APPROVAL_TIMEOUT_SECS
+}
+
 /// **Human-only.** The join requests waiting for the human (`join_approvals`), oldest
 /// first; one waiting past the hour expires instead. Each with how many
 /// requests on its invite claim its identity: more than one means someone
@@ -416,7 +423,7 @@ pub fn join_approvals(
         let now = h.now();
         let mut out = Vec::new();
         for a in invites::approvals(&*tx, "pending")? {
-            if now.saturating_sub(a.received_at) > APPROVAL_TIMEOUT_SECS {
+            if join_request_lapsed(now, a.received_at) {
                 invites::set_approval_status(tx, &a.request_id, "expired")?;
                 continue;
             }

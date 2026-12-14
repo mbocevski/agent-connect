@@ -16,6 +16,7 @@
 "test_runtime.py::test_a_runtime_without_the_api_and_one_that_never_started" = ""
 "test_runtime.py::test_a_socket_path_over_the_platform_limit_binds_a_short_one" = ""
 "test_runtime.py::test_agent_sends_are_the_agents" = ""
+"test_runtime.py::test_the_status_shows_the_relay_by_its_origin" = ""
 "test_trust_rules.py::test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule" = ""
 
 [python_internal]
