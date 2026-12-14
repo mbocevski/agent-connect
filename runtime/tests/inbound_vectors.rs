@@ -39,6 +39,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Transient => "transient",
         Kind::WaitsUnbounded => "waits_unbounded",
         Kind::Kept => "kept",
+        Kind::NotServed => unreachable!("a kind of the Rust runtime's only"),
     }
 }
 
@@ -131,8 +132,8 @@ impl Frames for Case {
         Box::pin(async move { goes })
     }
 
-    fn gave_up<'a>(&'a self, group_id: Option<&'a str>, reason: &'a str) -> BoxFuture<'a, ()> {
-        self.call(json!(["gave_up", group_id, reason]));
+    fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()> {
+        self.call(json!(["gave_up", failure.group_id, failure.reason]));
         Box::pin(async {})
     }
 

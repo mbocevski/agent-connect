@@ -676,7 +676,7 @@ mod tests {
                 assert!(call(&h), "{port} fails");
                 assert_eq!(h.seam(), Some(port), "{port}");
                 let failure = h.failure(&group, GroupError::Failed(String::new()));
-                assert_eq!(failure.kind, Kind::WaitsUnbounded, "{port}");
+                assert_eq!(failure.kind, Kind::NotServed, "{port}");
                 assert!(failure.reason.contains(port), "{port}");
             };
             let run = |f: Followup<'_>| crate::node::apply::run_to_end(f).unwrap().is_err();

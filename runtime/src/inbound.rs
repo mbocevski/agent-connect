@@ -13,7 +13,9 @@
 //!   [`MAX_TRANSIENT_RETRIES`] tries; then it is given up for now (the relay
 //!   redelivers it after a reconnect the engine asks for, and a journal
 //!   entry is replayed). A locked keystore ([`Kind::WaitsUnbounded`]) is
-//!   never counted: it says nothing about the message.
+//!   never counted: it says nothing about the message. One nothing on the
+//!   node serves now ([`Kind::NotServed`]) is tried once, never counted,
+//!   and given up at once, so it holds up no frame behind it.
 //! - **A failure that can't be recorded** (its report raises) leaves the
 //!   handling counted, and the frame is given up for now
 //!   (`failure_unrecorded`). Once the handlings run out, the message is
@@ -71,6 +73,12 @@ pub enum Kind {
     /// Not transient, but kept for another try: the bookkeeping of a
     /// Welcome the core has joined, whose journal entry stays.
     Kept,
+    /// Nothing on the node serves it now (a path not ported yet): it would
+    /// wait the same on every try, so it is tried once, never counted, and
+    /// given up at once for a later connection; the frames after it go on.
+    /// Retrying it in place would hold every frame behind it, and anyone
+    /// who can reach the mailbox could send such frames.
+    NotServed,
 }
 
 /// A failed handling.
@@ -133,6 +141,12 @@ impl Failure {
     fn waits_unbounded(&self) -> bool {
         self.kind == Kind::WaitsUnbounded
     }
+
+    /// Whether nothing on the node serves it now ([`Kind::NotServed`]).
+    #[must_use]
+    pub fn not_served(&self) -> bool {
+        self.kind == Kind::NotServed
+    }
 }
 
 /// Why a message or an entry fails alone.
@@ -187,9 +201,11 @@ pub trait Frames {
     /// visible, out of sync (`_fail_entry_bare`). Whether it went.
     fn fail_entry_bare<'a>(&'a self, entry: &'a Self::Entry) -> BoxFuture<'a, bool>;
 
-    /// The frame is given up for now: not caught up, `processing_failed`,
-    /// and a reconnect asked for so the relay redelivers it.
-    fn gave_up<'a>(&'a self, group_id: Option<&'a str>, reason: &'a str) -> BoxFuture<'a, ()>;
+    /// The frame is given up for now with `failure`: not caught up,
+    /// `processing_failed` (its group and reason), and a reconnect asked
+    /// for so the relay redelivers it, unless nothing on the node serves it
+    /// ([`Kind::NotServed`]), which waits for a later connection.
+    fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()>;
 
     /// Before each frame (`_housekeeping`); it fails no frame.
     fn housekeeping(&self) -> BoxFuture<'_, ()>;
@@ -500,7 +516,13 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
         if self.frames.fail_frame(frame, cause, exhausted).await {
             self.uncount(key);
         } else {
-            self.frames.gave_up(None, "failure_unrecorded").await;
+            self.frames
+                .gave_up(&Failure {
+                    kind: Kind::Transient,
+                    group_id: None,
+                    reason: "failure_unrecorded".into(),
+                })
+                .await;
         }
     }
 
@@ -539,6 +561,14 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                 .as_ref()
                 .map(|e| self.frames.entry_key(e))
                 .or_else(|| key.clone());
+            if failure.not_served() {
+                // Nothing on the node serves it now: tried once, never
+                // counted, given up for a later connection, and the frames
+                // after it go on.
+                self.uncount(failing.as_deref());
+                self.frames.gave_up(&failure).await;
+                break;
+            }
             if failure.waits_unbounded() {
                 // Never counted: it says nothing about the message.
                 self.uncount(failing.as_deref());
@@ -570,9 +600,7 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
             }
             // Given up for now: unacked, the relay redelivers it after the
             // reconnect this asks for.
-            self.frames
-                .gave_up(failure.group_id.as_deref(), &failure.reason)
-                .await;
+            self.frames.gave_up(&failure).await;
             break;
         }
         self.backoff.reset();

@@ -4,9 +4,10 @@
 //! recorded, over the typed store and the core's journal.
 //!
 //! Paths not ported yet fail closed. Their frames fail as
-//! [`Kind::WaitsUnbounded`] (`not_ported`): retried, never counted, given up
-//! unacked, so the relay redelivers them and none is lost or recorded before
-//! its port lands. Each such method names the issue that fills it.
+//! [`Kind::NotServed`] (`not_ported`): tried once, never counted, given up
+//! unacked at once, so the relay redelivers them on a later connection, the
+//! frames behind them go on, and none is lost or recorded before its port
+//! lands. Each such method names the issue that fills it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,11 +69,11 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 }
 
 /// A path the node doesn't run yet: the frame waits, unacked, for the port
-/// named by `owner` (the issue that fills it).
+/// named by `owner` (the issue that fills it), given up at once.
 pub(super) fn not_ported(owner: &str) -> Failure {
     tracing::warn!(owner, "not_ported");
     Failure {
-        kind: Kind::WaitsUnbounded,
+        kind: Kind::NotServed,
         group_id: None,
         reason: format!("not_ported:{owner}"),
     }
@@ -323,20 +324,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
         Box::pin(journal::fail_entry_bare(self, entry))
     }
 
-    fn gave_up<'a>(&'a self, group_id: Option<&'a str>, reason: &'a str) -> BoxFuture<'a, ()> {
+    fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let reason = failure.reason.as_str();
             // `_unsettled`: not caught up until a later drain completes.
             self.inbound.caught_up.store(0, Ordering::SeqCst);
             self.inbound
                 .gave_up
                 .store(self.link.connections(), Ordering::SeqCst);
-            let group = crate::log::hid_str(group_id);
+            let group = crate::log::hid_str(failure.group_id.as_deref());
             tracing::warn!(group = %group, reason, "processing_failed");
             self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
-            // A path not ported yet fails the same way on every delivery:
-            // it waits for the next reconnect there is anyway. Any other is
-            // redelivered after a reconnect, paced ([`Node::reconnects`]).
-            if !reason.starts_with("not_ported") {
+            // What nothing on the node serves fails the same way on every
+            // delivery: it waits for the next reconnect there is anyway.
+            // Any other is redelivered after a reconnect, paced
+            // ([`Node::reconnects`]).
+            if !failure.not_served() {
                 lock(&self.inbound.reconnect).asked = true;
                 self.inbound.reconnect_wake.notify_one();
             }
@@ -636,7 +639,7 @@ mod tests {
         assert!(poll(worker.as_mut()).is_pending());
 
         for _ in 0..20 {
-            Frames::gave_up(&node, None, "not_ported:a port").await;
+            Frames::gave_up(&node, &not_ported("a port")).await;
             assert!(poll(worker.as_mut()).is_pending());
             timer.advance(Duration::from_secs(1));
             assert!(poll(worker.as_mut()).is_pending());
@@ -644,7 +647,7 @@ mod tests {
         assert_eq!(node.reconnects(), 0, "a path not ported waits");
 
         for _ in 0..20 {
-            Frames::gave_up(&node, None, "StorageError").await;
+            Frames::gave_up(&node, &storage("StorageError")).await;
             assert!(poll(worker.as_mut()).is_pending());
             timer.advance(Duration::from_secs(1));
             assert!(poll(worker.as_mut()).is_pending());
@@ -667,10 +670,61 @@ mod tests {
         let before = node.reconnects();
         let handled = json!({"t": "caught_up", "connection": 0});
         Frames::dispatch(&node, &handled).await.unwrap();
-        Frames::gave_up(&node, None, "StorageError").await;
+        Frames::gave_up(&node, &storage("StorageError")).await;
         assert!(poll(worker.as_mut()).is_pending());
         timer.advance(Duration::from_secs(1));
         assert!(poll(worker.as_mut()).is_pending());
         assert_eq!(node.reconnects(), before + 1);
+    }
+
+    /// A frame that waits on something the node doesn't serve (a path not
+    /// ported yet) is tried once: nothing changes within a backoff, and
+    /// retrying it in place would hold every frame behind it, so whoever
+    /// can reach the mailbox could stall the link a frame at a time. It is
+    /// given up unacked at once, never counted, and asks for no reconnect:
+    /// it waits for the next connection there is anyway.
+    #[tokio::test]
+    async fn a_frame_the_node_doesnt_serve_is_tried_once_and_asks_no_reconnect() {
+        use crate::backoff::Backoff;
+        use crate::inbound::{Attempts as _, Counter, Inbound};
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) =
+            node_on(Arc::clone(&clock), Arc::new(crate::platform::TokioTimer));
+        let counter = Counter::new(&node, clock.as_ref());
+        let door = agentconnect_core::encoding::b64(
+            &agentconnect_core::Rng::for_test("node-door")
+                .array::<16>()
+                .unwrap(),
+        );
+        let envs = [
+            json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "ac:v0:peer",
+                "door_id": door, "ct": "Y3Q"}),
+            json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
+                "sender": "ac:v0:peer", "group_id": group, "ct": "Y3Q"}),
+            json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": "ac:v0:peer",
+                "ct": "Y3Q"}),
+        ];
+        for env in envs {
+            // A wait in place would never end: the timer is never advanced.
+            let timer = ManualTimer::new(Arc::clone(&clock));
+            let backoff =
+                Backoff::new(1.0, 300.0, 2.0, agentconnect_core::Rng::for_test("once")).unwrap();
+            let mut worker = Inbound::new(&node, &counter, clock.as_ref(), &timer, backoff);
+            let frame = json!({"t": "deliver", "env": env});
+            let key = Frames::key(&node, &frame).expect("a message's frame");
+            let given_up = node.given_up();
+            let kind = &env["kind"];
+            tokio::time::timeout(Duration::from_secs(30), worker.process(&frame))
+                .await
+                .unwrap_or_else(|_| panic!("{kind}: tried once, no wait in place"));
+            assert_eq!(node.given_up() - given_up, 1, "{kind}: given up unacked");
+            assert!(
+                !lock(&node.inbound.reconnect).asked,
+                "{kind}: no reconnect asked"
+            );
+            assert_eq!(node.count(&key).unwrap(), 0, "{kind}: never counted");
+        }
+        assert_eq!(node.acks_sent(), 0, "none acked");
     }
 }

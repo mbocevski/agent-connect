@@ -857,7 +857,15 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // The caught-up gate and the give-up.
     node.caught_up(3);
     assert_eq!(Dispatching::gave_up(&node), 0);
-    Frames::gave_up(&node, Some(&group), "failure_unrecorded").await;
+    Frames::gave_up(
+        &node,
+        &Failure {
+            kind: Kind::Transient,
+            group_id: Some(group.clone()),
+            reason: "failure_unrecorded".into(),
+        },
+    )
+    .await;
     node.note_online();
     node.wake_groups();
     node.wake_delivery();
@@ -866,7 +874,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     node.renotify().await.unwrap();
 
     // Paths not ported yet fail closed: nothing is written.
-    let not_ported = |r: Result<(), Failure>| matches!(r, Err(f) if f.kind == Kind::WaitsUnbounded);
+    let not_ported = |r: Result<(), Failure>| matches!(r, Err(f) if f.kind == Kind::NotServed);
     assert!(not_ported(node.replay_journal().await));
     // An envelope that isn't one is dropped as malformed; with no msg_id,
     // there is nothing to ack.
@@ -1416,7 +1424,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     let real = env("m-1", &sender, &ct);
     for _ in 0..2 {
         let waits = node.handle_env(&real).await.unwrap_err();
-        assert_eq!(waits.kind, Kind::WaitsUnbounded);
+        assert_eq!(waits.kind, Kind::NotServed);
         let entries = pending();
         assert_eq!(entries.len(), 1, "journalled once, replayed after");
         assert_eq!(
@@ -1477,12 +1485,12 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .handle_env(&env("m-ahead", &sender, &ahead))
         .await
         .unwrap_err();
-    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    assert_eq!(waits.kind, Kind::NotServed);
     set_epoch(epoch);
     let mut labelled = env("m-labelled", &sender, &ahead);
     labelled["kind"] = json!("commit");
     let waits = node.handle_env(&labelled).await.unwrap_err();
-    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    assert_eq!(waits.kind, Kind::NotServed);
     assert_eq!(node.acks_sent(), 1, "neither acked");
     assert_eq!(pending().len(), 1, "neither at the core");
 
@@ -1625,7 +1633,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .handle_env(&env("m-reuse", &sender, &first))
         .await
         .unwrap_err();
-    assert_eq!(waits.kind, Kind::WaitsUnbounded, "the floor's port");
+    assert_eq!(waits.kind, Kind::NotServed, "the floor's port");
     let acks = node.acks_sent();
     node.handle_env(&env("m-reuse", &sender, &second))
         .await
@@ -1885,7 +1893,7 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let waits = |result: Result<(), Failure>, owner: &str| {
         let failure = result.unwrap_err();
-        assert_eq!(failure.kind, Kind::WaitsUnbounded, "{owner}");
+        assert_eq!(failure.kind, Kind::NotServed, "{owner}");
         assert_eq!(failure.reason, format!("not_ported:{owner}"));
         let named = records().lock().unwrap().iter().any(|r| {
             r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == owner)

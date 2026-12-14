@@ -47,7 +47,7 @@ impl From<Failure> for BuildError {
 pub(crate) fn stop(f: Failure) -> Stop {
     match f.kind {
         Kind::Fails => Stop::Error(f.reason),
-        Kind::Transient | Kind::WaitsUnbounded | Kind::Kept => Stop::Transient,
+        Kind::Transient | Kind::WaitsUnbounded | Kind::Kept | Kind::NotServed => Stop::Transient,
     }
 }
 
