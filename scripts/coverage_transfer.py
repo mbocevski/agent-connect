@@ -254,7 +254,7 @@ def _case_names(value: object) -> set[str]:
 #: commit", `merge_pending_commit`). Nor are the domain's own words
 #: ("pending", "not yet").
 PORT_STATUS = re.compile(
-    r"\bunmerged\b|\bnot merged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b"
+    r"\bunmerged\b|\bnot.merged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b"
     # A merge said not to have happened yet, or due: "isn't merged", "yet to
     # merge", "when it merges". "Until" isn't one: MLS says "until the
     # commit merges".
@@ -292,7 +292,9 @@ def problems(
         if says_port_status(note):
             out.append(
                 f"{test}: the note says whether a port has merged, which goes stale the day "
-                "it does; say what a test must show, and keep the reminder in the port's issue"
+                "it does; say what a test must show, and keep the reminder in the port's issue. "
+                "For an MLS fact, say what holds instead (\"the commit stays out of the group's "
+                'state until it is confirmed")'
             )
         out += [
             f"{test}: {ref} isn't a Rust test, a harness scenario or a testdata case"

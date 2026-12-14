@@ -196,6 +196,7 @@ STALE_NOTES = [
     "its vectors are yet to merge",
     "flip to covered when it merges",
     "the knock timer hasn\u2019t merged",
+    "its vectors, not-merged yet",
 ]
 
 FINE_NOTES = [
@@ -231,7 +232,8 @@ def test_a_note_about_when_a_port_merges_is_a_problem(tmp_path: Path) -> None:
     assert found == [
         f"test_k.py::test_stale_{i}: the note says whether a port has merged, which goes "
         "stale the day it does; say what a test must show, and keep the reminder in the "
-        "port's issue"
+        "port's issue. For an MLS fact, say what holds instead (\"the commit stays out of "
+        "the group's state until it is confirmed\")"
         for i in range(len(STALE_NOTES))
     ]
 
