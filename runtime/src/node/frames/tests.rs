@@ -1,0 +1,365 @@
+//! The node's frame rows, sent over a link the test answers as the relay.
+
+use serde_json::{Value, json};
+
+use crate::node::outbox::tests::{Memory, connected, next, query, say, step, write};
+use crate::platform::{Peer, SqlValue, Storage as _};
+use crate::pyjson::{self, Json};
+use crate::store::invites::{self, NewApproval, NewInvite};
+use crate::store::outbox as queue;
+
+fn json(v: &Value) -> Json {
+    pyjson::loads(v.to_string().as_bytes(), 64).unwrap()
+}
+
+/// Queue `frame` as Python's outbox writes a frame row; its `seq`.
+fn frame_row(node: &Memory, frame: &Value, msg_id: &str) -> i64 {
+    let payload = json(&json!({"frame": frame, "msg_id": msg_id}));
+    let now = node.now_secs();
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| queue::enqueue(tx, "frame", None, &payload, now))
+        .unwrap()
+}
+
+fn state(node: &Memory, seq: i64) -> String {
+    match &query(node, &format!("SELECT state FROM outbox WHERE seq = {seq}"))[0][0] {
+        SqlValue::Text(s) => s.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn text(node: &Memory, sql: &str) -> Option<String> {
+    query(node, sql)
+        .into_iter()
+        .next()
+        .map(|mut r| match r.remove(0) {
+            SqlValue::Text(s) => s,
+            other => panic!("{other:?}"),
+        })
+}
+
+/// A secret drawn from the test's seed, put in the node's keystore.
+fn secret(node: &Memory, name: &str) {
+    let bytes = agentconnect_core::rng::Rng::for_test(name)
+        .array::<32>()
+        .unwrap();
+    node.keys().put(name, &bytes).unwrap();
+}
+
+fn has_secret(node: &Memory, name: &str) -> bool {
+    node.keys().get(name).is_ok_and(|s| s.is_some())
+}
+
+/// The relay's end answers the next frame with `answer` (its `t` and
+/// fields), the request's `msg_id` echoed; the frame it got.
+async fn answer(peer: &mut Peer, answer: Value) -> Value {
+    let frame = next(peer).await;
+    let mut reply = answer;
+    // A join's id is its envelope's; a control frame's its own.
+    let msg_id = frame
+        .get("env")
+        .map_or(&frame["msg_id"], |env| &env["msg_id"]);
+    reply["msg_id"] = msg_id.clone();
+    say(peer, &reply);
+    frame
+}
+
+fn refusal(code: &str) -> Value {
+    json!({"t": "error", "code": code, "detail": ""})
+}
+
+fn invite(node: &Memory, group: &str, invite_id: &str, max_uses: i64, approved: usize) {
+    let now = node.now_secs();
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            invites::add_invite(
+                tx,
+                &NewInvite {
+                    invite_id,
+                    group_id: group,
+                    expires_at: now + 3600,
+                    max_uses,
+                    status: "open",
+                    replica: false,
+                    instance: None,
+                    pinned_only: false,
+                    no_fallback: false,
+                    or_introduced: false,
+                },
+                now,
+            )?;
+            for n in 0..approved {
+                let request_id = format!("{invite_id}-r{n}");
+                invites::add_approval(
+                    tx,
+                    &NewApproval {
+                        request_id: &request_id,
+                        invite_id,
+                        group_id: group,
+                        request: "{}",
+                        identity: "ac:v0:joiner",
+                        display_name: "joiner",
+                        mailbox_id: "joiner-mailbox",
+                        received_at: now,
+                        kp_ref: None,
+                        instance_id: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    write(node, "UPDATE approvals SET status = 'approved'");
+}
+
+fn join(node: &Memory, invite_id: &str) {
+    let now = node.now_secs();
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| invites::add_join(tx, invite_id, &json(&json!({})), "me", now))
+        .unwrap();
+}
+
+fn join_frame(invite_id: &str, msg_id: &str) -> Value {
+    json!({"t": "join", "invite_id": invite_id, "env": {"v": 0, "kind": "join_request", "msg_id": msg_id}})
+}
+
+/// A join goes on the link as queued, and the relay's `accepted` ends the
+/// row; the join itself waits for its Welcome.
+#[tokio::test]
+async fn a_join_is_sent_and_done_once_the_relay_takes_it() {
+    let (_dir, node, _group, mut peer) = connected().await;
+    join(&node, "inv-a");
+    let seq = frame_row(&node, &join_frame("inv-a", "m-join"), "m-join");
+    let relay = answer(&mut peer, json!({"t": "accepted"}));
+    let ((), frame) = tokio::join!(step(&node), relay);
+    assert_eq!(frame["t"], "join");
+    assert_eq!(frame["invite_id"], "inv-a");
+    assert_eq!(state(&node, seq), "done");
+    assert_eq!(
+        text(&node, "SELECT status FROM joins WHERE invite_id = 'inv-a'").as_deref(),
+        Some("pending")
+    );
+}
+
+/// A join the relay refuses for good fails the row and the join, forgets
+/// the join's secret and tells the human (`join_failed`), as Python's
+/// `_run_frame` does.
+#[tokio::test]
+async fn a_refused_join_fails_and_forgets_its_secret() {
+    let (_dir, node, _group, mut peer) = connected().await;
+    join(&node, "inv-b");
+    secret(&node, "join/inv-b");
+    let seq = frame_row(&node, &join_frame("inv-b", "m-join"), "m-join");
+    let relay = answer(&mut peer, refusal("invite_not_open"));
+    tokio::join!(step(&node), relay);
+    assert_eq!(state(&node, seq), "failed");
+    assert_eq!(
+        text(&node, "SELECT status FROM joins WHERE invite_id = 'inv-b'").as_deref(),
+        Some("failed")
+    );
+    assert!(!has_secret(&node, "join/inv-b"));
+    let event = text(
+        &node,
+        "SELECT data FROM events WHERE type = 'join_failed' ORDER BY seq DESC",
+    )
+    .unwrap();
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["invite_id"], "inv-b");
+    assert_eq!(event["reason"], "invite_not_open");
+}
+
+/// An invite's last use, once the relay took its consume: the invite is
+/// exhausted, its secret deleted and the join ledger forgets its requests.
+/// A use that leaves room keeps the invite open.
+#[tokio::test]
+async fn a_consume_of_the_last_use_exhausts_the_invite() {
+    for (max_uses, status, kept) in [(1, "exhausted", false), (2, "open", true)] {
+        let (_dir, node, group, mut peer) = connected().await;
+        invite(&node, &group, "inv-c", max_uses, 1);
+        secret(&node, "invite/inv-c");
+        let consume = json!({"t": "invite.consume", "invite_id": "inv-c", "msg_id": "m-use"});
+        let seq = frame_row(&node, &consume, "m-use");
+        let relay = answer(&mut peer, json!({"t": "accepted"}));
+        let ((), frame) = tokio::join!(step(&node), relay);
+        assert_eq!(frame["t"], "invite.consume");
+        assert_eq!(state(&node, seq), "done");
+        assert_eq!(
+            text(
+                &node,
+                "SELECT status FROM invites WHERE invite_id = 'inv-c'"
+            )
+            .as_deref(),
+            Some(status),
+            "max_uses {max_uses}"
+        );
+        assert_eq!(
+            has_secret(&node, "invite/inv-c"),
+            kept,
+            "max_uses {max_uses}"
+        );
+    }
+}
+
+/// The relay's end for `invite.consume`, as SPEC 8.4 has it: a use is
+/// spent once for each `msg_id`, and a repeat of one that spent a use is
+/// answered `accepted` again and spends nothing.
+struct Consumes {
+    uses_left: u32,
+    spent: Vec<String>,
+}
+
+impl Consumes {
+    async fn answer(&mut self, peer: &mut Peer) -> Value {
+        let frame = next(peer).await;
+        assert_eq!(frame["t"], "invite.consume");
+        let msg_id = frame["msg_id"].as_str().unwrap().to_owned();
+        let reply = if self.spent.contains(&msg_id) {
+            json!({"t": "accepted"})
+        } else if self.uses_left > 0 {
+            self.uses_left -= 1;
+            self.spent.push(msg_id.clone());
+            json!({"t": "accepted"})
+        } else {
+            refusal("invite_not_open")
+        };
+        let mut reply = reply;
+        reply["msg_id"] = json!(msg_id);
+        say(peer, &reply);
+        frame
+    }
+}
+
+/// A crash between the relay's `accepted` and the row's own writes sends
+/// the row again on the next run, with the same frame and `msg_id`: the
+/// relay answers it as a repeat, so the invite keeps its remaining use,
+/// and the row's follow-up comes out as it did (the invite open, its
+/// secret kept).
+#[tokio::test]
+async fn a_consume_resent_after_a_crash_spends_one_use() {
+    let (_dir, node, group, mut peer) = connected().await;
+    invite(&node, &group, "inv-d", 2, 1);
+    secret(&node, "invite/inv-d");
+    let mut relay = Consumes {
+        uses_left: 2,
+        spent: Vec::new(),
+    };
+    let consume = json!({"t": "invite.consume", "invite_id": "inv-d", "msg_id": "m-use"});
+    let seq = frame_row(&node, &consume, "m-use");
+    // The first run sends the frame and does what follows the relay's
+    // answer, then the process stops before the worker ends the row.
+    let row = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| queue::next(tx))
+        .unwrap()
+        .unwrap();
+    let frames = super::Frames { node: &node };
+    let (ran, first) = tokio::join!(
+        crate::frame::run_frame(&frames, &row),
+        relay.answer(&mut peer)
+    );
+    assert!(matches!(ran, Ok(crate::send::Ran::Done)));
+    assert_eq!(state(&node, seq), "queued");
+    let ((), again) = tokio::join!(step(&node), relay.answer(&mut peer));
+    assert_eq!(again, first, "the same frame, the same msg_id");
+    assert_eq!(state(&node, seq), "done");
+    assert_eq!(relay.uses_left, 1, "one use spent, the other kept");
+    assert_eq!(
+        text(
+            &node,
+            "SELECT status FROM invites WHERE invite_id = 'inv-d'"
+        )
+        .as_deref(),
+        Some("open")
+    );
+    assert!(has_secret(&node, "invite/inv-d"));
+}
+
+/// The relay's "not now" (the mailbox's send rate, its budget) keeps the
+/// row queued and the join pending; which of them pauses the whole outbox
+/// is the frame vectors'.
+#[tokio::test]
+async fn not_now_keeps_the_frame_queued() {
+    for code in ["rate_limited", "over_budget"] {
+        let (_dir, node, _group, mut peer) = connected().await;
+        join(&node, "inv-e");
+        let seq = frame_row(&node, &join_frame("inv-e", "m-join"), "m-join");
+        let relay = answer(&mut peer, refusal(code));
+        tokio::join!(step(&node), relay);
+        assert_eq!(state(&node, seq), "queued", "{code}");
+        assert_eq!(
+            text(&node, "SELECT status FROM joins WHERE invite_id = 'inv-e'").as_deref(),
+            Some("pending"),
+            "{code}"
+        );
+    }
+}
+
+/// What other ports do waits for them, queued: a group's registration the
+/// relay refused (groups: the group goes out of sync), a refused send to a
+/// group (groups) and a knock (the knocker's side).
+#[tokio::test]
+async fn a_refused_registration_and_a_knock_wait_for_their_ports() {
+    let (_dir, node, group, mut peer) = connected().await;
+    let create = json!({"t": "group.create", "group_id": group, "epoch": 0, "msg_id": "m-create"});
+    let seq = frame_row(&node, &create, "m-create");
+    let relay = answer(&mut peer, refusal("quota_exceeded"));
+    tokio::join!(step(&node), relay);
+    assert_eq!(state(&node, seq), "queued");
+    write(&node, "DELETE FROM outbox");
+    // A group-bound send queued as a frame (a leave proposal) the relay
+    // refused: what that does to the group is groups'.
+    let leave =
+        json!({"t": "send", "env": {"kind": "proposal", "group_id": group, "msg_id": "m-leave"}});
+    let seq = frame_row(&node, &leave, "m-leave");
+    let relay = answer(&mut peer, refusal("not_member"));
+    tokio::join!(step(&node), relay);
+    assert_eq!(state(&node, seq), "queued");
+    write(&node, "DELETE FROM outbox");
+    let knock = json!({"t": "knock", "door_id": "d", "env": {}});
+    let seq = frame_row(&node, &knock, "m-knock");
+    step(&node).await;
+    assert_eq!(state(&node, seq), "queued");
+}
+
+/// A release the relay refused: not now (`internal`) waits, counted toward
+/// the row's tries; already gone (`unknown_group`) is done; anything else
+/// fails (`_release_refused`).
+#[tokio::test]
+async fn a_refused_release_waits_ends_or_fails_by_its_code() {
+    for (code, end) in [
+        ("internal", "queued"),
+        ("unknown_group", "done"),
+        ("forbidden", "failed"),
+    ] {
+        let (_dir, node, group, mut peer) = connected().await;
+        let delete = json!({"t": "group.delete", "group_id": group, "msg_id": "m-delete"});
+        let seq = frame_row(&node, &delete, "m-delete");
+        let relay = answer(&mut peer, refusal(code));
+        tokio::join!(step(&node), relay);
+        assert_eq!(state(&node, seq), end, "{code}");
+    }
+}
+
+/// A secret's deletion that failed: a corrupt kept list fails the row, a
+/// store failure is retried.
+#[test]
+fn a_failed_deletion_fails_the_row_only_on_a_corrupt_kept_list() {
+    use crate::groups::GroupError;
+    use crate::send::Stop;
+    assert_eq!(
+        super::forgotten(GroupError::Corrupt("kv.secrets/kept".into())),
+        Stop::Error("kv.secrets/kept".into())
+    );
+    assert_eq!(
+        super::forgotten(GroupError::Failed("x".into())),
+        Stop::Transient
+    );
+}
