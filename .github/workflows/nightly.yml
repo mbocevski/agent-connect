@@ -66,7 +66,9 @@ jobs:
         with:
           persist-credentials: false
       - run: docker buildx build --load --pull --platform linux/amd64 -t ac-${{ matrix.component }}:nightly -f ${{ matrix.component }}/Dockerfile .
+        timeout-minutes: 12
       - uses: ./.github/actions/scan-image
+        timeout-minutes: 8
         with:
           image: ac-${{ matrix.component }}:nightly
           category: image-${{ matrix.component }}
