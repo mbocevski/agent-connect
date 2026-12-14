@@ -540,8 +540,33 @@ mod tests {
         assert_eq!(b.calls.load(Ordering::SeqCst), 0, "never started");
     }
 
+    /// A restricted tier's endpoint, wrapping a recorder.
+    struct Restricted(Arc<Recorder>);
+
+    impl Adapter for Restricted {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn restricted(&self) -> bool {
+            true
+        }
+        fn deliver(&self, view: &View, delivery: &Json) -> Handover {
+            self.0.deliver(view, delivery)
+        }
+        fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
+            self.0.on_event(view, event)
+        }
+        fn idle(&self) -> crate::delivery::BoxFuture<()> {
+            self.0.idle()
+        }
+    }
+
     /// Two adapters registered under one name are refused before anything
-    /// starts, whatever each is: a hand-over finds an adapter by its name.
+    /// starts, whatever each is: a hand-over finds an adapter by its name, so
+    /// a restricted endpoint and a plain adapter sharing "hook" would cross
+    /// the tier boundary, a tier group's events reaching the plain one or a
+    /// plain group's the endpoint, whichever came first. Both orders are
+    /// refused, and so are two plain adapters with one name.
     #[tokio::test(flavor = "current_thread")]
     async fn two_adapters_with_one_name_are_refused() {
         let clock = Arc::new(FakeClock::default());
@@ -549,22 +574,28 @@ mod tests {
         let (_dir, node, _group) = node_on(clock, timer);
         let node = Arc::new(node);
         let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
-        let (a, b) = (Recorder::new("x", Mode::Ack), Recorder::new("x", Mode::Ack));
-        let refused = node.start_adapters(
-            vec![a as Arc<dyn Adapter>, b as Arc<dyn Adapter>],
-            SETTINGS,
-            vec!["x".into()],
-            &spawn,
-        );
-        assert_eq!(
-            refused,
-            Err(super::super::adapters::StartError::Duplicate("x".into()))
-        );
-        let c = Recorder::new("y", Mode::Ack);
+        let plain = || Recorder::new("hook", Mode::Ack) as Arc<dyn Adapter>;
+        let restricted =
+            || Arc::new(Restricted(Recorder::new("hook", Mode::Ack))) as Arc<dyn Adapter>;
+        for list in [
+            vec![plain(), restricted()],
+            vec![restricted(), plain()],
+            vec![plain(), plain()],
+        ] {
+            let refused = node.start_adapters(list, SETTINGS, vec!["hook".into()], &spawn);
+            assert_eq!(
+                refused,
+                Err(super::super::adapters::StartError::Duplicate("hook".into()))
+            );
+        }
+        // Nothing started: a list with distinct names still starts.
         node.start_adapters(
-            vec![c as Arc<dyn Adapter>],
+            vec![
+                plain(),
+                Arc::new(Restricted(Recorder::new("tier", Mode::Ack))),
+            ],
             SETTINGS,
-            vec!["y".into()],
+            vec!["hook".into()],
             &spawn,
         )
         .unwrap();
