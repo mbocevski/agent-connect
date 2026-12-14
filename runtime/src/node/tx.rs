@@ -139,9 +139,13 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.outbox.get()
     }
 
-    /// Whether it raised no event, woke no delivery and forgot no group.
+    /// Whether it raised no event, woke no delivery, forgot no group and
+    /// marked no SAS run.
     pub(super) fn raised_nothing(&self) -> bool {
-        self.batch.borrow().is_empty() && !self.wake.get() && self.forget.borrow().is_empty()
+        self.batch.borrow().is_empty()
+            && !self.wake.get()
+            && self.forget.borrow().is_empty()
+            && self.sas_mark.borrow().is_none()
     }
 
     /// Lend the transaction to a host whose service asks for it whole

@@ -131,6 +131,8 @@ impl<M: Timer + 'static> Adapters<M> {
             .into_iter()
             .filter_map(|name| {
                 let entry = self.get(&name)?;
+                // Taken inside the store's transaction, and so always after
+                // it: nothing takes the store while it holds a snapshot.
                 let capabilities = lock(&entry.capabilities).clone();
                 Some((name, capabilities))
             })

@@ -59,6 +59,25 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
         self.seam.get()
     }
 
+    /// What a transaction it lent out ([`InTx::over`]) did, settled into
+    /// the route's: its outbox wake carried over, so its rows go out once
+    /// the route commits. Anything else it raised (an event, a delivery
+    /// wake, a group to forget, a SAS mark) only a node transaction tells
+    /// after its own commit, which the lent one never sees: it fails rather
+    /// than lose that.
+    fn settle(&self, inner: &InTx<'_, T, M>) -> Result<(), StorageError> {
+        if inner.outbox_woken() {
+            self.t.wake_outbox();
+        }
+        if inner.raised_nothing() {
+            Ok(())
+        } else {
+            Err(StorageError::Corrupt(
+                "a lent transaction raised what only a node transaction tells".into(),
+            ))
+        }
+    }
+
     pub(super) fn hit(&self, port: &'static str) -> StorageError {
         if self.seam.get().is_none() {
             self.seam.set(Some(port));
@@ -194,17 +213,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
                 StorageError::Backend(f.reason)
             }
         })?;
-        if t.outbox_woken() {
-            // The card's row goes out once the route's transaction commits.
-            self.t.wake_outbox();
-        }
-        if t.raised_nothing() {
-            Ok(())
-        } else {
-            Err(StorageError::Corrupt(
-                "a held card raised what only a node transaction tells".into(),
-            ))
-        }
+        self.settle(&t)
     }
 
     fn audit(&self, tx: &mut dyn Tx, entry: &Audit) -> Result<(), StorageError> {
@@ -901,6 +910,30 @@ mod tests {
 
     /// An event the route's transaction can't record is the store's
     /// failure, for the connections' host and the revokes' alike.
+    /// A transaction lent out and run as an `InTx` of its own settles into
+    /// the route's: its outbox wake is carried over; anything else it raised
+    /// (a delivery wake, here) fails the route rather than be lost.
+    #[tokio::test]
+    async fn a_lent_transaction_settles_its_wake_and_refuses_the_rest() {
+        let (_dir, node, _group) = node();
+        let wakes = node.outbox_wakes();
+        node.transact(None, |t| {
+            let host = ApiHost::new(t);
+            let mut tx = t.lend();
+            let inner = t.over(&mut **tx);
+            inner.wake_outbox();
+            assert_eq!(host.settle(&inner), Ok(()));
+            inner.wake_delivery();
+            assert!(matches!(host.settle(&inner), Err(StorageError::Corrupt(_))));
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            node.outbox_wakes() > wakes,
+            "the inner wake reached the route's commit"
+        );
+    }
+
     #[tokio::test]
     async fn an_event_that_cant_be_recorded_is_the_stores_failure() {
         let (_dir, node, _group) = node();
