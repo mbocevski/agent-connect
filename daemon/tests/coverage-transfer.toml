@@ -9943,7 +9943,7 @@ candidates = [
     "runtime/tests/node.rs::a_recorded_message_is_never_recorded_again_as_unchecked",
     "harness/tests/test_mcp.py::test_a_message_whose_ack_missed_the_owner_is_returned_again_after_the_takeover",
 ]
-note = "Pins that the SSE adapter publishes a re-delivered message once (keyed by msg_id). It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = "Pins that the SSE adapter publishes a re-delivered message once (keyed by msg_id). It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The store half, a second item under the same key refused, is pinned by the queue vectors (queue_vectors.rs)."
 
 ["test_sse.py::test_a_restricted_hub_reads_the_restricted_feed"]
 area = "sse"
@@ -9994,7 +9994,7 @@ candidates = [
     "harness/tests/test_headless.py::test_events_reach_the_sdk_once_with_their_ids",
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
 ]
-note = "Pins event framing (id, event, data lines), event_id dedupe and that the adapter does not originate sends. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = "Pins event framing (id, event, data lines), event_id dedupe and that the adapter does not originate sends. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The store half, a second item under the same key refused, is pinned by the queue vectors (queue_vectors.rs)."
 
 ["test_sse.py::test_group_filter_applies_to_replay_and_live"]
 area = "sse"
