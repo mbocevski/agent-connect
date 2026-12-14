@@ -1407,7 +1407,11 @@ def test_an_interrupted_train_deletes_its_train_branch(world: World) -> None:
         assert len(world.train_branches()) == 1
         proc.send_signal(signal.SIGTERM)
         # However long the machine takes to end it: the test's own limit bounds this.
-        assert proc.wait() == 143
+        # A code that isn't 143 comes with what the train printed, so that a run
+        # that fails somewhere else than here says what happened.
+        code = proc.wait()
+        assert proc.stderr is not None
+        assert code == 143, (code, proc.stdout.read(), proc.stderr.read())
     finally:
         proc.kill()
         proc.communicate()
