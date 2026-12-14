@@ -71,3 +71,22 @@ fn an_envelope_that_isnt_an_object_is_refused_as_without_a_version() {
         );
     }
 }
+
+/// A frame whose sender is spelled with a lone surrogate's escape is refused
+/// as it is read, as the Python's `limits.loads` refuses it: no envelope
+/// check ever sees one. A surrogate pair, a character, is read.
+#[test]
+fn a_lone_surrogate_in_a_frame_is_refused_as_it_is_read() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-envelopes.json"
+    );
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let texts = v["texts"].as_array().unwrap();
+    assert_eq!(texts.len(), 4);
+    for case in texts {
+        let text = case["text"].as_str().unwrap();
+        let loaded = agentconnect_runtime::limits::loads(text.as_bytes(), 32).is_ok();
+        assert_eq!(loaded, case["loaded"].as_bool().unwrap(), "{text}");
+    }
+}

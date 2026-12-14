@@ -2638,7 +2638,28 @@ def envelope_vectors() -> dict[str, Any]:
         ),
         "envelopes": [{"env": e, "problem": _envelope_problem(e)} for e in envs],
         "senders": _sender_vectors(),
+        "texts": _envelope_texts(),
     }
+
+
+def _envelope_texts() -> list[dict[str, Any]]:
+    """Frames whose text no envelope check sees: a sender spelled with a lone
+    surrogate's escape, which ``limits.loads`` refuses as the frame is read
+    (JSON can spell one; neither runtime's strings can hold it). ``loaded``
+    is whether it was read."""
+    from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads  # noqa: PLC0415 - the vectors' subject
+
+    out = []
+    for escape in ("\\ud800", "\\udfff", "\\ud83d", "\\ud83d\\ude00"):
+        env = '{"v": 0, "kind": "application", "msg_id": "m", "sender": "'
+        text = env + "s" * 21 + escape + '", "group_id": "g", "epoch": 1, "ct": ""}'
+        try:
+            loads(text, MAX_PAYLOAD_DEPTH)
+            loaded = True
+        except ValueError:
+            loaded = False
+        out.append({"text": text, "loaded": loaded})
+    return out
 
 
 def _sender_vectors() -> list[dict[str, Any]]:

@@ -2429,5 +2429,11 @@
 {"env":{"kind":"welcome_wrapped","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"welcome:ac:v0:s","unchecked_sender":"welcome:ac:v0:s","journal_key":"welcome:ac:v0:s/m"},
 {"env":{"kind":"other","sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"},
 {"env":{"sender":"ac:v0:s","msg_id":"m"},"inbox_sender":"ac:v0:s","unchecked_sender":"unchecked:ac:v0:s","journal_key":"ac:v0:s/m"}
+],
+"texts": [
+{"text":"{\"v\": 0, \"kind\": \"application\", \"msg_id\": \"m\", \"sender\": \"sssssssssssssssssssss\\ud800\", \"group_id\": \"g\", \"epoch\": 1, \"ct\": \"\"}","loaded":false},
+{"text":"{\"v\": 0, \"kind\": \"application\", \"msg_id\": \"m\", \"sender\": \"sssssssssssssssssssss\\udfff\", \"group_id\": \"g\", \"epoch\": 1, \"ct\": \"\"}","loaded":false},
+{"text":"{\"v\": 0, \"kind\": \"application\", \"msg_id\": \"m\", \"sender\": \"sssssssssssssssssssss\\ud83d\", \"group_id\": \"g\", \"epoch\": 1, \"ct\": \"\"}","loaded":false},
+{"text":"{\"v\": 0, \"kind\": \"application\", \"msg_id\": \"m\", \"sender\": \"sssssssssssssssssssss\\ud83d\\ude00\", \"group_id\": \"g\", \"epoch\": 1, \"ct\": \"\"}","loaded":true}
 ]
 }
