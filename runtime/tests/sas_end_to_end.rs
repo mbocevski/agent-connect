@@ -113,6 +113,9 @@ struct Side {
     fail: Option<(&'static str, Error)>,
     /// What a received message's step failed with.
     errors: Vec<Error>,
+    /// Another instance of this identity, listed with its members: a
+    /// replica the group's view here doesn't hold.
+    replica: Option<(String, String)>,
 }
 
 impl Side {
@@ -126,6 +129,7 @@ impl Side {
             ids: Rng::for_test(&format!("sas-e2e/{name}/ids")),
             fail: None,
             errors: Vec::new(),
+            replica: None,
         }
     }
 
@@ -215,6 +219,11 @@ impl Host for RealHost<'_> {
                     verified_epoch: None,
                 }),
             }
+        }
+        if let Some((identity, instance)) = &self.side.replica
+            && let Some(row) = by.iter_mut().find(|r| &r.identity == identity)
+        {
+            row.instances.push(json!({ "instance_id": instance }));
         }
         by.sort_by(|a, b| a.identity.cmp(&b.identity));
         Ok(by)
@@ -863,4 +872,91 @@ fn the_paired_commitment_arriving_again_is_ignored() {
         b.told.len(),
     );
     assert_eq!(before, after);
+}
+
+/// The labels another member's screen showed, when they differ from this
+/// side's because the peer compared from another of its instances: the
+/// comparison answers `replicas`, naming that instance, not a mismatch.
+#[test]
+fn labels_mirrored_by_a_replica_of_the_peer_are_its_replica() {
+    let (va, _, mut a, b) = exchange(Tamper::None, Tamper::None);
+    assert_eq!(va["state"], "done", "{va}");
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    // Another instance of B's: a label is an id's first eight hex digits,
+    // so it differs in its first byte.
+    let replica = hex16(b.client.instance().instance_id() ^ (0xff << 56));
+    a.replica = Some((b.identity(), replica.clone()));
+    let run_id = va["run"].as_str().unwrap().to_owned();
+    let theirs = (label(&replica), label(&a.instance()));
+    let mut runs = std::mem::take(&mut a.runs);
+    let got = act(&store, &mut a, |h| {
+        let group_id = h.side.group_id();
+        run::labels(
+            &human,
+            h,
+            &mut runs,
+            &group_id,
+            &run_id,
+            (&theirs.0, &theirs.1),
+        )
+        .unwrap()
+    });
+    let got = Value::from(&got);
+    assert_eq!(got["outcome"], "replicas", "{got}");
+    assert_eq!(got["instance"], replica.as_str());
+    // Labels that are no replica's: a mismatch.
+    let other = label(&hex16(b.client.instance().instance_id() ^ (0x0f << 56)));
+    let got = act(&store, &mut a, |h| {
+        let group_id = h.side.group_id();
+        run::labels(
+            &human,
+            h,
+            &mut runs,
+            &group_id,
+            &run_id,
+            (&other, &theirs.1),
+        )
+        .unwrap()
+    });
+    assert_eq!(Value::from(&got)["outcome"], "mismatch");
+}
+
+/// The human cancelling a run whose epoch has ended sends no cancel: the
+/// epoch's end dropped the commitment everywhere already. In its epoch, a
+/// cancel is sent.
+#[test]
+fn a_cancel_after_the_epoch_moved_on_sends_nothing() {
+    for moved in [false, true] {
+        let (mut a, b, clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let run_id = start(&store, &human, &mut a, &b.identity());
+        a.queued.clear();
+        if moved {
+            let c = client("c", &clock);
+            let inviter = &a.client;
+            join(inviter, &mut a.group, &c);
+        }
+        let mut runs = std::mem::take(&mut a.runs);
+        let got = act(&store, &mut a, |h| {
+            let group_id = h.side.group_id();
+            run::cancel(&human, h, &mut runs, &group_id, &run_id).unwrap()
+        });
+        a.runs = runs;
+        let got = Value::from(&got);
+        assert_eq!(
+            (&got["state"], &got["reason"]),
+            (&json!("aborted"), &json!("cancelled")),
+            "{got}"
+        );
+        let cancels = a
+            .queued
+            .iter()
+            .filter(|q| q.inner["kind"] == "control.sas_cancel")
+            .count();
+        assert_eq!(cancels, usize::from(!moved), "epoch moved: {moved}");
+    }
 }
