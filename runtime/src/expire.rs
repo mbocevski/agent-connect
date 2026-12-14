@@ -16,12 +16,15 @@
 //!    its secret goes. The waiting mark is cleared once it is stale or no
 //!    join is left to wait for.
 //! 5. With no join pending, parked frames are dropped.
-//! 6. The retention steps: old hop rows and journal tombstones, the join
-//!    replay ledger, held messages, the safety policy, and the tables.
+//! 6. The retention steps, each its own: old hop rows and journal
+//!    tombstones, the join replay ledger, held messages, the safety policy,
+//!    and the tables.
 //!
-//! A secret the keystore can't delete now (locked, unavailable, a failing
-//! disk) is kept for a later pass; a name it refuses is a bug, and ends
-//! the pass (`_forget_secret`).
+//! Each step runs whatever an earlier one met, and the pass answers the
+//! first failure once all have run ([`expire`]). A secret the keystore
+//! can't delete now (locked, unavailable, a failing disk) is kept for a
+//! later pass; a name it refuses is a bug, and fails its step
+//! (`_forget_secret`).
 
 use serde_json::Value;
 
@@ -152,11 +155,36 @@ pub trait Expiring {
     /// Drop the parked frames.
     fn clear_parked(&self);
 
-    /// The retention steps, in order: old hop rows and journal tombstones
-    /// (`_forget_old`), the join replay ledger (`replay.purge`), held
-    /// messages (`expire_held`), the safety policy (`safety.purge`) and the
-    /// tables (`_trim_tables`).
-    fn retention(&self, now: i64) -> BoxFuture<'_, Result<(), Failure>>;
+    /// Forget old hop rows and the core journal's tombstones (`_forget_old`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn forget_old(&self, now: i64) -> Result<(), Failure>;
+
+    /// Purge the join replay ledger (`replay.purge`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn purge_join_ledger(&self, now: i64) -> Result<(), Failure>;
+
+    /// Drop held messages past their approval window (`expire_held`).
+    fn expire_held(&self) -> BoxFuture<'_, Result<(), Failure>>;
+
+    /// Purge the safety policy's windows (`safety.purge`).
+    ///
+    /// # Errors
+    ///
+    /// Its failure.
+    fn purge_safety(&self) -> Result<(), Failure>;
+
+    /// Trim the tables (`_trim_tables`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn trim_tables(&self, now: i64) -> Result<(), Failure>;
 }
 
 fn bug(reason: &str) -> Failure {
@@ -239,36 +267,55 @@ fn py_int(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// One housekeeping pass at `now` (`Engine.expire`).
+/// The open invites past their expiry expire, their secrets go and their
+/// join requests are forgotten.
 ///
-/// # Errors
-///
-/// The first failure; what came before it stays done.
-pub async fn expire<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
-    if host.connected() {
-        host.note_online()?;
-    }
-    forget_kept_secrets(host)?;
-    let mut ended = Vec::new();
+/// An invite or a join ends only once its secret was deleted, or kept for
+/// a later pass: if neither can be done (a kept list no pass can read), it
+/// stays as it is and is tried again, rather than ending with its secret
+/// left in the keystore for good (SPEC §6.3). Each on its own: one that
+/// fails holds up neither the others nor the ended invites' requests, and
+/// the first failure is the step's.
+fn expire_invites<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
+    let (mut ended, mut failed) = (Vec::new(), None);
     for invite in host.open_invites()? {
         if now >= invite.expires_at {
-            host.expire_invite(&invite.invite_id)?;
-            forget_secret(host, &format!("invite/{}", invite.invite_id))?;
-            ended.push(invite.invite_id);
+            let done = forget_secret(host, &format!("invite/{}", invite.invite_id))
+                .and_then(|()| host.expire_invite(&invite.invite_id));
+            match done {
+                Ok(()) => ended.push(invite.invite_id),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
     }
     host.forget_invite_requests(&ended)?;
+    failed.map_or(Ok(()), Err)
+}
+
+/// Unless a Welcome waits, the pending joins past their expiry and the
+/// grace fail, each on its own as an invite does; a stale waiting mark is
+/// cleared.
+async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
     let waiting = welcome_waiting(host, now)?;
     let pending = host.pending_joins()?;
+    let mut failed = None;
     if !waiting {
         for join in &pending {
             let Some(expires) = py_int(join.expires_at.as_ref()) else {
                 continue;
             };
             if now >= expires + JOIN_CLOSED_GRACE_SECS {
-                host.expire_join(&join.invite_id)?;
-                forget_secret(host, &format!("join/{}", join.invite_id))?;
-                host.join_failed(&join.invite_id).await?;
+                let done = match forget_secret(host, &format!("join/{}", join.invite_id))
+                    .and_then(|()| host.expire_join(&join.invite_id))
+                {
+                    Ok(()) => host.join_failed(&join.invite_id).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = done {
+                    failed.get_or_insert(e);
+                }
             }
         }
     }
@@ -277,8 +324,58 @@ pub async fn expire<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fail
         // Stale (the Welcome can't come again), or no join left to wait.
         host.kv_set(WELCOME_WAITING, "")?;
     }
-    if host.parked() && !host.may_join()? {
-        host.clear_parked();
+    failed.map_or(Ok(()), Err)
+}
+
+/// The first failure of the pass's steps, each logged by its step.
+#[derive(Default)]
+struct First(Option<Failure>);
+
+impl First {
+    fn note(&mut self, step: &'static str, result: Result<(), Failure>) {
+        if let Err(failure) = result {
+            tracing::warn!(step, error = %failure.reason, "housekeeping_step_failed");
+            self.0.get_or_insert(failure);
+        }
     }
-    host.retention(now).await
+}
+
+/// One housekeeping pass at `now` (`Engine.expire`).
+///
+/// Each step runs whatever an earlier one met: a step that fails for good
+/// (a corrupt row, a keystore refusing a name) would otherwise stop every
+/// later step, and the store would grow without bound. A failure is logged
+/// by its step, and the first is answered once every step has run; the
+/// steps are idempotent, so the next pass tries a failed one again.
+///
+/// # Errors
+///
+/// The first failure; every step ran.
+pub async fn expire<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
+    let mut first = First::default();
+    if host.connected() {
+        first.note("online", host.note_online());
+    }
+    first.note("kept_secrets", forget_kept_secrets(host));
+    first.note("invites", expire_invites(host, now));
+    first.note("joins", expire_joins(host, now).await);
+    let parked = if host.parked() {
+        host.may_join().map(|may| {
+            if !may {
+                host.clear_parked();
+            }
+        })
+    } else {
+        Ok(())
+    };
+    first.note("parked", parked);
+    // Hops are needed only while a reply can still arrive (relay TTL); so
+    // are the journal's tombstones of consumed entries.
+    first.note("hops", host.forget_old(now));
+    // After the invites above: an entry outlives its invite's expiry.
+    first.note("join_ledger", host.purge_join_ledger(now));
+    first.note("held", host.expire_held().await);
+    first.note("safety", host.purge_safety());
+    first.note("tables", host.trim_tables(now));
+    first.0.map_or(Ok(()), Err)
 }

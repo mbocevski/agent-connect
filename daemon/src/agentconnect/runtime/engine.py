@@ -1471,7 +1471,8 @@ class Engine:
         self.groups.wake()
         self._pulse()
         try:
-            await self.expire()
+            # A failing pass is logged and holds up nothing that follows.
+            await self._housekeeping()
             await self.check_joins()
             await self._abandon_unregistered_invites()
         except Exception as e:  # never let the reconnect hook die
@@ -2359,7 +2360,7 @@ class Engine:
         ):
             held.append(env)
 
-    async def expire(self) -> None:
+    async def expire(self) -> None:  # noqa: PLR0915 - one pass, its steps in order
         """SPEC 6.1/4.3: secrets don't outlive their invites. An open invite
         past ``expires_at`` is marked expired and its secret deleted; a
         pending join past its invite's expiry (plus a grace period for an
@@ -2367,40 +2368,94 @@ class Engine:
         parked frames are dropped. Held messages past their approval window
         are dropped, and the audit log, transcripts and events keep their
         retention. Runs before each inbound frame (outside its failure
-        handling, :meth:`_housekeeping`) and on (re)connect."""
+        handling, :meth:`_housekeeping`) and on (re)connect.
+
+        Each step runs whatever an earlier one met: a step that fails for
+        good (a corrupt row, a keystore refusing a name) would otherwise
+        stop every later step, and the store would grow without bound. A
+        failure is logged by its step and type, and the first is raised
+        once every step has run; the steps are idempotent, so the next pass
+        tries a failed one again."""
         now = self.now()
-        if self.link.connected:
-            self._note_online()
-        self._forget_kept_secrets()
-        ended = []
-        for invite in self.store.invites("open"):
-            if now >= int(invite["expires_at"]):
-                self.store.set_invite_status(invite["invite_id"], "expired")
-                self._forget_secret(f"invite/{invite['invite_id']}")
-                ended.append(str(invite["invite_id"]))
-        self._forget_invite_requests(*ended)
-        waiting = self._welcome_waiting()
-        pending_joins = self.store.pending_joins()
-        for pending in [] if waiting else pending_joins:
-            expires = pending["meta"].get("expires_at")
-            if isinstance(expires, int) and now >= expires + JOIN_CLOSED_GRACE_SECS:
-                invite_id = pending["invite_id"]
-                self.store.finish_join(invite_id, "expired")
-                self._forget_secret(f"join/{invite_id}")
-                await self.emit(None, "join_failed", invite_id=invite_id, reason="expired")
-        if (self.store.kv_get(WELCOME_WAITING) or "") != "" and (not waiting or not pending_joins):
-            # Stale (the Welcome can't come again), or no join left to wait.
-            self.store.kv_set(WELCOME_WAITING, "")
-        if self._parked and not self._may_join():
-            self._parked.clear()
+        first: Exception | None = None
+
+        async def run(step: str, body: Callable[[], object]) -> None:
+            nonlocal first
+            try:
+                result = body()
+                if isinstance(result, Awaitable):
+                    await result
+            except Exception as e:
+                LOG.warning("housekeeping_step_failed", step=step, error=type(e).__name__)
+                if first is None:
+                    first = e
+
+        def note_online() -> None:
+            if self.link.connected:
+                self._note_online()
+
+        # An invite or a join ends only once its secret was deleted, or kept
+        # for a later pass: if neither can be done (a kept list no pass can
+        # read), it stays as it is and is tried again, rather than ending
+        # with its secret left in the keystore for good (SPEC 6.3).
+        # Each invite and join on its own: one that fails holds up neither
+        # the others nor the ended invites' requests; the first failure is
+        # the step's.
+        def invites() -> None:
+            ended, failed = [], None
+            for invite in self.store.invites("open"):
+                if now >= int(invite["expires_at"]):
+                    try:
+                        self._forget_secret(f"invite/{invite['invite_id']}")
+                        self.store.set_invite_status(invite["invite_id"], "expired")
+                    except Exception as e:  # kept, raised after the rest
+                        failed = failed or e
+                        continue
+                    ended.append(str(invite["invite_id"]))
+            self._forget_invite_requests(*ended)
+            if failed is not None:
+                raise failed
+
+        async def joins() -> None:
+            waiting = self._welcome_waiting()
+            pending_joins = self.store.pending_joins()
+            failed = None
+            for pending in [] if waiting else pending_joins:
+                expires = pending["meta"].get("expires_at")
+                if isinstance(expires, int) and now >= expires + JOIN_CLOSED_GRACE_SECS:
+                    invite_id = pending["invite_id"]
+                    try:
+                        self._forget_secret(f"join/{invite_id}")
+                        self.store.finish_join(invite_id, "expired")
+                        await self.emit(None, "join_failed", invite_id=invite_id, reason="expired")
+                    except Exception as e:  # kept, raised after the rest
+                        failed = failed or e
+            mark = self.store.kv_get(WELCOME_WAITING) or ""
+            if mark != "" and (not waiting or not pending_joins):
+                # Stale (the Welcome can't come again), or no join left to wait.
+                self.store.kv_set(WELCOME_WAITING, "")
+            if failed is not None:
+                raise failed
+
+        def parked() -> None:
+            if self._parked and not self._may_join():
+                self._parked.clear()
+
+        await run("online", note_online)
+        await run("kept_secrets", self._forget_kept_secrets)
+        await run("invites", invites)
+        await run("joins", joins)
+        await run("parked", parked)
         # Hops are needed only while a reply can still arrive (relay TTL);
         # so are the journal's tombstones of consumed entries.
-        self._forget_old(now)
+        await run("hops", lambda: self._forget_old(now))
         # After the invites above: an entry outlives its invite's expiry.
-        replay.purge(self.store, "join", self._join_ledger, now)
-        await self.expire_held()
-        self.safety.purge()
-        self._trim_tables(now)
+        await run("join_ledger", lambda: replay.purge(self.store, "join", self._join_ledger, now))
+        await run("held", self.expire_held)
+        await run("safety", self.safety.purge)
+        await run("tables", lambda: self._trim_tables(now))
+        if first is not None:
+            raise first
 
     def _forget_old(self, now: int) -> None:
         """A message's hop and task rows, and the core journal's tombstones,

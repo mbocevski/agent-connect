@@ -6335,6 +6335,9 @@ def expire_vectors() -> dict[str, Any]:
         kv: dict[str, str] = {}
         if rng.random() < 0.5:
             kv[eng.KEPT_SECRETS] = json.dumps(rng.sample(names, rng.randint(0, 3)))
+            if rng.random() < 0.1:
+                # A list no pass can read: the step fails every time.
+                kv[eng.KEPT_SECRETS] = "x"
         waiting = rng.choice(
             [None, "", str(now), str(now - hop + 1), str(now - hop), str(now - hop - 5), "x"]
         )
@@ -6367,6 +6370,43 @@ def expire_vectors() -> dict[str, Any]:
         if rng.random() < 0.15:
             case["fail_at"] = rng.randint(0, 8)
         cases.append(_expire_case(case))
+    # A kept list no pass can read, and a secret the keystore can't delete
+    # now: its invite or join stays as it is, the others end.
+    for invites, pending, keystore in (
+        (
+            [
+                {"invite_id": "i0", "expires_at": now - 10},
+                {"invite_id": "i1", "expires_at": now - 10},
+            ],
+            [],
+            {"invite/i0": "deferred"},
+        ),
+        (
+            [],
+            [
+                {"invite_id": "j0", "meta": {"expires_at": now - 100}},
+                {"invite_id": "j1", "meta": {"expires_at": now - 100}},
+            ],
+            {"join/j0": "deferred"},
+        ),
+    ):
+        cases.append(
+            _expire_case(
+                {
+                    "now": now,
+                    "connected": False,
+                    "kv": {eng.KEPT_SECRETS: "x"},
+                    "invites": invites,
+                    "pending": pending,
+                    "keystore": {
+                        name: keystore.get(name, "ok")
+                        for name in ["invite/i0", "invite/i1", "join/j0", "join/j1", "x"]
+                    },
+                    "parked": False,
+                    "may_join": False,
+                }
+            )
+        )
     return {
         "description": (
             "The Python runtime's housekeeping pass (Engine.expire, with _forget_secret, "
@@ -6374,9 +6414,12 @@ def expire_vectors() -> dict[str, Any]:
             "noted while connected, kept secrets retried, open invites past their expiry, "
             "pending joins past their invite's expiry and the grace (their expires_at any "
             "JSON value), a Welcome waiting (fresh, stale or not a number), parked frames, the "
-            "keystore deleting, deferring or refusing each secret, and the store failing at "
-            "call fail_at; then the retention steps. calls is every call in order, kv_after "
-            "the key-value entries after, failed whether the pass ended on an error. The Rust "
+            "keystore deleting, deferring or refusing each secret, a kept list that isn't one, "
+            "and the store failing at call fail_at; then the retention steps. Each step runs "
+            "whatever an earlier one met. calls is every call in order, kv_after the key-value "
+            "entries after, failed whether the pass answered an error (its first). The last two "
+            "cases pin that an invite or a join whose secret can be neither deleted nor kept "
+            "stays as it is, while the others end. The Rust "
             "runtime must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
         ),
         "limits": {
