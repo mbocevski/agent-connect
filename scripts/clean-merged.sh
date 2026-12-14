@@ -56,6 +56,7 @@ remove_cache() {
         echo "clean-merged: left its build directory $dir: the root is not safe to delete under" >&2
         return 0
     }
+    [[ -n "$root" ]] || return 0 # no root, nothing built under it
     [[ "$dir" == "$root"/* && "${dir#"$root"/}" =~ ^[^/]+-[0-9]+$ && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 0
     if command -v ionice >/dev/null 2>&1; then
         nice -n 19 ionice -c3 rm -rf -- "$dir"

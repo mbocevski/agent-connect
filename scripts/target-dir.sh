@@ -40,9 +40,10 @@ refuse() {
 }
 
 if [[ ! -e "$root" && ! -L "$root" ]]; then
-    if ((create)); then
-        mkdir -m 700 -- "$root" 2>/dev/null || [[ -d "$root" ]] || refuse "it can't be made"
-    fi
+    # Nothing to delete under a root that isn't there; and not printing it means
+    # a root made a moment later (by anyone) is never taken for a checked one.
+    ((create)) || exit 0
+    mkdir -m 700 -- "$root" 2>/dev/null || [[ -d "$root" ]] || refuse "it can't be made"
 fi
 if [[ -e "$root" || -L "$root" ]]; then
     [[ ! -L "$root" ]] || refuse "it is a symbolic link"

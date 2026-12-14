@@ -132,14 +132,20 @@ def test_a_root_of_another_user_is_refused(parent: Path, tmp_path: Path) -> None
     refused(run(parent, str(tmp_path), env=env), "not owned by you")
 
 
-def test_no_create_makes_nothing_and_finds_a_missing_root_fine(
+def test_no_create_makes_nothing_and_prints_nothing_for_a_missing_root(
     parent: Path, tmp_path: Path
 ) -> None:
-    result = run(parent, "--no-create", "--root")
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == str(parent / f"ac-target-{UID}")
+    for args in (("--no-create", "--root"), ("--no-create", str(tmp_path))):
+        result = run(parent, *args)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
     assert not any(parent.iterdir())
+
+
+def test_no_create_still_checks_a_root_that_is_there(parent: Path) -> None:
     root = parent / f"ac-target-{UID}"
     root.mkdir()
     root.chmod(0o777)
     refused(run(parent, "--no-create", "--root"), "mode is 777")
+    root.chmod(0o700)
+    assert run(parent, "--no-create", "--root").stdout.strip() == str(root)
