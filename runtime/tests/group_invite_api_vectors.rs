@@ -251,7 +251,7 @@ impl InviteApiHost for Host<'_> {
         self.case["capacity"].as_i64().unwrap_or(65_536)
     }
 
-    fn new_invite(&self, ttl_secs: i64) -> Result<Invite, GroupError> {
+    fn new_invite(&self, ttl_secs: u64) -> Result<Invite, GroupError> {
         self.step()?;
         self.call(format!("new_invite:{RELAY_HOST}:{ttl_secs}"));
         let s = &self.case["secret"];
@@ -269,7 +269,7 @@ impl InviteApiHost for Host<'_> {
             if self.huge_expiry {
                 u64::MAX
             } else {
-                u64::try_from(START).unwrap() + u64::try_from(ttl_secs).unwrap()
+                u64::try_from(START).unwrap() + ttl_secs
             },
         ))
     }
@@ -490,7 +490,7 @@ fn run(host: &Host<'_>) -> Value {
             let n = &case["new"];
             let new = CreateInvite {
                 group_id: GROUP.into(),
-                ttl_secs: n["ttl_secs"].as_i64().unwrap(),
+                ttl_secs: n["ttl_secs"].as_u64().unwrap(),
                 max_uses: n["max_uses"].as_i64().unwrap(),
                 inviter_name: n["inviter_name"].as_str().map(str::to_owned),
                 replica: n["replica"].as_bool().unwrap(),
@@ -689,7 +689,7 @@ fn an_agents_invite_is_a_plain_one() {
     let agent = host(case);
     let new = AgentInvite {
         group_id: GROUP.into(),
-        ttl_secs: n["ttl_secs"].as_i64().unwrap(),
+        ttl_secs: n["ttl_secs"].as_u64().unwrap(),
         max_uses: n["max_uses"].as_i64().unwrap(),
         inviter_name: Some("Ann".into()),
     };

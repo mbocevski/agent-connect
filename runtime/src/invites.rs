@@ -94,14 +94,12 @@ pub trait InviteApiHost: InviteHost {
     /// The join ledger's capacity (`_join_capacity`).
     fn join_capacity(&self) -> i64;
 
-    /// A new invite on this relay, valid for `ttl_secs` (`client.create_invite`):
-    /// as the request gave it, a number the core may not take.
+    /// A new invite on this relay, valid for `ttl_secs` (`client.create_invite`).
     ///
     /// # Errors
     ///
-    /// The core's, or a `ttl_secs` it can't take (the binding's
-    /// `OverflowError`).
-    fn new_invite(&self, ttl_secs: i64) -> Result<Invite, GroupError>;
+    /// The core's.
+    fn new_invite(&self, ttl_secs: u64) -> Result<Invite, GroupError>;
 
     /// How many leaves the group has (`client.members`).
     ///
@@ -233,7 +231,7 @@ pub struct AgentInvite {
     /// The group.
     pub group_id: String,
     /// How long it stays open, in seconds.
-    pub ttl_secs: i64,
+    pub ttl_secs: u64,
     /// How many joins it allows.
     pub max_uses: i64,
     /// The inviter's name in its metadata, else the configured one.
@@ -249,7 +247,7 @@ pub struct CreateInvite {
     /// The group.
     pub group_id: String,
     /// How long it stays open, in seconds.
-    pub ttl_secs: i64,
+    pub ttl_secs: u64,
     /// How many joins it allows.
     pub max_uses: i64,
     /// The inviter's name in its metadata, else the configured one.

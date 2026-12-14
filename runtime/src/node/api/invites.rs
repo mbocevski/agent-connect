@@ -40,11 +40,17 @@ fn flag(body: &Json, key: &str) -> Option<bool> {
     }
 }
 
-/// `_int(body, key, default)`: an integer, never a bool.
+/// The longest an invite may last, in seconds: the core's (`MAX_TTL`,
+/// SPEC 4.3).
+const MAX_TTL_SECS: i64 = 7 * 86_400;
+
+/// `_int(body, key, default)`: an integer, never a bool. One past an
+/// `i64` (Python's has no bound) is held as the nearest one, past any
+/// bound a route checks it against.
 fn int(body: &Json, key: &str, default: i64) -> Result<i64, ApiError> {
     match body.get(key) {
         None => Ok(default),
-        Some(Json::Number(n)) if n.is_i64() => Ok(n.as_i64().unwrap_or(default)),
+        Some(Json::Number(n)) if n.is_i64() || n.is_u64() => Ok(n.as_i64().unwrap_or(i64::MAX)),
         Some(_) => Err(bad(&format!("{key} must be an integer"))),
     }
 }
@@ -85,6 +91,13 @@ pub(crate) fn create<'h, 'req>(
     };
     let ttl_secs = int(body, "ttl_secs", 86_400)?;
     let max_uses = int(body, "max_uses", 1)?;
+    if !(1..=MAX_TTL_SECS).contains(&ttl_secs) {
+        // A request outside the core's bounds is the caller's mistake.
+        return Err(bad(&format!(
+            "ttl_secs must be 1 to {MAX_TTL_SECS} (7 days)"
+        )));
+    }
+    let ttl_secs = ttl_secs.unsigned_abs();
     let full = |replica: bool| CreateInvite {
         group_id: group_id.to_owned(),
         ttl_secs,

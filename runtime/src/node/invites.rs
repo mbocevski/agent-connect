@@ -104,12 +104,8 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         i64::try_from(agentconnect_core::ledger::DEFAULT_LEDGER_CAPACITY).unwrap_or(i64::MAX)
     }
 
-    /// `client.create_invite(relay_host, ttl_secs)`. A `ttl_secs` below
-    /// zero is the binding's `OverflowError`; one past seven days the
-    /// core's refusal.
-    fn new_invite(&self, ttl_secs: i64) -> Result<Invite, GroupError> {
-        let ttl = u64::try_from(ttl_secs)
-            .map_err(|_| GroupError::Failed("OverflowError: ttl_secs".into()))?;
+    /// `client.create_invite(relay_host, ttl_secs)`.
+    fn new_invite(&self, ttl_secs: u64) -> Result<Invite, GroupError> {
         let databases = self
             .node
             .databases()
@@ -122,7 +118,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             client.rng(),
             client.clock(),
             &self.node.invites.relay_host,
-            std::time::Duration::from_secs(ttl),
+            std::time::Duration::from_secs(ttl_secs),
         )
         .map_err(|e| core(&e))
     }
@@ -543,9 +539,9 @@ mod tests {
         assert_eq!(requests(&w).len(), 3);
     }
 
-    /// The routes aren't the restricted tier's; a `ttl_secs` the core
-    /// can't take is the Python's failure, after the group's checks; a
-    /// `--pinned-only` invite needs the separate-OS-user mode.
+    /// The routes aren't the restricted tier's; a `ttl_secs` outside the
+    /// core's bounds is refused; a `--pinned-only` invite needs the
+    /// separate-OS-user mode.
     #[tokio::test(flavor = "current_thread")]
     async fn what_the_routes_refuse_or_fail() {
         let w = world();
@@ -564,17 +560,23 @@ mod tests {
         for e in [e1, e2, e3] {
             assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
         }
-        for ttl in [-1, 0] {
+        // A ttl_secs outside the core's bounds is the caller's mistake, before
+        // the group is looked up.
+        for ttl in [json!(-1), json!(0), json!(604_801), json!(u64::MAX)] {
             let e = w
                 .node
-                .create_invite(&Caller::Agent, &w.group, &body(&json!({"ttl_secs": ttl})))
+                .create_invite(&Caller::Agent, "no-group", &body(&json!({"ttl_secs": ttl})))
                 .await
                 .unwrap_err();
-            assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{ttl}");
+            assert_eq!(
+                (e.status, e.code.as_str(), e.message.as_str()),
+                (400, "bad_request", "ttl_secs must be 1 to 604800 (7 days)"),
+                "{ttl}"
+            );
         }
         let missing = w
             .node
-            .create_invite(&Caller::Agent, "no-group", &body(&json!({"ttl_secs": -1})))
+            .create_invite(&Caller::Agent, "no-group", &body(&json!({})))
             .await
             .unwrap_err();
         assert_eq!(missing.status, 404);

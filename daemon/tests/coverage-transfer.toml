@@ -2032,6 +2032,31 @@ candidates = [
 ]
 note = ""
 
+["test_invite_ttl.py::test_a_ttl_at_either_bound_is_taken"]
+area = "invite_ttl"
+reaches = "uses MAX_INVITE_TTL_SECS from agentconnect.runtime.api"
+status = "covered"
+covered_by = [
+    "runtime/src/node/api/invites.rs::the_invite_routes_read_requests_as_the_python_handlers_do",
+]
+candidates = ["core/src/policy.rs::freshness_bounds", "runtime/src/limits/tests.rs::inner_bounds"]
+note = "The route vectors record ttl_secs 1 and 604800 taken through to the agent's create, as the handler takes them."
+
+["test_invite_ttl.py::test_a_ttl_outside_the_cores_bounds_is_a_bad_request"]
+area = "invite_ttl"
+reaches = "uses ApiError from agentconnect.runtime.api"
+status = "covered"
+covered_by = [
+    "runtime/src/node/api/invites.rs::the_invite_routes_read_requests_as_the_python_handlers_do",
+    "runtime/src/node/invites.rs::what_the_routes_refuse_or_fail",
+]
+candidates = [
+    "harness/tests/test_task_requests.py::test_only_the_task_bound_to_the_request_is_exempt",
+    "harness/tests/test_invite_uses.py::test_a_replayed_join_request_yields_one_approval",
+    "runtime/tests/group_invite_api_vectors.rs::every_store_or_core_failure_fails_the_call",
+]
+note = "The route vectors record -1, 0, 604801 and 2**63 refused with the bounds message for each token; the node test refuses them before the group is looked up."
+
 ["test_isolation.py::test_daemon_run_refuses_a_newer_database_without_a_traceback"]
 area = "isolation"
 reaches = "uses SchemaTooNewError from agentconnect.store"
