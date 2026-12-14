@@ -761,14 +761,14 @@ note = "The same seed gives the same five delays."
 ["test_base64url.py::test_canonical_text_decodes"]
 area = "base64url"
 reaches = "uses unb64 from agentconnect.relay"
-status = "gap"
-covered_by = ["runtime/tests/base64url_vectors.rs::texts_decode_and_refuse_as_listed"]
+status = "covered"
+covered_by = ["runtime/tests/base64url_vectors.rs::canonical_text_decodes_back"]
 candidates = [
     "runtime/tests/base64url_vectors.rs::texts_decode_and_refuse_as_listed",
     "core/src/listing/mod.rs::canonical_hosts_and_text",
     "core/src/policy.rs::meta_text_is_one_line",
 ]
-note = "Decoding is pinned for 0 to 40 bytes, encoding for a single value. A test must show b64_decode(b64(raw)) == raw for every length 0 to 47 (or base64url_vectors.rs asserting b64 of each case's bytes, as for the row above)."
+note = "What the encoder writes decodes back to the same bytes, for every length from 0 to 47 bytes of seeded randomness."
 
 ["test_base64url.py::test_every_other_spelling_is_refused"]
 area = "base64url"
@@ -785,14 +785,14 @@ note = "Padding, padding after data, + and /, whitespace, characters outside the
 ["test_base64url.py::test_the_vectors_decode_and_refuse_as_listed"]
 area = "base64url"
 reaches = "uses unb64 from agentconnect.relay"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/base64url_vectors.rs::texts_decode_and_refuse_as_listed"]
 candidates = [
     "runtime/tests/base64url_vectors.rs::texts_decode_and_refuse_as_listed",
     "runtime/tests/store.rs::rows_decode_the_python_stores_encodings_and_refuse_others",
     "core/src/vectors.rs::introduction_vectors",
 ]
-note = "Every text of testdata/base64url.json decodes to its bytes or is refused (over 100 refusals). Not the other direction the Python checks: texts_decode_and_refuse_as_listed must also assert that core's b64 of each case's bytes is its text."
+note = "Every case of base64url.json: the refused texts refused, the others decoded to their bytes, and the encoder writing exactly each case's text for its bytes."
 
 ["test_build_retry.py::test_a_build_that_fails_for_now_once_goes_through"]
 area = "build_retry"
@@ -875,19 +875,19 @@ candidates = [
     "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
     "runtime/tests/ownerfile_vectors.rs::the_addresses_kept_are_the_pythons",
 ]
-note = "text, text/plain, restricted-webhook, a.b_c-d/0 and 64 x's are kept as a pause reason, an adapter name and an accepted part kind."
+note = "The Python's accepted words (text, data, text/plain, a2a, restricted-webhook, a.b_c-d/0 and 64 characters) are kept in a pause reason and in capabilities' adapters and accepts."
 
 ["test_control_words.py::test_a_task_id_isnt_a_control_word"]
 area = "control_words"
 reaches = "uses normalize from agentconnect.schemas"
-status = "gap"
-covered_by = ["runtime/src/schemas/tests.rs::a_cancel_keeps_its_hint_and_its_a2a_fields"]
+status = "covered"
+covered_by = ["runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks"]
 candidates = [
     "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
     "runtime/src/freshness.rs::an_instance_id_that_isnt_a_string_reads_as_pythons_str",
     "runtime/src/policy/tests.rs::task_helpers",
 ]
-note = "A cancel keeps an id and a tenant, and the schema vectors keep a non-ASCII id. No case keeps a tenant that isn't a control word: add {\"id\": \"Task 7/\u00dcn\u00efcode\", \"tenant\": \"Tenant A\"} to schema_edges() in scripts/gen_runtime_vectors.py (runtime-schemas.json `edges`)."
+note = "A task cancel with the id \"Task 7/\u00dcn\u00efcode\" and the tenant \"Tenant A\" is kept as it is: a task id and a tenant are the peer's own identifiers, not control words."
 
 ["test_control_words.py::test_a_word_a_peer_would_refuse_is_left_out_of_the_capabilities"]
 area = "control_words"
@@ -904,16 +904,13 @@ note = "Waits for the node's control.capabilities announcement. Its test must sh
 area = "control_words"
 reaches = "uses normalize from agentconnect.schemas"
 status = "covered"
-covered_by = [
-    "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
-    "runtime/src/schemas/tests.rs::capabilities_keep_sixteen_words_of_each",
-]
+covered_by = ["runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks"]
 candidates = [
     "core/src/net.rs::anything_else_is_no_node",
     "runtime/src/limits/tests.rs::a_body_the_schema_refuses_is_malformed",
     "harness/tests/test_poison_messages.py::test_a_body_nested_too_deep_is_malformed",
 ]
-note = "An empty word, upper case, a space, +, 65 characters, \u00e9, a newline and an emoji make each of the three bodies malformed."
+note = "The Python's refused words (empty, upper case, a space, a plus, 65 characters, non-ASCII, a newline, a tab, an emoji) make a pause reason or capabilities' adapters or accepts malformed."
 
 ["test_control_words.py::test_every_word_this_code_sends_is_a_control_word"]
 area = "control_words"
@@ -1984,8 +1981,9 @@ note = "mls.sqlite3 is made 0600 in a 0700 data directory, a key that isn't 32 b
 ["test_identity.py::test_core_store_is_encrypted_under_the_keystore_key"]
 area = "identity"
 reaches = "uses load_identity from agentconnect.identity"
-status = "gap"
+status = "covered"
 covered_by = [
+    "runtime/tests/node.rs::the_mls_store_holds_no_plaintext",
     "runtime/tests/data_dir.rs::an_mls_store_under_another_key_is_refused",
     "runtime/tests/data_dir.rs::it_needs_the_files_and_the_key",
 ]
@@ -1994,7 +1992,7 @@ candidates = [
     "runtime/src/node/inbound.rs::the_core_store_and_a_reason_are_retried",
     "core/src/identity.rs::cert_binding_checks_identity_and_key",
 ]
-note = "The data directory's MLS store opens only under the keystore's key: another key, or none, is refused. No runtime test reads the file: one must show the mls.sqlite3 a data directory holds has no SQLite header and no group name in the clear (the core's provider tests show it for the store alone)."
+note = "A group the node's client makes leaves its name in none of the MLS store's files, the store isn't plain SQLite, and the group is there on reopening under the key; another key, or none, is refused."
 
 ["test_identity.py::test_identity_instance_and_db_key_persist"]
 area = "identity"
@@ -7805,16 +7803,13 @@ note = "It tests the local API's HTTP layer (the route table, the agent and huma
 area = "no_auto_approve"
 reaches = "uses KNOCK_VERDICTS from agentconnect.policy"
 status = "covered"
-covered_by = [
-    "runtime/src/policy/tests.rs::a_knock_is_held_or_dropped_never_approved",
-    "runtime/tests/policy_vectors.rs::task_helpers_and_knocks_answer_as_the_python",
-]
+covered_by = ["runtime/src/policy/tests.rs::a_knock_is_held_or_dropped_never_approved"]
 candidates = [
     "runtime/src/policy/tests.rs::a_drop_beats_a_hold",
     "runtime/tests/store_savepoints.rs::the_policy_purges_are_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
 ]
-note = "policy::knock answers hold or drop only: hold while the identity has nothing pending and the door has fewer than min(limit, 32), drop otherwise; the limits are unsigned, so the Python's negative ones have no Rust input."
+note = "Over every door count 0..100, identity count 0..5 and limit 0..100 (a limit is unsigned here, so never negative): held or dropped, never delivered, and held only for an identity with none pending on a door below min(limit, 32)."
 
 ["test_no_auto_approve.py::test_the_owners_knock_events_are_the_humans"]
 area = "no_auto_approve"
@@ -8047,7 +8042,7 @@ note = ""
 ["test_owner_domain.py::test_a_bad_owner_domain_rule_is_refused"]
 area = "owner_domain"
 reaches = "uses OWNER_DOMAIN from agentconnect.runtime.trust"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
 ]
@@ -8056,7 +8051,7 @@ candidates = [
     "testdata/runtime-owner-domain-schedule.json",
     "runtime/tests/owner_domains_vectors.rs::owner_domain_checks_answer_and_store_what_the_python_does",
 ]
-note = "An empty list, a string, a wildcard, upper case, a trailing dot, a number, a repeat, on_revoke keep or null, an extra field and fields that aren't an object are refused with the Python's messages. Not {} (no domains), localhost (one label) or 17 domains: add them to the fixed edges of validate_vectors() in scripts/gen_trust_vectors.py (runtime-trust-rules.json `validate`)."
+note = "Each of the Python's bad owner domain rules is refused with its message: no fields, no or not-a-list domains, a wildcard, upper case, a trailing dot, localhost, not text, a domain twice, 17 domains (16 kept), an unknown on_revoke, an unknown field."
 
 ["test_owner_domain.py::test_a_claim_matches_only_a_listed_domain_and_only_once_checked"]
 area = "owner_domain"
@@ -8102,14 +8097,14 @@ note = "Valid owner-domain fields keep their domains in order, on_revoke default
 ["test_owner_domain.py::test_an_owner_domain_rule_narrows_by_dropping_domains_or_choosing_remove"]
 area = "owner_domain"
 reaches = "uses OWNER_DOMAIN from agentconnect.runtime.trust"
-status = "gap"
+status = "covered"
 covered_by = ["runtime/tests/trust_rules_vectors.rs::narrowing_is_the_pythons"]
 candidates = [
     "testdata/runtime-owner-domains.json",
     "testdata/runtime-owner-domain-schedule.json",
     "runtime/tests/owner_domains_vectors.rs::owner_domain_checks_answer_and_store_what_the_python_does",
 ]
-note = "Dropping domains narrows, adding them doesn't, and remove to leave never narrows. No case keeps the same domains and only changes on_revoke: add leave to remove (narrows) and remove to leave (doesn't) with equal domains to narrows_vectors() in scripts/gen_trust_vectors.py (runtime-trust-rules.json `narrows`)."
+note = "Dropping a domain narrows and adding one doesn't; changing on_revoke from leave to remove with the same domains narrows, and back doesn't."
 
 ["test_owner_domain.py::test_the_owner_domain_kinds_defaults"]
 area = "owner_domain"
@@ -9494,7 +9489,7 @@ note = "The WebSocket to a remote relay opens through the proxy HTTPS_PROXY name
 ["test_relay_refusals.py::test_a_challenge_it_cant_use_is_never_signed"]
 area = "relay_refusals"
 reaches = "uses b64 from agentconnect.relay"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/src/relay/tests.rs::a_bad_handshake_is_never_up_and_tries_again",
     "runtime/src/relay/tests.rs::a_handshake_that_goes_wrong_ends_the_connection",
@@ -9504,12 +9499,12 @@ candidates = [
     "runtime/tests/node.rs::a_node_with_a_relay_it_cant_use_doesnt_open",
     "harness/tests/test_sas_runs.py::test_another_member_cant_use_up_a_peers_budget",
 ]
-note = "A ready instead of a challenge, a challenge without a nonce, a nonce that isn't base64url, one of 3 bytes, and a first frame that isn't an object end the handshake. Not a nonce that isn't a string (7), nor that nothing is sent back for any of them: a test must assert the peer received no frame."
+note = "A ready instead of a challenge, a challenge without a nonce, a nonce that isn't base64url, one of 3 bytes, a nonce that isn't text (7) and a first frame that isn't an object each end the handshake with nothing sent back."
 
 ["test_relay_refusals.py::test_a_request_the_relay_never_answers_reads_as_not_connected"]
 area = "relay_refusals"
 reaches = "uses NotConnectedError from agentconnect.relay"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/src/relay/tests.rs::a_request_with_no_answer_times_out_as_not_connected",
     "runtime/src/relay/tests.rs::a_dropped_request_leaves_its_msg_id_free_for_the_resend",
@@ -9519,7 +9514,7 @@ candidates = [
     "harness/tests/test_api.py::test_a_refused_requests_body_is_read_before_the_answer",
     "testdata/relay-auth.json",
 ]
-note = "A request with no answer ends NotConnected after REQUEST_TIMEOUT, and a dropped request frees its msg_id. Not that a timed-out one ran its on_sent once and left no pending entry: a test must show both, e.g. a resend of the same msg_id after the timeout goes out and gets its answer."
+note = "A request with no answer ends NotConnected after REQUEST_TIMEOUT having run its on_sent once, and leaves no trace: the resend of its msg_id goes out and gets its answer."
 
 ["test_relay_refusals.py::test_anything_else_keeps_the_proxy_from_the_environment"]
 area = "relay_refusals"

@@ -236,12 +236,15 @@ async fn a_bad_handshake_is_never_up_and_tries_again() {
         json!({"t": "challenge"}),
         json!({"t": "challenge", "nonce": "***"}),
         json!({"t": "challenge", "nonce": b64(&[1, 2, 3])}),
+        json!({"t": "challenge", "nonce": 7}),
     ] {
         let w = world("relay-bad-handshake");
         let (link, mut incoming, _frames) = running(&w);
-        let (_, peer) = incoming.recv().await.unwrap();
+        let (_, mut peer) = incoming.recv().await.unwrap();
         say(&peer, &bad);
         reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+        // Never signed: nothing went back on that connection.
+        assert!(peer.from_runtime.try_recv().is_err(), "{bad}");
         assert!(!link.connected(), "{bad}");
         assert_eq!(link.connections(), 0);
         link.stop();
@@ -284,10 +287,13 @@ async fn a_request_with_no_answer_times_out_as_not_connected() {
     let (link, mut incoming, _frames) = running(&w);
     let mut peer = accept(&w, &mut incoming).await;
     link.wait_connected().await;
-    let asking = Arc::clone(&link);
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (asking, count) = (Arc::clone(&link), Arc::clone(&sent));
     let waiting = tokio::spawn(async move {
         asking
-            .request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+            .request(&json!({"t": "send", "msg_id": "m"}), "m", move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
             .await
     });
     next(&mut peer).await;
@@ -299,6 +305,21 @@ async fn a_request_with_no_answer_times_out_as_not_connected() {
         waiting.await.unwrap(),
         Err(RelayError::NotConnected(_))
     ));
+    assert_eq!(
+        sent.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "on_sent once"
+    );
+    // The wait left no trace: the caller's resend of the same msg_id goes
+    // out and gets its answer.
+    let l = Arc::clone(&link);
+    let again = tokio::spawn(async move {
+        l.request(&json!({"t": "send", "msg_id": "m"}), "m", || {})
+            .await
+    });
+    assert_eq!(next(&mut peer).await["msg_id"], "m");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m"}));
+    assert_eq!(again.await.unwrap().unwrap()["t"], "accepted");
     link.stop();
 }
 

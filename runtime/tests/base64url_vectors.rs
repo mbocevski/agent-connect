@@ -6,7 +6,8 @@
 
 use std::fmt::Write as _;
 
-use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
 fn hex(bytes: &[u8]) -> String {
@@ -26,7 +27,12 @@ fn texts_decode_and_refuse_as_listed() {
         let text = case["text"].as_str().unwrap();
         let got = b64_decode(text, "field");
         match case["bytes"].as_str() {
-            Some(want) => assert_eq!(got.map(|b| hex(&b)).ok().as_deref(), Some(want), "{text:?}"),
+            Some(want) => {
+                let bytes = got.unwrap_or_else(|e| panic!("{text:?}: {e}"));
+                assert_eq!(hex(&bytes), want, "{text:?}");
+                // And the encoder writes exactly this text for these bytes.
+                assert_eq!(b64(&bytes), text, "{want}");
+            }
             None => {
                 assert!(got.is_err(), "{text:?}");
                 refused += 1;
@@ -34,4 +40,17 @@ fn texts_decode_and_refuse_as_listed() {
         }
     }
     assert!(refused > 100);
+}
+
+/// What the encoder writes, the decoder reads back, for every length up to
+/// three of the encoder's 16-byte blocks: a full quad, one byte over and
+/// two bytes over.
+#[test]
+fn canonical_text_decodes_back() {
+    let rng = Rng::for_test("base64url/round-trip");
+    for n in 0..48 {
+        let mut raw = vec![0u8; n];
+        rng.fill(&mut raw).unwrap();
+        assert_eq!(b64_decode(&b64(&raw), "field").unwrap(), raw, "{n} bytes");
+    }
 }

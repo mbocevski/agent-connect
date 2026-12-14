@@ -419,6 +419,28 @@ def validate_vectors(rng: random.Random) -> list[dict[str, Any]]:
             {"from": [_derived("intro", i) for i in range(trust.MAX_INTRODUCERS + 1)]},
         ),
         ("introductions", {"from": [_derived("intro", i) for i in range(trust.MAX_INTRODUCERS)]}),
+        # An owner domain rule's refusals: no domains, not a list, a
+        # wildcard, uppercase, a trailing dot, localhost, not text, a domain
+        # twice, one past the cap (and at it), an unknown on_revoke, an
+        # unknown field.
+        *(
+            ("owner_domain", raw)
+            for raw in (
+                {},
+                {"domains": []},
+                {"domains": "example.com"},
+                {"domains": ["*.example.com"]},
+                {"domains": ["Example.com"]},
+                {"domains": ["example.com."]},
+                {"domains": ["localhost"]},
+                {"domains": [1]},
+                {"domains": ["example.com", "example.com"]},
+                {"domains": [f"d{i}.example.com" for i in range(trust.MAX_OWNER_DOMAINS + 1)]},
+                {"domains": [f"d{i}.example.com" for i in range(trust.MAX_OWNER_DOMAINS)]},
+                {"domains": ["example.com"], "on_revoke": "keep"},
+                {"domains": ["example.com"], "more": 1},
+            )
+        ),
     ):
         case = {"kind": kind, "raw": raw}
         try:
@@ -448,6 +470,16 @@ def narrows_vectors(rng: random.Random) -> list[dict[str, Any]]:
             new = old
         spec = trust.KINDS[kind]
         out.append({"kind": kind, "old": old, "new": new, "narrows": spec.narrows(old, new)})
+    # An owner domain rule narrows by dropping a domain or by ending what
+    # it admitted (remove) instead of leaving it: never the other way.
+    spec = trust.KINDS["owner_domain"]
+    both = trust._fields({"domains": ["example.com", "example.org"], "on_revoke": "leave"}, spec)
+    one = trust._fields({"domains": ["example.com"], "on_revoke": "leave"}, spec)
+    remove = trust._fields({"domains": ["example.com"], "on_revoke": "remove"}, spec)
+    for old, new in ((both, one), (one, both), (one, remove), (remove, one)):
+        out.append(
+            {"kind": "owner_domain", "old": old, "new": new, "narrows": spec.narrows(old, new)}
+        )
     return out
 
 

@@ -794,6 +794,25 @@ fn a_knock_is_held_or_dropped_never_approved() {
         "never past the SPEC's"
     );
     assert_eq!(knock(&k(3, 0, 3)), Decision::drop("knock_door_full"));
+    // Over every count and limit the Python's property draws (a limit is
+    // never negative here): held or dropped, never delivered, and held only
+    // for an identity with none pending on a door below its limit and 32.
+    for on_door in 0..=100 {
+        for for_identity in 0..=5 {
+            for max in 0..=100 {
+                let got = knock(&k(on_door, for_identity, max));
+                let held = got == Decision::hold("knock");
+                assert!(!got.delivered(), "{got:?}");
+                assert!(held || got.verdict == Verdict::Drop, "{got:?}");
+                if held {
+                    assert!(
+                        for_identity == 0 && on_door < max.min(32),
+                        "{on_door} {max}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

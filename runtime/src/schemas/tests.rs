@@ -464,7 +464,9 @@ fn control_words_are_lowercase_ascii_and_a_few_marks() {
     let long = "x".repeat(MAX_WORD);
     for word in [
         "text",
+        "data",
         "text/plain",
+        "a2a",
         "restricted-webhook",
         "a.b_c-d/0",
         long.as_str(),
@@ -481,6 +483,7 @@ fn control_words_are_lowercase_ascii_and_a_few_marks() {
         "a+b",
         "é",
         "line\nbreak",
+        "tab\t",
         "😀",
         too_long.as_str(),
     ] {
