@@ -1478,13 +1478,15 @@ mod tests {
     }
 
     /// A step after the commit that fails (an event the store can't hand
-    /// on) skips none of the others: the delivery workers and the outbox are
-    /// woken all the same, and the failure is answered after all have run.
+    /// on) skips none of the others, and the transaction answers its result:
+    /// the delivery workers and the outbox are woken all the same, and the
+    /// event is left recorded and unnotified for the events worker, which
+    /// recording it woke.
     #[tokio::test]
-    async fn a_failing_step_after_the_commit_still_wakes_the_workers() {
+    async fn a_failing_step_after_the_commit_answers_its_result_and_wakes_the_workers() {
         let (_dir, node, group) = node();
-        let wakes = node.outbox_wakes();
-        let failed = node.transact(None, |t| {
+        let (wakes, event_wakes) = (node.outbox_wakes(), node.event_wakes());
+        let answered = node.transact(None, |t| {
             t.emit(Some(&group), "out_of_sync", None, &Json::Object(Vec::new()))?;
             // The event is recorded; once committed, it can't be read back.
             t.stored(|tx| {
@@ -1495,11 +1497,17 @@ mod tests {
             t.wake_delivery();
             Ok::<_, crate::inbound::Failure>(())
         });
-        assert!(failed.is_err(), "the failure is answered");
+        // Committed: its result is answered, never the failure after it, so
+        // a caller never repeats what is already recorded.
+        assert_eq!(answered, Ok(()), "committed: its result");
         assert_eq!(
             node.outbox_wakes(),
             wakes + 1,
             "the outbox woken all the same"
+        );
+        assert!(
+            node.event_wakes() > event_wakes,
+            "the events worker woken (recording the event woke it)"
         );
         node.databases()
             .unwrap()
@@ -1509,6 +1517,16 @@ mod tests {
                     .map(drop)
             })
             .unwrap();
+        let left = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::events::unnotified(tx))
+            .unwrap();
+        assert!(
+            left.iter().any(|e| e.kind == "out_of_sync"),
+            "left unnotified, for the events worker to hand on"
+        );
     }
 
     /// A human's `control.resume` starts the loop guard again.
