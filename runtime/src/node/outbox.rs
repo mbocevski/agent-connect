@@ -36,6 +36,7 @@ use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
 use super::Node;
+use crate::commit::Refusal;
 use crate::freshness;
 use crate::groups;
 use crate::inbound::Kind;
@@ -78,7 +79,7 @@ impl OutboxState {
 /// retry passes (a corrupt row, a lock-order bug), which fails the row
 /// ([`Stop::of_storage`]).
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
-fn retried(e: StorageError) -> Stop {
+pub(super) fn retried(e: StorageError) -> Stop {
     let stop = Stop::of_storage(&e);
     if stop == Stop::Transient {
         tracing::warn!("outbox_store_failed");
@@ -87,7 +88,7 @@ fn retried(e: StorageError) -> Stop {
 }
 
 /// A port not landed yet: the row waits for it.
-fn seam(port: &'static str) -> Stop {
+pub(super) fn seam(port: &'static str) -> Stop {
     tracing::warn!(owner = port, "not_ported");
     Stop::Transient
 }
@@ -101,7 +102,52 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// One short transaction of the store, its failure retried.
-    fn outbox_stored<R>(
+    /// Send `frame` on the link and wait for the relay's answer: `Err`
+    /// with its refusal, if it refused (`_request`).
+    pub(super) async fn outbox_request(
+        &self,
+        frame: &Json,
+        msg_id: &str,
+    ) -> Result<Result<(), Refusal>, Stop> {
+        let frame: Value =
+            serde_json::from_str(&pyjson::dumps(frame)).map_err(|_| Stop::Error("frame".into()))?;
+        match self.link.request(&frame, msg_id, || {}).await {
+            Ok(_) => Ok(Ok(())),
+            Err(RelayError::Refused {
+                code,
+                current_epoch,
+                ..
+            }) => Ok(Err(Refusal {
+                code,
+                current_epoch,
+            })),
+            Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
+            // Nothing reached the relay: an answer still owed, or a
+            // timestamp the store couldn't keep (the store's, retried).
+            Err(RelayError::Pending(_) | RelayError::TsNotKept(_)) => Err(Stop::Transient),
+            // A frame on the link is never signed; were it refused one,
+            // it fails alone rather than retrying a refusal.
+            Err(RelayError::NotSigned(_)) => Err(Stop::Error("not_signed".into())),
+        }
+    }
+
+    /// The relay answered row `seq`'s own send "not now" with `code`
+    /// (`_refused_for_now`): counted toward the row's tries.
+    pub(super) fn outbox_refused(&self, seq: i64, code: &str) -> Refused {
+        lock(&self.outbox.sched).refused(seq, code)
+    }
+
+    /// Record an event about `group_id`, in a transaction of its own; what
+    /// no retry passes (a lock-order refusal) fails the row.
+    pub(super) fn outbox_emit(&self, group_id: &str, kind: &str, data: &Json) -> Result<(), Stop> {
+        self.transact(None, |t| t.emit(Some(group_id), kind, None, data))
+            .map_err(|f| match f.kind {
+                Kind::Fails => Stop::Error(f.reason),
+                _ => Stop::Transient,
+            })
+    }
+
+    pub(super) fn outbox_stored<R>(
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, Stop> {
@@ -347,15 +393,7 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         kind: &'a str,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        let emitted = self
-            .node
-            .transact(None, |t| t.emit(Some(group_id), kind, None, &data))
-            // What no retry passes (a lock-order refusal) fails the row.
-            .map_err(|f| match f.kind {
-                Kind::Fails => Stop::Error(f.reason),
-                _ => Stop::Transient,
-            });
-        ready(emitted)
+        ready(self.node.outbox_emit(group_id, kind, &data))
     }
 
     fn pulse(&self) {
@@ -368,14 +406,14 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
 /// [`send::run_app`]'s host on the node, for one run of one row. A seam it
 /// hits is recorded ([`App::hit`]): from then on nothing is stored or
 /// sent, and the run's answer is a postponement.
-struct App<'n, T: Transport + 'static, M: Timer + 'static> {
+pub(super) struct App<'n, T: Transport + 'static, M: Timer + 'static> {
     node: &'n Node<T, M>,
     mailbox: String,
     seam: Mutex<Option<&'static str>>,
 }
 
 impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
-    fn new(node: &'n Node<T, M>) -> Self {
+    pub(super) fn new(node: &'n Node<T, M>) -> Self {
         Self {
             node,
             mailbox: node.mailbox(),
@@ -522,24 +560,16 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
             if self.hit_any() {
                 return Err(Stop::Transient);
             }
-            let frame: Value = serde_json::from_str(&pyjson::dumps(&frame))
-                .map_err(|_| Stop::Error("frame".into()))?;
-            match self.node.link.request(&frame, msg_id, || {}).await {
-                Ok(_) => Ok(Ok(())),
-                Err(RelayError::Refused { code, .. }) => Ok(Err(code)),
-                Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
-                // Nothing reached the relay: an answer still owed, or a
-                // timestamp the store couldn't keep (the store's, retried).
-                Err(RelayError::Pending(_) | RelayError::TsNotKept(_)) => Err(Stop::Transient),
-                // A frame on the link is never signed; were it refused one,
-                // it fails alone rather than retrying a refusal.
-                Err(RelayError::NotSigned(_)) => Err(Stop::Error("not_signed".into())),
-            }
+            Ok(self
+                .node
+                .outbox_request(&frame, msg_id)
+                .await?
+                .map_err(|refusal| refusal.code))
         })
     }
 
     fn refused(&self, seq: i64, code: &str) -> Refused {
-        lock(&self.node.outbox.sched).refused(seq, code)
+        self.node.outbox_refused(seq, code)
     }
 
     fn forget_refusals(&self, seq: i64) {
@@ -639,7 +669,7 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, T, M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
@@ -654,17 +684,17 @@ mod tests {
     };
     use crate::send::Message;
 
-    type Memory = Node<MemoryTransport, ManualTimer>;
+    pub(in crate::node) type Memory = Node<MemoryTransport, ManualTimer>;
 
-    fn say(peer: &Peer, frame: &Value) {
+    pub(in crate::node) fn say(peer: &Peer, frame: &Value) {
         peer.to_runtime.send(frame.to_string()).unwrap();
     }
 
-    async fn next(peer: &mut Peer) -> Value {
+    pub(in crate::node) async fn next(peer: &mut Peer) -> Value {
         serde_json::from_str(&peer.from_runtime.recv().await.unwrap()).unwrap()
     }
 
-    fn write(node: &Memory, sql: &str) {
+    pub(in crate::node) fn write(node: &Memory, sql: &str) {
         node.databases()
             .unwrap()
             .store()
@@ -672,7 +702,7 @@ mod tests {
             .unwrap();
     }
 
-    fn query(node: &Memory, sql: &str) -> Vec<Vec<SqlValue>> {
+    pub(in crate::node) fn query(node: &Memory, sql: &str) -> Vec<Vec<SqlValue>> {
         node.databases()
             .unwrap()
             .store()
@@ -683,7 +713,7 @@ mod tests {
     /// A node over the data-directory fixture whose relay link is up (the
     /// handshake answered), past the wait for the reconnect's drain, its
     /// group's cadence Update not due; the relay's end.
-    async fn connected() -> (tempfile::TempDir, Memory, String, Peer) {
+    pub(in crate::node) async fn connected() -> (tempfile::TempDir, Memory, String, Peer) {
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let (transport, mut incoming) =
             MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
@@ -742,7 +772,7 @@ mod tests {
         }
     }
 
-    async fn step(node: &Memory) {
+    pub(in crate::node) async fn step(node: &Memory) {
         worker::step(&Worker { node }, &mut NodeSched { node })
             .await
             .unwrap();
