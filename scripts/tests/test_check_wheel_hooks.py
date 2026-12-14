@@ -71,6 +71,12 @@ def test_the_node_drop_gate_fails_a_wheel(tmp_path: Path, hook: str) -> None:
     assert check.main([str(hooked)]) == 1
 
 
+def test_the_isolation_hook_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "isolation.whl", b"\x7fELF _set_isolation_for_testing")
+    assert check.hooks_in(hooked) == ["_set_isolation_for_testing"]
+    assert check.main([str(hooked)]) == 1
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""
