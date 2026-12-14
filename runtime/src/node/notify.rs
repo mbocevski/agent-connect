@@ -539,4 +539,34 @@ mod tests {
         assert_eq!(a.seen().len(), 1);
         assert_eq!(b.calls.load(Ordering::SeqCst), 0, "never started");
     }
+
+    /// Two adapters registered under one name are refused before anything
+    /// starts, whatever each is: a hand-over finds an adapter by its name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_adapters_with_one_name_are_refused() {
+        let clock = Arc::new(FakeClock::default());
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, _group) = node_on(clock, timer);
+        let node = Arc::new(node);
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let (a, b) = (Recorder::new("x", Mode::Ack), Recorder::new("x", Mode::Ack));
+        let refused = node.start_adapters(
+            vec![a as Arc<dyn Adapter>, b as Arc<dyn Adapter>],
+            SETTINGS,
+            vec!["x".into()],
+            &spawn,
+        );
+        assert_eq!(
+            refused,
+            Err(super::super::adapters::StartError::Duplicate("x".into()))
+        );
+        let c = Recorder::new("y", Mode::Ack);
+        node.start_adapters(
+            vec![c as Arc<dyn Adapter>],
+            SETTINGS,
+            vec!["y".into()],
+            &spawn,
+        )
+        .unwrap();
+    }
 }

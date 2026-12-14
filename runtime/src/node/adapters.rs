@@ -140,6 +140,20 @@ pub(super) fn view(tx: &dyn Tx, group_id: &str) -> Result<Option<Json>, StorageE
     ])))
 }
 
+/// Why the host's adapters can't be started.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum StartError {
+    /// The handlers' timeout and backoff settings are refused.
+    #[error("the adapters' backoff settings are refused")]
+    Backoff(#[from] crate::backoff::BackoffError),
+    /// Two adapters registered under one name: a hand-over looks an adapter
+    /// up by its name, so one of them could get what the other's groups
+    /// are meant to get (a restricted tier's endpoint and a plain adapter,
+    /// say). Python's adapters are a dict by name, so it never has two.
+    #[error("two adapters are registered as {0}")]
+    Duplicate(String),
+}
+
 /// The node's adapters, once started.
 pub(super) struct State<T: Transport, M: Timer> {
     running: std::sync::OnceLock<Running<T, M>>,
@@ -171,14 +185,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// The settings the handlers' backoff refuses.
+    /// The settings the handlers' backoff refuses, or two adapters with one
+    /// name; nothing is started either way.
     pub fn start_adapters(
         self: &Arc<Self>,
         adapters: Vec<Arc<dyn Adapter>>,
         settings: Settings,
         config_adapters: Vec<String>,
         spawn: &Arc<dyn Spawn>,
-    ) -> Result<(), crate::backoff::BackoffError> {
+    ) -> Result<(), StartError> {
+        let mut names = HashSet::new();
+        if let Some(twice) = adapters.iter().find(|a| !names.insert(a.name().to_owned())) {
+            return Err(StartError::Duplicate(twice.name().to_owned()));
+        }
         let gate = Gate::new(
             ClockRef(Arc::clone(&self.clock)),
             Arc::clone(&self.timer),
