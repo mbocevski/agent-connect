@@ -51,6 +51,18 @@ regexTarget = "match"
 regexes = ['''^key":"[A-Za-z0-9_-]{26}$''']
 paths = ['''^testdata/runtime-listing-worker\.json$''']
 
+# The knocker's knocks sent and Welcomes keep each knock's listing, with its
+# listing token's id, drawn from the generator's seeded RNG
+# (scripts/gen_discovery_vectors.py). Only that id trips the generic-api-key
+# rule, so only it is allowed, in these two files and for that rule alone.
+[[allowlists]]
+description = "knocker vectors' listing token ids"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''token_id":"[A-Za-z0-9_-]{22}"''']
+paths = ['''^testdata/runtime-knock-(send|welcome)\.json$''']
+
 # The standing rules' store, evaluation and service vectors hold the open rules' MAC
 # key and the HMACs under it, drawn from the generator's seeded RNG, and rule and
 # preview hashes of seeded bytes (scripts/gen_trust_vectors.py): test inputs, not

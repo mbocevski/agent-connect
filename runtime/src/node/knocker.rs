@@ -1,0 +1,1176 @@
+//! The knocker's side of knocking on the node (`KnockService`'s knocks): its
+//! host over the node's parts, held weakly, so the knocks it keeps never
+//! keep the node alive. A knock's lookups go to the pinned directories and
+//! owner files over the node's pinned transport; the knock itself is the
+//! core client's, its frame the outbox's, sent over the relay link.
+//!
+//! The routes that knock and claim an owner domain are the local API's
+//! port; the outbox's frame rows reach [`Node::knock_send_frame`].
+
+use std::sync::Arc;
+
+use agentconnect_core::Error as CoreError;
+use agentconnect_core::encoding::b64;
+use agentconnect_core::knock::{Knock, KnockExpectation};
+use agentconnect_core::rng::Rng;
+use serde_json::{Map, Value};
+
+use super::Node;
+use super::knocks::Handle;
+use super::storage::NodeStorage;
+use crate::config::{Config, DirectoryConfig};
+use crate::directory::{DirectoryClient, DirectoryError};
+use crate::emit::{self, Causes, Event, Recording};
+use crate::inbound::Failure;
+use crate::knocks::knocker::{KnockSender, Knocks, Sent};
+use crate::knocks::routes;
+use crate::knocks::{KnockerHost, LookupError, Lookups};
+use crate::ownerfile::{OwnerFetch, fetch_owner_file};
+use crate::platform::{Clock, FailpointError, PinnedTransport, StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::relay::{RelayError, RelayLink};
+use crate::send::{BoxFuture, Ran, Stop};
+use crate::store::Store;
+use crate::tokens::Human;
+
+/// The knocker's host over the node.
+pub(super) struct NodeKnocker<T: Transport + 'static, M: Timer + 'static> {
+    node: Handle<'static, T, M>,
+    store: Store<NodeStorage>,
+    me: String,
+    mailbox: String,
+    relay_host: String,
+    directories: Vec<DirectoryConfig>,
+    domain_check: bool,
+    agent_may_knock: bool,
+    max_outgoing: i64,
+    per_hour: i64,
+    display_name: String,
+    default_adapter: String,
+    clock: Arc<dyn Clock>,
+    timer: Arc<M>,
+    transport: Arc<T>,
+    link: Arc<RelayLink<T, M>>,
+    rng: Rng,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> NodeKnocker<T, M> {
+    fn databases(&self) -> Result<Arc<super::Databases>, CoreError> {
+        self.node
+            .get()
+            .and_then(|n| n.databases())
+            .ok_or_else(|| CoreError::Storage("the node has stopped".into()))
+    }
+
+    fn limit(config: &Config, key: &str) -> i64 {
+        config
+            .knock_limits
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(0, |(_, v)| *v)
+    }
+
+    fn client(&self, directory: &DirectoryConfig) -> Result<DirectoryClient<T, M>, DirectoryError>
+    where
+        T: PinnedTransport,
+    {
+        DirectoryClient::new(
+            &directory.url,
+            Arc::clone(&self.transport),
+            Arc::clone(&self.timer),
+            Arc::clone(&self.clock),
+        )
+    }
+}
+
+impl<T, M> KnockerHost for NodeKnocker<T, M>
+where
+    T: Transport + PinnedTransport + 'static,
+    M: Timer + 'static,
+{
+    type Storage = NodeStorage;
+
+    fn store(&self) -> &Store<NodeStorage> {
+        &self.store
+    }
+    /// One `listing_marks_full` a directory and a day (its id from a stable
+    /// cause), with the directory's name only.
+    fn directory_marks_full(&self, directory: &str) {
+        let now = self.now();
+        let cause = format!("listing_marks_full/{directory}/{}", now.div_euclid(86_400));
+        let data = Json::Object(vec![(
+            "directory".into(),
+            Json::String(directory.to_owned()),
+        )]);
+        if emit::emit(
+            &self.node,
+            None,
+            "listing_marks_full",
+            Some(&cause),
+            &data,
+            &mut Causes::default(),
+            &self.rng,
+            None,
+        )
+        .is_err()
+        {
+            tracing::warn!("listing_marks_full_not_told");
+        }
+    }
+    fn now(&self) -> i64 {
+        Recording::now(&self.node)
+    }
+    fn me(&self) -> String {
+        self.me.clone()
+    }
+    fn relay_host(&self) -> &str {
+        &self.relay_host
+    }
+    fn directories(&self) -> &[DirectoryConfig] {
+        &self.directories
+    }
+    fn domain_check(&self) -> bool {
+        self.domain_check
+    }
+    async fn fetch_listing(
+        &self,
+        directory: &DirectoryConfig,
+        name: &str,
+    ) -> Result<Vec<u8>, DirectoryError> {
+        self.client(directory)?.fetch_listing(name).await
+    }
+    async fn search(
+        &self,
+        directory: &DirectoryConfig,
+        q: Option<&str>,
+        skill: Option<&str>,
+    ) -> Result<Map<String, Value>, DirectoryError> {
+        self.client(directory)?.search(q, skill).await
+    }
+    async fn fetch_owner(&self, domain: &str) -> OwnerFetch {
+        fetch_owner_file(
+            self.transport.as_ref(),
+            self.timer.as_ref(),
+            self.clock.as_ref(),
+            domain,
+        )
+        .await
+    }
+}
+
+impl<T, M> KnockSender for NodeKnocker<T, M>
+where
+    T: Transport + PinnedTransport + 'static,
+    M: Timer + 'static,
+{
+    fn agent_may_knock(&self) -> bool {
+        self.agent_may_knock
+    }
+    fn max_outgoing(&self) -> i64 {
+        self.max_outgoing
+    }
+    fn per_hour(&self) -> i64 {
+        self.per_hour
+    }
+    fn display_name(&self) -> String {
+        self.display_name.clone()
+    }
+    fn mailbox(&self) -> String {
+        self.mailbox.clone()
+    }
+    fn new_msg_id(&self) -> String {
+        // `new_msg_id`: 16 random bytes; an empty id (a random source that
+        // failed) is refused by the relay as malformed, never sent twice.
+        self.rng
+            .array::<16>()
+            .map_or_else(|_| String::new(), |id| b64(&id))
+    }
+    fn create_knock(
+        &self,
+        (door_id, door_key): (&[u8; 16], &[u8]),
+        display_name: &str,
+        note: Option<&str>,
+        ts: u64,
+        owner_domain: Option<&str>,
+    ) -> Result<(Vec<u8>, Knock), CoreError> {
+        let databases = self
+            .node
+            .get()
+            .and_then(|n| n.databases())
+            .ok_or_else(|| CoreError::Storage("the node has stopped".into()))?;
+        databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .create_knock_claiming_at(door_id, door_key, display_name, note, owner_domain, ts)
+    }
+    fn forget_knock(&self, knock: &Knock) -> Result<(), CoreError> {
+        let databases = self
+            .node
+            .get()
+            .and_then(|n| n.databases())
+            .ok_or_else(|| CoreError::Storage("the node has stopped".into()))?;
+        databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_knock(knock)
+    }
+    /// The node arms no failpoints.
+    fn failpoint(&self, _: &str) -> Result<(), FailpointError> {
+        Ok(())
+    }
+    fn events(&self) -> &dyn Recording {
+        &self.node
+    }
+    fn rng(&self) -> &Rng {
+        &self.rng
+    }
+    /// Told at once: the knocks call it once their transaction committed.
+    fn notify_soon(&self, events: Vec<Event>) {
+        for event in &events {
+            if emit::queue(&self.node, event).is_err() {
+                tracing::warn!("knock_notice_failed");
+            }
+        }
+    }
+    /// The outbox worker isn't on the node yet: its frame rows go out on
+    /// its next pass.
+    fn wake_outbox(&self) {}
+    /// The node's knock timer, for a pass now.
+    fn wake(&self) {
+        if let Some(node) = self.node.get()
+            && let Some(knocks) = node.owner_knocks()
+        {
+            knocks.wake();
+        }
+    }
+    fn pulse(&self) {
+        self.node.pulse();
+    }
+    fn request<'a>(
+        &'a self,
+        frame: Value,
+        msg_id: &'a str,
+        on_sent: Box<dyn FnOnce() + Send + 'a>,
+    ) -> BoxFuture<'a, Result<(), RelayError>> {
+        let link = Arc::clone(&self.link);
+        Box::pin(async move { link.request(&frame, msg_id, on_sent).await.map(drop) })
+    }
+    fn unwrap_welcome(&self, knock: &Knock, wrapped: &[u8]) -> Result<(), CoreError> {
+        knock.secret().unwrap_welcome(wrapped).map(drop)
+    }
+    fn join_knock(
+        &self,
+        knock: &Knock,
+        (identity, name): (&str, &str),
+        wrapped: &[u8],
+        (key, context): (&str, &[u8]),
+        known: &[Vec<u8>],
+    ) -> Result<Vec<u8>, CoreError> {
+        let expected = KnockExpectation {
+            identity: identity.to_owned(),
+            name: name.to_owned(),
+        };
+        let databases = self.databases()?;
+        let joined = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join_knock_journaled_checked(knock, &expected, wrapped, key, context, known)?;
+        Ok(joined.value.group_id().to_vec())
+    }
+    fn group_meta(&self, gid: &[u8]) -> Result<(String, String), CoreError> {
+        let databases = self.databases()?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let meta = client
+            .load_group(gid)?
+            .ok_or(CoreError::Malformed("the knock's group"))?
+            .meta()?;
+        Ok((meta.name, meta.purpose))
+    }
+    fn group_epoch(&self, gid: &[u8]) -> Result<i64, CoreError> {
+        let databases = self.databases()?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = client
+            .load_group(gid)?
+            .ok_or(CoreError::Malformed("the knock's group"))?
+            .epoch();
+        Ok(i64::try_from(epoch).unwrap_or(i64::MAX))
+    }
+    fn default_adapter(&self) -> String {
+        self.default_adapter.clone()
+    }
+    /// The groups' refresh isn't on the node yet (the groups port): the
+    /// join's transaction rolls back and its journal entry stays pending,
+    /// to be finished once it is.
+    fn refresh(&self, _: &mut dyn Tx, _: &str) -> Result<(), StorageError> {
+        Err(StorageError::NotPorted("groups"))
+    }
+    /// The groups port: the join holds, and the capabilities go once it is
+    /// on the node.
+    fn send_capabilities(&self, _: &str) {
+        tracing::info!(port = "groups", "capabilities_not_sent");
+    }
+    /// The Agent Card port: the join holds, and the card goes once it is on
+    /// the node.
+    fn send_card(&self, _: &str, _: &[&str]) {
+        tracing::info!(port = "agent card", "card_not_sent");
+    }
+    fn journal_consume(&self, key: &str) {
+        if let Ok(databases) = self.databases() {
+            // Suppressed, as the Python's is: the entry is consumed again.
+            let _ = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .journal_consume(None, key);
+        }
+    }
+    fn ack(&self, msg_id: &str) {
+        if let Some(node) = self.node.get() {
+            node.send_ack(msg_id);
+        }
+    }
+    fn journal_pending_knocks(&self) -> Result<Vec<String>, CoreError> {
+        let databases = self.databases()?;
+        let pending = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .journal_pending()?;
+        // A context that doesn't read is no knock's, as the Python's
+        // suppressed parse makes it.
+        Ok(pending
+            .iter()
+            .filter_map(|e| serde_json::from_slice::<Value>(&e.context).ok())
+            .filter_map(|c| c.get("knock_id").and_then(Value::as_str).map(str::to_owned))
+            .collect())
+    }
+}
+
+/// The owner files' fetch, as the node keeps it: over its pinned
+/// transport (`OwnerFileFetcher.fetch`).
+pub(super) trait OwnerFiles: Send + Sync {
+    /// `domain`'s owner file.
+    fn fetch<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, OwnerFetch>;
+}
+
+/// The owner files over the node's pinned transport.
+struct PinnedOwnerFiles<T, M> {
+    transport: Arc<T>,
+    timer: Arc<M>,
+    clock: Arc<dyn Clock>,
+}
+
+impl<T, M> OwnerFiles for PinnedOwnerFiles<T, M>
+where
+    T: Transport + PinnedTransport + 'static,
+    M: Timer + 'static,
+{
+    fn fetch<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, OwnerFetch> {
+        Box::pin(fetch_owner_file(
+            self.transport.as_ref(),
+            self.timer.as_ref(),
+            self.clock.as_ref(),
+            domain,
+        ))
+    }
+}
+
+/// The knocker's side, as the node keeps it.
+pub(in crate::node) trait KnockerPort: Send + Sync {
+    /// The outbox's `knock` frame (`send_frame`).
+    fn send_frame<'a>(&'a self, payload: &'a Json) -> BoxFuture<'a, Result<Ran, Stop>>;
+
+    /// A Welcome no pending join opened, for a waiting knock (`on_welcome`).
+    ///
+    /// # Errors
+    ///
+    /// A transient failure: the Welcome waits, unacked.
+    fn on_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure>;
+
+    /// Whether a knock waits for an answer (`waiting`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn waiting(&self) -> Result<bool, StorageError>;
+
+    /// A pinned directory's search (`search`), for the local API.
+    fn search<'a>(
+        &'a self,
+        search: &'a routes::Search,
+    ) -> BoxFuture<'a, Result<Value, LookupError>>;
+
+    /// A listing, checked as a knock would check it (`inspect`), for the
+    /// local API.
+    fn inspect<'a>(
+        &'a self,
+        inspect: &'a routes::Inspect,
+    ) -> BoxFuture<'a, Result<Value, LookupError>>;
+
+    /// A knock (`knock`), the human's when `human` is given.
+    fn knock<'a>(
+        &'a self,
+        human: Option<&'a Human<'a>>,
+        knock: &'a routes::Knock,
+    ) -> BoxFuture<'a, Result<Json, LookupError>>;
+
+    /// This runtime's own knocks (`knocks`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn knocks(&self) -> Result<Json, StorageError>;
+
+    /// The owner domain the knocks claim (`claimed_domain`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn claimed_domain(&self, human: &Human<'_>) -> Result<Value, StorageError>;
+
+    /// Claim an owner domain on every knock from now on, or stop
+    /// (`claim_domain`).
+    ///
+    /// # Errors
+    ///
+    /// A refusal for the local API, or the store's.
+    fn claim_domain(&self, human: &Human<'_>, domain: Option<&str>) -> Result<Value, LookupError>;
+
+    /// The knocks that got no Welcome lapse (`lapse_due`).
+    ///
+    /// # Errors
+    ///
+    /// The store's, the core's, or an event's.
+    fn lapse_due(&self) -> Result<(), Failure>;
+}
+
+impl<T, M> KnockerPort for Knocks<NodeKnocker<T, M>>
+where
+    T: Transport + PinnedTransport + 'static,
+    M: Timer + 'static,
+{
+    fn send_frame<'a>(&'a self, payload: &'a Json) -> BoxFuture<'a, Result<Ran, Stop>> {
+        Box::pin(async move {
+            match Knocks::send_frame(self, payload).await? {
+                Sent::Done => Ok(Ran::Done),
+                // As the outbox fails a row with no code of its own.
+                Sent::Failed => Ok(Ran::Failed("failed".into())),
+            }
+        })
+    }
+
+    fn on_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure> {
+        Knocks::on_welcome(self, env, wrapped)
+    }
+
+    fn waiting(&self) -> Result<bool, StorageError> {
+        Knocks::waiting(self)
+    }
+
+    fn lapse_due(&self) -> Result<(), Failure> {
+        Knocks::lapse_due(self)
+    }
+
+    fn search<'a>(
+        &'a self,
+        search: &'a routes::Search,
+    ) -> BoxFuture<'a, Result<Value, LookupError>> {
+        Box::pin(self.lookups().search(
+            search.directory.as_deref(),
+            search.q.as_deref(),
+            search.skill.as_deref(),
+        ))
+    }
+
+    fn inspect<'a>(
+        &'a self,
+        inspect: &'a routes::Inspect,
+    ) -> BoxFuture<'a, Result<Value, LookupError>> {
+        Box::pin(
+            self.lookups()
+                .inspect(&inspect.listing, inspect.domain_check),
+        )
+    }
+
+    fn knock<'a>(
+        &'a self,
+        human: Option<&'a Human<'a>>,
+        knock: &'a routes::Knock,
+    ) -> BoxFuture<'a, Result<Json, LookupError>> {
+        Box::pin(async move {
+            let options = crate::knocks::knocker::KnockOptions {
+                listing_sha256: knock.listing_sha256.as_deref(),
+                display_name: knock.display_name.as_deref(),
+                note: knock.note.as_deref(),
+                domain_check: knock.domain_check,
+                owner_domain: knock.owner_domain.as_deref(),
+            };
+            Knocks::knock(self, human, &knock.listing, &options).await
+        })
+    }
+
+    fn knocks(&self) -> Result<Json, StorageError> {
+        Knocks::knocks(self)
+    }
+
+    fn claimed_domain(&self, human: &Human<'_>) -> Result<Value, StorageError> {
+        Knocks::claimed_domain(self, human)
+    }
+
+    fn claim_domain(&self, human: &Human<'_>, domain: Option<&str>) -> Result<Value, LookupError> {
+        Knocks::claim_domain(self, human, domain)
+    }
+}
+
+impl<T, M> Node<T, M>
+where
+    T: Transport + PinnedTransport + 'static,
+    M: Timer + 'static,
+{
+    /// Start the knocker's side (`Engine.knocks`' knocks), over the node's
+    /// pinned transport; once only. A node that stopped has none to start.
+    pub fn start_knocker(self: &Arc<Self>, config: &Config) {
+        // The knock timer's owner files go over the same pinned transport.
+        let files: Arc<dyn OwnerFiles> = Arc::new(PinnedOwnerFiles {
+            transport: Arc::clone(&self.transport),
+            timer: Arc::clone(&self.timer),
+            clock: Arc::clone(&self.clock),
+        });
+        let _ = self.owner_files.set(files);
+        let Some(host) = self.knocker_host(config) else {
+            return;
+        };
+        let knocks: Arc<dyn KnockerPort> = Arc::new(Knocks::new(Lookups::new(host)));
+        let _ = self.knocker.set(knocks);
+    }
+
+    /// The knocker's host, `None` once the node has stopped.
+    fn knocker_host(self: &Arc<Self>, config: &Config) -> Option<NodeKnocker<T, M>> {
+        let databases = self.databases()?;
+        Some(NodeKnocker {
+            node: Handle::Weak(Arc::downgrade(self)),
+            store: Store::new(NodeStorage::new(&databases)),
+            me: self.me(),
+            mailbox: self.mailbox(),
+            relay_host: config.relay_host.clone(),
+            directories: config.directories.clone(),
+            domain_check: config.knock_domain_check,
+            agent_may_knock: config.knock_agent_may_knock,
+            max_outgoing: NodeKnocker::<T, M>::limit(config, "max_outgoing"),
+            per_hour: NodeKnocker::<T, M>::limit(config, "per_hour"),
+            display_name: config.display_name.clone(),
+            default_adapter: config.default_adapter.clone(),
+            clock: Arc::clone(&self.clock),
+            timer: Arc::clone(&self.timer),
+            transport: Arc::clone(&self.transport),
+            link: Arc::clone(self.link()),
+            rng: super::child(self.event_rng()),
+        })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The outbox's `knock` frame row (`_run_frame`'s knock): the knocker's
+    /// to send. A node whose knocker didn't start leaves the row waiting.
+    ///
+    /// # Errors
+    ///
+    /// A [`Stop`]: the row is tried again.
+    pub async fn knock_send_frame(&self, payload: &Json) -> Result<Ran, Stop> {
+        match self.knocker.get() {
+            Some(knocker) => knocker.send_frame(payload).await,
+            None => Err(Stop::Transient),
+        }
+    }
+
+    /// A Welcome no pending join opened, for one of this node's knocks: the
+    /// group joined, or `None`. A node whose knocker didn't start leaves it
+    /// waiting, unacked.
+    ///
+    /// # Errors
+    ///
+    /// A transient failure; one that waits, never counted, while the
+    /// knocker isn't running.
+    pub(super) fn knock_welcome(
+        &self,
+        env: &Value,
+        wrapped: &[u8],
+    ) -> Result<Option<String>, Failure> {
+        match self.knocker.get() {
+            Some(knocker) => knocker.on_welcome(env, wrapped),
+            None => Err(super::inbound::unstarted("knocker")),
+        }
+    }
+
+    /// The knocker's knocks that got no Welcome lapse. A node whose
+    /// knocker didn't start has nothing to lapse while no knock of its own
+    /// waits; with one waiting it fails the pass, naming it, so the timer
+    /// backs off rather than finding the same deadline due again.
+    ///
+    /// # Errors
+    ///
+    /// The knocker's, or that it isn't running while a knock waits.
+    pub(super) fn lapse_sent(&self) -> Result<(), Failure> {
+        if let Some(knocker) = self.knocker.get() {
+            return knocker.lapse_due();
+        }
+        let waiting = self.tx(|tx| crate::store::sent::in_states(tx, &["queued", "sent"]))?;
+        if waiting.is_empty() {
+            Ok(())
+        } else {
+            Err(super::inbound::storage("the knocker isn't running"))
+        }
+    }
+
+    /// Whether one of this node's knocks waits; `None` before its knocker
+    /// started.
+    pub(super) fn knocks_waiting(&self) -> Option<bool> {
+        self.knocker.get().map(|k| k.waiting().unwrap_or(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The knocker's host over a node with a pinned transport: what each of
+    //! its parts reaches, and a knock frame on the node.
+
+    use agentconnect_core::knock::Door;
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::listing::tests::{Listed, node, one};
+    use crate::platform::{SqlValue, Storage as _};
+
+    fn write(node: &Listed, sql: &str, params: &[SqlValue]) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, params))
+            .unwrap();
+    }
+
+    /// The host reaches the node's parts: the directory and the owner file
+    /// over the pinned transport (refused here), the core's knock and its
+    /// forgetting, one `listing_marks_full` a directory and a day, fresh
+    /// message ids, and the relay link (down here).
+    #[tokio::test]
+    async fn the_knocker_works_over_the_nodes_parts() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let host = node.knocker_host(&cfg).unwrap();
+        assert_eq!(host.directories(), cfg.directories.as_slice());
+        assert_eq!(host.relay_host(), cfg.relay_host);
+        assert_eq!(host.domain_check(), cfg.knock_domain_check);
+        assert_eq!(host.agent_may_knock(), cfg.knock_agent_may_knock);
+        assert!(host.max_outgoing() > 0 && host.per_hour() > 0);
+        assert_eq!(host.display_name(), cfg.display_name);
+        assert_eq!((host.me(), host.mailbox()), (node.me(), node.mailbox()));
+        let directory = &cfg.directories[0];
+        assert!(host.fetch_listing(directory, "planner").await.is_err());
+        assert!(host.search(directory, Some("plans"), None).await.is_err());
+        assert!(host.fetch_owner("example.com").await.failure.is_some());
+        host.directory_marks_full("evil.example");
+        host.directory_marks_full("evil.example");
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'listing_marks_full'"
+            ),
+            SqlValue::Integer(1),
+            "once a directory and a day"
+        );
+        let door = Door::generate(&Rng::for_test("node-knocker-door"), 1 << 40).unwrap();
+        let now = u64::try_from(host.now()).unwrap();
+        let (sealed, knock) = host
+            .create_knock((door.id(), door.public_key()), "Me", Some("hi"), now, None)
+            .unwrap();
+        assert_ne!(sealed.len(), 0);
+        assert_eq!(knock.ts, now);
+        host.forget_knock(&knock).unwrap();
+        let (a, b) = (host.new_msg_id(), host.new_msg_id());
+        assert!(!a.is_empty() && a != b);
+        let sent = host
+            .request(json!({"t": "knock"}), "m-1", Box::new(|| {}))
+            .await;
+        assert!(matches!(sent, Err(RelayError::NotConnected(_))));
+        host.wake();
+        host.pulse();
+        node.stop().await;
+    }
+
+    /// A knock frame row waits on a node whose knocker didn't start; once
+    /// it did, a knock too close to its lapse fails, and the agent is told.
+    #[tokio::test]
+    async fn a_knock_frame_runs_on_the_node() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let payload = crate::pyjson::loads(
+            br#"{"frame": {"t": "knock"}, "msg_id": "m-1", "knock_id": "k-1"}"#,
+            16,
+        )
+        .unwrap();
+        assert_eq!(node.knock_send_frame(&payload).await, Err(Stop::Transient));
+        node.start_knocker(&cfg);
+        // Not one of this node's knocks: failed, nothing to tell.
+        assert_eq!(
+            node.knock_send_frame(&payload).await,
+            Ok(Ran::Failed("failed".into()))
+        );
+        write(
+            &node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
+             status) VALUES ('k-1', 'directory.example.org', 'planner', 'ac:v0:x', 'd', x'00', \
+             'sha', 'unclaimed', 'Me', 'm-1', 0, 3900, 0, 'queued')",
+            &[],
+        );
+        assert_eq!(
+            node.knock_send_frame(&payload).await,
+            Ok(Ran::Failed("failed".into()))
+        );
+        assert_eq!(
+            one(&node, "SELECT status FROM knocks"),
+            SqlValue::Text("failed".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'knock_failed'"
+            ),
+            SqlValue::Integer(1)
+        );
+        node.stop().await;
+    }
+
+    /// A Welcome no knock of this node's opens is recorded and acked, the
+    /// waiting Welcome's mark cleared; while an invite's join is pending it
+    /// is the joins' port; before the knocker started it waits, unacked.
+    /// Whether a join may come follows the knocks that wait.
+    #[tokio::test]
+    async fn a_welcome_reaches_the_knocks_when_no_join_is_pending() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let env = json!({
+            "t": "deliver",
+            "v": 0,
+            "kind": "welcome",
+            "sender": "mb-owner",
+            "msg_id": "w-1",
+            "ct": "d2VsY29tZQ",
+        });
+        let welcome = || crate::receive::Handling::welcome(&*node, &env);
+        assert!(welcome().await.is_err(), "no knocker yet");
+        assert!(
+            crate::receive::Lookups::may_join(&*node),
+            "may, as it can't tell"
+        );
+        node.start_knocker(&cfg);
+        assert!(!crate::receive::Lookups::may_join(&*node), "no knock waits");
+        write(
+            &node,
+            "INSERT INTO kv (key, value) VALUES ('welcome_waiting', '1')",
+            &[],
+        );
+        let acks = node.acks_sent();
+        welcome().await.unwrap();
+        assert_eq!(node.acks_sent(), acks + 1);
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'w-1'"),
+            SqlValue::Text("done".into())
+        );
+        assert_eq!(
+            one(&node, "SELECT value FROM kv WHERE key = 'welcome_waiting'"),
+            SqlValue::Text(String::new())
+        );
+        // A knock waits: a join may come.
+        write(
+            &node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
+             status) VALUES ('k-1', 'directory.example.org', 'planner', 'ac:v0:x', 'd', x'00', \
+             'sha', 'unclaimed', 'Me', 'm-1', 0, 3900, 0, 'sent')",
+            &[],
+        );
+        assert!(crate::receive::Lookups::may_join(&*node));
+        // An invite's join is pending: the joins' port.
+        write(
+            &node,
+            "INSERT INTO joins (invite_id, meta, display_name, created_at) \
+             VALUES ('inv-1', '{}', 'Me', 0)",
+            &[],
+        );
+        assert!(welcome().await.is_err(), "the joins' port");
+        node.stop().await;
+    }
+
+    /// The pass's lapse on a node whose knocker didn't start: nothing to
+    /// do while no knock of its own waits, a failure naming it once one
+    /// does; once started, the knocker lapses what is due.
+    #[tokio::test]
+    async fn the_pass_lapses_through_the_knocker() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.lapse_sent().unwrap();
+        write(
+            &node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
+             status) VALUES ('k-1', 'directory.example.org', 'planner', 'ac:v0:x', 'd', x'00', \
+             'sha', 'unclaimed', 'Me', 'm-1', 0, 3900, 0, 'sent')",
+            &[],
+        );
+        assert!(
+            node.lapse_sent().is_err(),
+            "a knock waits, nothing to lapse it"
+        );
+        node.start_knocker(&cfg);
+        node.lapse_sent().unwrap();
+        assert_eq!(
+            one(&node, "SELECT status FROM knocks"),
+            SqlValue::Text("lapsed".into())
+        );
+        node.stop().await;
+    }
+
+    /// Whether a join may come, when the knocks can't be read: one may, so
+    /// a message for a group this node doesn't hold is parked, never
+    /// dropped.
+    #[tokio::test]
+    async fn a_join_may_come_while_the_knocks_cant_be_read() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocker(&cfg);
+        assert!(!crate::receive::Lookups::may_join(&*node), "no knock waits");
+        write(&node, "ALTER TABLE knocks RENAME TO knocks_gone", &[]);
+        assert!(crate::receive::Lookups::may_join(&*node));
+        node.stop().await;
+    }
+
+    /// A node with a knock that waits for `example.com`'s check, a rule that
+    /// allows the domain, the rules counting, and its knocker started over
+    /// a pinned transport that answers the domain's owner file with
+    /// `status` and `body`.
+    fn checking(
+        status: u16,
+        body: impl Fn(&str) -> String,
+    ) -> (tempfile::TempDir, Arc<Listed>, String) {
+        use std::collections::HashMap;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use crate::node::listing::tests::{answer, node_with};
+        use crate::platform::{HttpRequest, MemoryPinnedTransport};
+
+        // A real identity: an owner file names keys, and drops what isn't one.
+        let knocker = agentconnect_core::Identity::generate(&Rng::for_test("owner-file-knocker"))
+            .unwrap()
+            .id();
+        let body = body(&knocker);
+        let names = HashMap::from([(
+            "example.com.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 215, 15))],
+        )]);
+        let pinned =
+            MemoryPinnedTransport::new(names, move |_: &HttpRequest, _| Ok(answer(status, &body)));
+        let (dir, node, _group, cfg, _both) = node_with(pinned);
+        node.set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+        node.start_knocker(&cfg);
+        write(
+            &node,
+            "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, \
+             purpose, fields) VALUES ('od', 'owner_domain', 1, 0, 0, \
+             '{\"new_per_hour\": 4, \"new_per_day\": 24, \"open_at_once\": 16}', 'standard', \
+             NULL, '{\"domains\": [\"example.com\"]}')",
+            &[],
+        );
+        let now = node.now_secs();
+        write(
+            &node,
+            "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, identity, \
+             mailbox_id, kp_ref, ts, lapses_at, received_at, status, owner_domain, knock) \
+             VALUES ('kn-1', 'k-1', 'door-a', 'directory.example.org', 'alice', ?, 'mb-k', 'kp-1', \
+             ?, ?, ?, 'checking', 'example.com', x'09')",
+            &[
+                SqlValue::Text(knocker.clone()),
+                SqlValue::Integer(now - 5),
+                SqlValue::Integer(now + 3_600),
+                SqlValue::Integer(now),
+            ],
+        );
+        (dir, node, knocker)
+    }
+
+    /// The knock timer fetches a due owner file over the node's pinned
+    /// transport: one that vouches for the knocker settles the knock its
+    /// rule decides as vouched.
+    #[tokio::test]
+    async fn a_vouching_owner_file_settles_a_knock_as_vouched() {
+        let (_dir, node, _) = checking(200, |knocker| {
+            format!("{{\"v\": 0, \"identities\": [{{\"identity\": \"{knocker}\"}}]}}")
+        });
+        let owner = crate::knocks::owner::OwnerKnocks::new(
+            crate::node::knocks::NodeKnockHost::new(&node).unwrap(),
+        )
+        .unwrap();
+        owner.owner_domain_pass().await.unwrap();
+        assert_eq!(
+            one(&node, "SELECT failure FROM owner_domain_fetches"),
+            SqlValue::Null
+        );
+        assert_eq!(
+            one(&node, "SELECT owner_check FROM knock_requests"),
+            SqlValue::Text("vouches".into())
+        );
+        assert_eq!(
+            one(&node, "SELECT status FROM knock_requests"),
+            SqlValue::Text("auto".into())
+        );
+        node.stop().await;
+    }
+
+    /// A fetch the owner's host refuses takes Python's failed check: the
+    /// failure is stored, and the knock isn't vouched (here, to the human).
+    #[tokio::test]
+    async fn an_owner_file_that_cant_be_fetched_vouches_for_nothing() {
+        let (_dir, node, _) = checking(404, |_| "{}".into());
+        let owner = crate::knocks::owner::OwnerKnocks::new(
+            crate::node::knocks::NodeKnockHost::new(&node).unwrap(),
+        )
+        .unwrap();
+        owner.owner_domain_pass().await.unwrap();
+        assert_eq!(
+            one(&node, "SELECT failure FROM owner_domain_fetches"),
+            SqlValue::Text("status".into())
+        );
+        assert_ne!(
+            one(&node, "SELECT status FROM knock_requests"),
+            SqlValue::Text("auto".into())
+        );
+        node.stop().await;
+    }
+
+    /// A Welcome whose ciphertext isn't base64 is the sender's bytes, the
+    /// same on every try: it fails alone at once (the Python's
+    /// `binascii.Error`), never read as a store hiccup to retry; one that
+    /// is base64 but no knock opens is recorded and acked.
+    #[tokio::test]
+    async fn a_welcome_that_isnt_base64_fails_alone() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocker(&cfg);
+        let env = |msg_id: &str, ct: &str| {
+            json!({
+                "t": "deliver",
+                "v": 0,
+                "kind": "welcome",
+                "sender": "mb-owner",
+                "msg_id": msg_id,
+                "ct": ct,
+            })
+        };
+        let bad = env("w-1", "not base64!");
+        let failed = crate::receive::Handling::welcome(&*node, &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (failed.kind, failed.reason.as_str()),
+            (crate::inbound::Kind::Fails, "Error")
+        );
+        let junk = env("w-2", "anVuaw");
+        crate::receive::Handling::welcome(&*node, &junk)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'w-2'"),
+            SqlValue::Text("done".into())
+        );
+    }
+
+    /// A listing owner's core client, on its own clock at `now`.
+    fn owner_client(now: u64) -> agentconnect_core::Client<agentconnect_core::MemoryStore> {
+        let clock = Arc::new(agentconnect_core::clock::FakeClock::new(
+            std::time::Duration::from_secs(now),
+        ));
+        let owner_id =
+            agentconnect_core::identity::Identity::generate(&Rng::for_test("node-knock-owner-ik"))
+                .unwrap();
+        let instance = owner_id
+            .create_instance(&Rng::for_test("node-knock-owner"), clock.as_ref())
+            .unwrap();
+        agentconnect_core::Client::new(
+            agentconnect_core::MemoryStore::new(),
+            Rng::for_test("node-knock-owner-client"),
+            instance,
+            clock,
+        )
+        .unwrap()
+    }
+
+    /// A knock `knock_id` sent on `identity`'s listing "planner" at
+    /// `created_at`, waiting an hour, its secret `secret`.
+    fn sent_knock(node: &Listed, knock_id: &str, identity: &str, created_at: i64, secret: Vec<u8>) {
+        write(
+            node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
+             status, secret) VALUES (?, 'directory.example.org', 'planner', ?, 'd', x'00', \
+             'sha', 'unclaimed', 'Me', ?, ?, ?, ?, 'sent', ?)",
+            &[
+                SqlValue::Text(knock_id.to_owned()),
+                SqlValue::Text(identity.to_owned()),
+                SqlValue::Text(format!("m-{knock_id}")),
+                SqlValue::Integer(created_at),
+                SqlValue::Integer(created_at + 3600),
+                SqlValue::Integer(created_at),
+                SqlValue::Blob(secret),
+            ],
+        );
+    }
+
+    /// A knock the owner approved is joined from its Welcome in the node's
+    /// own core: the owner's group, with the listed identity and name, and
+    /// this node as its other member, journalled. The store's half needs
+    /// the groups port, so it rolls back and the Welcome waits unacked for
+    /// it, the same on a second delivery, never failed alone; the journal
+    /// entry finishes the join once the port is on the node, so the knock
+    /// isn't lapsed past its deadline meanwhile.
+    #[tokio::test]
+    async fn an_approved_knocks_welcome_is_joined_in_the_core_and_waits_for_the_groups_port() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocker(&cfg);
+        let host = node.knocker_host(&cfg).unwrap();
+        let now = u64::try_from(host.now()).unwrap();
+        let owner = owner_client(now);
+        let owner_identity = owner.instance().identity().to_owned();
+        let door = Door::generate(&Rng::for_test("node-knock-door"), now + 7 * 24 * 3600).unwrap();
+        let (sealed, knock) = host
+            .create_knock((door.id(), door.public_key()), "Me", Some("hi"), now, None)
+            .unwrap();
+        let t = host.now();
+        sent_knock(&node, "k-1", &owner_identity, t, knock.to_json().to_vec());
+        // Another waiting knock, whose kept secret doesn't read: passed
+        // over when a Welcome is tried, and left as it was.
+        sent_knock(&node, "k-0", "ac:v0:x", t - 1, vec![0]);
+        // The owner opens the knock and adds the knocker to a fresh group.
+        let opened = door.open_knock(door.id(), &sealed, now).unwrap();
+        let verified = owner.verify_knock(opened).unwrap();
+        let mut group = owner.create_group("planner", "Plans").unwrap();
+        let out = group.add_knocker(&owner, &verified).unwrap();
+        let env = json!({
+            "t": "deliver",
+            "v": 0,
+            "kind": "welcome_wrapped",
+            "sender": "mb-owner",
+            "msg_id": "w-1",
+            "ct": agentconnect_core::encoding::b64(&out.welcome.unwrap()),
+        });
+        let acks = node.acks_sent();
+        let databases = node.databases().unwrap();
+        for _ in 0..2 {
+            let waits = crate::receive::Handling::welcome(&*node, &env)
+                .await
+                .unwrap_err();
+            assert_eq!(waits, super::super::inbound::not_ported("groups"));
+            let client = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let joined = client
+                .load_group(group.group_id())
+                .unwrap()
+                .expect("joined");
+            assert_eq!(joined.meta().unwrap().name, "planner");
+            let mut members: Vec<String> = joined
+                .members()
+                .unwrap()
+                .into_iter()
+                .map(|m| m.identity)
+                .collect();
+            members.sort();
+            let mut expected = vec![owner_identity.clone(), node.me().clone()];
+            expected.sort();
+            assert_eq!(members, expected);
+            assert_eq!(client.journal_pending().unwrap().len(), 1, "journalled");
+        }
+        assert_eq!(node.acks_sent(), acks, "unacked");
+        assert_eq!(
+            one(&node, "SELECT group_concat(status) FROM knocks"),
+            SqlValue::Text("sent,sent".into())
+        );
+        assert_eq!(
+            one(&node, "SELECT COUNT(*) FROM inbox"),
+            SqlValue::Integer(0)
+        );
+        assert_eq!(
+            one(&node, "SELECT COUNT(*) FROM events"),
+            SqlValue::Integer(0)
+        );
+        // Past their deadline, a knock whose join the core journalled isn't
+        // lapsed (the journal's replay finishes it); the other one is.
+        write(&node, "UPDATE knocks SET gives_up_at = 0", &[]);
+        node.lapse_sent().unwrap();
+        let status = |id: &str| {
+            one(
+                &node,
+                &format!("SELECT status FROM knocks WHERE knock_id = '{id}'"),
+            )
+        };
+        assert_eq!(status("k-1"), SqlValue::Text("sent".into()));
+        assert_eq!(
+            status("k-0"),
+            SqlValue::Text("lapsed".into()),
+            "one not journalled"
+        );
+        node.stop().await;
+    }
+
+    /// A fresh knock's frame while the relay link is down waits for it
+    /// (the row stays queued, nothing is failed or told); one whose
+    /// `msg_id` isn't text is sent under none, the same way.
+    #[tokio::test]
+    async fn a_knock_frame_waits_for_the_link() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocker(&cfg);
+        let now = node.now_secs();
+        write(
+            &node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
+             status) VALUES ('k-1', 'directory.example.org', 'planner', 'ac:v0:x', 'd', x'00', \
+             'sha', 'unclaimed', 'Me', 'm-1', ?, ?, ?, 'queued')",
+            &[
+                SqlValue::Integer(now),
+                SqlValue::Integer(now + 3600),
+                SqlValue::Integer(now),
+            ],
+        );
+        for payload in [
+            br#"{"frame": {"t": "knock"}, "msg_id": "m-1", "knock_id": "k-1"}"#.as_slice(),
+            br#"{"frame": {"t": "knock"}, "msg_id": 7, "knock_id": "k-1"}"#.as_slice(),
+        ] {
+            let payload = crate::pyjson::loads(payload, 16).unwrap();
+            assert_eq!(
+                node.knock_send_frame(&payload).await,
+                Err(Stop::NotConnected)
+            );
+        }
+        assert_eq!(
+            one(&node, "SELECT status FROM knocks"),
+            SqlValue::Text("queued".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'knock_failed'"
+            ),
+            SqlValue::Integer(0)
+        );
+        node.stop().await;
+    }
+}

@@ -34,6 +34,7 @@ use super::inbound::{not_ported, storage};
 use super::{Node, event};
 use crate::deliver::{PENDING_MAX_AGE_SECS, PENDING_MAX_BYTES};
 use crate::envelope;
+use crate::expire::WELCOME_WAITING;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::journal;
 use crate::platform::{Timer, Transport};
@@ -42,7 +43,7 @@ use crate::receive::{
     self, BeforeCore, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
 };
 use crate::settle;
-use crate::store::{groups, inbox};
+use crate::store::{groups, inbox, invites};
 
 fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
     env.get(key).and_then(Value::as_str)
@@ -100,11 +101,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Lookups for Node<T, M> {
         Ok(self.group_row(group_id)?.map(|g| g.status))
     }
 
-    /// A join is pending or a knock waits (`_may_join`): until the knocks'
-    /// port says whether one waits, one may, so a message for a group this
-    /// node doesn't hold is parked, not dropped.
+    /// A join is pending or a knock waits (`_may_join`). Whatever can't
+    /// say (a store that fails, a knocker that didn't start) answers that
+    /// one may: a message for a group this node doesn't hold is then parked,
+    /// not dropped.
     fn may_join(&self) -> bool {
-        true
+        let pending = self.tx(|tx| invites::pending_joins(tx));
+        if !matches!(&pending, Ok(joins) if joins.is_empty()) {
+            return true;
+        }
+        self.knocks_waiting().unwrap_or(true)
     }
 }
 
@@ -133,9 +139,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
         self.acked(msg_id)
     }
 
-    /// A knock for one of this node's doors: the knocks' port.
-    fn knock<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("knocks")) })
+    /// A knock for one of this node's doors: the door owner's knock
+    /// service (`knocks.on_knock`). A node whose service didn't start
+    /// leaves the frame unacked, for the relay to deliver again.
+    fn knock<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            match self.owner_knocks() {
+                Some(knocks) => knocks.on_knock(env).await,
+                None => Err(super::inbound::unstarted("knocks")),
+            }
+        })
     }
 
     /// A join request for one of this node's invites: the joins' port (2c).
@@ -143,9 +156,50 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
         Box::pin(async { Err(not_ported("2c joins")) })
     }
 
-    /// A Welcome: the joins' port (2c).
-    fn welcome<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("2c joins")) })
+    /// A Welcome (`_on_welcome_env`): a pending invite's join is the joins'
+    /// port; with none pending, one of this node's knocks may have it (SPEC
+    /// 6.6.5). One nothing opened is recorded and acked.
+    fn welcome<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            if !self.tx(|tx| invites::pending_joins(tx))?.is_empty() {
+                return Err(not_ported("joins"));
+            }
+            // A ct that isn't base64 is the sender's bytes, the same on
+            // every try: failed alone (the Python's `binascii.Error`).
+            let wrapped =
+                b64_decode(text(env, "ct").unwrap_or_default(), "ct").map_err(|_| Failure {
+                    kind: Kind::Fails,
+                    group_id: None,
+                    reason: "Error".into(),
+                })?;
+            let joined = self.knock_welcome(env, &wrapped)?;
+            // The waiting Welcome stopped waiting (`_welcome_done`).
+            self.tx(|tx| {
+                if crate::store::kv::get(tx, WELCOME_WAITING)?.is_some_and(|v| !v.is_empty()) {
+                    crate::store::kv::set(tx, WELCOME_WAITING, "")?;
+                }
+                Ok(())
+            })?;
+            if joined.is_none() {
+                tracing::info!("welcome_unmatched");
+                let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
+                let now = self.now_secs();
+                self.tx(|tx| {
+                    inbox::record(
+                        tx,
+                        &sender,
+                        &msg_id,
+                        text(env, "group_id"),
+                        "done",
+                        now,
+                        None,
+                        None,
+                    )
+                })?;
+                self.send_ack(&msg_id);
+            }
+            Ok(())
+        })
     }
 
     /// Nothing is kept: a parked message is released when its group's

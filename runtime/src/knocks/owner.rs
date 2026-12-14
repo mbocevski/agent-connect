@@ -36,12 +36,14 @@ use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 
 pub(crate) mod add;
 mod approve;
+mod pass;
 
 #[cfg(feature = "native")]
 pub(crate) use approve::knock_lapsed;
 
 pub use add::{BuildError, after_add, build_add, refused_after_add};
 pub use approve::{ADD_MARGIN_SECS, GIVE_UP_SECS, add_failed};
+pub use pass::{RETENTION_SECS, Settled};
 
 /// Senders and doors with a rate window, at most (`MAX_TRACKED`).
 pub const MAX_TRACKED: usize = 10_000;
@@ -504,6 +506,46 @@ pub trait KnockOwnerHost: Send + Sync {
     ///
     /// The store's.
     fn reveal_to_agent(&self, tx: &mut dyn Tx, group_id: &str) -> Result<Vec<Event>, StorageError>;
+    /// Fetch the owner files that are due and store each result
+    /// (`owner_domains.fetch_due`); the domains fetched.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or the failure event's.
+    fn fetch_due(&self, now: i64) -> impl Future<Output = Result<Vec<String>, Failure>> + Send;
+    /// End the rules' connections that are due (`rules.end_due`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn end_due(&self) -> Result<(), StorageError>;
+    /// When a rule's connection ends next (`rules.next_end`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn next_end(&self) -> Result<Option<i64>, StorageError>;
+    /// Recheck the connections resting on the domains `fetched`
+    /// (`rules.recheck_owner_domains`).
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an event's.
+    fn recheck_owner_domains(
+        &self,
+        fetched: &[String],
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// How many days the audit log keeps its rows
+    /// (`safety.audit_retention_days`): an ended connection stays listed as
+    /// long. `None` when it can't be read (the runtime is stopping): the
+    /// pass then purges nothing.
+    fn audit_retention_days(&self) -> Option<i64>;
+    /// The knocker's knocks that got no Welcome lapse (`lapse_due`).
+    ///
+    /// # Errors
+    ///
+    /// The store's, the core's, or an event's.
+    fn lapse_sent(&self) -> Result<(), Failure>;
 }
 
 /// What became of a received knock (`_record`'s outcome).
@@ -771,6 +813,19 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                     .await;
             }
             Some(Ok(opened)) => opened,
+            // Not about the knock (a poisoned door-keys lock, randomness):
+            // it waits unacked and counts against nobody. Python drops by
+            // kind, but can't reach this; a key whose state is unknown must
+            // not lose every knock until a restart. Only the transient kind:
+            // what a peer's sealed knock can make the core answer is never
+            // one, so no peer can keep its knock coming back.
+            Some(Err(e)) if e.kind() == ErrorKind::Transient => {
+                return Err(Failure {
+                    kind: Kind::Transient,
+                    group_id: None,
+                    reason: "AgentConnectError".into(),
+                });
+            }
             Some(Err(e)) => {
                 let reason = format!("knock_check:{}", e.kind().as_str());
                 return self

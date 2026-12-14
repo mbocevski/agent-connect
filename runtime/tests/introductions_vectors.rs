@@ -18,7 +18,8 @@ use agentconnect_core::rng::Rng;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::introductions::{
-    self, Asker, IntroductionError, Introductions, IntroductionsHost, Kept, Leaf, Member, Sender,
+    self, Asker, DecidingHost, IntroductionError, Introductions, IntroductionsHost, Kept, Leaf,
+    Member, Sender,
 };
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
@@ -172,7 +173,7 @@ impl Replay {
     }
 }
 
-impl IntroductionsHost for Replay {
+impl DecidingHost for Replay {
     fn now(&self) -> i64 {
         *self.now.lock().unwrap()
     }
@@ -206,17 +207,6 @@ impl IntroductionsHost for Replay {
             .map(str::to_owned))
     }
 
-    fn audit_drop(
-        &self,
-        _: &mut dyn Tx,
-        group_id: &str,
-        sender: &str,
-        reason: &str,
-    ) -> Result<(), StorageError> {
-        self.call("audit_drop", json!([group_id, sender, reason]));
-        Ok(())
-    }
-
     fn told(
         &self,
         _: &mut dyn Tx,
@@ -231,6 +221,19 @@ impl IntroductionsHost for Replay {
     fn notify_soon(&self, events: Vec<Json>) {
         let events: Vec<Value> = events.iter().map(Value::from).collect();
         self.call("notify_soon", json!([events]));
+    }
+}
+
+impl IntroductionsHost for Replay {
+    fn audit_drop(
+        &self,
+        _: &mut dyn Tx,
+        group_id: &str,
+        sender: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        self.call("audit_drop", json!([group_id, sender, reason]));
+        Ok(())
     }
 
     fn refuse_if_ending(&self, group_id: &str) -> Result<(), ApiError> {

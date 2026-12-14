@@ -51,7 +51,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> SuccessionNode<'b, 'a, 
         if self.seam.get().is_none() {
             self.seam.set(Some(port));
         }
-        StorageError::Backend(format!("not_ported: {port}"))
+        StorageError::NotPorted(port)
     }
 
     fn refused(&self, port: &'static str) -> ApiError {

@@ -83,7 +83,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
         if self.seam.get().is_none() {
             self.seam.set(Some(port));
         }
-        StorageError::Backend(format!("not_ported: {port}"))
+        StorageError::NotPorted(port)
     }
 }
 
@@ -980,12 +980,13 @@ mod tests {
     #[tokio::test]
     async fn an_unreported_seams_failure_is_internal() {
         let (_dir, node, _group) = node();
-        for message in ["not_ported: knocks", "disk"] {
+        for failed in [
+            StorageError::NotPorted("knocks"),
+            StorageError::Backend("disk".into()),
+        ] {
+            let message = failed.to_string();
             let e = node
-                .route(|_t| {
-                    let failed = StorageError::Backend(message.into());
-                    (Err::<(), _>(super::super::Stop::Storage(failed)), None)
-                })
+                .route(|_t| (Err::<(), _>(super::super::Stop::Storage(failed)), None))
                 .unwrap_err();
             assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{message}");
         }

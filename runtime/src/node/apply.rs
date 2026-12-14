@@ -1349,7 +1349,7 @@ mod tests {
     /// or answering a placeholder.
     #[tokio::test]
     async fn the_introductions_host_reads_the_transaction_and_names_its_seams() {
-        use crate::introductions::IntroductionsHost;
+        use crate::introductions::{DecidingHost, IntroductionsHost};
         let (_dir, node, group) = node();
         node.transact(None, |t| {
             let host = IntroHost::new(t);

@@ -89,11 +89,18 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 /// A path the node doesn't run yet: the frame waits, unacked, for the port
 /// named by `owner` (the issue that fills it), given up at once.
 pub(super) fn not_ported(owner: &str) -> Failure {
-    tracing::warn!(owner, "not_ported");
+    Failure::not_ported(owner)
+}
+
+/// A service of the node's that didn't start (its state couldn't be read):
+/// the frame waits unacked and is never counted, so it isn't failed alone
+/// once the handlings run out, and the relay delivers it again.
+pub(super) fn unstarted(service: &str) -> Failure {
+    tracing::warn!(service, "service_unstarted");
     Failure {
         kind: Kind::NotServed,
         group_id: None,
-        reason: format!("not_ported:{owner}"),
+        reason: format!("unstarted:{service}"),
     }
 }
 
@@ -379,7 +386,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             let group = crate::log::hid_str(failure.group_id.as_deref());
             tracing::warn!(group = %group, reason, "processing_failed");
             self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
-            // What nothing on the node serves fails the same way on every
+            // What nothing on the node serves (a path not ported yet, or a
+            // service that didn't start) fails the same way on every
             // delivery: it waits for the next reconnect there is anyway.
             // Any other is redelivered after a reconnect, paced
             // ([`Node::reconnects`]).
@@ -510,9 +518,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                     // (`_joined_out_of_sync`): the joins' port (2c). Until
                     // then nothing is written and the entry stays.
                     Write::JoinedOutOfSync { .. } => {
-                        return Err(crate::platform::StorageError::Backend(
-                            "not_ported: 2c joins".into(),
-                        ));
+                        return Err(crate::platform::StorageError::NotPorted("2c joins"));
                     }
                 }
             }
@@ -670,8 +676,9 @@ mod tests {
     /// A frame that keeps failing the same way is given up again on every
     /// redelivery: the reconnects it asks for are paced by a backoff that
     /// doubles, so twenty give-ups a second apart make a handful of
-    /// reconnects, never one each. A path not ported yet asks for none: it
-    /// waits for the next reconnect there is anyway. A frame handled resets
+    /// reconnects, never one each. A path not ported yet, or a service that
+    /// didn't start, asks for none: it waits for the next reconnect there
+    /// is anyway. A frame handled resets
     /// the pacing.
     #[tokio::test(flavor = "current_thread")]
     async fn a_frame_that_keeps_failing_reconnects_at_a_backoff_never_in_a_loop() {
@@ -682,13 +689,24 @@ mod tests {
         tokio::pin!(worker);
         assert!(poll(worker.as_mut()).is_pending());
 
-        for _ in 0..20 {
-            Frames::gave_up(&node, &not_ported("a port")).await;
+        // Nor does a service that didn't start, which also fails the same
+        // way until the node starts again.
+        let waiting = [
+            not_ported("a port"),
+            unstarted("knocks"),
+            unstarted("knocker"),
+        ];
+        for failure in waiting.iter().cycle().take(21) {
+            Frames::gave_up(&node, failure).await;
             assert!(poll(worker.as_mut()).is_pending());
             timer.advance(Duration::from_secs(1));
             assert!(poll(worker.as_mut()).is_pending());
         }
-        assert_eq!(node.reconnects(), 0, "a path not ported waits");
+        assert_eq!(
+            node.reconnects(),
+            0,
+            "a path not ported, or a service not started, waits"
+        );
 
         for _ in 0..20 {
             Frames::gave_up(&node, &storage("StorageError")).await;
@@ -702,7 +720,7 @@ mod tests {
             (1..=5).contains(&paced),
             "{paced} reconnects for 20 give-ups"
         );
-        assert_eq!(node.given_up(), 40);
+        assert_eq!(node.given_up(), 41);
 
         // A frame handled resets the pacing: the next give-up reconnects
         // within the first wait again (once the asks made while it waited,

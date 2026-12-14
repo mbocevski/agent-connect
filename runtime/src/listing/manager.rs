@@ -1436,7 +1436,7 @@ impl<H: ListingHost> ListingManager<H> {
 /// progress can't spin: after [`MAX_IDLE_PASSES`] in a row, the worker
 /// pauses a second.
 #[allow(clippy::cast_precision_loss)] // Unix seconds fit in an f64
-fn after_pass(
+pub(crate) fn after_pass(
     now: i64,
     due: Option<i64>,
     failed: bool,

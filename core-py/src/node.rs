@@ -67,6 +67,9 @@ fn open_error(e: &NodeError) -> PyErr {
             PyValueError::new_err("the database key isn't among the keys")
         }
         NodeError::NoRelay => PyValueError::new_err("the config names no relay"),
+        NodeError::RuleConnections => PyRuntimeError::new_err(
+            "an active rule connection is in the store, and this runtime can't end one yet",
+        ),
         NodeError::Identity(_) => PyRuntimeError::new_err("the identity didn't load"),
         NodeError::Storage(_) => PyRuntimeError::new_err("a database didn't open"),
         NodeError::Core(e) => PyRuntimeError::new_err(format!("core: {}", e.kind().as_str())),
