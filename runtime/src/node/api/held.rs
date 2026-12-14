@@ -18,7 +18,7 @@ use crate::tokens::Human;
 
 use super::super::Node;
 use super::super::holds::NodeHolds;
-use super::{Stop, internal};
+use super::Stop;
 
 /// A held route's stop as a route's: a refusal for the human, or a failure
 /// by its reason (the reason, never an error's text, stays in the log).
@@ -31,13 +31,18 @@ fn stopped(e: RouteError) -> Stop {
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Run `held_route` over the held messages' host ([`Node::route`]),
-    /// after dropping what is past its window.
+    /// after dropping what is past its window. An item that can't be
+    /// dropped is logged and the route goes on: one bad item locks the
+    /// human out of no other, and an item past its window still can't be
+    /// approved (`expired`).
     fn held_route<R>(
         &self,
         held_route: impl FnOnce(&NodeHolds<'_, '_, T, M>) -> Result<R, RouteError>,
     ) -> Result<R, ApiError> {
-        self.expire_held()
-            .map_err(|failure| internal(&failure.reason))?;
+        if let Err(failure) = self.expire_held() {
+            // The kind only: a store failure's reason may carry its text.
+            tracing::warn!(kind = ?failure.kind, "held_expiry_failed");
+        }
         self.route(|t| {
             let host = NodeHolds::new(t);
             let answer = held_route(&host).map_err(stopped);
@@ -264,6 +269,122 @@ mod tests {
         assert_eq!(
             one(&node, "SELECT status FROM held"),
             SqlValue::Text("expired".into())
+        );
+    }
+
+    /// A held item whose expiry fails every time (a trigger refuses its
+    /// update) locks the human out of nothing: the routes go on, the other
+    /// items are listed, read and decided, and the stuck one, past its
+    /// window, still can't be approved.
+    #[tokio::test]
+    async fn an_item_that_cant_expire_doesnt_lock_the_human_out() {
+        let (_dir, node, group, clock) = fixture();
+        let stuck = hold(&node, &group, "m-1");
+        clock.advance(Duration::from_hours(2));
+        let fresh = hold(&node, &group, "m-2");
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "CREATE TRIGGER stuck BEFORE UPDATE ON held WHEN old.msg_id = 'm-1' \
+                     BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+                    &[],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        assert!(node.held_messages(&human, None).is_ok(), "the list answers");
+        assert!(node.held_message(&human, &fresh).is_ok());
+        assert_eq!(
+            node.approve_message(&human, &stuck).unwrap_err().code,
+            "expired"
+        );
+        node.reject_message(&human, &fresh).unwrap();
+        assert_eq!(
+            one(&node, "SELECT status FROM held WHERE msg_id = 'm-2'"),
+            SqlValue::Text("rejected".into())
+        );
+    }
+
+    /// A task's other update that is past its window, but whose drop
+    /// failed, isn't released when the human approves the task: it stays
+    /// held until it can be dropped.
+    #[tokio::test]
+    async fn an_update_past_its_window_isnt_released_with_its_task() {
+        let (_dir, node, group, clock) = fixture();
+        hold(&node, &group, "m-1");
+        clock.advance(Duration::from_hours(2));
+        let fresh = hold(&node, &group, "m-2");
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE held SET task_id = 't-1'", &[])?;
+                tx.execute(
+                    "CREATE TRIGGER stuck BEFORE UPDATE ON held \
+                     WHEN old.msg_id = 'm-1' AND new.status = 'expired' \
+                     BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+                    &[],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        node.approve_message(&human, &fresh).unwrap();
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("held".into()),
+            "not released"
+        );
+        assert_eq!(
+            one(&node, "SELECT status FROM held WHERE msg_id = 'm-1'"),
+            SqlValue::Text("pending".into())
+        );
+    }
+
+    /// A task's update set aside (its row couldn't be read) is never
+    /// released with its task: approving the task's other update leaves it
+    /// `failed`, without its payload, and its inbox row not pending.
+    #[tokio::test]
+    async fn a_set_aside_update_isnt_released_with_its_task() {
+        let (_dir, node, group, _) = fixture();
+        hold(&node, &group, "m-1");
+        let other = hold(&node, &group, "m-2");
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE held SET task_id = 't-1'", &[])?;
+                tx.execute(
+                    "UPDATE held SET status = 'failed', payload = NULL WHERE msg_id = 'm-1'",
+                    &[],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        node.approve_message(&human, &other).unwrap();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT status, payload IS NULL FROM held WHERE msg_id = 'm-1'"
+            ),
+            [[SqlValue::Text("failed".into()), SqlValue::Integer(1)]]
+        );
+        assert_ne!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("pending".into()),
+            "not released"
+        );
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-2'"),
+            SqlValue::Text("pending".into()),
+            "the approved one is"
         );
     }
 

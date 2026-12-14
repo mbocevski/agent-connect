@@ -601,11 +601,15 @@ fn refused(code: &str, message: &str) -> RouteError {
 
 /// [`task_holds`], with each item's whole row: the release reads it.
 fn task_rows<H: HeldRoutes + ?Sized>(host: &H, item: &HeldRow) -> Result<Vec<HeldRow>, Failure> {
+    let now = host.now();
     Ok(host
         .held_rows()?
         .into_iter()
         .filter(|other| {
-            other.hold_id != item.hold_id
+            // One past its window that couldn't be dropped yet is never
+            // released with its task: it waits to be dropped.
+            now < other.expires_at
+                && other.hold_id != item.hold_id
                 && other.direction == "in"
                 && other.group_id == item.group_id
                 && other.sender == item.sender
