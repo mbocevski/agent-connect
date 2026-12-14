@@ -596,8 +596,44 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     fn wake_outbox(&self) {}
     /// The invites' timer isn't on the node yet: nothing to wake.
     fn wake_invites(&self) {}
-    fn rule_approved(&self, _: &mut dyn Tx, _: &str, _: &str) -> Result<Vec<Event>, StorageError> {
-        Err(not_ported("knock approvals"))
+    /// A rule's approval, for the human (`RuleService.approved`): its
+    /// audit row and `auto_approved`, recorded in the approval's own
+    /// transaction through the routes' host over it. The event is handed
+    /// back for the knock service to tell after its commit; anything else
+    /// it raised fails the approval rather than be lost.
+    fn rule_approved(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        request_id: &str,
+    ) -> Result<Vec<Event>, StorageError> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        let databases = node
+            .databases()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        let t = super::tx::InTx::lent_to(&node, &databases, node.now_secs(), tx);
+        let host = super::api::hosts::ApiHost::new(&t);
+        let told = {
+            let mut lent = t.lend();
+            connections::approved(&host, &mut **lent, group_id, "knock", request_id)
+        };
+        if let Some(port) = host.seam() {
+            return Err(StorageError::NotPorted(port));
+        }
+        // `approved` records through the host, which tells nothing itself.
+        debug_assert!(told.as_ref().is_ok_and(Vec::is_empty));
+        told?;
+        let events = t.take_events();
+        if t.raised_nothing() && !t.outbox_woken() {
+            Ok(events)
+        } else {
+            Err(StorageError::Corrupt(
+                "a rule's approval raised what only a node transaction tells".into(),
+            ))
+        }
     }
     fn add_knock(&self, group_id: &[u8], secret: &[u8]) -> Result<Built, CoreError> {
         let databases = self
@@ -1736,6 +1772,95 @@ mod tests {
         assert!(owner.next_due().is_ok());
     }
 
+    /// A knock an open rule approved goes through on the node, end to end
+    /// (`_approve_soon`, `approve_auto`): its group made, hidden and in the
+    /// restricted tier for a restricted-profile rule, its Add queued, the
+    /// connection recorded, and the rule's approval audited and told to the
+    /// human (`auto_approved`) once it commits.
+    #[tokio::test]
+    async fn a_knock_an_open_rule_approved_goes_through_end_to_end() {
+        let (_dir, node) = with_open_alice(Some(Isolation {
+            rules_active: true,
+            serves_restricted: true,
+        }));
+        let node = Arc::new(node);
+        node.start_knocks();
+        let group = String::new();
+        seed(&node, "auto", &group, Some("open-alice"));
+        let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        let request = Request {
+            via: "knock".into(),
+            identity: knocker.clone(),
+            directory: Some("directory.example.org".into()),
+            name: Some("alice".into()),
+            ..Request::default()
+        };
+        let host = NodeKnockHost::new(&node).unwrap();
+        let now = host.now();
+        let approval = host
+            .store()
+            .transaction(|tx| host.decide(tx, &request, now))
+            .unwrap()
+            .approval
+            .unwrap();
+        execute(
+            &node,
+            "UPDATE knock_requests SET identity = ?, group_id = NULL, anchor = ?, rule_hash = ?",
+            &[text(&knocker), text(&approval.anchor), text(&approval.hash)],
+        );
+        // The seeded fixture's core draws the fixture group's id first: a
+        // group made now would collide with it, so that draw is spent.
+        assert!(KnockOwnerHost::create_group(&host, "alice", "").is_err());
+        host.approve_soon("kn-1");
+        assert_eq!(status(&node), text("approving"));
+        let made = query(&node, "SELECT group_id FROM knock_requests", &[]);
+        let SqlValue::Text(made) = &made[0][0] else {
+            panic!("{made:?}")
+        };
+        assert_eq!(
+            query(
+                &node,
+                "SELECT hidden, tier FROM groups WHERE group_id = ?",
+                &[text(made)]
+            ),
+            [[SqlValue::Integer(1), SqlValue::Integer(1)]],
+            "hidden until the knocker is in, and the restricted tier's"
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'commit' AND group_id = ?",
+                &[text(made)]
+            ),
+            [[SqlValue::Integer(1)]],
+            "its Add queued"
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT rule FROM auto_connections WHERE group_id = ? AND identity = ?",
+                &[text(made), text(&knocker)]
+            ),
+            [[text("open-alice")]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM audit WHERE decision = 'auto_approved'",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'auto_approved'",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+    }
+
     /// A rule at a cap is told to the human after the knock's commit, once
     /// per rule and cap per window; a node with no rule at a cap tells
     /// nothing.
@@ -2317,25 +2442,21 @@ mod tests {
         assert_eq!(after, Err(Stop::Transient));
     }
 
-    fn not_ported_error(e: &StorageError) -> bool {
-        matches!(e, StorageError::NotPorted(_))
-    }
-
-    /// What isn't wired on the node fails closed over its host: a rule's
-    /// approval isn't carried out, answering that it isn't ported, never a
-    /// decision. The node arms no failpoints.
+    /// The node arms no failpoints, and a rule's approval of a request no
+    /// connection was recorded for tells nothing (`RuleService.approved`).
     #[tokio::test]
-    async fn the_unwired_parts_of_the_knock_host_fail_closed() {
-        let (_dir, node, _group) = node();
+    async fn a_rules_approval_without_its_connection_tells_nothing() {
+        let (_dir, node, group) = node();
         let host = NodeKnockHost::new(&node).unwrap();
         assert!(host.failpoint("anything").is_ok());
         let databases = node.databases().unwrap();
         databases
             .store()
             .transaction(|tx| {
-                assert!(not_ported_error(
-                    &host.rule_approved(tx, "kn-1", "g").unwrap_err()
-                ));
+                assert_eq!(
+                    host.rule_approved(tx, &group, "kn-1").map(|e| e.len()),
+                    Ok(0)
+                );
                 Ok(())
             })
             .unwrap();

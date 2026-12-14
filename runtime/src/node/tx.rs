@@ -105,19 +105,25 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.forget.borrow_mut().push(group_id.to_owned());
     }
 
-    /// A transaction under way that a host was lent (`tx`, on `databases`,
-    /// the node's, read at `now`), for one of the node's services that runs
-    /// only over a transaction: [`InTx::over`], or a host that holds no
-    /// transaction of the node's ([`refresh_in`]). What it raises isn't
-    /// told after a commit, as this transaction never sees one: the caller
-    /// checks [`InTx::raised_nothing`] and [`InTx::outbox_woken`].
-    pub(super) fn lent(
-        node: &'a Node<T, M>,
-        databases: &'a super::Databases,
-        tx: &'a mut dyn Tx,
+    /// Wake the outbox once it commits: a row was queued.
+    pub(super) fn wake_outbox(&self) {
+        self.outbox.set(true);
+    }
+
+    /// A transaction under way that a host was lent (`tx`), on the node's
+    /// own `databases`, seen as an `InTx` of its own at `now`: for one of
+    /// the node's services that runs only over a transaction (the routes'
+    /// host's held card, a knock's refresh). What it raises isn't told after
+    /// a commit, as this transaction never sees one: the caller checks
+    /// [`InTx::raised_nothing`], and carries over the outbox wake it asks
+    /// for ([`InTx::outbox_woken`]) or refuses it.
+    pub(super) fn lent_to<'b>(
+        node: &'b Node<T, M>,
+        databases: &'b super::Databases,
         now: i64,
-    ) -> Self {
-        Self {
+        tx: &'b mut dyn Tx,
+    ) -> InTx<'b, T, M> {
+        InTx {
             node,
             databases,
             tx: RefCell::new(tx),
@@ -130,23 +136,19 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         }
     }
 
-    /// Wake the outbox once it commits: a row was queued.
-    pub(super) fn wake_outbox(&self) {
-        self.outbox.set(true);
-    }
-
-    /// A transaction under way that a host was lent (`tx`), on the node's
-    /// own databases, for one of the node's services that runs only over a
-    /// transaction (the routes' host's held card). What it raises isn't
-    /// told after a commit, as this transaction never sees one: the caller
-    /// checks [`InTx::raised_nothing`].
-    /// The outbox wake it asks for is the caller's to carry over
-    /// ([`InTx::outbox_woken`]).
+    /// The transaction this one lent out (`tx`), as an `InTx` of its own
+    /// ([`InTx::lent_to`]) at this one's time.
     pub(super) fn over<'b>(&self, tx: &'b mut dyn Tx) -> InTx<'b, T, M>
     where
         'a: 'b,
     {
-        InTx::lent(self.node, self.databases, tx, self.now)
+        InTx::lent_to(self.node, self.databases, self.now, tx)
+    }
+
+    /// The events it recorded, taken: for a caller that tells them after
+    /// its own commit, as this transaction never sees one.
+    pub(super) fn take_events(&self) -> Vec<emit::Event> {
+        std::mem::take(&mut *self.batch.borrow_mut())
     }
 
     /// Whether it asked to wake the outbox once it commits.
@@ -453,12 +455,25 @@ pub(super) fn refresh_in<T: Transport + 'static, M: Timer + 'static>(
     let databases = node
         .databases()
         .ok_or_else(|| StorageError::Backend("stopped".into()))?;
-    let t = InTx::lent(node, &databases, tx, node.now_secs());
+    let t = InTx::lent_to(node, &databases, node.now_secs(), tx);
     let host = super::groups::GroupsHost::new(&t);
     let refreshed = crate::groups::refresh(&host, group_id);
     if let Some(port) = host.seam() {
         return Err(StorageError::NotPorted(port));
     }
+    refresh_answer(&t, group_id, refreshed)
+}
+
+/// What a knock's refresh over a lent transaction (`t`) answers: its
+/// refusal fails alone, a failure that may pass is retried, and a refresh
+/// that raised anything only a node transaction tells after its commit
+/// (an event, a delivery or outbox wake, a group to forget, a SAS mark)
+/// fails alone rather than lose it, as nobody carries it over.
+fn refresh_answer<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    refreshed: Result<(), crate::groups::GroupError>,
+) -> Result<(), StorageError> {
     match refreshed {
         Ok(()) if t.raised_nothing() && !t.outbox_woken() => Ok(()),
         // It would raise the same on every try: never retried.
@@ -486,7 +501,7 @@ pub(super) fn refresh_in<T: Transport + 'static, M: Timer + 'static>(
 mod tests {
     use std::sync::Arc;
 
-    use super::refresh_in;
+    use super::{InTx, refresh_answer, refresh_in};
     use crate::node::test_support::node;
     use crate::platform::{SqlValue, Storage as _, StorageError};
 
@@ -545,5 +560,35 @@ mod tests {
             .store()
             .transaction(|tx| refresh_in(&node, tx, &group));
         assert!(matches!(stopped, Err(StorageError::Backend(ref why)) if why == "stopped"));
+    }
+
+    /// A knock's refresh over a lent transaction answers Ok only while that
+    /// transaction raised nothing: a delivery wake, or an outbox wake nobody
+    /// carries over, fails it alone rather than be lost.
+    #[tokio::test]
+    async fn a_lent_refresh_that_raised_anything_fails_alone() {
+        let (_dir, node, group) = node();
+        let databases = node.databases().unwrap();
+        node.tx(|tx| {
+            let quiet = InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            assert_eq!(refresh_answer(&quiet, &group, Ok(())), Ok(()));
+            quiet.wake_delivery();
+            assert!(matches!(
+                refresh_answer(&quiet, &group, Ok(())),
+                Err(StorageError::Corrupt(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
+        node.tx(|tx| {
+            let queued = InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            queued.wake_outbox();
+            assert!(matches!(
+                refresh_answer(&queued, &group, Ok(())),
+                Err(StorageError::Corrupt(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
     }
 }
