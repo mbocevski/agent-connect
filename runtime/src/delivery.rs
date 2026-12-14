@@ -154,8 +154,13 @@ pub trait Adapter: Send + Sync + 'static {
     /// after the connection ends. It has no default: an adapter that keeps
     /// a message after acknowledging it (a queue a tool call takes from, a
     /// feed consumers resume from, context for a later message) can't forget
-    /// to give it back, and one that keeps nothing says so. What it forgets
-    /// in memory isn't restored if that transaction rolls back.
+    /// to give it back, and one that keeps nothing says so. That transaction
+    /// can still roll back after it forgot (a later adapter refuses, an audit
+    /// write fails) while the connection stays live, so an adapter that
+    /// forgets in memory either registers the restore with
+    /// [`crate::after_commit::on_rollback`], or keeps the messages back from
+    /// its agent now and forgets them in [`crate::after_commit::after_commit`]:
+    /// a rolled-back step leaves it holding what it held.
     ///
     /// # Errors
     ///
