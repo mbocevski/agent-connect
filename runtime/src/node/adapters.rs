@@ -115,6 +115,14 @@ impl<M: Timer + 'static> Adapters<M> {
         })
     }
 
+    /// Whether `adapter`'s agent answers the messages that trigger it, as
+    /// its capabilities stand now (`Capabilities.answers`); an adapter not
+    /// registered doesn't.
+    pub(super) fn answers(&self, adapter: &str) -> bool {
+        self.get(adapter)
+            .is_some_and(|e| lock(&e.capabilities).answers)
+    }
+
     /// The adapter registered as `name`, if one is.
     pub(super) fn get(&self, name: &str) -> Option<&Entry<M>> {
         self.entries.iter().find(|e| e.handlers.name() == name)

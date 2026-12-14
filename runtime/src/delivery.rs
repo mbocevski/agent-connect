@@ -117,6 +117,14 @@ pub trait Adapter: Send + Sync + 'static {
         false
     }
 
+    /// Whether an agent behind it answers the messages that trigger it
+    /// (`Capabilities.answers`): of a group's adapters, a message triggers
+    /// one, the one that sent what it replies to, else the first that
+    /// answers; the others get it as context.
+    fn answers(&self) -> bool {
+        true
+    }
+
     /// Hand `delivery` (framed, `Delivery.to_json`'s shape) in the group
     /// `view` describes over to a new handler.
     fn deliver(&self, view: &View, delivery: &Json) -> Handover;

@@ -25,7 +25,7 @@ use crate::limits::MAX_PAYLOAD_DEPTH;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json, truthy};
 use crate::store::policy::{AuditRow, audit_add};
-use crate::store::{groups, inbox, kv, members, membership};
+use crate::store::{groups, inbox, kv, members, membership, tasks};
 
 /// The delivery workers' host over the node.
 pub(super) struct Host<T: Transport, M: Timer> {
@@ -274,8 +274,22 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
             .is_some_and(|g| g.tier))
     }
 
-    fn triggered_adapter(&self, _group: &str, _delivery: &Json) -> Result<Option<String>, Failure> {
-        Ok(None)
+    fn triggered_adapter(&self, group: &str, delivery: &Json) -> Result<Option<String>, Failure> {
+        let delivery = serde_json::Value::from(delivery);
+        let empty = serde_json::Map::new();
+        let inner = delivery["inner"].as_object().unwrap_or(&empty);
+        let sender = delivery["sender"]["identity"].as_str().unwrap_or_default();
+        self.tx(|tx| {
+            let names = self.adapters.adapter_names(tx, Some(group))?;
+            crate::triggered::triggered_adapter(
+                &names,
+                |name| self.adapters.answers(name),
+                inner,
+                sender,
+                |refs, responder, task| tasks::granting_request(tx, group, refs, responder, task),
+                |msg_id| tasks::sent_via(tx, group, msg_id),
+            )
+        })
     }
 
     fn hand_over<'a>(

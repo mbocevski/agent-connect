@@ -162,6 +162,22 @@ pub fn grant_task(
     Ok(None)
 }
 
+/// The adapter this instance's message `msg_id` in the group went out
+/// through, while its hop memory lasts (`sent_via`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn sent_via(tx: &dyn Tx, group_id: &str, msg_id: &str) -> Result<Option<String>, StorageError> {
+    let rows = tx.query(
+        "SELECT adapter FROM sent_via WHERE group_id = ? AND msg_id = ?",
+        &[t(group_id), t(msg_id)],
+    )?;
+    rows.first()
+        .map(|r| text(&r[0], "sent_via.adapter"))
+        .transpose()
+}
+
 /// The request among `refs` that granted `task_id` to `responder`
 /// (`granting_request`).
 ///

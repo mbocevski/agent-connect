@@ -1,0 +1,5 @@
+{
+  "description": "Which of a group's adapters a message that triggers is for, as the Python engine decides it (Engine._triggered_adapter), over seeded worlds of adapters (restricted or not, answering or not), a plain and a tier group, the messages sent through each adapter and the task requests granted. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/triggered.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/triggered_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

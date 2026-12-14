@@ -34,6 +34,8 @@ enum Mode {
 struct Recorder {
     name: &'static str,
     mode: Mode,
+    /// Whether its agent answers the messages that trigger it.
+    answers: bool,
     seen: Mutex<Vec<Json>>,
     calls: AtomicUsize,
 }
@@ -43,6 +45,7 @@ impl Recorder {
         Arc::new(Self {
             name,
             mode,
+            answers: true,
             seen: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         })
@@ -69,6 +72,9 @@ impl Adapter for Recorder {
     }
     fn restricted(&self) -> bool {
         self.mode == Mode::Restricted
+    }
+    fn answers(&self) -> bool {
+        self.answers
     }
     fn deliver(&self, _: &View, delivery: &Json) -> Handover {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -146,13 +152,20 @@ fn text(s: &str) -> SqlValue {
 }
 
 /// A pending delivery of `kind` from the peer's instance `00`, as the
-/// receive path records it (`Delivery.to_json`).
+/// receive path records it (`Delivery.to_json`), addressed to this
+/// instance.
 fn receive(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str) {
+    received(node, group, msg_id, kind, body, &[]);
+}
+
+/// [`receive`], replying to `reply_to`.
+fn received(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str, reply_to: &[&str]) {
+    let reply_to = serde_json::to_string(reply_to).unwrap();
     let text = format!(
         r#"{{"group_id": "{group}", "msg_id": "{msg_id}", "kind": "{kind}", "body": {body},
         "sender": {{"identity": "{PEER}", "instance_id": "00", "verified": false}}, "to": [],
         "addressed_to_me": true, "scope": "s", "trust_state": {{}}, "origin": "o",
-        "hop": 0, "inner": {{"kind": "{kind}", "body": {body}}}}}"#
+        "hop": 0, "inner": {{"kind": "{kind}", "body": {body}, "reply_to": {reply_to}}}}}"#
     );
     let delivery = pyjson::loads(text.as_bytes(), 16).unwrap();
     node.tx(|tx| {
@@ -222,8 +235,8 @@ async fn pending_deliveries_reach_each_adapter_in_order() {
 
 /// A delivery is framed with the sender's trust now, not when it arrived:
 /// a member the human verified since is `verified`, with its display name
-/// and the group's trust state; and the message triggers no adapter while
-/// none is known to answer.
+/// and the group's trust state; and, its only adapter answering, the
+/// message triggers it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delivery_is_framed_with_the_senders_trust_now() {
     let (_dir, node, group, _timer) = opened();
@@ -247,7 +260,7 @@ async fn a_delivery_is_framed_with_the_senders_trust_now() {
         field(d, &["trust_state", "verified_members"]),
         Some(Json::Number(_))
     ));
-    assert_eq!(field(d, &["addressed_to_me"]), Some(&Json::Bool(false)));
+    assert_eq!(field(d, &["addressed_to_me"]), Some(&Json::Bool(true)));
     assert_eq!(field(d, &["tier"]), Some(&Json::Null), "not a tier group");
 }
 
@@ -504,4 +517,75 @@ async fn the_cores_policy_is_read_for_the_gate() {
         Arc::default(),
     );
     assert_eq!(gone.core_required(&group), None, "stopped");
+}
+
+fn addressed(adapter: &Recorder) -> Vec<bool> {
+    adapter
+        .seen()
+        .iter()
+        .map(|d| field(d, &["addressed_to_me"]) == Some(&Json::Bool(true)))
+        .collect()
+}
+
+fn sent_via(node: &Native, group: &str, msg_id: &str, adapter: &str) {
+    write(
+        node,
+        "INSERT INTO sent_via (group_id, msg_id, adapter, at) VALUES (?, ?, ?, 0)",
+        &[text(group), text(msg_id), text(adapter)],
+    );
+}
+
+/// A message that triggers goes to one of the group's adapters: the one
+/// that sent the message it replies to, else the first that answers; the
+/// others get it as context. A reference to another group's message, or to
+/// one sent through an adapter the group doesn't go to, steers nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_triggers_the_adapter_that_sent_what_it_answers() {
+    let (_dir, node, group, _timer) = opened();
+    let other = "AAAAAAAAAAAAAAAAAAAAAA";
+    sent_via(&node, &group, "out-b", "b");
+    sent_via(&node, other, "out-elsewhere", "b");
+    sent_via(&node, &group, "out-unlisted", "c");
+    received(&node, &group, "m-0", "a2a.message", "{}", &["out-b"]);
+    received(&node, &group, "m-1", "a2a.message", "{}", &[]);
+    received(
+        &node,
+        &group,
+        "m-2",
+        "a2a.message",
+        "{}",
+        &["out-elsewhere"],
+    );
+    received(&node, &group, "m-3", "a2a.message", "{}", &["out-unlisted"]);
+    let (a, b, c) = (
+        Recorder::new("a", Mode::Ack),
+        Recorder::new("b", Mode::Ack),
+        Recorder::new("c", Mode::Ack),
+    );
+    start(&node, &[&a, &b, &c], &["a", "b"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0", "m-1", "m-2", "m-3"]);
+    assert_eq!(addressed(&a), [false, true, true, true]);
+    assert_eq!(addressed(&b), [true, false, false, false]);
+    assert_eq!(c.calls.load(Ordering::SeqCst), 0, "not the group's");
+}
+
+/// An adapter whose agent doesn't answer is never the one triggered by a
+/// message that replies to nothing: the first that answers is.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_that_doesnt_answer_gets_context_only() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let quiet = Arc::new(Recorder {
+        name: "quiet",
+        mode: Mode::Ack,
+        answers: false,
+        seen: Mutex::new(Vec::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let b = Recorder::new("b", Mode::Ack);
+    start(&node, &[&quiet, &b], &["quiet", "b"]);
+    settle().await;
+    assert_eq!(addressed(&quiet), [false]);
+    assert_eq!(addressed(&b), [true]);
 }
