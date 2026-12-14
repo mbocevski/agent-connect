@@ -6,6 +6,8 @@
 //! in the outbox there. A seam the change reaches answers `501
 //! not_ported` and rolls back.
 
+use std::cell::Cell;
+
 use serde_json::Value;
 
 use super::super::Node;
@@ -242,10 +244,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `not_found`, `409 human_decides`, `403 forbidden` (the owner must
     /// hand ownership over first), `501 not_ported`, or `500 internal`.
     pub fn leave(&self, caller: &Caller<'_>, group_id: &str) -> Result<Json, ApiError> {
+        let sent = Cell::new(None);
         self.route(|t| {
             let host = GroupsHost::new(t);
-            let answer = self.leave_on(t, &host, caller, group_id);
-            (answer, host.seam())
+            let answer = self.leave_on(t, &host, caller, group_id, &sent);
+            (answer, host.seam().or(sent.get()))
         })
     }
 
@@ -255,6 +258,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         host: &GroupsHost<'_, '_, T, M>,
         caller: &Caller<'_>,
         group_id: &str,
+        sent: &Cell<Option<&'static str>>,
     ) -> Result<Json, Stop> {
         let human = matches!(caller, Caller::Human(_));
         let stored = |f: &dyn Fn(&mut dyn crate::platform::Tx) -> Result<bool, StorageError>| {
@@ -321,7 +325,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     daemon_control: false,
                     instance: None,
                 })
-                .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
+                .map_err(|f| send_failure(f, sent))?;
                 host.enqueue("proposal", Some(group_id), &Json::Object(Vec::new()))?;
                 self.wake_groups();
                 "leaving"
@@ -332,6 +336,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(json_object! {"status": status})
     }
 }
+
+/// The send path's failure as the route's: a seam it reached (`not_ported`)
+/// is the route's seam, answered `501 not_ported`; any other failure is the
+/// store's.
+fn send_failure(f: crate::inbound::Failure, sent: &Cell<Option<&'static str>>) -> Stop {
+    if f.reason.starts_with("not_ported") {
+        sent.set(Some(SEND_PATH));
+    }
+    Stop::Storage(StorageError::Backend(f.reason))
+}
+
+/// The port a seam the send path reaches names.
+const SEND_PATH: &str = "send path";
 
 /// How many leaves the core's group has (`len(client.members(gid))`): this
 /// instance alone is one.

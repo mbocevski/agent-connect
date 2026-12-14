@@ -3,6 +3,8 @@
 
 use serde_json::{Value, json};
 
+use std::cell::Cell;
+
 use super::*;
 use crate::node::test_support::{node, query};
 use crate::platform::SqlValue;
@@ -450,4 +452,45 @@ async fn a_member_starts_its_leave_once_and_the_owner_hands_over_first() {
         "leaving"
     );
     assert_eq!(outbox_kinds(&node), kinds, "nothing new");
+}
+
+/// A send path's seam is the route's (`501 not_ported`); any other failure
+/// of it is the store's.
+#[test]
+fn a_send_seam_is_the_routes() {
+    let sent = Cell::new(None);
+    let seam = crate::inbound::Failure {
+        kind: crate::inbound::Kind::WaitsUnbounded,
+        group_id: None,
+        reason: "not_ported:queue".into(),
+    };
+    assert!(matches!(super::send_failure(seam, &sent), Stop::Storage(_)));
+    assert_eq!(sent.get(), Some(super::SEND_PATH));
+    let other = crate::inbound::Failure {
+        kind: crate::inbound::Kind::Transient,
+        group_id: None,
+        reason: "StorageError".into(),
+    };
+    let sent = Cell::new(None);
+    let _ = super::send_failure(other, &sent);
+    assert_eq!(sent.get(), None);
+}
+
+/// The restricted tier's token leaves only its tier's groups: a group the
+/// agent sees and the tier doesn't isn't there for it, and nothing changes.
+#[tokio::test]
+async fn a_restricted_leave_is_judged_by_the_tiers_view() {
+    let (_dir, node, group) = node();
+    let peer = core_peer(&node, &group);
+    core_owner(&node, &group, &peer);
+    let before = outbox_kinds(&node);
+    let refused = node.leave(&Caller::Restricted, &group).unwrap_err();
+    assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+    assert_eq!(kv_of(&node, &format!("leaving/{group}")), None);
+    assert_eq!(outbox_kinds(&node), before, "nothing queued");
+    // The agent, which sees it, starts its leave.
+    assert_eq!(
+        status(&node.leave(&Caller::Agent, &group).unwrap()),
+        "leaving"
+    );
 }
