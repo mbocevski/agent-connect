@@ -31,6 +31,7 @@ use aws_lc_rs::signature::{
 use serde_json::Value;
 
 use crate::agent_card::Card;
+use crate::schemas::MAX_SIGNATURES;
 
 /// A JWK's private members: a pinned-keys file never holds one.
 const PRIVATE: [&str; 7] = ["d", "p", "q", "dp", "dq", "qi", "k"];
@@ -209,7 +210,9 @@ impl CardKeys {
             .map(|(kid, k)| (kid.as_str(), k.alg.as_str()))
     }
 
-    /// `cards.signature_status(card, keys)`.
+    /// `cards.signature_status(card, keys)`: a card with more than
+    /// [`MAX_SIGNATURES`] signatures, one naming a pinned key, is
+    /// invalid with none of them verified.
     #[must_use]
     pub fn status(&self, card: &Card) -> Status {
         let signatures = card.signatures();
@@ -222,6 +225,12 @@ impl CardKeys {
             .any(|kid| self.keys.contains_key(&kid));
         if !pinned {
             return Status::Unverified;
+        }
+        // A card the content check (SPEC 10.2) would refuse for its
+        // signatures is never verified: each one checked hashes the whole
+        // card again.
+        if signatures.len() > MAX_SIGNATURES {
+            return Status::Invalid;
         }
         let Some(canonical) = card.canonical() else {
             return Status::Invalid;

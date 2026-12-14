@@ -35,6 +35,20 @@ candidates = [
 ]
 note = "Leans on the module-level Store import only; pins that a local card naming another endpoint is refused (retry, no card, nothing sent anywhere, a2a_card_endpoint_mismatch logged). Keep it, driving the adapter through deliver() with no Store import."
 
+["test_a2a_adapter.py::test_a_card_over_the_signature_cap_is_invalid_unchecked"]
+area = "a2a_adapter"
+reaches = "uses MAX_SIGNATURES from agentconnect.schemas"
+status = "covered"
+covered_by = [
+    "runtime/tests/agent_card_sig_vectors.rs::a_cards_signatures_are_checked_as_the_python_checks_them",
+]
+candidates = [
+    "runtime/src/schemas/tests.rs::every_card_cap_refuses",
+    "harness/tests/test_safety_policy.py::test_a_card_over_the_signature_limit_is_dropped_before_any_check",
+    "runtime/tests/agent_card_sig_vectors.rs::a_cards_signatures_are_checked_as_the_python_checks_them",
+]
+note = "The card-signature vectors hold the same cases: 4 good signatures verified, 5 invalid although every one is good, 5 with no pinned key unchecked. They show none was accepted over the limit; only the Python test spies that no verification ran."
+
 ["test_a2a_adapter.py::test_a_card_with_a_broken_url_is_refused_and_the_adapter_keeps_running"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"

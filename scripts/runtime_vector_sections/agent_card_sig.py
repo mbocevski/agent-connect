@@ -41,6 +41,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, paddin
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from agentconnect.a2a_adapter import cards, convert
+from agentconnect.schemas import MAX_SIGNATURES
 
 FILE = "runtime-agent-card-sig.json"
 
@@ -517,6 +518,17 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
     )
     bad_b64 = signed("es256")
     case({**bad_b64, "signatures": [{**bad_b64["signatures"][0], "signature": "!!not base64!!"}]})
+    # As many signatures as are checked, all good; one more, unchecked
+    # (invalid, whoever signed); one more under no pinned key (unverified);
+    # one more whose first is good.
+    cap = MAX_SIGNATURES
+    good = signed("es256")
+    sig = good["signatures"][0]
+    case({**good, "signatures": [sig] * cap})
+    case({**good, "signatures": [sig] * (cap + 1)})
+    case({**good, "signatures": [sig] * (cap + 1)}, "none")
+    forged = {**sig, "signature": signed("es384")["signatures"][0]["signature"]}
+    case({**good, "signatures": [sig] + [forged] * cap})
     # Several signatures: a failing one, then one that verifies; an unknown
     # kid, then a pinned one that fails.
     a, b = signed("es384", {"alg": "ES384", "kid": "es384"}), signed("ed25519")
