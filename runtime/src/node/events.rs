@@ -16,9 +16,9 @@ use tokio::sync::Notify;
 use super::Node;
 use crate::emit::{self, Causes, Recording};
 use crate::inbound::Failure;
-use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::{events, groups};
+use crate::store::events;
 
 /// What recording events keeps on the node.
 pub(super) struct EventsState {
@@ -153,21 +153,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
-/// A group's `hidden` and `tier` flags, if it has a row.
-pub(super) fn flags(tx: &dyn Tx, group_id: &str) -> Result<Option<(bool, bool)>, StorageError> {
-    Ok(groups::get(tx, group_id)?.map(|group| (group.hidden, group.tier)))
-}
-
-/// Whether a group with these flags is hidden from the agent: a group with
-/// no row (gone) is, failing closed.
-pub(super) fn hidden(flags: Option<(bool, bool)>) -> bool {
-    flags.is_none_or(|(hidden, tier)| hidden || tier)
-}
-
-/// Whether the restricted tier's agent may see a group with these flags.
-pub(super) fn restricted(flags: Option<(bool, bool)>) -> bool {
-    flags.is_some_and(|(hidden, tier)| tier && !hidden)
-}
+/// The group flags' rule, the store's (`store::groups`): the node's
+/// transactions and its `Recording` read it the same way as an
+/// `emit::InTx` does inside a host's transaction.
+pub(super) use crate::store::groups::{flags, hidden, restricted};
 
 impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
     fn now(&self) -> i64 {
@@ -223,4 +212,62 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
 /// A message id from `bytes`, base64url; none without them.
 pub(super) fn msg_id_of<E>(bytes: Result<[u8; 16], E>) -> Option<String> {
     bytes.ok().map(|b| agentconnect_core::encoding::b64(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use agentconnect_core::rng::Rng;
+
+    use crate::emit::{self, Causes, Recording as _};
+    use crate::node::test_support::node;
+    use crate::platform::SqlValue;
+    use crate::pyjson::Json;
+
+    /// A group's event raised inside a node transaction (`emit::InTx`, the
+    /// node its engine) reads the group's flags in that transaction: asking
+    /// the node would open a transaction of its own inside this one, which
+    /// waits on itself. The agent sees the event of a group it sees, and not
+    /// once the group is hidden.
+    #[tokio::test]
+    async fn a_group_event_raised_inside_a_node_transaction_reads_the_group_there() {
+        let (_dir, node, group) = node();
+        let rng = Rng::for_test("node-events-in-tx");
+        let raise = |kind: &str| {
+            node.tx(|tx| {
+                let r = emit::InTx {
+                    tx: RefCell::new(tx),
+                    engine: &node,
+                    now: node.now_secs(),
+                };
+                let mut batch = Vec::new();
+                emit::emit(
+                    &r,
+                    Some(&group),
+                    kind,
+                    None,
+                    &Json::Null,
+                    &mut Causes::default(),
+                    &rng,
+                    Some(&mut batch),
+                )
+                .map_err(|f| crate::platform::StorageError::Backend(f.reason))?;
+                let id = batch[0].event_id.clone();
+                r.agent_visible(&id)
+                    .map_err(|f| crate::platform::StorageError::Backend(f.reason))
+            })
+            .unwrap()
+        };
+        assert!(raise("member_joined"), "a group the agent sees");
+        node.tx(|tx| {
+            tx.execute(
+                "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+                &[SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        assert!(!raise("member_left"), "hidden from the agent");
+    }
 }

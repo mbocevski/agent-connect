@@ -1,0 +1,1 @@
+- The Rust runtime's node no longer hangs when an event about a group is raised inside one of its own transactions, as a knock's join does: the group's flags are read in that transaction. A store transaction opened inside another on the same thread now refuses at once instead of waiting on itself.

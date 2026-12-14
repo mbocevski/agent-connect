@@ -478,3 +478,28 @@ fn a_transaction_marks_its_thread_while_it_runs() {
     assert!(panicked.is_err());
     assert!(!in_transaction(), "panicked");
 }
+
+/// A store transaction opened while another is open on the same thread
+/// refuses at once rather than wait for ever on a lock its own thread
+/// holds (the node answering through a transaction of its own from inside
+/// one): a debug build panics, so the regression fails its tests; a release
+/// build answers the caller with a permanent lock-order error, which fails
+/// what asked for it alone, never retried. The outer transaction is not
+/// touched, and a transaction after it opens as before.
+#[test]
+fn a_transaction_inside_another_on_its_thread_refuses_at_once() {
+    let store = MemoryStorage::new();
+    let other = MemoryStorage::new();
+    let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.transaction(|_| Ok(other.transaction(|_| Ok(()))))
+    }));
+    #[cfg(debug_assertions)]
+    assert!(nested.is_err(), "a debug build panics");
+    #[cfg(not(debug_assertions))]
+    assert!(
+        matches!(nested, Ok(Ok(Err(ref e @ StorageError::LockOrder(_)))) if e.is_permanent()),
+        "{nested:?}"
+    );
+    assert!(!in_transaction());
+    store.transaction(|_| Ok(())).unwrap();
+}

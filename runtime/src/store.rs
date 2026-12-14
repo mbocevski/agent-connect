@@ -333,6 +333,30 @@ pub mod groups {
         GroupRow, SqlValue, StorageError, Tx, bad, flag, int, json, opt_json, opt_text, t, text,
     };
 
+    /// Whether a group with these flags (`hidden`, `tier`; `None` for a
+    /// group with no row) is kept from the agent: a hidden or tier group,
+    /// or one that is gone, failing closed (`Engine.hidden_from_agent`).
+    #[must_use]
+    pub fn hidden(flags: Option<(bool, bool)>) -> bool {
+        flags.is_none_or(|(hidden, tier)| hidden || tier)
+    }
+
+    /// Whether the restricted tier's agent may see a group with these
+    /// flags: a tier group that isn't hidden.
+    #[must_use]
+    pub fn restricted(flags: Option<(bool, bool)>) -> bool {
+        flags.is_some_and(|(hidden, tier)| tier && !hidden)
+    }
+
+    /// The `hidden` and `tier` flags of `group_id`, if it has a row.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`].
+    pub fn flags(tx: &dyn Tx, group_id: &str) -> Result<Option<(bool, bool)>, StorageError> {
+        Ok(get(tx, group_id)?.map(|group| (group.hidden, group.tier)))
+    }
+
     /// The columns, in the order [`GroupRow`] reads them
     /// (`agentconnect.store.GROUP_COLUMNS`).
     pub const COLUMNS: [&str; 16] = [

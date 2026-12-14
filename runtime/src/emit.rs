@@ -391,15 +391,26 @@ impl Recording for InTx<'_> {
         self.now
     }
 
+    /// Read in the transaction under way, never through the engine: a
+    /// node answers through a transaction of its own, which would wait on
+    /// this one for ever.
     fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
         match group_id {
             None => Ok(false),
-            Some(_) => self.engine.hidden_from_agent(group_id),
+            Some(group_id) => {
+                let tx = self.tx.borrow();
+                Ok(crate::store::groups::hidden(
+                    crate::store::groups::flags(&**tx, group_id).map_err(stored)?,
+                ))
+            }
         }
     }
 
     fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
-        self.engine.visible_to_restricted(group_id)
+        let tx = self.tx.borrow();
+        Ok(crate::store::groups::restricted(
+            crate::store::groups::flags(&**tx, group_id).map_err(stored)?,
+        ))
     }
 
     fn add_event(

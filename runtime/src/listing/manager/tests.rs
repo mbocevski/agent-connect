@@ -89,8 +89,14 @@ fn store() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
     (dir, Store::new(data.daemon))
 }
 
+/// The recording writes its events in the transaction under way and
+/// reads a group's flags there too, never through the engine (a node
+/// answers through a transaction of its own, which would wait on this one):
+/// a group with no row is hidden from the agent and not the restricted
+/// tier's, failing closed; a tier group is the tier's. The engine is told
+/// once it commits.
 #[test]
-fn the_recording_writes_in_the_transaction_and_asks_the_engine_the_rest() {
+fn the_recording_writes_and_reads_in_the_transaction() {
     let (_dir, store) = store();
     let engine = Engine::default();
     store
@@ -103,8 +109,8 @@ fn the_recording_writes_in_the_transaction_and_asks_the_engine_the_rest() {
             assert_eq!(r.now(), 7);
             // A listing's events have no group; the agent sees them.
             assert!(!r.hidden_from_agent(None).unwrap());
-            assert!(r.hidden_from_agent(Some("hidden")).unwrap());
-            assert!(r.visible_to_restricted("shared").unwrap());
+            assert!(r.hidden_from_agent(Some("gone")).unwrap());
+            assert!(!r.visible_to_restricted("gone").unwrap());
             let data = Json::Null;
             assert!(
                 r.add_event(None, "listing_published", &data, 7, "e1", true, false)
@@ -124,6 +130,41 @@ fn the_recording_writes_in_the_transaction_and_asks_the_engine_the_rest() {
         })
         .unwrap();
     assert_eq!((engine.woken.get(), engine.pulsed.get()), (1, 1));
+    store
+        .transaction(|tx| {
+            crate::store::membership::add(tx, &tier_group("g-tier"))?;
+            let r = crate::emit::InTx {
+                tx: RefCell::new(tx),
+                engine: &engine,
+                now: 7,
+            };
+            assert!(r.hidden_from_agent(Some("g-tier")).unwrap());
+            assert!(r.visible_to_restricted("g-tier").unwrap());
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A restricted tier's group, `group_id`.
+fn tier_group(group_id: &str) -> crate::store::membership::NewGroup {
+    crate::store::membership::NewGroup {
+        group_id: group_id.to_owned(),
+        name: "tier".into(),
+        purpose: String::new(),
+        policy: Json::Object(Vec::new()),
+        adapter: String::new(),
+        status: "active".into(),
+        out_of_sync: false,
+        out_of_sync_reason: None,
+        epoch: 0,
+        created_at: 7,
+        last_own_commit_at: 7,
+        msgs_since_commit: 0,
+        hidden: false,
+        origin: None,
+        adapters: None,
+        tier: true,
+    }
 }
 
 /// An event row the store can't read (a blob where its flag goes) fails

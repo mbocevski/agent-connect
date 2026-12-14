@@ -153,6 +153,12 @@ thread_local! {
 /// Why a store transaction is refused under the core's client lock.
 pub const UNDER_CORE_LOCK: &str = "a store transaction under the core's client lock";
 
+/// Why a store transaction is refused inside another on its thread: the
+/// connection's lock isn't reentrant, so on the same store it would wait on
+/// itself.
+#[cfg(feature = "sqlite")]
+const NESTED: &str = "a store transaction inside another on its thread";
+
 /// Whether this thread holds the core's client lock ([`CoreHeld`]).
 #[must_use]
 pub fn core_client_held() -> bool {
@@ -268,6 +274,13 @@ impl Sql {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A transaction opened while another is open on this thread refuses
+    /// at once: the connection's lock isn't reentrant, so on the same
+    /// store it would wait for ever on its own thread, and no caller means
+    /// to nest one store's transaction inside another's. A debug build
+    /// panics, so the regression fails its tests; a release build answers
+    /// the caller with a lock-order error, which fails what asked for it
+    /// alone rather than retry a bug that recurs, and touches nothing.
     fn transaction<R>(
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
@@ -278,6 +291,13 @@ impl Sql {
         debug_assert!(!core_client_held(), "{UNDER_CORE_LOCK}");
         if core_client_held() {
             return Err(StorageError::LockOrder(UNDER_CORE_LOCK.into()));
+        }
+        // The same for a transaction already open on this thread: on the
+        // same store it would wait on itself.
+        debug_assert!(!in_transaction(), "{NESTED}");
+        if in_transaction() {
+            tracing::error!("store_transaction_nested");
+            return Err(StorageError::LockOrder(NESTED.into()));
         }
         let mut conn = self.lock();
         let _open = Open::enter();
