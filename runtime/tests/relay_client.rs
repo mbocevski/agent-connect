@@ -486,3 +486,173 @@ async fn the_native_transport_says_why_a_connection_failed() {
     };
     assert!(ws.contains("InvalidContentType"), "{ws}");
 }
+
+/// A bound for an await that must not hang the suite: never a wait for
+/// something to happen.
+const HANG: Duration = Duration::from_secs(30);
+
+/// A link over the native transport, its manual timer, its instance and
+/// the frames it hands over.
+type NativeLink = (
+    Arc<RelayLink<NativeTransport, agentconnect_runtime::platform::ManualTimer>>,
+    Arc<agentconnect_runtime::platform::ManualTimer>,
+    Arc<agentconnect_core::Instance>,
+    agentconnect_runtime::relay::FrameReceiver,
+);
+
+/// A link over the native transport to `addr`, its backoff on a manual
+/// timer; the frames it hands over.
+fn native_link(addr: std::net::SocketAddr, label: &str) -> NativeLink {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let rng = Rng::for_test(label);
+    let instance = Arc::new(
+        Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, clock.as_ref())
+            .unwrap(),
+    );
+    let timer = Arc::new(agentconnect_runtime::platform::ManualTimer::new(
+        Arc::clone(&clock),
+    ));
+    let (frames_tx, frames) = agentconnect_runtime::relay::frame_channel(
+        agentconnect_runtime::relay::FRAME_QUEUE,
+        agentconnect_runtime::relay::FRAME_QUEUE_BYTES,
+    );
+    let link = Arc::new(
+        RelayLink::new(
+            format!("ws://{addr}/v0/ws"),
+            HOST,
+            Arc::clone(&instance),
+            clock,
+            Arc::clone(&timer),
+            Arc::new(NativeTransport::new().unwrap()),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("native-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    (link, timer, instance, frames)
+}
+
+/// The relay's side of SPEC 8.2 on an accepted socket: the challenge, the
+/// link's answer read, then `ready` for its mailbox.
+async fn handshake(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    instance: &agentconnect_core::Instance,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let nonce = b64(&Rng::for_test("native-nonce").array::<32>().unwrap());
+    ws.send(Message::text(
+        json!({"t": "challenge", "nonce": nonce}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let auth = loop {
+        if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+            break serde_json::from_str::<Value>(t.as_str()).unwrap();
+        }
+    };
+    assert_eq!(auth["t"], "auth");
+    ws.send(Message::text(
+        json!({"t": "ready", "mailbox_id": instance.mailbox_id()}).to_string(),
+    ))
+    .await
+    .unwrap();
+}
+
+/// The relay pings every connection and closes one that stays silent. The
+/// link answers its pings while the engine still holds an earlier frame:
+/// only a full engine queue stops the socket's read, as only a full
+/// receive buffer does in the Python runtime
+/// (`test_link_answers_relay_pings_while_its_handler_is_busy`).
+#[tokio::test]
+async fn the_link_answers_pings_while_the_engine_holds_a_frame() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (link, _timer, instance, _frames) = native_link(addr, "native-ping");
+    let (tcp, _) = tokio::time::timeout(HANG, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    handshake(&mut ws, &instance).await;
+    tokio::time::timeout(HANG, link.wait_connected())
+        .await
+        .unwrap();
+    // A frame the engine never takes: it holds it, as a busy handler does.
+    ws.send(Message::text(json!({"t": "deliver", "seq": 1}).to_string()))
+        .await
+        .unwrap();
+    for n in 0..3u8 {
+        ws.send(Message::Ping(vec![n].into())).await.unwrap();
+        let pong = tokio::time::timeout(HANG, async {
+            loop {
+                if let Message::Pong(p) = ws.next().await.unwrap().unwrap() {
+                    break p;
+                }
+            }
+        })
+        .await
+        .expect("the link answers the ping");
+        assert_eq!(pong.as_ref(), [n]);
+    }
+    assert!(link.connected());
+    link.stop();
+}
+
+/// A relay at its connection cap answers the upgrade with 503: the link
+/// isn't up, waits out its backoff (on the manual timer, so no time
+/// passes) and connects on the next try (the upgrade half of
+/// `test_link_retries_after_the_relay_refuses_a_connection_at_a_cap`).
+#[tokio::test]
+async fn an_upgrade_refused_at_the_cap_is_tried_again_after_the_backoff() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (link, timer, instance, _frames) = native_link(addr, "native-503");
+    let (mut tcp, _) = tokio::time::timeout(HANG, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = [0u8; 4096];
+    let _ = tcp.read(&mut request).await.unwrap();
+    tcp.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    drop(tcp);
+    // The link waits out its backoff: the manual timer moves on only as the
+    // test says, past whatever it waits for, until the link connects again.
+    let next = tokio::spawn(async move { listener.accept().await.unwrap() });
+    let (tcp, _) = tokio::time::timeout(HANG, async {
+        loop {
+            if next.is_finished() {
+                break next.await.unwrap();
+            }
+            assert!(!link.connected());
+            assert_eq!(link.connections(), 0);
+            if timer.waiting() > 0 {
+                timer.advance(Duration::from_secs(8));
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    handshake(&mut ws, &instance).await;
+    tokio::time::timeout(HANG, link.wait_connected())
+        .await
+        .unwrap();
+    assert_eq!(link.connections(), 1);
+    link.stop();
+}

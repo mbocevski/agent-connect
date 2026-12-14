@@ -1429,3 +1429,153 @@ async fn a_dropped_request_leaves_its_msg_id_free_for_the_resend() {
     say(&peer, &json!({"t": "accepted", "msg_id": "m1"}));
     assert_eq!(again.await.unwrap().unwrap()["t"], "accepted");
 }
+
+/// A frame `levels` deep in a `deliver`'s envelope, as a relay could send it.
+fn nested_deliver(levels: usize) -> String {
+    format!(
+        "{{\"t\": \"deliver\", \"env\": {}{}}}",
+        "[".repeat(levels),
+        "]".repeat(levels)
+    )
+}
+
+/// A frame nested one level past [`MAX_PAYLOAD_DEPTH`] is dropped before it
+/// is parsed, and so is one nested far past the parser's own limit; the
+/// connection stays up and the next frame reaches the engine
+/// (`test_a_deep_frame_is_dropped_before_it_is_parsed`,
+/// `test_a_frame_nested_too_deep_to_parse_is_dropped`).
+#[tokio::test]
+async fn a_frame_nested_too_deep_is_dropped_and_the_link_stays_up() {
+    let w = world("relay-deep");
+    let (link, mut incoming, mut frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    // The object is one level; its arrays fill the rest of the limit.
+    let at_limit = MAX_PAYLOAD_DEPTH - 1;
+    peer.to_runtime.send(nested_deliver(at_limit + 1)).unwrap();
+    peer.to_runtime.send(nested_deliver(200_000)).unwrap();
+    say(&peer, &json!({"t": "deliver", "seq": 1}));
+    peer.to_runtime.send(nested_deliver(at_limit)).unwrap();
+    let first = frames.recv().await.unwrap();
+    assert_eq!(first["seq"], 1, "the deep frames went nowhere");
+    let deepest_kept = frames.recv().await.unwrap();
+    assert_eq!(
+        deepest_kept["t"], "deliver",
+        "one at the limit still arrives"
+    );
+    assert!(link.connected(), "the connection stays up");
+    assert_eq!(link.connections(), 1);
+    link.stop();
+}
+
+/// The rest of the handshakes that go wrong: a nonce that isn't a string,
+/// one longer than a nonce is, something other than an object where
+/// `ready` should be, and a relay that closes before it says anything.
+/// Each is never up, and the link connects again after its backoff
+/// (`test_link_retries_on_failed_authentication`).
+#[tokio::test]
+async fn more_handshakes_that_go_wrong_try_again() {
+    for bad in [
+        json!({"t": "challenge", "nonce": 5}),
+        json!({"t": "challenge", "nonce": b64(&[7; NONCE_LEN + 1])}),
+    ] {
+        let w = world("relay-bad-nonce");
+        let (link, mut incoming, _frames) = running(&w);
+        let (_, peer) = incoming.recv().await.unwrap();
+        say(&peer, &bad);
+        reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+        assert!(!link.connected(), "{bad}");
+        assert_eq!(link.connections(), 0);
+        link.stop();
+    }
+
+    // Something other than an object in place of `ready`.
+    let w = world("relay-ready-not-object");
+    let (link, mut incoming, _frames) = running(&w);
+    let (_, mut peer) = incoming.recv().await.unwrap();
+    say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+    next(&mut peer).await;
+    peer.to_runtime.send("[1]".into()).unwrap();
+    reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+    assert_eq!(link.connections(), 0);
+    link.stop();
+
+    // The relay closes before it sends anything.
+    let w = world("relay-closed-first");
+    let (link, mut incoming, _frames) = running(&w);
+    let (_, peer) = incoming.recv().await.unwrap();
+    drop(peer);
+    reconnects_before_the_answer_timeout(&w, &mut incoming).await;
+    assert_eq!(link.connections(), 0);
+    link.stop();
+}
+
+/// A relay at its connection cap answers the authenticated link with
+/// `rate_limited` and closes: the link is down, waits out its backoff and
+/// connects on the next try (the close half of
+/// `test_link_retries_after_the_relay_refuses_a_connection_at_a_cap`).
+#[tokio::test]
+async fn a_relay_at_its_cap_closes_and_the_link_tries_again_after_its_backoff() {
+    let w = world("relay-cap");
+    let (link, mut incoming, _frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    say(&peer, &json!({"t": "error", "code": "rate_limited"}));
+    drop(peer);
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!link.connected());
+    assert!(incoming.try_recv().is_err(), "nothing before the backoff");
+    w.timer.advance(Duration::from_secs(1));
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    assert_eq!(link.connections(), 2);
+    link.stop();
+}
+
+/// A REST answer holding an integer no runtime holds exactly (past 64 bits)
+/// is a `bad_response`, never a number read some other way
+/// (`test_rest_maps_transport_and_body_errors`).
+#[tokio::test]
+async fn a_rest_answer_with_an_integer_past_64_bits_is_a_bad_response() {
+    let w = world("rest-big-int");
+    let (r, _) = rest(&w, 0, |_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"door_id": 12345678901234567890123}"#.to_vec(),
+        })
+    });
+    assert_eq!(
+        r.create_door("d", 9).await.unwrap_err().code(),
+        "bad_response"
+    );
+}
+
+/// A restarting relay is signed again once only: a second `rate_limited`
+/// with its wait is returned, not waited for again; and `rate_limited` with
+/// no `retry_after` isn't retried at all
+/// (`test_rest_signs_again_once_when_a_restarted_relay_says_when`).
+#[tokio::test]
+async fn a_restarting_relay_is_retried_once_and_only_when_it_says_when() {
+    let w = world("rest-restart-twice");
+    let (r, _) = rest(&w, 0, |_| {
+        json_answer(429, &json!({"code": "rate_limited", "retry_after": 5}))
+    });
+    let r = Arc::new(r);
+    let calling = Arc::clone(&r);
+    let door = tokio::spawn(async move { calling.create_door("d", 9).await });
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    w.timer.advance(Duration::from_secs(5));
+    assert_eq!(door.await.unwrap().unwrap_err().code(), "rate_limited");
+    assert_eq!(r.transport.requests().len(), 2, "signed again once only");
+
+    let (r, _) = rest(&w, 0, |_| {
+        json_answer(429, &json!({"code": "rate_limited"}))
+    });
+    assert_eq!(r.close_door("d").await.unwrap_err().code(), "rate_limited");
+    assert_eq!(r.transport.requests().len(), 1, "no wait to retry after");
+}
