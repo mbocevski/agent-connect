@@ -17,8 +17,9 @@
 //! waits, its row postponed with no Add built and nothing removed, until
 //! the rules' connections and introductions are reachable on the node:
 //! adding its knocker only to remove it again would be a commit the peer
-//! sees. Showing a group to the agent (`reveal_to_agent`) isn't ported: it
-//! postpones the row ([`Stop::Transient`]).
+//! sees. Once a knock's Welcome is sent, its group is the agent's
+//! ([`owner::reveal`]): its events reach the agent, and delivery is woken
+//! for the messages that waited in the inbox, after the commit.
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -46,6 +47,7 @@ use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::rules::connections;
 use crate::send::{BoxFuture, Stop};
+use crate::settle::Settle;
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{GroupRow, Store, trust};
 use crate::store::{groups, members};
@@ -57,6 +59,8 @@ enum Pending {
     Delete(Vec<u8>),
     /// Events to tell the adapters of.
     Notify(Vec<Event>),
+    /// Delivery, for the messages a group shown to the agent kept waiting.
+    WakeDelivery,
 }
 
 /// A seam's failure: the port it waits for.
@@ -259,6 +263,11 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeKnockHost<'n, T, M> {
                         if emit::queue(&self.node, event).is_err() {
                             tracing::warn!("knock_notice_failed");
                         }
+                    }
+                }
+                Pending::WakeDelivery => {
+                    if let Some(node) = self.node.get() {
+                        Settle::wake_delivery(&*node);
                     }
                 }
             }
@@ -522,10 +531,19 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             .and_then(|profile| profile.get("lifetime_secs").copied());
         Ok(Some((c.ended_at, connections::ends_at_with(tx, &c, tier)?)))
     }
-    fn create_group(&self, _: &str, _: &str) -> Result<Vec<u8>, CoreError> {
-        Err(CoreError::Malformed(
-            "approving a knock isn't wired on the node",
-        ))
+    /// The approved knock's new group, in the node's core: this instance
+    /// alone in it, the knocker added by the Add the approval queues.
+    fn create_group(&self, name: &str, purpose: &str) -> Result<Vec<u8>, CoreError> {
+        let databases = self
+            .node
+            .get()
+            .and_then(|n| n.databases())
+            .ok_or_else(|| CoreError::Storage("the node has stopped".into()))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(client.create_group(name, purpose)?.group_id().to_vec())
     }
     fn delete_group(&self, group_id: &[u8]) {
         let Some(databases) = self.node.get().and_then(|n| n.databases()) else {
@@ -548,14 +566,24 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     fn delete_group_soon(&self, group_id: &[u8]) {
         self.after_commit(Pending::Delete(group_id.to_vec()));
     }
-    fn refresh(&self, _: &mut dyn Tx, _: &str) -> Result<(), StorageError> {
-        Err(not_ported("knock approvals"))
+    /// The new group's members, policy and epoch, read from the core into
+    /// the approval's transaction (`refresh_in`).
+    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        super::tx::refresh_in(&node, tx, group_id)
     }
     fn default_adapter(&self) -> String {
-        String::new()
+        self.node
+            .get()
+            .map_or_else(String::new, |n| n.default_adapter.clone())
     }
     fn display_name(&self) -> String {
-        String::new()
+        self.node
+            .get()
+            .map_or_else(String::new, |n| n.display_name.clone())
     }
     fn new_msg_id(&self) -> String {
         // `new_msg_id`: 16 random bytes; an empty id (a random source that
@@ -603,10 +631,12 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             )
         })
     }
-    /// Showing a group to the agent (`release_agent_events`) isn't ported:
-    /// the row waits for it.
-    fn reveal_to_agent(&self, _: &mut dyn Tx, _: &str) -> Result<Vec<Event>, StorageError> {
-        Err(not_ported("reveal to the agent"))
+    /// The group is the agent's: its events are told and delivery woken
+    /// once the hook's transaction commits.
+    fn reveal_to_agent(&self, tx: &mut dyn Tx, group_id: &str) -> Result<Vec<Event>, StorageError> {
+        let released = owner::reveal(tx, group_id)?;
+        self.after_commit(Pending::WakeDelivery);
+        Ok(released)
     }
     /// The owner files that are due, fetched over the node's pinned
     /// transport and stored. A node without one ([`Node::start_knocker`]
@@ -872,6 +902,21 @@ pub(super) trait KnockPort: Send + Sync {
         human: &crate::tokens::Human<'_>,
         request_id: &str,
     ) -> Result<Value, crate::knocks::owner::OwnerError>;
+
+    /// The human approves the waiting knock `request_id` (`approve`): its
+    /// group created, its frame and the knocker's Add queued, `approving`;
+    /// what the approval left for after its commit runs once it committed.
+    ///
+    /// # Errors
+    ///
+    /// The approval's refusals (no such waiting knock, a lapsed one, a
+    /// purpose that isn't one line), or the store's.
+    fn approve(
+        &self,
+        human: &crate::tokens::Human<'_>,
+        request_id: &str,
+        purpose: Option<&str>,
+    ) -> Result<Json, crate::knocks::owner::OwnerError>;
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> {
@@ -902,6 +947,17 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> 
         request_id: &str,
     ) -> Result<Value, crate::knocks::owner::OwnerError> {
         let out = self.owner.reject(human, request_id);
+        self.owner.host().flush();
+        out
+    }
+
+    fn approve(
+        &self,
+        human: &crate::tokens::Human<'_>,
+        request_id: &str,
+        purpose: Option<&str>,
+    ) -> Result<Json, crate::knocks::owner::OwnerError> {
+        let out = self.owner.approve(human, request_id, purpose);
         self.owner.host().flush();
         out
     }
@@ -1984,13 +2040,27 @@ mod tests {
         assert_eq!(status(&node), text("approving"));
     }
 
-    /// The human's knock whose Welcome went: showing its group to the agent
-    /// isn't ported, so the row waits for it. A rule's knock waits too, at
-    /// both hooks, until the rules are reachable on the node.
+    /// The human's knock whose Welcome went: the knock is approved and its
+    /// group the agent's. Its events so far that the agent may see get the
+    /// agent's numbers, one the human alone sees doesn't, and once the
+    /// transaction commits the events worker and delivery are woken.
     #[tokio::test]
-    async fn the_reveal_and_a_rules_knock_wait() {
+    async fn a_welcome_sent_shows_the_group_to_the_agent() {
         let (_dir, node, group) = node();
         seed(&node, "approving", &group, None);
+        execute(
+            &node,
+            "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+            &[text(&group)],
+        );
+        for (kind, id) in [("member_joined", "e-agent"), ("knock_received", "e-human")] {
+            execute(
+                &node,
+                "INSERT INTO events (group_id, type, data, at, event_id, notified) \
+                 VALUES (?, ?, '{}', 0, ?, 1)",
+                &[text(&group), text(kind), text(id)],
+            );
+        }
         let row = node
             .databases()
             .unwrap()
@@ -2003,17 +2073,88 @@ mod tests {
             64,
         )
         .unwrap();
-        let waits = after_add(&node, 1, &row, &intent(), &mut payload).await;
-        assert_eq!(waits, Err(Stop::Transient));
-        assert_eq!(status(&node), text("approving"));
-        execute(&node, "DELETE FROM knock_requests", &[]);
+        let (events, delivery) = (node.event_wakes(), node.delivery_wakes());
+        let shown = after_add(&node, 1, &row, &intent(), &mut payload).await;
+        assert_eq!(shown, Ok(()));
+        assert_eq!(status(&node), text("approved"));
+        assert_eq!(
+            query(
+                &node,
+                "SELECT hidden FROM groups WHERE group_id = ?",
+                &[text(&group)]
+            ),
+            [[SqlValue::Integer(0)]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT event_id, agent_seq IS NOT NULL, notified FROM events \
+                 WHERE event_id LIKE 'e-%' ORDER BY event_id",
+                &[]
+            ),
+            [
+                [text("e-agent"), SqlValue::Integer(1), SqlValue::Integer(0)],
+                [text("e-human"), SqlValue::Integer(0), SqlValue::Integer(1)],
+            ]
+        );
+        assert!(node.event_wakes() > events, "the events worker woken");
+        assert_eq!(node.delivery_wakes(), delivery + 1, "delivery woken once");
+    }
+
+    /// A restricted tier's group is shown to the tier's agent, never the
+    /// main one: its events take the tier's numbers. One recorded without
+    /// an id is told by Python's `str()` of it.
+    #[test]
+    fn a_tier_group_is_shown_to_the_tier_agent() {
+        let (_dir, node, group) = node();
         execute(
             &node,
-            "DELETE FROM members WHERE group_id = ?",
+            "UPDATE groups SET hidden = 1, tier = 1 WHERE group_id = ?",
             &[text(&group)],
         );
+        execute(
+            &node,
+            "INSERT INTO events (group_id, type, data, at, notified) \
+             VALUES (?, 'member_joined', '{}', 0, 1)",
+            &[text(&group)],
+        );
+        let shown = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| owner::reveal(tx, &group))
+            .unwrap();
+        let ids: Vec<&str> = shown.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, ["None"]);
+        assert_eq!(
+            query(
+                &node,
+                "SELECT agent_seq IS NULL, restricted_seq IS NOT NULL FROM events \
+                 WHERE event_id IS NULL",
+                &[]
+            ),
+            [[SqlValue::Integer(1), SqlValue::Integer(1)]]
+        );
+    }
+
+    /// A rule's knock waits, at both hooks, until the rules are reachable on
+    /// the node: no Add built, nothing removed or sent.
+    #[tokio::test]
+    async fn a_rules_knock_waits() {
+        let (_dir, node, group) = node();
+        let row = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::groups::get(tx, &group))
+            .unwrap()
+            .unwrap();
+        let mut payload = crate::pyjson::loads(
+            br#"{"intent": {"type": "knock_add", "request_id": "kn-1"}}"#,
+            64,
+        )
+        .unwrap();
         seed(&node, "approving", &group, Some("od"));
-        // A rule's knock waits: no Add built, nothing removed or sent.
         let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
         assert_eq!(
             build_add(&node, &gid, &intent()),
@@ -2091,21 +2232,18 @@ mod tests {
         matches!(e, StorageError::NotPorted(_))
     }
 
-    /// What isn't wired on the node fails closed over its host: an
-    /// approval's group can't be created or refreshed, and a rule's
-    /// approval isn't carried out, each answering that it isn't ported,
-    /// never a decision. The node arms no failpoints.
+    /// What isn't wired on the node fails closed over its host: a rule's
+    /// approval isn't carried out, answering that it isn't ported, never a
+    /// decision. The node arms no failpoints.
     #[tokio::test]
     async fn the_unwired_parts_of_the_knock_host_fail_closed() {
         let (_dir, node, _group) = node();
         let host = NodeKnockHost::new(&node).unwrap();
         assert!(host.failpoint("anything").is_ok());
-        assert!(host.create_group("alice", "Plans").is_err());
         let databases = node.databases().unwrap();
         databases
             .store()
             .transaction(|tx| {
-                assert!(not_ported_error(&host.refresh(tx, "g").unwrap_err()));
                 assert!(not_ported_error(
                     &host.rule_approved(tx, "kn-1", "g").unwrap_err()
                 ));
@@ -2234,8 +2372,8 @@ mod tests {
                 .len(),
             16
         );
-        assert_eq!(host.default_adapter(), "");
-        assert_eq!(host.display_name(), "");
+        assert_eq!(host.default_adapter(), node.default_adapter);
+        assert_eq!(host.display_name(), node.display_name);
         host.wake();
         host.wake_outbox();
         host.wake_invites();
