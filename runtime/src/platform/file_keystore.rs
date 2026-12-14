@@ -207,7 +207,7 @@ fn read_private(file: &mut File, owner: u32) -> Result<Zeroizing<Vec<u8>>, KeySt
     let len = usize::try_from(meta.len()).map_err(|_| backend("a key file is too large"))?;
     let mut secret = Zeroizing::new(vec![0; len]);
     file.read_exact(&mut secret).map_err(io)?;
-    if file.read(&mut [0; 1]).map_err(io)? != 0 {
+    if file.read(&mut *Zeroizing::new([0u8; 1])).map_err(io)? != 0 {
         return Err(backend("a key file changed while it was read"));
     }
     Ok(secret)
