@@ -61,16 +61,31 @@ def _int_bytes(n: int, length: int | None = None) -> bytes:
 # -- keys from the seed ----------------------------------------------------------
 
 
+def _small_primes(below: int) -> list[int]:
+    sieve = bytearray([1]) * below
+    sieve[0:2] = b"\x00\x00"
+    for i in range(2, int(below**0.5) + 1):
+        if sieve[i]:
+            sieve[i * i :: i] = bytes(len(range(i * i, below, i)))
+    return [i for i in range(below) if sieve[i]]
+
+
+# Trial division drops most candidates before a modular exponentiation,
+# which is what the search spends its time on.
+SMALL_PRIMES = _small_primes(2000)
+
+
 def _probable_prime(rng: random.Random, n: int) -> bool:
     if n < 2:
         return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+    for p in SMALL_PRIMES:
         if n % p == 0:
             return n == p
     d, s = n - 1, 0
     while d % 2 == 0:
         d, s = d // 2, s + 1
-    for _ in range(40):
+    # Keys for test vectors only: 12 rounds are plenty for random candidates.
+    for _ in range(12):
         a = rng.randrange(2, n - 2)
         x = pow(a, d, n)
         if x in (1, n - 1):
