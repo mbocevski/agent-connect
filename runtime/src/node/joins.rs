@@ -66,7 +66,10 @@ pub(super) fn room<T: Transport + 'static, M: Timer + 'static>(
         .databases()
         .ok_or_else(|| GroupError::Failed("stopped".into()))?;
     let (members, leaving, policy) = {
-        let client = super::lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let group = client
             .load_group(&gid)
             .map_err(core)?
@@ -174,7 +177,10 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> JoinAddHost<'b, 'a, T, 
             .node
             .databases()
             .ok_or(CoreError::Internal("stopped"))?;
-        let client = super::lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&client)
     }
 }
@@ -635,7 +641,10 @@ mod tests {
         };
         let max = {
             let databases = w.node.databases().unwrap();
-            let client = crate::node::lock(databases.client());
+            let client = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let gid = b64_decode(&group, "group_id").unwrap();
             let g = client.load_group(&gid).unwrap().unwrap();
             assert_eq!(g.members().unwrap().len(), 1, "the fixture's group of one");
