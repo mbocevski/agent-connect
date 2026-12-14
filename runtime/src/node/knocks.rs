@@ -340,6 +340,9 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             .ok_or(CoreError::Malformed("the knock's group"))?;
         Ok(Built::from(group.add_knocker(&client, &verified)?))
     }
+    fn instance_id_hex(&self) -> String {
+        format!("{:016x}", self.node.instance().instance_id())
+    }
     fn mailbox(&self) -> String {
         self.node.mailbox()
     }
@@ -349,9 +352,12 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
         let link = Arc::clone(self.node.link());
-        Box::pin(
-            async move { relay_answer(link.request(&Value::from(&frame), msg_id, || {}).await) },
-        )
+        Box::pin(async move {
+            relay_answer(
+                link.request(&Value::from(&frame), msg_id, || {}).await,
+                msg_id,
+            )
+        })
     }
     /// Showing a group to the agent (`release_agent_events`) isn't ported:
     /// the row waits for it.
@@ -380,7 +386,22 @@ fn rule_knock<H: KnockOwnerHost + ?Sized>(
 /// refused (its code and the group's epoch, for the hook to decide), the
 /// link down (the row waits for it), or another request on the id still
 /// waiting (not now).
-fn relay_answer(answer: Result<Value, RelayError>) -> Result<Result<(), Refusal>, Stop> {
+///
+/// A websocket request keeps no REST `ts` and is signed by no REST call, so
+/// neither `TsNotKept` nor `NotSigned` comes out of it: seeing either here
+/// is a bug. A debug build panics, so the regression fails its tests; a
+/// release build fails the row alone, said loudly with the Add's message
+/// id, rather than retrying it for ever. If this request ever goes over
+/// REST, a failure of the store for now would be transient: map it again
+/// then.
+#[allow(
+    clippy::manual_assert,
+    reason = "a debug build panics on a bug only, as the store's lock-order check does"
+)]
+fn relay_answer(
+    answer: Result<Value, RelayError>,
+    msg_id: &str,
+) -> Result<Result<(), Refusal>, Stop> {
     match answer {
         Ok(_) => Ok(Ok(())),
         Err(RelayError::Refused {
@@ -392,7 +413,20 @@ fn relay_answer(answer: Result<Value, RelayError>) -> Result<Result<(), Refusal>
             current_epoch,
         })),
         Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
+        // Another request on the id still waiting: not now.
         Err(RelayError::Pending(_)) => Err(Stop::Transient),
+        Err(e @ (RelayError::TsNotKept(_) | RelayError::NotSigned(_))) => {
+            let code = if matches!(e, RelayError::TsNotKept(_)) {
+                "TsNotKept"
+            } else {
+                "NotSigned"
+            };
+            if cfg!(debug_assertions) {
+                panic!("a knock's Add met a REST request's failure: {code}");
+            }
+            tracing::error!(msg_id, code, "knock_add_rest_failure");
+            Err(Stop::Error(code.into()))
+        }
     }
 }
 
@@ -945,6 +979,10 @@ mod tests {
         let host = NodeKnockHost::new(&node).unwrap();
         assert_eq!(KnockOwnerHost::me(&host), node.me());
         assert_eq!(host.mailbox(), node.mailbox());
+        assert_eq!(
+            host.instance_id_hex(),
+            node.instance().cert().instance_id_hex()
+        );
         let (a, b) = (host.new_msg_id(), host.new_msg_id());
         assert_ne!(a, b);
         assert_eq!(
@@ -1198,32 +1236,49 @@ mod tests {
 
     /// The relay's answer, as the Add's hook reads it: taken; refused,
     /// with its code and the group's epoch now; the link down, so the row
-    /// waits for it; another request on the id still waiting, so not now.
+    /// waits for it; another request on the id still waiting, so not now;
+    /// a REST request's failure, which a websocket request can't meet, is a
+    /// bug.
     #[test]
     fn the_relays_answer_to_an_add_is_read_as_the_hook_needs() {
         assert_eq!(
-            relay_answer(Ok(serde_json::json!({"t": "accepted"}))),
+            relay_answer(Ok(serde_json::json!({"t": "accepted"})), "m-1"),
             Ok(Ok(()))
         );
         assert_eq!(
-            relay_answer(Err(RelayError::Refused {
-                code: "epoch_conflict".into(),
-                detail: "x".into(),
-                current_epoch: Some(4),
-                retry_after: None,
-            })),
+            relay_answer(
+                Err(RelayError::Refused {
+                    code: "epoch_conflict".into(),
+                    detail: "x".into(),
+                    current_epoch: Some(4),
+                    retry_after: None,
+                }),
+                "m-1",
+            ),
             Ok(Err(Refusal {
                 code: "epoch_conflict".into(),
                 current_epoch: Some(4),
             }))
         );
         assert_eq!(
-            relay_answer(Err(RelayError::NotConnected("down".into()))),
+            relay_answer(Err(RelayError::NotConnected("down".into())), "m-1"),
             Err(Stop::NotConnected)
         );
         assert_eq!(
-            relay_answer(Err(RelayError::Pending("m-1".into()))),
+            relay_answer(Err(RelayError::Pending("m-1".into())), "m-1"),
             Err(Stop::Transient)
         );
+        // A REST request's failure is a bug here: a panic in a debug build,
+        // a row failed alone (never retried) in a release build.
+        for (failure, code) in [
+            (RelayError::TsNotKept("store".into()), "TsNotKept"),
+            (RelayError::NotSigned("key".into()), "NotSigned"),
+        ] {
+            let bug = std::panic::catch_unwind(|| relay_answer(Err(failure), "m-1"));
+            #[cfg(debug_assertions)]
+            assert!(bug.is_err(), "a debug build panics on {code}");
+            #[cfg(not(debug_assertions))]
+            assert_eq!(bug.unwrap(), Err(Stop::Error(code.into())));
+        }
     }
 }
