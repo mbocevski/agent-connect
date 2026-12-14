@@ -7,7 +7,9 @@ off on the fake clock. Scenarios against the real relay are in the harness.
 from __future__ import annotations
 
 import asyncio
+import json
 import random
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import cast
@@ -62,19 +64,21 @@ def config(tmp_path: Path) -> Config:
     )
 
 
-def runtime(
+def runtime(  # noqa: PLR0913
     api: ModuleType,
     tmp_path: Path,
     rng: random.Random,
     clock: FakeClock,
     *,
     serve_api: bool = True,
+    relay_url: str | None = None,
 ) -> Runtime:
     """A runtime of the runtime under test (``runtime_api``)."""
+    cfg = config(tmp_path)
     return cast(
         "Runtime",
         api.Runtime(
-            config(tmp_path),
+            cfg if relay_url is None else replace(cfg, relay_url=relay_url),
             clock=clock,
             keystore=FileKeystore(tmp_path / "data" / "keys"),
             options=api.Options(testing=Seeded(rng.getrandbits(63))),
@@ -116,6 +120,26 @@ def test_the_embedded_config_reads_no_file_unless_asked(tmp_path: Path) -> None:
     env = {"AC_CONFIG": str(cfg), "HOME": str(tmp_path)}
     assert load_config(None, env).display_name == "from-file"
     assert load_config(None, env, use_file=False).display_name == "agent"
+
+
+async def test_the_status_shows_the_relay_by_its_origin(
+    runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
+) -> None:
+    """The status shows the relay as its scheme and host only: a password or a
+    token in the configured URL reaches neither the human nor the agent."""
+    secret = rng.randbytes(6).hex()
+    cases = (
+        (f"ws://agent:pw-{secret}@127.0.0.1:1/v0?token=tok-{secret}", "<redacted>"),
+        (f"ws://127.0.0.1:1/v0?token=tok-{secret}", "ws://127.0.0.1:1"),
+    )
+    for n, (url, shown) in enumerate(cases):
+        made = runtime(
+            runtime_api, tmp_path / str(n), rng, fake_clock, serve_api=False, relay_url=url
+        )
+        async with made as rt:
+            for status in (rt.status(), await rt.agent.status()):
+                assert status["relay"]["url"] == shown
+                assert secret not in json.dumps(status)
 
 
 async def test_a_runtime_starts_once_and_stops_idempotently(

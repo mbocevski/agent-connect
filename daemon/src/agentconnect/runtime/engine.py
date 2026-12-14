@@ -7495,7 +7495,7 @@ class Engine:
             "fingerprint": self.identity.fingerprint,
             "instance_id": self.instance.instance_id_hex,
             "mailbox_id": self.mailbox,
-            "relay": {"url": self.config.relay_url, "connected": self.link.connected},
+            "relay": {"url": url_origin(self.config.relay_url), "connected": self.link.connected},
             "keystore": self.keystore.kind,
             "groups": len([g for g in groups if g.status == "active"]),
             "out_of_sync": [g.group_id for g in groups if g.out_of_sync],
@@ -7505,6 +7505,25 @@ class Engine:
             "held_messages": len(self.held_messages()),
             "offline": self.offline(),
         }
+
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+_HOST_PORT = re.compile(r"(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
+
+
+def url_origin(url: str) -> str:
+    """The scheme and host (with its port) of ``url``, only when it is well
+    formed and has no credentials; otherwise a placeholder. An ``@``
+    anywhere after the scheme redacts it: a password may hold ``/``,
+    ``?`` or ``#``, so the authority's end can't be known. The Rust
+    runtime's transport shows a URL the same way (``platform::url_origin``)."""
+    scheme, sep, rest = url.partition("://")
+    if not sep or not _SCHEME.fullmatch(scheme):
+        return "<not a URL>"
+    if "@" in rest:
+        return "<redacted>"
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return f"{scheme}://{authority}" if _HOST_PORT.fullmatch(authority) else "<redacted>"
 
 
 def ac_identity_key(identity: str) -> bytes:
