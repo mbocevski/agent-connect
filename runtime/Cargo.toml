@@ -19,6 +19,7 @@ hyper = { workspace = true, features = ["client"], optional = true }
 hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+nix = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs", "process"], optional = true }
 rustls = { workspace = true, optional = true }
@@ -49,6 +50,7 @@ native = [
     "dep:hyper-rustls",
     "dep:hyper-util",
     "dep:libc",
+    "dep:nix",
     "dep:rustix",
     "dep:rustls",
     "dep:tokio-rustls",
