@@ -162,8 +162,8 @@ impl Adapter for Arc<FakeAdapter> {
         _: &str,
         _: &str,
         _: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
-        Ok(Vec::new())
+    ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+        Ok(crate::delivery::Withdrawal::none())
     }
 
     fn idle(&self) -> BoxFuture<()> {
@@ -661,8 +661,8 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
             _: &str,
             _: &str,
             _: Option<&std::collections::BTreeSet<String>>,
-        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
-            Ok(Vec::new())
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
         }
 
         fn idle(&self) -> BoxFuture<()> {
@@ -989,8 +989,8 @@ fn an_adapters_capabilities_default_to_the_pythons() {
             _: &str,
             _: &str,
             _: Option<&std::collections::BTreeSet<String>>,
-        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
-            Ok(Vec::new())
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
         }
 
         fn idle(&self) -> BoxFuture<()> {
@@ -1014,8 +1014,8 @@ fn an_adapters_capabilities_default_to_the_pythons() {
             _: &str,
             _: &str,
             _: Option<&std::collections::BTreeSet<String>>,
-        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
-            Ok(Vec::new())
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
         }
 
         fn idle(&self) -> BoxFuture<()> {

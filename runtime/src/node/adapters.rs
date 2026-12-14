@@ -238,7 +238,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// What every registered adapter kept of `identity`'s messages in
     /// `group` (only from its `instances`, when given), each one given back
     /// ([`Adapter::withdraw`], `Engine.drop_pending_from`), in the order
-    /// they were registered. Before the adapters start there are none.
+    /// they were registered; each adapter forgets them once the transaction
+    /// under way commits. Before the adapters start there are none.
     ///
     /// # Errors
     ///
@@ -253,9 +254,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(running) = self.adapters.running.get() else {
             return Ok(Vec::new());
         };
-        let mut withdrawn = Vec::new();
+        // Every adapter is asked before any forgets: a refusal leaves all
+        // of them as they were.
+        let mut asked = Vec::new();
         for handlers in &running.handlers {
-            withdrawn.extend(handlers.withdraw(group, identity, instances)?);
+            asked.push(handlers.withdraw(group, identity, instances)?);
+        }
+        let mut withdrawn = Vec::new();
+        for withdrawal in asked {
+            withdrawn.extend(withdrawal.gone);
+            if let Some(forget) = withdrawal.forget {
+                crate::after_commit::after_commit(forget);
+            }
         }
         Ok(withdrawn)
     }

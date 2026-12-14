@@ -98,10 +98,10 @@ impl Adapter for Recorder {
         _: &str,
         _: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<
-        Vec<agentconnect_runtime::delivery::Withdrawn>,
+        agentconnect_runtime::delivery::Withdrawal,
         agentconnect_runtime::delivery::WithdrawRefused,
     > {
-        Ok(Vec::new())
+        Ok(agentconnect_runtime::delivery::Withdrawal::none())
     }
 
     fn idle(&self) -> Handing<()> {

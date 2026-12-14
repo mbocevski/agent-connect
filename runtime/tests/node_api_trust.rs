@@ -21,7 +21,7 @@ use agentconnect_core::rng::Rng;
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
 use agentconnect_runtime::delivery::{
-    Adapter, BoxFuture, Handover, Outcome, Settings, View, WithdrawRefused, Withdrawn,
+    Adapter, BoxFuture, Handover, Outcome, Settings, View, WithdrawRefused, Withdrawal, Withdrawn,
 };
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::errors::ApiError;
@@ -666,16 +666,47 @@ fn pending(
     )
 }
 
+type Kept = Arc<std::sync::Mutex<Vec<(String, String, String, String)>>>;
+
 /// An adapter that keeps what it took (a queue a tool call takes from), or
 /// one that can't withdraw.
 struct Keeper {
-    kept: std::sync::Mutex<Vec<(String, String, String, String)>>,
+    name: &'static str,
+    kept: Kept,
     refuses: bool,
+}
+
+impl Keeper {
+    fn new(name: &'static str, refuses: bool) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            kept: Kept::default(),
+            refuses,
+        })
+    }
+
+    fn keep(&self, group: &str, sender: &str, instance: &str, msg_id: &str) {
+        self.kept.lock().unwrap().push((
+            group.into(),
+            sender.into(),
+            instance.into(),
+            msg_id.into(),
+        ));
+    }
+
+    fn kept(&self) -> Vec<String> {
+        self.kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|k| k.3.clone())
+            .collect()
+    }
 }
 
 impl Adapter for Keeper {
     fn name(&self) -> &str {
-        if self.refuses { "refuser" } else { "keeper" }
+        self.name
     }
     fn deliver(&self, _: &View, _: &Json) -> Handover {
         Handover {
@@ -697,23 +728,33 @@ impl Adapter for Keeper {
         group: &str,
         identity: &str,
         instances: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Vec<Withdrawn>, WithdrawRefused> {
+    ) -> Result<Withdrawal, WithdrawRefused> {
         if self.refuses {
             return Err(WithdrawRefused("can't withdraw here"));
         }
-        let mut kept = self.kept.lock().unwrap();
-        let (gone, stay): (Vec<_>, Vec<_>) = kept.drain(..).partition(|(g, s, i, _)| {
+        let from = |g: &str, s: &str, i: &str| {
             g == group && s == identity && instances.is_none_or(|only| only.contains(i))
-        });
-        *kept = stay;
-        Ok(gone
-            .into_iter()
+        };
+        let gone: Vec<Withdrawn> = self
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(g, s, i, _)| from(g, s, i))
             .map(|(_, _, _, msg_id)| Withdrawn {
-                msg_id,
+                msg_id: msg_id.clone(),
                 kind: "text".into(),
                 size: 2,
             })
-            .collect())
+            .collect();
+        let ids: Vec<String> = gone.iter().map(|w| w.msg_id.clone()).collect();
+        let kept = Arc::clone(&self.kept);
+        Ok(Withdrawal {
+            gone,
+            forget: Some(Box::new(move || {
+                kept.lock().unwrap().retain(|k| !ids.contains(&k.3));
+            })),
+        })
     }
 }
 
@@ -787,27 +828,10 @@ fn ending_audit(node: &Native) -> Vec<(String, String, i64)> {
 /// `connection_ending`.
 #[tokio::test]
 async fn a_revoke_leaves_nothing_of_the_sender_for_any_adapter() {
-    let keeper = Arc::new(Keeper {
-        kept: std::sync::Mutex::new(vec![
-            (
-                String::new(),
-                PEER.into(),
-                BROUGHT.into(),
-                "k-brought".into(),
-            ),
-            (
-                String::new(),
-                OTHER.into(),
-                BROUGHT.into(),
-                "k-other".into(),
-            ),
-        ]),
-        refuses: false,
-    });
+    let keeper = Keeper::new("keeper", false);
     let (_dir, node, token, group) = revoking(vec![Arc::clone(&keeper) as Arc<dyn Adapter>]).await;
-    for k in keeper.kept.lock().unwrap().iter_mut() {
-        k.0.clone_from(&group);
-    }
+    keeper.keep(&group, PEER, BROUGHT, "k-brought");
+    keeper.keep(&group, OTHER, BROUGHT, "k-other");
     let (presented, access, peer) = human!(node, token);
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
@@ -822,14 +846,11 @@ async fn a_revoke_leaves_nothing_of_the_sender_for_any_adapter() {
             ("m-own".into(), "pending".into()),
         ]
     );
-    let kept: Vec<String> = keeper
-        .kept
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|k| k.3.clone())
-        .collect();
-    assert_eq!(kept, ["k-other"], "the adapter gave the sender's back");
+    assert_eq!(
+        keeper.kept(),
+        ["k-other"],
+        "forgotten once the revoke committed"
+    );
     // The inbox row's size is its inner message's JSON in characters, as
     // the Python's `json.dumps` writes it: non-ASCII escaped.
     // `{"kind": "text", "body": {"text": "h` + the 6 characters of `é` escaped + `"}}`.
@@ -850,14 +871,18 @@ async fn a_revoke_leaves_nothing_of_the_sender_for_any_adapter() {
 
 /// An adapter that can't withdraw in the revoke's step rolls the whole
 /// revoke back: the connection, its rule and the inbox stay as they were,
-/// and the route answers 500.
+/// the route answers 500, and an adapter asked before it still holds what
+/// it kept of that sender's.
 #[tokio::test]
 async fn an_adapter_that_cant_withdraw_rolls_the_revoke_back() {
-    let refuser = Arc::new(Keeper {
-        kept: std::sync::Mutex::new(Vec::new()),
-        refuses: true,
-    });
-    let (_dir, node, token, group) = revoking(vec![refuser as Arc<dyn Adapter>]).await;
+    let keeper = Keeper::new("keeper", false);
+    let refuser = Keeper::new("refuser", true);
+    let (_dir, node, token, group) = revoking(vec![
+        Arc::clone(&keeper) as Arc<dyn Adapter>,
+        refuser as Arc<dyn Adapter>,
+    ])
+    .await;
+    keeper.keep(&group, PEER, BROUGHT, "k-brought");
     let (presented, access, peer) = human!(node, token);
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
@@ -871,6 +896,11 @@ async fn an_adapter_that_cant_withdraw_rolls_the_revoke_back() {
     assert_eq!(
         inbox_states(&node)[0],
         ("m-brought".into(), "pending".into())
+    );
+    assert_eq!(
+        keeper.kept(),
+        ["k-brought"],
+        "the first adapter forgot nothing"
     );
     node.stop().await;
 }

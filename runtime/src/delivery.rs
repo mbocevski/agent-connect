@@ -146,32 +146,62 @@ pub trait Adapter: Send + Sync + 'static {
         Capabilities::default()
     }
 
-    /// Forget what `identity` (only its `instances`, when given) sent in
-    /// `group` that the agent may still get, and give each one back for the
-    /// audit log (`Withdraws.withdraw`). The node calls it inside the
-    /// transaction that ends the sender's connection, after that sender's
-    /// pending deliveries are dropped, so nothing it kept reaches the agent
-    /// after the connection ends. It has no default: an adapter that keeps
-    /// a message after acknowledging it (a queue a tool call takes from, a
-    /// feed consumers resume from, context for a later message) can't forget
-    /// to give it back, and one that keeps nothing says so. That transaction
-    /// can still roll back after it forgot (a later adapter refuses, an audit
-    /// write fails) while the connection stays live, so an adapter that
-    /// forgets in memory either registers the restore with
-    /// [`crate::after_commit::on_rollback`], or keeps the messages back from
-    /// its agent now and forgets them in [`crate::after_commit::after_commit`]:
-    /// a rolled-back step leaves it holding what it held.
+    /// What it would give back of what `identity` (only its `instances`,
+    /// when given) sent in `group` that the agent may still get, each one
+    /// for the audit log, and how to forget them (`Withdraws.withdraw`). The
+    /// node asks inside the transaction that ends the sender's connection,
+    /// after that sender's pending deliveries are dropped, so nothing it kept
+    /// reaches the agent after the connection ends. It forgets nothing here:
+    /// the node asks every adapter first, so one that refuses leaves all of
+    /// them as they were, and runs each [`Withdrawal::forget`] once the step
+    /// commits, never if it rolls back. An adapter whose agent could take one
+    /// of them before that holds them back here, and registers their release
+    /// with [`crate::after_commit::on_rollback`], so a rolled-back step leaves
+    /// it holding what it held. It has no default: an adapter that keeps a
+    /// message after acknowledging it (a queue a tool call takes from, a feed
+    /// consumers resume from, context for a later message) can't forget to
+    /// give it back, and one that keeps nothing says so.
     ///
     /// # Errors
     ///
     /// [`WithdrawRefused`]: it can't withdraw there; the step that ends the
-    /// connection rolls back, and nothing is dropped.
+    /// connection rolls back, and nothing is dropped or forgotten.
     fn withdraw(
         &self,
         group: &str,
         identity: &str,
         instances: Option<&BTreeSet<String>>,
-    ) -> Result<Vec<Withdrawn>, WithdrawRefused>;
+    ) -> Result<Withdrawal, WithdrawRefused>;
+}
+
+/// What an adapter gives back of a sender's messages when its connection
+/// ends ([`Adapter::withdraw`]).
+pub struct Withdrawal {
+    /// Each message, for the audit log.
+    pub gone: Vec<Withdrawn>,
+    /// Forgets them: run once the step that ends the connection commits,
+    /// never if it rolls back. `None`: nothing to forget.
+    pub forget: Option<crate::after_commit::Action>,
+}
+
+impl Withdrawal {
+    /// Nothing kept, nothing to forget.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            gone: Vec::new(),
+            forget: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for Withdrawal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Withdrawal")
+            .field("gone", &self.gone)
+            .field("forget", &self.forget.is_some())
+            .finish()
+    }
 }
 
 /// A message an adapter gave back when its sender's connection ended: what
@@ -483,7 +513,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         group: &str,
         identity: &str,
         instances: Option<&BTreeSet<String>>,
-    ) -> Result<Vec<Withdrawn>, WithdrawRefused> {
+    ) -> Result<Withdrawal, WithdrawRefused> {
         self.adapter.withdraw(group, identity, instances)
     }
 

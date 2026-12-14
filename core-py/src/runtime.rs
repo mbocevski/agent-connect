@@ -39,7 +39,7 @@ use agentconnect_core::rng::Rng;
 use agentconnect_runtime::delivery::memory::{Inbox, MemoryHost, parts};
 use agentconnect_runtime::delivery::{
     Adapter, BoxFuture, Deliveries, Gate, Handlers, Handover, Outcome, Settings, View,
-    WithdrawRefused, Withdrawn,
+    WithdrawRefused, Withdrawal,
 };
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::platform::{TokioSpawn, TokioTimer};
@@ -406,7 +406,7 @@ impl Adapter for PyAdapter {
         _: &str,
         _: &str,
         _: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Vec<Withdrawn>, WithdrawRefused> {
+    ) -> Result<Withdrawal, WithdrawRefused> {
         debug_assert!(false, "a Python adapter is never on a node");
         Err(WithdrawRefused(
             "a Python adapter withdraws through end_connection on the loop thread",

@@ -250,8 +250,8 @@ mod tests {
             _: &str,
             _: &str,
             _: Option<&std::collections::BTreeSet<String>>,
-        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
-            Ok(Vec::new())
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
         }
 
         fn idle(&self) -> crate::delivery::BoxFuture<()> {
@@ -585,8 +585,8 @@ mod tests {
             _: &str,
             _: &str,
             _: Option<&std::collections::BTreeSet<String>>,
-        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
-            Ok(Vec::new())
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
         }
 
         fn idle(&self) -> crate::delivery::BoxFuture<()> {
