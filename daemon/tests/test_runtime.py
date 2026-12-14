@@ -16,6 +16,7 @@ from typing import cast
 
 import pytest
 
+import agentconnect_core as ac
 from agentconnect.adapter import RecordingAdapter
 from agentconnect.apiclient import ApiClient
 from agentconnect.clock import FakeClock
@@ -52,6 +53,44 @@ async def test_agent_sends_are_the_agents(
             await rt.agent.send(gid)
         assert (await rt.agent.events(group_id=gid))["events"] == []  # nothing committed yet
         assert (await rt.agent.safety(gid))["group_id"] == gid
+
+
+async def test_a_create_whose_records_fail_leaves_no_core_group(
+    runtime_api: ModuleType,
+    tmp_path: Path,
+    rng: random.Random,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group the core created whose daemon records then fail is deleted
+    from the core too: no MLS group, epoch secrets and all, is left that no
+    record reaches."""
+    async with runtime(runtime_api, tmp_path, rng, fake_clock, serve_api=False) as rt:
+        engine = rt._engine
+        real = engine.client
+        made: list[bytes] = []
+
+        class Client:
+            def __getattr__(self, name: str) -> object:
+                return getattr(real, name)
+
+            def create_group(self, name: str, purpose: str, policy: bytes | None = None) -> bytes:
+                gid = real.create_group(name, purpose, policy)
+                made.append(gid)
+                return gid
+
+        monkeypatch.setattr(engine, "client", Client())
+
+        def fails(*_args: object) -> None:
+            raise RuntimeError("injected")
+
+        monkeypatch.setattr(engine.store, "set_display_name", fails)
+        with pytest.raises(RuntimeError, match="injected"):
+            engine.create_group("g", "")
+        [gid] = made
+        with pytest.raises((ac.AgentConnectError, ac.CoreError)):
+            real.policy(gid)
+        assert engine.store.groups() == []
 
 
 def config(tmp_path: Path) -> Config:

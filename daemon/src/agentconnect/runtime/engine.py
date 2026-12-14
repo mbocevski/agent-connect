@@ -6545,33 +6545,47 @@ class Engine:
             raise DaemonError("bad_request", str(e)) from None
         group_id = gid_b64(gid)
         now = self.now()
-        self.store.add_group(
-            GroupRow(
-                group_id,
-                name,
-                purpose,
-                {},
-                self.config.default_adapter,
-                "active",
-                False,
-                None,
-                0,
-                now,
-                now,
-                0,
-            )
-        )
-        self._refresh(group_id)
-        self.store.set_display_name(group_id, self.me, self.config.display_name)
-        msg_id = new_msg_id()
-        self._enqueue(
-            "frame",
-            None,
-            {
-                "frame": {"t": "group.create", "group_id": group_id, "epoch": 0, "msg_id": msg_id},
-                "msg_id": msg_id,
-            },
-        )
+        try:
+            # The daemon's records of the group in one transaction, after the
+            # core's: if they fail, the core's group goes too, so no group is
+            # left whose epoch secrets nothing can reach.
+            with self.store.tx():
+                self.store.add_group(
+                    GroupRow(
+                        group_id,
+                        name,
+                        purpose,
+                        {},
+                        self.config.default_adapter,
+                        "active",
+                        False,
+                        None,
+                        0,
+                        now,
+                        now,
+                        0,
+                    )
+                )
+                self._refresh(group_id)
+                self.store.set_display_name(group_id, self.me, self.config.display_name)
+                msg_id = new_msg_id()
+                self._enqueue(
+                    "frame",
+                    None,
+                    {
+                        "frame": {
+                            "t": "group.create",
+                            "group_id": group_id,
+                            "epoch": 0,
+                            "msg_id": msg_id,
+                        },
+                        "msg_id": msg_id,
+                    },
+                )
+        except Exception:
+            with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
+                self.client.delete_group(gid)
+            raise
         LOG.info("group_created", group=log.hid(group_id))
         self.freshness.wake()  # its policy may set freshness (SPEC 9.5)
         return group_id
