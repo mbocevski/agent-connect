@@ -333,21 +333,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         identity: &str,
         instance: &str,
     ) -> Result<Option<Decision>, StorageError> {
-        let group_id = self.group_id_();
-        let Some(row) = trust::autos(tx, group_id)?.remove(identity) else {
-            return Ok(None);
-        };
-        if row.ending.is_none() {
-            return Ok(None);
-        }
-        let held = auto_instances(&row)?;
-        if held.as_ref().is_some_and(|held| !held.contains(instance)) {
-            return Ok(None);
-        }
-        let present = Self::member(tx, group_id, identity)?.is_some_and(|m| {
-            held.is_none() || m.instances.iter().any(|i| instance_id(i) == instance)
-        });
-        Ok((row.ended_at.is_none() || !present).then(|| Decision::drop("connection_ending")))
+        Ok(ending(tx, self.group_id_(), identity, instance)?
+            .then(|| Decision::drop("connection_ending")))
     }
 
     /// Whether an Agent Card differs from the one kept (`_card_changed`),
@@ -378,6 +365,42 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         autos.retain(|_, c| c.ended_at.is_none());
         Ok(autos)
     }
+}
+
+/// Whether a message from `identity`'s `instance` in the group comes
+/// over a connection that is ending (`_ending`; ADR-007 Decision 8):
+/// revoked, its rule disabled with its connections, or its lifetime over.
+/// Delivery stopped in the transaction that began ending it, and a message
+/// that arrives after the removal landed is held too, unless the human
+/// abandoned the removal or added the instance back. The hold is on the
+/// instances the connection brought in, when known: the identity's others,
+/// which the human approved, are heard. The one reading for a received
+/// message and the deliveries.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn ending(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    instance: &str,
+) -> Result<bool, StorageError> {
+    let Some(row) = trust::autos(tx, group_id)?.remove(identity) else {
+        return Ok(false);
+    };
+    if row.ending.is_none() {
+        return Ok(false);
+    }
+    let held = auto_instances(&row)?;
+    if held.as_ref().is_some_and(|held| !held.contains(instance)) {
+        return Ok(false);
+    }
+    let present = members::of(tx, group_id)?
+        .into_iter()
+        .find(|m| m.identity == identity)
+        .is_some_and(|m| held.is_none() || m.instances.iter().any(|i| instance_id(i) == instance));
+    Ok(row.ended_at.is_none() || !present)
 }
 
 /// A member's trust in the group and the anchor of the rule that connected
