@@ -155,6 +155,7 @@ impl Host {
             a if a[0] == "not_connected" => {
                 Err(RelayError::NotConnected(a[1].as_str().unwrap().into()))
             }
+            a if a[0] == "ts_not_kept" => Err(RelayError::TsNotKept(a[1].as_str().unwrap().into())),
             a => Err(RelayError::Refused {
                 code: a[0].as_str().unwrap().into(),
                 detail: a[1].as_str().unwrap().into(),
@@ -524,6 +525,9 @@ async fn replay(v: &Value) {
                 case["error"],
                 "{name}"
             ),
+            Err(ListingError::Storage(_)) => {
+                assert_eq!(json!({"storage": true}), case["error"], "{name}");
+            }
             Err(e) => panic!("{name}: {e}"),
         }
         let host = manager.host();
@@ -563,7 +567,11 @@ async fn replay(v: &Value) {
             .map(|e| e[2].clone())
             .collect();
         assert_eq!(json!(queued), json!(ids), "{name}: queued");
-        assert_eq!(json!(manager.kept()), case["kept"], "{name}: keys kept");
+        assert_eq!(
+            json!(manager.kept().unwrap()),
+            case["kept"],
+            "{name}: keys kept"
+        );
         let retries: Map<String, Value> = manager
             .close_retries()
             .into_iter()

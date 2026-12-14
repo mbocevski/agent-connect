@@ -17,12 +17,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use agentconnect_core::Identity;
-use agentconnect_core::encoding::b64;
-use agentconnect_core::knock::{DOOR_GRACE_SECS, Door};
+use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::knock::{DOOR_GRACE_SECS, Door, OpenedKnock};
 use agentconnect_core::listing::{
     E2eParams, ListingCard, ListingContent, ListingToken, SignedListing, Withdrawal,
 };
@@ -306,15 +306,12 @@ impl<H: ListingHost> ListingManager<H> {
     ///
     /// # Errors
     ///
-    /// The store's.
-    ///
-    /// # Panics
-    ///
-    /// When the keys' lock was poisoned.
+    /// The store's, or [`agentconnect_core::Error::Internal`] when the
+    /// keys' lock was poisoned.
     pub fn load_doors(&self) -> Result<()> {
         for secret in self.store().transaction(|tx| doors::secrets(tx))? {
             if let Ok(door) = Door::from_secret_bytes(&secret.secret) {
-                self.doors.lock().unwrap().insert(secret.door_id, door);
+                self.keys()?.insert(secret.door_id, door);
             } else {
                 self.store()
                     .transaction(|tx| doors::drop_secret(tx, &secret.door_id, "closing"))?;
@@ -328,26 +325,81 @@ impl<H: ListingHost> ListingManager<H> {
         &self.host
     }
 
+    /// The door keys, under their lock. A lock a panicking thread poisoned
+    /// is [`agentconnect_core::Error::Internal`], transient, never a panic
+    /// of the caller's and never recovered: the keys could be out of step
+    /// with the store, so what needs them waits for a restart that loads
+    /// them again.
+    fn keys(
+        &self,
+    ) -> std::result::Result<MutexGuard<'_, HashMap<String, Door>>, agentconnect_core::Error> {
+        self.doors
+            .lock()
+            .map_err(|_| agentconnect_core::Error::Internal("door keys' lock poisoned"))
+    }
+
+    /// Poison the keys' lock, as a thread that panicked holding it would.
+    #[cfg(test)]
+    pub(crate) fn poison_keys(&self) {
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = self.doors.lock();
+                panic!("the keys' lock, poisoned for a test");
+            })
+            .join()
+        });
+    }
+
     /// Whether the key of the door `door_id` is kept.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// When the keys' lock was poisoned.
-    #[must_use]
-    pub fn keeps(&self, door_id: &str) -> bool {
-        self.doors.lock().unwrap().contains_key(door_id)
+    /// [`agentconnect_core::Error::Internal`] when the keys' lock was
+    /// poisoned: whether it is kept is unknown, never "not kept".
+    pub fn keeps(&self, door_id: &str) -> std::result::Result<bool, agentconnect_core::Error> {
+        Ok(self.keys()?.contains_key(door_id))
     }
 
     /// The ids of the doors whose keys are kept, sorted.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// When the keys' lock was poisoned.
-    #[must_use]
-    pub fn kept(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.doors.lock().unwrap().keys().cloned().collect();
+    /// [`agentconnect_core::Error::Internal`] when the keys' lock was
+    /// poisoned.
+    pub fn kept(&self) -> std::result::Result<Vec<String>, agentconnect_core::Error> {
+        let mut ids: Vec<String> = self.keys()?.keys().cloned().collect();
         ids.sort();
-        ids
+        Ok(ids)
+    }
+
+    /// Open `sealed`, a knock on the door `door_id` (base64), with that
+    /// door's key at `now` (Unix seconds): the owner's checks 1 to 3
+    /// (SPEC 6.6.3), as the Python's `listings.door(door_id)` and
+    /// `Door.open_knock` do. `None` when no key for that door is kept.
+    ///
+    /// # Errors
+    ///
+    /// Inside the `Some`: [`agentconnect_core::Error::Internal`] when the
+    /// keys' lock was poisoned (transient: the knock waits, unacked),
+    /// [`agentconnect_core::Error::Malformed`] for a `door_id` that isn't a
+    /// door id in base64, else the core's refusal.
+    pub fn open_knock(
+        &self,
+        door_id: &str,
+        sealed: &[u8],
+        now: i64,
+    ) -> Option<Result<OpenedKnock, agentconnect_core::Error>> {
+        let doors = match self.keys() {
+            Ok(doors) => doors,
+            Err(e) => return Some(Err(e)),
+        };
+        let door = doors.get(door_id)?;
+        Some(b64_decode(door_id, "door id").and_then(|id| {
+            let id: [u8; 16] = id
+                .try_into()
+                .map_err(|_| agentconnect_core::Error::Malformed("door id"))?;
+            door.open_knock(&id, sealed, unsigned(now))
+        }))
     }
 
     /// Each door the relay hasn't confirmed closed: when it is tried again,
@@ -482,7 +534,7 @@ impl<H: ListingHost> ListingManager<H> {
     fn pending_door(&self, row: &mut ListingRow) -> Result<Option<DoorRow>> {
         if let Some(pending) = row.pending_door.clone() {
             if let Some(door) = self.door_row(&pending)?
-                && self.keeps(&door.door_id)
+                && self.keeps(&door.door_id)?
             {
                 return Ok(Some(door));
             }
@@ -497,10 +549,11 @@ impl<H: ListingHost> ListingManager<H> {
             row.pending = None;
             row.pending_door = None;
         }
-        Ok(self
-            .doors_of(Some(&row.directory), Some(&row.name))?
+        let doors = self.doors_of(Some(&row.directory), Some(&row.name))?;
+        let keys = self.keys()?;
+        Ok(doors
             .into_iter()
-            .find(|d| PENDING_DOOR.contains(&d.state.as_str()) && self.keeps(&d.door_id)))
+            .find(|d| PENDING_DOOR.contains(&d.state.as_str()) && keys.contains_key(&d.door_id)))
     }
 
     /// A fresh door, recorded (`registering`, with its key) before the
@@ -523,7 +576,7 @@ impl<H: ListingHost> ListingManager<H> {
                 now,
             )
         })?;
-        self.doors.lock().unwrap().insert(door_id.clone(), door);
+        self.keys()?.insert(door_id.clone(), door);
         // The row is what was just written; it isn't read back.
         Ok(DoorRow {
             door_id,
@@ -537,13 +590,13 @@ impl<H: ListingHost> ListingManager<H> {
 
     /// Delete a door's key and row: the relay doesn't hold it, or it is over.
     fn drop_door(&self, door_id: &str) -> Result<()> {
-        self.doors.lock().unwrap().remove(door_id);
+        self.keys()?.remove(door_id);
         self.delete_door(door_id)
     }
 
     /// The key goes at once; the row stays until the relay confirms.
     fn closing(&self, door_id: &str) -> Result<()> {
-        self.doors.lock().unwrap().remove(door_id);
+        self.keys()?.remove(door_id);
         Ok(self
             .store()
             .transaction(|tx| doors::drop_secret(tx, door_id, "closing"))?)
@@ -641,7 +694,7 @@ impl<H: ListingHost> ListingManager<H> {
         let now = self.now();
         let seq = unsigned((row.max_signed_seq + 1).max(now));
         let listed = {
-            let doors = self.doors.lock().unwrap();
+            let doors = self.keys()?;
             doors
                 .get(&door.door_id)
                 .ok_or(ListingError::NoDoorKey)?
@@ -762,6 +815,12 @@ impl<H: ListingHost> ListingManager<H> {
         let door_id = door.door_id.clone();
         let e = match self.register(row, door).await {
             Ok(door) => return Ok(Some(door)),
+            // The request's ts couldn't be stored, so nothing reached the
+            // relay: the store's failure, as the Python's store error out of
+            // `_ts`, never an answer of the relay's.
+            Err(ListingError::Relay(RelayError::TsNotKept(why))) => {
+                return Err(StorageError::Backend(format!("relay ts not kept: {why}")).into());
+            }
             Err(ListingError::Relay(e)) => e,
             Err(other) => return Err(other),
         };

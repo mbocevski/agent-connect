@@ -44,9 +44,11 @@ mod fresh;
 mod groups;
 mod inbound;
 mod introductions;
+mod listing;
 mod route;
 mod safety;
 mod sas;
+mod storage;
 #[cfg(test)]
 mod test_support;
 mod tier;
@@ -161,7 +163,7 @@ pub const REST_TS_KEY: &str = "relay/rest_ts";
 
 /// A runtime on one data directory.
 pub struct Node<T: Transport, M: Timer> {
-    identity: Identity,
+    identity: Arc<Identity>,
     /// The keystore it opened with: invite and join secrets are read and
     /// deleted through it while it runs.
     #[cfg_attr(
@@ -174,6 +176,9 @@ pub struct Node<T: Transport, M: Timer> {
     instance: Arc<Instance>,
     databases: Mutex<Option<Arc<Databases>>>,
     link: Arc<RelayLink<T, M>>,
+    /// The transport the link was made over, for the directory calls of
+    /// the node's longer-lived hosts (the listing manager's).
+    transport: Arc<T>,
     frames: Mutex<Option<FrameReceiver>>,
     clock: Arc<dyn Clock>,
     timer: Arc<M>,
@@ -206,6 +211,8 @@ pub struct Node<T: Transport, M: Timer> {
     violations: Arc<Mutex<crate::violations::Violations>>,
     /// `groups.cleanup_departed_roles`.
     cleanup_departed_roles: bool,
+    /// The listing manager, once started ([`Node::start_listings`]).
+    listings: std::sync::OnceLock<Arc<dyn listing::ListingPort>>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -345,18 +352,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Arc::clone(&instance),
             Arc::clone(&clock),
             Arc::clone(&timer),
-            transport,
+            Arc::clone(&transport),
             last_ts,
             Some(Box::new(on_ts)),
         )?;
         let policy = safety::safety(config, Arc::clone(&clock));
         Ok(Self {
-            identity,
+            identity: Arc::new(identity),
             keys,
             rest: Arc::new(rest),
             instance,
             databases: Mutex::new(Some(databases)),
             link: Arc::new(link),
+            transport,
             frames: Mutex::new(Some(frames)),
             clock,
             timer,
@@ -377,6 +385,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             kept: safety::Kept::of(config),
             violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
             cleanup_departed_roles: config.groups_cleanup_departed_roles,
+            listings: std::sync::OnceLock::new(),
         })
     }
 
@@ -399,6 +408,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     #[must_use]
     pub fn rest_handle(&self) -> Arc<RelayRest<T, M>> {
         Arc::clone(&self.rest)
+    }
+
+    /// The listing manager, once started ([`Node::start_listings`]).
+    pub(crate) fn listings(&self) -> Option<&Arc<dyn listing::ListingPort>> {
+        self.listings.get()
     }
 
     /// The received introductions' rates.
