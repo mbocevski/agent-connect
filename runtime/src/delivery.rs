@@ -61,6 +61,8 @@ use crate::platform::{Spawn, Timer};
 use crate::pyjson::Json;
 use crate::runner::{self, Jobs, Table};
 
+#[cfg(any(test, feature = "testing"))]
+pub mod conformance;
 #[cfg(any(test, feature = "stand-in"))]
 pub mod memory;
 

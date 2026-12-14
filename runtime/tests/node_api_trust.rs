@@ -20,6 +20,7 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use agentconnect_runtime::delivery::conformance::{Takeable, check_withdraw};
 use agentconnect_runtime::delivery::{
     Adapter, BoxFuture, Handover, Outcome, Settings, View, WithdrawRefused, Withdrawal, Withdrawn,
 };
@@ -673,6 +674,8 @@ type Kept = Arc<std::sync::Mutex<Vec<(String, String, String, String)>>>;
 struct Keeper {
     name: &'static str,
     kept: Kept,
+    /// Held back from the agent from the withdraw until the forget.
+    withheld: Arc<std::sync::Mutex<Vec<String>>>,
     refuses: bool,
 }
 
@@ -681,6 +684,7 @@ impl Keeper {
         Arc::new(Self {
             name,
             kept: Kept::default(),
+            withheld: Arc::default(),
             refuses,
         })
     }
@@ -700,6 +704,15 @@ impl Keeper {
             .unwrap()
             .iter()
             .map(|k| k.3.clone())
+            .collect()
+    }
+
+    /// What its agent could take now: what it keeps and doesn't hold back.
+    fn takeable(&self) -> Vec<String> {
+        let withheld = self.withheld.lock().unwrap().clone();
+        self.kept()
+            .into_iter()
+            .filter(|id| !withheld.contains(id))
             .collect()
     }
 }
@@ -748,13 +761,38 @@ impl Adapter for Keeper {
             })
             .collect();
         let ids: Vec<String> = gone.iter().map(|w| w.msg_id.clone()).collect();
-        let kept = Arc::clone(&self.kept);
+        // Held back from the agent at once, and released if the step rolls
+        // back (the withdraw contract).
+        self.withheld.lock().unwrap().extend(ids.iter().cloned());
+        let (withheld, back) = (Arc::clone(&self.withheld), ids.clone());
+        agentconnect_runtime::after_commit::on_rollback(Box::new(move || {
+            withheld.lock().unwrap().retain(|id| !back.contains(id));
+        }));
+        let (kept, withheld) = (Arc::clone(&self.kept), Arc::clone(&self.withheld));
         Ok(Withdrawal {
             gone,
             forget: Some(Box::new(move || {
                 kept.lock().unwrap().retain(|k| !ids.contains(&k.3));
+                withheld.lock().unwrap().retain(|id| !ids.contains(id));
             })),
         })
+    }
+}
+
+/// The keeper meets the withdraw contract: nothing of the sender's can be
+/// taken between the commit and its forget, and a rolled-back step leaves it
+/// all takeable.
+#[test]
+fn the_keeper_meets_the_withdraw_contract() {
+    for commit in [true, false] {
+        let keeper = Keeper::new("keeper", false);
+        keeper.keep("g", PEER, BROUGHT, "k1");
+        keeper.keep("g", PEER, "0000000000000001", "k2");
+        keeper.keep("g", OTHER, BROUGHT, "k3");
+        keeper.keep("h", PEER, BROUGHT, "k4");
+        let held = Arc::clone(&keeper);
+        let takeable: Takeable = Arc::new(move || held.takeable());
+        check_withdraw(&*keeper, &takeable, "g", PEER, &["k1", "k2"], commit);
     }
 }
 
