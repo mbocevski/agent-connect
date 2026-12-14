@@ -1655,8 +1655,8 @@ impl<S: Store> Relay<S> {
                 (Some(corr), r.map(|()| String::new()))
             }
             ClientFrame::InviteConsume { invite_id, msg_id } => {
-                let corr = msg_id.unwrap_or_else(|| invite_id.clone());
-                let r = self.consume(mailbox, &invite_id).await;
+                let r = self.consume(mailbox, &invite_id, msg_id.as_deref()).await;
+                let corr = msg_id.unwrap_or(invite_id);
                 (Some(corr), r.map(|()| String::new()))
             }
         };
@@ -1919,11 +1919,16 @@ impl<S: Store> Relay<S> {
         }
     }
 
-    async fn consume(&self, mailbox: &str, invite_id: &str) -> Result<(), RelayError> {
+    async fn consume(
+        &self,
+        mailbox: &str,
+        invite_id: &str,
+        msg_id: Option<&str>,
+    ) -> Result<(), RelayError> {
         use RelayError as E;
         match self
             .store
-            .consume_invite(invite_id, mailbox, self.now_ms())
+            .consume_invite(invite_id, mailbox, msg_id, self.now_ms())
             .await
             .map_err(|e| internal(&e))?
         {
@@ -1931,6 +1936,7 @@ impl<S: Store> Relay<S> {
                 Metrics::inc(&self.metrics.invites_consumed);
                 Ok(())
             }
+            ConsumeOutcome::Repeated => Ok(()),
             ConsumeOutcome::NotFound | ConsumeOutcome::NotOpen => {
                 Err(E::new(ErrorCode::InviteNotOpen, "invite is not open"))
             }

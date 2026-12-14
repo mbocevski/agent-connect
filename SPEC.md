@@ -1570,7 +1570,13 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **`invite.consume`:** accepted only from the inviter mailbox. It decrements
   `uses_left`. The decrement MUST be atomic: of two concurrent consumes of the
-  last use, exactly one succeeds.
+  last use, exactly one succeeds. The relay records the `msg_id` of each
+  consume that spent a use, for as long as it keeps the invite: a repeat of
+  that `msg_id` from the inviter (its `accepted` was lost, and its outbox
+  sent the frame again) is answered `accepted` and spends nothing, even once
+  the invite is used up. A consume with another `msg_id`, or with none,
+  spends a use; one from another mailbox is refused and records nothing. A
+  client SHOULD send one `msg_id` per use and the same one when it resends.
 
 - **`group.create`:** the sender becomes the only member at epoch 0. `epoch`
   MUST be 0. The relay records the creator: a repeat from the creator's

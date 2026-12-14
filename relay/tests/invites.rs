@@ -64,6 +64,87 @@ async fn consume_echoes_a_client_supplied_correlation_id() {
 }
 
 #[tokio::test]
+async fn a_repeated_consume_is_answered_again_and_spends_nothing() {
+    // An inviter's outbox sends the same frame again after a restart that
+    // lost the relay's `accepted` (SPEC §8.4): one use is spent, not two.
+    let h = Harness::start().await;
+    let mut inviter = h.client(1).await;
+    let id = register(&h, &inviter, 2, 3600).await;
+    let consume = json!({"t": "invite.consume", "invite_id": id, "msg_id": "use-1"});
+    let first = inviter.request(&consume).await;
+    assert_eq!(first, json!({"t": "accepted", "msg_id": "use-1"}));
+    assert_eq!(inviter.request(&consume).await, first);
+    assert_eq!(h.relay.invite(&id).await.unwrap().uses_left, 1);
+
+    // Another id is another use, and a repeat of the last use is still
+    // answered as it was, though the invite is now used up.
+    let last = json!({"t": "invite.consume", "invite_id": id, "msg_id": "use-2"});
+    assert_eq!(inviter.request(&last).await["t"], "accepted");
+    assert_eq!(
+        inviter.request(&last).await,
+        json!({"t": "accepted", "msg_id": "use-2"})
+    );
+    assert_eq!(inviter.request(&consume).await["t"], "accepted");
+    let rec = h.relay.invite(&id).await.unwrap();
+    assert_eq!(rec.uses_left, 0);
+    assert_eq!(rec.status(h.now_secs()), InviteStatus::Exhausted);
+    let fresh = json!({"t": "invite.consume", "invite_id": id, "msg_id": "use-3"});
+    assert_eq!(inviter.request(&fresh).await["code"], "invite_not_open");
+}
+
+#[tokio::test]
+async fn a_consume_without_a_msg_id_spends_a_use_each_time() {
+    let h = Harness::start().await;
+    let mut inviter = h.client(1).await;
+    let id = register(&h, &inviter, 3, 3600).await;
+    let consume = json!({"t": "invite.consume", "invite_id": id});
+    assert_eq!(inviter.request(&consume).await["t"], "accepted");
+    assert_eq!(inviter.request(&consume).await["t"], "accepted");
+    assert_eq!(h.relay.invite(&id).await.unwrap().uses_left, 1);
+}
+
+#[tokio::test]
+async fn another_mailboxs_consume_neither_spends_nor_claims_the_inviters_msg_id() {
+    let h = Harness::start().await;
+    let mut inviter = h.client(1).await;
+    let mut other = h.client(2).await;
+    let id = register(&h, &inviter, 2, 3600).await;
+    let consume = json!({"t": "invite.consume", "invite_id": id, "msg_id": "use-1"});
+    assert_eq!(other.request(&consume).await["code"], "auth_failed");
+    assert_eq!(other.request(&consume).await["code"], "auth_failed");
+    assert_eq!(h.relay.invite(&id).await.unwrap().uses_left, 2);
+    // The inviter's own consume with that id is a first one: it spends.
+    assert_eq!(inviter.request(&consume).await["t"], "accepted");
+    assert_eq!(h.relay.invite(&id).await.unwrap().uses_left, 1);
+}
+
+#[tokio::test]
+async fn a_msg_id_spent_on_one_invite_spends_on_another() {
+    let h = Harness::start().await;
+    let mut inviter = h.client(1).await;
+    let a = register(&h, &inviter, 1, 3600).await;
+    let b = register(&h, &inviter, 1, 3600).await;
+    for id in [&a, &b] {
+        let consume = json!({"t": "invite.consume", "invite_id": id, "msg_id": "same"});
+        assert_eq!(inviter.request(&consume).await["t"], "accepted");
+        assert_eq!(h.relay.invite(id).await.unwrap().uses_left, 0);
+    }
+}
+
+#[tokio::test]
+async fn two_concurrent_repeats_of_one_consume_spend_one_use() {
+    let h = Harness::start().await;
+    let mut first = h.client(1).await;
+    let mut second = Client::connect(h.addr, signing_key(1)).await;
+    let id = register(&h, &first, 3, 3600).await;
+    let consume = json!({"t": "invite.consume", "invite_id": id, "msg_id": "use-1"});
+    let (a, b) = tokio::join!(first.request(&consume), second.request(&consume));
+    assert_eq!(a, json!({"t": "accepted", "msg_id": "use-1"}));
+    assert_eq!(b, a);
+    assert_eq!(h.relay.invite(&id).await.unwrap().uses_left, 2);
+}
+
+#[tokio::test]
 async fn two_concurrent_consumes_of_a_single_use_invite_have_one_winner() {
     let h = Harness::start().await;
     let mut first = h.client(1).await;
@@ -91,7 +172,7 @@ async fn store_level_consume_is_race_free_under_contention() {
         tasks.push(tokio::spawn(async move {
             relay
                 .store()
-                .consume_invite(&id, &mb, relay.now_ms())
+                .consume_invite(&id, &mb, None, relay.now_ms())
                 .await
                 .unwrap()
         }));

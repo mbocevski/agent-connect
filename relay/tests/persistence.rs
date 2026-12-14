@@ -305,7 +305,7 @@ async fn only_open_invites_count_toward_the_per_mailbox_quota() {
         CreateInviteOutcome::Created
     );
     for _ in 0..3 {
-        s.consume_invite("inv-1", A, NOW).await.unwrap();
+        s.consume_invite("inv-1", A, None, NOW).await.unwrap();
     }
     assert_eq!(
         s.create_invite(&numbered(6, later), 3, NOW).await.unwrap(),

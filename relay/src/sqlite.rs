@@ -1247,6 +1247,7 @@ impl Store for SqliteStore {
         &self,
         invite_id: &str,
         caller: &str,
+        msg_id: Option<&str>,
         now_ms: u64,
     ) -> StoreResult<ConsumeOutcome> {
         let mut tx = self.pool.begin().await?;
@@ -1260,6 +1261,21 @@ impl Store for SqliteStore {
         let inv = invite_from_row(&row)?;
         if inv.inviter_mailbox != caller {
             return Ok(ConsumeOutcome::NotInviter);
+        }
+        // Recorded first, in the transaction that spends the use: a repeat
+        // finds it (even once the invite is used up), and a refusal below
+        // rolls it back with the rest.
+        if let Some(msg_id) = msg_id {
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO invite_consumes (invite_id, msg_id) VALUES (?, ?)",
+            )
+            .bind(invite_id)
+            .bind(msg_id)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Ok(ConsumeOutcome::Repeated);
+            }
         }
         if inv.status(now_ms / 1000) != crate::store::InviteStatus::Open {
             return Ok(ConsumeOutcome::NotOpen);
@@ -1773,6 +1789,49 @@ mod tests {
             .await
             .unwrap();
         assert!(db.exists());
+    }
+
+    #[tokio::test]
+    async fn an_invites_consume_ids_go_with_it() {
+        let s = SqliteStore::in_memory().await.unwrap();
+        let inviter = "inviter-mailbox";
+        let now_ms = 1_000_000;
+        let invite = crate::store::InviteRecord {
+            invite_id: "inv".into(),
+            group_name: "g".into(),
+            inviter_name: "i".into(),
+            purpose: "p".into(),
+            expires_at: now_ms / 1000 + 60,
+            max_uses: 3,
+            uses_left: 3,
+            member_count: None,
+            inviter_mailbox: inviter.into(),
+            revoked: false,
+        };
+        s.create_invite(&invite, 10, now_ms).await.unwrap();
+        for id in ["one", "two"] {
+            s.consume_invite("inv", inviter, Some(id), now_ms)
+                .await
+                .unwrap();
+        }
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM invite_consumes")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(count().await, 2);
+        // A refused consume records nothing.
+        s.consume_invite("inv", "someone-else", Some("three"), now_ms)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 2);
+        // Past its expiry and the grace, the invite is purged, and its ids
+        // with it.
+        let later = (invite.expires_at * 1000) + INVITE_GRACE_MS;
+        s.purge_expired(later).await.unwrap();
+        assert!(s.get_invite("inv").await.unwrap().is_none());
+        assert_eq!(count().await, 0);
     }
 
     #[test]

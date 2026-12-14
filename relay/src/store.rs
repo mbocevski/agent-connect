@@ -284,6 +284,9 @@ pub enum ConsumeOutcome {
         /// Remaining uses.
         uses_left: u32,
     },
+    /// The inviter's consume with this `msg_id` already spent a use: it is
+    /// answered as it was, and spends nothing (SPEC §8.4).
+    Repeated,
     /// No such invite.
     NotFound,
     /// The caller is not the inviter mailbox.
@@ -480,11 +483,14 @@ pub trait Store: Send + Sync + 'static {
         caller: &str,
     ) -> impl Future<Output = StoreResult<RevokeOutcome>> + Send;
 
-    /// Atomically consume one use (inviter only, open invites only).
+    /// Atomically consume one use (inviter only, open invites only). A
+    /// `msg_id` that already spent a use of this invite spends nothing
+    /// ([`ConsumeOutcome::Repeated`]); without one, every call spends.
     fn consume_invite(
         &self,
         invite_id: &str,
         caller: &str,
+        msg_id: Option<&str>,
         now_ms: u64,
     ) -> impl Future<Output = StoreResult<ConsumeOutcome>> + Send;
 
