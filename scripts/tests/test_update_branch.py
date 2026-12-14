@@ -21,7 +21,13 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "update-branch.sh"
 HAVE_TOOLS = all(shutil.which(t) for t in ("git", "jq", "bash"))
-pytestmark = pytest.mark.skipif(not HAVE_TOOLS, reason="needs git, jq and bash")
+pytestmark = [
+    pytest.mark.skipif(not HAVE_TOOLS, reason="needs git, jq and bash"),
+    # The limit is for what a test does, not for the key it is given (below): a
+    # key made while the machine is busy takes seconds, and that was most of the
+    # setup errors this file had under load.
+    pytest.mark.timeout(10, func_only=True),
+]
 
 FAKE_GH = """#!/usr/bin/env bash
 # Only `gh pr view <n> --json ...` is needed.
@@ -87,8 +93,10 @@ def _gpg_available() -> bool:
     return shutil.which("gpg") is not None
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def gnupghome() -> Iterator[Path | None]:
+    """One signing key for the module's tests: they only read it. Made once, so
+    gpg and its agent start once, not for each of the forty tests."""
     if not _gpg_available():
         yield None
         return
@@ -111,6 +119,7 @@ def gnupghome() -> Iterator[Path | None]:
         env=env,
         capture_output=True,
         check=False,
+        timeout=120,  # a hung gpg is a failure, not a wait for the job's limit
     )
     if gen.returncode != 0:
         shutil.rmtree(home, ignore_errors=True)

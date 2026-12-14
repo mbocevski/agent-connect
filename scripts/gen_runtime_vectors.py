@@ -6966,6 +6966,12 @@ def _sections(directory: Path = SECTIONS, taken: frozenset[Path] = frozenset()) 
     return found
 
 
+def section_files(directory: Path = SECTIONS, taken: frozenset[Path] = frozenset()) -> list[Path]:
+    """The vector files of the modules in ``directory``, in the order of their
+    names, without making what each holds."""
+    return list(_sections(directory, taken))
+
+
 def section_outputs(
     directory: Path = SECTIONS, taken: frozenset[Path] = frozenset()
 ) -> dict[Path, str]:
