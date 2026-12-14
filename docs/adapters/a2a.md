@@ -238,6 +238,13 @@ peer's control.
 | `unverified` | signed, but no pinned key matches its `kid` (or its protected header isn't JSON the daemon reads, so it names none) | card used |
 | `invalid` | a pinned key matches, and no signature checks out | card ignored |
 
+A signature covers the card's canonical form only: the fields the A2A v1.0
+types define, read as those types read them. A field outside it, such as a
+member the types don't know, is covered by no signature, so a verified card
+can carry fields nobody signed. The daemon leaves such fields out of the
+card it keeps and passes on; a reader of the raw message must not take them
+as signed.
+
 An invalid local card is not sent. Symmetric (`oct`) keys in the JWKS are
 ignored, and only asymmetric algorithms are accepted. Whatever the result,
 a card is as trustworthy as the member that sent it (SPEC §10.5). A card

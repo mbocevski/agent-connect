@@ -66,6 +66,7 @@ fn open_error(e: &NodeError) -> PyErr {
         NodeError::Relay(_) => PyRuntimeError::new_err("the relay link didn't open"),
         NodeError::Rng(_) => PyRuntimeError::new_err("no randomness"),
         NodeError::Tokens(_) => PyRuntimeError::new_err("the local API's tokens didn't load"),
+        NodeError::CardKeys(_) => PyValueError::new_err("the card keys file didn't load"),
     }
 }
 

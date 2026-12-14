@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 agentconnect-core.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 hmac.workspace = true
 http-body-util = { workspace = true, optional = true }
@@ -37,6 +38,7 @@ default = ["native"]
 # browser build (runtime-wasm).
 native = [
     "sqlite",
+    "dep:aws-lc-rs",
     "dep:futures-util",
     "dep:http-body-util",
     "dep:hyper",

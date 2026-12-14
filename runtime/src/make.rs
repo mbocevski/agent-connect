@@ -93,8 +93,9 @@ pub trait Making {
     fn inbound(&self, m: &Inbound) -> Decision;
     /// Whether an Agent Card differs from the one kept.
     fn card_changed(&self, identity: &str, inner: &Map<String, Value>) -> bool;
-    /// An unusable card's problem, or empty.
-    fn card_problem(&self, inner: &Map<String, Value>) -> String;
+    /// An unusable card's problem, or empty. `plaintext` is the message as
+    /// received, so the card's body is read in its keys' order.
+    fn card_problem(&self, inner: &Map<String, Value>, plaintext: &[u8]) -> String;
     /// Whether the floor ignores a grant the facts of its epoch don't allow.
     fn floor_ignores(
         &self,
@@ -281,7 +282,7 @@ pub fn make<M: Making + ?Sized>(
         return Err(failure);
     }
     message.card_changed = m.card_changed(identity, &inner);
-    message.card_problem = m.card_problem(&inner);
+    message.card_problem = m.card_problem(&inner, plaintext);
     message.admitted = true;
     let mut decision = m.inbound(&message);
     if decision.verdict != Verdict::Drop

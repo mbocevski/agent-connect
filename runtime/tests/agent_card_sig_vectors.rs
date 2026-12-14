@@ -1,0 +1,114 @@
+//! Contract vector `testdata/runtime-agent-card-sig.json`: a received Agent
+//! Card's signatures are checked as the Python runtime checks them
+//! (`card_keys`): the keys a JWKS document pins, and each card's status and
+//! problem under them, with the Rust runtime's answer where it deliberately
+//! differs. The Python side is `daemon/tests/test_runtime_vectors.py`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use agentconnect_runtime::agent_card::parse_card;
+use agentconnect_runtime::card_keys::{self, CardKeys, Status};
+use agentconnect_runtime::pyjson::Json;
+use serde::Deserialize;
+use serde_json::Value;
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+fn body(text: &str) -> Json {
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    Json::deserialize(&mut de).unwrap()
+}
+
+fn status(s: Status) -> &'static str {
+    match s {
+        Status::Unsigned => "unsigned",
+        Status::Unverified => "unverified",
+        Status::Verified => "verified",
+        Status::Invalid => "invalid",
+    }
+}
+
+fn vectors() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(testdata("runtime-agent-card-sig.json")).unwrap())
+        .unwrap()
+}
+
+/// The keys a document pins, with their algorithms, as `load_jwks` keeps
+/// them; a document it raises on is refused, and so is one holding a
+/// private key (deliberately, in Rust only).
+fn keysets(v: &Value) -> BTreeMap<String, Option<CardKeys>> {
+    let refused: Vec<&str> = v["rust_refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    let mut out = BTreeMap::new();
+    for (name, doc) in v["keysets"].as_object().unwrap() {
+        let loaded = CardKeys::parse(&doc.to_string());
+        let python = &v["loaded"][name];
+        if refused.contains(&name.as_str()) {
+            assert!(loaded.is_err(), "{name}: refused in Rust");
+            out.insert(name.clone(), None);
+            continue;
+        }
+        if python.get("raises").is_some() {
+            assert!(loaded.is_err(), "{name}: the Python raises {python}");
+            out.insert(name.clone(), None);
+            continue;
+        }
+        let keys = loaded.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got: BTreeMap<String, String> = keys
+            .algorithms()
+            .map(|(k, a)| (k.to_owned(), a.to_owned()))
+            .collect();
+        let want: BTreeMap<String, String> = python
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, a)| (k.clone(), a.as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(got, want, "{name}");
+        out.insert(name.clone(), Some(keys));
+    }
+    out
+}
+
+#[test]
+fn the_pinned_keys_load_as_the_python_loads_them() {
+    let v = vectors();
+    let sets = keysets(&v);
+    assert!(sets.len() >= 10, "the keysets are there");
+}
+
+#[test]
+fn a_cards_signatures_are_checked_as_the_python_checks_them() {
+    let v = vectors();
+    let sets = keysets(&v);
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 90, "the generated cases are there");
+    for (i, case) in cases.iter().enumerate() {
+        let Some(keys) = &sets[case["keyset"].as_str().unwrap()] else {
+            continue; // a keyset this runtime refuses: no card is checked
+        };
+        let want = case.get("rust").unwrap_or(case);
+        let text = case["body"].as_str().unwrap();
+        let Some(card) = parse_card(&body(text)) else {
+            assert_eq!(want["problem"], "malformed", "case {i}");
+            continue;
+        };
+        let got_status = (!keys.is_empty()).then(|| status(keys.status(&card)));
+        assert_eq!(got_status, want["status"].as_str(), "case {i}: {text}");
+        assert_eq!(
+            card_keys::problem(keys, &card),
+            want["problem"].as_str().unwrap(),
+            "case {i}: {text}"
+        );
+    }
+}

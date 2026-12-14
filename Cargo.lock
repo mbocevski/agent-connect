@@ -138,6 +138,7 @@ dependencies = [
  "agentconnect-core",
  "agentconnect-relay",
  "agentconnect-runtime",
+ "aws-lc-rs",
  "futures-util",
  "hmac",
  "http-body-util",

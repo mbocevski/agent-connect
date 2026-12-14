@@ -68,6 +68,29 @@ async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Pat
         _open(data)
 
 
+def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    keys = tmp_path / "card-keys.json"
+    keys.write_text("not json, and a secret-looking word: hunter2")
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(data)},
+        "a2a": {"card_keys_file": str(keys)},
+    }
+    with pytest.raises(ValueError, match="card keys file didn't load") as caught:
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+            holder="daemon",
+        )
+    assert "hunter2" not in str(caught.value)
+
+
 async def test_a_node_dropped_without_a_stop_releases_the_data_directory(
     tmp_path: Path,
 ) -> None:

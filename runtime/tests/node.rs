@@ -525,6 +525,51 @@ async fn a_node_that_cant_open_releases_the_data_directory() {
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
 }
 
+/// A pinned card keys file (`a2a.card_keys_file`) the Python runtime can't
+/// load stops the start here too, as does one holding a private key; the
+/// data directory is released. One with no usable key starts.
+#[tokio::test]
+async fn a_card_keys_file_that_cant_be_used_stops_the_start() {
+    use agentconnect_runtime::card_keys::KeysError;
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let files = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &[u8]| {
+        let path = files.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    type Expected = fn(&KeysError) -> bool;
+    let cases: [(PathBuf, Expected); 5] = [
+        (files.path().join("missing.json"), |e| matches!(e, KeysError::Unreadable(_))),
+        (file("latin1.json", b"{\"keys\": \"\xff\"}"), |e| matches!(e, KeysError::Unreadable(_))),
+        (file("bad.json", b"{not json"), |e| *e == KeysError::NotJson),
+        (
+            file("private.json", br#"{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k", "x": "AA", "d": "AA"}]}"#),
+            |e| matches!(e, KeysError::PrivateKey { .. }),
+        ),
+        (
+            file("none.json", br#"{"keys": [{"kty": "RSA", "kid": "k", "alg": "none", "n": "AQ", "e": "AQ"}]}"#),
+            |e| matches!(e, KeysError::BadAlgorithm(_)),
+        ),
+    ];
+    for (path, expected) in cases {
+        let mut cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+        cfg.a2a_card_keys_file = Some(path.clone());
+        match open(&cfg, &keys, &clock) {
+            Err(NodeError::CardKeys(e)) => assert!(expected(&e), "{path:?}: {e}"),
+            other => panic!("{path:?}: {other:?}"),
+        }
+        assert!(!DataDirLock::probe(dir.path()).unwrap().0, "released");
+    }
+    let mut cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    cfg.a2a_card_keys_file = Some(file(
+        "empty.json",
+        br#"{"keys": [{"kty": "RSA", "kid": "no-modulus", "e": "AQAB"}]}"#,
+    ));
+    open(&cfg, &keys, &clock).unwrap().stop().await;
+}
+
 #[tokio::test]
 async fn a_started_node_connects_to_the_relay_and_logs_its_start_and_stop() {
     let _ = records();
