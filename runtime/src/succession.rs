@@ -366,6 +366,17 @@ fn admin(policy: &Json, me: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct Succession {
     arrivals: BTreeMap<String, VecDeque<i64>>,
+    /// What the votes since [`Succession::taken`] last drained counted, so
+    /// a caller can give it back ([`Succession::give_back`]); `None`: not
+    /// recorded.
+    taken: Option<Vec<Taken>>,
+}
+
+/// One arrival a [`Succession`] counted: its sender and its time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taken {
+    sender: String,
+    at: i64,
 }
 
 impl Succession {
@@ -373,6 +384,32 @@ impl Succession {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// This memory, recording what it counts until drained
+    /// ([`Succession::taken`]).
+    #[must_use]
+    pub fn recording(mut self) -> Self {
+        self.taken = Some(Vec::new());
+        self
+    }
+
+    /// What it counted since the last call (none unless recording).
+    pub fn taken(&mut self) -> Vec<Taken> {
+        self.taken.as_mut().map_or_else(Vec::new, std::mem::take)
+    }
+
+    /// Give back arrivals it counted: each comes out of its sender's
+    /// window, if the window still holds it. The caller gives back what
+    /// [`Succession::taken`] handed it, once.
+    pub fn give_back(&mut self, taken: &[Taken]) {
+        for Taken { sender, at } in taken {
+            if let Some(times) = self.arrivals.get_mut(sender)
+                && let Some(i) = times.iter().rposition(|t| t == at)
+            {
+                times.remove(i);
+            }
+        }
     }
 
     fn take(&mut self, now: i64, sender: &str) -> bool {
@@ -387,6 +424,12 @@ impl Succession {
             return false;
         }
         times.push_back(now);
+        if let Some(taken) = &mut self.taken {
+            taken.push(Taken {
+                sender: sender.to_owned(),
+                at: now,
+            });
+        }
         true
     }
 
@@ -1051,4 +1094,37 @@ pub fn status(
         ),
         ("commit_due", commit_due),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recording memory hands what it counted over once, and takes back
+    /// only what its windows still hold; one not recording hands nothing.
+    #[test]
+    fn counted_arrivals_are_handed_over_once_and_given_back_where_held() {
+        let mut quiet = Succession::new();
+        assert!(quiet.take(0, "a"));
+        assert_eq!(quiet.taken(), []);
+        let mut memory = Succession::new().recording();
+        for _ in 0..VOTES_PER_MINUTE {
+            assert!(memory.take(0, "a"));
+        }
+        assert!(!memory.take(0, "a"), "the window is full");
+        let taken = memory.taken();
+        assert_eq!(taken.len(), VOTES_PER_MINUTE, "a refusal counts nothing");
+        assert_eq!(memory.taken(), [], "handed over once");
+        memory.give_back(&taken[..1]);
+        assert!(memory.take(0, "a"), "one given back");
+        // A window that moved on, or a sender it never saw: nothing to take.
+        let gone = Taken {
+            sender: "b".into(),
+            at: 0,
+        };
+        memory.give_back(&[gone]);
+        assert!(memory.take(MINUTE, "a"));
+        memory.give_back(&taken[..1]);
+        assert_eq!(memory.arrivals["a"].len(), 1);
+    }
 }

@@ -1,0 +1,609 @@
+//! The succession's host on the node (ADR-008, SPEC §7.3): what a received
+//! `control.succession_vote` needs, over the transaction of the message's
+//! effects.
+//!
+//! The receive side is the node's: the group's policy read from the core,
+//! the vote kept, its event recorded and its audit row written through the
+//! transaction, and a quorum wakes the group timer once it commits. What
+//! isn't ported yet is a seam: what the succession sends (its votes and
+//! commits, the send path). A seam records which port it hit
+//! ([`SuccessionNode::seam`]) and fails, so the transaction rolls back and
+//! the message waits for that port.
+
+use std::cell::Cell;
+use std::sync::{Arc, PoisonError};
+
+use agentconnect_core::encoding::b64_decode;
+
+use super::Databases;
+use super::inbound::{not_ported, storage};
+use super::tx::InTx;
+use crate::errors::ApiError;
+use crate::inbound::Failure;
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::store::policy::{AuditRow, audit_add};
+use crate::succession::{KIND, Sender, SuccessionHost};
+
+/// The port of what the succession sends: its routes' votes and commits.
+const SENDING: &str = "send: the send path";
+
+/// The succession's host over a message's transaction.
+pub(super) struct SuccessionNode<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    seam: Cell<Option<&'static str>>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> SuccessionNode<'b, 'a, T, M> {
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self {
+            t,
+            seam: Cell::new(None),
+        }
+    }
+
+    /// The port a seam hit, if one did: the first one.
+    pub(super) fn seam(&self) -> Option<&'static str> {
+        self.seam.get()
+    }
+
+    fn hit(&self, port: &'static str) -> StorageError {
+        if self.seam.get().is_none() {
+            self.seam.set(Some(port));
+        }
+        StorageError::Backend(format!("not_ported: {port}"))
+    }
+
+    fn refused(&self, port: &'static str) -> ApiError {
+        let _ = self.hit(port);
+        ApiError::new(501, "not_ported", port)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNode<'_, '_, T, M> {
+    fn now(&self) -> i64 {
+        self.t.now_secs()
+    }
+
+    fn me(&self) -> String {
+        self.t.node.me()
+    }
+
+    fn instance_id_hex(&self) -> String {
+        format!("{:016x}", self.t.node.instance().instance_id())
+    }
+
+    /// The group's policy as the core holds it, as its JCS
+    /// (`Client.policy`). A failure says only what failed, never the
+    /// core's text.
+    fn policy(&self, group_id: &str) -> Result<Vec<u8>, StorageError> {
+        let gid = b64_decode(group_id, "group_id")
+            .map_err(|_| StorageError::Backend("policy: group id".into()))?;
+        core_policy(self.t.node.databases(), &gid)
+    }
+
+    /// The vote's audit row (`SafetyPolicy.audit`), with its trims, in the
+    /// message's transaction.
+    fn audit(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        sender: &str,
+        decision: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let row = AuditRow {
+            group_id,
+            at: self.t.now_secs(),
+            direction: "in",
+            sender,
+            msg_id: "",
+            kind: KIND,
+            size: 0,
+            decision,
+            reason,
+        };
+        audit_add(tx, &row, self.t.node.kept.audit)
+    }
+
+    /// Recorded in the transaction and handed on once it commits: nothing
+    /// is left for `notify_soon`.
+    fn told(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, StorageError> {
+        self.t
+            .emit_with(tx, Some(group_id), kind, Some(cause), data)
+            .map_err(|f| StorageError::Backend(f.reason))?;
+        Ok(None)
+    }
+
+    fn notify_soon(&self, _: Vec<Json>) {}
+
+    fn emit(&self, group_id: &str, kind: &str, data: &Json) -> Result<(), StorageError> {
+        self.t
+            .emit(Some(group_id), kind, None, data)
+            .map_err(|f| StorageError::Backend(f.reason))
+    }
+
+    /// `Groups.wake`: the group timer, which commits a quorum's
+    /// succession after its delay, woken once the vote's transaction
+    /// commits.
+    fn wake_groups(&self) {
+        self.t.node.wake_groups();
+    }
+
+    fn enqueue_commit(&self, _: &mut dyn Tx, _: &str, _: &Json) -> Result<(), StorageError> {
+        Err(self.hit(SENDING))
+    }
+
+    fn enqueue_app(&self, _: &mut dyn Tx, _: &str, _: &Json, _: &str) -> Result<(), StorageError> {
+        Err(self.hit(SENDING))
+    }
+
+    fn msg_id(&self) -> String {
+        let _ = self.hit(SENDING);
+        String::new()
+    }
+
+    fn inner(&self, _: &str, _: &Json, _: &[String], _: &str, _: i64) -> Json {
+        let _ = self.hit(SENDING);
+        Json::Null
+    }
+
+    fn refuse_if_ending(&self, _: &str) -> Result<(), ApiError> {
+        Err(self.refused(SENDING))
+    }
+
+    fn group_or_raise(&self, _: &str) -> Result<(), ApiError> {
+        Err(self.refused(SENDING))
+    }
+
+    fn sign_vote(&self, _: &[u8], _: &[u8], _: &str, _: u64, _: u64) -> Result<Vec<u8>, String> {
+        let _ = self.hit(SENDING);
+        Err(format!("not_ported: {SENDING}"))
+    }
+
+    /// One step of the caller's transaction ([`crate::store::savepoint`]):
+    /// all or nothing even when the caller goes on and commits.
+    fn transaction(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.t.lend();
+        crate::store::savepoint(&mut **tx, |tx| f(tx))
+    }
+}
+
+/// The core's policy of group `gid` as its JCS, from the node's
+/// databases (none once it stopped).
+fn core_policy(databases: Option<Arc<Databases>>, gid: &[u8]) -> Result<Vec<u8>, StorageError> {
+    let databases = databases.ok_or_else(|| StorageError::Backend("stopped".into()))?;
+    let client = databases
+        .client()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let group = client
+        .load_group(gid)
+        .map_err(core_failure)?
+        .ok_or_else(|| StorageError::Backend("policy: no such group".into()))?;
+    group
+        .policy()
+        .and_then(|p| p.to_json())
+        .map_err(core_failure)
+}
+
+/// A core failure reading the policy, by its kind only, never its text.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn core_failure(e: agentconnect_core::Error) -> StorageError {
+    StorageError::Backend(format!("policy: {}", e.kind().as_str()))
+}
+
+/// A received `control.succession_vote` (`Succession.on_message`), over the
+/// message's transaction: its sender as MLS authenticated it. A seam the
+/// succession hit rolls the message back whatever it answered.
+pub(super) fn on_vote<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    identity: &str,
+    inner: &Json,
+) -> Result<(), Failure> {
+    let host = SuccessionNode::new(t);
+    let sender = Sender {
+        identity: identity.to_owned(),
+    };
+    let (handled, taken) = {
+        let mut tx = t.lend();
+        let mut succession = t.node.succession();
+        let handled = succession.on_message(&host, &mut **tx, group_id, &sender, inner);
+        (handled, succession.taken())
+    };
+    // What it counted is the message's transaction's: given back unless
+    // that commits (a seam rolled it back, it failed, it panicked), so a
+    // vote the relay delivers again never spends its sender's rate twice.
+    // A rate-limit drop commits: it counted nothing.
+    if !taken.is_empty() {
+        let state = t.node.succession_state();
+        crate::after_commit::on_rollback(Box::new(move || {
+            // A memory left poisoned isn't counted in again.
+            let _ = state.lock().map(|mut s| s.give_back(&taken));
+        }));
+    }
+    settled(handled, host.seam())
+}
+
+/// What the succession answered, unless a seam was hit: then the port it
+/// waits for, whatever the answer (a value-returning stub lets it carry on,
+/// on a placeholder).
+fn settled(handled: Result<(), StorageError>, seam: Option<&'static str>) -> Result<(), Failure> {
+    match (handled, seam) {
+        (_, Some(port)) => Err(not_ported(port)),
+        (Ok(()), None) => Ok(()),
+        (Err(e), None) => Err(storage(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentconnect_core::policy::Succession as Quorum;
+    use agentconnect_core::succession::SuccessionVote;
+    use agentconnect_core::{Identity, Rng};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::inbound::Kind;
+    use crate::node::test_support::{Native, node, query};
+    use crate::platform::SqlValue;
+    use crate::receive;
+    use crate::store::kv;
+
+    const PEER: &str = "ac:v0:peer";
+
+    fn env(group: &str, msg_id: &str) -> Value {
+        json!({"group_id": group, "sender": "mb-peer", "msg_id": msg_id, "epoch": 0})
+    }
+
+    /// An application event from `sender`, its inner message `inner`.
+    fn event_of(sender: &str, inner: &Value) -> Value {
+        let plaintext = serde_json::to_vec(inner).unwrap();
+        json!({"type": "application", "epoch": 0, "replayed": false,
+            "sender": {"identity": sender, "instance_id_hex": "00", "mailbox_id": "mb-peer"},
+            "plaintext": agentconnect_core::encoding::b64(&plaintext)})
+    }
+
+    fn vote_of(sender: &str, body: &Value) -> Value {
+        json!({"v": 0, "seq": 1, "sender": sender, "instance_id": "00", "to": ["*"],
+            "hop": 0, "origin": "daemon", "kind": "control.succession_vote", "body": body})
+    }
+
+    async fn receive(node: &Native, group: &str, msg_id: &str, sender: &str, body: &Value) {
+        let event = event_of(sender, &vote_of(sender, body));
+        receive::finish(node, &env(group, msg_id), &event, true, "receive")
+            .await
+            .unwrap();
+    }
+
+    fn audited(node: &Native) -> Vec<Vec<SqlValue>> {
+        query(
+            node,
+            "SELECT sender, msg_id, kind, decision, reason FROM audit \
+             WHERE kind = 'control.succession_vote' ORDER BY seq",
+        )
+    }
+
+    fn row(sender: &str, decision: &str, reason: &str) -> Vec<SqlValue> {
+        [sender, "", "control.succession_vote", decision, reason]
+            .map(|s| SqlValue::Text(s.into()))
+            .to_vec()
+    }
+
+    fn count(node: &Native, sql: &str) -> SqlValue {
+        query(node, sql).remove(0).remove(0)
+    }
+
+    /// A received vote goes to the succession, in the message's
+    /// transaction: one that isn't a vote, or whose voter isn't its sender,
+    /// is dropped with its audit row, and the message is the daemon's,
+    /// handled and never delivered.
+    #[tokio::test]
+    async fn a_received_vote_that_fails_its_checks_is_dropped_and_audited() {
+        let (_dir, node, group) = node();
+        receive(&node, &group, "v-1", PEER, &json!({})).await;
+        let elsewhere = json!({"vote": {"voter": "ac:v0:someone-else"}});
+        receive(&node, &group, "v-2", PEER, &elsewhere).await;
+        assert_eq!(
+            audited(&node),
+            [
+                row(PEER, "drop", "succession:malformed"),
+                row(PEER, "drop", "succession:voter")
+            ]
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM inbox WHERE delivery IS NOT NULL"
+            ),
+            SqlValue::Integer(0)
+        );
+        assert_eq!(
+            count(&node, "SELECT COUNT(*) FROM succession_votes"),
+            SqlValue::Integer(0)
+        );
+    }
+
+    /// The owner names `voter` an admin and turns succession on: a commit
+    /// of its own, merged in its core. The policy after it.
+    fn with_admin(node: &Native, group: &str, voter: &str) -> agentconnect_core::GroupPolicy {
+        let gid = b64_decode(group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let mut core = client.load_group(&gid).unwrap().unwrap();
+        let mut policy = core.policy().unwrap();
+        policy.admins = vec![voter.to_owned()];
+        policy.succession = Some(Quorum { quorum: 2 });
+        let out = core.set_policy(&client, &policy).unwrap();
+        core.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        core.policy().unwrap()
+    }
+
+    /// An admin's vote, signed and from its own identity, is kept, told to
+    /// the human and audited through the message's transaction. The owner's
+    /// daemon isn't an admin, so it wakes nothing whatever the votes.
+    #[tokio::test]
+    async fn an_admins_vote_is_kept_told_and_audited() {
+        let (_dir, node, group) = node();
+        let voter = Identity::generate(&Rng::for_test("node-succession-voter")).unwrap();
+        let policy = with_admin(&node, &group, &voter.id());
+        let gid: [u8; 16] = b64_decode(&group, "group_id").unwrap().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote = SuccessionVote::sign(&voter, &policy, &gid, &voter.id(), now, 3600).unwrap();
+        let vote: Value = serde_json::from_slice(&vote.to_json()).unwrap();
+        receive(&node, &group, "v-1", &voter.id(), &json!({"vote": vote})).await;
+        let reason = format!("for={}", voter.id());
+        assert_eq!(
+            audited(&node),
+            [row(&voter.id(), "succession_vote", &reason)]
+        );
+        assert_eq!(
+            query(&node, "SELECT voter, new_owner FROM succession_votes"),
+            [vec![SqlValue::Text(voter.id()), SqlValue::Text(voter.id())]]
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'succession_vote'"
+            ),
+            SqlValue::Integer(1)
+        );
+    }
+
+    /// The host reads and writes over the lent transaction, reads the
+    /// group's policy from the core, and names a seam for what isn't
+    /// ported: the first one hit stays.
+    #[tokio::test]
+    async fn the_host_works_over_the_transaction_and_names_its_seams() {
+        let (_dir, node, group) = node();
+        let _ = node.transact(None, |t| {
+            let h = SuccessionNode::new(t);
+            assert_eq!(h.now(), t.now_secs());
+            assert_eq!(h.me(), node.me());
+            assert_eq!(h.instance_id_hex().len(), 16);
+            let policy: Value = serde_json::from_slice(&h.policy(&group).unwrap()).unwrap();
+            assert_eq!(policy["owner"], json!(node.me()));
+            for (bad, why) in [
+                ("not base64!", "policy: group id"),
+                ("AAAA", "policy: no such group"),
+            ] {
+                assert_eq!(h.policy(bad), Err(StorageError::Backend(why.into())));
+            }
+            {
+                let mut tx = t.lend();
+                h.audit(&mut **tx, &group, PEER, "drop", "why").unwrap();
+                assert_eq!(
+                    h.told(&mut **tx, &group, "succession_vote", "c", &Json::Null),
+                    Ok(None)
+                );
+            }
+            h.notify_soon(vec![Json::Null]);
+            h.emit(&group, "owner_succeeded", &Json::Null).unwrap();
+            // One step: kept when it answers, gone when it fails.
+            h.transaction(&mut |tx| kv::set(tx, "kept", "1")).unwrap();
+            let failed = h.transaction(&mut |tx| {
+                kv::set(tx, "gone", "1")?;
+                Err(StorageError::Backend("injected".into()))
+            });
+            assert_eq!(failed, Err(StorageError::Backend("injected".into())));
+            {
+                let tx = t.lend();
+                assert_eq!(kv::get(&**tx, "kept").unwrap().as_deref(), Some("1"));
+                assert_eq!(kv::get(&**tx, "gone").unwrap(), None);
+            }
+            assert_eq!(h.seam(), None);
+            h.wake_groups();
+            assert_eq!(h.seam(), None, "the group timer is the node's");
+            let mut tx = t.lend();
+            assert!(h.enqueue_commit(&mut **tx, &group, &Json::Null).is_err());
+            assert!(h.enqueue_app(&mut **tx, &group, &Json::Null, "m").is_err());
+            drop(tx);
+            assert_eq!(h.msg_id(), "");
+            assert_eq!(h.inner("k", &Json::Null, &[], "agent", 0), Json::Null);
+            assert_eq!(h.refuse_if_ending(&group).unwrap_err().code, "not_ported");
+            assert_eq!(h.group_or_raise(&group).unwrap_err().code, "not_ported");
+            assert!(h.sign_vote(&[], &[], "o", 0, 1).is_err());
+            assert_eq!(h.seam(), Some(SENDING), "the first stays");
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events \
+                 WHERE type IN ('succession_vote', 'owner_succeeded')"
+            ),
+            SqlValue::Integer(0),
+            "rolled back"
+        );
+        assert_eq!(
+            count(&node, "SELECT COUNT(*) FROM kv WHERE key = 'kept'"),
+            SqlValue::Integer(0)
+        );
+    }
+
+    /// A quorum wakes the group timer once the vote's transaction commits,
+    /// and not when it rolls back: a pass before the commit would find
+    /// nothing to do.
+    #[tokio::test]
+    async fn a_quorum_wakes_the_group_timer_once_it_commits() {
+        let (_dir, node, _group) = node();
+        let woken = |node: &Native| {
+            std::pin::pin!(node.group_wake.notified())
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        };
+        let _ = node.transact(None, |t| {
+            SuccessionNode::new(t).wake_groups();
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+        assert!(!woken(&node), "rolled back: not woken");
+        node.transact(None, |t| {
+            SuccessionNode::new(t).wake_groups();
+            assert!(!woken(&node), "not before the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert!(woken(&node), "woken once it committed");
+    }
+
+    /// An event that can't be recorded, the core's policy unreadable, or
+    /// the databases gone: each is the store's failure, by what failed.
+    #[tokio::test]
+    async fn what_the_host_cant_reach_is_the_stores_failure() {
+        let (_dir, node, group) = node();
+        let _ = node.transact(None, |t| {
+            let h = SuccessionNode::new(t);
+            t.lend().execute("DROP TABLE events", &[]).unwrap();
+            let mut tx = t.lend();
+            let told = h.told(&mut **tx, &group, "succession_vote", "c", &Json::Null);
+            assert!(matches!(told, Err(StorageError::Backend(_))), "{told:?}");
+            drop(tx);
+            let emitted = h.emit(&group, "owner_succeeded", &Json::Null);
+            assert!(
+                matches!(emitted, Err(StorageError::Backend(_))),
+                "{emitted:?}"
+            );
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+        assert_eq!(
+            core_policy(None, &[0; 16]),
+            Err(StorageError::Backend("stopped".into()))
+        );
+        assert_eq!(
+            core_failure(agentconnect_core::Error::Malformed("x")),
+            StorageError::Backend("policy: malformed".into())
+        );
+    }
+
+    /// The votes a sender spent in a transaction that rolled back (a seam,
+    /// a failure) are given back: its message is redelivered, and must not
+    /// spend the sender's rate every time. Kept ones stay spent.
+    #[tokio::test]
+    async fn a_vote_rolled_back_gives_its_rate_back() {
+        use crate::succession::VOTES_PER_MINUTE;
+        let (_dir, node, group) = node();
+        let malformed: Json = Json::from(&vote_of(PEER, &json!({})));
+        for _ in 0..=VOTES_PER_MINUTE {
+            let _ = node.transact(None, |t| {
+                on_vote(t, &group, PEER, &malformed)?;
+                Err::<(), _>(not_ported("test: roll back"))
+            });
+        }
+        receive(&node, &group, "v-1", PEER, &json!({})).await;
+        assert_eq!(audited(&node), [row(PEER, "drop", "succession:malformed")]);
+        for i in 2..=VOTES_PER_MINUTE {
+            receive(&node, &group, &format!("v-{i}"), PEER, &json!({})).await;
+        }
+        receive(&node, &group, "v-over", PEER, &json!({})).await;
+        assert_eq!(
+            audited(&node).pop().unwrap(),
+            row(PEER, "drop", "succession:rate_limited"),
+            "committed votes stay spent"
+        );
+    }
+
+    /// An admin's genuine signed vote relayed by another member is that
+    /// member's message: the voter must be the sender MLS authenticated
+    /// (SPEC §7.3 check 2), never the sender the inner message names. It is
+    /// dropped, and nothing is kept or told.
+    #[tokio::test]
+    async fn an_admins_vote_relayed_by_another_member_is_dropped() {
+        let (_dir, node, group) = node();
+        let voter = Identity::generate(&Rng::for_test("node-succession-relayed")).unwrap();
+        let policy = with_admin(&node, &group, &voter.id());
+        let gid: [u8; 16] = b64_decode(&group, "group_id").unwrap().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote = SuccessionVote::sign(&voter, &policy, &gid, &voter.id(), now, 3600).unwrap();
+        let vote: Value = serde_json::from_slice(&vote.to_json()).unwrap();
+        // The inner message names the voter as its sender; MLS says PEER.
+        let inner = vote_of(&voter.id(), &json!({"vote": vote}));
+        let event = event_of(PEER, &inner);
+        receive::finish(&node, &env(&group, "v-relayed"), &event, true, "receive")
+            .await
+            .unwrap();
+        assert_eq!(audited(&node), [row(PEER, "drop", "succession:voter")]);
+        assert_eq!(
+            count(&node, "SELECT COUNT(*) FROM succession_votes"),
+            SqlValue::Integer(0)
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'succession_vote'"
+            ),
+            SqlValue::Integer(0)
+        );
+    }
+
+    /// A vote whose first attempt rolled back (a transient failure, a seam)
+    /// comes back from the core's journal as replayed. It has no inbox row
+    /// (that row is written with the handling), so it was never handled: it
+    /// is handled now, once, like a first delivery, never taken as done.
+    #[tokio::test]
+    async fn a_vote_whose_first_attempt_rolled_back_is_handled_on_its_replay() {
+        let (_dir, node, group) = node();
+        let inner = vote_of(PEER, &json!({}));
+        let rolled_back = node.transact(None, |t| {
+            on_vote(t, &group, PEER, &Json::from(&inner))?;
+            Err::<(), _>(not_ported("test: a transient failure"))
+        });
+        assert!(rolled_back.is_err());
+        assert_eq!(audited(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
+        let mut replayed = event_of(PEER, &inner);
+        replayed["replayed"] = json!(true);
+        receive::finish(&node, &env(&group, "v-again"), &replayed, true, "receive")
+            .await
+            .unwrap();
+        assert_eq!(audited(&node), [row(PEER, "drop", "succession:malformed")]);
+        assert_eq!(
+            query(&node, "SELECT state FROM inbox WHERE msg_id = 'v-again'"),
+            [vec![SqlValue::Text("done".into())]]
+        );
+    }
+
+    /// A seam wins over whatever the succession answered; without one, its
+    /// answer stands, a store failure as the store's.
+    #[test]
+    fn a_seam_waits_for_its_port_whatever_the_answer() {
+        let failed = || Err(StorageError::Backend("disk".into()));
+        for answer in [Ok(()), failed()] {
+            let waits = settled(answer, Some(SENDING)).unwrap_err();
+            assert_eq!(waits.kind, Kind::WaitsUnbounded);
+            assert_eq!(waits.reason, format!("not_ported:{SENDING}"));
+        }
+        assert_eq!(settled(Ok(()), None), Ok(()));
+        assert_eq!(settled(failed(), None).unwrap_err().kind, Kind::Transient);
+    }
+}

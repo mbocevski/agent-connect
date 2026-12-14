@@ -1128,12 +1128,6 @@ mod tests {
         let application = |inner: &Value| event_of(inner, false);
         let cases: Vec<(&str, Setup, Value, &str)> = vec![
             (
-                "succession vote",
-                plain,
-                application(&inner_of("control.succession_vote", &json!({}))),
-                "succession",
-            ),
-            (
                 "a floor grant, judged then answered",
                 plain,
                 application(&inner_of(

@@ -85,6 +85,7 @@ mod safety;
 mod sas;
 mod send;
 mod storage;
+mod succession;
 pub use send::Queued;
 #[cfg(test)]
 mod test_support;
@@ -286,6 +287,8 @@ pub struct Node<T: Transport, M: Timer> {
     introductions: Mutex<crate::introductions::Introductions>,
     /// Wakes the group timer (`GroupService.wake`).
     group_wake: Arc<tokio::sync::Notify>,
+    /// The received succession votes' rates (`Succession`).
+    succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
     card_keys: crate::card_keys::CardKeys,
@@ -505,6 +508,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             send: send::SendState::default(),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             group_wake: Arc::new(tokio::sync::Notify::new()),
+            succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
             card_keys,
             isolation: std::sync::OnceLock::new(),
@@ -566,6 +570,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::introductions::Introductions> {
         lock(&self.introductions)
+    }
+
+    /// The received succession votes' rates.
+    pub(crate) fn succession(&self) -> std::sync::MutexGuard<'_, crate::succession::Succession> {
+        lock(&self.succession)
+    }
+
+    /// The received succession votes' rates, shared: what a rolled-back
+    /// transaction gives back to.
+    pub(crate) fn succession_state(&self) -> Arc<Mutex<crate::succession::Succession>> {
+        Arc::clone(&self.succession)
     }
 
     /// The safety policy's violation counters, shared with what gives a
