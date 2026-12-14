@@ -166,10 +166,6 @@ fn volatile(keys: &Bound<'_, PyDict>) -> PyResult<MemoryKeyStore> {
 #[pyclass(module = "agentconnect_core._native")]
 pub struct Node {
     node: Mutex<Option<Arc<Native>>>,
-    #[expect(
-        dead_code,
-        reason = "the listing manager's start reads it, once the listing host is on main"
-    )]
     config: Config,
     started: Mutex<bool>,
 }
@@ -275,6 +271,8 @@ impl Node {
         let spawn = TokioSpawn::new(rt().handle().clone());
         let _entered = rt().enter();
         node.start(&spawn);
+        node.start_listings(&self.config, &spawn)
+            .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
         Ok(())
     }
 
