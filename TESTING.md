@@ -379,13 +379,37 @@ Tests keep the sources honest:
 
 ## Coverage
 
-| Component | Gate (`just cov`) | Metric |
-|---|---|---|
-| `core` | >= 90% | lines (`cargo llvm-cov`) |
-| `runtime` | >= 90% | lines (`cargo llvm-cov`) |
-| `relay` | >= 80% | lines (`cargo llvm-cov`, `main.rs` excluded) |
-| `directory` | >= 80% | lines (`cargo llvm-cov`; `main.rs` excluded, and `postgres.rs`, which `just test-int` covers) |
-| Python | >= 85% | lines + branches (`coverage.py`, `branch = true`) |
+| Component | Floor (`just cov`) | Ratchet tolerance | Metric |
+|---|---|---|---|
+| `core` | >= 90% | 0.35 pp | source lines (`cargo llvm-cov`) |
+| `runtime` | >= 90% | 0.25 pp | source lines (`cargo llvm-cov`) |
+| `relay` | >= 80% | 0.35 pp | source lines (`cargo llvm-cov`, `main.rs` excluded) |
+| `directory` | >= 80% | 0.35 pp | source lines (`cargo llvm-cov`; `main.rs` excluded, and `postgres.rs`, which `just test-int` covers) |
+| Python | >= 85% | 0.5 pp | lines + branches (`coverage.py`, `branch = true`) |
+
+The Rust floors and tolerances are in `scripts/cov_ratchet.py` (`FLOORS` and
+`TOLERANCES`), Python's floor is pytest's `--cov-fail-under` in the `justfile`.
+
+**Rust coverage counts each source line once.** `cargo llvm-cov report --lcov`
+writes one `DA` record per line and instantiation of the code on it, and
+`scripts/cov_ratchet.py` takes a line as covered when any record ran it, so a
+line in a closure counts once, and a line that one instantiation of a generic
+function ran is covered even if another never did. Only the files in the component's own directory of the
+checkout count (`core/` for `core`): other files a report holds, such as another
+worktree's sources that a shared target directory still has binaries of, are left
+out and counted in the output, and a report with none of the crate's files is an
+error, not a whole figure. llvm-cov's own totals
+(`--json`'s `totals.lines`, and `LF` and `LH` in the lcov report) count per
+function and per instantiation instead: a line in a closure counts for the
+closure and for the function around it, and a generic function counts the
+instantiation that covered the most. That figure counted about two missed lines
+for every line no test ran, moved when code moved out of a generic function
+with no change to what is tested, and counted as missed a line a mutation test
+had shown to be tested. `just cov-rust` still prints it next to the new
+figure, as `per-function figure, for comparison`, for one release; it gates
+nothing. The tolerances are tighter than Python's because one untested line now
+moves a Rust component's figure about twice as much, so the ratchet is as strict
+per untested line as it was.
 
 **Rust branch coverage is not gated.** `cargo llvm-cov --branch` requires a
 nightly compiler and is flagged unstable upstream, and the main toolchain
@@ -393,10 +417,11 @@ stays on pinned stable. The nightly workflow runs `just cov-rust-branch` on a
 nightly toolchain (`rust-branch-coverage` job) and reports the numbers without
 gating. Revisit when `--branch` stabilises.
 
-**Ratchet.** `coverage-baseline.json` records current coverage per component.
+**Ratchet.** `coverage-baseline.json` records current coverage per component (the Rust ones by
+source line).
 `just cov-rust` and `just cov-py` run `scripts/cov_ratchet.py check`, which
-fails if a component is more than 0.5 percentage points below its baseline,
-even when it is still above the gate. Raise the baseline in the same PR that
+fails if a component is more than its tolerance (the table above) below its
+baseline, or under its floor, even when it is still above the floor. Raise the baseline in the same PR that
 improves coverage: run `just cov-baseline` on the branch and commit the
 updated `coverage-baseline.json` with the change. (`main` only changes through
 PRs, so there is no separate baseline step after merging.) Never lower the

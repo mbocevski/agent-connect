@@ -371,7 +371,7 @@ in the table named above, and tests fail until it has one. The generator is
 | `just test` | Fast (< 60 s): unit, property and contract tests. Runs on pre-push. |
 | `just contract` | `testdata/` manifest check (part of `just test`) |
 | `just docs-gen` | Regenerate the reference sections of `docs/cli.md`, `docs/api.md`, `docs/config.md` |
-| `just cov` | Coverage with gates (core ≥ 90%, relay ≥ 80%, Python ≥ 85%) and the ratchet against `coverage-baseline.json` |
+| `just cov` | Coverage with floors (core and runtime ≥ 90%, relay and directory ≥ 80%, Python ≥ 85%) and the ratchet against `coverage-baseline.json` (Rust by source line) |
 | `just test-int` | Integration (docker compose, < 10 min) |
 | `just test-nightly` | Mutation testing, long property runs, quarantined tests (fuzzing and benchmarks to come) |
 | `just ci` | Everything PR CI runs |
