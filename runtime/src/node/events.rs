@@ -148,6 +148,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.events.pulses.load(Ordering::SeqCst)
     }
 
+    /// Something changed for the events worker (`_pulse`).
+    pub(super) fn pulse_events(&self) {
+        self.events.pulses.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Wait for an event to be recorded: what wakes the events worker.
+    pub(super) async fn events_woken(&self) {
+        self.events.wake.notified().await;
+    }
+
     fn group_flags(&self, group_id: &str) -> Result<Option<(bool, bool)>, Failure> {
         self.tx(|tx| flags(tx, group_id))
     }
