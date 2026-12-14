@@ -260,3 +260,28 @@ async fn without_a_manager_the_routes_are_not_ported() {
         .unwrap_err();
     assert_eq!((e.status, e.code.as_str()), (400, "bad_request"));
 }
+
+/// The restricted tier's agent can't withdraw, whatever it asks: the
+/// route isn't one of its (Python's route table has it `restricted=False`),
+/// so it answers as the router does, before the body is read or the
+/// manager asked.
+#[tokio::test(flavor = "current_thread")]
+async fn the_restricted_tier_cant_withdraw() {
+    let (_dir, node, recording) = listed();
+    for body in [
+        json!({}),
+        json!({"force": true}),
+        json!({"force": "x"}),
+        json!([1]),
+    ] {
+        let e = node
+            .listing_withdraw(&Caller::Restricted, &Json::from(&body))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "not_found"), "{body}");
+    }
+    assert!(
+        recording.calls.lock().unwrap().is_empty(),
+        "the manager never asked"
+    );
+}

@@ -105,11 +105,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// at the relay, then the signed withdrawal sent. Either caller may: a
     /// withdrawal without `force` is the agent's (`AgentApi.withdraw_listing`)
     /// whoever asks. `force` must be a boolean; with it, the manager hears
-    /// whether the human asked, and only the human may force.
+    /// whether the human asked, and only the human may force. The
+    /// restricted tier's agent can't withdraw: the route isn't one of its.
     ///
     /// # Errors
     ///
-    /// `400 bad_request` for a `force` that isn't a boolean; the manager's
+    /// `404 not_found` for the restricted tier's agent, before anything
+    /// else; `400 bad_request` for a `force` that isn't a boolean; the manager's
     /// refusals (`403 human_only`, `404 not_found`, `409 not_withdrawing`,
     /// `400 unknown_directory`); `501 not_ported` while the node has no
     /// listing manager; `500 internal`.
@@ -118,6 +120,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         caller: &Caller<'_>,
         body: &Json,
     ) -> Result<Json, ApiError> {
+        if matches!(caller, Caller::Restricted) {
+            // The restricted tier reaches its groups and nothing else: the
+            // route isn't one of its (`restricted=False`), so it answers
+            // as the router does for a route off the tier's.
+            return Err(refuse(404, "not_found", "no such endpoint"));
+        }
         let body = object(body)?;
         let force = match body.get("force") {
             None => false,
