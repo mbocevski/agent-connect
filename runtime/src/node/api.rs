@@ -10,6 +10,7 @@
 //! ([`Presented`], zeroized when dropped and never shown): a [`Human`] can't
 //! cross into the host, so a proof never outlives the request that gave it.
 
+mod events;
 mod group_admin;
 pub mod groups;
 pub(super) mod hosts;
