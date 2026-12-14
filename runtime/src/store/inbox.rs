@@ -176,6 +176,13 @@ fn pending_add(tx: &mut dyn Tx, group_id: &str, n: i64) -> Result<(), StorageErr
     .map(drop)
 }
 
+/// A group's pending bytes, kept as rows change ([`pending_load`]).
+const PENDING_BYTES: &str = "SELECT bytes FROM inbox_pending_bytes WHERE group_id = ?";
+
+/// When a group's oldest pending message was received ([`pending_load`]).
+const PENDING_OLDEST: &str = "SELECT received_at FROM inbox WHERE state = 'pending' \
+     AND group_id = ? AND delivery IS NOT NULL ORDER BY seq LIMIT 1";
+
 /// The group's pending plaintext: its bytes, and when its oldest pending
 /// message was received (`None`: nothing pending).
 ///
@@ -183,15 +190,8 @@ fn pending_add(tx: &mut dyn Tx, group_id: &str, n: i64) -> Result<(), StorageErr
 ///
 /// [`StorageError::Backend`].
 pub fn pending_load(tx: &dyn Tx, group_id: &str) -> Result<(i64, Option<i64>), StorageError> {
-    let bytes = tx.query(
-        "SELECT bytes FROM inbox_pending_bytes WHERE group_id = ?",
-        &[t(group_id)],
-    )?;
-    let oldest = tx.query(
-        "SELECT received_at FROM inbox WHERE state = 'pending' AND group_id = ? \
-         AND delivery IS NOT NULL ORDER BY seq LIMIT 1",
-        &[t(group_id)],
-    )?;
+    let bytes = tx.query(PENDING_BYTES, &[t(group_id)])?;
+    let oldest = tx.query(PENDING_OLDEST, &[t(group_id)])?;
     Ok((
         bytes
             .first()
@@ -558,12 +558,26 @@ mod tests {
     use crate::platform::{MemoryStorage, Storage as _};
 
     /// A group's pending rows are an index range in `seq` order: SQLite
-    /// searches `inbox_pending` and sorts nothing, with or without an
-    /// adapter's acks to skip.
+    /// searches `inbox_pending` for the rows after the last one taken (a
+    /// range on `seq`, so a wake never reads what an adapter already took)
+    /// and sorts nothing, with or without an adapter's acks to skip; and the
+    /// group's pending load finds its rows by their indexes, the oldest
+    /// without a sort. Plans, not times: what a wake
+    /// reads doesn't grow with what is pending.
     #[test]
     fn a_groups_pending_rows_are_read_from_the_index_in_order() {
         let db = MemoryStorage::new();
         crate::store::schema::prepare(&db).unwrap();
+        let plan = |sql: &str, params: &[SqlValue]| -> Vec<String> {
+            db.transaction(|tx| tx.query(&format!("EXPLAIN QUERY PLAN {sql}"), params))
+                .unwrap()
+                .iter()
+                .filter_map(|r| match r.last() {
+                    Some(SqlValue::Text(d)) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
         for adapter in [false, true] {
             let sql = pending_sql(true, adapter);
             let mut params = vec![t("g"), SqlValue::Integer(0)];
@@ -571,24 +585,38 @@ mod tests {
                 params.push(t("a"));
             }
             params.push(SqlValue::Integer(10));
-            let plan = db
-                .transaction(|tx| tx.query(&format!("EXPLAIN QUERY PLAN {sql}"), &params))
-                .unwrap();
-            let detail: Vec<String> = plan
-                .iter()
-                .filter_map(|r| match r.last() {
-                    Some(SqlValue::Text(d)) => Some(d.clone()),
-                    _ => None,
-                })
-                .collect();
+            let detail = plan(&sql, &params);
             assert!(
-                detail
-                    .iter()
-                    .any(|d| d.starts_with("SEARCH inbox USING INDEX inbox_pending")),
+                detail.iter().any(|d| d.starts_with(
+                    "SEARCH inbox USING INDEX inbox_pending (state=? AND group_id=? AND seq>?)"
+                )),
                 "{detail:?}"
             );
             assert!(
-                !detail.iter().any(|d| d.contains("TEMP B-TREE")),
+                !detail
+                    .iter()
+                    .any(|d| d.contains("TEMP B-TREE") || d.starts_with("SCAN inbox")),
+                "{detail:?}"
+            );
+        }
+        // Each found by its index, the oldest without a sort.
+        for (sql, search) in [
+            (
+                PENDING_BYTES,
+                "SEARCH inbox_pending_bytes USING INDEX \
+                 sqlite_autoindex_inbox_pending_bytes_1 (group_id=?)",
+            ),
+            (
+                PENDING_OLDEST,
+                "SEARCH inbox USING INDEX inbox_pending (state=? AND group_id=?)",
+            ),
+        ] {
+            let detail = plan(sql, &[t("g")]);
+            assert!(detail.iter().any(|d| d.starts_with(search)), "{detail:?}");
+            assert!(
+                !detail
+                    .iter()
+                    .any(|d| d.starts_with("SCAN") || d.contains("TEMP B-TREE")),
                 "{detail:?}"
             );
         }

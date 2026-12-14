@@ -1319,4 +1319,28 @@ pub(super) mod tests {
             "nor its commitment"
         );
     }
+
+    /// The inner `seq` counts 1, 2, 3 from a store that kept none, and goes
+    /// on from the one kept (`Store.next_seq`): it outlasts the transaction
+    /// that took it.
+    #[test]
+    fn the_inner_seq_counts_on_from_the_one_kept() {
+        let (_dir, node, _group) = node();
+        let databases = node.databases().unwrap();
+        let store = databases.store();
+        store
+            .transaction(|tx| {
+                tx.execute("DELETE FROM kv WHERE key = 'inner_seq'", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        let taken: Vec<i64> = (0..3)
+            .map(|_| store.transaction(|tx| next_seq(tx)).unwrap())
+            .collect();
+        assert_eq!(taken, [1, 2, 3]);
+        store
+            .transaction(|tx| crate::store::kv::set(tx, "inner_seq", "41"))
+            .unwrap();
+        assert_eq!(store.transaction(|tx| next_seq(tx)), Ok(42));
+    }
 }

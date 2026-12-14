@@ -457,6 +457,56 @@ fn handlings_are_counted_cleared_and_purged() {
     assert!(store.clear("m1").is_err());
 }
 
+/// What the outbox queued and how often a message was tried outlast a
+/// restart: the queue goes out in its order, a count goes on from where it
+/// was, and the purge forgets only a key untouched since its cutoff (one
+/// first counted before it but tried again after stays).
+#[test]
+fn the_outbox_and_the_attempts_outlast_a_reopen() {
+    use agentconnect_runtime::inbound::Attempts;
+    use agentconnect_runtime::store::{attempts, outbox};
+
+    // A new data directory, its outbox empty.
+    let dir = tempfile::tempdir().unwrap();
+    let keys = MemoryKeyStore::new();
+    keys.put(DB_KEY, &Sha256::digest(b"agentconnect/test/reopen"))
+        .unwrap();
+    let reopen = || Store::new(DataDir::open(dir.path(), &keys).unwrap().daemon);
+    let payload = |n: u8| {
+        agentconnect_runtime::pyjson::loads(format!("{{\"n\": {n}}}").as_bytes(), 4).unwrap()
+    };
+
+    let store = reopen();
+    let first = store
+        .transaction(|tx| {
+            let first = outbox::enqueue(tx, "app", Some("g1"), &payload(1), 10)?;
+            outbox::enqueue(tx, "app", Some("g1"), &payload(2), 11)?;
+            Ok(first)
+        })
+        .unwrap();
+    let tried: Vec<i64> = (0..3).map(|_| store.attempt("a", 10).unwrap()).collect();
+    assert_eq!(tried, [1, 2, 3]);
+    assert_eq!(store.attempt("b", 20), Ok(1));
+    drop(store);
+
+    let store = reopen();
+    let next = store.transaction(|tx| outbox::next(&*tx)).unwrap().unwrap();
+    assert_eq!((next.seq, next.payload), (first, payload(1)));
+    assert_eq!(store.attempt("a", 30), Ok(4));
+    store.transaction(|tx| attempts::purge(tx, 25)).unwrap();
+    assert_eq!(
+        store.attempt("b", 40),
+        Ok(1),
+        "untouched since the cutoff: gone"
+    );
+    assert_eq!(
+        store.attempt("a", 40),
+        Ok(5),
+        "tried after the cutoff: kept"
+    );
+    assert_eq!(store.count("a"), Ok(5));
+}
+
 /// Event marks the Python store wouldn't write are refused: a sequence
 /// that isn't a number, and a notified flag that isn't one either (refused,
 /// where the Python's `bool()` would read `'x'` as notified).

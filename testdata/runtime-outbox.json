@@ -67,6 +67,7 @@
 {"op":"enqueue","args":{"kind":"frame","group_id":null,"payload":"{\"msg_id\": null, \"env\": {\"msg_id\": \"c\"}}","now":1735689600},"result":38},
 {"op":"update","args":{"seq":38,"payload":"{\"msg_id\": null, \"env\": {\"msg_id\": \"c\"}}","state":"done"},"result":null},
 {"op":"row","args":{"seq":38},"result":{"seq":38,"kind":"frame","group_id":null,"payload":"{\"msg_id\": \"c\"}","state":"done"}},
+{"op":"row","args":{"seq":9999},"result":null},
 {"op":"next","args":{},"result":{"seq":1,"kind":"frame","group_id":null,"payload":"{\"frame\": {\"t\": \"group.create\", \"group_id\": \"fIdXQ_h9VnIUKzSKeIp6xw\", \"epoch\": 0, \"msg_id\": \"2KYRzzqzpEFuvE94_kgoDQ\"}, \"msg_id\": \"2KYRzzqzpEFuvE94_kgoDQ\"}","state":"queued"}},
 {"op":"enqueue","args":{"kind":"frame","group_id":null,"payload":"{\"msg_id\": \"m14\", \"frame\": {\"group_id\": \"g3\"}}","now":1735689601},"result":39},
 {"op":"enqueue","args":{"kind":"commit","group_id":"fIdXQ_h9VnIUKzSKeIp6xw","payload":"{\"msg_id\": \"m12\", \"intent\": {\"type\": \"remove_instances\", \"request_id\": \"r1\", \"identity\": \"ac:v0:alice\"}}","now":1735689602},"result":40},
