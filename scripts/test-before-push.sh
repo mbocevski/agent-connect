@@ -86,9 +86,18 @@ fi
 # __pycache__. What isn't seen: an untracked file that is not ignored, made and
 # removed again during the run (a module the tests import, say). One that is
 # left shows in the status above.
-# shellcheck disable=SC2016 # the command is the inner shell's, and expands there
-newer='find "$@" -prune -cnewer "$SINCE" -print'
-touched="$(git -C "$root" ls-files -z | (cd "$root" && SINCE="$since" xargs -0 sh -c "$newer" sh) | LC_ALL=C sort -u)"
+# `find -cnewer` where there is one (GNU, BSD); busybox's find has none, so there
+# the change times come from `stat`, in whole seconds (a change in the second
+# before $since was made isn't told apart: the run began after it).
+if find . -maxdepth 0 -cnewer "$since" >/dev/null 2>&1; then
+    # shellcheck disable=SC2016 # the command is the inner shell's, and expands there
+    newer='find "$@" -prune -cnewer "$SINCE" -print'
+    touched="$(git -C "$root" ls-files -z | (cd "$root" && SINCE="$since" xargs -0 sh -c "$newer" sh) | LC_ALL=C sort -u)"
+else
+    limit="$(stat -c %Y "$since" 2>/dev/null || stat -f %m "$since")"
+    touched="$(git -C "$root" ls-files -z | (cd "$root" && xargs -0 stat -c '%Z %n') \
+        | awk -v limit="$limit" '$1 > limit { sub(/^[0-9]+ /, ""); print }' | LC_ALL=C sort -u)"
+fi
 while IFS= read -r path; do
     [[ -z "$path" ]] || fail "$path was changed while the tests ran; not recording a tested commit"
 done <<<"$touched"
