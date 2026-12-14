@@ -288,6 +288,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`Engine._causing`). Once it commits, its events are handed to the
     /// events worker and the delivery workers woken if it asked.
     ///
+    /// An error means nothing was kept. Once it commits, its result is
+    /// answered whatever fails after: an event not handed on is logged by
+    /// its kind and left unnotified for the events worker.
+    ///
     /// # Errors
     ///
     /// The body's failure, or the store's: either way it rolled back.
@@ -348,16 +352,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Committed: the groups found gone are forgotten, then the adapters
         // hear about its events, then the delivery workers and the outbox
         // wake, in that order, and each step runs whatever an earlier one
-        // met: a committed row is never left waiting for a later wake. The
-        // first failure is answered once all have run.
+        // met. Whatever fails after the commit, the result is answered: a
+        // caller that retried on an error would repeat what is already
+        // recorded (a send queued twice). An event not handed on stays
+        // recorded and unnotified, for the events worker, which recording it
+        // already woke.
         for group_id in forget.take() {
             self.forget_group(&group_id);
         }
-        let mut first = None;
         for event in batch.take() {
             if let Err(failure) = emit::queue(self, &event) {
                 tracing::warn!(kind = ?failure.kind, "event_not_handed_on");
-                first.get_or_insert(failure);
             }
         }
         if wake.get() {
@@ -366,6 +371,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if outbox.get() {
             self.wake_outbox();
         }
-        first.map_or(Ok(done), Err)
+        Ok(done)
     }
 }
