@@ -1,91 +1,42 @@
 //! The events worker on the node (`Engine._events`): recorded events handed
 //! to the host's adapters, one worker per group and adapter, by
 //! [`runner::Events`](crate::runner::Events) over [`notify`](crate::notify)'s
-//! rules. This is the node's side: [`Notifying`] over its store, the
-//! adapters a group goes to ([`targets`](crate::targets)), the view an
-//! adapter is shown, and the runner's start and close.
-//!
-//! An adapter that fails every time, or never returns, holds up only its
-//! own worker: each (group, adapter) has a worker of its own, and a
-//! hand-over that hangs ends at the handlers' timeout and is tried again
-//! after the backoff. What an adapter raises never reaches this side as
-//! text: its hand-over only answers that it should be tried again.
+//! rules. This is the node's side: [`Notifying`] over its store and the
+//! host's [`Adapters`]; [`Node::start_adapters`] starts it.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::adapters::{Adapters, Handler, store_failure, view};
 use super::inbound::stopped;
-use super::{ClockRef, Node, lock};
-use crate::delivery::{Adapter, Gate, Handlers, Settings};
+use super::{ClockRef, Node};
 use crate::inbound::{BoxFuture, Failure};
 use crate::notify::{Marks, Notifying, Row};
-use crate::platform::{Spawn, StorageError, Timer, Transport, Tx};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::runner::Events;
-use crate::store::{events, groups};
-use crate::targets::{self, Registered};
+use crate::store::events;
 
 /// How many of a group's events a worker reads at a time (`unnotified_for`'s
 /// `limit`).
 const PAGE: i64 = 100;
 
-/// The node's handlers' clock and timer.
-type Handler<M> = Handlers<ClockRef, Arc<M>>;
-
-/// The events runner while it runs: what the node's stop closes.
-pub(super) struct Running<T: Transport, M: Timer> {
-    runner: Events<Host<T, M>, ClockRef, Arc<M>>,
-    gate: Arc<Gate<ClockRef, Arc<M>>>,
-    handlers: Vec<Arc<Handler<M>>>,
-    grace: Duration,
-}
-
 /// The events worker's host over the node.
 pub(super) struct Host<T: Transport, M: Timer> {
     node: Weak<Node<T, M>>,
-    /// The adapters, in the order the host registered them.
-    handlers: Vec<Arc<Handler<M>>>,
-    restricted: Vec<bool>,
-    /// The config's adapter list (`daemon.adapters`).
-    config: Vec<String>,
-    /// Listed adapters already warned about as not registered.
-    warned: Mutex<HashSet<String>>,
-}
-
-fn store_failure(e: &StorageError) -> Failure {
-    Failure::of_storage(e)
+    adapters: Arc<Adapters<M>>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Host<T, M> {
+    pub(super) fn new(node: Weak<Node<T, M>>, adapters: Arc<Adapters<M>>) -> Self {
+        Self { node, adapters }
+    }
+
     fn node(&self) -> Result<Arc<Node<T, M>>, Failure> {
         self.node.upgrade().ok_or_else(stopped)
     }
 
     fn tx<R>(&self, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> Result<R, Failure> {
         self.node()?.tx(f)
-    }
-
-    fn registered(&self) -> Vec<Registered<'_>> {
-        self.handlers
-            .iter()
-            .zip(&self.restricted)
-            .map(|(h, restricted)| Registered {
-                name: h.name(),
-                restricted: *restricted,
-            })
-            .collect()
-    }
-
-    /// The group's list as written and whether it is a tier group.
-    fn listed(&self, group_id: Option<&str>) -> Result<(Vec<String>, bool), Failure> {
-        let group = match group_id {
-            Some(g) => self.tx(|tx| groups::get(tx, g))?,
-            None => None,
-        };
-        let pinned = group.as_ref().and_then(|g| g.adapters.as_deref());
-        let tier = group.as_ref().is_some_and(|g| g.tier);
-        Ok((targets::listed(pinned, &self.config), tier))
     }
 }
 
@@ -127,19 +78,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Notifying for Host<T, M> {
     }
 
     fn adapter_names(&self, group_id: Option<&str>) -> Result<Vec<String>, Failure> {
-        let (listed, tier) = self.listed(group_id)?;
-        let registered = self.registered();
-        for name in targets::unregistered(&registered, &listed, tier) {
-            if lock(&self.warned).insert(name.clone()) {
-                tracing::warn!(adapter = %name, "adapter_not_registered");
-            }
-        }
-        Ok(targets::adapter_names(&registered, &listed, tier))
+        self.tx(|tx| self.adapters.adapter_names(tx, group_id))
     }
 
     fn unavailable(&self, group_id: Option<&str>) -> Result<Option<Vec<String>>, Failure> {
-        let (listed, tier) = self.listed(group_id)?;
-        Ok(targets::unavailable(&self.registered(), &listed, tier))
+        self.tx(|tx| self.adapters.unavailable(tx, group_id))
     }
 
     fn settle_events(&self, group_id: Option<&str>, names: &[String]) -> Result<i64, Failure> {
@@ -169,10 +112,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Notifying for Host<T, M> {
     }
 
     fn handlers(&self, adapter: &str) -> Option<&Handler<M>> {
-        self.handlers
-            .iter()
-            .find(|h| h.name() == adapter)
-            .map(AsRef::as_ref)
+        self.adapters.get(adapter).map(|e| e.handlers.as_ref())
     }
 
     fn transaction(
@@ -214,122 +154,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Notifying for Host<T, M> {
     }
 }
 
-/// What an adapter learns about the group (`GroupView`), if it still
-/// exists (`_view`): its id, name, purpose, epoch, floor mode and who holds
-/// the floor as this instance sees it.
-fn view(tx: &dyn Tx, group_id: &str) -> Result<Option<Json>, StorageError> {
-    let Some(g) = groups::get(tx, group_id)? else {
-        return Ok(None);
-    };
-    let floor = match g.policy.get("floor") {
-        None => "free".to_owned(),
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    };
-    let holder = crate::store::floor::get(tx, group_id)?.and_then(|(holder, _)| holder);
-    Ok(Some(Json::Object(vec![
-        ("group_id".into(), Json::String(g.group_id)),
-        ("name".into(), Json::String(g.name)),
-        ("purpose".into(), Json::String(g.purpose)),
-        ("epoch".into(), Json::Number(g.epoch.into())),
-        ("floor".into(), Json::String(floor)),
-        (
-            "floor_holder".into(),
-            holder.map_or(Json::Null, Json::String),
-        ),
-    ])))
-}
-
-impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Start the events worker (`Engine._events`) for `adapters`, in the
-    /// order the host registered them, with the handlers' timeout and
-    /// backoff `settings`: the recorded events not every adapter has are
-    /// handed over now, and each new one as it is recorded. A second start
-    /// does nothing.
-    ///
-    /// # Errors
-    ///
-    /// The settings the handlers' backoff refuses.
-    pub fn start_events(
-        self: &Arc<Self>,
-        adapters: Vec<Arc<dyn Adapter>>,
-        settings: Settings,
-        config_adapters: Vec<String>,
-        spawn: &Arc<dyn Spawn>,
-    ) -> Result<(), crate::backoff::BackoffError> {
-        let gate = Gate::new(
-            ClockRef(Arc::clone(&self.clock)),
-            Arc::clone(&self.timer),
-            settings,
-        )?;
-        let restricted = adapters.iter().map(|a| a.restricted()).collect();
-        let handlers: Vec<Arc<Handler<M>>> = adapters
-            .into_iter()
-            .map(|a| Handlers::new(a, Arc::clone(&gate)))
-            .collect();
-        let host = Arc::new(Host {
-            node: Arc::downgrade(self),
-            handlers: handlers.clone(),
-            restricted,
-            config: config_adapters,
-            warned: Mutex::new(HashSet::new()),
-        });
-        let rng = super::child(&self.backoff_rng);
-        let runner = Events::new(host, Arc::clone(&gate), rng);
-        let running = Running {
-            runner,
-            gate,
-            handlers,
-            grace: settings.cancel_grace,
-        };
-        if self.events_running.set(running).is_err() {
-            return Ok(());
-        }
-        let Some(running) = self.events_running.get() else {
-            return Ok(());
-        };
-        running.runner.start(Arc::clone(spawn));
-        running.runner.wake();
-        let node = Arc::downgrade(self);
-        self.spawn_worker(&**spawn, "events_wake", move || {
-            let node = node.clone();
-            Box::pin(async move {
-                let Some(node) = node.upgrade() else {
-                    return;
-                };
-                loop {
-                    node.events_woken().await;
-                    if let Some(running) = node.events_running.get() {
-                        running.runner.wake();
-                    }
-                }
-            })
-        });
-        Ok(())
-    }
-
-    /// Close the events worker, if it runs: the hand-overs under way get
-    /// the grace to finish, then are cancelled. Whether every handler
-    /// stopped.
-    pub(super) async fn close_events(&self) -> bool {
-        match self.events_running.get() {
-            Some(running) => running.gate.close(running.grace, &running.handlers).await,
-            None => true,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use agentconnect_core::clock::FakeClock;
 
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::delivery::{Adapter, Settings};
     use crate::delivery::{Handover, Outcome, View};
     use crate::emit::Event;
     use crate::log::Record;
+    use crate::node::lock;
     use crate::node::test_support::node_on;
+    use crate::platform::Spawn;
     use crate::platform::{ManualTimer, NativeTransport, SqlValue, TokioSpawn};
 
     type Native = Node<NativeTransport, ManualTimer>;
@@ -422,7 +262,7 @@ mod tests {
             .iter()
             .map(|a| Arc::clone(a) as Arc<dyn Adapter>)
             .collect();
-        node.start_events(
+        node.start_adapters(
             list,
             SETTINGS,
             config.iter().map(|s| (*s).to_owned()).collect(),
@@ -570,7 +410,7 @@ mod tests {
         settle().await;
         let stopping = tokio::spawn({
             let node = Arc::clone(&node);
-            async move { node.close_events().await }
+            async move { node.close_adapters().await }
         });
         settle().await;
         timer.advance(SETTINGS.timeout);
@@ -581,13 +421,7 @@ mod tests {
     }
 
     fn host(node: &Arc<Native>, config: &[&str]) -> Host<NativeTransport, ManualTimer> {
-        Host {
-            node: Arc::downgrade(node),
-            handlers: Vec::new(),
-            restricted: Vec::new(),
-            config: config.iter().map(|s| (*s).to_owned()).collect(),
-            warned: Mutex::new(HashSet::new()),
-        }
+        Host::new(Arc::downgrade(node), Adapters::with_config(config))
     }
 
     /// The host's own reads and writes over the node: an event's marks, a
@@ -673,13 +507,10 @@ mod tests {
             });
             assert!(failed.is_err(), "step {step}");
         }
-        let gone = Host::<NativeTransport, ManualTimer> {
-            node: std::sync::Weak::new(),
-            handlers: Vec::new(),
-            restricted: Vec::new(),
-            config: Vec::new(),
-            warned: Mutex::new(HashSet::new()),
-        };
+        let gone = Host::<NativeTransport, ManualTimer>::new(
+            std::sync::Weak::new(),
+            Adapters::with_config(&[]),
+        );
         assert_eq!(gone.unnotified_groups().unwrap_err().reason, "stopped");
         assert_eq!(
             gone.transaction(&mut |_| Ok(())).unwrap_err().reason,
@@ -696,7 +527,7 @@ mod tests {
         let (_dir, node, group, _timer) = started(&[&a], &["a"]);
         let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
         let b = Recorder::new("b", Mode::Ack);
-        node.start_events(
+        node.start_adapters(
             vec![b.clone() as Arc<dyn Adapter>],
             SETTINGS,
             vec!["b".into()],
