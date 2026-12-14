@@ -416,6 +416,38 @@ pub fn unnotified_for(
     )
 }
 
+/// Mark accepted for `adapter` the group's unnotified events its kind
+/// couldn't see when they were recorded: a restricted endpoint those with
+/// no `restricted_seq`, any other adapter those with no `agent_seq`. An
+/// adapter is handed only what its kind could see then, whatever the group's
+/// row says now, and these still settle. Returns how many.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn pass_unseen(
+    tx: &mut dyn Tx,
+    group_id: Option<&str>,
+    adapter: &str,
+    restricted: bool,
+) -> Result<i64, StorageError> {
+    let seen = if restricted {
+        "restricted_seq"
+    } else {
+        "agent_seq"
+    };
+    let done = tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO event_acks (event_id, adapter) \
+             SELECT event_id, ? FROM events WHERE notified = 0 AND event_id IS NOT NULL \
+             AND (agent_seq IS NOT NULL OR restricted_seq IS NOT NULL) AND group_id IS ? \
+             AND {seen} IS NULL"
+        ),
+        &[t(adapter), opt(group_id)],
+    )?;
+    Ok(i64::try_from(done.changes).unwrap_or(i64::MAX))
+}
+
 /// Mark notified the group's events every one of `targets` has (with no
 /// target, all of them). Returns how many.
 ///
