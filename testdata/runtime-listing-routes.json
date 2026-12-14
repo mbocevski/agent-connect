@@ -1,0 +1,29 @@
+{
+"about": "the listing routes' handlers over a stand-in manager that records each call",
+"cases": [
+{"route":"withdraw","caller":"human","body":{"force":null},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{"force":true},"call":{"name":"withdraw","force":true,"human":true}},
+{"route":"withdraw","caller":"human","body":{"force":false},"call":{"name":"withdraw","force":false,"human":false}},
+{"route":"withdraw","caller":"human","body":{"force":"yes"},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{"force":"true"},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{"force":1},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{"force":0},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{"force":[]},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{"force":{}},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"human","body":{},"call":{"name":"withdraw","force":false,"human":false}},
+{"route":"withdraw","caller":"agent","body":{"force":null},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{"force":true},"call":{"name":"withdraw","force":true,"human":false}},
+{"route":"withdraw","caller":"agent","body":{"force":false},"call":{"name":"withdraw","force":false,"human":false}},
+{"route":"withdraw","caller":"agent","body":{"force":"yes"},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{"force":"true"},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{"force":1},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{"force":0},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{"force":[]},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{"force":{}},"error":{"status":400,"code":"bad_request"}},
+{"route":"withdraw","caller":"agent","body":{},"call":{"name":"withdraw","force":false,"human":false}},
+{"route":"preview","caller":"human","body":{"directory":"directory.example.org","card":"{}","token":"{}"},"call":{"name":"preview","body":{"directory":"directory.example.org","card":"{}","token":"{}"}}},
+{"route":"publish","caller":"human","body":{"directory":"directory.example.org","card":"{}","token":"{}","content_sha256":"0000000000000000000000000000000000000000000000000000000000000000"},"call":{"name":"publish","body":{"directory":"directory.example.org","card":"{}","token":"{}","content_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}},
+{"route":"preview","caller":"human","body":{},"call":{"name":"preview","body":{}}},
+{"route":"publish","caller":"human","body":{},"call":{"name":"publish","body":{}}}
+]
+}

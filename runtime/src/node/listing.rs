@@ -30,6 +30,7 @@ use crate::directory::{DirectoryClient, DirectoryError};
 use crate::emit::Recording;
 use crate::inbound::{BoxFuture, Failure};
 use crate::listing::manager::{ListingError, ListingHost, ListingManager, Withdrawn};
+use crate::ownerfile::fetch_owner_file;
 use crate::platform::{
     Clock, FailpointError, PinnedTransport, Spawn, StorageError, Timer, Transport,
 };
@@ -39,6 +40,20 @@ use crate::store::Store;
 
 /// What the node asks of its listing manager.
 pub(crate) trait ListingPort: Send + Sync {
+    /// What publishing `body` would sign, for the human to check
+    /// ([`ListingManager::preview`]), an owner domain's file fetched over
+    /// the node's own transport.
+    fn preview<'a>(
+        &'a self,
+        body: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Value, ListingError>>;
+
+    /// The human's publish ([`ListingManager::publish`]).
+    fn publish<'a>(
+        &'a self,
+        body: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Value, ListingError>>;
+
     /// Withdraw the listing (`ListingManager.withdraw`).
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>>;
 
@@ -69,6 +84,26 @@ where
     T: Transport + PinnedTransport + 'static,
     M: Timer + 'static,
 {
+    fn preview<'a>(
+        &'a self,
+        body: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Value, ListingError>> {
+        Box::pin(async move {
+            let host = self.host();
+            let fetch = async |domain: &str| {
+                fetch_owner_file(&*host.transport, &*host.timer, &*host.clock, domain).await
+            };
+            ListingManager::preview(self, body, fetch).await
+        })
+    }
+
+    fn publish<'a>(
+        &'a self,
+        body: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Value, ListingError>> {
+        Box::pin(ListingManager::publish(self, body))
+    }
+
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>> {
         Box::pin(ListingManager::withdraw(self, force, human))
     }
@@ -392,6 +427,7 @@ mod tests {
     use crate::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
     use crate::identity::Seeded;
     use crate::node::Options;
+    use crate::node::api::Caller;
     use crate::platform::{
         FakeClock, HttpRequest, HttpResponse, KeyStore as _, MemoryConnection, MemoryKeyStore,
         MemoryPinnedTransport, MemoryTransport, SqlValue, Storage as _, TokioSpawn, TokioTimer,
@@ -895,5 +931,131 @@ mod tests {
         agentconnect_core::encoding::b64(
             &Rng::for_test("node-listing/token").array::<16>().unwrap(),
         )
+    }
+
+    /// A publish request for the node's own identity: its token signed by
+    /// a directory key the config now pins, the card the form reads, and
+    /// `owner_domain` when given.
+    fn publish_body(node: &Listed, cfg: &mut Config, owner_domain: Option<&str>) -> Json {
+        let dk = agentconnect_core::listing::DirectoryKey::generate(&Rng::for_test(
+            "node-listing/directory-key",
+        ))
+        .unwrap();
+        cfg.directories[0].keys = vec![dk.public_key()];
+        let grant = agentconnect_core::listing::TokenGrant {
+            directory: DIRECTORY.into(),
+            name: "planner".into(),
+            identity: node.identity.id(),
+            owner_domain: None,
+            issued_at: u64::try_from(START - 3600).unwrap(),
+            expires_at: u64::try_from(START + 30 * 86_400).unwrap(),
+        };
+        let token = dk
+            .issue_token(&Rng::for_test("node-listing/token-id"), &grant)
+            .unwrap();
+        let token: Value = serde_json::from_slice(&token.to_json().unwrap()).unwrap();
+        let mut body = json!({
+            "directory": DIRECTORY,
+            "card": {
+                "name": "Release planner",
+                "description": "Plans release trains.",
+                "version": "1.0.0",
+                "defaultInputModes": ["text/plain"],
+                "defaultOutputModes": ["text/plain"],
+                "skills": [{"id": "plan", "name": "Planning", "description": "Plans.",
+                    "tags": ["planning"]}],
+            },
+            "token": token,
+        });
+        if let Some(domain) = owner_domain {
+            body["owner_domain"] = json!(domain);
+        }
+        Json::from(&body)
+    }
+
+    /// A manager over the node, as `start_listings` keeps it.
+    fn managed(node: &Arc<Listed>, cfg: &Config) {
+        let manager = Arc::new(ListingManager::new(node.listing_host(cfg).unwrap()));
+        manager.load_doors().unwrap();
+        assert!(node.listings.set(manager).is_ok());
+    }
+
+    /// The routes over the node's own manager: the preview shows what the
+    /// node would sign, an owner domain's file fetched over the node's
+    /// transport (a name it can't resolve: unreachable, a warning); the
+    /// publish registers a door and, the directory answering 503, retries
+    /// with the same bytes; the agent's withdrawal then closes the door,
+    /// and its attempt to force one is the human's to make.
+    #[tokio::test]
+    async fn the_listing_routes_run_on_the_nodes_manager() {
+        let (_dir, node, _group, mut cfg, both) = node();
+        let shown = publish_body(&node, &mut cfg, Some("owner.example.org"));
+        managed(&node, &cfg);
+        let digest = HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        let preview = Value::from(&node.listing_preview(&human, &shown).await.unwrap());
+        assert_eq!(preview["identity"], json!(node.identity.id()));
+        assert_eq!(preview["owner_domain"], json!("owner.example.org"));
+        let codes: Vec<&Value> = preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| &w["code"])
+            .collect();
+        assert!(
+            codes.contains(&&json!("owner_file_unreachable")),
+            "{codes:?}"
+        );
+        assert!(
+            both.rest.requests().is_empty(),
+            "a preview registers nothing"
+        );
+
+        let mut body = Value::from(&publish_body(&node, &mut cfg, None));
+        let sha = Value::from(
+            &node
+                .listing_preview(&human, &Json::from(&body))
+                .await
+                .unwrap(),
+        )["content_sha256"]
+            .clone();
+        body["content_sha256"] = sha;
+        let published = Value::from(
+            &node
+                .listing_publish(&human, &Json::from(&body))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(published["name"], json!("planner"));
+        assert_eq!(published["retrying"], json!(true), "{published}");
+        assert!(
+            both.rest
+                .requests()
+                .iter()
+                .any(|r| r.method == "POST" && r.url.ends_with("/v0/doors")),
+            "a door registered"
+        );
+
+        let forced = json!({"force": true});
+        let refused = node
+            .listing_withdraw(&Caller::Agent, &Json::from(&forced))
+            .await
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (403, "human_only"));
+        let withdrawn = Value::from(
+            &node
+                .listing_withdraw(&Caller::Agent, &Json::from(&json!({})))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(withdrawn["name"], json!("planner"));
+        assert_eq!(withdrawn["forced"], json!(false));
+        assert!(
+            both.rest
+                .requests()
+                .iter()
+                .any(|r| r.method == "DELETE" && r.url.contains("/v0/doors/")),
+            "its door closed"
+        );
     }
 }
