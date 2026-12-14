@@ -42,6 +42,18 @@ root="$(cd "$here/../.." && pwd)"
 
 run_tests() {
     local out status started="$SECONDS"
+    # The tests build the workspace. With no CARGO_TARGET_DIR that is this
+    # checkout's own target/, tens of gigabytes under the home directory for
+    # each checkout; a directory of its own under /tmp (scripts/target-dir.sh)
+    # keeps the cache between pushes and the home directory free.
+    if [[ -z "${CARGO_TARGET_DIR:-}" && -d /tmp && -w /tmp ]]; then
+        if ! CARGO_TARGET_DIR="$("$root/scripts/target-dir.sh" "$root")"; then
+            echo "fast-tests: there is no safe build directory under /tmp (see above); set CARGO_TARGET_DIR to build elsewhere"
+            exit 1
+        fi
+        export CARGO_TARGET_DIR
+        echo "fast-tests: CARGO_TARGET_DIR is not set: building in $CARGO_TARGET_DIR (set it to build elsewhere)"
+    fi
     echo "fast-tests: running the fast tier: $1"
     out="$(mktemp)" || exit 1
     "$root/scripts/suite-lock.sh" just test >"$out" 2>&1

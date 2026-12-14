@@ -28,7 +28,9 @@
 # whoever runs the train, so run the train only on PRs that have been reviewed.
 # Before each rebase the workspace's artifacts in a shared cargo target
 # (CARGO_TARGET_DIR) are cleaned, so the push's tests never run a binary another
-# checkout built (scripts/clean-workspace-artifacts.sh).
+# checkout built (scripts/clean-workspace-artifacts.sh). With none named, that
+# target is a directory of the train's own under a per-user root in /tmp
+# (scripts/target-dir.sh), not the checkout's target/ under the home directory.
 #
 # The wait is for the gates, not for every check: the required checks
 # (.github/required-checks.txt) and the code scanning ones (`CodeQL` and each
@@ -244,7 +246,9 @@ update_branch() {
     if ! (
         cd "$checkout"
         # shellcheck disable=SC2030  # meant for this subshell alone
-        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$("$here/target-dir.sh" "$root" train)}" || exit 1
+        [[ -n "$CARGO_TARGET_DIR" ]] || exit 1
+        export CARGO_TARGET_DIR
         # A target shared between checkouts keeps what other (maybe removed)
         # checkouts built there, and the push's tests would run it: forget the
         # workspace's own artifacts first (see the script).
@@ -767,7 +771,8 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
     # As for a rebase: the push's tests never run a binary another checkout
     # built in a shared target. (Chained: errexit is off inside this `if`.)
     # shellcheck disable=SC2031  # the caller's value, not the rebase subshell's
-    target="${CARGO_TARGET_DIR:-$root/target}"
+    target="${CARGO_TARGET_DIR:-$("$here/target-dir.sh" "$root" train)}"
+    [[ -n "$target" ]] || stop_batch "there is no safe build directory under /tmp (see above); set CARGO_TARGET_DIR"
     if ! (
         cd "$dir" && CARGO_TARGET_DIR="$target" "$here/clean-workspace-artifacts.sh" . || exit 1
         # shellcheck source=scripts/ssh-keepalive.sh
