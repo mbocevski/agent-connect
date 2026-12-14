@@ -525,6 +525,9 @@ nothing else: no door key, no listing, no card text.
   `msg_id` (up to 64 characters) in their `accepted` or `error` reply, and
   otherwise the group or invite id. `epoch_conflict` errors carry
   `current_epoch`.
+- A repeated `invite.consume` from the inviter with a `msg_id` that already
+  spent a use is answered `accepted` and spends nothing; the relay keeps
+  those ids as long as the invite.
 - The SQLite store writes through a single connection, so every write is
   serialised; queue drains and lookups use up to four read-only
   connections, which in WAL mode neither wait for the writer nor hold it

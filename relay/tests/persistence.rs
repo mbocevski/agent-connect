@@ -3,8 +3,8 @@
 use agentconnect_relay::SqliteStore;
 use agentconnect_relay::proto::Kind;
 use agentconnect_relay::store::{
-    CreateGroupOutcome, CreateInviteOutcome, DeleteWhen, DirectOutcome, GroupOutcome, GroupSend,
-    InviteRecord, Limits, NewMessage, RevokeOutcome, Store,
+    ConsumeOutcome, CreateGroupOutcome, CreateInviteOutcome, DeleteWhen, DirectOutcome,
+    GroupOutcome, GroupSend, InviteRecord, Limits, NewMessage, RevokeOutcome, Store,
 };
 
 const NOW: u64 = 1_735_689_600_000;
@@ -87,6 +87,41 @@ async fn state_survives_a_restart_and_migrations_are_idempotent() {
             .await
             .unwrap(),
         DirectOutcome::Duplicate
+    );
+}
+
+#[tokio::test]
+async fn a_consume_repeated_after_a_relay_restart_spends_nothing() {
+    // The relay records a consume's msg_id in its store, so a repeat that
+    // arrives after the relay restarted is still answered without a use.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.db");
+    let spec = path.to_str().unwrap();
+    {
+        let s = SqliteStore::open(spec).await.unwrap();
+        s.create_invite(&invite(NOW / 1000 + 3600), 10, NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.consume_invite("inv-1", A, Some("use-1"), NOW)
+                .await
+                .unwrap(),
+            ConsumeOutcome::Consumed { uses_left: 2 }
+        );
+    }
+    let s = SqliteStore::open(spec).await.unwrap();
+    assert_eq!(
+        s.consume_invite("inv-1", A, Some("use-1"), NOW)
+            .await
+            .unwrap(),
+        ConsumeOutcome::Repeated
+    );
+    assert_eq!(s.get_invite("inv-1").await.unwrap().unwrap().uses_left, 2);
+    assert_eq!(
+        s.consume_invite("inv-1", A, Some("use-2"), NOW)
+            .await
+            .unwrap(),
+        ConsumeOutcome::Consumed { uses_left: 1 }
     );
 }
 
@@ -305,7 +340,7 @@ async fn only_open_invites_count_toward_the_per_mailbox_quota() {
         CreateInviteOutcome::Created
     );
     for _ in 0..3 {
-        s.consume_invite("inv-1", A, NOW).await.unwrap();
+        s.consume_invite("inv-1", A, None, NOW).await.unwrap();
     }
     assert_eq!(
         s.create_invite(&numbered(6, later), 3, NOW).await.unwrap(),

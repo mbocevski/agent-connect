@@ -158,7 +158,7 @@ async fn every_status_renders() {
     let consumed = h
         .relay
         .store()
-        .consume_invite(&exhausted, &mailbox, h.relay.now_ms())
+        .consume_invite(&exhausted, &mailbox, None, h.relay.now_ms())
         .await
         .unwrap();
     assert!(matches!(
