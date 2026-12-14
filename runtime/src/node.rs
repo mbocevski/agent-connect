@@ -57,6 +57,7 @@ use crate::relay::{
 };
 use crate::tokens::{TokenError, Tokens};
 
+mod adapters;
 pub mod api;
 mod apply;
 mod decide;
@@ -321,8 +322,9 @@ pub struct Node<T: Transport, M: Timer> {
     cleanup_departed_roles: bool,
     /// The listing manager, once started ([`Node::start_listings`]).
     listings: std::sync::OnceLock<Arc<dyn listing::ListingPort>>,
-    /// The events worker, once started ([`Node::start_events`]).
-    events_running: std::sync::OnceLock<notify::Running<T, M>>,
+    /// The host's adapters and the events worker, once started
+    /// ([`Node::start_adapters`]).
+    adapters: adapters::State<T, M>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -527,7 +529,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
             cleanup_departed_roles: config.groups_cleanup_departed_roles,
             listings: std::sync::OnceLock::new(),
-            events_running: std::sync::OnceLock::new(),
+            adapters: adapters::State::default(),
         })
     }
 
@@ -773,7 +775,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub async fn stop(&self) {
         self.stop.send_replace(true);
         self.link.stop();
-        self.close_events().await;
+        self.close_adapters().await;
         let mut running = self.running.subscribe();
         let _ = running.wait_for(|n| *n == 0).await;
         drop(lock(&self.databases).take());

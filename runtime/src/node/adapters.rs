@@ -1,0 +1,269 @@
+//! The host's adapters on the node (`Engine.start`'s adapters): the one
+//! registry of them, in the order the host registered them, each with its
+//! boundary ([`Handlers`]) behind one [`Gate`]; the adapters a group goes to
+//! ([`targets`]); the view an adapter is shown; and the start and close of
+//! the runners that hand over through them (the events worker,
+//! [`notify`](super::notify)).
+//!
+//! An adapter that fails every time, or never returns, holds up only its
+//! own workers: each (group, adapter) has a worker of its own, and a
+//! hand-over that hangs ends at the handlers' timeout and is tried again
+//! after the backoff. What an adapter raises never reaches this side as
+//! text: its hand-over only answers that it should be tried again.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{ClockRef, Node, lock, notify};
+use crate::delivery::{Adapter, Gate, Handlers, Settings};
+use crate::inbound::Failure;
+use crate::platform::{Spawn, StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::runner::Events;
+use crate::store::groups;
+use crate::targets::{self, Registered};
+
+/// The node's handlers' clock and timer.
+pub(super) type Handler<M> = Handlers<ClockRef, Arc<M>>;
+
+/// One registered adapter.
+pub(super) struct Entry<M: Timer> {
+    /// Its boundary: every hand-over to it goes through these; its name is
+    /// theirs.
+    pub(super) handlers: Arc<Handler<M>>,
+    /// It is one of the restricted tier's endpoints.
+    pub(super) restricted: bool,
+}
+
+/// The host's adapters, in the order it registered them.
+pub(super) struct Adapters<M: Timer> {
+    entries: Vec<Entry<M>>,
+    /// The config's adapter list (`daemon.adapters`).
+    config: Vec<String>,
+    /// Listed adapters already warned about as not registered.
+    warned: Mutex<HashSet<String>>,
+}
+
+impl<M: Timer + 'static> Adapters<M> {
+    fn registered(&self) -> Vec<Registered<'_>> {
+        self.entries
+            .iter()
+            .map(|e| Registered {
+                name: e.handlers.name(),
+                restricted: e.restricted,
+            })
+            .collect()
+    }
+
+    /// The group's list as written and whether it is a tier group.
+    fn listed(
+        &self,
+        tx: &dyn Tx,
+        group_id: Option<&str>,
+    ) -> Result<(Vec<String>, bool), StorageError> {
+        let group = match group_id {
+            Some(g) => groups::get(tx, g)?,
+            None => None,
+        };
+        let pinned = group.as_ref().and_then(|g| g.adapters.as_deref());
+        let tier = group.as_ref().is_some_and(|g| g.tier);
+        Ok((targets::listed(pinned, &self.config), tier))
+    }
+
+    /// The adapters the group goes to, in order (`adapter_names`); a listed
+    /// one that isn't registered is warned about once.
+    pub(super) fn adapter_names(
+        &self,
+        tx: &dyn Tx,
+        group_id: Option<&str>,
+    ) -> Result<Vec<String>, StorageError> {
+        let (listed, tier) = self.listed(tx, group_id)?;
+        let registered = self.registered();
+        for name in targets::unregistered(&registered, &listed, tier) {
+            if lock(&self.warned).insert(name.clone()) {
+                tracing::warn!(adapter = %name, "adapter_not_registered");
+            }
+        }
+        Ok(targets::adapter_names(&registered, &listed, tier))
+    }
+
+    /// The group's listed adapters when none of them runs (`unavailable`).
+    pub(super) fn unavailable(
+        &self,
+        tx: &dyn Tx,
+        group_id: Option<&str>,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        let (listed, tier) = self.listed(tx, group_id)?;
+        Ok(targets::unavailable(&self.registered(), &listed, tier))
+    }
+
+    /// None registered, the config listing `config` (tests only).
+    #[cfg(test)]
+    pub(super) fn with_config(config: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Vec::new(),
+            config: config.iter().map(|s| (*s).to_owned()).collect(),
+            warned: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// The adapter registered as `name`, if one is.
+    pub(super) fn get(&self, name: &str) -> Option<&Entry<M>> {
+        self.entries.iter().find(|e| e.handlers.name() == name)
+    }
+}
+
+/// What an adapter learns about the group (`GroupView`), if it still
+/// exists (`_view`): its id, name, purpose, epoch, floor mode and who holds
+/// the floor as this instance sees it.
+pub(super) fn view(tx: &dyn Tx, group_id: &str) -> Result<Option<Json>, StorageError> {
+    let Some(g) = groups::get(tx, group_id)? else {
+        return Ok(None);
+    };
+    let floor = match g.policy.get("floor") {
+        None => "free".to_owned(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let holder = crate::store::floor::get(tx, group_id)?.and_then(|(holder, _)| holder);
+    Ok(Some(Json::Object(vec![
+        ("group_id".into(), Json::String(g.group_id)),
+        ("name".into(), Json::String(g.name)),
+        ("purpose".into(), Json::String(g.purpose)),
+        ("epoch".into(), Json::Number(g.epoch.into())),
+        ("floor".into(), Json::String(floor)),
+        (
+            "floor_holder".into(),
+            holder.map_or(Json::Null, Json::String),
+        ),
+    ])))
+}
+
+/// Why the host's adapters can't be started.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum StartError {
+    /// The handlers' timeout and backoff settings are refused.
+    #[error("the adapters' backoff settings are refused")]
+    Backoff(#[from] crate::backoff::BackoffError),
+    /// Two adapters registered under one name: a hand-over looks an adapter
+    /// up by its name, so one of them could get what the other's groups
+    /// are meant to get (a restricted tier's endpoint and a plain adapter,
+    /// say). Python's adapters are a dict by name, so it never has two.
+    #[error("two adapters are registered as {0}")]
+    Duplicate(String),
+}
+
+/// The node's adapters, once started.
+pub(super) struct State<T: Transport, M: Timer> {
+    running: std::sync::OnceLock<Running<T, M>>,
+}
+
+impl<T: Transport, M: Timer> Default for State<T, M> {
+    fn default() -> Self {
+        Self {
+            running: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// The registry and its runners while they run: what the node's stop
+/// closes.
+pub(super) struct Running<T: Transport, M: Timer> {
+    events: Events<notify::Host<T, M>, ClockRef, Arc<M>>,
+    gate: Arc<Gate<ClockRef, Arc<M>>>,
+    handlers: Vec<Arc<Handler<M>>>,
+    grace: Duration,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Register the host's `adapters`, in the order given, and start the
+    /// events worker (`Engine._events`) over them, with the handlers'
+    /// timeout and backoff `settings`: the recorded events not every
+    /// adapter has are handed over now, and each new one as it is recorded.
+    /// A second start does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The settings the handlers' backoff refuses, or two adapters with one
+    /// name; nothing is started either way.
+    pub fn start_adapters(
+        self: &Arc<Self>,
+        adapters: Vec<Arc<dyn Adapter>>,
+        settings: Settings,
+        config_adapters: Vec<String>,
+        spawn: &Arc<dyn Spawn>,
+    ) -> Result<(), StartError> {
+        let mut names = HashSet::new();
+        if let Some(twice) = adapters.iter().find(|a| !names.insert(a.name().to_owned())) {
+            return Err(StartError::Duplicate(twice.name().to_owned()));
+        }
+        let gate = Gate::new(
+            ClockRef(Arc::clone(&self.clock)),
+            Arc::clone(&self.timer),
+            settings,
+        )?;
+        let entries: Vec<Entry<M>> = adapters
+            .into_iter()
+            .map(|a| Entry {
+                restricted: a.restricted(),
+                handlers: Handlers::new(a, Arc::clone(&gate)),
+            })
+            .collect();
+        let handlers = entries.iter().map(|e| Arc::clone(&e.handlers)).collect();
+        let registry = Arc::new(Adapters {
+            entries,
+            config: config_adapters,
+            warned: Mutex::new(HashSet::new()),
+        });
+        let events = Events::new(
+            Arc::new(notify::Host::new(Arc::downgrade(self), registry)),
+            Arc::clone(&gate),
+            super::child(&self.backoff_rng),
+        );
+        let running = Running {
+            events,
+            gate,
+            handlers,
+            grace: settings.cancel_grace,
+        };
+        if self.adapters.running.set(running).is_err() {
+            return Ok(());
+        }
+        let Some(running) = self.adapters.running.get() else {
+            return Ok(());
+        };
+        running.events.start(Arc::clone(spawn));
+        running.events.wake();
+        let node = Arc::downgrade(self);
+        self.spawn_worker(&**spawn, "events_wake", move || {
+            let node = node.clone();
+            Box::pin(async move {
+                let Some(node) = node.upgrade() else {
+                    return;
+                };
+                loop {
+                    node.events_woken().await;
+                    if let Some(running) = node.adapters.running.get() {
+                        running.events.wake();
+                    }
+                }
+            })
+        });
+        Ok(())
+    }
+
+    /// Close the runners, if they run: the hand-overs under way get the
+    /// grace to finish, then are cancelled. Whether every handler stopped.
+    pub(super) async fn close_adapters(&self) -> bool {
+        match self.adapters.running.get() {
+            Some(running) => running.gate.close(running.grace, &running.handlers).await,
+            None => true,
+        }
+    }
+}
+
+/// A store failure as the runners take it.
+pub(super) fn store_failure(e: &StorageError) -> Failure {
+    Failure::of_storage(e)
+}
