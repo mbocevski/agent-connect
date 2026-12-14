@@ -8,6 +8,8 @@ Provides the deterministic-testing toolkit described in TESTING.md:
 * ``fake_clock``, ``test_seed`` and ``rng`` fixtures.
 * ``short_tmp``: a directory short enough to hold a Unix socket.
 * Hypothesis profiles: ``dev`` (default), ``ci`` (derandomized) and ``nightly``.
+* A failing test is named the moment it fails (``FAILED <nodeid>``), so a run that
+  is cut off before the summary still says which tests failed.
 * ``@pytest.mark.quarantine``: such tests are skipped unless
   ``AC_RUN_QUARANTINE=1`` (the nightly run sets it).
 """
@@ -128,6 +130,23 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = kept
+
+
+def pytest_report_teststatus(report: pytest.TestReport, config: pytest.Config) -> None:
+    """Name a failure when its report arrives, not only in the closing summary.
+
+    A run that a time limit cuts off (a CI job's) never prints the summary,
+    and the progress dots carry no names, so a failure at 96% was lost. This
+    hook sees every report where the terminal is: under xdist the controller,
+    which gets the workers' reports (a worker has no reporter and says
+    nothing). It returns nothing, so the status pytest reports is unchanged.
+    """
+    if not report.failed:
+        return
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        word = "FAILED" if report.when == "call" else "ERROR"
+        reporter.write_line(f"{word} {report.nodeid}", flush=True)
 
 
 @pytest.fixture

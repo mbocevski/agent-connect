@@ -253,3 +253,34 @@ def test_hypothesis_profiles_are_registered() -> None:
     nightly = settings.get_profile("nightly")
     assert nightly.derandomize is False
     assert nightly.max_examples > ci.max_examples
+
+
+def test_a_failure_is_named_as_it_happens(project: pytest.Pytester) -> None:
+    project.makepyfile(
+        "def test_good(): pass\n"
+        "def test_bad(): assert False\n"
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def broken(): raise RuntimeError('x')\n"
+        "def test_errors(broken): pass\n"
+    )
+    result = project.runpytest_subprocess("-p", "no:cacheprovider", "-q")
+    out = result.stdout.str()
+    # Before the summary (which starts at the "FAILURES" banner), where a cut-off run ends.
+    early = out.split("= FAILURES =")[0]
+    assert "FAILED test_a_failure_is_named_as_it_happens.py::test_bad" in early
+    assert "ERROR test_a_failure_is_named_as_it_happens.py::test_errors" in early
+    assert "test_good" not in early
+
+
+@pytest.mark.timeout(120)
+def test_a_failure_is_named_as_it_happens_under_xdist(project: pytest.Pytester) -> None:
+    project.makepyfile(
+        "import pytest\n@pytest.mark.parametrize('n', range(6))\ndef test_case(n): assert n != 3\n"
+    )
+    result = project.runpytest_subprocess("-n", "2", "-p", "no:cacheprovider", "-q")
+    early = result.stdout.str().split("= FAILURES =")[0]
+    assert (
+        early.count("FAILED test_a_failure_is_named_as_it_happens_under_xdist.py::test_case[3]")
+        == 1
+    )
