@@ -622,17 +622,37 @@ async fn an_upgrade_refused_at_the_cap_is_tried_again_after_the_backoff() {
         .await
         .unwrap()
         .unwrap();
+    // The relay sees the link's upgrade request, and refuses it.
     let mut request = [0u8; 4096];
-    let _ = tcp.read(&mut request).await.unwrap();
-    tcp.write_all(
-        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    )
-    .await
-    .unwrap();
+    let read = tcp.read(&mut request).await.unwrap();
+    assert!(
+        request[..read].starts_with(b"GET /v0/ws"),
+        "an upgrade request: {:?}",
+        String::from_utf8_lossy(&request[..read])
+    );
+    // The link may close its side as soon as it reads the refusal, so the
+    // write can find the socket gone (EPIPE on some systems): the upgrade is
+    // refused either way.
+    let _ = tcp
+        .write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
     drop(tcp);
-    // The link waits out its backoff: the manual timer moves on only as the
-    // test says, past whatever it waits for, until the link connects again.
+    // The link waits out its backoff before it tries again: it waits on the
+    // manual timer, not connected and not connecting.
     let next = tokio::spawn(async move { listener.accept().await.unwrap() });
+    tokio::time::timeout(HANG, async {
+        while timer.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the link waits on its backoff");
+    assert!(!next.is_finished(), "no new connection before the backoff");
+    assert!(!link.connected());
+    // The manual timer moves on only as the test says, past whatever it
+    // waits for, until the link connects again.
     let (tcp, _) = tokio::time::timeout(HANG, async {
         loop {
             if next.is_finished() {
