@@ -361,6 +361,67 @@ def test_files_that_are_not_tracked_may_be_written_during_the_run(checkout: Chec
     assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
 
 
+def test_ignored_entries_made_during_the_run_in_directories_of_tracked_files_still_record(
+    checkout: Checkout,
+) -> None:
+    """The first run in a checkout makes .venv, .pytest_cache and __pycache__:
+    git ignores them, nothing tracked is touched, and the directories that hold
+    tracked files have their change time moved all the same."""
+    (checkout.work / ".gitignore").write_text(
+        ".venv/\n.pytest_cache/\n__pycache__/\n", encoding="utf-8"
+    )
+    (checkout.work / "sub").mkdir()
+    checkout.git("add", ".gitignore")
+    checkout.commit("sub/m.txt", "m\n", "chore: ignore caches, add sub")
+    working = checkout.tmp / "bin" / "just"
+    working.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\n'
+        'mkdir -p "$PWD/.venv" "$PWD/.pytest_cache" "$PWD/sub/__pycache__"\n'
+        'echo x >"$PWD/.venv/x"\necho x >"$PWD/sub/__pycache__/y"\n'
+        'echo "fast-tests: passed in 0 s"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
+
+
+def test_an_entry_git_does_not_ignore_added_during_the_run_records_nothing(
+    checkout: Checkout,
+) -> None:
+    """Made beside the ignored ones: untracked and left, so the status says it."""
+    (checkout.work / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    checkout.git("add", ".gitignore")
+    checkout.git("commit", "-qm", "chore: ignore venv")
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\nmkdir -p "$PWD/.venv" && echo x >"$PWD/new_module.py"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert not checkout.marker.exists()
+
+
+def test_an_ignored_entry_removed_during_the_run_records_nothing(checkout: Checkout) -> None:
+    """Removed, or made again: either way a directory of tracked files changed
+    by more than an addition, and what the tests saw may not be what is there."""
+    (checkout.work / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+    checkout.git("add", ".gitignore")
+    checkout.git("commit", "-qm", "chore: ignore scratch")
+    (checkout.work / "scratch").mkdir()
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\nrm -rf "$PWD/scratch" && mkdir "$PWD/scratch"\n'
+        'echo "fast-tests: passed in 0 s"\n',
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert "was changed while the tests ran" in result.stderr
+    assert not checkout.marker.exists()
+
+
 def test_a_tracked_file_moved_aside_and_back_during_the_run_records_nothing(
     checkout: Checkout,
 ) -> None:
