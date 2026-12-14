@@ -392,286 +392,286 @@ note = ""
 ["test_a2a_facade.py::test_a_cancel_names_the_bound_instance"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_task_requests.py::test_the_task_is_bound_to_the_instance_that_opened_it",
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
     "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
 ]
-note = ""
+note = "Pins that the facade's cancel goes to the instance its task is bound to. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_connection_whose_user_cant_be_read_is_closed_too"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/node/fresh.rs::what_cant_be_read_is_stale_and_held",
     "harness/tests/test_inbox_retention.py::test_nothing_is_purged_when_the_journal_cant_be_read",
     "harness/tests/test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user",
 ]
-note = ""
+note = "Pins that the facade's Unix socket closes a connection whose peer credentials can't be read. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_decision_before_the_wait_is_kept"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_multi_adapter.py::test_a_second_handler_that_ignores_its_cancellation_waits_or_is_kept",
     "runtime/src/policy/tests.rs::decision_helpers",
     "runtime/src/send/safety_tests.rs::the_decision_is_the_one_of_the_policy",
 ]
-note = ""
+note = "Pins the facade's hold tracking: a send_failed event or decision that arrives before the wait is kept and the first word wins. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_failed_push_logs_no_url"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = ["harness/tests/test_a2a_facade.py::test_facade_push_notifications"]
-note = ""
+note = "Pins that the facade's push sender logs a failed push with ids only, never the URL or its query secret. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_failed_send_fails_the_task"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_a_rejected_or_expired_held_send_ends_the_task",
     "harness/tests/test_a2a_facade.py::test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task",
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
 ]
-note = ""
+note = "Pins that a refused send ends the facade's task as failed with the refusal code. Only the fake group sender leans on the runtime (it raises DaemonError from agentconnect.runtime.engine); keep it with a fake sender that raises the adapter interface's send error instead."
 
 ["test_a2a_facade.py::test_a_group_request_to_one_member_takes_only_that_members_reply"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
     "testdata/runtime-group-members.json",
     "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
 ]
-note = ""
+note = "Pins the facade's reply routing: a group request whose metadata.to names one member takes only that member's reply. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_member_addressed_request_takes_only_that_members_reply"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
     "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
     "harness/tests/test_a2a_facade.py::test_cancelling_a_held_facade_request_withdraws_the_send",
 ]
-note = ""
+note = "Pins the facade's member path: a request on /m/<member>/ takes only that member's reply. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_member_path_request_names_its_member_as_the_addressee"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
     "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
     "harness/tests/test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member",
 ]
-note = ""
+note = "Pins that a member-path request is sent with that member as its addressee. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_push_config_off_loopback_is_refused_when_it_is_set"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
     "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
     "harness/tests/test_a2a_inbound.py::test_a_long_stream_is_not_cut_off_but_a_flood_is",
 ]
-note = ""
+note = "Pins that the facade refuses a push config whose URL is not literal loopback when it is set. Only the fake group sender leans on the runtime (it raises DaemonError from agentconnect.runtime.engine); keep it with a fake sender that raises the adapter interface's send error instead."
 
 ["test_a2a_facade.py::test_a_request_to_several_members_names_no_addressee"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
     "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
     "harness/tests/test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member",
 ]
-note = ""
+note = "Pins that a request naming several members keeps the group's floor rules: no single addressee, any of them may answer. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_stored_push_url_off_loopback_is_refused_at_send_time"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
     "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
     "harness/tests/test_a2a_facade.py::test_a_held_send_is_reported_not_timed_out",
 ]
-note = ""
+note = "Pins that a stored push URL off loopback is refused again when the notification is sent. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_a_task_is_bound_to_the_instance_that_answered"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_task_requests.py::test_the_task_is_bound_to_the_instance_that_opened_it",
     "harness/tests/test_task_requests.py::test_only_the_task_bound_to_the_request_is_exempt",
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
 ]
-note = ""
+note = "Pins that the facade binds a task to the replica instance that answered first and names it in follow-ups and cancel. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_another_members_reply_in_a_free_group_triggers_the_local_agent"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
     "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
     "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
 ]
-note = ""
+note = "Pins that in a free group another member's reply is not taken as the answer but is handed on to the local agent. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_another_members_reply_to_a_member_request_is_context"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
     "harness/tests/test_task_requests.py::test_a_request_that_asked_another_member_exempts_nothing",
     "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
 ]
-note = ""
+note = "Pins that another member's reply to a member-addressed request is context, not the task's answer. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_another_users_connection_is_closed_before_it_is_read"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
     "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_rejoined_isnt_closed_for_a_connection_from_before",
 ]
-note = ""
+note = "Pins that the facade's Unix socket closes another OS user's connection before reading it. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_cancel_before_any_reply_and_when_the_cancel_cannot_be_sent"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
     "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
     "harness/tests/test_a2a_inbound.py::test_a_task_cancel_is_held_with_require_approval",
 ]
-note = ""
+note = "Pins the facade's cancel before any reply, and its answer when the cancel send is refused. Only the fake group sender leans on the runtime (it raises DaemonError from agentconnect.runtime.engine); keep it with a fake sender that raises the adapter interface's send error instead."
 
 ["test_a2a_facade.py::test_facade_asgi_edges"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_one_to_one_facade",
     "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
     "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
 ]
-note = ""
+note = "Pins the facade's ASGI edges: non-HTTP scopes ignored, a non-loopback client refused with 403, and the per-group apps capped at MAX_GROUPS. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_no_reply_in_time_fails_the_task"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task",
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
     "harness/tests/test_a2a_inbound.py::test_streaming_task_round_trip",
 ]
-note = ""
+note = "Pins that the facade fails a task when no reply comes within its timeout. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_replies_without_reply_to_are_not_routed"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_loop_guard.py::test_replies_name_what_they_reply_to",
     "harness/tests/test_task_requests.py::test_a_task_update_without_reply_to_answers_its_request",
     "harness/tests/test_a2a_facade.py::test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task",
 ]
-note = ""
+note = "Pins that a delivery without reply_to is not routed to any facade task. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_task_events_and_a_closing_message"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
     "harness/tests/test_a2a_inbound.py::test_streaming_task_round_trip",
     "harness/tests/test_safety_policy.py::test_held_messages_expire_silently_with_an_event",
 ]
-note = ""
+note = "Pins how the facade turns replies into A2A task, status and artifact events, ignores malformed and foreign ones, and closes on a message. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_the_early_decision_buffer_is_bounded"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_poison_messages.py::test_to_and_addressee_are_bounded",
     "runtime/src/policy/tests.rs::decision_helpers",
     "runtime/src/send/safety_tests.rs::the_decision_is_the_one_of_the_policy",
 ]
-note = ""
+note = "Pins that the facade's buffer of early hold decisions keeps only the newest MAX_EARLY. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_the_early_decision_buffer_keeps_only_own_holds_for_a_while"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/limits/tests.rs::loads_keeps_the_edges_it_can_hold",
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "runtime/src/node/apply.rs::the_daemon_keeps_its_own_messages_by_kind",
 ]
-note = ""
+note = "Pins that the early-decision buffer keeps only the facade's own holds and sweeps them after an hour. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_the_facade_on_a_socket_serves_its_own_user"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_one_to_one_facade",
     "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
     "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
 ]
-note = ""
+note = "Pins that the facade on a Unix socket serves a client of its own OS user. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_facade.py::test_the_facade_socket_replaces_a_stale_one_only"]
 area = "a2a_facade"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_a2a_facade.py::test_one_to_one_facade",
     "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
     "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
 ]
-note = ""
+note = "Pins that the facade replaces a stale socket file but refuses a path that is not a socket. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
 
 ["test_a2a_task_map.py::test_a_peer_cannot_push_another_peers_tasks_out"]
 area = "a2a_task_map"
@@ -9924,8 +9924,8 @@ note = ""
 ["test_sse.py::test_a_gap_is_signalled_when_the_count_limit_dropped_items"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
 candidates = [
     "harness/tests/test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped",
     "runtime/src/limits/tests.rs::a_rate_window_never_counts_past_its_limit",
@@ -9936,146 +9936,146 @@ note = ""
 ["test_sse.py::test_a_message_handed_over_again_is_not_appended_twice"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/delivery/tests.rs::a_dropped_delivery_is_recorded_and_not_handed_over_again",
     "runtime/tests/node.rs::a_recorded_message_is_never_recorded_again_as_unchecked",
     "harness/tests/test_mcp.py::test_a_message_whose_ack_missed_the_owner_is_returned_again_after_the_takeover",
 ]
-note = ""
+note = "Pins that the SSE adapter publishes a re-delivered message once (keyed by msg_id). It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_a_restricted_hub_reads_the_restricted_feed"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = []
-note = ""
+note = "Pins that a restricted SSE adapter reads only the restricted feed and refuses a store without one. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_a_resume_from_before_the_window_gets_a_gap_event"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_headless.py::test_sse_resume_past_the_retention_window_gets_a_gap_event",
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
     "testdata/runtime-events.json",
 ]
-note = ""
+note = "Pins the sse_gap event (missed_through, resumed_from, id moved past the hole) on a resume from before the retention window. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_a_slow_consumer_is_dropped_and_can_resume"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_headless.py::test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume",
     "harness/tests/test_rules_auto.py::test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connection_ended",
 ]
-note = ""
+note = "Pins back-pressure: a subscriber whose queue overflows is dropped, delivery goes back to RETRY, and it can resume from its last id. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_an_empty_feed_has_last_seq_zero"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
 candidates = ["core/src/operator.rs::unset_is_empty"]
 note = ""
 
 ["test_sse.py::test_events_are_published_with_their_event_id"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_event_retention.py::test_unread_human_events_outlive_their_retention",
     "harness/tests/test_headless.py::test_events_reach_the_sdk_once_with_their_ids",
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
 ]
-note = ""
+note = "Pins event framing (id, event, data lines), event_id dedupe and that the adapter does not originate sends. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_group_filter_applies_to_replay_and_live"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_group_acceptance.py::test_a_group_of_five_lives_through_every_change_and_converges",
     "harness/tests/test_headless.py::test_sse_filters_by_group_and_refuses_without_the_adapter",
     "harness/tests/test_headless.py::test_the_json_events_log_filters_by_group_and_carries_event_ids",
 ]
-note = ""
+note = "Pins that the stream's group filter applies to both the replay and live items. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_items_are_purged_after_the_retention_window"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_headless.py::test_sse_resume_past_the_retention_window_gets_a_gap_event",
     "testdata/runtime-retention.json",
 ]
-note = ""
+note = "Pins the SSE adapter's retention: purge after the window, already-queued items stay, and the purged payload is gone from the database after reopening. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The at-rest check needs the real encrypted store, so keep that part against the node's store."
 
 ["test_sse.py::test_malformed_resume_ids_start_live"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = []
-note = ""
+note = "Pins that a malformed Last-Event-ID starts the stream live, with no replay. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_no_listener_means_retry_so_the_daemon_keeps_the_message"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/node/apply.rs::the_daemon_keeps_its_own_messages_by_kind",
     "harness/tests/test_fail_alone.py::test_a_message_that_crashes_the_daemon_fails_alone_after_the_bound",
     "harness/tests/test_delivery_waits.py::test_a_retry_that_keeps_failing_moves_the_clock_at_most_the_horizon",
 ]
-note = ""
+note = "Pins that the SSE adapter answers RETRY for a group nobody listens to and ACK once a subscriber for that group exists. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_nothing_is_purged_from_an_empty_or_fresh_feed"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_inbox_retention.py::test_nothing_is_purged_when_the_journal_cant_be_read",
     "harness/tests/test_headless.py::test_nothing_is_written_to_the_feed_without_the_sse_adapter",
     "runtime/tests/store.rs::a_feed_purge_with_nothing_to_drop_keeps_the_mark",
 ]
-note = ""
+note = "runtime/tests/store.rs::a_feed_purge_with_nothing_to_drop_keeps_the_mark pins a purge with nothing older and the kept mark; a new test must also show a purge of an empty feed returns 0, an item stamped exactly at the cut-off is kept, one a second past it goes, and the purge mark becomes its seq."
 
 ["test_sse.py::test_resume_replays_after_the_given_id"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = ["core/src/ledger.rs::an_id_or_a_ref_seen_before_is_a_replay"]
-note = ""
+note = "Pins Last-Event-ID resumption: replay after the given id, then live items; no id means live only. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_resume_survives_a_new_hub_on_the_same_store"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "core/src/provider.rs::rekey_moves_the_store_to_the_new_key",
     "harness/tests/test_headless.py::test_sse_resume_survives_a_daemon_restart",
     "runtime/src/platform/keystore.rs::put_new_stores_only_where_nothing_is",
 ]
-note = ""
+note = "Pins that a new SSE adapter over the same feed resumes from an id the old one gave. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The fake host must persist across the two adapters."
 
 ["test_sse.py::test_the_feed_is_bounded"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
 candidates = [
     "harness/tests/test_poison_messages.py::test_to_and_addressee_are_bounded",
     "harness/tests/test_expiry.py::test_parked_frames_are_bounded_and_deduplicated",
@@ -10086,34 +10086,34 @@ note = ""
 ["test_sse.py::test_the_purger_runs_on_the_clock"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "core/src/clock.rs::system_clock_is_after_2025",
     "core/src/clock.rs::default_fake_clock_is_2025",
     "harness/tests/test_readme.py::test_readme_quickstart_runs",
 ]
-note = ""
+note = "Pins that the adapter's purger wakes on the clock and is stopped by close. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_sse.py::test_the_restricted_feed_is_its_own"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
 candidates = ["runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons"]
 note = ""
 
 ["test_sse.py::test_wait_listeners"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "harness/tests/test_daemon_flows.py::test_cards_wait_for_the_verification_gate",
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
     "harness/tests/test_mcp.py::test_cancelling_a_wait_leases_nothing",
 ]
-note = ""
+note = "Pins the SSE adapter's wait_listeners for a subscriber appearing and going. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
 
 ["test_store.py::test_a_delivery_is_done_once_every_target_has_it"]
 area = "store"
