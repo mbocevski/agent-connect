@@ -1544,10 +1544,9 @@ mod tests {
             .find(|r| r.event == "event_not_handed_on")
             .expect("the failed hand-off is logged");
         assert!(
-            logged.fields.contains(&(
-                "event_type".to_owned(),
-                serde_json::Value::from("out_of_sync")
-            )),
+            logged
+                .fields
+                .contains(&("type".to_owned(), serde_json::Value::from("out_of_sync"))),
             "{:?}",
             logged.fields
         );

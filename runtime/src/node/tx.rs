@@ -401,7 +401,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         for event in batch.take() {
             if let Err(failure) = emit::queue(self, &event) {
                 tracing::warn!(
-                    event_type = %event.kind,
+                    r#type = %event.kind,
                     kind = ?failure.kind,
                     "event_not_handed_on"
                 );

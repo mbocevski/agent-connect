@@ -136,8 +136,8 @@ fn not_built(call: Call) -> NotBuilt {
                 tracing::info!(reason = e.kind().as_str(), "commit_not_built");
                 NotBuilt::Refused
             }
-            other => {
-                tracing::info!(reason = other.as_str(), "commit_not_built");
+            _ => {
+                tracing::info!(reason = e.kind().as_str(), "commit_not_built");
                 NotBuilt::Other
             }
         },
