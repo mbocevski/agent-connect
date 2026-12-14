@@ -759,7 +759,12 @@ class A2AAdapter:
         self._client, self._plain = client, plain
         LOG.info("a2a_card_loaded", signature=status, skills=len(card.skills))
         if self._capabilities_changed is not None:
-            self._capabilities_changed()
+            try:
+                self._capabilities_changed()
+            except Exception:  # the host's failure, not the card's
+                # The card is loaded either way: a host that couldn't take
+                # the news reads capabilities() when it next asks.
+                LOG.warning("capabilities_notify_failed", adapter=self.name)
         return True
 
     def _forget(self, group_id: str) -> None:

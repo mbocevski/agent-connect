@@ -643,6 +643,35 @@ async def test_a_card_that_loads_late_tells_the_host(sockdir: Path, tmp_path: Pa
         await agent.stop()
 
 
+async def test_a_host_that_fails_to_take_the_news_leaves_the_card_loaded(
+    hello: AgentServer, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A host whose callback raises is its own failure: the card loads all
+    # the same, deliveries go on, and the failure is logged by the
+    # adapter's name alone.
+    adapter = A2AAdapter(A2AOptions(local_agent_url=hello.url, data_dir=tmp_path))
+
+    def broken() -> None:
+        msg = "the host's own bug"
+        raise RuntimeError(msg)
+
+    adapter.bind_capabilities_changed(broken)
+    sent = Sent()
+    await adapter.on_outbound(sent)
+    try:
+        assert adapter.capabilities().agent_card is not None
+        d = delivery("m1", text("hi"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+    finally:
+        await adapter.aclose()
+    failed = [
+        e for e in log_events(capsys.readouterr().err) if e["event"] == "capabilities_notify_failed"
+    ]
+    assert len(failed) == 1
+    assert failed[0]["adapter"] == "a2a"
+    assert "the host's own bug" not in str(failed[0])
+
+
 async def test_the_agent_going_away_after_its_card_is_a_retry(tmp_path: Path) -> None:
     agent = AgentServer(HelloWorldExecutor(), "brief")
     await agent.start()
