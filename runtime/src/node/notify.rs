@@ -579,4 +579,133 @@ mod tests {
         settle().await;
         assert!(stopping.await.unwrap(), "every handler stopped");
     }
+
+    fn host(node: &Arc<Native>, config: &[&str]) -> Host<NativeTransport, ManualTimer> {
+        Host {
+            node: Arc::downgrade(node),
+            handlers: Vec::new(),
+            restricted: Vec::new(),
+            config: config.iter().map(|s| (*s).to_owned()).collect(),
+            warned: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// The host's own reads and writes over the node: an event's marks, a
+    /// transaction whose body fails (its failure as the body gave it, and
+    /// nothing kept), a store failure inside one, the view of a group gone
+    /// and of each floor a policy may hold, and the list of an event with no
+    /// group (the config's).
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_host_reads_and_writes_through_the_node() {
+        let (_dir, node, group, _timer) = started(&[], &[]);
+        let h = host(&node, &["x", "y"]);
+        emit(&node, &group, "member_spoke", 0);
+        let id = match &node
+            .tx(|tx| tx.query("SELECT event_id FROM events", &[]))
+            .unwrap()[0][0]
+        {
+            SqlValue::Text(id) => id.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!h.event_marked(&id, "x").unwrap());
+        h.mark_event(&id, "x").unwrap();
+        assert!(h.event_marked(&id, "x").unwrap());
+        h.mark_notified(&id).unwrap();
+        assert_eq!(unnotified(&node), 0);
+
+        let failed = h.transaction(&mut |m| {
+            m.mark_event(&id, "y")?;
+            Err(Failure::of_storage(&StorageError::Backend("body".into())))
+        });
+        assert_eq!(
+            failed.unwrap_err().reason,
+            Failure::of_storage(&StorageError::Backend("body".into())).reason
+        );
+        assert!(!h.event_marked(&id, "y").unwrap(), "rolled back");
+        let kept = h.transaction(&mut |m| {
+            assert!(!m.event_marked(&id, "y")?);
+            m.mark_notified(&id)
+        });
+        assert!(kept.is_ok());
+
+        assert_eq!(h.adapter_names(None).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            h.unavailable(None).unwrap(),
+            Some(vec!["x".into(), "y".into()])
+        );
+        assert_eq!(h.view("AAAAAAAAAAAAAAAAAAAAAA").unwrap(), None);
+        let floor = |policy: &str| {
+            node.tx(|tx| {
+                tx.execute(
+                    "UPDATE groups SET policy = ? WHERE group_id = ?",
+                    &[SqlValue::Text(policy.into()), SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+            h.view(&group).unwrap().unwrap().get("floor").cloned()
+        };
+        assert_eq!(floor("{}"), Some(Json::String("free".into())));
+        assert_eq!(
+            floor(r#"{"floor": "moderated"}"#),
+            Some(Json::String("moderated".into()))
+        );
+        assert_eq!(floor(r#"{"floor": 3}"#), Some(Json::String("3".into())));
+    }
+
+    /// A store failure inside the host's transaction is the store's, and a
+    /// host whose node is gone answers that it stopped, pulses nothing and
+    /// sleeps through at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_store_and_a_gone_node_answer_as_such() {
+        let (_dir, node, _group, _timer) = started(&[], &[]);
+        node.tx(|tx| {
+            tx.execute("DROP TABLE event_acks", &[])?;
+            tx.execute("DROP TABLE events", &[]).map(drop)
+        })
+        .unwrap();
+        let h = host(&node, &[]);
+        for step in 0..3 {
+            let failed = h.transaction(&mut |m| match step {
+                0 => m.mark_event("e", "x"),
+                1 => m.event_marked("e", "x").map(drop),
+                _ => m.mark_notified("e"),
+            });
+            assert!(failed.is_err(), "step {step}");
+        }
+        let gone = Host::<NativeTransport, ManualTimer> {
+            node: std::sync::Weak::new(),
+            handlers: Vec::new(),
+            restricted: Vec::new(),
+            config: Vec::new(),
+            warned: Mutex::new(HashSet::new()),
+        };
+        assert_eq!(gone.unnotified_groups().unwrap_err().reason, "stopped");
+        assert_eq!(
+            gone.transaction(&mut |_| Ok(())).unwrap_err().reason,
+            "stopped"
+        );
+        gone.pulse();
+        gone.sleep(Duration::from_secs(60)).await;
+    }
+
+    /// A second start does nothing: one events worker runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_second_start_does_nothing() {
+        let a = Recorder::new("a", Mode::Ack);
+        let (_dir, node, group, _timer) = started(&[&a], &["a"]);
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let b = Recorder::new("b", Mode::Ack);
+        node.start_events(
+            vec![b.clone() as Arc<dyn Adapter>],
+            SETTINGS,
+            vec!["b".into()],
+            &spawn,
+        )
+        .unwrap();
+        emit(&node, &group, "member_spoke", 0);
+        settle().await;
+        assert_eq!(a.seen().len(), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0, "never started");
+    }
 }
