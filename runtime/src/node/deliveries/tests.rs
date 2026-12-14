@@ -658,3 +658,47 @@ async fn a_failed_delivery_is_reported_once_per_window() {
             .is_err()
     );
 }
+
+/// Set the fixture group's policy in its core to `require_verified`, by a
+/// policy commit of its own.
+fn require_verified(node: &Native, group: &str) {
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let raw = agentconnect_core::encoding::b64_decode(group, "group").unwrap();
+    let mut g = client.load_group(&raw).unwrap().unwrap();
+    let mut policy = g.policy().unwrap();
+    policy.require_verified = true;
+    let out = g.set_policy(&client, &policy).unwrap();
+    g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+}
+
+/// SPEC §10.4 on the node, read from the core: an active group whose core
+/// policy requires verification holds its deliveries while a member isn't
+/// verified, whatever the stored row says, and hands them over once the
+/// human verified it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cores_require_verified_holds_until_the_group_is_verified() {
+    let (_dir, node, group, _timer) = opened();
+    require_verified(&node, &group);
+    // The row's own policy says nothing: the core's is the one that counts.
+    write(
+        &node,
+        "UPDATE groups SET policy = '{}' WHERE group_id = ?",
+        &[text(&group)],
+    );
+    member(&node, &group, false);
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "held: not verified");
+    assert_eq!(state(&node, "m-0"), "pending");
+    write(
+        &node,
+        "UPDATE members SET verified = 1 WHERE group_id = ? AND identity = ?",
+        &[text(&group), text(PEER)],
+    );
+    crate::settle::Settle::wake_delivery(&*node);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"], "verified: handed over");
+}
