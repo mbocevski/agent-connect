@@ -1274,6 +1274,32 @@ impl<H: ListingHost> ListingManager<H> {
 
     // -- the human's publish --------------------------------------------
 
+    /// What [`Self::publish`] would sign, for the human to check
+    /// (`preview`): [`super::preview`] over the configured directories, the
+    /// listings kept and the warnings' counts, with `fetch` reading an owner
+    /// domain's file. Nothing is registered, signed or sent but that fetch,
+    /// and the manager's lock isn't taken, as the Python's isn't.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`]: the draft's checks and `listing_exists`; the store's.
+    pub async fn preview(
+        &self,
+        body: &Map<String, Value>,
+        fetch: impl AsyncFnOnce(&str) -> crate::ownerfile::OwnerFetch,
+    ) -> Result<Value> {
+        let ctx = DraftContext {
+            directories: self.host.directories(),
+            relay_host: self.host.relay_host(),
+            identity: self.host.identity(),
+            now: unsigned(self.now()),
+        };
+        let all = self.store().transaction(|tx| listings::all(tx))?;
+        let active = self.host.active_groups()?;
+        let enabled = self.host.rules_enabled()?;
+        Ok(super::preview(body, ctx, &all, active, enabled, fetch).await?)
+    }
+
     /// The human's publish (`publish`): the draft checked against what the
     /// human approved (`content_sha256`), then, under the manager's lock, a
     /// fresh door registered, the listing signed and posted. A directory

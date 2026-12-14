@@ -15,6 +15,7 @@ mod group_admin;
 pub mod groups;
 pub(super) mod hosts;
 pub mod journal;
+mod listing;
 mod safety;
 pub mod status;
 pub mod trust;
