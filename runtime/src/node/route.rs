@@ -1,4 +1,4 @@
-//! Routing a delivered envelope on the node (MAR-389, N3a-3), and a group
+//! Routing a delivered envelope on the node, and a group
 //! message's way to the core: the hosts of [`receive::handle_env`] and
 //! [`receive::on_group_message`] over the typed store and the core client
 //! (`Engine._handle_env`, `_handle_env_inner`, `_on_group_message`,

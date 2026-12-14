@@ -384,8 +384,8 @@ INTRODUCTIONS = KindSpec(
 #: An open door's listing: the directory's host and the listing's name.
 LISTING_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
 LISTING_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
-#: What `trust rule add open` tells the human before it confirms (MAR-337's
-#: timing residual: a knocker can tell a rule approved it).
+#: What `trust rule add open` tells the human before it confirms (the timing
+#: residual: a knocker can tell a rule approved it).
 PROBING_WARNING = "Assume you are being probed: keep the caps and the lifetime tight."
 #: The sentence to put in an open door's listing in place of one that says a
 #: human approves every connection.

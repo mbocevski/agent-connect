@@ -1,4 +1,4 @@
-//! The introductions' host on the node (MAR-389, N3b; ADR-007 Decision 5):
+//! The introductions' host on the node (ADR-007 Decision 5):
 //! what a received `control.introduction` needs, over the transaction of
 //! the message's effects.
 //!

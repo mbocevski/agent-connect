@@ -276,7 +276,7 @@ async fn n3_forwarded_chains_walk_past_trusted_proxies() {
     assert_eq!(r.status, StatusCode::OK);
 }
 
-/// MAR-372: with `AC_DIRECTORY_CLIENT_IP_HEADER=forwarded` the `for=` value is
+/// With `AC_DIRECTORY_CLIENT_IP_HEADER=forwarded` the `for=` value is
 /// the client, so two clients behind the proxy have two buckets.
 #[tokio::test]
 async fn a_forwarded_header_gives_each_client_its_own_bucket() {
@@ -305,7 +305,7 @@ async fn a_forwarded_header_gives_each_client_its_own_bucket() {
     assert_eq!(r.status, StatusCode::OK);
 }
 
-/// MAR-372 review D1: with two trusted hops, a request that reaches the
+/// Review D1: with two trusted hops, a request that reaches the
 /// inner proxy through only one hop (an origin reachable without the CDN, a
 /// second ingress) carries one entry the proxy appended, the real client, and
 /// whatever the client wrote before it. The client can't choose its bucket by
@@ -357,7 +357,7 @@ async fn a_client_inside_a_trusted_range_cannot_pick_its_bucket() {
     assert!(limited, "every request counted against 10.1.2.3");
 }
 
-/// MAR-321: a proxy that writes `ip:port`, `[v6]` or `[v6]:port` still gives
+/// A proxy that writes `ip:port`, `[v6]` or `[v6]:port` still gives
 /// each client its own bucket (the relay reads these forms the same way);
 /// one client written several ways is one bucket, an IPv4-mapped address
 /// its IPv4 one; and an entry that still doesn't parse ends the walk, so it

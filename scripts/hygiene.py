@@ -57,6 +57,9 @@ FORBIDDEN: tuple[tuple[str, str], ...] = (
     (r"\U0001f916", "robot emoji attribution"),
     (r"\bb[a]cklog\b", "planning-tool reference"),
     (r"\bc[o]ntext7\b", "docs-tool reference"),
+    # The team's issue keys (its three-letter project code, a dash and digits) stay out of
+    # the repository. Only that exact form, as whole words: `ML-KEM-768` doesn't match.
+    (r"\bM[A]R-\d+\b", "issue key"),
 )
 
 _ALLOWED = [re.compile(re.escape(p), re.IGNORECASE) for p in ALLOWED_PHRASES]

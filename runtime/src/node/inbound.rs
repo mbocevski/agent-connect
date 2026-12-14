@@ -1,4 +1,4 @@
-//! The node's inbound plumbing (MAR-389, N3a-2): the frames the relay link
+//! The node's inbound plumbing: the frames the relay link
 //! delivers, the handlings each message has had, failing a frame's message
 //! alone, the processing journal's last resorts, and settling what was
 //! recorded, over the typed store and the core's journal.
@@ -365,7 +365,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
     }
 
     /// Failing a journalled message alone needs its report (`_fail_entry`):
-    /// MAR-389 N3b. Until then it isn't settled, and the entry is settled
+    /// not on the node yet. Until then it isn't settled, and the entry is settled
     /// bare.
     fn fail_entry<'a>(&'a self, _: &'a JournalEntry, _: Failure) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
@@ -398,7 +398,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
         })
     }
 
-    /// The housekeeping pass runs on its own timer (MAR-389 N4).
+    /// The housekeeping pass runs on its own timer.
     fn housekeeping(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -586,7 +586,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         Box::pin(async { Err(not_ported("journal replay")) })
     }
 
-    /// The adapters' events (MAR-389 N4).
+    /// The adapters' events.
     fn renotify(&self) -> BoxFuture<'_, Result<(), Failure>> {
         Box::pin(async { Ok(()) })
     }

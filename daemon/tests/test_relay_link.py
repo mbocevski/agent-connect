@@ -561,7 +561,7 @@ async def test_rest_signs_again_once_when_a_restarted_relay_says_when(
         assert err.value.code == refusal[0]["code"]
 
 
-# -- proxies: a loopback relay is always reached directly (MAR-299 / SR-30 class)
+# -- proxies: a loopback relay is always reached directly (SR-30 class)
 
 
 class _Recorder:

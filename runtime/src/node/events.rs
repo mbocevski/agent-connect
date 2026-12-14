@@ -1,4 +1,4 @@
-//! Recording events on the node (MAR-389, N3a-3): the store's side of
+//! Recording events on the node: the store's side of
 //! [`emit`](crate::emit) (`Engine.emit`), and the wake-up the events
 //! worker (N4) waits on.
 //!
