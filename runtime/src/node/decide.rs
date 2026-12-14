@@ -354,17 +354,47 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
             .and_then(|(_, card)| serde_json::from_str::<Value>(&pyjson::dumps(&card)).ok());
         Ok(kept != Some(Value::Object(shaped)))
     }
+}
 
-    /// The live connections the standing rules made in the group, by
-    /// identity (`_live_auto`).
-    fn live_auto(
-        tx: &dyn Tx,
-        group_id: &str,
-    ) -> Result<BTreeMap<String, trust::AutoConnection>, StorageError> {
-        let mut autos = trust::autos(tx, group_id)?;
-        autos.retain(|_, c| c.ended_at.is_none());
-        Ok(autos)
-    }
+/// The live connections the standing rules made in the group, by identity
+/// (`_live_auto`).
+fn live_auto(
+    tx: &dyn Tx,
+    group_id: &str,
+) -> Result<BTreeMap<String, trust::AutoConnection>, StorageError> {
+    let mut autos = trust::autos(tx, group_id)?;
+    autos.retain(|_, c| c.ended_at.is_none());
+    Ok(autos)
+}
+
+/// The group's trust state (SPEC §10.1, `_trust_state`, as
+/// [`crate::groups::trust_state`]) as instance `me` sees it: a member a rule
+/// connected counts as not verified. The one reading for the framing of a
+/// received message and the deliveries.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn trust_state(tx: &dyn Tx, group_id: &str, me: &str) -> Result<Json, StorageError> {
+    let all = members::of(tx, group_id)?;
+    let others: Vec<_> = all.iter().filter(|m| m.identity != me).collect();
+    let verified = others.iter().filter(|m| m.verified).count();
+    let auto = live_auto(tx, group_id)?;
+    let auto_members = others
+        .iter()
+        .filter(|m| !m.verified && auto.contains_key(&m.identity))
+        .count();
+    let me = if !others.is_empty() && verified == others.len() {
+        "verified"
+    } else {
+        "unverified"
+    };
+    Ok(Json::Object(vec![
+        ("self".into(), Json::String(me.into())),
+        ("verified_members".into(), Json::Number(verified.into())),
+        ("auto_members".into(), Json::Number(auto_members.into())),
+        ("members".into(), Json::Number(all.len().into())),
+    ]))
 }
 
 /// Whether a message from `identity`'s `instance` in the group comes
@@ -419,9 +449,7 @@ pub(super) fn trust_of(
     identity: &str,
     verified: bool,
 ) -> Result<(String, Option<String>), StorageError> {
-    let mut autos = trust::autos(tx, group_id)?;
-    autos.retain(|_, c| c.ended_at.is_none());
-    let row = autos.remove(identity);
+    let row = live_auto(tx, group_id)?.remove(identity);
     let anchor = row
         .as_ref()
         .map(|r| r.anchor.clone())
@@ -638,28 +666,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     /// SPEC §10.1 (`trust_state`, as [`crate::groups::trust_state`]): a
     /// member a rule connected counts as not verified.
     fn trust_state(&self) -> Json {
-        let group_id = self.group_id_();
-        self.or_strict(Json::Null, |tx| {
-            let all = members::of(tx, group_id)?;
-            let others: Vec<_> = all.iter().filter(|m| m.identity != self.me).collect();
-            let verified = others.iter().filter(|m| m.verified).count();
-            let auto = Self::live_auto(tx, group_id)?;
-            let auto_members = others
-                .iter()
-                .filter(|m| !m.verified && auto.contains_key(&m.identity))
-                .count();
-            let me = if !others.is_empty() && verified == others.len() {
-                "verified"
-            } else {
-                "unverified"
-            };
-            Ok(Json::Object(vec![
-                ("self".into(), Json::String(me.into())),
-                ("verified_members".into(), Json::Number(verified.into())),
-                ("auto_members".into(), Json::Number(auto_members.into())),
-                ("members".into(), Json::Number(all.len().into())),
-            ]))
-        })
+        self.or_strict(Json::Null, |tx| trust_state(tx, self.group_id_(), &self.me))
     }
 
     /// The group's setting; unread, framed.
