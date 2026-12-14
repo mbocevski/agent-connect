@@ -45,13 +45,28 @@ pub const HEADER_TIMEOUT_MS: u64 = 2_000;
 /// How long a whole request may take, in ms (`READ_TIMEOUT`).
 pub const READ_TIMEOUT_MS: u64 = 10_000;
 
-/// An answer: its status and its JSON.
-#[derive(Clone, Debug, PartialEq)]
+/// An answer: its status and its JSON. Its `Debug` shows the status and
+/// an error's code only: a route's answer may carry a secret (an invite's
+/// URL, an identity export).
+#[derive(Clone, PartialEq)]
 pub struct Answer {
     /// Its status.
     pub status: u16,
     /// Its body.
     pub payload: Json,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = match self.payload.get("code") {
+            Some(Json::String(code)) => Some(code.as_str()),
+            _ => None,
+        };
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .field("code", &code)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Answer {
@@ -819,5 +834,31 @@ mod tests {
              connection: close\r\n\r\n{\"code\": \"peer_refused\", \"message\": \"user refused\"}"
         );
         server.stop().await;
+    }
+
+    /// An answer's `Debug` never shows its payload: an invite's answer
+    /// carries its URL, whose fragment is the invite's secret.
+    #[test]
+    fn an_answers_debug_shows_no_payload() {
+        let secret = agentconnect_core::encoding::b64(
+            &agentconnect_core::rng::Rng::for_test("api-server/answer-debug")
+                .array::<16>()
+                .unwrap(),
+        );
+        let url = format!("https://relay.example.org/i/abc#{secret}");
+        let invite = Answer {
+            status: 200,
+            payload: Json::Object(vec![
+                ("url".to_owned(), Json::String(url.clone())),
+                ("invite_id".to_owned(), Json::String("inv".to_owned())),
+            ]),
+        };
+        let shown = format!("{invite:?} {invite:#?}");
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(!shown.contains("relay.example.org"), "{shown}");
+        assert!(shown.contains("200"), "{shown}");
+        let refused = format!("{:?}", Answer::error(403, "peer_refused", "user refused"));
+        assert!(refused.contains("peer_refused"), "{refused}");
+        assert!(!refused.contains("user refused"), "{refused}");
     }
 }
