@@ -287,6 +287,30 @@ def messages(rng: random.Random) -> list[dict[str, Any]]:
                 "content_problem": content_problem(inner, 10, Limits()),
             }
         )
+    # The recipients' bounds from both sides: at the most allowed, kept;
+    # one past it, malformed. Another shape of addressee triggers nobody and
+    # isn't malformed (SPEC 9.3).
+    for fields in (
+        {"hop": 2**32 - 1, "to": ["*"], "addressee": ["ac:v0:x"]},
+        {"to": ["x"] * 50},
+        {"to": ["x"] * 51},
+        {"to": ["x" * 128]},
+        {"to": ["x" * 129]},
+        {"addressee": ["x"] * 50},
+        {"addressee": ["x"] * 51},
+        {"addressee": ["x" * 128]},
+        {"addressee": ["x" * 129]},
+    ):
+        inner = {"kind": "a2a.message", "body": {"parts": [{"text": "x"}]}} | fields
+        cases.append(
+            {
+                "inner": inner,
+                "size": 10,
+                "limits": {},
+                "inner_problem": inner_problem(inner),
+                "content_problem": content_problem(inner, 10, Limits()),
+            }
+        )
     return cases
 
 
@@ -692,7 +716,8 @@ def vectors() -> dict[str, Any]:
         "description": (
             "What the Python runtime's leaf modules (agentconnect.backoff, agentconnect.limits, "
             "agentconnect.identity's test seeding) "
-            "answer for these inputs; the Rust runtime must answer the same (ADR-011). Written by "
+            "answer for these inputs, and the default limits (default_limits, every field of "
+            "Limits()); the Rust runtime must answer the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
         "backoff": backoff(),
@@ -704,6 +729,9 @@ def vectors() -> dict[str, Any]:
         "rates": rates(rng),
         "drains": drains(rng),
         "identities": identities(rng),
+        # The limits a message is held to when nothing overrides them: every
+        # field and its value, so a default that drifts on either side shows.
+        "default_limits": dataclasses.asdict(Limits()),
     }
 
 

@@ -261,12 +261,20 @@ fn a_lone_surrogate_anywhere_is_refused_by_the_parser() {
         format!(r#"{{"kind": "a2a.message", "body": {{"parts": [{{"text": {lone}}}]}}}}"#),
         r#"{"kind": "a2a.message", "body": {"parts": [{"text": "ok\udfff"}]}}"#.to_owned(),
         format!(r#"{{"kind": "a2a.message", "body": {{"parts": [{{"data": {{{lone}: 1}}}}]}}}}"#),
+        format!(
+            r#"{{"kind": "a2a.message", "body": {{"parts": [{{"text": "x"}}]}}, "reply_to": [{lone}]}}"#
+        ),
         format!(r#"{{"kind": "a2a.message", "body": {{}}, "to": [{lone}]}}"#),
         format!(r#"{{"kind": {lone}, "body": {{}}}}"#),
         format!(r#"{{{lone}: "x", "kind": "a2a.message", "body": {{}}}}"#),
         format!(
             r#"{{"kind": "a2a.message", "body": {{"parts": [{{"data": {}}}]}}}}"#,
             at_depth(MAX_DEPTH - 4, lone)
+        ),
+        // A key at the deepest level an object can be.
+        format!(
+            r#"{{"kind": "a2a.message", "body": {{"parts": [{{"data": {}}}]}}}}"#,
+            at_depth(MAX_DEPTH - 5, &format!("{{{lone}: 1}}"))
         ),
     ] {
         assert!(text.is_ascii());
