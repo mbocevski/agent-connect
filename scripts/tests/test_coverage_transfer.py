@@ -80,7 +80,8 @@ def test_writing_again_keeps_what_a_reviewer_wrote(tmp_path: Path) -> None:
         },
         "test_a.py::test_gone": {"status": "unreviewed"},
     }
-    out = cm.generate(tests, kept, {"runtime/src/b.rs::new": {"new"}})
+    pool = {"runtime/src/b.rs::new": {"new"}, "runtime/src/a.rs::one": {"one"}}
+    out = cm.generate(tests, kept, pool)
     assert list(out) == ["test_a.py::test_new", "test_a.py::test_one"]
     assert out["test_a.py::test_one"]["status"] == "covered"
     assert out["test_a.py::test_one"]["covered_by"] == ["runtime/src/a.rs::one"]
@@ -88,6 +89,50 @@ def test_writing_again_keeps_what_a_reviewer_wrote(tmp_path: Path) -> None:
     assert out["test_a.py::test_new"]["status"] == "unreviewed"
     assert out["test_a.py::test_new"]["candidates"] == ["runtime/src/b.rs::new"]
     assert out["test_a.py::test_new"]["area"] == "a"
+
+
+def test_writing_again_keeps_the_candidates_of_an_unreviewed_entry_unless_asked() -> None:
+    """A write for one area leaves every other entry as it was: the pool
+    moves with every Rust test added, and regenerating each unreviewed
+    entry's suggestions would touch rows nobody reviewed."""
+    test = "test_a.py::test_new"
+    tests = {test: "uses Engine"}
+    kept = {test: {"status": "unreviewed", "candidates": ["runtime/src/a.rs::old"]}}
+    pool = {"runtime/src/b.rs::new": {"new"}, "runtime/src/a.rs::old": {"old"}}
+    assert cm.generate(tests, kept, pool)[test]["candidates"] == ["runtime/src/a.rs::old"]
+    refreshed = cm.generate(tests, kept, pool, refresh_candidates=True)
+    assert refreshed[test]["candidates"] == ["runtime/src/b.rs::new"]
+    reviewed = {test: dict(kept[test], status="gap", note="what a test must show")}
+    still = cm.generate(tests, reviewed, pool, refresh_candidates=True)
+    assert still[test]["candidates"] == ["runtime/src/a.rs::old"]
+
+
+def test_a_write_drops_a_candidate_that_is_gone() -> None:
+    """A kept candidate whose Rust test, scenario or vector file no longer
+    exists is dropped; a row left with none is suggested again, one with
+    some left keeps them, and one that had none keeps none."""
+    tests = {
+        "test_a.py::test_new": "uses Engine",
+        "test_a.py::test_old": "uses Engine",
+        "test_b.py::test_new": "uses Engine",
+    }
+    kept = {
+        "test_a.py::test_new": {"status": "unreviewed", "candidates": ["runtime/src/gone.rs::x"]},
+        "test_a.py::test_old": {
+            "status": "unreviewed",
+            "candidates": ["runtime/src/gone.rs::x", "runtime/src/a.rs::old"],
+        },
+        "test_b.py::test_new": {"status": "unreviewed", "candidates": []},
+    }
+    pool = {"runtime/src/b.rs::new": {"new"}, "runtime/src/a.rs::old": {"old"}}
+    out = cm.generate(tests, kept, pool)
+    assert out["test_a.py::test_new"]["candidates"] == ["runtime/src/b.rs::new"]
+    assert out["test_a.py::test_old"]["candidates"] == ["runtime/src/a.rs::old"]
+    assert out["test_b.py::test_new"]["candidates"] == []
+
+
+def test_refreshing_candidates_is_only_for_a_write() -> None:
+    assert cm.main(["--refresh-candidates"]) == 2
 
 
 def test_the_check_names_each_problem(tmp_path: Path) -> None:

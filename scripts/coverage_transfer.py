@@ -19,12 +19,15 @@ tests pin is lost when the Python runtime is deleted (ADR-011, phase 3).
   vector case);
 * ``candidates``: what the generator suggests for a reviewer to check:
   Rust tests, harness scenarios and vector files ranked by how many words
-  their names share with the test's. Only a suggestion: it is kept as it
-  was once an entry is reviewed.
+  their names share with the test's. Only a suggestion: computed when a
+  test enters the map, and kept as it was after that.
 
 ``python scripts/coverage_transfer.py --write`` writes the file again,
 keeping each entry's ``status``, ``covered_by`` and ``note``, adding new
 tests as ``unreviewed`` and dropping those no longer ``python_internal``.
+An entry keeps its ``candidates`` too, so a write changes only the
+entries it adds or drops; ``--write --refresh-candidates`` suggests them
+again for every unreviewed entry.
 ``--check`` (the default) fails if the file's tests aren't the
 classification's, if a status is unknown, if a ``covered`` entry names
 nothing or something that doesn't exist, or if a ``gap``, ``rewrite`` or
@@ -165,22 +168,33 @@ def candidates(test: str, pool: dict[str, set[str]]) -> list[str]:
 
 
 def generate(
-    tests: dict[str, str], kept: dict[str, Entry], pool: dict[str, set[str]]
+    tests: dict[str, str],
+    kept: dict[str, Entry],
+    pool: dict[str, set[str]],
+    *,
+    refresh_candidates: bool = False,
 ) -> dict[str, Entry]:
-    """The map's entries: ``kept``'s reviewed fields over fresh ones."""
+    """The map's entries: ``kept``'s fields over fresh ones. A kept candidate
+    that is no longer in ``pool`` (its test or file is gone) is dropped. An
+    entry's candidates are suggested again only when it is new, when the
+    dropped ones were all it had, or when ``refresh_candidates`` asks for it
+    and the entry is unreviewed. An entry that had none keeps none: the
+    generator found nothing for it then, and a write mustn't touch it for
+    every Rust test added since."""
     out = {}
     for test in sorted(tests):
         old = kept.get(test, {})
         reviewed = old.get("status", "unreviewed") != "unreviewed"
+        had = old.get("candidates")
+        still = [ref for ref in had or [] if ref in pool]
+        keep = had is not None and (still or not had) and (reviewed or not refresh_candidates)
         out[test] = {
             "area": area_of(test),
             "reaches": tests[test],
             "status": old.get("status", "unreviewed"),
             "covered_by": list(old.get("covered_by", [])),
             "note": old.get("note", ""),
-            "candidates": list(old["candidates"])
-            if reviewed and "candidates" in old
-            else candidates(test, pool),
+            "candidates": still if keep else candidates(test, pool),
         }
     return out
 
@@ -272,13 +286,18 @@ def main(argv: list[str]) -> int:
     tests = internal_tests()
     kept = tomllib.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {}
     rust, harness = rust_tests(), harness_tests()
-    if argv == ["--write"]:
-        entries = generate(tests, kept, rust | harness | vector_files())
+    if argv in (["--write"], ["--write", "--refresh-candidates"]):
+        refresh = "--refresh-candidates" in argv
+        pool = rust | harness | vector_files()
+        entries = generate(tests, kept, pool, refresh_candidates=refresh)
         OUT.write_text(render(entries), encoding="utf-8")
     elif argv in ([], ["--check"]):
         entries = kept
     else:
-        print("usage: coverage_transfer.py [--check | --write]", file=sys.stderr)
+        print(
+            "usage: coverage_transfer.py [--check | --write [--refresh-candidates]]",
+            file=sys.stderr,
+        )
         return 2
     found = problems(entries, tests, rust, harness)
     for line in found:
