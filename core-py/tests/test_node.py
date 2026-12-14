@@ -1,0 +1,344 @@
+"""The Rust runtime's node, opened from Python (ADR-011 phase 3): a node
+opens a data directory, starts on the binding's own runtime and stops,
+closing its databases and releasing the data directory's lock before its
+awaitable resolves.
+
+Each node here opens a fresh data directory, where it makes its identity
+and database key in its volatile keys; nothing listens on the relay's
+address, so its link only retries."""
+
+from __future__ import annotations
+
+import base64
+import gc
+import json
+import random
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+import agentconnect_core as ac
+
+
+def _open(data: Path, keys: dict[str, bytes] | None = None, *, holder: str = "daemon") -> ac.Node:
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(data)},
+    }
+    return ac.Node.open(
+        json.dumps(tables),
+        config_path=data.parent / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={} if keys is None else keys,
+        holder=holder,
+    )
+
+
+async def test_a_node_opens_starts_and_stops(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    assert node.is_open
+    assert node.me.startswith("ac:v0:")
+    node.start(rules_active=False, serves_restricted=False)
+    assert repr(node) == "Node(running)"
+    await node.stop()
+    assert not node.is_open
+    assert repr(node) == "Node(stopped)"
+    with pytest.raises(RuntimeError, match="stopped"):
+        _ = node.me
+    await node.stop()  # stopping again does nothing
+
+
+async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Path) -> None:
+    """Another node can't open the data directory until the first stops: its
+    lock is released, with both databases closed, before stop resolves."""
+    data = tmp_path / "data"
+    node = _open(data)
+    node.start(rules_active=False, serves_restricted=False)
+    with pytest.raises(ac.DataDirLockedError):
+        _open(data)
+    await node.stop()
+    # Open again: the lock is free. The keys were volatile, so the
+    # database it made can't be opened without its key.
+    with pytest.raises(ValueError, match="database key"):
+        _open(data)
+
+
+async def test_a_node_dropped_without_a_stop_releases_the_data_directory(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    node = _open(data)
+    node.start(rules_active=True, serves_restricted=False)
+    del node
+    gc.collect()
+    with pytest.raises(ValueError, match="database key"):
+        _open(data)
+
+
+async def test_a_node_starts_once(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    node.start(rules_active=False, serves_restricted=False)
+    with pytest.raises(RuntimeError, match="starts once"):
+        node.start(rules_active=False, serves_restricted=False)
+    await node.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        node.start(rules_active=False, serves_restricted=False)
+
+
+async def test_a_database_newer_than_the_runtime_is_refused(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A data directory a newer runtime migrated is refused before anything
+    is written to it, by the error the host maps to its own."""
+    data, key = tmp_path / "data", rng.randbytes(32)
+    node = _open(data, {"db_key": key})
+    await node.stop()
+    db = ac.Database(str(data / "daemon.sqlite3"), key)
+    (version,) = db.query("PRAGMA user_version", [])
+    db.execute_script(f"PRAGMA user_version = {version[0] + 1};")
+    db.close()
+    with pytest.raises(ac.SchemaTooNewError, match="newer than this runtime"):
+        _open(data, {"db_key": key})
+
+
+def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    with pytest.raises(ValueError, match="JSON object"):
+        ac.Node.open(
+            "[]",
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    with pytest.raises(ValueError, match="bytes"):
+        _open(data, cast("Any", {"db_key": "not bytes"}))
+    with pytest.raises(ValueError, match="holder"):
+        _open(data, holder="someone")
+    tables = {"daemon": {"data_dir": str(data)}}
+    with pytest.raises(ValueError, match="no relay"):
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+
+
+def _refused_relay_url(tmp_path: Path, url: str, *, from_environ: bool = False) -> str:
+    relay = {"host": "relay.example.org"} if from_environ else {"url": url}
+    relay["host"] = "relay.example.org"
+    with pytest.raises(ValueError, match="relay url") as refused:
+        ac.Node.open(
+            json.dumps({"relay": relay}),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={"AC_RELAY_URL": url} if from_environ else {},
+            volatile_keys={},
+        )
+    return str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        " wss://agent:{secret}@relay.example.org/v0",
+        "\twss://agent:{secret}@relay.example.org/v0",
+        "\nwss://agent:{secret}@relay.example.org/v0",
+        "_wss://agent:{secret}@relay.example.org/v0 ",
+        "wss:/agent:{secret}@relay.example.org/v0",
+        "wss://agent:{secret}@relay.example.org/v0?token=it's ",
+        "relay.example.org/v0?token={secret} ",
+        "wss:/relay.example.org/v0?token={secret} ",
+        "relay.example.org/{secret} ",
+    ],
+)
+@pytest.mark.parametrize("from_environ", [False, True])
+def test_a_refused_url_is_redacted_whatever_surrounds_it(
+    tmp_path: Path, url: str, from_environ: bool
+) -> None:
+    """The error's text isn't parsed for URLs: the config's own value is
+    found in it, so a leading space, a control character, a character before
+    the scheme, a missing slash, a missing scheme or a quote inside it
+    changes nothing, from the tables or from the environment."""
+    secret = "pw-" + "x" * 8
+    text = _refused_relay_url(tmp_path, url.format(secret=secret), from_environ=from_environ)
+    for kept_out in (secret, "agent", "relay.example.org/v0"):
+        assert kept_out not in text, text
+
+
+@pytest.mark.parametrize(
+    ("tables", "refusal"),
+    [
+        (
+            {"webhook": {"callback_url": "ftp://hooks.example.org/{secret}?token={secret}"}},
+            "webhook",
+        ),
+        ({"webhook": {"callback_url": "hooks.example.org/{secret} "}}, "webhook"),
+        ({"a2a": {"local_agent_url": "ftp://localhost/{secret}"}}, "local_agent_url"),
+        ({"a2a": {"local_agent_url": "https://agent.example.org/{secret}"}}, "local_agent_url"),
+    ],
+)
+def test_every_url_key_is_redacted(
+    tmp_path: Path, tables: dict[str, dict[str, str]], refusal: str
+) -> None:
+    """The webhook's and the local agent's URLs are redacted as the relay's
+    is, whatever they hold."""
+    secret = "pw-" + "x" * 8
+    with pytest.raises(ValueError, match=refusal) as refused:
+        ac.Node.open(
+            json.dumps(tables).replace("{secret}", secret),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    assert secret not in str(refused.value), str(refused.value)
+
+
+def test_a_url_written_as_a_key_is_redacted(tmp_path: Path) -> None:
+    """An unknown key is quoted bare in its refusal; one written as a URL
+    with a password doesn't cross to Python."""
+    secret = "pw-" + "x" * 8
+    directory = {"host": "directory.example.org", f"https://agent:{secret}@dir.example.org": 1}
+    with pytest.raises(ValueError, match="unknown key") as refused:
+        ac.Node.open(
+            json.dumps({"directory": [directory]}),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    assert secret not in str(refused.value), str(refused.value)
+    assert "agent" not in str(refused.value), str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url", ["http://directory.example.org/v0?token={secret}", "directory.example.org/{secret}"]
+)
+def test_a_directory_url_is_redacted(tmp_path: Path, rng: random.Random, url: str) -> None:
+    """A [[directory]] table's URL is redacted as the relay's is: its key is
+    a URL key. Its keys are generated, so its refusal is the URL's."""
+    secret = "pw-" + "x" * 8
+    dk = ac.DirectoryKey._generate_for_testing(rng.getrandbits(63))
+    pub = base64.urlsafe_b64encode(dk.public_key).rstrip(b"=").decode()
+    directory = {"host": "directory.example.org", "keys": [pub], "url": url.format(secret=secret)}
+    with pytest.raises(ValueError, match=r"directory\.url") as refused:
+        ac.Node.open(
+            json.dumps({"directory": [directory]}),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+        )
+    assert secret not in str(refused.value), str(refused.value)
+
+
+@pytest.mark.parametrize("inside", ["", "/", "?", "#", "'", " ", '"', "'\\\"", "@"])
+def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path, inside: str) -> None:
+    """A config error quotes the value it refused; a URL with an `@` after
+    its scheme crosses to Python as `<redacted>`, however its password is
+    spelled. The trailing space is why the URL is refused."""
+    secret, token = "pw-" + "x" * 8, "tok-" + "y" * 8
+    password = f"pa{inside}{secret}"
+    text = _refused_relay_url(
+        tmp_path, f"wss://agent:{password}@relay.example.org/v0?token={token} "
+    )
+    assert "<redacted>" in text, text
+    for kept_out in (secret, token, "agent", "relay.example.org"):
+        assert kept_out not in text, text
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("wss://relay.example.org/v0 ", "'wss://relay.example.org'"),
+        ("wss://relay.example.org:8443/v0?token={token} ", "'wss://relay.example.org:8443'"),
+        ("wss://relay.example.org#{token} ", "'wss://relay.example.org'"),
+        ("wss://relay {token}.example.org/v0 ", "'<redacted>'"),
+    ],
+)
+def test_a_refused_url_without_credentials_shows_its_scheme_and_host(
+    tmp_path: Path, url: str, shown: str
+) -> None:
+    """Without an `@`, a refused URL shows its scheme and host when the host
+    is well formed, and nothing of its path, query or fragment."""
+    token = "tok-" + "y" * 8
+    text = _refused_relay_url(tmp_path, url.format(token=token))
+    assert shown in text, text
+    assert token not in text, text
+
+
+def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
+    """The drop waits for the node's stop with the GIL released. An armed
+    gate holds the drop's wait until another Python thread opens it, which
+    that thread can do only while the drop has let the GIL go; held, the
+    gate gives up and says so."""
+    native = ac._native
+    node = _open(tmp_path / "data")
+    node.start(rules_active=False, serves_restricted=False)
+    native._arm_drop_gate_for_testing()
+
+    def let_it_through() -> None:
+        while (state := native._drop_gate_for_testing()) == "armed":
+            pass
+        if state == "waiting":
+            native._open_drop_gate_for_testing()
+
+    opener = threading.Thread(target=let_it_through)
+    opener.start()
+    del node
+    opener.join()
+    assert native._drop_gate_for_testing() == "opened"
+
+
+async def test_a_start_that_fails_part_way_is_never_run_again(tmp_path: Path) -> None:
+    """A start that fails after it began (here its setting of the isolation,
+    which was set already) is never run a second time, so nothing it may
+    have spawned is spawned twice, and the node still stops."""
+    node = _open(tmp_path / "data")
+    ac._native._set_isolation_for_testing(node)
+    with pytest.raises(RuntimeError, match="isolation is set once"):
+        node.start(rules_active=False, serves_restricted=False)
+    with pytest.raises(RuntimeError, match="starts once"):
+        node.start(rules_active=False, serves_restricted=False)
+    await node.stop()
+    assert not node.is_open
+
+
+_EXIT_WITH_A_NODE_OPEN = """
+import json, sys
+import agentconnect_core as ac
+data = sys.argv[1]
+tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+          "daemon": {"data_dir": data}}
+node = ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
+                    root_owned=False, environ={}, volatile_keys={})
+node.start(rules_active=False, serves_restricted=False)
+print("started", flush=True)
+"""
+
+
+def test_python_exiting_with_a_node_open_stops_it_cleanly(tmp_path: Path) -> None:
+    """An interpreter that exits with a node still running drops it while
+    it finalises: the drop's stop, waiting without the GIL, neither hangs nor
+    crashes the exit, and the data directory's lock is released."""
+    data = tmp_path / "data"
+    done = subprocess.run(
+        [sys.executable, "-c", _EXIT_WITH_A_NODE_OPEN, str(data)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
+    # The lock is free: the next open gets as far as the database, whose
+    # key went with the volatile keys.
+    with pytest.raises(ValueError, match="database key"):
+        _open(data)

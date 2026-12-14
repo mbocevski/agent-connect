@@ -44,5 +44,5 @@ pub use timer::TokioTimer;
 pub use timer::{ManualTimer, Timer};
 pub use transport::{
     Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, MemoryConnection,
-    MemoryTransport, Peer, Transport, TransportError,
+    MemoryTransport, Peer, Transport, TransportError, origin as url_origin,
 };

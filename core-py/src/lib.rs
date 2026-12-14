@@ -26,12 +26,13 @@ use agentconnect_core::db::SqlValue;
 use agentconnect_core::group::{CommitOut, CommitSummary, Event, MemberInfo};
 use agentconnect_core::{DbKey, EncryptedDb, Group, MemoryStore, SqliteStore};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use zeroize::Zeroizing;
 
 mod discovery;
+mod node;
 mod runtime;
 
 create_exception!(
@@ -39,6 +40,20 @@ create_exception!(
     AgentConnectError,
     PyValueError,
     "An error from the AgentConnect core."
+);
+
+create_exception!(
+    _native,
+    DataDirLockedError,
+    PyRuntimeError,
+    "Another runtime holds the data directory."
+);
+
+create_exception!(
+    _native,
+    SchemaTooNewError,
+    PyRuntimeError,
+    "A database is at a schema version newer than this runtime's."
 );
 
 create_exception!(
@@ -2274,7 +2289,13 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LEDGER_GRACE_SECS", core::ledger::LEDGER_GRACE_SECS)?;
     m.add("AgentConnectError", m.py().get_type::<AgentConnectError>())?;
     m.add("CoreError", m.py().get_type::<CoreError>())?;
+    m.add(
+        "DataDirLockedError",
+        m.py().get_type::<DataDirLockedError>(),
+    )?;
+    m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;
+    m.add_class::<node::Node>()?;
     m.add_class::<Identity>()?;
     m.add_class::<Instance>()?;
     m.add_class::<Invite>()?;
@@ -2313,5 +2334,14 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     #[cfg(feature = "test-hooks")]
     m.add_function(wrap_pyfunction!(_authorize_for_testing, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    for f in [
+        wrap_pyfunction!(node::drop_gate::_arm_drop_gate_for_testing, m)?,
+        wrap_pyfunction!(node::drop_gate::_drop_gate_for_testing, m)?,
+        wrap_pyfunction!(node::drop_gate::_open_drop_gate_for_testing, m)?,
+        wrap_pyfunction!(node::_set_isolation_for_testing, m)?,
+    ] {
+        m.add_function(f)?;
+    }
     Ok(())
 }

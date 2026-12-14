@@ -178,8 +178,9 @@ const KNOCK_LIMITS: [(&str, i64, i64, i64); 6] = [
 // -- Python's spellings ------------------------------------------------------------
 
 /// A string as Python's `repr` writes it (the config's messages quote values
-/// with `!r`).
-fn py_repr(s: &str) -> String {
+/// with `!r`). The Python binding finds the values an error quotes this way.
+#[must_use]
+pub fn py_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {

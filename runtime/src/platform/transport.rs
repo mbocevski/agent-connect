@@ -126,7 +126,9 @@ fn is_host_port(s: &str) -> bool {
 /// formed and has no credentials; otherwise a placeholder. An `@` anywhere
 /// after the scheme redacts it: a password may hold `/`, `?` or `#`, so the
 /// authority's end can't be known, and a path or query may hold an `@` too.
-fn origin(url: &str) -> String {
+/// The Python binding shows the URLs its config errors quote this way.
+#[must_use]
+pub fn origin(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return NOT_A_URL.into();
     };

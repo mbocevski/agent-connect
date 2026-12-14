@@ -4,6 +4,8 @@ import zipfile
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+
 import agentconnect_core as ac
 
 
@@ -58,6 +60,20 @@ def test_the_authorization_hook_fails_a_wheel(tmp_path: Path) -> None:
 def test_the_seeded_token_hook_fails_a_wheel(tmp_path: Path) -> None:
     hooked = _wheel(tmp_path, "token.whl", b"\x7fELF _issue_token_for_testing")
     assert check.hooks_in(hooked) == ["_issue_token_for_testing"]
+    assert check.main([str(hooked)]) == 1
+
+
+@pytest.mark.parametrize("hook", ["_arm", "", "_open"])
+def test_the_node_drop_gate_fails_a_wheel(tmp_path: Path, hook: str) -> None:
+    name = f"{hook}_drop_gate_for_testing"
+    hooked = _wheel(tmp_path, "gate.whl", b"\x7fELF " + name.encode())
+    assert name in check.hooks_in(hooked)
+    assert check.main([str(hooked)]) == 1
+
+
+def test_the_isolation_hook_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "isolation.whl", b"\x7fELF _set_isolation_for_testing")
+    assert check.hooks_in(hooked) == ["_set_isolation_for_testing"]
     assert check.main([str(hooked)]) == 1
 
 
