@@ -1267,6 +1267,7 @@ mod tests {
     //! directory: what each one writes, defers and answers.
 
     use super::*;
+    use crate::node::api::Isolation;
     use crate::node::test_support::{Native, node};
     use crate::platform::{NativeTransport, SqlValue, Storage};
 
@@ -1460,6 +1461,94 @@ mod tests {
             ),
             [[SqlValue::Integer(64)]]
         );
+    }
+
+    /// The approval an open, restricted-profile rule gave (`open-alice`)
+    /// and the node whose answer it was given under: both of the start-up
+    /// isolation check's flags true.
+    fn a_rules_approval() -> (Request, crate::evaluation::Approval) {
+        let (_dir, node) = with_open_alice(Some(Isolation {
+            rules_active: true,
+            serves_restricted: true,
+        }));
+        let host = NodeKnockHost::new(&node).unwrap();
+        let request = Request {
+            via: "knock".into(),
+            identity: format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap())),
+            directory: Some("directory.example.org".into()),
+            name: Some("alice".into()),
+            ..Request::default()
+        };
+        let now = host.now();
+        let approval = host
+            .store()
+            .transaction(|tx| host.decide(tx, &request, now))
+            .unwrap()
+            .approval
+            .unwrap();
+        (request, approval)
+    }
+
+    /// A node with the `open-alice` rule, and `isolation` set when given.
+    fn with_open_alice(isolation: Option<Isolation>) -> (tempfile::TempDir, Native) {
+        let (dir, node, _) = node();
+        execute(
+            &node,
+            "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, \
+             profile, purpose, fields) VALUES ('open-alice', 'open', 1, 0, 0, \
+             '{\"new_per_hour\": 4, \"new_per_day\": 24, \"open_at_once\": 16}', \
+             'restricted', NULL, \
+             '{\"directory\": \"directory.example.org\", \"name\": \"alice\"}')",
+            &[],
+        );
+        if let Some(isolation) = isolation {
+            node.set_isolation(isolation).unwrap();
+        }
+        (dir, node)
+    }
+
+    /// Whether `approval` still stands for `request` on a node with
+    /// `isolation` (`still_approves`, as `approve_auto` and the Add ask).
+    fn stands(
+        isolation: Isolation,
+        request: &Request,
+        approval: &crate::evaluation::Approval,
+    ) -> bool {
+        let (_dir, node) = with_open_alice(Some(isolation));
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.store()
+            .transaction(|tx| host.still_approves(&*tx, request, &approval.rule, &approval.hash))
+            .unwrap()
+    }
+
+    /// A rule's approval stands under the answer it was given, and not on
+    /// a node whose rules don't count, as across a restart with the
+    /// isolation changed: the knock goes to the human.
+    #[test]
+    fn a_rules_approval_falls_once_the_rules_dont_count() {
+        let (request, approval) = a_rules_approval();
+        let both = Isolation {
+            rules_active: true,
+            serves_restricted: true,
+        };
+        assert!(stands(both, &request, &approval));
+        let inactive = Isolation {
+            rules_active: false,
+            serves_restricted: true,
+        };
+        assert!(!stands(inactive, &request, &approval));
+    }
+
+    /// A restricted-profile rule's approval falls on a node that doesn't
+    /// serve the restricted tier: no tier group is made for it.
+    #[test]
+    fn a_restricted_rules_approval_falls_once_its_tier_isnt_served() {
+        let (request, approval) = a_rules_approval();
+        let unserved = Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        };
+        assert!(!stands(unserved, &request, &approval));
     }
 
     /// An unused introduction of the knocker is shown to the decision and
