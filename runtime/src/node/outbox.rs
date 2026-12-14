@@ -101,7 +101,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         ms / 1000.0
     }
 
-    /// One short transaction of the store, its failure retried.
     /// Send `frame` on the link and wait for the relay's answer: `Err`
     /// with its refusal, if it refused (`_request`).
     pub(super) async fn outbox_request(
@@ -147,6 +146,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             })
     }
 
+    /// One short transaction of the store, its failure retried.
     pub(super) fn outbox_stored<R>(
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
