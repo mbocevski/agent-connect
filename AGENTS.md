@@ -130,8 +130,9 @@ Python. Don't use `pip install` or global venvs.
   `testdata/MANIFEST.json` or a sidecar under `testdata/manifest.d/` (`just
   contract` checks it). A new generated runtime vector file has a module in
   `scripts/runtime_vector_sections/`.
-- Coverage may not drop below the gates in `TESTING.md` (`core/` ≥ 90%) or
-  more than 0.5 pp below `coverage-baseline.json`.
+- Coverage may not drop below the floors in `TESTING.md` (`core/` ≥ 90%) or
+  more than a component's tolerance (0.25 to 0.5 pp, `TESTING.md`) below
+  `coverage-baseline.json`.
 - Rust: `rustfmt`, `clippy -D warnings` (pedantic in `core`/`relay`),
   `cargo doc -D warnings`, `cargo shear` (no unused deps), `taplo` for TOML.
 - Python: `ruff` (lint and format) and `ty check` with every rule set to

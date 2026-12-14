@@ -9,10 +9,6 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", if env("CI", "") == "" { "line-tables-only" } else { "true" })
 
 # Coverage gates (see TESTING.md)
-cov_core := "90"
-cov_runtime := "90"
-cov_relay := "80"
-cov_directory := "80"
 cov_python := "85"
 
 # The repository whose release workflow signs releases (`release-verify`):
@@ -212,23 +208,28 @@ cov-rust-branch:
 # Coverage with gates
 cov: cov-rust cov-py
 
-# Coverage gates plus the ratchet against coverage-baseline.json
+# Coverage floors and the ratchet against coverage-baseline.json (the Rust components by source line, scripts/cov_ratchet.py)
 cov-rust: _cov-rust-run
-    uv run --no-project python scripts/cov_ratchet.py check core=target/cov/core.json runtime=target/cov/runtime.json relay=target/cov/relay.json directory=target/cov/directory.json
+    uv run --no-project python scripts/cov_ratchet.py check --old core=target/cov/core.json --old runtime=target/cov/runtime.json --old relay=target/cov/relay.json --old directory=target/cov/directory.json core=target/cov/core.lcov runtime=target/cov/runtime.lcov relay=target/cov/relay.lcov directory=target/cov/directory.lcov
 
 cov-py: _cov-py-run
     uv run --no-project python scripts/cov_ratchet.py check python=target/cov/python.json
 
 # Rewrite coverage-baseline.json from a fresh run. Commit it in the PR that raises coverage.
 cov-baseline: _cov-rust-run _cov-py-run
-    uv run --no-project python scripts/cov_ratchet.py update core=target/cov/core.json runtime=target/cov/runtime.json relay=target/cov/relay.json directory=target/cov/directory.json python=target/cov/python.json
+    uv run --no-project python scripts/cov_ratchet.py update core=target/cov/core.lcov runtime=target/cov/runtime.lcov relay=target/cov/relay.lcov directory=target/cov/directory.lcov python=target/cov/python.json
 
+# Each crate's tests under coverage: llvm-cov's per-function summary (the old figure) and the lcov report the ratchet reads
 _cov-rust-run:
     mkdir -p target/cov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked --fail-under-lines {{ cov_core }} --json --summary-only --output-path target/cov/core.json
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked --fail-under-lines {{ cov_runtime }} --json --summary-only --output-path target/cov/runtime.json
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked --fail-under-lines {{ cov_relay }} --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path target/cov/relay.json
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked --fail-under-lines {{ cov_directory }} --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path target/cov/directory.json
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked --json --summary-only --output-path target/cov/core.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-core --lcov --output-path target/cov/core.lcov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked --json --summary-only --output-path target/cov/runtime.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-runtime --lcov --output-path target/cov/runtime.lcov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path target/cov/relay.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-relay --ignore-filename-regex 'main\.rs$' --lcov --output-path target/cov/relay.lcov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path target/cov/directory.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-directory --ignore-filename-regex '(main|postgres)\.rs$' --lcov --output-path target/cov/directory.lcov
 
 # Debug relay and directory binaries for the multi-node harness (a no-op when up to date)
 build-relay-dev:

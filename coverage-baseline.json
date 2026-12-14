@@ -1,9 +1,9 @@
 {
   "components": {
-    "core": 98.82,
-    "directory": 96.78,
+    "core": 99.16,
+    "directory": 97.6,
     "python": 97.49,
-    "relay": 95.98,
-    "runtime": 99.5
+    "relay": 97.11,
+    "runtime": 99.55
   }
 }
