@@ -29,8 +29,9 @@ const END: &[u8] = b"\r\n\r\n";
 /// differently by another reader.
 const ONCE: [&str; 4] = ["content-length", "authorization", "host", "origin"];
 
-/// A request's head.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A request's head. Its `Debug` shows the headers' names only: a
+/// value may be a token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Head {
     /// Its method.
     pub method: String,
@@ -40,6 +41,20 @@ pub struct Head {
     pub headers: Vec<(String, String)>,
     /// The body's length.
     pub length: usize,
+}
+
+impl std::fmt::Debug for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Head")
+            .field("method", &self.method)
+            .field("target", &self.target)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .field("length", &self.length)
+            .finish()
+    }
 }
 
 impl Head {
@@ -210,6 +225,22 @@ mod tests {
 
     fn head(text: &str) -> Result<Head, Bad> {
         parse(text.as_bytes())
+    }
+
+    /// A head's `Debug` never shows a header's value: the token among
+    /// them stays out of any log or panic message.
+    #[test]
+    fn a_heads_debug_shows_no_header_value() {
+        let token = "t0ken-value";
+        let h = head(&format!(
+            "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {token}\r\nX-Other: other-value\r\n\r\n"
+        ))
+        .unwrap();
+        let shown = format!("{h:?} {h:#?}");
+        assert!(!shown.contains(token), "{shown}");
+        assert!(!shown.contains("other-value"), "{shown}");
+        assert!(shown.contains("authorization"), "{shown}");
+        assert!(shown.contains("/v0/status"), "{shown}");
     }
 
     #[test]
