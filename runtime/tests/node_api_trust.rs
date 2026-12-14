@@ -813,6 +813,15 @@ fn the_keeper_meets_the_withdraw_contract() {
             commit,
         );
     }
+    // No instances: nothing is the sender's to give back, and nothing is held.
+    for commit in [true, false] {
+        let keeper = Keeper::new("keeper", false);
+        keeper.keep("g", PEER, BROUGHT, "k1");
+        let held = Arc::clone(&keeper);
+        let takeable: Takeable = Arc::new(move || held.takeable());
+        let none = std::collections::BTreeSet::new();
+        check_withdraw(&*keeper, &takeable, "g", PEER, Some(&none), &[], commit);
+    }
 }
 
 /// The node, with `adapters` registered for no group (so none is handed
