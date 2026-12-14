@@ -63,6 +63,7 @@ mod apply;
 #[allow(dead_code, reason = "the knocker's join calls send_capabilities, next")]
 mod capabilities;
 mod decide;
+mod deliveries;
 mod event;
 mod events;
 mod failed;
@@ -335,8 +336,9 @@ pub struct Node<T: Transport, M: Timer> {
     display_name: String,
     /// The adapter a new group starts with (`Config::default_adapter`).
     default_adapter: String,
-    /// The host's adapters and the events worker, once started
-    /// ([`Node::start_adapters`]).
+    /// The host's adapters, the events worker and the delivery workers, once
+    /// started ([`Node::start_adapters`]), and where each delivery worker
+    /// has read to.
     adapters: adapters::State<T, M>,
     /// What the invites' host keeps: the configuration it reads and the
     /// invites being registered in this run.

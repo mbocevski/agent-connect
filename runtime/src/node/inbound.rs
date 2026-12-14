@@ -176,6 +176,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.inbound.delivery_wakes.load(Ordering::SeqCst)
     }
 
+    /// Wait for something new to deliver: what wakes the delivery workers
+    /// (`_delivery_wake`).
+    pub(super) async fn delivery_woken(&self) {
+        self.inbound.delivery_wake.notified().await;
+    }
+
     /// How many reconnects the node has asked the link for.
     #[must_use]
     pub fn reconnects(&self) -> u64 {
