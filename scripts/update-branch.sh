@@ -114,6 +114,10 @@ if [[ "$(git rev-parse HEAD)" == "$prev" ]]; then
     exit 0
 fi
 
+# The tests first, with no connection to GitHub open: waiting for the suite lock
+# with one open loses the push (scripts/test-before-push.sh).
+"$here/test-before-push.sh" "$remote" "$branch"
+
 # shellcheck source=scripts/ssh-keepalive.sh
 source "$here/ssh-keepalive.sh"
 git push "--force-with-lease=refs/heads/$branch:$prev" "$remote" "HEAD:refs/heads/$branch"

@@ -35,6 +35,7 @@ case "$1 $2" in
     esac ;;
 "push -u") echo "ssh=${GIT_SSH_COMMAND:-}" >>"$LOG"
     echo "skips=${SKIP_CHANGELOG-unset},${SKIP_DOCS-unset},${SKIP_README-unset}" >>"$LOG" ;;
+"status --porcelain") echo " M x" ;; # not clean: the tests before the push are skipped
 "config --get") if [ -n "${SSH_CONFIGURED:-}" ]; then echo "$SSH_CONFIGURED"; fi ;;
 esac
 """

@@ -180,10 +180,22 @@ Python. Don't use `pip install` or global venvs.
   hold the lock through the push and the calls to GitHub as well. For a heavy
   run you start by hand, such as `just test`, `just cov` or `just ci`, use
   `scripts/suite-lock.sh just cov`. Push with `just pr` or
-  `just update-branch`, not a bare `git push`: the connection to GitHub is
-  open while the hook waits for its turn and runs the tests, those two keep it
-  alive (`scripts/ssh-keepalive.sh`), and a bare push that waits several
-  minutes is cut off by GitHub after its tests have passed. For the one bare
+  `just update-branch`, not a bare `git push`. Git opens its connection to
+  GitHub before the pre-push hook runs, so a hook that waits its turn for the
+  lock holds an open connection, and GitHub cuts one that waits a quarter of
+  an hour after its tests have passed. Those two run the fast tier first
+  (`scripts/test-before-push.sh`, under the suite lock, no connection open),
+  and write the commit that passed to `<git dir>/ac-tested-push`. Then they
+  push, and the hook skips the fast tier for exactly that commit with a clean
+  tree, and runs it for any other commit or a tree with a change, saying
+  which in its output. A tree with changes isn't tested first: the hook runs
+  the tests when the push comes, as a bare push does. Don't edit the checkout
+  while `just pr` or `just update-branch` runs its tests: a tracked file, or a
+  directory holding one, whose status changed meanwhile keeps the commit from
+  being recorded, but a change elsewhere isn't seen, and the tests would have
+  run on other content. CI runs the full tests on every PR head and train branch, and is the
+  authority; the local tier is a convenience gate. They also keep the
+  connection alive (`scripts/ssh-keepalive.sh`) for the hooks that remain. For the one bare
   push there is, the `--force-with-lease` push of your own branch after you
   restacked it, set the same keepalive yourself:
   `GIT_SSH_COMMAND='ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=6'`.
