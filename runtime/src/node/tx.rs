@@ -345,14 +345,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.leave_scope(saved);
         }
         let done = done.map_err(|e| failed.take().unwrap_or_else(|| storage(e)))?;
-        // Committed: the groups found gone are forgotten whatever happens
-        // next, the adapters hear about its events, and the delivery
-        // workers and the outbox wake.
+        // Committed: the groups found gone are forgotten, then the adapters
+        // hear about its events, then the delivery workers and the outbox
+        // wake, in that order, and each step runs whatever an earlier one
+        // met: a committed row is never left waiting for a later wake. The
+        // first failure is answered once all have run.
         for group_id in forget.take() {
             self.forget_group(&group_id);
         }
+        let mut first = None;
         for event in batch.take() {
-            emit::queue(self, &event)?;
+            if let Err(failure) = emit::queue(self, &event) {
+                tracing::warn!(kind = ?failure.kind, "event_not_handed_on");
+                first.get_or_insert(failure);
+            }
         }
         if wake.get() {
             settle::Settle::wake_delivery(self);
@@ -360,6 +366,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if outbox.get() {
             self.wake_outbox();
         }
-        Ok(done)
+        first.map_or(Ok(done), Err)
     }
 }

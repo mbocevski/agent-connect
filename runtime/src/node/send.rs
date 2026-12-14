@@ -50,11 +50,18 @@ pub(super) struct SendState {
     wake: Notify,
     /// The outbox's wake-ups, for the node's own checks.
     wakes: AtomicU64,
+    /// Called at each wake, for a test to see what the outbox would find.
+    #[cfg(test)]
+    pub(super) on_wake: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Wake the outbox worker: a row was queued.
     pub(super) fn wake_outbox(&self) {
+        #[cfg(test)]
+        if let Some(hook) = self.send.on_wake.lock().unwrap().as_ref() {
+            hook();
+        }
         self.send.wakes.fetch_add(1, Ordering::SeqCst);
         self.send.wake.notify_one();
     }
@@ -1423,6 +1430,20 @@ mod tests {
         };
         assert!(in_core(&node));
         let wakes = node.outbox_wakes();
+        // What the core held for the group when the outbox was woken.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (saw, client_gid) = (std::sync::Arc::clone(&seen), gid.clone());
+        let databases = node.databases().unwrap();
+        *node.send.on_wake.lock().unwrap() = Some(Box::new(move || {
+            let held = databases
+                .client()
+                .lock()
+                .unwrap()
+                .load_group(&client_gid)
+                .unwrap()
+                .is_some();
+            saw.lock().unwrap().push(held);
+        }));
         node.transact(None, |t| {
             t.stored(|tx| {
                 tx.execute(
@@ -1441,6 +1462,12 @@ mod tests {
         assert!(!in_core(&node), "forgotten once it committed");
         assert_eq!(node.outbox_wakes(), wakes + 1, "and the outbox woken");
         assert_eq!(
+            *seen.lock().unwrap(),
+            [false],
+            "after the group was forgotten"
+        );
+        *node.send.on_wake.lock().unwrap() = None;
+        assert_eq!(
             query(
                 &node,
                 "SELECT COUNT(*) FROM outbox WHERE json_extract(payload, '$.msg_id') = 'm-f'"
@@ -1448,6 +1475,40 @@ mod tests {
             SqlValue::Integer(1),
             "its row kept"
         );
+    }
+
+    /// A step after the commit that fails (an event the store can't hand
+    /// on) skips none of the others: the delivery workers and the outbox are
+    /// woken all the same, and the failure is answered after all have run.
+    #[tokio::test]
+    async fn a_failing_step_after_the_commit_still_wakes_the_workers() {
+        let (_dir, node, group) = node();
+        let wakes = node.outbox_wakes();
+        let failed = node.transact(None, |t| {
+            t.emit(Some(&group), "out_of_sync", None, &Json::Object(Vec::new()))?;
+            // The event is recorded; once committed, it can't be read back.
+            t.stored(|tx| {
+                tx.execute("ALTER TABLE events RENAME TO events_away", &[])
+                    .map(drop)
+            })?;
+            t.wake_outbox();
+            t.wake_delivery();
+            Ok::<_, crate::inbound::Failure>(())
+        });
+        assert!(failed.is_err(), "the failure is answered");
+        assert_eq!(
+            node.outbox_wakes(),
+            wakes + 1,
+            "the outbox woken all the same"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("ALTER TABLE events_away RENAME TO events", &[])
+                    .map(drop)
+            })
+            .unwrap();
     }
 
     /// A human's `control.resume` starts the loop guard again.
