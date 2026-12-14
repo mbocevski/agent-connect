@@ -4,9 +4,9 @@
 //!
 //! The receive side is the node's: the group's policy read from the core,
 //! the vote kept, its event recorded and its audit row written through the
-//! transaction. What isn't ported yet is a seam: the group timer a quorum
-//! wakes, and the local API's vote, withdraw and present routes,
-//! which sign and send (the send path). A seam records which port it hit
+//! transaction, and a quorum wakes the group timer once it commits. What
+//! isn't ported yet is a seam: what the succession sends (its votes and
+//! commits, the send path). A seam records which port it hit
 //! ([`SuccessionNode::seam`]) and fails, so the transaction rolls back and
 //! the message waits for that port.
 
@@ -27,8 +27,6 @@ use crate::succession::{KIND, Sender, SuccessionHost};
 
 /// The port of what the succession sends: its routes' votes and commits.
 const SENDING: &str = "send: the send path";
-/// The port of the group timer a quorum wakes.
-const GROUP_TIMER: &str = "group timer";
 
 /// The succession's host over a message's transaction.
 pub(super) struct SuccessionNode<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -133,9 +131,10 @@ impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNo
     }
 
     /// `Groups.wake`: the group timer, which commits a quorum's
-    /// succession after its delay.
+    /// succession after its delay, woken once the vote's transaction
+    /// commits.
     fn wake_groups(&self) {
-        let _ = self.hit(GROUP_TIMER);
+        self.t.node.wake_groups();
     }
 
     fn enqueue_commit(&self, _: &mut dyn Tx, _: &str, _: &Json) -> Result<(), StorageError> {
@@ -425,7 +424,7 @@ mod tests {
             }
             assert_eq!(h.seam(), None);
             h.wake_groups();
-            assert_eq!(h.seam(), Some(GROUP_TIMER));
+            assert_eq!(h.seam(), None, "the group timer is the node's");
             let mut tx = t.lend();
             assert!(h.enqueue_commit(&mut **tx, &group, &Json::Null).is_err());
             assert!(h.enqueue_app(&mut **tx, &group, &Json::Null, "m").is_err());
@@ -435,7 +434,7 @@ mod tests {
             assert_eq!(h.refuse_if_ending(&group).unwrap_err().code, "not_ported");
             assert_eq!(h.group_or_raise(&group).unwrap_err().code, "not_ported");
             assert!(h.sign_vote(&[], &[], "o", 0, 1).is_err());
-            assert_eq!(h.seam(), Some(GROUP_TIMER), "the first stays");
+            assert_eq!(h.seam(), Some(SENDING), "the first stays");
             Err::<(), _>(not_ported("test: roll back"))
         });
         assert_eq!(
@@ -451,6 +450,32 @@ mod tests {
             count(&node, "SELECT COUNT(*) FROM kv WHERE key = 'kept'"),
             SqlValue::Integer(0)
         );
+    }
+
+    /// A quorum wakes the group timer once the vote's transaction commits,
+    /// and not when it rolls back: a pass before the commit would find
+    /// nothing to do.
+    #[tokio::test]
+    async fn a_quorum_wakes_the_group_timer_once_it_commits() {
+        let (_dir, node, _group) = node();
+        let woken = |node: &Native| {
+            std::pin::pin!(node.group_wake.notified())
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        };
+        let _ = node.transact(None, |t| {
+            SuccessionNode::new(t).wake_groups();
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+        assert!(!woken(&node), "rolled back: not woken");
+        node.transact(None, |t| {
+            SuccessionNode::new(t).wake_groups();
+            assert!(!woken(&node), "not before the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert!(woken(&node), "woken once it committed");
     }
 
     /// An event that can't be recorded, the core's policy unreadable, or
@@ -574,9 +599,9 @@ mod tests {
     fn a_seam_waits_for_its_port_whatever_the_answer() {
         let failed = || Err(StorageError::Backend("disk".into()));
         for answer in [Ok(()), failed()] {
-            let waits = settled(answer, Some(GROUP_TIMER)).unwrap_err();
+            let waits = settled(answer, Some(SENDING)).unwrap_err();
             assert_eq!(waits.kind, Kind::WaitsUnbounded);
-            assert_eq!(waits.reason, format!("not_ported:{GROUP_TIMER}"));
+            assert_eq!(waits.reason, format!("not_ported:{SENDING}"));
         }
         assert_eq!(settled(Ok(()), None), Ok(()));
         assert_eq!(settled(failed(), None).unwrap_err().kind, Kind::Transient);
