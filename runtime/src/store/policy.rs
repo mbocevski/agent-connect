@@ -753,6 +753,85 @@ pub fn transcript(
         .collect()
 }
 
+/// The audit's rows after `after`, of `group_id` or of every group, up to
+/// `limit`, oldest first (`audit`): each row's columns but its class.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], or a row this runtime wouldn't write.
+pub fn audit(
+    tx: &dyn Tx,
+    group_id: Option<&str>,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<Json>, StorageError> {
+    const COLUMNS: [&str; 10] = [
+        "seq",
+        "group_id",
+        "at",
+        "direction",
+        "sender",
+        "msg_id",
+        "kind",
+        "size",
+        "decision",
+        "reason",
+    ];
+    let group = group_id.map_or(SqlValue::Null, t);
+    let rows = tx.query(
+        "SELECT seq, group_id, at, direction, sender, msg_id, kind, size, decision, reason \
+         FROM audit WHERE seq > ? AND (? IS NULL OR group_id = ?) ORDER BY seq LIMIT ?",
+        &[
+            SqlValue::Integer(after),
+            group.clone(),
+            group,
+            SqlValue::Integer(limit),
+        ],
+    )?;
+    rows.iter()
+        .map(|r| {
+            let cells = COLUMNS.iter().enumerate().map(|(i, name)| {
+                let value = if matches!(*name, "seq" | "at" | "size") {
+                    Json::Number(int(&r[i], "audit")?.into())
+                } else {
+                    Json::String(text(&r[i], "audit")?)
+                };
+                Ok(((*name).to_owned(), value))
+            });
+            Ok(Json::Object(cells.collect::<Result<_, StorageError>>()?))
+        })
+        .collect()
+}
+
+/// The security rows counted instead of kept, of `group_id` or of every
+/// group, per group, sender and decision (`audit_suppressed`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], or a row this runtime wouldn't write.
+pub fn audit_suppressed(tx: &dyn Tx, group_id: Option<&str>) -> Result<Vec<Json>, StorageError> {
+    let group = group_id.map_or(SqlValue::Null, t);
+    let rows = tx.query(
+        "SELECT group_id, sender, decision, count, first_at, last_at FROM audit_suppressed \
+         WHERE (? IS NULL OR group_id = ?) ORDER BY group_id, sender, decision",
+        &[group.clone(), group],
+    )?;
+    rows.iter()
+        .map(|r| {
+            let s = |i: usize| text(&r[i], "audit_suppressed").map(Json::String);
+            let n = |i: usize| int(&r[i], "audit_suppressed").map(|v| Json::Number(v.into()));
+            Ok(Json::Object(vec![
+                ("group_id".into(), s(0)?),
+                ("sender".into(), s(1)?),
+                ("decision".into(), s(2)?),
+                ("count".into(), n(3)?),
+                ("first_at".into(), n(4)?),
+                ("last_at".into(), n(5)?),
+            ]))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
