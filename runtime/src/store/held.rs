@@ -20,7 +20,7 @@ use crate::pyjson::{self, Json};
 const STORED_DEPTH: usize = super::outbox::STORED_DEPTH;
 
 /// A held item, every column.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct HeldRow {
     /// Its id.
     pub hold_id: String,
@@ -51,6 +51,14 @@ pub struct HeldRow {
     /// `pending`, or how it was decided.
     pub status: String,
 }
+
+crate::redact::redacting_debug!(HeldRow {
+    shown: [
+        hold_id, group_id, direction, sender, instance, msg_id, kind, size, task_id, inbox_seq,
+        created_at, expires_at, status
+    ],
+    hidden: [payload],
+});
 
 const COLUMNS: &str = "hold_id, group_id, direction, sender, instance, msg_id, kind, size, \
                        task_id, inbox_seq, payload, created_at, expires_at, status";

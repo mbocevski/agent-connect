@@ -678,7 +678,7 @@ pub fn knock(m: &KnockInbound) -> Decision {
 
 /// One received inner message, as the policy sees it (the Python's
 /// `Inbound`, field for field).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Inbound {
     /// The group.
@@ -717,6 +717,27 @@ pub struct Inbound {
     pub admitted: bool,
 }
 
+crate::redact::redacting_debug!(Inbound {
+    shown: [
+        group_id,
+        sender,
+        instance,
+        size,
+        owner,
+        hop,
+        max_turns,
+        addressed,
+        replayed,
+        card_changed,
+        card_problem,
+        requested,
+        progress,
+        trigger,
+        admitted
+    ],
+    hidden: [inner],
+});
+
 impl Inbound {
     fn kind(&self) -> &str {
         self.inner
@@ -731,7 +752,7 @@ impl Inbound {
 }
 
 /// One inner message this instance is about to queue.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Outbound {
     /// The group.
     pub group_id: String,
@@ -752,6 +773,11 @@ pub struct Outbound {
     pub trigger: bool,
 }
 
+crate::redact::redacting_debug!(Outbound {
+    shown: [group_id, sender, instance, size, internal, grant, trigger],
+    hidden: [inner],
+});
+
 impl Outbound {
     fn kind(&self) -> &str {
         self.inner
@@ -762,7 +788,6 @@ impl Outbound {
 }
 
 /// A message to hold for the human, as the held queue sees it.
-#[derive(Debug)]
 pub struct HoldRequest<'a> {
     /// The group.
     pub group_id: &'a str,
@@ -781,6 +806,11 @@ pub struct HoldRequest<'a> {
     /// `in` or `out`.
     pub direction: &'a str,
 }
+
+crate::redact::redacting_debug!(HoldRequest<'a> {
+    shown: [group_id, sender, instance, size, settings, trigger, direction],
+    hidden: [inner],
+});
 
 /// The held queue: hold the message and say so (`hold_for_approval`), or
 /// refuse it (`drop`, `hold_overflow`), or decline (`None`: deliver it).

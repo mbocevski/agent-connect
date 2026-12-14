@@ -722,7 +722,7 @@ pub fn with_instance(kind: &str, body: &Json, instance: Option<&str>) -> Result<
 }
 
 /// A message to queue (`Engine.queue_message`'s arguments).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // the Python method's flags
 pub struct Message {
     /// The group.
@@ -748,6 +748,22 @@ pub struct Message {
     /// The one instance it triggers (SPEC 9.4).
     pub instance: Option<String>,
 }
+
+crate::redact::redacting_debug!(Message {
+    shown: [
+        group_id,
+        to,
+        kind,
+        origin,
+        reply_to,
+        internal,
+        addressee,
+        floor_grant,
+        daemon_control,
+        instance
+    ],
+    hidden: [body],
+});
 
 /// The safety policy's decision on one message to send
 /// (`SafetyPolicy.outbound`, SPEC §10.2). Only the daemon's [`Safety`]
@@ -1132,7 +1148,7 @@ pub struct Admitted {
 /// What an [`Admitted`] holds for: the delivery (the envelope's msg id, or
 /// its journal entry's), and the message's group, sender, instance, inner
 /// message and size.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 struct AdmittedOn {
     delivery: String,
     group_id: String,
@@ -1141,6 +1157,11 @@ struct AdmittedOn {
     inner: serde_json::Map<String, Value>,
     size: usize,
 }
+
+crate::redact::redacting_debug!(AdmittedOn {
+    shown: [delivery, group_id, sender, instance, size],
+    hidden: [inner],
+});
 
 fn admitted_on(m: &Inbound, delivery: &str) -> AdmittedOn {
     AdmittedOn {
@@ -1586,3 +1607,31 @@ mod tests {
 
 #[cfg(test)]
 mod safety_tests;
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// What an admitted message's inner message holds is not printed.
+    #[test]
+    fn what_an_admission_is_for_hides_the_inner_message() {
+        let Value::Object(inner) =
+            serde_json::json!({"body": {"text": "the-hidden-content-0xC0FFEE"}})
+        else {
+            unreachable!()
+        };
+        let on = AdmittedOn {
+            delivery: "the-shown-field".into(),
+            group_id: "g".into(),
+            sender: "s".into(),
+            instance: "i".into(),
+            inner,
+            size: 1,
+        };
+        for output in [format!("{on:?}"), format!("{on:#?}")] {
+            assert!(!output.contains("0xC0FFEE"), "{output}");
+            assert!(output.contains("the-shown-field"), "{output}");
+            assert!(output.contains("inner: [redacted]"), "{output}");
+        }
+    }
+}

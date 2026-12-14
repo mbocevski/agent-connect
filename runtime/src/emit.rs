@@ -93,7 +93,7 @@ pub fn human_only(kind: &str) -> bool {
 }
 
 /// A recorded event (`agentconnect.adapter.Event`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Event {
     /// Its type.
     pub kind: String,
@@ -104,6 +104,11 @@ pub struct Event {
     /// Its stable id.
     pub event_id: String,
 }
+
+crate::redact::redacting_debug!(Event {
+    shown: [kind, group_id, event_id],
+    hidden: [data],
+});
 
 /// The message being handled, whose events take their ids from it in the
 /// order they are raised (`Engine._cause`, `Engine._causing`).

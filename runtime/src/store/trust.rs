@@ -144,7 +144,7 @@ pub fn delete_rule(tx: &mut dyn Tx, name: &str) -> Result<(), StorageError> {
 }
 
 /// A member a rule approved into a group (ADR-007 Decision 2).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AutoConnection {
     /// The group.
     pub group_id: String,
@@ -189,6 +189,32 @@ pub struct AutoConnection {
     /// The introduction's group.
     pub intro_group: Option<String>,
 }
+
+crate::redact::redacting_debug!(AutoConnection {
+    shown: [
+        group_id,
+        identity,
+        rule,
+        anchor,
+        via,
+        request_id,
+        rule_hash,
+        approved_at,
+        expires_at,
+        ended_at,
+        display_name,
+        directory,
+        name,
+        ending,
+        instances,
+        owner_domain,
+        mailbox_id,
+        introducer,
+        intro_id,
+        intro_group
+    ],
+    hidden: [note],
+});
 
 const AUTO_COLUMNS: [&str; 21] = [
     "group_id",

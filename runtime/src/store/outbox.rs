@@ -22,7 +22,7 @@ use crate::pyjson::{self, Json};
 pub const STORED_DEPTH: usize = limits::MAX_DEPTH + 8;
 
 /// A row of `outbox` (`agentconnect.store.OutboxRow`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OutboxRow {
     /// Its place in the outbox: a lane's rows go out in this order.
     pub seq: i64,
@@ -35,6 +35,11 @@ pub struct OutboxRow {
     /// `queued`, `done` or `failed`.
     pub state: String,
 }
+
+crate::redact::redacting_debug!(OutboxRow {
+    shown: [seq, kind, group_id, state],
+    hidden: [payload],
+});
 
 const ROW: &str = "SELECT seq, kind, group_id, payload, state FROM outbox";
 

@@ -456,7 +456,7 @@ fn opt(s: Option<&String>) -> Json {
 
 /// A stored delivery (`Delivery.from_json`), the dataclass's fields.
 #[allow(clippy::struct_excessive_bools)] // the Python dataclass's fields
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Stored {
     group_id: String,
     msg_id: String,
@@ -479,6 +479,30 @@ struct Stored {
     frame_text: bool,
     tier: Option<String>,
 }
+
+crate::redact::redacting_debug!(Stored {
+    shown: [
+        group_id,
+        msg_id,
+        kind,
+        identity,
+        instance_id,
+        display_name,
+        verified,
+        trust,
+        anchor,
+        to,
+        addressed_to_me,
+        scope,
+        trust_state,
+        origin,
+        hop,
+        untrusted,
+        frame_text,
+        tier
+    ],
+    hidden: [body, inner],
+});
 
 impl Stored {
     fn read(d: &Json) -> Result<Self, Failure> {
@@ -1039,3 +1063,47 @@ async fn batch(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A stored delivery's body and inner message are not printed.
+    #[test]
+    fn a_stored_delivery_hides_its_body_and_its_inner_message() {
+        let secret = || {
+            vec![(
+                "text".to_owned(),
+                Json::String("the-hidden-content-0xC0FFEE".into()),
+            )]
+        };
+        let stored = Stored {
+            group_id: "the-shown-field".into(),
+            msg_id: "m".into(),
+            kind: "a2a.message".into(),
+            body: secret(),
+            identity: "id".into(),
+            instance_id: "i".into(),
+            display_name: None,
+            verified: false,
+            trust: "unverified".into(),
+            anchor: None,
+            to: vec![],
+            addressed_to_me: true,
+            scope: "group".into(),
+            trust_state: Json::Null,
+            origin: "agent".into(),
+            hop: Json::Null,
+            inner: secret(),
+            untrusted: true,
+            frame_text: false,
+            tier: None,
+        };
+        for output in [format!("{stored:?}"), format!("{stored:#?}")] {
+            assert!(!output.contains("0xC0FFEE"), "{output}");
+            assert!(output.contains("the-shown-field"), "{output}");
+            assert!(output.contains("body: [redacted]"), "{output}");
+            assert!(output.contains("inner: [redacted]"), "{output}");
+        }
+    }
+}

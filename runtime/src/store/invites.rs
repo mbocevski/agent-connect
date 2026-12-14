@@ -178,7 +178,7 @@ pub fn set_invite_status(
 // -- join approvals --------------------------------------------------------------
 
 /// A row of `approvals`, as `Store.approval` reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Approval {
     /// The join request's id.
     pub request_id: String,
@@ -203,8 +203,23 @@ pub struct Approval {
     pub instance_id: Option<String>,
 }
 
+crate::redact::redacting_debug!(Approval {
+    shown: [
+        request_id,
+        invite_id,
+        group_id,
+        identity,
+        display_name,
+        mailbox_id,
+        received_at,
+        status,
+        instance_id
+    ],
+    hidden: [request],
+});
+
 /// A join request to keep for the human (`Store.add_approval`'s row).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewApproval<'a> {
     /// The join request's id.
     pub request_id: &'a str,
@@ -227,6 +242,11 @@ pub struct NewApproval<'a> {
     /// The joiner's instance, if known.
     pub instance_id: Option<&'a str>,
 }
+
+crate::redact::redacting_debug!(NewApproval<'a> {
+    shown: [request_id, invite_id, group_id, identity, display_name, mailbox_id, received_at, kp_ref, instance_id],
+    hidden: [request],
+});
 
 const APPROVAL: &str = "SELECT request_id, invite_id, group_id, request, identity, display_name, \
                         mailbox_id, received_at, status, instance_id FROM approvals";

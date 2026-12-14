@@ -232,7 +232,7 @@ fn pinned(tx: &dyn Tx, directory: &str, name: &str) -> Result<bool, StorageError
 pub const KNOCK_WITHDRAWN: &str = "withdrawn:";
 
 /// A knock request, every column but the knock itself.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct KnockRequestRow {
     /// Its id (`knock_request_id`).
     pub request_id: String,
@@ -281,6 +281,34 @@ pub struct KnockRequestRow {
     /// The introduction a rule's decision used.
     pub intro_id: Option<String>,
 }
+
+crate::redact::redacting_debug!(KnockRequestRow {
+    shown: [
+        request_id,
+        knock_id,
+        door_id,
+        directory,
+        name,
+        identity,
+        mailbox_id,
+        kp_ref,
+        display_name,
+        ts,
+        lapses_at,
+        received_at,
+        status,
+        group_id,
+        purpose,
+        decided_at,
+        rule,
+        anchor,
+        rule_hash,
+        owner_domain,
+        owner_check,
+        intro_id
+    ],
+    hidden: [note],
+});
 
 /// The columns [`KnockRequestRow`] holds, in order.
 pub const COLUMNS: &str = "request_id, knock_id, door_id, directory, name, identity, \

@@ -36,7 +36,7 @@ use crate::pyjson::Json;
 pub type Took = &'static str;
 
 /// One row of the inbox.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct MemRow {
     seq: i64,
     group: String,
@@ -48,6 +48,11 @@ struct MemRow {
     /// The adapters that took it, in order.
     took: Vec<(String, Took)>,
 }
+
+crate::redact::redacting_debug!(MemRow {
+    shown: [seq, group, sender, msg_id, dropped, took],
+    hidden: [payload],
+});
 
 /// The inbox, in memory, in arrival order.
 #[derive(Default)]
@@ -522,5 +527,29 @@ where
 
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
         Box::pin(self.gate.sleep(delay))
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// An inbox row's payload is not printed.
+    #[test]
+    fn an_inbox_row_hides_its_payload() {
+        let row = MemRow {
+            seq: 1,
+            group: "the-shown-field".into(),
+            sender: "s".into(),
+            msg_id: "m".into(),
+            payload: "the-hidden-content-0xC0FFEE".into(),
+            dropped: false,
+            took: vec![],
+        };
+        for output in [format!("{row:?}"), format!("{row:#?}")] {
+            assert!(!output.contains("0xC0FFEE"), "{output}");
+            assert!(output.contains("the-shown-field"), "{output}");
+            assert!(output.contains("payload: [redacted]"), "{output}");
+        }
     }
 }

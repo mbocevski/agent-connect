@@ -13,6 +13,12 @@
 //! [`Record::line`] to its log; the browser and the apps pass the record to
 //! their own logger. With no collector installed, nothing is logged.
 //!
+//! A test (`scripts/tests/test_tracing_fields.py`) reads the runtime's
+//! sources and fails a tracing field that is not on its list of names, an
+//! identifier that is not a [`hid`] tag, or a value built from something that
+//! may hold content; `REDACTED_FIELDS` stays as the last line of defence. A
+//! type that holds content prints it in no `{:?}`: `redact.rs`.
+//!
 //! Keep each log call on one line, its tags computed into locals first.
 //! With `tracing`'s `log` feature on (a dependency turns it on), every log
 //! macro expands a second time for the `log` crate, and that copy never

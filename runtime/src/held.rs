@@ -639,7 +639,7 @@ pub(crate) fn held_of(row: &HeldRow) -> Held {
 }
 
 /// What a message to hold is: who sent it, and where it waits.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ToHold<'a> {
     /// The group.
     pub group_id: &'a str,
@@ -660,6 +660,11 @@ pub struct ToHold<'a> {
     /// An outbound message's queued send.
     pub payload: Option<&'a Json>,
 }
+
+crate::redact::redacting_debug!(ToHold<'a> {
+    shown: [group_id, direction, sender, instance, msg_id, size, inbox_seq],
+    hidden: [inner, payload],
+});
 
 /// Hold a message for the human (`_new_hold`), in the caller's
 /// transaction, and record `message_held` (metadata only). Returns the

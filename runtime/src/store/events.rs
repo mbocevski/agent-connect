@@ -19,7 +19,7 @@ use crate::store::bad;
 use crate::store::inbox::STORED_DEPTH;
 
 /// An event as the store hands it out (`agentconnect.store.Store._event`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Event {
     /// Its place: the table's `seq`, or the agent's own number when read
     /// by an agent ([`agent`], [`restricted`]).
@@ -35,6 +35,11 @@ pub struct Event {
     /// Its id, the same for the same cause.
     pub event_id: Option<String>,
 }
+
+crate::redact::redacting_debug!(Event {
+    shown: [seq, group_id, kind, at, event_id],
+    hidden: [data],
+});
 
 fn event(r: &[SqlValue]) -> Result<Event, StorageError> {
     Ok(Event {
