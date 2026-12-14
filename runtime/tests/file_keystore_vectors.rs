@@ -110,8 +110,9 @@ fn the_rust_writes_what_the_python_would() {
     assert_eq!(files, want, "no temporary file left behind");
 }
 
-/// A name the Python refuses is refused before a file is touched, as is a
-/// trailing newline the Python's rule lets through.
+/// A name the Python refuses is refused before a file is touched, as are a
+/// trailing newline and a `__` before the `/`, which the Python's rule
+/// lets through.
 #[test]
 fn a_name_the_rule_refuses_touches_no_file() {
     let v = vectors();
@@ -125,6 +126,13 @@ fn a_name_the_rule_refuses_touches_no_file() {
         .map(|n| n.as_str().unwrap())
         .collect();
     refused.push(v["newline"].as_str().unwrap());
+    refused.extend(
+        v["head_double_underscore"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap()),
+    );
     for name in refused {
         assert_eq!(store.put(name, b"x"), Err(KeyStoreError::Name), "{name:?}");
         assert_eq!(
@@ -183,5 +191,24 @@ fn the_keys_of_a_python_data_directory_open_as_they_are() {
             Some(&unhex(file["data"].as_str().unwrap())),
             "{name}"
         );
+    }
+}
+
+/// Every pattern of name the Python runtime keeps is taken: 0.2.0 refuses
+/// no secret 0.1.x wrote.
+#[test]
+fn every_name_the_python_runtime_keeps_is_taken() {
+    let v = vectors();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+    for name in v["runtime_names"].as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        store.put(name, b"x").unwrap();
+        assert_eq!(
+            store.get(name).unwrap().as_deref(),
+            Some(&b"x".to_vec()),
+            "{name}"
+        );
+        assert!(store.delete(name).unwrap(), "{name}");
     }
 }

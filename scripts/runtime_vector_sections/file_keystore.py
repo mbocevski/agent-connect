@@ -18,11 +18,21 @@ first start and after an invite and a join (``open_keystore("file", ...)``,
 ``invite/<id>`` and ``join/<id>`` secrets): each file's name, mode and bytes,
 the directory's mode, and the identity and instance they load.
 
+``runtime_names``: a name of each pattern the Python runtime keeps
+(``identity``, ``instance``, ``db_key``, ``invite/<invite_id>``,
+``join/<invite_id>``), invite ids base64url as the core makes them, __
+among them: every one is taken by both runtimes.
+
+``head_double_underscore``: names with ``__`` before any ``/``, which the
+Python's rule takes and the Rust refuses: the file keystore would keep
+``a__b`` and ``a/b`` in one file.
+
 ``newline``: a name with a trailing newline, which the Python's name rule
 takes (``$`` matches before a final newline) and the Rust refuses: no code
 makes such a name.
 """
 
+import base64
 import random
 import stat
 import tempfile
@@ -67,6 +77,11 @@ REFUSED = [
 ]
 
 
+def _invite_id(rng: random.Random) -> str:
+    """An invite id as the core makes one: 16 bytes, base64url."""
+    return base64.urlsafe_b64encode(rng.randbytes(16)).rstrip(b"=").decode()
+
+
 def _mode(path: Path) -> str:
     return oct(stat.S_IMODE(path.stat().st_mode))
 
@@ -90,8 +105,8 @@ def _data_dir(rng: random.Random, start: int) -> dict[str, object]:
         # after the first.
         store.put("db_key", rng.randbytes(32))
         load_db_key(store)
-        store.put("invite/" + rng.randbytes(16).hex(), rng.randbytes(32))
-        store.put("join/" + rng.randbytes(16).hex(), b"https://example.org/i/x")
+        store.put("invite/" + _invite_id(rng), rng.randbytes(32))
+        store.put("join/" + _invite_id(rng), b"https://example.org/i/x")
         keys = data / "keys"
         files = [
             {"file": p.name, "mode": _mode(p), "data": p.read_bytes().hex()}
@@ -156,6 +171,17 @@ def vectors(gen):
                 continue
             msg = f"the keystore took {name!r}"
             raise AssertionError(msg)
+        runtime_names = ["identity", "db_key", "instance"]
+        for scope in ("invite", "join"):
+            runtime_names += [f"{scope}/{_invite_id(rng)}" for _ in range(4)]
+            runtime_names += [
+                f"{scope}/__-_{_invite_id(rng)[4:]}",
+                f"{scope}/{_invite_id(rng)[:20]}__",
+            ]
+        head_double = ["a__b", "db__key", "x.__y/abc"]
+        for name in runtime_names + head_double:
+            store.put(name, b"x")  # the Python takes every one
+            store.delete(name)
         newline = "name\n"
         store.put(newline, b"x")  # taken: see the module's docstring
         store.delete(newline)
@@ -167,6 +193,8 @@ def vectors(gen):
             "dir_mode": _mode(directory),
             "cases": cases,
             "refused": refused,
+            "runtime_names": runtime_names,
+            "head_double_underscore": head_double,
             "newline": newline,
             "data_dir": _data_dir(rng, gen.START),
         }

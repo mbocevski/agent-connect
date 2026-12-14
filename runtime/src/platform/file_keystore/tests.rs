@@ -259,3 +259,20 @@ fn a_write_gives_up_when_no_temporary_name_is_free() {
     );
     assert_eq!(store.get("db_key").unwrap(), None);
 }
+
+/// A FIFO planted at a key's name is refused at once, never waited on.
+#[test]
+fn a_fifo_at_a_key_name_is_refused_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let store = FileKeyStore::open(&keys).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(keys.join("identity"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert_eq!(
+        store.get("identity"),
+        Err(backend("a key file is not a regular file"))
+    );
+}
