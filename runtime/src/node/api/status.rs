@@ -53,7 +53,8 @@ pub struct Facts<'a> {
     pub instance_id: &'a str,
     /// This instance's mailbox.
     pub mailbox_id: &'a str,
-    /// The relay's URL, as configured.
+    /// The relay's origin: its configured URL's scheme and host, or a
+    /// placeholder (`platform::url_origin`), never a password or a token.
     pub relay_url: &'a str,
     /// The keystore's kind.
     pub keystore: &'a str,

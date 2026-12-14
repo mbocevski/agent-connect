@@ -317,12 +317,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         let (me, fingerprint) = (self.me(), self.identity.fingerprint());
         let (instance_id, mailbox_id) = (self.instance.cert().instance_id_hex(), self.mailbox());
+        // The relay by its origin only: a password or a token in the
+        // configured URL isn't the caller's to see.
+        let relay_url = crate::platform::url_origin(&self.relay_url);
         let facts = status::Facts {
             identity: &me,
             fingerprint: &fingerprint,
             instance_id: &instance_id,
             mailbox_id: &mailbox_id,
-            relay_url: &self.relay_url,
+            relay_url: &relay_url,
             keystore: self.keystore_kind,
             connected: self.link.connected(),
             now: self.now_secs(),
@@ -557,6 +560,26 @@ mod tests {
         }
         let refused = node.status(&Caller::Restricted).unwrap_err();
         assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+    }
+
+    /// The status shows the relay by its origin: a password or a token in
+    /// the configured URL reaches neither the human nor the agent.
+    #[tokio::test]
+    async fn the_status_shows_the_relay_by_its_origin() {
+        let (_dir, mut node, _group) = node();
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        for (url, shown) in [
+            ("ws://agent:pw-x@127.0.0.1:9/v0?token=tok-x", "<redacted>"),
+            ("ws://127.0.0.1:9/v0?token=tok-x", "ws://127.0.0.1:9"),
+        ] {
+            node.relay_url = url.into();
+            let human = proof.admit("human token").unwrap();
+            for caller in [Caller::Human(human), Caller::Agent] {
+                let got = serde_json::Value::from(&node.status(&caller).unwrap());
+                assert_eq!(got["relay"]["url"], shown);
+                assert!(!got.to_string().contains("-x"), "{got}");
+            }
+        }
     }
 
     /// A store the status can't read answers 500, never a partial status.

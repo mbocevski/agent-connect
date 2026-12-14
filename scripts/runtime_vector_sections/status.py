@@ -254,13 +254,29 @@ def _scripted_seed(now: int, rng: random.Random) -> list[list[Any]]:
     ]
 
 
+def _relay_urls(rng: random.Random) -> list[str]:
+    """Relay URLs as configured: plain, and with what the status must never
+    show (a password, a token), and ones whose host can't be read."""
+    secret = "x" * rng.randint(8, 12)  # a marker: low entropy, so no scanner reads a key
+    return [
+        "wss://relay.example.org/v0",
+        "ws://127.0.0.1:8765",
+        "ws://[::1]:8765/v0",
+        f"wss://agent:{secret}@relay.example.org/v0",
+        f"wss://relay.example.org/v0?token={secret}",
+        f"wss://relay.example.org:443/v0#{secret}",
+        f"wss://relay example.org/{secret}",
+        f"relay.example.org/{secret}",
+    ]
+
+
 def _facts(rng: random.Random) -> dict[str, Any]:
     return {
         "identity": _identity(rng),
         "fingerprint": rng.randbytes(8).hex(),
         "instance_id": rng.randbytes(16).hex(),
         "mailbox_id": base64.urlsafe_b64encode(rng.randbytes(16)).rstrip(b"=").decode(),
-        "relay_url": rng.choice(["wss://relay.example.org/v0", "ws://127.0.0.1:8765"]),
+        "relay_url": rng.choice(_relay_urls(rng)),
         "keystore": rng.choice(["file", "keyring", "volatile"]),
     }
 
@@ -278,6 +294,11 @@ def _case(gen: Any, rng: random.Random, scripted: bool) -> dict[str, Any]:
                 for sql, params in seed:
                     store._db.execute(sql, params)  # the vectors write the rows as stored
             facts = _facts(rng)
+            if scripted:
+                secret = "y" * 10  # a marker the answers must not hold
+                facts["relay_url"] = (
+                    f"wss://agent:pw-{secret}@relay.example.org/v0?token=tok-{secret}"
+                )
             connected = False if scripted else rng.random() < 0.4
             engine = _Engine(store, now, facts, connected, Path(tmp))
             human = engine.status()

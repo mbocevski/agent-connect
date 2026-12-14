@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::node::api::status::{Facts, Scope, status};
-use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlValue, Storage as _, Tx};
+use agentconnect_runtime::platform::{
+    KeyStore, MemoryKeyStore, SqlValue, Storage as _, Tx, url_origin,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -60,12 +62,14 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
             .unwrap();
         let f = &case["facts"];
         let text = |k: &str| f[k].as_str().unwrap();
+        // What Node::status passes: the configured URL by its origin.
+        let origin = url_origin(text("relay_url"));
         let facts = Facts {
             identity: text("identity"),
             fingerprint: text("fingerprint"),
             instance_id: text("instance_id"),
             mailbox_id: text("mailbox_id"),
-            relay_url: text("relay_url"),
+            relay_url: &origin,
             keystore: text("keystore"),
             connected: case["connected"].as_bool().unwrap(),
             now: case["now"].as_i64().unwrap(),
@@ -93,6 +97,18 @@ fn the_agents_status_counts_nothing_it_cant_see() {
         .find(|c| c["seed_sql"].to_string().contains("h-peer"))
         .expect("the scripted case");
     let (human, agent) = (&planted["human"], &planted["agent"]);
+    // The relay is shown by its origin: the password and the token in the
+    // configured URL reach neither caller.
+    let configured = planted["facts"]["relay_url"].as_str().unwrap();
+    let (password, token) = (
+        configured.split(['@', ':']).nth(2).unwrap(),
+        configured.rsplit('=').next().unwrap(),
+    );
+    for answer in [human, agent] {
+        assert_eq!(answer["relay"]["url"], "<redacted>");
+        let text = answer.to_string();
+        assert!(!text.contains(password) && !text.contains(token), "{text}");
+    }
     assert_eq!(agent["out_of_sync"], Value::Array(Vec::new()));
     assert!(human["out_of_sync"].as_array().unwrap().len() >= 2);
     // One own held send in a group it sees; the peer's, the hidden group's
