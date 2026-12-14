@@ -516,6 +516,34 @@ fn counts_taken_are_handed_over_once_and_can_be_given_back() {
     assert!(rl.allow("g", "a", &limits, Some("id"), "in"));
 }
 
+/// A count given back is the very one taken, not the window's newest: give
+/// back the older of two, and once the older would have slid out the newer
+/// still holds its place, so the sender's window doesn't free early.
+#[test]
+fn a_count_given_back_is_the_one_taken_not_the_newest() {
+    let clock = clock();
+    let limits = Limits {
+        sender_per_minute: 2,
+        ..Limits::default()
+    };
+    let mut rl = limiter(&clock).recording();
+    assert!(rl.allow("g", "a", &limits, None, "in"));
+    let older = rl.taken();
+    clock.advance(Duration::from_secs(30));
+    assert!(rl.allow("g", "a", &limits, None, "in"));
+    let _newer = rl.taken();
+    rl.give_back(&older);
+    clock.advance(Duration::from_secs(31));
+    assert!(
+        rl.allow("g", "a", &limits, None, "in"),
+        "the newer holds one place"
+    );
+    assert!(
+        !rl.allow("g", "a", &limits, None, "in"),
+        "and only one is left"
+    );
+}
+
 #[test]
 fn rates_per_sender_and_group() {
     let clock = clock();

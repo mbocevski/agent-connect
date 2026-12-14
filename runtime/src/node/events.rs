@@ -111,6 +111,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )
     }
 
+    /// A new random message id: 16 bytes, base64url (`new_msg_id`); none
+    /// if the random source fails, never a fixed one.
+    pub(super) fn try_new_msg_id(&self) -> Option<String> {
+        msg_id_of(self.events.rng.array::<16>())
+    }
+
     /// Events raised from now take their ids from `scope`
     /// (`Engine._causing`); returns what to [`Node::leave_scope`] with.
     pub(super) fn enter_scope(&self, scope: &str) -> Option<(String, u64)> {
@@ -212,4 +218,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
     fn pulse(&self) {
         self.events.pulses.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// A message id from `bytes`, base64url; none without them.
+pub(super) fn msg_id_of<E>(bytes: Result<[u8; 16], E>) -> Option<String> {
+    bytes.ok().map(|b| agentconnect_core::encoding::b64(&b))
 }

@@ -49,7 +49,9 @@ mod listing;
 mod route;
 mod safety;
 mod sas;
+mod send;
 mod storage;
+pub use send::Queued;
 #[cfg(test)]
 mod test_support;
 mod tier;
@@ -185,6 +187,8 @@ pub struct Node<T: Transport, M: Timer> {
     running: watch::Sender<usize>,
     inbound: inbound::InboundState,
     events: events::EventsState,
+    /// Queueing's wake-ups of the outbox.
+    send: send::SendState,
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
     /// Wakes the group timer (`GroupService.wake`).
@@ -373,6 +377,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             running: watch::Sender::new(0),
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
+            send: send::SendState::default(),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             tokens,
