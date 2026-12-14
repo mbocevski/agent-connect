@@ -273,6 +273,13 @@ pub struct Timer {
     queued: Mutex<BTreeMap<String, String>>,
 }
 
+/// A [`Timer`]'s plan as it was ([`Timer::mark`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    next: BTreeMap<String, f64>,
+    queued: BTreeMap<String, String>,
+}
+
 impl Timer {
     /// A timer that has planned nothing yet.
     #[must_use]
@@ -289,6 +296,37 @@ impl Timer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(group_id)
             .copied()
+    }
+
+    /// Where the plan is now: when each group next beacons, and the beacon
+    /// each queued last. Taken before a pass, so a pass whose writes don't
+    /// commit can be undone with [`Self::back_to`].
+    #[must_use]
+    pub fn mark(&self) -> Mark {
+        let next = self
+            .next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Mark { next, queued }
+    }
+
+    /// Put the plan back to `mark`: a pass that rolled back leaves it as it
+    /// was before, so a beacon it queued and lost is due again at once.
+    pub fn back_to(&self, mark: Mark) {
+        *self
+            .next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mark.next;
+        *self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mark.queued;
     }
 
     fn plan(&self, group_id: &str, at: Option<f64>) {
@@ -406,5 +444,40 @@ impl Timer {
             }
             Err(SendError::Failed(f)) => Err(f),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan put back to a mark is the plan as it was then: what was
+    /// planned or queued since is gone, and what was there is back.
+    #[test]
+    fn a_plan_put_back_to_its_mark_is_as_it_was() {
+        let timer = Timer::new();
+        timer.plan("g-1", Some(10.0));
+        timer
+            .queued
+            .lock()
+            .unwrap()
+            .insert("g-1".into(), "m-1".into());
+        let mark = timer.mark();
+        timer.plan("g-1", Some(50.0));
+        timer.plan("g-2", Some(20.0));
+        timer
+            .queued
+            .lock()
+            .unwrap()
+            .insert("g-1".into(), "m-2".into());
+        assert_ne!(timer.mark(), mark);
+        timer.back_to(mark.clone());
+        assert_eq!(timer.mark(), mark);
+        assert_eq!(timer.next_beacon("g-1"), Some(10.0));
+        assert_eq!(timer.next_beacon("g-2"), None);
+        assert_eq!(
+            timer.queued.lock().unwrap().get("g-1").map(String::as_str),
+            Some("m-1")
+        );
     }
 }

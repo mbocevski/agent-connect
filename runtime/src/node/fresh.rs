@@ -133,8 +133,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 /// What the freshness timer keeps on the node: its plan, and its wake.
 #[derive(Default)]
 pub(super) struct FreshState {
-    /// This instance's own beacons (`FreshnessService`'s timer).
-    timer: freshness::Timer,
+    /// This instance's own beacons (`FreshnessService`'s timer): shared
+    /// with a pass's rollback, which puts its plan back.
+    timer: Arc<freshness::Timer>,
     /// Wakes the timer ([`Node::fresh_worker`]).
     wake: Arc<Notify>,
 }
@@ -267,10 +268,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The store's, reading the groups, or committing: nothing of the pass
     /// is kept, and nothing it woke is woken.
     pub(super) fn fresh_step(&self) -> Result<Option<f64>, Failure> {
-        self.transact(None, |t| {
-            let host = FreshTx::new(t);
-            run_to_end(self.fresh.timer.step(&host)).unwrap_or_else(|| Err(storage("suspended")))
-        })
+        self.transact(None, |t| self.fresh_pass(t))
+    }
+
+    /// [`Node::fresh_step`] in the caller's transaction `t`: if it doesn't
+    /// commit, the timer's plan goes back to where it was before the pass,
+    /// so a beacon the pass queued and lost is due again at once, not an
+    /// interval later.
+    pub(super) fn fresh_pass(&self, t: &InTx<'_, T, M>) -> Result<Option<f64>, Failure> {
+        let (timer, mark) = (Arc::clone(&self.fresh.timer), self.fresh.timer.mark());
+        after_commit::on_rollback(Box::new(move || timer.back_to(mark)));
+        let host = FreshTx::new(t);
+        run_to_end(self.fresh.timer.step(&host)).unwrap_or_else(|| Err(storage("suspended")))
     }
 
     /// The freshness timer (`FreshnessService.run`): a pass, then a sleep
@@ -834,6 +843,29 @@ mod tests {
         to(&clock, start + freshness::RETRY_SECS);
         node.fresh_step().unwrap();
         assert_eq!(told(&node, "g-2", "group_stale").len(), 1, "tried again");
+    }
+
+    /// A pass that queued a beacon but didn't commit leaves no beacon and
+    /// puts the plan back: the very next pass queues it at once, not half
+    /// to a whole interval later.
+    #[tokio::test]
+    async fn a_pass_rolled_back_leaves_the_beacon_due() {
+        let clock = clock();
+        let (_dir, node, group) = on(&clock);
+        let due = node.fresh_step().unwrap().unwrap();
+        to(&clock, due);
+        let rolled_back = node.transact(None, |t| {
+            node.fresh_pass(t)?;
+            t.stored(|tx| {
+                tx.poison();
+                Ok(())
+            })
+        });
+        assert!(rolled_back.is_err());
+        assert_eq!(beacons(&node).len(), 0, "nothing kept");
+        assert_eq!(node.fresh.timer.next_beacon(&group), Some(due), "as before");
+        node.fresh_step().unwrap();
+        assert_eq!(beacons(&node).len(), 1, "queued at once");
     }
 
     /// Yield to the worker until `done`, or fail.

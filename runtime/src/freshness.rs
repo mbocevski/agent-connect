@@ -24,7 +24,9 @@ use crate::store::{GroupRow, MemberRow};
 
 mod timer;
 
-pub use timer::{SendError, Timer, TimerHost, after_commit, entered_epoch, seal, settle_anchored};
+pub use timer::{
+    Mark, SendError, Timer, TimerHost, after_commit, entered_epoch, seal, settle_anchored,
+};
 
 /// The beacon's kind.
 pub const BEACON: &str = "control.beacon";
