@@ -36,7 +36,7 @@ struct FakeJournal {
     failed: Mutex<Vec<(&'static str, Cause)>>,
 }
 
-const CONTEXT: &[u8] = br#"{"env": {"v": 0, "kind": "application", "msg_id": "m", "sender": "s", "group_id": "g", "epoch": 1}, "from_relay": true}"#;
+const CONTEXT: &[u8] = br#"{"env": {"v": 0, "kind": "application", "msg_id": "m", "sender": "SenderMailbox-00000000", "group_id": "g", "epoch": 1}, "from_relay": true}"#;
 
 impl Journal for FakeJournal {
     type Entry = Entry;

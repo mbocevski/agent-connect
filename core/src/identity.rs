@@ -156,13 +156,28 @@ pub fn fingerprint(ik_pub: &[u8; 32]) -> String {
     groups.join(" ")
 }
 
+/// A mailbox id's length (SPEC §2).
+pub const MAILBOX_ID_LEN: usize = 22;
+
 /// Mailbox id for an instance signing key: base64url(SHA-256(SK.pub))[0..22]
 /// (SPEC §2).
 #[must_use]
 pub fn mailbox_id(sig_key: &[u8]) -> String {
     let mut s = b64(&Sha256::digest(sig_key));
-    s.truncate(22);
+    s.truncate(MAILBOX_ID_LEN);
     s
+}
+
+/// Whether `s` is a mailbox id's shape (SPEC §2): exactly
+/// [`MAILBOX_ID_LEN`] characters of the base64url alphabet. Any such string
+/// is one: 22 characters carry 132 bits, so the last may hold bits a
+/// truncated hash leaves non-zero. The one test the relay, an envelope's
+/// receiver and every runtime make, so none can take what another refuses.
+#[must_use]
+pub fn is_mailbox_id(s: &str) -> bool {
+    s.len() == MAILBOX_ID_LEN
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 /// A long-lived identity key `IK` (SPEC §2).
@@ -732,6 +747,47 @@ mod tests {
         assert_eq!(fp.len(), 8 * 4 + 7);
         assert_eq!(fp.split(' ').count(), 8);
         assert_eq!(inst.mailbox_id().len(), 22);
+        assert!(is_mailbox_id(&inst.mailbox_id()));
+    }
+
+    /// A mailbox id is 22 characters of the base64url alphabet, every one of
+    /// its 64 and nothing else: no other ASCII character, no control or
+    /// format character, no confusable letter, no other length.
+    #[test]
+    fn a_mailbox_id_is_22_characters_of_base64url_and_nothing_else() {
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        for c in alphabet.chars() {
+            assert!(is_mailbox_id(&c.to_string().repeat(MAILBOX_ID_LEN)), "{c}");
+        }
+        let base = "A".repeat(MAILBOX_ID_LEN - 1);
+        for byte in 0u8..=127 {
+            let c = char::from(byte);
+            assert_eq!(
+                is_mailbox_id(&format!("{base}{c}")),
+                alphabet.contains(c),
+                "{byte}"
+            );
+        }
+        for odd in [
+            '\u{0085}', '\u{200b}', '\u{202e}', '\u{2028}', '\u{feff}', '\u{0410}', '\u{ff21}',
+            '\u{00e9}',
+        ] {
+            assert!(
+                !is_mailbox_id(&format!("{}{odd}", "A".repeat(MAILBOX_ID_LEN - 1))),
+                "{odd:?}"
+            );
+            assert!(
+                !is_mailbox_id(&format!("{}{odd}", "A".repeat(MAILBOX_ID_LEN - 2))),
+                "{odd:?}"
+            );
+        }
+        for len in [0, 1, MAILBOX_ID_LEN - 1, MAILBOX_ID_LEN + 1, 43, 64] {
+            assert_eq!(
+                is_mailbox_id(&"A".repeat(len)),
+                len == MAILBOX_ID_LEN,
+                "{len}"
+            );
+        }
     }
 
     #[test]

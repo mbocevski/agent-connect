@@ -887,7 +887,13 @@ Envelope = {
   the relay withheld from it; the committer's side is the check for a
   commit not fanned out (§8.3).
 - `sender` MUST be the mailbox id (§2) of the member whose leaf sent the
-  message: for a commit, the committer. The relay chooses `sender`, and
+  message: for a commit, the committer. It is always a mailbox id's shape:
+  exactly 22 characters of the base64url alphabet (`A`–`Z`, `a`–`z`,
+  `0`–`9`, `-`, `_`). The relay MUST refuse (`bad_request`) an envelope
+  whose `sender` isn't the authenticated mailbox, and a receiver MUST drop
+  one whose `sender` doesn't have that shape, as a malformed envelope
+  (below): no control or format character, other letter or other length is
+  ever stored or shown as a sender. The relay chooses `sender`, and
   the receiver keys its journal and deduplication by `(sender, msg_id)`,
   so it checks the two match as part of processing and keeps nothing of a
   message that fails: no state change, no key used, no journal entry, and
@@ -916,7 +922,8 @@ Envelope = {
   routing: the relay delivers a join request to the invite's inviter.
 - A receiver MUST drop, before any MLS processing, an envelope whose fields
   don't have the types above (for example an `epoch` that isn't an
-  integer, `routing` that isn't an object of mailbox lists, a `door_id`
+  integer, a `sender` that isn't a mailbox id's shape, `routing` that
+  isn't an object of mailbox lists, a `door_id`
   that isn't canonical base64url of 16 bytes, or a `ct` that isn't
   canonical base64url). The relay controls every one of them. For an
   envelope of a group it holds, the receiver raises

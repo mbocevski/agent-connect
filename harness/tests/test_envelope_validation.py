@@ -81,6 +81,38 @@ async def test_a_kind_of_another_type_is_malformed_like_an_unknown_kind(
     assert not human_events(b, "message_failed")
 
 
+@pytest.mark.parametrize(
+    "sender", ["s" * 21 + "\u202e", "s" * 21 + "\x1b", "s" * 21 + "\u0410", "s" * 23]
+)
+async def test_a_sender_that_isnt_a_mailbox_id_is_malformed_not_failed(
+    group: GroupFixture, malicious_relay: Proxy, sender: str
+) -> None:
+    """A sender that isn't a mailbox id (SPEC 7.1: a format or control
+    character, a confusable letter, another length) is the relay's malformed
+    envelope: acked and reported, never failed as a message, and kept
+    nowhere. (A lone surrogate's escape is refused earlier, as the frame is
+    read: ``runtime-envelopes.json``'s texts.)"""
+    (a, b), gid = await group(2)
+
+    def mangle(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "deliver" and env.get("kind") == "commit":
+            env["sender"] = sender
+        return [frame]
+
+    malicious_relay(b).server_filters.append(mangle)
+    before = b.daemon.client.epoch(raw(gid))
+    a.daemon.set_policy(gid, require_verified=True)
+    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("relay_misbehaviour")))
+    (alert,) = b.adapter.of_type("relay_misbehaviour")
+    assert (alert.data["reason"], alert.data["problem"]) == ("malformed_envelope", "ids")
+    assert b.daemon.client.epoch(raw(gid)) == before
+    assert not human_events(b, "message_failed")
+    kept = [str(r) for r in b.daemon.store.audit(limit=10_000)]
+    kept += [str(e) for e in b.daemon.store.events(limit=10_000)]
+    assert not [k for k in kept if sender in k]
+
+
 def human_events(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e["data"] for e in node.daemon.store.events(limit=10_000) if e["type"] == kind]
 
@@ -148,7 +180,7 @@ def test_envelope_shapes() -> None:
         "group_id": "g",
         "epoch": 3,
         "msg_id": "m",
-        "sender": "s",
+        "sender": "s".ljust(22, "_"),
         "routing": {"add": ["x"], "remove": []},
         "ct": "",
     }
@@ -163,6 +195,11 @@ def test_envelope_shapes() -> None:
         ({"kind": None}, "kind"),
         ({"msg_id": 7}, "ids"),
         ({"sender": "s" * 65}, "ids"),
+        ({"sender": "s"}, "ids"),
+        ({"sender": "s" * 21 + "\u202e"}, "ids"),
+        # A lone surrogate (json.loads makes one of "\ud800"): no mailbox id,
+        # and nothing the binding can take as text.
+        ({"sender": "s" * 21 + "\ud800"}, "ids"),
         ({"ct": None}, "ct"),
         ({"group_id": ""}, "group_id"),
         ({"epoch": -1}, "epoch"),

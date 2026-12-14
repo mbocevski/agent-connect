@@ -2507,12 +2507,51 @@ def queue_vectors() -> dict[str, Any]:
     }
 
 
+MAILBOX_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _mailbox(rng: random.Random) -> str:
+    """A mailbox id's shape (SPEC 2): 22 base64url characters, seeded. A
+    readable name padded out, not random ones: a vector's journal key
+    holds it, and random text there reads as a leaked key."""
+    name = rng.choice(["alice", "bob", "carol", "dave", "erin", "frank"])
+    return name.ljust(22, "_")
+
+
+# A sender that isn't a mailbox id (SPEC 7.1): each the one wrong character
+# in an otherwise well-formed id, or a wrong length.
+SENDER_ODD_VALUES: list[Any] = [
+    "A" * 21 + c
+    for c in (
+        "\x00",
+        "\x1b",
+        "\x7f",
+        "\x85",
+        "\u2028",
+        "\u202e",
+        "\u2066",
+        "\u200b",
+        "\u200d",
+        "\ufeff",
+        "\u0410",
+        "\uff21",
+        "\u00e9",
+        " ",
+        "+",
+        "=",
+        "/",
+        ".",
+        ":",
+    )
+] + ["A" * 23, "A" * 21 + "-", "_" * 22, "ac:v0:" + "a" * 16]
+
+
 def _envelope_base(rng: random.Random, kind: str) -> dict[str, Any]:
     env: dict[str, Any] = {
         "v": 0,
         "kind": kind,
         "msg_id": "m" * rng.choice([1, 8, 64]),
-        "sender": "ac:v0:" + "a" * rng.choice([1, 8]),
+        "sender": _mailbox(rng),
         "ct": "Y3Q",
     }
     if kind == "knock":
@@ -2599,7 +2638,28 @@ def envelope_vectors() -> dict[str, Any]:
         ),
         "envelopes": [{"env": e, "problem": _envelope_problem(e)} for e in envs],
         "senders": _sender_vectors(),
+        "texts": _envelope_texts(),
     }
+
+
+def _envelope_texts() -> list[dict[str, Any]]:
+    """Frames whose text no envelope check sees: a sender spelled with a lone
+    surrogate's escape, which ``limits.loads`` refuses as the frame is read
+    (JSON can spell one; neither runtime's strings can hold it). ``loaded``
+    is whether it was read."""
+    from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads  # noqa: PLC0415 - the vectors' subject
+
+    out = []
+    for escape in ("\\ud800", "\\udfff", "\\ud83d", "\\ud83d\\ude00"):
+        env = '{"v": 0, "kind": "application", "msg_id": "m", "sender": "'
+        text = env + "s" * 21 + escape + '", "group_id": "g", "epoch": 1, "ct": ""}'
+        try:
+            loads(text, MAX_PAYLOAD_DEPTH)
+            loaded = True
+        except ValueError:
+            loaded = False
+        out.append({"text": text, "loaded": loaded})
+    return out
 
 
 def _sender_vectors() -> list[dict[str, Any]]:
@@ -5093,6 +5153,8 @@ def _odd_values(field: str) -> list[Any]:
     ``kind``: the Python check raises on those rather than answering."""
     if field == "kind":
         return [v for v in ENVELOPE_ODD_VALUES if not isinstance(v, list | dict)]
+    if field == "sender":
+        return ENVELOPE_ODD_VALUES + SENDER_ODD_VALUES
     return ENVELOPE_ODD_VALUES
 
 
