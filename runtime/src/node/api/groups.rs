@@ -26,10 +26,12 @@ pub enum Viewer {
     Restricted,
 }
 
-/// The groups list (`{groups: [...]}`), for `viewer`. Like the Python's, it
-/// reads every group's staleness before it leaves out what `viewer` doesn't
-/// see, so a group whose freshness can't be read fails the list for every
-/// caller.
+/// The groups list (`{groups: [...]}`), for `viewer`. It leaves out what
+/// `viewer` doesn't see before it reads anything more of a group, so a
+/// group's freshness that can't be read fails the list only for a caller
+/// who sees the group. The Python reads every group's first, so its agent's
+/// list fails on a hidden group's: the node's answer depends on nothing the
+/// caller can't see.
 ///
 /// # Errors
 ///
@@ -38,8 +40,6 @@ pub enum Viewer {
 pub fn list(host: &dyn FreshRead, viewer: Viewer) -> Result<Json, StorageError> {
     let mut listed = Vec::new();
     for g in host.groups()? {
-        let stale = freshness::is_stale(host, &g)?;
-        let members = host.members(&g.group_id)?.len();
         let flags = Some((g.hidden, g.tier));
         let shown = match viewer {
             Viewer::Human => true,
@@ -47,6 +47,8 @@ pub fn list(host: &dyn FreshRead, viewer: Viewer) -> Result<Json, StorageError> 
             Viewer::Restricted => restricted(flags),
         };
         if shown {
+            let stale = freshness::is_stale(host, &g)?;
+            let members = host.members(&g.group_id)?.len();
             listed.push(Json::Object(vec![
                 ("group_id".into(), Json::String(g.group_id)),
                 ("name".into(), Json::String(g.name)),
@@ -103,6 +105,31 @@ mod tests {
         assert_eq!(ids(&Caller::Human(human)), std::slice::from_ref(&group));
         assert_eq!(ids(&Caller::Agent), [group]);
         assert_eq!(ids(&Caller::Restricted), Vec::<String>::new());
+    }
+
+    /// A hidden group whose freshness can't be read fails the human's list,
+    /// who sees it, and leaves the agent's working: the agent's answer
+    /// depends on nothing it can't see (the Python's fails both).
+    #[tokio::test]
+    async fn a_hidden_groups_unreadable_freshness_leaves_the_agents_list_working() {
+        let (_dir, node, group) = node();
+        node.tx(|tx| {
+            tx.execute(
+                r#"INSERT INTO groups (group_id, name, purpose, policy, adapter, created_at,
+                   last_own_commit_at, hidden)
+                   VALUES ('gHidden', 'h', '', '{"freshness": 5}', 'none', 0, 0, 1)"#,
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let refused = node.list_groups(&Caller::Human(human)).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (500, "internal"));
+        let got = serde_json::Value::from(&node.list_groups(&Caller::Agent).unwrap());
+        assert_eq!(got["groups"][0]["group_id"], group.as_str());
+        assert_eq!(got["groups"].as_array().unwrap().len(), 1);
     }
 
     /// A store the list can't read answers 500.
