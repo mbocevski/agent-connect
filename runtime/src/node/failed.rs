@@ -379,17 +379,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if let Some(count) = count {
             let data = crate::json_object! {
-                "cause": cause,
                 "sender": who.identity.as_str(),
                 "msg_id": msg_id,
                 "message_kind": labels.kind.as_str(),
                 "reason": reason,
                 "count": count,
             };
+            // Its id from the failure's cause (`emit(..., cause=cause)`).
             t.emit(
                 group_id,
                 "message_failed",
-                None,
+                Some(cause),
                 &with_claimed(data, who.claimed.as_deref()),
             )?;
         }
@@ -673,6 +673,122 @@ mod tests {
         let clean = failed::sanitized(&env);
         assert_eq!(rows, [vec![text(&envelope::unchecked_sender(&clean))]]);
         assert!(!format!("{rows:?}").contains("forged"));
+    }
+
+    /// A row of the store as JSON, the way the vectors write it.
+    fn json_of(value: &SqlValue) -> Value {
+        match value {
+            SqlValue::Null => Value::Null,
+            SqlValue::Integer(i) => json!(i),
+            SqlValue::Text(t) => json!(t),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Contract vector `testdata/runtime-failed-records.json`: each case
+    /// recorded by a real Python engine on a copy of the data-directory
+    /// fixture leaves the same answers, inbox and audit rows, events,
+    /// Welcome-waiting mark and violation counts when the node records it
+    /// on the same fixture, seed and clock.
+    #[tokio::test]
+    async fn a_failure_leaves_what_the_python_engine_leaves() {
+        use crate::inbound::{Cause, Frames};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/runtime-failed-records.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in v["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let (_dir, node, group) = node();
+            assert_eq!(json!(group), v["group"]);
+            assert_eq!(node.now_secs(), v["start"].as_i64().unwrap(), "{name}");
+            if case.get("welcome_waiting").is_some() {
+                node.databases()
+                    .unwrap()
+                    .store()
+                    .transaction(|tx| {
+                        store::kv::set(tx, WELCOME_WAITING, &node.now_secs().to_string())
+                    })
+                    .unwrap();
+            }
+            let before = match &query(&node, "SELECT COALESCE(MAX(seq), 0) FROM events")[0][0] {
+                SqlValue::Integer(seq) => *seq,
+                other => panic!("{other:?}"),
+            };
+            let mut answers = Vec::new();
+            for f in case["failures"].as_array().unwrap() {
+                let env = &f["env"];
+                if f["path"] == "message" {
+                    let event = f.get("event").filter(|e| !e.is_null());
+                    answers.push(json!(
+                        node.fail_message(env, &failure(), event, None, true)
+                            .unwrap()
+                    ));
+                } else {
+                    let frame = json!({"t": "deliver", "env": env});
+                    answers.push(json!(
+                        node.fail_frame(&frame, Cause::Failed(failure()), false)
+                            .await
+                    ));
+                }
+            }
+            let recorded = &case["recorded"];
+            assert_eq!(json!(answers), recorded["answers"], "{name}: answers");
+            let rows = |sql: &str| -> Value {
+                json!(
+                    query(&node, sql)
+                        .iter()
+                        .map(|r| r.iter().map(json_of).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                )
+            };
+            assert_eq!(
+                rows(
+                    "SELECT sender, msg_id, group_id, state, received_at FROM inbox WHERE msg_id LIKE 'f-%' ORDER BY seq"
+                ),
+                recorded["inbox"],
+                "{name}: inbox"
+            );
+            assert_eq!(
+                rows(
+                    "SELECT group_id, direction, sender, msg_id, kind, size, decision, reason, at FROM audit WHERE msg_id LIKE 'f-%' ORDER BY seq"
+                ),
+                recorded["audit"],
+                "{name}: audit"
+            );
+            let events: Vec<Value> = query(
+                &node,
+                &format!("SELECT group_id, type, data, at, event_id FROM events WHERE seq > {before} ORDER BY seq"),
+            )
+            .iter()
+            .map(|r| {
+                let data = match &r[2] {
+                    SqlValue::Text(d) => serde_json::from_str::<Value>(d).unwrap(),
+                    other => panic!("{other:?}"),
+                };
+                json!([json_of(&r[0]), json_of(&r[1]), data, json_of(&r[3]), json_of(&r[4])])
+            })
+            .collect();
+            assert_eq!(json!(events), recorded["events"], "{name}: events");
+            let waiting = query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = '{WELCOME_WAITING}'"),
+            );
+            let waiting = waiting.first().map_or(Value::Null, |r| json_of(&r[0]));
+            assert_eq!(
+                waiting, recorded["welcome_waiting"],
+                "{name}: welcome waiting"
+            );
+            let now = node.now_secs();
+            let violations = node.violations().lock().unwrap();
+            for pair in case["count"].as_array().unwrap() {
+                let (g, who) = (pair[0].as_str().unwrap(), pair[1].as_str().unwrap());
+                assert_eq!(
+                    json!(violations.violations(g, who, now, 600)),
+                    recorded["violations"][who],
+                    "{name}: violations of {who}"
+                );
+            }
+        }
     }
 
     /// This instance's own confirmed commit that fails alone counts against
