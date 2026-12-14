@@ -668,3 +668,21 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A member instance's `instance_id` reads as Python's `str()` prints
+    /// it: `None` for none or a null, a string as it is, a number as
+    /// its digits.
+    #[test]
+    fn an_instance_id_reads_as_python_prints_it() {
+        assert_eq!(instance_id(&json!({})), "None");
+        assert_eq!(instance_id(&json!({"instance_id": null})), "None");
+        assert_eq!(instance_id(&json!({"instance_id": "ab12"})), "ab12");
+        assert_eq!(instance_id(&json!({"instance_id": 7})), "7");
+    }
+}

@@ -761,6 +761,13 @@ mod tests {
     use super::*;
     use crate::platform::{MemoryStorage, Storage as _};
 
+    /// No group counts, nothing to trim: no cut, whatever the target.
+    #[test]
+    fn a_water_level_over_no_counts_is_empty() {
+        assert_eq!(water_level(&[], 0), Vec::<i64>::new());
+        assert_eq!(water_level(&[], 100), Vec::<i64>::new());
+    }
+
     /// `trim_bytes` with `keep` on a store holding one entry of group `g`:
     /// what is left, or `None` if it hadn't returned within the bound (a
     /// trim that spins fails here, not by hanging the suite).

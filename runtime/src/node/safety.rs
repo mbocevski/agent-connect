@@ -408,6 +408,10 @@ mod tests {
         store(&node, |tx| {
             let budget = TxBudget::new(tx, &clock());
             assert!(!budget.hidden_from_agent(None).unwrap());
+            assert!(
+                !budget.hidden_from_agent(Some(&group)).unwrap(),
+                "a group the human hid nothing of"
+            );
             assert!(!budget.visible_to_restricted(&group).unwrap());
             budget
                 .exhausted(&group, "cause-1", &json!({"rule": "r"}))

@@ -929,6 +929,44 @@ mod tests {
         }
     }
 
+    /// A group the node holds, and a join in progress.
+    struct Open;
+
+    impl Lookups for Open {
+        fn inbox_state(&self, _: &str, _: &str) -> Result<Option<String>, Failure> {
+            Ok(None)
+        }
+        fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
+            Ok(Some("active".into()))
+        }
+        fn may_join(&self) -> bool {
+            true
+        }
+    }
+
+    /// Every kind the envelope check lets through has a route of its own: a
+    /// kind added to `envelope::KINDS` with no arm in the router would be
+    /// dropped here without a word, so this fails the day that happens.
+    #[test]
+    fn every_envelope_kind_has_a_route() {
+        // A door id: 22 characters, 16 bytes.
+        let door = "A".repeat(envelope::ID16_CHARS);
+        for kind in envelope::KINDS {
+            let mut env = serde_json::json!({"v": 0, "kind": kind, "msg_id": "m",
+                "sender": "s", "ct": ""});
+            match kind {
+                "knock" => env["door_id"] = door.clone().into(),
+                "join_request" => {}
+                _ => {
+                    env["group_id"] = "g".into();
+                    env["epoch"] = 1.into();
+                }
+            }
+            assert_eq!(envelope::problem(&env), None, "{kind}: a well-formed frame");
+            assert_ne!(route(&env, &Open).unwrap(), Route::Dropped, "{kind}");
+        }
+    }
+
     #[test]
     fn a_group_message_for_a_group_not_held_and_no_join_is_dropped() {
         let env = serde_json::json!({"v": 0, "kind": "proposal", "msg_id": "m",
