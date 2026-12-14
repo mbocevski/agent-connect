@@ -274,7 +274,8 @@ CONTENT_NAMES = re.compile(
     r"raw|frame|invite_url|invite_secret|db_key|data|request|response|headers|message|"
     r"delivery|env|meta|envelope)$"
 )
-# A tuple field has no name to go by: one that holds a JSON value is taken as content.
+# What holds a JSON value can hold content whatever it is called, so the lint goes by the type
+# as well as the name: a field of one needs an exemption below, with its reason.
 JSON_TYPES = re.compile(r"\b(Json|Value|Map<)")
 NOT_CONTENT = re.compile(r"\b(bool|u8|u16|u32|u64|usize|i32|i64|f64|Duration|Instant)\b")
 
@@ -288,6 +289,31 @@ EXEMPT = {
     ("listing.rs", "Warning", "message"): "a warning's text, fixed in the code",
     ("platform/pinned.rs", "PinnedRequest", "request"): "an `HttpRequest`, which redacts itself",
     ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight",
+    ("commit.rs", "Built", "routing"): "who a commit adds and removes: ids",
+    ("config.rs", "Config", "policy_knobs"): "the configured defaults of the policy knobs",
+    ("delivery.rs", "Capabilities", "agent_card"): "this agent's own card, public by design",
+    ("expire.rs", "PendingJoin", "expires_at"): "a timestamp the Python wrote as it is",
+    ("floor/register.rs", "Reported", "mode"): "the floor's mode: a name",
+    ("floor/register.rs", "Reported", "moderator"): "the floor's moderator: an identity",
+    ("floor/register.rs", "State", "other"): "the register's other facts: names and ids",
+    ("floor.rs", "Facts", "mode"): "the floor's mode: a name",
+    ("floor.rs", "Facts", "moderator"): "the floor's moderator: an identity",
+    ("floor.rs", "Facts", "owner"): "the group's owner: an identity",
+    ("knocks.rs", "Checked", "owner"): "an owner file, which is public by design",
+    ("policy.rs", "Settings", "values"): "a group's settings: numbers and names",
+    ("policy.rs", "Settings", "senders"): "per-sender limits: numbers",
+    ("rules.rs", "Plan", "before"): "a standing rule's definition, as the human wrote it",
+    ("rules.rs", "Plan", "after"): "a standing rule's definition, as the human wrote it",
+    ("rules.rs", "Plan", "moves"): "what a rule change moves: ids",
+    ("rules.rs", "Disabled", "rule"): "a standing rule's definition, as the human wrote it",
+    ("store/membership.rs", "NewGroup", "policy"): "a group's policy: settings",
+    ("store/membership.rs", "NewGroup", "origin"): "how a group began: a kind and ids",
+    ("store/trust.rs", "RuleRow", "caps"): "a standing rule's caps: numbers",
+    ("store/trust.rs", "RuleRow", "fields"): "a standing rule's fields, as the human wrote it",
+    ("store.rs", "GroupRow", "policy"): "a group's policy: settings",
+    ("store.rs", "GroupRow", "origin"): "how a group began: a kind and ids",
+    ("store.rs", "MemberRow", "instances"): "a member's instances: ids and flags",
+    ("trust.rs", "KindSpec", "check"): "a function pointer",
     ("agent_card.rs", "Value::List", "0"): "a parsed Agent Card, which is public by design",
     ("agent_card.rs", "Value::Object", "0"): "a parsed Agent Card, which is public by design",
     ("agent_card.rs", "Slot::Struct", "0"): "a parsed Agent Card, which is public by design",
@@ -358,7 +384,7 @@ def test_no_type_derives_debug_over_a_field_named_like_content() -> None:
         rel = str(path.relative_to(RUNTIME))
         for ty, field, declared in derived_debug_fields(path.read_text(encoding="utf-8")):
             if (
-                (CONTENT_NAMES.match(field) or (field == "0" and JSON_TYPES.search(declared)))
+                (CONTENT_NAMES.match(field) or JSON_TYPES.search(declared))
                 and not NOT_CONTENT.search(declared)
                 and (rel, ty, field) not in EXEMPT
             ):

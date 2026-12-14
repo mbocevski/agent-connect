@@ -9,7 +9,7 @@
 
 use agentconnect_core::listing::{ListingToken, TokenGrant};
 use agentconnect_runtime::config::DirectoryConfig;
-use agentconnect_runtime::held::ToHold;
+use agentconnect_runtime::held::{Approved, ToHold};
 use agentconnect_runtime::journal::Step;
 use agentconnect_runtime::listing::Draft;
 use agentconnect_runtime::listing::plan::Event as PlannedEvent;
@@ -382,4 +382,13 @@ fn a_journal_step_hides_the_envelope_it_carries_in_every_variant() {
         redacted(&format!("{step:#?}"), "env");
     }
     assert_eq!(format!("{:?}", Step::Drop), "Drop");
+}
+
+#[test]
+fn what_an_approval_did_hides_the_events_it_hands_on() {
+    let approved = Approved {
+        answer: Json::Object(vec![("hold_id".into(), Json::String(SHOWN.into()))]),
+        events: vec![body()],
+    };
+    redacted(&format!("{approved:?}"), "events");
 }

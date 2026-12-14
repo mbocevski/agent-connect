@@ -882,13 +882,17 @@ fn already_decided<H: HeldRoutes + ?Sized>(host: &H, hold_id: &str) -> Result<Ro
 
 /// What an approval did: the answer, and the events to notify once it has
 /// committed.
-#[derive(Debug)]
 pub struct Approved {
     /// `{hold_id, group_id, status}`.
     pub answer: Json,
     /// The events, for the adapters.
     pub events: Vec<Json>,
 }
+
+crate::redact::redacting_debug!(Approved {
+    shown: [answer],
+    hidden: [events],
+});
 
 /// The human releases a held message (`approve_message`): an inbound one
 /// to the adapters, an outbound one to the relay, in one transaction.
