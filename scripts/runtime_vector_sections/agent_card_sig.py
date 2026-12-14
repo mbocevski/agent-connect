@@ -32,9 +32,8 @@ import hmac
 import json
 import logging
 import random
-import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from a2a.utils.signing import _canonicalize_agent_card
 from cryptography.hazmat.primitives import hashes
@@ -249,16 +248,25 @@ def signature(card: dict[str, Any], header: dict[str, Any], sign: Any) -> dict[s
 # -- what the Python answers -----------------------------------------------------
 
 
+class _Document:
+    """A keys file's text, held in memory: `load_jwks` only reads it, so the
+    generator never writes a key to disk."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        del encoding
+        return self._text
+
+
 def load(jwks: Any) -> dict[str, Any] | str:
     """`cards.load_jwks` of the document, or the name of what it raises
     (the daemon then doesn't start)."""
-    with tempfile.TemporaryDirectory() as d:
-        path = Path(d) / "keys.json"
-        path.write_text(json.dumps(jwks), encoding="utf-8")
-        try:
-            return cards.load_jwks(path)
-        except Exception as e:
-            return type(e).__name__
+    try:
+        return cards.load_jwks(cast("Path", _Document(json.dumps(jwks))))
+    except Exception as e:
+        return type(e).__name__
 
 
 def answer(text: str, keys: dict[str, Any]) -> dict[str, Any]:
