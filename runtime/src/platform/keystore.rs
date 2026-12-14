@@ -12,6 +12,41 @@ pub enum KeyStoreError {
     /// The backend failed (the keyring is locked, a file is unreadable).
     #[error("keystore: {0}")]
     Backend(String),
+    /// A secret name the keystore refuses (`KeystoreNameError`): the
+    /// name's, never the store's state.
+    #[error("keystore: invalid secret name")]
+    Name,
+}
+
+/// Whether `name` is a secret name a keystore takes
+/// (`agentconnect.keystore._check_name`): a lowercase letter, then up to 40
+/// of `a-z0-9_.-`, then optionally `/` and 1 to 64 of `A-Za-z0-9_-`.
+/// Unlike the Python's rule, a trailing newline isn't let through.
+///
+/// # Errors
+///
+/// [`KeyStoreError::Name`].
+#[cfg(all(feature = "native", unix))]
+pub(crate) fn check_name(name: &str) -> Result<(), KeyStoreError> {
+    let (head, tail) = match name.split_once('/') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (name, None),
+    };
+    let mut chars = head.chars();
+    let head_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && head.len() <= 41
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+    let tail_ok = tail.is_none_or(|t| {
+        (1..=64).contains(&t.len())
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    });
+    if head_ok && tail_ok {
+        Ok(())
+    } else {
+        Err(KeyStoreError::Name)
+    }
 }
 
 /// Where the host keeps the runtime's secrets. Secrets come back in
