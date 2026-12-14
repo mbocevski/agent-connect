@@ -27,13 +27,19 @@ def test_the_jobs_that_only_test_what_they_build_use_them_and_no_others_do() -> 
         ("ci.yml", "python"),
         ("ci.yml", "integration"),
         ("platform-tests.yml", "test"),
+        ("platform-tests.yml", "keyring"),
     }
     others = [p for p in (GITHUB / "actions").glob("*/action.yml") if USE in p.read_text("utf-8")]
     assert others == []
 
 
 def test_they_are_set_before_the_rust_cache_which_keys_on_them() -> None:
-    for name, job in (("ci.yml", "lint"), ("ci.yml", "python"), ("platform-tests.yml", "test")):
+    for name, job in (
+        ("ci.yml", "lint"),
+        ("ci.yml", "python"),
+        ("platform-tests.yml", "test"),
+        ("platform-tests.yml", "keyring"),
+    ):
         body = _jobs(name)[job]
         assert body.index(USE) < body.index("uses: Swatinem/rust-cache@"), job
 
