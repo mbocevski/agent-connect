@@ -2132,6 +2132,41 @@ def _scripted_queue() -> list[dict[str, Any]]:
             "own_trigger": True,
             "verdict": ["hold_for_approval", "require_approval"],
         },
+        # Every kind a hint can narrow takes one, in an active group.
+        *(
+            {**plain, "kind": kind, "body": body, "instance": MY_INSTANCE}
+            for kind, body in (
+                ("a2a.task_status", {"taskId": "t1", "status": {"state": "TASK_STATE_WORKING"}}),
+                ("a2a.task_artifact", {"taskId": "t1", "artifact": {"parts": []}}),
+                ("a2a.task_cancel", {"id": "t1"}),
+            )
+        ),
+        # A hint that isn't an instance id, given or in the body: refused.
+        *(
+            case
+            for bad in (
+                "",
+                MY_INSTANCE.upper(),
+                MY_INSTANCE[:15],
+                MY_INSTANCE + "0",
+                MY_INSTANCE + "\n",
+                " " + MY_INSTANCE[1:],
+                ME,
+            )
+            for case in (
+                {**plain, "kind": "a2a.message", "body": text, "instance": bad},
+                {
+                    **plain,
+                    "kind": "a2a.message",
+                    "body": {**text, "metadata": {"instance": bad}},
+                },
+            )
+        ),
+        # A body hint that isn't a string: refused.
+        *(
+            {**plain, "kind": "a2a.message", "body": {**text, "metadata": {"instance": bad}}}
+            for bad in ([MY_INSTANCE], {"x": 1}, True)
+        ),
     ]
 
 
