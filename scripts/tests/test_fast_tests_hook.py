@@ -216,7 +216,8 @@ def test_a_target_directory_last_built_from_another_checkout_is_warned_about_and
     assert pushed.tested()
     assert "WARNING" in result.stdout
     assert "/home/someone/other-worktree" in result.stdout
-    assert "one target directory per worktree" in result.stdout
+    assert "scripts/clean-workspace-artifacts.sh" in result.stdout
+    assert f"CARGO_TARGET_DIR={target}" in result.stdout
     assert _record(target).read_text(encoding="utf-8").strip() == str(REPO.resolve())
 
 
@@ -1063,3 +1064,17 @@ def test_only_the_script_writes_the_marker() -> None:
     for line in HOOK.read_text(encoding="utf-8").splitlines():
         if "ac-tested-push" in line and not line.lstrip().startswith("#"):
             assert ">" not in line.split("ac-tested-push")[1], line
+
+
+def test_a_directory_cleaned_for_this_checkout_has_no_record_and_is_not_warned_about(
+    pushed: Pushed,
+) -> None:
+    """One target directory for several worktrees is fine when it is cleaned each time it
+    changes worktree: the clean removes the record, so the hook finds none."""
+    target = pushed.tmp / "shared-target"
+    target.mkdir()
+    _record(target).write_text("/home/someone/other-worktree\n", encoding="utf-8")
+    _record(target).unlink()  # what scripts/clean-workspace-artifacts.sh does
+    result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "WARNING" not in result.stdout

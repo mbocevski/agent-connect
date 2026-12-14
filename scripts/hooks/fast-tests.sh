@@ -63,9 +63,10 @@ run_tests() {
     # the workspace's packages, core-py's extension among them: the Python tests
     # of one import the other's binding, and pass or fail for the wrong code.
     # The directory records the checkout that last built in it; another one is
-    # warned (refused under AC_STRICT_TARGET). The merge train, which shares a
-    # directory on purpose, cleans the workspace's artifacts first, and that
-    # removes the record (scripts/clean-workspace-artifacts.sh).
+    # warned (refused under AC_STRICT_TARGET). Cleaning the workspace's artifacts
+    # (scripts/clean-workspace-artifacts.sh) removes the record: one directory
+    # may serve several worktrees when it is cleaned each time it changes
+    # worktree, as the merge train does.
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         checkout="$(cd "$root" && pwd -P)"
         record="$CARGO_TARGET_DIR/ac-built-from"
@@ -74,7 +75,9 @@ run_tests() {
         if [[ -n "$built_from" && "$built_from" != "$checkout" ]]; then
             echo "fast-tests: WARNING: $CARGO_TARGET_DIR was last built from $built_from, not from $checkout." \
                 "The Python tests may import that checkout's core-py binding, and pass or fail for its code." \
-                "Use one target directory per worktree (leave CARGO_TARGET_DIR unset for one of its own)."
+                "Before building in a different worktree, run" \
+                "CARGO_TARGET_DIR=$CARGO_TARGET_DIR scripts/clean-workspace-artifacts.sh $checkout" \
+                "(or leave CARGO_TARGET_DIR unset, for a directory of this checkout's own)."
             if [[ -n "${AC_STRICT_TARGET:-}" ]]; then
                 echo "fast-tests: AC_STRICT_TARGET is set: not running the tests"
                 exit 1
