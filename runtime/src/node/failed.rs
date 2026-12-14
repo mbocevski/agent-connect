@@ -1,0 +1,1030 @@
+//! A message that fails alone on the node (`Engine._fail_message`, SPEC
+//! 7.2): its handling failed for a reason that would repeat on every try.
+//!
+//! In one transaction, under the failure's cause: the inbox marks it
+//! failed (so a redelivery is only acked), the audit log gets a `drop` row
+//! with reason `processing_failed`, the failure counts against its sender
+//! as a violation, and the human hears of it (`message_failed`) at most
+//! once per group, sender and violation window. The caller then consumes
+//! the journal entry and acks the relay.
+//!
+//! A sender the core never checked is named by nothing a peer controls: the
+//! failure counts against `unverified`, never the sender it claims
+//! ([`crate::failed::sender`]), and a sender no record should keep is never
+//! recorded as it came ([`crate::failed::sanitized`]).
+//!
+//! What the groups port does after a commit or a Welcome that fails (the
+//! group marked out of sync and its invites closed; a joined Welcome's
+//! group recorded) and the loop guard's trip (a `control.pause` the send
+//! path queues) aren't on the node yet: such a failure is a seam, and the
+//! message waits unacked for its port, as before.
+
+use std::sync::PoisonError;
+
+use agentconnect_core::encoding::b64_decode;
+use serde_json::Value;
+
+use crate::envelope;
+use crate::expire::WELCOME_WAITING;
+use crate::failed;
+use crate::inbound::Failure;
+use crate::platform::{Timer, Transport};
+use crate::policy::Settings;
+use crate::pyjson::Json;
+use crate::receive::Grouping as _;
+use crate::store::policy::{AuditRow, audit_add};
+use crate::store::{self, groups, inbox};
+
+use super::Node;
+use super::inbound::{not_ported, storage};
+use super::tx::InTx;
+
+/// Whom a failure counts against, and its reason, as a violation.
+const PROCESSING_FAILED: &str = "processing_failed";
+
+/// A string member of `env`.
+fn text<'v>(env: &'v Value, key: &str) -> Option<&'v str> {
+    env.get(key).and_then(Value::as_str)
+}
+
+/// A setting of the group's safety policy, else its default.
+fn knob(settings: &Settings, name: &str, default: i64) -> i64 {
+    settings
+        .get(name)
+        .and_then(Value::as_i64)
+        .unwrap_or(default)
+}
+
+/// A violation by `identity` in `group_id` (`SafetyPolicy.violation`): the
+/// `repeated_violations` alert's data when its count reaches the group's
+/// threshold, at most once per window and sender. The count and the alert
+/// mark are part of the transaction: given back if it rolls back, so its
+/// replay counts it again and raises the alert the rollback lost.
+pub(super) fn count_violation<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    settings: &Settings,
+    group_id: &str,
+    identity: &str,
+    reason: &str,
+) -> Option<Json> {
+    counted(
+        t.node.violations(),
+        t.now_secs(),
+        settings,
+        group_id,
+        identity,
+        reason,
+    )
+}
+
+/// [`count_violation`] on the node's counters at `now`: one copy for every
+/// node, whatever its transport and timer.
+fn counted(
+    violations: &std::sync::Arc<std::sync::Mutex<crate::violations::Violations>>,
+    now: i64,
+    settings: &Settings,
+    group_id: &str,
+    identity: &str,
+    reason: &str,
+) -> Option<Json> {
+    let threshold = knob(settings, "violation_threshold", 10);
+    let window = knob(settings, "violation_window_secs", 600);
+    let (alert, taken) = violations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .counted(group_id, identity, reason, now, threshold, window);
+    if let Some(taken) = taken {
+        let violations = std::sync::Arc::clone(violations);
+        crate::after_commit::on_rollback(Box::new(move || {
+            violations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .give_back(&taken);
+        }));
+    }
+    alert.map(|a| {
+        Json::Object(vec![
+            ("sender".into(), Json::String(a.sender)),
+            ("count".into(), Json::Number(a.count.into())),
+            ("threshold".into(), Json::Number(a.threshold.into())),
+            ("window_secs".into(), Json::Number(a.window_secs.into())),
+            ("last_reason".into(), Json::String(a.last_reason)),
+        ])
+    })
+}
+
+/// The log line of a message that fails alone, once its failure is
+/// recorded: the group by its tag, the kind and the error's type, nothing of
+/// the message or its sender.
+fn log_failed(group_id: Option<&str>, kind: &str, reason: &str) {
+    tracing::warn!(
+        group = %crate::log::hid_str(group_id),
+        kind,
+        error = reason,
+        "message_failed"
+    );
+}
+
+/// `data` with the sender a failure only claims, when the core never
+/// checked it (`**claimed`).
+fn with_claimed(data: Json, claimed: Option<&str>) -> Json {
+    match (data, claimed) {
+        (Json::Object(mut members), Some(claimed)) => {
+            members.push(("claimed_sender".into(), Json::String(claimed.to_owned())));
+            Json::Object(members)
+        }
+        (data, _) => data,
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Record a message that fails alone (`_fail_message`); the state
+    /// recorded. `event` is the core's result for it, if it has one;
+    /// `joined`, the group and invite of a Welcome the core joined;
+    /// `checked`, whether the core checked its sender (it journalled it).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or a seam's (the groups port, the loop guard):
+    /// nothing is kept, and the message waits.
+    pub(super) fn fail_message(
+        &self,
+        env: &Value,
+        failure: &Failure,
+        event: Option<&Value>,
+        joined: Option<&(String, Option<String>)>,
+        checked: bool,
+    ) -> Result<String, Failure> {
+        let labels = failed::labels(env, event);
+        let clean = failed::sanitized(env);
+        let env = clean.as_ref();
+        let msg_id = text(env, "msg_id").unwrap_or_default().to_owned();
+        let own = envelope::inbox_sender(env);
+        let row = if checked {
+            own.clone()
+        } else {
+            envelope::unchecked_sender(env)
+        };
+        let cause = format!("{}/failed", envelope::journal_key(&row, &msg_id));
+        self.transact(Some(&cause), |t| {
+            let recorded = t.stored(|tx| {
+                Ok(match inbox::state(tx, &own, &msg_id)? {
+                    Some(state) => Some(state),
+                    None => inbox::state(tx, &row, &msg_id)?,
+                })
+            })?;
+            if let Some(state) = recorded {
+                return Ok(state);
+            }
+            self.record_failed(
+                t, env, &labels, failure, event, joined, checked, &row, &msg_id, &cause,
+            )
+        })
+    }
+
+    /// [`Node::fail_message`]'s records, in its transaction: `env` with its
+    /// sender as recorded, `labels` from the envelope as it came.
+    #[allow(clippy::too_many_arguments)] // `_fail_message`'s own inputs
+    fn record_failed(
+        &self,
+        t: &InTx<'_, T, M>,
+        env: &Value,
+        labels: &failed::Labels,
+        failure: &Failure,
+        event: Option<&Value>,
+        joined: Option<&(String, Option<String>)>,
+        checked: bool,
+        row: &str,
+        msg_id: &str,
+        cause: &str,
+    ) -> Result<String, Failure> {
+        let group_id: Option<String> = match joined {
+            Some((group_id, _)) => Some(group_id.clone()),
+            None => text(env, "group_id").map(str::to_owned),
+        };
+        let group = match &group_id {
+            Some(g) => t.stored(|tx| groups::get(tx, g))?,
+            None => None,
+        };
+        let etype = event.and_then(|e| e.get("type")).and_then(Value::as_str);
+        let who = failed::sender(&labels.identity, checked);
+        // The failure's kind only: its text may quote what it handled.
+        let reason = failure.reason.as_str();
+        {
+            // Said once it is recorded: a failure that waits on a seam and
+            // rolls back isn't one yet.
+            let (group, kind, error) = (group_id.clone(), labels.kind.clone(), reason.to_owned());
+            crate::after_commit::after_commit(Box::new(move || {
+                log_failed(group.as_deref(), &kind, &error);
+            }));
+        }
+        let scope = group_id.clone().unwrap_or_default();
+        let active = group.as_ref().is_some_and(|g| g.status == "active");
+        let behind = active
+            && text(env, "kind") == Some("commit")
+            && etype.is_none()
+            && env
+                .get("epoch")
+                .and_then(Value::as_u64)
+                .is_some_and(|epoch| {
+                    let gid = b64_decode(&scope, "group_id").unwrap_or_default();
+                    epoch >= self.core_epoch(&gid)
+                });
+        let merged = matches!(etype, Some("commit" | "own_commit_confirmed" | "removed"));
+        let settings = {
+            let tx = t.lend();
+            self.safety
+                .settings(&**tx, &scope)
+                .map_err(|_| storage("settings"))?
+        };
+        let window = knob(&settings, "violation_window_secs", 600);
+        let count = self
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .report(&scope, &who.identity, t.now_secs(), window);
+        let now = t.now_secs();
+        t.stored(|tx| {
+            inbox::record(
+                tx,
+                row,
+                msg_id,
+                group_id.as_deref(),
+                "failed",
+                now,
+                None,
+                None,
+            )?;
+            audit_add(
+                tx,
+                &AuditRow {
+                    group_id: &scope,
+                    at: now,
+                    direction: "in",
+                    sender: &who.audited,
+                    msg_id,
+                    kind: &labels.kind,
+                    size: i64::try_from(labels.size).unwrap_or(i64::MAX),
+                    decision: "drop",
+                    reason: PROCESSING_FAILED,
+                },
+                self.kept.audit,
+            )?;
+            if text(env, "kind") == Some("welcome_wrapped")
+                && !store::kv::get(tx, WELCOME_WAITING)?
+                    .unwrap_or_default()
+                    .is_empty()
+            {
+                // It waits no more (`_welcome_done`).
+                store::kv::set(tx, WELCOME_WAITING, "")?;
+            }
+            Ok(())
+        })?;
+        if joined.is_some() {
+            // A joined Welcome's group recorded out of sync (`_joined_out_of_sync`).
+            return Err(not_ported("groups"));
+        }
+        if let Some(group) = group.as_ref().filter(|_| active) {
+            self.follow_failed(t, group, labels, event, merged || behind)?;
+        }
+        self.report_failed(
+            t,
+            env,
+            labels,
+            &who,
+            &settings,
+            group_id.as_deref(),
+            scope,
+            count,
+            reason,
+            msg_id,
+            cause,
+            checked,
+        )?;
+        Ok("failed".into())
+    }
+
+    /// A failure in an active group: a commit whose bookkeeping never ran
+    /// (`unapplied`: merged by the core, or this member behind) marks the
+    /// group out of sync (the groups' port), a merged commit ends the
+    /// earlier epoch's SAS runs, and the loop guard decides on the
+    /// message's hop.
+    fn follow_failed(
+        &self,
+        t: &InTx<'_, T, M>,
+        group: &store::GroupRow,
+        labels: &failed::Labels,
+        event: Option<&Value>,
+        unapplied: bool,
+    ) -> Result<(), Failure> {
+        let etype = event.and_then(|e| e.get("type")).and_then(Value::as_str);
+        let merged = matches!(etype, Some("commit" | "own_commit_confirmed" | "removed"));
+        if unapplied && !group.out_of_sync {
+            // The group out of sync and its invites closed.
+            return Err(not_ported("groups"));
+        }
+        if merged && etype != Some("removed") {
+            // SPEC 11.3: the earlier epoch's SAS runs end with it.
+            let committer = event
+                .and_then(|e| e.get("committer"))
+                .and_then(|c| c.get("identity"))
+                .and_then(Value::as_str);
+            self.sas_epoch_changed(t, &group.group_id, committer)?;
+        }
+        if let Some(inner) = labels
+            .inner
+            .as_ref()
+            .filter(|i| i.get("origin").and_then(Value::as_str) != Some("human"))
+        {
+            guard_failed(t, group, inner)?;
+        }
+        Ok(())
+    }
+
+    /// What follows a failure's records (`_fail_message`'s end): the
+    /// violation and its alert, the `message_failed` report when its window
+    /// allows one, and the window counted once the transaction commits.
+    #[allow(clippy::too_many_arguments)] // `_fail_message`'s own values
+    fn report_failed(
+        &self,
+        t: &InTx<'_, T, M>,
+        env: &Value,
+        labels: &failed::Labels,
+        who: &failed::Reported,
+        settings: &Settings,
+        group_id: Option<&str>,
+        scope: String,
+        count: Option<u64>,
+        reason: &str,
+        msg_id: &str,
+        cause: &str,
+        checked: bool,
+    ) -> Result<(), Failure> {
+        let now = t.now_secs();
+        // Like a malformed message: held against its sender (SPEC 10.2),
+        // unless that is this instance (its own commit, confirmed).
+        let own = checked && text(env, "sender") == Some(self.mailbox().as_str());
+        let alert = if own {
+            None
+        } else {
+            count_violation(t, settings, &scope, &who.identity, PROCESSING_FAILED)
+        };
+        if let Some(alert) = alert {
+            t.emit(
+                group_id,
+                "repeated_violations",
+                None,
+                &with_claimed(alert, who.claimed.as_deref()),
+            )?;
+        }
+        if let Some(count) = count {
+            let data = crate::json_object! {
+                "sender": who.identity.as_str(),
+                "msg_id": msg_id,
+                "message_kind": labels.kind.as_str(),
+                "reason": reason,
+                "count": count,
+            };
+            // Its id from the failure's cause (`emit(..., cause=cause)`).
+            t.emit(
+                group_id,
+                "message_failed",
+                Some(cause),
+                &with_claimed(data, who.claimed.as_deref()),
+            )?;
+        }
+        let (failed, identity) = (std::sync::Arc::clone(&self.failed), who.identity.clone());
+        let reported = count.is_some();
+        crate::after_commit::after_commit(Box::new(move || {
+            failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .counted(&scope, &identity, now, reported);
+        }));
+        Ok(())
+    }
+}
+
+/// SPEC 10.3 for a message that failed (`_guard_failed`): the pause is
+/// decided on its hop alone. A hop that can't be read is logged, so it
+/// never keeps the message from failing alone; one past the group's
+/// limit trips the guard, whose pause is the send path's (a seam).
+fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group: &store::GroupRow,
+    inner: &serde_json::Map<String, Value>,
+) -> Result<(), Failure> {
+    if crate::limits::inner_problem(inner).is_some() {
+        return Ok(());
+    }
+    let past = t.stored(|tx| {
+        let hop = super::decide::received_hop(tx, &group.group_id, inner)?;
+        Ok(hop > super::decide::max_turns(tx, group))
+    });
+    match past {
+        Ok(true) => Err(not_ported("loop guard")),
+        Ok(false) => Ok(()),
+        Err(_) => {
+            tracing::warn!(
+                group = %crate::log::hid_str(Some(&group.group_id)),
+                "loop_guard_failed"
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::inbound::Kind;
+    use crate::node::test_support::{Native, node};
+    use crate::platform::{SqlValue, Storage as _};
+
+    fn failure() -> Failure {
+        Failure {
+            kind: Kind::Fails,
+            group_id: None,
+            reason: "ValueError".into(),
+        }
+    }
+
+    fn query(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(sql, &[]))
+            .unwrap()
+    }
+
+    fn text(v: &str) -> SqlValue {
+        SqlValue::Text(v.into())
+    }
+
+    /// An application message from `sender`, and the core's event for it.
+    fn application(group: &str, sender: &str, msg_id: &str, inner: &Value) -> (Value, Value) {
+        let env = json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let plaintext = agentconnect_core::encoding::b64(inner.to_string().as_bytes());
+        let event = json!({"type": "application", "sender": {"identity": "ac:v0:peer"},
+            "plaintext": plaintext});
+        (env, event)
+    }
+
+    /// The events of a kind, their data as written.
+    fn events(node: &Native, kind: &str) -> Vec<Value> {
+        query(
+            node,
+            &format!("SELECT data FROM events WHERE type = '{kind}' ORDER BY seq"),
+        )
+        .into_iter()
+        .map(|row| match &row[0] {
+            SqlValue::Text(data) => serde_json::from_str(data).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+    }
+
+    /// A message whose sender the core checked fails alone: marked failed
+    /// in the inbox under its own key, a `processing_failed` drop in the
+    /// audit log with its kind and size, a violation against its sender,
+    /// and the human hears once with the count. Recorded already, it is
+    /// only answered.
+    #[test]
+    fn a_checked_failure_is_recorded_audited_counted_and_reported() {
+        let (_dir, node, group) = node();
+        let inner = json!({"v": 1, "kind": "a2a.message", "body": {"text": "secret words"}});
+        let (env, event) = application(&group, "mbox-peer", "m-1", &inner);
+        let state = node
+            .fail_message(&env, &failure(), Some(&event), None, true)
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(
+            query(&node, "SELECT sender, msg_id, group_id, state FROM inbox"),
+            [vec![
+                text(&envelope::inbox_sender(&env)),
+                text("m-1"),
+                text(&group),
+                text("failed")
+            ]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT sender, kind, decision, reason FROM audit WHERE msg_id = 'm-1'"
+            ),
+            [vec![
+                text("ac:v0:peer"),
+                text("a2a.message"),
+                text("drop"),
+                text("processing_failed")
+            ]]
+        );
+        let reported = events(&node, "message_failed");
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0]["sender"], "ac:v0:peer");
+        assert_eq!(reported[0]["message_kind"], "a2a.message");
+        assert_eq!(reported[0]["reason"], "ValueError");
+        assert_eq!(reported[0]["count"], 1);
+        assert!(reported[0].get("claimed_sender").is_none());
+        assert!(
+            !reported[0].to_string().contains("secret words"),
+            "nothing of the body"
+        );
+        let now = node.now_secs();
+        let counted = node
+            .violations()
+            .lock()
+            .unwrap()
+            .violations(&group, "ac:v0:peer", now, 600);
+        assert_eq!(counted, 1);
+        // Recorded already: answered, nothing more written.
+        let again = node
+            .fail_message(&env, &failure(), Some(&event), None, true)
+            .unwrap();
+        assert_eq!(again, "failed");
+        assert_eq!(events(&node, "message_failed").len(), 1);
+        // Another failure within the window is counted toward the next
+        // report, not reported now.
+        let (env, event) = application(&group, "mbox-peer", "m-2", &inner);
+        node.fail_message(&env, &failure(), Some(&event), None, true)
+            .unwrap();
+        assert_eq!(events(&node, "message_failed").len(), 1);
+    }
+
+    /// A message whose sender the core never checked counts against no
+    /// member: its row is in the unchecked key space, its audit sender and
+    /// its reports name `unverified`, with the claimed sender a detail, and
+    /// its violations count against `unverified`, however many there are:
+    /// a peer can't make the human blame another member.
+    #[test]
+    fn an_unchecked_failure_never_counts_against_the_sender_it_claims() {
+        let (_dir, node, group) = node();
+        let env = |i: usize| {
+            json!({"v": 0, "kind": "application", "msg_id": format!("m-{i}"),
+                "sender": "mbox-victim", "group_id": group, "epoch": 0, "ct": "Y3Q"})
+        };
+        for i in 0..12 {
+            node.fail_message(&env(i), &failure(), None, None, false)
+                .unwrap();
+        }
+        let first = env(0);
+        assert_eq!(
+            query(&node, "SELECT sender FROM inbox WHERE msg_id = 'm-0'"),
+            [vec![text(&envelope::unchecked_sender(&first))]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT DISTINCT sender FROM audit WHERE msg_id LIKE 'm-%'"
+            ),
+            [vec![text("unverified:mailbox:mbox-victim")]]
+        );
+        let reported = events(&node, "message_failed");
+        assert_eq!(reported[0]["sender"], "unverified");
+        assert_eq!(reported[0]["claimed_sender"], "mailbox:mbox-victim");
+        let alerts = events(&node, "repeated_violations");
+        assert_eq!(alerts.len(), 1, "the threshold (10) is reached once");
+        assert_eq!(alerts[0]["sender"], "unverified");
+        assert_eq!(alerts[0]["claimed_sender"], "mailbox:mbox-victim");
+        let now = node.now_secs();
+        let violations = node.violations().lock().unwrap();
+        assert_eq!(
+            violations.violations(&group, "mailbox:mbox-victim", now, 600),
+            0
+        );
+        assert_eq!(violations.violations(&group, "unverified", now, 600), 12);
+    }
+
+    /// A hostile sender (too long, with a line break and a control
+    /// character) is never recorded as it came: its row names its digest,
+    /// so its redelivery is answered from the row, and its reports name
+    /// `invalid`. Nothing of it reaches the store or the events.
+    #[test]
+    fn a_hostile_sender_is_recorded_by_its_digest_only() {
+        let (_dir, node, group) = node();
+        let hostile = format!("{}\nforged: line\u{0}", "x".repeat(5000));
+        let env = json!({"v": 0, "kind": "application", "msg_id": "m-h", "sender": hostile,
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&env, &failure(), None, None, false)
+                .unwrap(),
+            "failed"
+        );
+        let rows = query(&node, "SELECT sender FROM inbox WHERE msg_id = 'm-h'");
+        let SqlValue::Text(row) = &rows[0][0] else {
+            panic!("{rows:?}")
+        };
+        assert!(
+            row.starts_with("unchecked:invalid:") && row.len() < 64,
+            "{row}"
+        );
+        assert_eq!(
+            query(&node, "SELECT sender FROM audit WHERE msg_id = 'm-h'"),
+            [vec![text("unverified:invalid")]]
+        );
+        let reported = events(&node, "message_failed");
+        assert_eq!(reported[0]["claimed_sender"], "invalid");
+        let everything = format!(
+            "{:?}{:?}",
+            query(&node, "SELECT * FROM inbox"),
+            query(&node, "SELECT data FROM events")
+        );
+        assert!(!everything.contains("forged") && !everything.contains("xxxxxxxx"));
+        // Its redelivery is answered from its row.
+        assert_eq!(
+            node.fail_message(&env, &failure(), None, None, false)
+                .unwrap(),
+            "failed"
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
+            SqlValue::Integer(1)
+        );
+    }
+
+    /// A hostile sender settled bare, its handlings exhausted and its full
+    /// record impossible (here: the audit log is away), is keyed by its
+    /// digest too: the bare record keeps nothing of it.
+    #[tokio::test]
+    async fn a_hostile_sender_settled_bare_is_keyed_by_its_digest() {
+        use crate::inbound::{Cause, Frames};
+        let (_dir, node, group) = node();
+        let sql = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        sql("ALTER TABLE audit RENAME TO audit_away");
+        let hostile = format!("{}\nforged", "x".repeat(300));
+        let env = json!({"v": 0, "kind": "application", "msg_id": "m-b", "sender": hostile,
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let frame = json!({"t": "deliver", "env": env});
+        assert!(
+            node.fail_frame(&frame, Cause::Failed(failure()), true)
+                .await
+        );
+        sql("ALTER TABLE audit_away RENAME TO audit");
+        let rows = query(&node, "SELECT sender FROM inbox WHERE msg_id = 'm-b'");
+        let clean = failed::sanitized(&env);
+        assert_eq!(rows, [vec![text(&envelope::unchecked_sender(&clean))]]);
+        assert!(!format!("{rows:?}").contains("forged"));
+    }
+
+    /// A row of the store as JSON, the way the vectors write it.
+    fn json_of(value: &SqlValue) -> Value {
+        match value {
+            SqlValue::Null => Value::Null,
+            SqlValue::Integer(i) => json!(i),
+            SqlValue::Text(t) => json!(t),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Contract vector `testdata/runtime-failed-records.json`: each case
+    /// recorded by a real Python engine on a copy of the data-directory
+    /// fixture leaves the same answers, inbox and audit rows, events,
+    /// Welcome-waiting mark and violation counts when the node records it
+    /// on the same fixture, seed and clock.
+    #[tokio::test]
+    async fn a_failure_leaves_what_the_python_engine_leaves() {
+        use crate::inbound::{Cause, Frames};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/runtime-failed-records.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in v["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let (_dir, node, group) = node();
+            assert_eq!(json!(group), v["group"]);
+            assert_eq!(node.now_secs(), v["start"].as_i64().unwrap(), "{name}");
+            if case.get("welcome_waiting").is_some() {
+                node.databases()
+                    .unwrap()
+                    .store()
+                    .transaction(|tx| {
+                        store::kv::set(tx, WELCOME_WAITING, &node.now_secs().to_string())
+                    })
+                    .unwrap();
+            }
+            let before = match &query(&node, "SELECT COALESCE(MAX(seq), 0) FROM events")[0][0] {
+                SqlValue::Integer(seq) => *seq,
+                other => panic!("{other:?}"),
+            };
+            let mut answers = Vec::new();
+            for f in case["failures"].as_array().unwrap() {
+                let env = &f["env"];
+                if f["path"] == "message" {
+                    let event = f.get("event").filter(|e| !e.is_null());
+                    answers.push(json!(
+                        node.fail_message(env, &failure(), event, None, true)
+                            .unwrap()
+                    ));
+                } else {
+                    let frame = json!({"t": "deliver", "env": env});
+                    answers.push(json!(
+                        node.fail_frame(&frame, Cause::Failed(failure()), false)
+                            .await
+                    ));
+                }
+            }
+            let recorded = &case["recorded"];
+            assert_eq!(json!(answers), recorded["answers"], "{name}: answers");
+            let rows = |sql: &str| -> Value {
+                json!(
+                    query(&node, sql)
+                        .iter()
+                        .map(|r| r.iter().map(json_of).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                )
+            };
+            assert_eq!(
+                rows(
+                    "SELECT sender, msg_id, group_id, state, received_at FROM inbox WHERE msg_id LIKE 'f-%' ORDER BY seq"
+                ),
+                recorded["inbox"],
+                "{name}: inbox"
+            );
+            assert_eq!(
+                rows(
+                    "SELECT group_id, direction, sender, msg_id, kind, size, decision, reason, at FROM audit WHERE msg_id LIKE 'f-%' ORDER BY seq"
+                ),
+                recorded["audit"],
+                "{name}: audit"
+            );
+            let events: Vec<Value> = query(
+                &node,
+                &format!("SELECT group_id, type, data, at, event_id FROM events WHERE seq > {before} ORDER BY seq"),
+            )
+            .iter()
+            .map(|r| {
+                let data = match &r[2] {
+                    SqlValue::Text(d) => serde_json::from_str::<Value>(d).unwrap(),
+                    other => panic!("{other:?}"),
+                };
+                json!([json_of(&r[0]), json_of(&r[1]), data, json_of(&r[3]), json_of(&r[4])])
+            })
+            .collect();
+            assert_eq!(json!(events), recorded["events"], "{name}: events");
+            let waiting = query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = '{WELCOME_WAITING}'"),
+            );
+            let waiting = waiting.first().map_or(Value::Null, |r| json_of(&r[0]));
+            assert_eq!(
+                waiting, recorded["welcome_waiting"],
+                "{name}: welcome waiting"
+            );
+            let now = node.now_secs();
+            let violations = node.violations().lock().unwrap();
+            for pair in case["count"].as_array().unwrap() {
+                let (g, who) = (pair[0].as_str().unwrap(), pair[1].as_str().unwrap());
+                assert_eq!(
+                    json!(violations.violations(g, who, now, 600)),
+                    recorded["violations"][who],
+                    "{name}: violations of {who}"
+                );
+            }
+        }
+    }
+
+    /// This instance's own confirmed commit that fails alone counts against
+    /// nobody.
+    #[test]
+    fn this_instances_own_failure_is_no_violation() {
+        let (_dir, node, group) = node();
+        let env = json!({"v": 0, "kind": "proposal", "msg_id": "m-own", "sender": node.mailbox(),
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        node.fail_message(&env, &failure(), None, None, true)
+            .unwrap();
+        assert_eq!(events(&node, "repeated_violations"), Vec::<Value>::new());
+        let now = node.now_secs();
+        let identity = format!("mailbox:{}", node.mailbox());
+        assert_eq!(
+            node.violations()
+                .lock()
+                .unwrap()
+                .violations(&group, &identity, now, 600),
+            0
+        );
+    }
+
+    /// The other paths of a failure: one with no group (a join request) is
+    /// recorded against no group; a Welcome that fails ends the wait for
+    /// it; a merged commit of a group already out of sync ends the earlier
+    /// epoch's SAS runs and is recorded; an inner message with a problem
+    /// isn't judged by the loop guard.
+    #[test]
+    fn a_failure_without_a_group_a_welcome_and_a_known_unsynced_commit_are_recorded() {
+        let (_dir, node, group) = node();
+        let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "mbox-peer",
+            "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&join, &failure(), None, None, false)
+                .unwrap(),
+            "failed"
+        );
+        assert_eq!(
+            query(&node, "SELECT group_id FROM inbox WHERE msg_id = 'm-j'"),
+            [vec![SqlValue::Null]]
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| store::kv::set(tx, WELCOME_WAITING, "1700000000"))
+            .unwrap();
+        let welcome = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-w",
+            "sender": "mbox-peer", "ct": "Y3Q"});
+        node.fail_message(&welcome, &failure(), None, None, true)
+            .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = '{WELCOME_WAITING}'")
+            ),
+            [vec![text("")]],
+            "it waits no more"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE groups SET out_of_sync = 1", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let merged = json!({"type": "commit", "committer": {"identity": "ac:v0:peer"}});
+        assert_eq!(
+            node.fail_message(&commit, &failure(), Some(&merged), None, true)
+                .unwrap(),
+            "failed",
+            "already out of sync: recorded, its SAS runs ended"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE groups SET out_of_sync = 0", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "hop": "not a number", "body": {}});
+        let (odd, event) = application(&group, "mbox-peer", "m-o", &inner);
+        assert_eq!(
+            node.fail_message(&odd, &failure(), Some(&event), None, true)
+                .unwrap(),
+            "failed",
+            "an inner message with a problem isn't judged by the loop guard"
+        );
+    }
+
+    /// A failure whose transaction rolls back after it was counted (here:
+    /// its report can't be written) gives the count back: its retry counts
+    /// it once.
+    #[test]
+    fn a_failure_that_rolls_back_gives_its_violation_back() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                // The report is its last write: refused after the count.
+                tx.execute(
+                    "CREATE TRIGGER no_events BEFORE INSERT ON events \
+                     BEGIN SELECT RAISE(ABORT, 'no'); END",
+                    &[],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "body": {}});
+        let (env, event) = application(&group, "mbox-peer", "m-r", &inner);
+        assert!(
+            node.fail_message(&env, &failure(), Some(&event), None, true)
+                .is_err()
+        );
+        let now = node.now_secs();
+        assert_eq!(
+            node.violations()
+                .lock()
+                .unwrap()
+                .violations(&group, "ac:v0:peer", now, 600),
+            0,
+            "given back"
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
+            SqlValue::Integer(0)
+        );
+        // A group whose safety settings can't be read can't have its failure
+        // recorded either: nothing is written, and the error is answered.
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO group_safety (group_id, settings) VALUES (?, '[]')",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let (env, event) = application(&group, "mbox-peer", "m-s", &inner);
+        assert!(
+            node.fail_message(&env, &failure(), Some(&event), None, true)
+                .is_err()
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
+            SqlValue::Integer(0)
+        );
+    }
+
+    /// A Welcome the core joined whose failure is to be recorded waits for
+    /// the groups' port to record its group, whatever the store holds of
+    /// it: nothing is written, and its entry isn't consumed.
+    #[test]
+    fn a_joined_welcomes_failure_waits_for_its_group_to_be_recorded() {
+        let (_dir, node, _group) = node();
+        let welcome = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-jw",
+            "sender": "mbox-peer", "ct": "Y3Q"});
+        // A group the store doesn't hold yet: only the joined Welcome's
+        // own seam can stop it.
+        let joined = ("bm90LWhlbGQtYnktdGhlLXN0b3Jl".to_owned(), None);
+        let waits = node
+            .fail_message(&welcome, &failure(), None, Some(&joined), true)
+            .unwrap_err();
+        assert_eq!(waits.reason, "not_ported:groups");
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-jw'")[0][0],
+            SqlValue::Integer(0)
+        );
+        assert_eq!(events(&node, "message_failed"), Vec::<Value>::new());
+    }
+
+    /// A hop the store can't read never keeps a message from failing alone
+    /// (`_guard_failed` logs it): the loop guard lets it pass.
+    #[test]
+    fn a_hop_that_cant_be_read_lets_the_failure_through() {
+        let (_dir, node, group) = node();
+        let row = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| groups::get(tx, &group))
+            .unwrap()
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "reply_to": ["AAAAAAAAAAAAAAAAAAAAAA"], "body": {}});
+        let Value::Object(inner) = inner else {
+            unreachable!()
+        };
+        let passed = node.transact(None, |t| {
+            t.stored(|tx| {
+                tx.execute("ALTER TABLE hops RENAME TO hops_away", &[])
+                    .map(drop)
+            })?;
+            let verdict = guard_failed(t, &row, &inner);
+            t.stored(|tx| {
+                tx.execute("ALTER TABLE hops_away RENAME TO hops", &[])
+                    .map(drop)
+            })?;
+            verdict
+        });
+        assert_eq!(passed, Ok(()));
+    }
+
+    /// What the node doesn't run yet keeps the message waiting, nothing
+    /// written: a commit the core merged (its group marked out of sync), a
+    /// Welcome the core joined (its group recorded), and a message whose
+    /// hop trips the loop guard (its pause).
+    #[test]
+    fn a_failure_whose_port_is_missing_waits_and_writes_nothing() {
+        let (_dir, node, group) = node();
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let merged = json!({"type": "commit", "committer": {"identity": "ac:v0:peer"}});
+        let joined = (group.clone(), None);
+        let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
+        let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
+        for (env, event, joined, port) in [
+            (&commit, Some(&merged), None, "groups"),
+            (&commit, None, Some(&joined), "groups"),
+            (&looping, Some(&looped), None, "loop guard"),
+        ] {
+            let waits = node
+                .fail_message(env, &failure(), event, joined, true)
+                .unwrap_err();
+            assert_eq!(waits.reason, format!("not_ported:{port}"));
+        }
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
+            SqlValue::Integer(0)
+        );
+        assert_eq!(events(&node, "message_failed"), Vec::<Value>::new());
+    }
+}

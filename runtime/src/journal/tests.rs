@@ -314,3 +314,64 @@ fn python_truthiness_and_str_of_context_values() {
     assert_eq!(py_str(Some(&serde_json::json!(5))), "5");
     assert_eq!(py_str(Some(&serde_json::json!(2.5))), "2.5");
 }
+
+/// A journal that records what a bare settle writes: the entry's message
+/// and nothing else. An entry is its context's bytes.
+struct Recorded {
+    writes: RefCell<Vec<Write>>,
+}
+
+impl Bare for Recorded {
+    type Entry = Vec<u8>;
+
+    fn key(&self, _: &Vec<u8>) -> String {
+        "k".into()
+    }
+
+    fn welcome(&self, _: &Vec<u8>) -> bool {
+        false
+    }
+
+    fn group_id<'e>(&self, _: &'e Vec<u8>) -> &'e [u8] {
+        &[]
+    }
+
+    fn context<'e>(&self, entry: &'e Vec<u8>) -> &'e [u8] {
+        entry
+    }
+
+    fn atomically(&self, writes: Vec<Write>) -> BoxFuture<'_, Result<(), String>> {
+        self.writes.borrow_mut().extend(writes);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn consume(&self, _: &str, _: Option<&[u8]>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn forget_join_secrets(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A journalled entry settled bare is keyed by its sender as a failure
+/// records it: a hostile mailbox (the relay supplies it, whoever the core
+/// checked) by its digest, never as it came.
+#[test]
+fn a_journalled_entry_settled_bare_keys_a_hostile_sender_by_its_digest() {
+    let hostile = format!("{}\nforged\u{202e}", "x".repeat(300));
+    let env = serde_json::json!({"v": 0, "kind": "application", "msg_id": "m-j",
+        "sender": hostile, "group_id": "g", "epoch": 0, "ct": "Y3Q"});
+    let journal = Recorded {
+        writes: RefCell::new(Vec::new()),
+    };
+    let entry = serde_json::json!({"env": env}).to_string().into_bytes();
+    assert!(futures_lite(fail_entry_bare(&journal, &entry)));
+    let writes = journal.writes.borrow();
+    let Some(Write::RecordFailed { sender, row, .. }) = writes.first() else {
+        panic!("{writes:?}")
+    };
+    let keyed = crate::envelope::inbox_sender(&crate::failed::sanitized(&env));
+    assert_eq!((sender, row), (&keyed, &keyed));
+    assert!(!sender.contains("forged"));
+}

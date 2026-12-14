@@ -275,48 +275,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             return Ok(None);
         }
         let settings = self.settings()?;
-        let knob = |name: &str, default: i64| {
-            settings
-                .get(name)
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(default)
-        };
-        let (threshold, window) = (
-            knob("violation_threshold", 10),
-            knob("violation_window_secs", 600),
-        );
-        let violations = self.t.node.violations();
-        let (alert, taken) = violations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .counted(
-                self.group_id,
-                identity,
-                reason,
-                self.t.now_secs(),
-                threshold,
-                window,
-            );
-        // Given back if the transaction doesn't commit: its replay counts it
-        // again, and raises the alert this attempt's rollback lost.
-        if let Some(taken) = taken {
-            let violations = std::sync::Arc::clone(violations);
-            crate::after_commit::on_rollback(Box::new(move || {
-                violations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .give_back(&taken);
-            }));
-        }
-        Ok(alert.map(|a| {
-            Json::Object(vec![
-                ("sender".into(), Json::String(a.sender)),
-                ("count".into(), Json::Number(a.count.into())),
-                ("threshold".into(), Json::Number(a.threshold.into())),
-                ("window_secs".into(), Json::Number(a.window_secs.into())),
-                ("last_reason".into(), Json::String(a.last_reason)),
-            ])
-        }))
+        Ok(super::failed::count_violation(
+            self.t,
+            &settings,
+            self.group_id,
+            identity,
+            reason,
+        ))
     }
 
     /// A hold: porter3.

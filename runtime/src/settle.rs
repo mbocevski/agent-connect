@@ -141,9 +141,11 @@ pub async fn fail_bare<S: Settle>(host: &S, env: &Value) -> bool {
     // No journal entry: the core never checked its sender, so the row goes
     // in the unchecked key space and takes no key the real message needs.
     let group_id = text(env, "group_id");
+    // A sender no record keeps as it came is keyed by its digest.
+    let keyed = crate::failed::sanitized(env);
     let record = Write::RecordFailed {
-        sender: envelope::inbox_sender(env),
-        row: envelope::unchecked_sender(env),
+        sender: envelope::inbox_sender(&keyed),
+        row: envelope::unchecked_sender(&keyed),
         msg_id: msg_id.to_owned(),
         group_id: group_id.map(str::to_owned),
     };

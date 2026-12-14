@@ -838,10 +838,20 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     assert!(node.atomically(vec![joined]).await.is_err());
 
     // A frame whose message fails for good, its handlings exhausted, is
-    // settled bare: marked failed under its unchecked key, then acked.
+    // settled bare: marked failed under its unchecked key, then acked. Its
+    // full record can't be written here (the audit log is away), so the
+    // handling that isn't the last leaves it.
     let env = json!({"v": 0, "kind": "application", "msg_id": "m-9", "sender": "ac:v0:peer",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let frame = json!({"t": "deliver", "env": env});
+    let audit = |sql: &str| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    };
+    audit("ALTER TABLE audit RENAME TO audit_away");
     let failure = Failure {
         kind: Kind::Fails,
         group_id: None,
@@ -857,6 +867,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
         node.fail_frame(&frame, Cause::Failed(failure), true).await,
         "settled bare"
     );
+    audit("ALTER TABLE audit_away RENAME TO audit");
     assert_eq!(node.acks_sent(), 1);
     let rows = node
         .databases()
@@ -1815,8 +1826,8 @@ async fn a_corrupt_row_fails_its_message_alone() {
 /// unacked, retried without being counted, and the log names the port that
 /// fills it. A malformed commit of a held group is reported, then waits for
 /// marking its group out of sync (the groups' port); a malformed join
-/// request waits for the joins' port; one failing alone waits for its port
-/// (N3b).
+/// request waits for the joins' port; a merged commit failing alone waits
+/// for the groups' port to mark its group out of sync.
 #[tokio::test]
 async fn each_unported_path_waits_unacked_and_names_its_port() {
     use agentconnect_runtime::inbound::{Failure, Kind};
@@ -1847,18 +1858,60 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
         Grouping::out_of_sync(&node, &group, "epoch_ahead", "c").await,
         "2c groups",
     );
+    // A commit the core merged that fails alone waits to mark its group out
+    // of sync and close its invites (the groups' port).
     let failure = Failure {
         kind: Kind::Fails,
         group_id: None,
         reason: "ValueError".into(),
     };
     waits(
-        Finishing::fail_message(&node, &commit, &json!({}), failure)
+        Finishing::fail_message(&node, &commit, &json!({"type": "commit"}), failure)
             .await
             .map(drop),
-        "MAR-389 N3b",
+        "groups",
     );
     assert_eq!(node.acks_sent(), 0, "none acked");
+    node.stop().await;
+}
+
+/// A message that fails alone is logged once its failure is recorded, by
+/// its group's tag, its kind and its error's type: nothing of the message
+/// or of a hostile sender reaches the log.
+#[tokio::test]
+async fn a_failed_message_is_logged_by_its_group_tag_kind_and_error_only() {
+    use agentconnect_runtime::inbound::{Cause, Failure, Frames as _, Kind};
+
+    let _ = records();
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let hostile = format!("{}\nforged: line\u{0}", "x".repeat(5000));
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-logged", "sender": hostile,
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    let frame = json!({"t": "deliver", "env": env});
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    assert!(node.fail_frame(&frame, Cause::Failed(failure), false).await);
+    let logged = records().lock().unwrap().clone();
+    let tag = Value::String(agentconnect_runtime::log::hid_str(Some(&group)));
+    let failed: Vec<_> = logged
+        .iter()
+        .filter(|r| r.event == "message_failed" && r.fields.first().is_some_and(|(_, v)| *v == tag))
+        .collect();
+    assert_eq!(failed.len(), 1, "logged once, after its record");
+    let fields: Vec<&str> = failed[0].fields.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(fields, ["group", "kind", "error"]);
+    assert_eq!(failed[0].fields[2].1, "ValueError");
+    let all = format!("{:?}", logged.iter().map(|r| &r.fields).collect::<Vec<_>>());
+    assert!(
+        !all.contains("forged") && !all.contains("xxxxxxxx"),
+        "nothing of the sender"
+    );
     node.stop().await;
 }
 

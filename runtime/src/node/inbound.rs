@@ -375,16 +375,18 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameFailing for Node<T, M> {
         serde_json::to_value(&entry.event).unwrap_or(Value::Null)
     }
 
-    /// A message failing alone is reported (`_fail_message`): MAR-389 N3b.
+    /// A message failing alone is recorded (`_fail_message`).
     fn fail_message<'a>(
         &'a self,
-        _: &'a Value,
-        _: &'a Failure,
-        _: Option<Value>,
-        _: Option<(String, Option<String>)>,
-        _: bool,
+        env: &'a Value,
+        failure: &'a Failure,
+        event: Option<Value>,
+        joined: Option<(String, Option<String>)>,
+        checked: bool,
     ) -> BoxFuture<'a, Result<String, Failure>> {
-        Box::pin(async { Err(not_ported("MAR-389 N3b")) })
+        let failed =
+            Node::fail_message(self, env, failure, event.as_ref(), joined.as_ref(), checked);
+        Box::pin(async move { failed })
     }
 
     fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {

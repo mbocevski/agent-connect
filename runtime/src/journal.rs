@@ -422,7 +422,9 @@ pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
         Some(Value::Object(env)) => match (env.get("sender"), env.get("msg_id")) {
             (Some(Value::String(_)), Some(Value::String(msg_id))) => {
                 // Journalled, so the core checked its sender: its own key.
-                let sender = envelope::inbox_sender(&Value::Object(env.clone()));
+                // A sender no record keeps as it came is keyed by its digest.
+                let env = Value::Object(env.clone());
+                let sender = envelope::inbox_sender(&crate::failed::sanitized(&env));
                 Some(Write::RecordFailed {
                     row: sender.clone(),
                     sender,
