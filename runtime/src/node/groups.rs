@@ -36,8 +36,6 @@ use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
 use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
 
-/// The floor after a commit (`Floor.after_commit`).
-const FLOOR: &str = "floor";
 /// The held messages of a group that is gone (`_drop_group_holds`).
 const HOLDS: &str = "holds";
 /// A succession after a commit (`Succession.after_commit`).
@@ -48,6 +46,9 @@ const INVITES: &str = "invites";
 /// What a core error that would repeat on every try reads as: the message
 /// fails alone (Python's `_transient`).
 const CORE_REFUSED: &str = "core refused: ";
+/// What a store's broken lock order reads as: a bug, never retried, the
+/// message fails alone ([`crate::inbound::Failure::of_storage`]).
+const LOCK_ORDER: &str = "lock order: ";
 
 /// The groups' host over a message's transaction.
 pub(super) struct GroupsHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -255,6 +256,24 @@ fn fresh_error(f: Failure) -> GroupError {
     }
 }
 
+/// The floor register's failure as the groups take it, its kind kept: the
+/// store's as [`crate::inbound::Failure::of_storage`] reads it (a row it
+/// can't read, or a broken lock order, fails alone; the rest is retried), a
+/// stored floor state that isn't the Python's shape as corrupt, and the
+/// host's (a core refusal, the send path's refusal of a copy) as a refusal
+/// that would repeat on every try, failing alone.
+fn floor_error(e: crate::floor::register::Error) -> GroupError {
+    use crate::floor::register::Error;
+    match e {
+        Error::Storage(StorageError::LockOrder(what)) => {
+            GroupError::Failed(format!("{LOCK_ORDER}{what}"))
+        }
+        Error::Storage(e) => GroupError::from(e),
+        Error::State(what) => GroupError::Corrupt(format!("floor_state: {what}")),
+        Error::Host(_) => GroupError::Failed(format!("{CORE_REFUSED}floor")),
+    }
+}
+
 /// What a groups' answer means for the message: a seam waits for its port,
 /// a corrupt row fails the message alone, a refusal (which the Python
 /// raises inside the transaction) fails it, and anything else is retried.
@@ -263,6 +282,9 @@ pub(super) fn group_failure(seam: Option<&str>, group_id: &str, e: GroupError) -
         return not_ported(port);
     }
     match e {
+        GroupError::Failed(why) if why.starts_with(LOCK_ORDER) => {
+            storage(StorageError::LockOrder(why[LOCK_ORDER.len()..].to_owned()))
+        }
         GroupError::Failed(why) if why.starts_with(CORE_REFUSED) => Failure {
             kind: Kind::Fails,
             group_id: Some(group_id.to_owned()),
@@ -532,8 +554,19 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         ready(Err(self.hit(SUCCESSION)))
     }
 
-    fn floor_after_commit<'r>(&'r self, _: &'r str, _: &'r Json, _: &'r [String]) -> Followup<'r> {
-        ready(Err(self.hit(FLOOR)))
+    /// The floor register, over the commit's transaction: a seam the send
+    /// path hit is the message's to wait for.
+    fn floor_after_commit<'r>(
+        &'r self,
+        group_id: &'r str,
+        summary: &'r Json,
+        joined: &'r [String],
+    ) -> Followup<'r> {
+        let (done, seam) = super::floor::after_commit(self.t, group_id, &summary.into(), joined);
+        ready(match seam {
+            Some(port) => Err(self.hit(port)),
+            None => done.map_err(floor_error),
+        })
     }
 
     /// A merged commit's newcomers and policy (`Freshness.after_commit`),
@@ -929,9 +962,6 @@ mod tests {
                 assert!(failure.reason.contains(port), "{port}");
             };
             let run = |f: Followup<'_>| crate::node::apply::run_to_end(f).unwrap().is_err();
-            check(FLOOR, &|h| {
-                run(h.floor_after_commit(&group, &Json::Null, &[]))
-            });
             check(SUCCESSION, &|h| {
                 run(h.succession_after_commit(&group, &Json::Null))
             });
@@ -1043,6 +1073,31 @@ mod tests {
             Err::<(), _>(not_ported("test: roll back"))
         })
         .unwrap_err();
+    }
+
+    /// The floor register's failure keeps its kind: a row the store can't
+    /// read and a broken lock order fail alone, as an unreadable floor state
+    /// and the host's refusal do; any other store failure is retried.
+    #[test]
+    fn a_floor_failure_keeps_its_kind() {
+        use crate::floor::register::Error;
+        let of = |e: Error| {
+            let f = group_failure(None, "g", floor_error(e));
+            (f.kind, f.reason)
+        };
+        let fails = |reason: &str| (Kind::Fails, reason.to_owned());
+        assert_eq!(
+            of(Error::Storage(StorageError::Corrupt("row".into()))),
+            fails("CorruptRow")
+        );
+        assert_eq!(
+            of(Error::Storage(StorageError::LockOrder("bug".into()))),
+            fails("LockOrder")
+        );
+        assert_eq!(of(Error::State("facts")), fails("CorruptRow"));
+        assert_eq!(of(Error::Host("unknown group".into())), fails("CoreError"));
+        let (kind, _) = of(Error::Storage(StorageError::Backend("disk".into())));
+        assert_eq!(kind, Kind::Transient);
     }
 
     /// A group that is gone is forgotten (its core state deleted) only once
