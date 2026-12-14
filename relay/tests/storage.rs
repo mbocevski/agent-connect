@@ -98,6 +98,7 @@ async fn db() -> Db {
 }
 
 async fn inspect(path: &Path) -> SqlitePool {
+    agentconnect_core::db::init_sqlite();
     SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(SqliteConnectOptions::new().filename(path).read_only(true))
@@ -1313,6 +1314,9 @@ async fn acked_and_expired_ciphertext_is_not_left_in_the_database_files() {
 
 #[tokio::test]
 async fn a_database_from_the_previous_schema_migrates_with_its_queues() {
+    // A pool made before any `SqliteStore::open` would initialise OpenSSL with
+    // its exit-time cleanup on (a crash at exit on macOS): run the set-up first.
+    agentconnect_core::db::init_sqlite();
     let dir = tempfile::tempdir().unwrap();
     let old_migrations = dir.path().join("migrations");
     std::fs::create_dir(&old_migrations).unwrap();

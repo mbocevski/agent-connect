@@ -1750,6 +1750,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_sqlite_set_up_refuses_the_store_before_any_pool_opens() {
+        // `open_when` takes the set-up's answer as an argument, so this test
+        // doesn't go through `open`, which runs `init_sqlite_checked` first.
+        // Without that, SQLCipher initialises OpenSSL itself when the second
+        // open below makes a pool, with OpenSSL's exit-time cleanup on, which
+        // crashed the test binary at exit on macOS (SIGSEGV after the test
+        // had passed; `init_sqlite` says why). Run the real set-up first.
+        agentconnect_core::db::init_sqlite();
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("relay.db");
         let Err(err) =

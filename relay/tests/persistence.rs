@@ -464,6 +464,9 @@ async fn a_send_between_the_sweeps_listing_and_its_delete_keeps_the_group() {
 
 #[tokio::test]
 async fn the_upgrade_counts_every_existing_group_as_used_now() {
+    // A pool made before any `SqliteStore::open` would initialise OpenSSL with
+    // its exit-time cleanup on (a crash at exit on macOS): run the set-up first.
+    agentconnect_core::db::init_sqlite();
     // Review probe P3: before migration 0004 no activity was recorded. A
     // group created long ago and used the day before the upgrade must not
     // look idle after it.
