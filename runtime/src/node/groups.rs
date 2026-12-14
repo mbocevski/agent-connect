@@ -32,8 +32,6 @@ use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
 use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
 
-/// The SAS runs of an ended epoch (`Sas.on_epoch_changed`).
-const SAS: &str = "SAS ceremony";
 /// Epoch freshness's hooks (`Freshness.entered_epoch`, `after_commit`).
 const FRESHNESS: &str = "freshness";
 /// The floor after a commit (`Floor.after_commit`).
@@ -409,6 +407,16 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
     }
 }
 
+/// A SAS runs' failure as the groups answer it: one that may pass if
+/// tried again stays so; any other (a row no reader can interpret, the core
+/// refusing, a run's state unreadable) fails the message alone.
+fn sas_failure(f: Failure) -> GroupError {
+    match f.kind {
+        Kind::Transient => GroupError::Failed(f.reason),
+        _ => GroupError::Failed(format!("{CORE_REFUSED}{}", f.reason)),
+    }
+}
+
 fn ready<'r>(r: Result<(), GroupError>) -> Followup<'r> {
     Box::pin(async move { r })
 }
@@ -473,8 +481,13 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         ready(Err(self.hit(FRESHNESS)))
     }
 
-    fn sas_on_epoch_changed(&self, _: &str, _: &str) -> Result<(), GroupError> {
-        Err(self.hit(SAS))
+    fn sas_on_epoch_changed(&self, group_id: &str, committer: &str) -> Result<(), GroupError> {
+        self.t
+            .node
+            .with_runs(self.t, Some(group_id), |h, runs| {
+                crate::sas::run::on_epoch_changed(h, runs, group_id, Some(committer))
+            })
+            .map_err(sas_failure)
     }
 
     fn drop_group_holds<'r>(&'r self, _: &'r str) -> Followup<'r> {
@@ -681,7 +694,6 @@ mod tests {
                 h.notify_soon(vec![Json::Null]);
                 true
             });
-            check(SAS, &|h| h.sas_on_epoch_changed(&group, "c").is_err());
             check(FLOOR, &|h| {
                 run(h.floor_after_commit(&group, &Json::Null, &[]))
             });
@@ -699,9 +711,9 @@ mod tests {
             });
             // The first seam hit is the one named.
             let h = GroupsHost::new(t);
-            let _ = h.sas_on_epoch_changed(&group, "c");
+            let _ = crate::node::apply::run_to_end(h.floor_after_commit(&group, &Json::Null, &[]));
             let _ = h.forget_secret("s");
-            assert_eq!(h.seam(), Some(SAS));
+            assert_eq!(h.seam(), Some(FLOOR));
             // An empty notice is nothing to tell.
             let h = GroupsHost::new(t);
             h.notify_soon(Vec::new());
@@ -709,6 +721,94 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// An epoch change ends the SAS state of the epochs before it, in the
+    /// commit's transaction and without a seam: the commitments answered and
+    /// sent in an earlier epoch are forgotten, the current epoch's kept.
+    #[tokio::test]
+    async fn an_epoch_change_forgets_the_sas_state_of_earlier_epochs() {
+        let (_dir, node, group) = node();
+        // The group a commit further on: an Update of this instance's.
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let gid = b64_decode(&group, "group").unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.update(&client).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let now = u64::try_from(h.epoch(&group).unwrap()).unwrap();
+            let mut tx = t.lend();
+            for epoch in [now - 1, now] {
+                let c = [u8::try_from(epoch % 256).unwrap(); 32];
+                crate::store::sas::add_answered(&mut **tx, &group, epoch, &c).map_err(storage)?;
+                let sent = crate::store::sas::Sent {
+                    group_id: group.clone(),
+                    epoch,
+                    peer: "ac:v0:peer".into(),
+                    commitment: c.to_vec(),
+                    at: 0,
+                };
+                crate::store::sas::add_sent(&mut **tx, &sent).map_err(storage)?;
+            }
+            drop(tx);
+            h.sas_on_epoch_changed(&group, "ac:v0:peer").unwrap();
+            assert_eq!(h.seam(), None);
+            let tx = t.lend();
+            let answered = |epoch: u64| {
+                let c = [u8::try_from(epoch % 256).unwrap(); 32];
+                crate::store::sas::answered(&**tx, &group, epoch, &c).unwrap()
+            };
+            assert_eq!((answered(now - 1), answered(now)), (false, true));
+            let sent: Vec<u64> = crate::store::sas::sent(&**tx)
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.group_id == group)
+                .map(|s| s.epoch)
+                .collect();
+            assert_eq!(sent, [now]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A SAS runs' failure keeps its kind through the groups: a transient
+    /// one is tried again, one that would repeat fails the message alone.
+    #[test]
+    fn a_sas_failure_keeps_its_kind_through_the_groups() {
+        let of = |kind, reason: &str| {
+            let f = Failure {
+                kind,
+                group_id: None,
+                reason: reason.into(),
+            };
+            group_failure(None, "g", sas_failure(f)).kind
+        };
+        assert_eq!(of(Kind::Transient, "StorageError"), Kind::Transient);
+        for reason in ["CorruptRow", "LockOrder", "CoreError", "SasState"] {
+            assert_eq!(of(Kind::Fails, reason), Kind::Fails, "{reason}");
+        }
+    }
+
+    /// The store failing while an epoch change ends the SAS state fails
+    /// the message for another try, never alone and never as a seam.
+    #[tokio::test]
+    async fn a_store_failure_ending_the_sas_state_is_tried_again() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            t.lend()
+                .execute("DROP TABLE sas_answered", &[])
+                .map_err(storage)?;
+            let h = GroupsHost::new(t);
+            let e = h.sas_on_epoch_changed(&group, "ac:v0:peer").unwrap_err();
+            assert_eq!(h.seam(), None);
+            assert_eq!(h.failure(&group, e).kind, Kind::Transient);
+            Err::<(), _>(not_ported("test: roll back"))
+        })
+        .unwrap_err();
     }
 
     /// A group that is gone is forgotten (its core state deleted) only once

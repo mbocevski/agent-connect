@@ -326,11 +326,18 @@ fn failed_on_rollback(failed: &[String]) {
     }
 }
 
-/// A run's failure as the node reports it: the store's is transient, the
-/// rest fail the message alone.
+/// A run's failure as the node reports it: the store's as every store
+/// failure is read ([`Failure::of_storage`]: tried again, unless no retry
+/// passes); the core's and an unreadable run's fail the message alone.
 fn failure(group_id: Option<&str>, e: &Error) -> Failure {
     let (kind, reason) = match e {
-        Error::Storage(_) => (Kind::Transient, "StorageError"),
+        Error::Storage(s) => {
+            let f = Failure::of_storage(s);
+            return Failure {
+                group_id: group_id.map(str::to_owned),
+                ..f
+            };
+        }
         Error::Core(_) => (Kind::Fails, "CoreError"),
         Error::State(_) => (Kind::Fails, "SasState"),
     };
@@ -946,6 +953,19 @@ pub(super) mod tests {
                 Error::Storage(StorageError::Backend("x".into())),
                 Kind::Transient,
                 "StorageError",
+            ),
+            // What no retry passes fails alone, as every store failure is
+            // read (`Failure::of_storage`): a row no reader can interpret, a
+            // store transaction asked for under the core's lock.
+            (
+                Error::Storage(StorageError::Corrupt("sas_sent.epoch".into())),
+                Kind::Fails,
+                "CorruptRow",
+            ),
+            (
+                Error::Storage(StorageError::LockOrder("sas".into())),
+                Kind::Fails,
+                "LockOrder",
             ),
             (Error::Core("x".into()), Kind::Fails, "CoreError"),
             (Error::State("x"), Kind::Fails, "SasState"),
