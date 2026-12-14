@@ -825,26 +825,32 @@ note = "A build that panics every time counts toward the row's tries and fails i
 ["test_callback.py::test_an_event_worker_that_dies_is_logged_and_replaced"]
 area = "callback"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/runner/tests.rs::a_store_failure_ends_every_worker_and_the_runner_starts_again",
+]
 candidates = [
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
     "runtime/tests/storage_crash.rs::a_child_that_dies",
     "testdata/runtime-events.json",
 ]
-note = "The callback adapter (the embedded SDK's delivery path) stays in Python behind the adapter interface, with its own per-group event workers. Rewrite it over the binding's store handle in place of the Python Store."
+note = "A store read that fails ends every events worker, which is logged once as worker_died with the worker's name and the failure's kind (never its reason, which may name what it handled), and the runner starts again after its backoff and hands the events over."
 
 ["test_callback.py::test_events_are_queued_durably_and_retried_in_order"]
 area = "callback"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/runner/tests.rs::every_event_reaches_every_adapter_in_order_and_is_then_notified",
+    "runtime/src/runner/tests.rs::a_raising_adapter_is_retried_after_its_backoff_and_holds_up_only_itself",
+    "runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python",
+]
 candidates = [
     "harness/tests/test_multi_adapter.py::test_an_event_handler_that_hangs_times_out_and_is_retried",
     "runtime/src/runner/tests.rs::every_event_reaches_every_adapter_in_order_and_is_then_notified",
     "runtime/src/listing/manager/tests.rs::an_event_row_the_store_cant_read_is_not_retried",
 ]
-note = "The callback adapter's queueing, retry backoff, pause and reopen stay in Python behind the adapter interface. Rewrite it over the binding's store handle; the queue's rows (a repeated event id queued once) are pinned by the queue vectors."
+note = "Events go to every adapter in order and are then notified; an adapter that raises gets its event again after its backoff, holding up only itself; a repeated event is queued once. The callback adapter's own open and pause stay with the adapter."
 
 ["test_callback.py::test_handled_ids_are_bounded"]
 area = "callback"
