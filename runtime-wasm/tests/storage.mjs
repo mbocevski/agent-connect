@@ -23,7 +23,10 @@ assert.deepEqual(JSON.parse(await wasm.storageMemory(fresh())), {
   version: 2,
   kept: true,
   wrong_key: "the database key doesn't open this file",
-  newer: "database schema version 3; this runtime knows only 2",
+  newer:
+    "the database was written by a newer AgentConnect (database schema 3; this " +
+    "version knows 2): run the newer version, or restore the data directory from " +
+    "before the upgrade",
   left_at: 3,
   still_kept: true,
 });

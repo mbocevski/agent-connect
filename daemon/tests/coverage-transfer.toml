@@ -10665,14 +10665,18 @@ note = ""
 ["test_store_migrations.py::test_an_older_database_gains_the_rule_columns_and_keeps_its_rows"]
 area = "store_migrations"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-store-schema.json#development_10",
+    "testdata/runtime-store-schema.json#development_11",
+    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
+]
 candidates = [
     "runtime/tests/store.rs::kv_rows_round_trip_and_a_transaction_keeps_all_or_nothing",
     "runtime/tests/store.rs::every_column_read_is_in_the_python_schema",
     "runtime/tests/trust_store_vectors.rs::the_rule_tables_are_the_pythons_call_by_call",
 ]
-note = ""
+note = "Between them the two development files lack every rule column (knock_requests' rule, anchor and rule_hash; auto_connections' expires_at, display_name, note, directory, name, ending and instances); the runtime adds them as the Python store does and keeps every table's rows."
 
 ["test_store_pragmas.py::test_a_commit_survives_a_power_loss_so_the_store_syncs_in_full_mode"]
 area = "store_pragmas"
@@ -10689,170 +10693,197 @@ note = "a test must show the Rust store commits in FULL synchronous mode with WA
 ["test_store_retention.py::test_a_groups_rows_and_keys_go_with_it"]
 area = "store_retention"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/groups_vectors.rs::a_groups_records_are_written_as_the_python_writes_them",
+]
 candidates = [
     "harness/tests/test_settled_retention.py::test_a_group_left_takes_its_rows_and_keys",
     "harness/tests/test_inbox_retention.py::test_settled_inbox_rows_go_after_the_horizon",
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
 ]
-note = ""
+note = "delete_group_data and delete_group replayed with the held, approvals and kv tables after each: the group's rows and per-group keys go, another group's with an id sharing its prefix stay, and group_creator and group_roster stay until the group's row goes."
 
 ["test_store_retention.py::test_decided_approvals_go_once_their_invite_is_closed"]
 area = "store_retention"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-retention.json#approving",
+    "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
     "harness/tests/test_wal_decision.py::test_an_approval_empties_the_log_at_once",
     "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
 ]
-note = ""
+note = "The settled-purge vectors keep a pending approval and one an auto-connection names, and purge approved, rejected, expired and failed ones of a closed or gone invite, never of an open one; the approving case keeps an approval still being approved beside a decided one that goes."
 
 ["test_store_retention.py::test_settled_held_rows_go_after_the_retention"]
 area = "store_retention"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
+]
 candidates = [
     "harness/tests/test_inbox_retention.py::test_settled_inbox_rows_go_after_the_horizon",
     "harness/tests/test_settled_retention.py::test_the_retention_pass_retires_settled_rows",
     "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
 ]
-note = ""
+note = "Held rows of every status but pending (delivered, dropped, expired) go once created before the cutoff; pending ones and those at or after it stay."
 
 ["test_store_retention.py::test_settled_outbox_rows_go_after_the_retention"]
 area = "store_retention"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
+]
 candidates = [
     "harness/tests/test_inbox_retention.py::test_settled_inbox_rows_go_after_the_horizon",
     "harness/tests/test_settled_retention.py::test_the_retention_pass_retires_settled_rows",
     "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
 ]
-note = ""
+note = "Outbox rows of every state but queued (sent, failed) go once created before the cutoff; queued ones, later ones and a grant a pending floor grant still reads stay."
 
 ["test_store_schema.py::test_a_file_a_newer_version_stamped_is_refused_and_left_as_it_is"]
 area = "store_schema"
 reaches = "uses SchemaTooNewError from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-store-schema.json#newer",
+    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
+    "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
+]
 candidates = [
     "core/src/provider.rs::an_unencrypted_file_is_refused",
     "runtime/src/store/schema.rs::a_version_is_an_integer_or_an_error",
     "runtime/tests/store_schema_vectors.rs::a_new_file_is_private",
 ]
-note = ""
+note = "A newer file is refused with its version and the known one, its contents and version left as they were, and the refusal says, in the Python store's words after the file's path, that a newer AgentConnect wrote it and what to do."
 
 ["test_store_schema.py::test_a_file_from_before_the_version_is_migrated_and_stamped"]
 area = "store_schema"
 reaches = "uses SCHEMA_VERSION from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
+]
 candidates = [
     "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_by_name_in_a_vfs",
     "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_as_the_python_store_makes_them",
     "runtime/src/store/schema.rs::a_version_is_an_integer_or_an_error",
 ]
-note = ""
+note = "A file at version 0 opens and is stamped with the current version."
 
 ["test_store_schema.py::test_a_store_records_its_schema_version"]
 area = "store_schema"
 reaches = "uses SCHEMA_VERSION from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-store-schema.json#fresh",
+    "runtime/tests/data_dir.rs::a_new_data_directory_is_made",
+]
 candidates = [
     "testdata/store-schema.json",
     "runtime/tests/store_schema_vectors.rs::the_schema_is_the_python_stores",
     "testdata/runtime-store-schema.json",
 ]
-note = ""
+note = "A new file holds the current version."
 
 ["test_store_schema.py::test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows"]
 area = "store_schema"
 reaches = "uses SCHEMA_VERSION from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/data_dir.rs::the_runtime_knows_the_python_stores_schema_version",
+    "runtime/tests/data_dir.rs::it_reads_both_databases_and_writes_in_a_transaction",
+    "runtime/tests/data_dir.rs::a_data_directory_holds_no_key_files",
+]
 candidates = [
     "testdata/data-dir.json",
     "runtime/src/store/schema.rs::a_version_is_an_integer_or_an_error",
     "harness/tests/test_storage_at_rest.py::test_the_data_directory_holds_no_plaintext",
 ]
-note = ""
+note = "The fixture's version and its group row; the directory holds only its README (naming its generator) and the two databases, no key files."
 
 ["test_store_schema.py::test_the_schema_record_is_current"]
 area = "store_schema"
 reaches = "uses SCHEMA_VERSION from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/data_dir.rs::the_runtime_knows_the_python_stores_schema_version",
+    "runtime/tests/store_schema_vectors.rs::a_new_files_schema_has_the_recorded_hash",
+]
 candidates = [
     "testdata/runtime-schemas.json",
     "testdata/store-schema.json",
     "runtime/tests/store_schema_vectors.rs::the_schema_is_the_python_stores",
 ]
-note = ""
+note = "The runtime's version is the record's, and a new file's schema has the hash recorded for it."
 
 ["test_store_wal.py::test_a_decided_held_payload_leaves_the_log_at_the_checkpoint"]
 area = "store_wal"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/store_wal.rs::a_decided_held_payload_leaves_the_log_at_the_checkpoint"]
 candidates = [
     "runtime/tests/store_wal.rs::a_decided_held_payload_leaves_the_log_at_the_checkpoint",
     "testdata/runtime-held-store.json",
     "harness/tests/test_wal_decision.py::test_a_rejection_empties_the_log_at_once",
 ]
-note = ""
+note = "The same case on the Rust store."
 
 ["test_store_wal.py::test_a_failed_checkpoint_still_restores_the_busy_timeout"]
 area = "store_wal"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/platform/storage/tests.rs::without_waiting_restores_the_busy_timeout_however_it_ends",
+]
 candidates = [
     "runtime/src/platform/storage/tests.rs::without_waiting_restores_the_busy_timeout_however_it_ends",
     "harness/tests/test_wal_decision.py::test_a_failing_checkpoint_never_undoes_the_decision",
     "runtime/tests/store_wal.rs::a_decided_held_payload_leaves_the_log_at_the_checkpoint",
 ]
-note = ""
+note = "The busy timeout is back after the checkpoint succeeds, fails or panics."
 
 ["test_store_wal.py::test_a_reader_elsewhere_makes_it_give_up_at_once"]
 area = "store_wal"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/store_wal.rs::another_connection_makes_it_give_up_at_once"]
 candidates = [
     "runtime/tests/store_wal.rs::another_connection_makes_it_give_up_at_once",
     "harness/tests/test_wal_decision.py::test_a_rejection_empties_the_log_at_once",
     "harness/tests/test_wal_decision.py::test_an_approval_empties_the_log_at_once",
 ]
-note = ""
+note = "The same case on the Rust store."
 
 ["test_store_wal.py::test_inside_a_transaction_it_waits_for_the_next_pass"]
 area = "store_wal"
 reaches = "uses Store from agentconnect.store"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/store_wal.rs::inside_a_transaction_it_waits_for_the_next_pass"]
 candidates = [
     "runtime/tests/store_wal.rs::inside_a_transaction_it_waits_for_the_next_pass",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_waits_for_a_pass_in_flight",
     "runtime/tests/listing_rounds_vectors.rs::a_round_waits_for_a_pass_in_flight",
 ]
-note = ""
+note = "The same case on the Rust store."
 
 ["test_store_wal.py::test_the_retention_pass_checkpoints"]
 area = "store_wal"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/retention_vectors.rs::the_tables_are_trimmed_as_the_python_trims_them"]
 candidates = [
     "harness/tests/test_settled_retention.py::test_the_retention_pass_retires_settled_rows",
     "harness/tests/test_wal_decision.py::test_a_failing_checkpoint_never_undoes_the_decision",
     "runtime/tests/store_wal.rs::inside_a_transaction_it_waits_for_the_next_pass",
 ]
-note = ""
+note = "The retention pass (trim) replayed call by call: a pass that completes ends with the checkpoint, after what it deletes. The node doesn't run the pass yet (housekeeping)."
 
 ["test_tasks.py::test_a_task_that_stops_itself_with_others_is_skipped"]
 area = "tasks"

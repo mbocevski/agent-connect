@@ -183,6 +183,39 @@ fn a_new_data_directory_is_made() {
     DataDir::open(dir.path(), &keys).unwrap();
 }
 
+/// The names in a directory, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// No key is kept beside the databases: the committed fixture holds them
+/// and its README (which names its generator) only, and a data directory
+/// this runtime makes holds the two databases only, its key in the key
+/// store.
+#[test]
+fn a_data_directory_holds_no_key_files() {
+    let fixture = testdata("data-dir");
+    assert_eq!(
+        listing(&fixture),
+        ["README.md", DAEMON_DB, MLS_DB],
+        "no key files in the fixture"
+    );
+    let readme = std::fs::read_to_string(fixture.join("README.md")).unwrap();
+    assert!(readme.contains("gen_data_dir_fixture.py"), "{readme}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = MemoryKeyStore::new();
+    keys.put(DB_KEY, &Sha256::digest(b"agentconnect/test/new-data-dir"))
+        .unwrap();
+    drop(DataDir::open(dir.path(), &keys).unwrap());
+    assert_eq!(listing(dir.path()), [DAEMON_DB, MLS_DB], "no key files");
+}
+
 #[test]
 fn it_refuses_an_mls_store_with_a_migration_it_doesnt_have() {
     let (dir, keys) = fixture();

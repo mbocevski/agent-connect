@@ -4324,12 +4324,32 @@ def _settled_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
     """``Store.purge_settled`` on copies of the data-directory fixture:
     held messages, join approvals and outbox rows of each state around the
     cutoff, with open and closed invites, a connection naming one request
-    and a floor grant waiting on one send. Each case's setup (SQL and its
-    arguments, run as is by both runtimes) and the rows left."""
+    and a floor grant waiting on one send; then a case named ``approving``,
+    an approval still being approved beside a decided one. Each case's setup
+    (SQL and its arguments, run as is by both runtimes) and the rows left."""
     from agentconnect.store import Store  # noqa: PLC0415 - only these vectors open a store
 
     key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
     cutoff = START + 1000
+
+    def run(setup: list[list[Any]]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sqlite3"
+            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
+            store = Store(path, key)
+            try:
+                with store.tx():
+                    for sql, args in setup:
+                        store._db.execute(sql, args)
+                store.purge_settled(cutoff)
+                left = {
+                    table: [list(r) for r in store._db.execute(sql).fetchall()]
+                    for table, sql in SETTLED_DUMPS.items()
+                }
+            finally:
+                store.close()
+        return {"setup": setup, "before": cutoff, "left": left}
+
     out = []
     for _ in range(10):
         ats = [cutoff - 3600, cutoff - 1, cutoff, cutoff + 1]
@@ -4394,22 +4414,26 @@ def _settled_purge_vectors(rng: random.Random) -> list[dict[str, Any]]:
                     [payload, rng.choice(["queued", "sent", "failed"]), rng.choice(ats)],
                 ]
             )
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "daemon.sqlite3"
-            shutil.copy(ROOT / "testdata" / "data-dir" / "daemon.sqlite3", path)
-            store = Store(path, key)
-            try:
-                with store.tx():
-                    for sql, args in setup:
-                        store._db.execute(sql, args)
-                store.purge_settled(cutoff)
-                left = {
-                    table: [list(r) for r in store._db.execute(sql).fetchall()]
-                    for table, sql in SETTLED_DUMPS.items()
-                }
-            finally:
-                store.close()
-        out.append({"setup": setup, "before": cutoff, "left": left})
+        out.append(run(setup))
+    # Named: an approval still being approved stays, however old and whatever
+    # its invite, as only the decided ones go; a decided one beside it goes.
+    approving = [
+        [
+            "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) "
+            "VALUES ('inv-closed', 'g', 0, 1, 0, 'closed')",
+            [],
+        ],
+        *(
+            [
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, "
+                "display_name, mailbox_id, received_at, status) "
+                "VALUES (?, 'inv-closed', 'g', '{}', 'i', 'n', 'mb', ?, ?)",
+                [request, cutoff - 3600, status],
+            ]
+            for request, status in (("r0", "approving"), ("r1", "approved"))
+        ),
+    ]
+    out.append({"name": "approving", **run(approving)})
     return out
 
 
@@ -6369,7 +6393,10 @@ def _store_case(
         try:
             Store(path, key).close()
         except SchemaTooNewError as e:
-            refused = {"found": e.found, "known": e.known}
+            # The message after the file's path, which the Rust error has no
+            # part in.
+            message = str(e).removeprefix(f"{path} ")
+            refused = {"found": e.found, "known": e.known, "message": message}
         return {
             "name": name,
             "key_label": f"agentconnect/test/store-schema/{name}",
@@ -6487,7 +6514,8 @@ def store_schema_vectors() -> dict[str, Any]:
             "(fresh_master: master_extra has the rows a new file lacks or holds otherwise, "
             "master_missing the type and name of its rows the file lacks) and every table's "
             "rows by rowid (a blob as base64url), or refused when the file is at a newer "
-            "version (left unchanged). The cases: a new file, a version 1 file, "
+            "version (left unchanged), with the versions and the refusal's message after "
+            "the file's path. The cases: a new file, a version 1 file, "
             "development files missing later columns and indexes, and current and newer "
             "files. The Rust runtime must make and migrate the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."

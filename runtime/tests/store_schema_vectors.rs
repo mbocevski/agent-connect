@@ -122,8 +122,16 @@ fn replay_cases<S: Storage>(
         }
         match (schema::prepare(&db), &case["refused"]) {
             (Ok(()), Value::Null) => {}
-            (Err(StorageError::UnknownSchema { found, known }), refused) => {
-                assert_eq!(json!({"found": found, "known": known}), *refused, "{name}");
+            (Err(e @ StorageError::UnknownSchema { found, known }), refused) => {
+                let message = refused["message"].as_str().unwrap();
+                assert_eq!(
+                    json!({"found": found, "known": known, "message": message}),
+                    *refused,
+                    "{name}"
+                );
+                // The Python's words after the file's path, which the
+                // storage error doesn't know.
+                assert!(e.to_string().ends_with(message), "{name}: {e}");
             }
             (got, want) => panic!("{name}: {got:?}, want {want}"),
         }
