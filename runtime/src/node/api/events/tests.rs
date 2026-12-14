@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Feed, PyInt, Reader, answer, decimal, py_int, space};
+use super::{After, Feed, Reader, answer, cursor};
 use crate::node::api::Caller;
 use crate::node::test_support::node;
 use crate::platform::StorageError;
@@ -20,52 +20,51 @@ fn vectors() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// Every character Python reads as a decimal digit, and every one
-/// `str.strip()` removes, are this module's, and no other is.
+/// `after` is read as Python's `int()` reads it, but where the case is
+/// marked `stricter`: what `int()` takes and this route deliberately
+/// refuses (underscores, other scripts' digits, non-ASCII spaces).
 #[test]
-fn the_digits_and_spaces_are_pythons() {
+fn after_is_read_as_pythons_int_reads_it_or_more_strictly() {
     let v = vectors();
-    let digits: std::collections::HashMap<u32, u32> = v["digits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| {
-            (
-                u32::try_from(d[0].as_u64().unwrap()).unwrap(),
-                u32::try_from(d[1].as_u64().unwrap()).unwrap(),
-            )
-        })
-        .collect();
-    let spaces: std::collections::HashSet<u32> = v["spaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| u32::try_from(c.as_u64().unwrap()).unwrap())
-        .collect();
-    for c in (0..=0x10_ffff).filter_map(char::from_u32) {
-        let code = u32::from(c);
-        assert_eq!(decimal(c), digits.get(&code).copied(), "{code:#x}");
-        assert_eq!(space(c), spaces.contains(&code), "{code:#x}");
-    }
-}
-
-/// `after` is read as Python's `int()` reads it: its value, or none.
-#[test]
-fn after_is_read_as_pythons_int_reads_it() {
-    let v = vectors();
-    for case in v["ints"].as_array().unwrap() {
+    let ints = v["ints"].as_array().unwrap();
+    for case in ints {
         let raw = case["raw"].as_str().unwrap();
         let want = match &case["int"] {
-            Value::Null => PyInt::Bad,
-            n => n.as_i64().map_or(PyInt::Huge, PyInt::Int),
+            _ if case["stricter"] == true => After::Bad,
+            Value::Null => After::Bad,
+            n => n.as_i64().map_or(After::Huge, After::Int),
         };
-        assert_eq!(py_int(raw), want, "{case}");
+        assert_eq!(cursor(raw), want, "{case}");
     }
-    assert_eq!(
-        py_int("99999999999999999999999999999999999999999999"),
-        PyInt::Huge
+    assert!(
+        ints.iter().any(|c| c["stricter"] == true),
+        "a deliberate difference is pinned"
     );
-    assert_eq!(py_int("-9223372036854775809"), PyInt::Huge);
+    assert!(
+        ints.iter()
+            .any(|c| c["int"].is_i64() && c["stricter"] == false)
+    );
+    for raw in [
+        "99999999999999999999999999999999999999999999",
+        "-9223372036854775809",
+    ] {
+        assert_eq!(cursor(raw), After::Huge, "{raw}");
+    }
+    for raw in [
+        "+",
+        "-",
+        "+-1",
+        "1 2",
+        "\u{3000}5",
+        "5\u{85}",
+        "\u{1c}5",
+        "1_0",
+        "٣",
+        "é",
+    ] {
+        assert_eq!(cursor(raw), After::Bad, "{raw:?}");
+    }
+    assert_eq!(cursor(" \t-0042\r\n"), After::Int(-42));
 }
 
 /// A feed that records each read and answers as the Python cases' store:
@@ -130,10 +129,10 @@ fn the_route_reads_as_the_pythons_handlers_do() {
     let v = vectors();
     for case in v["cases"].as_array().unwrap() {
         let query = &case["query"];
-        let PyInt::Int(after) = query["after"]
+        let After::Int(after) = query["after"]
             .as_str()
             .filter(|a| !a.is_empty())
-            .map_or(PyInt::Int(0), py_int)
+            .map_or(After::Int(0), cursor)
         else {
             assert_eq!(case["error"], "bad_request", "{case}");
             continue;

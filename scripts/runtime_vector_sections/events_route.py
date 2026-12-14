@@ -10,9 +10,11 @@ route layer:
 - ``ints``: how ``after`` is read, Python's ``int()`` of the query string:
   its value, or ``null`` where ``int()`` raises (the API answers that ``400
   bad_request``). Seeded strings of signs, spaces, underscores and the
-  digits of several scripts.
-- ``digits``: every character Python's ``int()`` reads as a decimal digit,
-  with its value; ``spaces``: every character ``str.strip()`` removes.
+  digits of several scripts, each answered the same by every Python this
+  project supports. ``stricter``: ``int()`` reads it, but the Rust route
+  refuses it, deliberately: it reads ASCII digits, a sign and C's
+  ``isspace`` spaces only, never underscores, other scripts' digits or
+  non-ASCII spaces.
 - ``cases``: the caller (``human``, ``agent`` or ``restricted``), the query
   (``after``, ``group``) and the purge marks, and what the store was asked
   (the reader, ``after`` and the group, and the human's read mark) and the
@@ -21,9 +23,8 @@ route layer:
 
 import asyncio
 import random
-import sys
+import re
 import types
-import unicodedata
 from typing import Any
 
 FILE = "runtime-events-route.json"
@@ -55,6 +56,19 @@ _PIECES = [
     "9223372036854775807",
     "9223372036854775808",
 ]
+
+
+# What the Rust route reads: C's isspace spaces around an optional sign and
+# ASCII digits.
+_STRICT = re.compile(r"[ \t\n\v\f\r]*[+-]?[0-9]+[ \t\n\v\f\r]*")
+
+
+def _read(raw: str) -> dict[str, Any]:
+    value = _int(raw)
+    strict = _STRICT.fullmatch(raw) is not None
+    if strict and value is None:
+        raise RuntimeError(f"the Rust route would read what int() refuses: {raw!r}")
+    return {"raw": raw, "int": value, "stricter": value is not None and not strict}
 
 
 def _int(raw: str) -> int | None:
@@ -126,17 +140,9 @@ def vectors(gen: Any) -> dict[str, Any]:
     ints = []
     for _ in range(400):
         raw = "".join(rng.choice(_PIECES) for _ in range(rng.randint(0, 4)))
-        ints.append({"raw": raw, "int": _int(raw)})
+        ints.append(_read(raw))
     for raw in ["", " 5 ", "+0", "-0", "1_000", "1__0", "_1", "1_", "٣_٣", "-9223372036854775808"]:
-        ints.append({"raw": raw, "int": _int(raw)})
-    digits = []
-    spaces = []
-    for code in range(sys.maxunicode + 1):
-        char = chr(code)
-        if unicodedata.decimal(char, None) is not None:
-            digits.append([code, unicodedata.decimal(char)])
-        if char.isspace():
-            spaces.append(code)
+        ints.append(_read(raw))
     cases = []
     for scope in ("human", "agent", "restricted"):
         for query in (
@@ -153,11 +159,7 @@ def vectors(gen: Any) -> dict[str, Any]:
                     cases.append(_case(scope, query, rows, purged))
     return {
         "about": "ApiServer._events (JSON) and AgentApi.events over a stand-in store; "
-        "Python's int() of the after query; its decimal digits and spaces",
-        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-        "unicode": unicodedata.unidata_version,
+        "Python's int() of the after query, and where the Rust route reads it more strictly",
         "ints": ints,
-        "digits": digits,
-        "spaces": spaces,
         "cases": cases,
     }
