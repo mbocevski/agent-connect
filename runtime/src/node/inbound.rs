@@ -697,12 +697,18 @@ mod tests {
                 .array::<16>()
                 .unwrap(),
         );
+        // A sender is a mailbox id (SPEC §2), never an identity.
+        let sender = agentconnect_core::encoding::b64(
+            &agentconnect_core::Rng::for_test("node-peer-mailbox")
+                .array::<16>()
+                .unwrap(),
+        );
         let envs = [
-            json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "ac:v0:peer",
+            json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": sender,
                 "door_id": door, "ct": "Y3Q"}),
             json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
-                "sender": "ac:v0:peer", "group_id": group, "ct": "Y3Q"}),
-            json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": "ac:v0:peer",
+                "sender": sender, "group_id": group, "ct": "Y3Q"}),
+            json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": sender,
                 "ct": "Y3Q"}),
         ];
         for env in envs {
