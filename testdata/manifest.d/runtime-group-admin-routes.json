@@ -1,0 +1,5 @@
+{
+  "description": "What the local API's policy, role and owner routes ask of the daemon for a request, as the Python handlers decide it (ApiServer._policy, _role, _owner and AgentApi.set_policy): for each route, caller and body, the refusal or the call made. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_admin_routes.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/group_admin_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
