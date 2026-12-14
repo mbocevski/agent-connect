@@ -1,0 +1,1278 @@
+//! The commit host on the node: what [`crate::commit::run_commit`] asks of
+//! the runtime (`Engine._run_commit` and the methods around it), for a
+//! commit's outbox row and for the cadence Update before an application
+//! send.
+//!
+//! Each call to the store is one short transaction of its own, its failure
+//! retried unless no retry passes ([`super::outbox::retried`]); each call into the core
+//! runs under the client lock alone, never inside a store transaction. A
+//! panic in the core is transient, as the Python's `CoreError` is.
+//!
+//! A commit the core builds by itself is built here: an Update, the pending
+//! leaves, a removal, a removal of instances, a withdrawal of votes and a
+//! presence. Whether one wasn't built is the Python's `_build_commit`'s
+//! answer, by the core's kind: nothing to commit is benign, a change this
+//! member may not make is refused, and anything else wasn't built; none of
+//! them is ever retried.
+//!
+//! What counts toward a row's tries is the Python's rule
+//! (`_refused_for_now`): only the relay's "not now" answers to the row's
+//! own send, and the one that uses up [`crate::outbox::MAX_COMMIT_ATTEMPTS`]
+//! fails the row. A paused budget and a wait for the sender's undelivered
+//! budget aren't counted, and neither is a store or core failure that may
+//! pass: the row is postponed on its own backoff, capped at a minute, so a
+//! full disk is waited out rather than turned into a lost commit. What no
+//! retry passes (a corrupt row, a lock-order refusal) fails the row at once
+//! ([`super::outbox::retried`]), so nothing is retried for ever on a
+//! failure that can't pass.
+//!
+//! A commit another port builds waits for that port: a policy change
+//! (groups), a knock's Add (knocks), a succession and a join's Add (joins).
+//! Its build answers [`NotBuilt::Retry`], so nothing is built or sent and
+//! the row stays queued; the hooks that follow such a commit are seams of
+//! the same ports and are never reached. So are marking a group out of sync
+//! and what a group's refusal does to it (groups).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::group::{Event, Group};
+use agentconnect_core::{Client, CommitOut, ErrorKind, SqliteStore};
+use serde_json::Value;
+
+use super::Node;
+use super::outbox::{seam, stop_of};
+use crate::commit::{
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NotBuilt, REBUILD_WAIT_SECS, Refusal,
+};
+use crate::outbox::Refused;
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::pyjson::{self, Json};
+use crate::send::{BoxFuture, Ran, Stop};
+use crate::store::invites::Approval;
+use crate::store::outbox::OutboxRow;
+use crate::store::{self, GroupRow, inbox, invites, membership, outbox};
+
+/// The intents a policy change commits (`POLICY_INTENTS`).
+const POLICY_INTENTS: [&str; 4] = ["policy", "owner", "role", "drop_roles"];
+
+/// Why a call into the core didn't answer.
+enum Call {
+    /// The node stopped: its databases are gone.
+    Stopped,
+    /// The group id isn't base64url.
+    BadId,
+    /// The core has no such group.
+    NoGroup,
+    /// The core refused it.
+    Core(agentconnect_core::Error),
+    /// The core panicked.
+    Panicked,
+}
+
+impl Call {
+    /// As a commit's check reads it (`_core_error`): a panic, a stopped
+    /// node and the core's storage, key, randomness and internal failures
+    /// may pass.
+    fn core_error(self) -> CoreError {
+        match self {
+            Self::Stopped | Self::Panicked => CoreError::Transient,
+            Self::Core(e) if e.kind() == ErrorKind::Transient => CoreError::Transient,
+            Self::Core(e) => CoreError::Other(e.kind().as_str().to_owned()),
+            Self::BadId => CoreError::Other("malformed".into()),
+            Self::NoGroup => CoreError::Other("unknown_group".into()),
+        }
+    }
+}
+
+/// Run a call into the core, a panic in it caught as the Python's
+/// `CoreError`.
+fn caught<R>(call: impl FnOnce() -> agentconnect_core::Result<R>) -> Result<R, Call> {
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(answer) => answer.map_err(Call::Core),
+        Err(_) => Err(Call::Panicked),
+    }
+}
+
+/// A commit the core built, as the runner keeps it (`_build`'s answer).
+fn built(out: CommitOut) -> Built {
+    let names = |v: &[String]| Json::Array(v.iter().cloned().map(Json::String).collect());
+    Built {
+        epoch: out.epoch,
+        msg_id: out.msg_id,
+        routing: Json::Object(vec![
+            ("add".into(), names(&out.routing.add)),
+            ("remove".into(), names(&out.routing.remove)),
+        ]),
+        commit: out.commit,
+        welcome: out.welcome,
+    }
+}
+
+fn text<'a>(v: &'a Json, key: &str) -> Option<&'a str> {
+    match v.get(key) {
+        Some(Json::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// A [`Json`] as the serde value the node's other paths read.
+fn value(v: &Json) -> Value {
+    serde_json::from_str(&pyjson::dumps(v)).unwrap_or(Value::Null)
+}
+
+/// Why the core didn't build a commit, as the Python's `_build_commit`
+/// takes it: nothing to commit is benign, a change this member may not make
+/// is refused, any other refusal wasn't built; none is retried. Only a
+/// panic, the Python's `CoreError`, and a node that stopped reach the
+/// outbox loop, which runs the row again.
+fn not_built(call: Call) -> NotBuilt {
+    match call {
+        Call::Core(e) => match e.kind() {
+            ErrorKind::NothingToCommit => NotBuilt::Benign,
+            ErrorKind::Unauthorized | ErrorKind::NotPermitted => {
+                tracing::info!(reason = e.kind().as_str(), "commit_not_built");
+                NotBuilt::Refused
+            }
+            other => {
+                tracing::info!(reason = other.as_str(), "commit_not_built");
+                NotBuilt::Other
+            }
+        },
+        Call::BadId | Call::NoGroup => {
+            tracing::info!("commit_not_built");
+            NotBuilt::Other
+        }
+        Call::Panicked | Call::Stopped => NotBuilt::Retry(Stop::Transient),
+    }
+}
+
+/// [`CommitHost`] on the node, for one run of one row.
+pub(super) struct Committer<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+    mailbox: String,
+    /// The random source failed for an id this run handed out: what would
+    /// send it fails instead.
+    no_id: AtomicBool,
+}
+
+impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
+    pub(super) fn new(node: &'n Node<T, M>) -> Self {
+        Self {
+            node,
+            mailbox: node.mailbox(),
+            no_id: AtomicBool::new(false),
+        }
+    }
+
+    /// `id`, or, if the random source couldn't give one, none: what would
+    /// send it fails instead ([`CommitHost::queue_consume`]), never a fixed
+    /// id two sends would share.
+    fn msg_id_or_flag(&self, id: Option<String>) -> String {
+        id.unwrap_or_else(|| {
+            self.no_id.store(true, Ordering::SeqCst);
+            String::new()
+        })
+    }
+
+    /// Run a commit's row: `done` or `failed`, as the cadence Update's
+    /// caller keeps its row.
+    pub(super) async fn run(&self, row: &OutboxRow, group: &GroupRow) -> Result<Ran, Stop> {
+        crate::commit::run_commit(self, row, group).await
+    }
+
+    fn stored<R>(&self, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> Result<R, Stop> {
+        self.node.outbox_stored(f)
+    }
+
+    /// Run `f` on the group in the core, under the client lock alone.
+    fn core<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&Client<SqliteStore>, &mut Group) -> agentconnect_core::Result<R>,
+    ) -> Result<R, Call> {
+        let gid = b64_decode(group_id, "group_id").map_err(|_| Call::BadId)?;
+        let databases = self.node.databases().ok_or(Call::Stopped)?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        caught(|| {
+            let mut group = client.load_group(&gid)?;
+            group.as_mut().map(|g| f(&client, g)).transpose()
+        })?
+        .ok_or(Call::NoGroup)
+    }
+
+    /// The commit the core builds by itself for `intent`, if it is one.
+    fn build_core(&self, group_id: &str, intent: &Json) -> Option<Result<CommitOut, Call>> {
+        let built = match text(intent, "type").unwrap_or_default() {
+            "update" => self.core(group_id, |c, g| g.update(c)),
+            "proposals" => self.core(group_id, |c, g| g.commit_pending_proposals(c)),
+            "remove" => {
+                let identity = text(intent, "identity").unwrap_or_default().to_owned();
+                self.core(group_id, move |c, g| g.remove(c, &identity))
+            }
+            "remove_instances" => {
+                let wanted: Vec<String> = match intent.get("instances") {
+                    Some(Json::Array(ids)) => ids
+                        .iter()
+                        .map(|id| match id {
+                            Json::String(s) => s.clone(),
+                            other => pyjson::dumps(other),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                self.core(group_id, move |c, g| {
+                    let members = g.members()?;
+                    let mut leaves = Vec::new();
+                    for want in &wanted {
+                        let found: Vec<u32> = members
+                            .iter()
+                            .filter(|m| m.instance_id_hex() == *want)
+                            .map(|m| m.leaf_index)
+                            .collect();
+                        if found.is_empty() {
+                            return Err(agentconnect_core::Error::UnknownMember);
+                        }
+                        leaves.extend(found);
+                    }
+                    g.remove_instances(c, &leaves)
+                })
+            }
+            "withdraw_votes" => self.core(group_id, |c, g| g.withdraw_votes(c)),
+            "present" => self.core(group_id, |c, g| g.present(c)),
+            _ => return None,
+        };
+        Some(built)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T, M> {
+    fn mailbox(&self) -> &str {
+        &self.mailbox
+    }
+
+    fn now(&self) -> i64 {
+        self.node.now_secs()
+    }
+
+    fn new_msg_id(&self) -> String {
+        self.msg_id_or_flag(self.node.new_msg_id())
+    }
+
+    // -- the store ---------------------------------------------------------
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, Stop> {
+        self.stored(|tx| store::groups::get(tx, group_id))
+    }
+
+    fn outbox_row(&self, seq: i64) -> Result<Option<OutboxRow>, Stop> {
+        self.stored(|tx| outbox::get(tx, seq))
+    }
+
+    fn store_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        self.stored(|tx| outbox::update(tx, seq, Some(payload), None))
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<String>, Stop> {
+        self.stored(|tx| store::kv::get(tx, key))
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), Stop> {
+        self.stored(|tx| store::kv::set(tx, key, value))
+    }
+
+    fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Stop> {
+        self.stored(|tx| inbox::state(tx, sender, msg_id))
+    }
+
+    fn approval(&self, request_id: &str) -> Result<Option<Approval>, Stop> {
+        self.stored(|tx| invites::approval(tx, request_id))
+    }
+
+    fn invite_expires_at(&self, invite_id: &str) -> Result<Option<i64>, Stop> {
+        self.stored(|tx| Ok(invites::invite(tx, invite_id)?.map(|i| i.expires_at)))
+    }
+
+    fn set_approval_status(&self, request_id: &str, status: &str) -> Result<(), Stop> {
+        self.stored(|tx| invites::set_approval_status(tx, request_id, status))
+    }
+
+    fn set_display_name(&self, group_id: &str, identity: &str, name: &str) -> Result<(), Stop> {
+        self.stored(|tx| membership::set_display_name(tx, group_id, identity, name))
+    }
+
+    /// The invite's consumption, queued as the Python queues it: a frame
+    /// row under `consume_id`, with the row's payload, in one transaction.
+    /// An id the random source couldn't give is never queued.
+    fn queue_consume(
+        &self,
+        invite_id: &str,
+        consume_id: &str,
+        seq: i64,
+        payload: &Json,
+    ) -> Result<(), Stop> {
+        if self.no_id.load(Ordering::SeqCst) {
+            tracing::warn!("commit_id_not_drawn");
+            return Err(Stop::Transient);
+        }
+        let frame = Json::Object(vec![
+            (
+                "frame".into(),
+                Json::Object(vec![
+                    ("t".into(), "invite.consume".into()),
+                    ("invite_id".into(), invite_id.into()),
+                    ("msg_id".into(), consume_id.into()),
+                ]),
+            ),
+            ("msg_id".into(), consume_id.into()),
+        ]);
+        let now = self.node.now_secs();
+        self.stored(|tx| {
+            outbox::enqueue(tx, "frame", None, &frame, now)?;
+            outbox::update(tx, seq, Some(payload), None)
+        })
+    }
+
+    fn wake_outbox(&self) {
+        self.node.wake_outbox();
+    }
+
+    // -- the core ----------------------------------------------------------
+
+    fn build(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        let kind = text(intent, "type").unwrap_or_default();
+        let port = if POLICY_INTENTS.contains(&kind) {
+            Some("policy commits: groups")
+        } else {
+            match kind {
+                "knock_add" => Some("a knock's Add: knocks"),
+                "succession" => Some("succession commits: succession"),
+                "add" => Some("a join's Add: joins"),
+                _ => None,
+            }
+        };
+        if let Some(port) = port {
+            return Err(NotBuilt::Retry(seam(port)));
+        }
+        let Some(answer) = self.build_core(group_id, intent) else {
+            // An intent no runtime writes (`bad_intent`).
+            tracing::info!("commit_not_built");
+            return Err(NotBuilt::Other);
+        };
+        answer.map(built).map_err(not_built)
+    }
+
+    fn discard_pending_commit(&self, group_id: &str) {
+        let _ = self.core(group_id, |c, g| g.discard_pending_commit(c));
+    }
+
+    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard {
+        let merged = self.core(group_id, |c, g| {
+            if g.own_commit_merged(c, commit).unwrap_or(false) {
+                return Ok(true);
+            }
+            // Its failure to discard is ignored, as the Python's.
+            let _ = g.discard_pending_commit(c);
+            Ok(false)
+        });
+        if matches!(merged, Ok(true)) {
+            Discard::Merged
+        } else {
+            Discard::Discarded
+        }
+    }
+
+    fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError> {
+        self.core(group_id, |c, g| g.own_commit_merged(c, commit))
+            .map_err(Call::core_error)
+    }
+
+    fn has_pending_commit(&self, group_id: &str) -> Result<bool, CoreError> {
+        self.core(group_id, |_, g| Ok(g.has_pending_commit()))
+            .map_err(Call::core_error)
+    }
+
+    fn journal_confirms(&self, key: &str) -> Result<bool, CoreError> {
+        let databases = self
+            .node
+            .databases()
+            .ok_or_else(|| Call::Stopped.core_error())?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = caught(|| client.journal_pending()).map_err(Call::core_error)?;
+        Ok(entries
+            .iter()
+            .any(|e| e.key == key && matches!(e.event, Some(Event::OwnCommitConfirmed(_)))))
+    }
+
+    fn confirm_pending_commit(
+        &self,
+        group_id: &str,
+        msg_id: &str,
+        key: &str,
+        env: &Json,
+    ) -> Result<Json, CoreError> {
+        let context = crate::journal::context(&value(env), false, None, None);
+        let journaled = self
+            .core(group_id, |c, g| {
+                g.confirm_pending_commit_journaled(c, msg_id, key, &context)
+            })
+            .map_err(Call::core_error)?;
+        let summary = super::event::event_value(
+            &Event::OwnCommitConfirmed(journaled.value),
+            journaled.replayed,
+        );
+        Ok(pyjson::sorted_value(&summary))
+    }
+
+    // -- the rest of the runtime ---------------------------------------------
+
+    fn request<'a>(
+        &'a self,
+        frame: Json,
+        msg_id: &'a str,
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
+        Box::pin(async move { self.node.outbox_request(&frame, msg_id).await })
+    }
+
+    fn refused(&self, seq: i64, code: &str) -> Refused {
+        self.node.outbox_refused(seq, code)
+    }
+
+    /// What a group's refusal does to it: groups.
+    fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async { Err(seam("a group's refusal: groups")) })
+    }
+
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move { self.node.outbox_emit(group_id, kind, None, &data) })
+    }
+
+    /// Marking a group out of sync: groups.
+    fn mark_out_of_sync<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async { Err(seam("marking a group out of sync: groups")) })
+    }
+
+    /// Until the group moved past `built_epoch` (gone, no longer active,
+    /// out of sync, or in a later epoch), checked after each frame handled,
+    /// or [`REBUILD_WAIT_SECS`] (`_await_epoch`).
+    fn await_epoch<'a>(
+        &'a self,
+        group_id: &'a str,
+        built_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move {
+            let until = self.node.clock.now() + Duration::from_secs_f64(REBUILD_WAIT_SECS);
+            loop {
+                let pulsed = self.node.pulsed();
+                tokio::pin!(pulsed);
+                pulsed.as_mut().enable();
+                let moved = self.group(group_id)?.is_none_or(|g| {
+                    g.status != "active"
+                        || g.out_of_sync
+                        || u64::try_from(g.epoch).unwrap_or(0) > built_epoch
+                });
+                if moved {
+                    return Ok(());
+                }
+                tokio::select! {
+                    // A frame handled is looked at before the deadline.
+                    biased;
+                    () = &mut pulsed => {}
+                    () = self.node.timer.sleep_until(until) => return Ok(()),
+                }
+            }
+        })
+    }
+
+    fn drained(&self) -> bool {
+        self.node.link_drained()
+    }
+
+    /// Until every frame the link queued before now has been handled, or
+    /// [`CONFIRM_WAIT_SECS`]: then the row runs again later, and the
+    /// commit's fan-out copy, reached in its place, confirms it meanwhile
+    /// (`_await_earlier_frames`). Nothing is held while waiting.
+    fn await_earlier_frames<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move {
+            let (mark, _) = self.node.frames_counted();
+            let until = self.node.clock.now() + Duration::from_secs_f64(CONFIRM_WAIT_SECS);
+            loop {
+                let pulsed = self.node.pulsed();
+                tokio::pin!(pulsed);
+                pulsed.as_mut().enable();
+                if self.node.frames_counted().1 >= mark {
+                    return Ok(());
+                }
+                tokio::select! {
+                    // A frame handled is looked at before the deadline.
+                    biased;
+                    () = &mut pulsed => {}
+                    () = self.node.timer.sleep_until(until) => {
+                        let group = crate::log::hid_str(Some(group_id));
+                        tracing::warn!(group = %group, "own_commit_waits_for_frames");
+                        return Err(Stop::Transient);
+                    }
+                }
+            }
+        })
+    }
+
+    fn settle_recorded<'a>(&'a self, env: &'a Json) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move {
+            crate::settle::settle_recorded(self.node, &value(env)).await;
+            Ok(())
+        })
+    }
+
+    fn finish<'a>(&'a self, env: &'a Json, summary: Json) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move {
+            crate::receive::finish(self.node, &value(env), &value(&summary), false, "confirm")
+                .await
+                .map_err(stop_of)
+        })
+    }
+
+    /// An approved knock's Add: knocks.
+    fn knock_add_failed(&self, _: &str, _: &str) -> Result<(), Stop> {
+        Err(seam("a knock's Add: knocks"))
+    }
+
+    /// An approved knock's Add: knocks.
+    fn knock_after_add<'a>(
+        &'a self,
+        _: i64,
+        _: &'a GroupRow,
+        _: &'a Json,
+        _: &'a Json,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async { Err(seam("a knock's Add: knocks")) })
+    }
+
+    /// A join's Add: joins.
+    fn join_withdrawn(&self, _: &str, _: &Approval) -> Result<bool, Stop> {
+        Err(seam("a join's Add: joins"))
+    }
+
+    /// A join's Add: joins.
+    fn undo_join(&self, _: i64, _: &GroupRow, _: &Json, _: &Approval) -> Result<(), Stop> {
+        Err(seam("a join's Add: joins"))
+    }
+
+    /// A join's Add: joins.
+    fn welcome_failed(&self, _: i64, _: &GroupRow, _: &Json, _: &Approval) -> Result<(), Stop> {
+        Err(seam("a join's Add: joins"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::outbox::tests::{Memory, connected, next, query, say};
+    use super::*;
+    use crate::inbound::Kind;
+    use crate::platform::Peer;
+    use crate::platform::{SqlValue, Storage as _};
+
+    /// Queue a commit row for `intent`; its seq.
+    fn queue_commit(node: &Memory, group: &str, intent: &str) -> i64 {
+        let payload = pyjson::loads(format!(r#"{{"intent": {intent}}}"#).as_bytes(), 16).unwrap();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| outbox::enqueue(tx, "commit", Some(group), &payload, 0))
+            .unwrap()
+    }
+
+    fn state(node: &Memory, seq: i64) -> SqlValue {
+        query(node, &format!("SELECT state FROM outbox WHERE seq = {seq}"))
+            .remove(0)
+            .remove(0)
+    }
+
+    fn epoch(node: &Memory, group: &str) -> u64 {
+        Committer::new(node)
+            .core(group, |_, g| Ok(g.epoch()))
+            .ok()
+            .unwrap()
+    }
+
+    fn row_and_group(node: &Memory, seq: i64, group: &str) -> (OutboxRow, GroupRow) {
+        let databases = node.databases().unwrap();
+        databases
+            .store()
+            .transaction(|tx| {
+                Ok((
+                    outbox::get(tx, seq)?.unwrap(),
+                    store::groups::get(tx, group)?.unwrap(),
+                ))
+            })
+            .unwrap()
+    }
+
+    /// Run row `seq` once, the relay answering each send with `answer`
+    /// (given the frame); the frames sent.
+    async fn run_once(
+        node: &Memory,
+        peer: &mut Peer,
+        seq: i64,
+        group: &str,
+        answer: impl Fn(&Value) -> Value,
+    ) -> (Result<Ran, Stop>, Vec<Value>) {
+        let (row, g) = row_and_group(node, seq, group);
+        let committer = Committer::new(node);
+        let run = committer.run(&row, &g);
+        tokio::pin!(run);
+        let mut sent = Vec::new();
+        loop {
+            tokio::select! {
+                ran = &mut run => {
+                    let after = std::iter::from_fn(|| peer.from_runtime.try_recv().ok());
+                    sent.extend(after.map(|f| serde_json::from_str::<Value>(&f).unwrap()));
+                    return (ran, sent);
+                }
+                frame = next(peer) => {
+                    say(peer, &answer(&frame));
+                    sent.push(frame);
+                }
+            }
+        }
+    }
+
+    fn accepted(frame: &Value) -> Value {
+        json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]})
+    }
+
+    fn refused(code: &'static str) -> impl Fn(&Value) -> Value {
+        move |frame| {
+            json!({
+                "t": "error", "msg_id": frame["env"]["msg_id"], "code": code, "detail": "",
+            })
+        }
+    }
+
+    /// An Update's row: built, stored with its envelope before it is sent,
+    /// sent, and once the relay took it merged under its own confirmation
+    /// in the core's journal. What a merged commit sets off on the node
+    /// still waits for the ports that follow a commit (freshness, the SAS
+    /// runs, the floor), so the row waits, queued: run again, it isn't sent
+    /// twice, and the journal gives the same confirmation back.
+    #[tokio::test]
+    async fn an_update_is_built_stored_sent_and_merged_and_waits_for_what_follows() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(
+            ran,
+            Err(Stop::Transient),
+            "the hooks after a commit are seams"
+        );
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let frame = &sent[0];
+        let env = &frame["env"];
+        assert_eq!(frame["t"], "send");
+        assert_eq!(
+            (
+                &env["kind"],
+                &env["group_id"],
+                &env["sender"],
+                &env["epoch"]
+            ),
+            (
+                &json!("commit"),
+                &json!(group),
+                &json!(node.mailbox()),
+                &json!(before)
+            )
+        );
+        // Stored before it was sent: a restart resends these bytes.
+        let stored = query(
+            &node,
+            &format!("SELECT json_extract(payload, '$.env.ct') FROM outbox WHERE seq = {seq}"),
+        );
+        assert_eq!(
+            stored[0][0],
+            SqlValue::Text(env["ct"].as_str().unwrap().into())
+        );
+        assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
+        assert_eq!(epoch(&node, &group), before + 1, "merged in the core");
+        let key = crate::envelope::journal_key(&node.mailbox(), env["msg_id"].as_str().unwrap());
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(true));
+        // Merged: a refusal now would discard nothing.
+        let ct =
+            agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
+        assert_eq!(
+            Committer::new(&node).discard_pending_unless_merged(&group, &ct),
+            Discard::Merged
+        );
+        let (again, resent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(again, Err(Stop::Transient));
+        assert!(resent.is_empty(), "never sent twice: {resent:?}");
+        assert_eq!(epoch(&node, &group), before + 1);
+    }
+
+    /// The relay's "not now" keeps the same commit, resent under the same
+    /// id; the row's eighth such answer (`MAX_COMMIT_ATTEMPTS`) ends it as
+    /// the Python's does: the pending commit discarded and the row failed,
+    /// never retried for ever.
+    #[tokio::test]
+    async fn not_now_resends_the_same_commit_until_the_tries_run_out() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let mut sent = Vec::new();
+        for attempt in 1..=crate::outbox::MAX_COMMIT_ATTEMPTS {
+            let (ran, frames) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+            sent.extend(frames);
+            if attempt < crate::outbox::MAX_COMMIT_ATTEMPTS {
+                assert_eq!(ran, Err(Stop::Transient), "try {attempt}");
+            } else {
+                assert_eq!(ran, Ok(Ran::Failed("attempts_exhausted".into())));
+            }
+        }
+        assert_eq!(sent.len(), 8);
+        assert!(
+            sent.iter().all(|f| f["env"] == sent[0]["env"]),
+            "the same bytes, the same id"
+        );
+        assert_eq!(epoch(&node, &group), before);
+        assert_eq!(
+            Committer::new(&node).has_pending_commit(&group),
+            Ok(false),
+            "discarded"
+        );
+    }
+
+    /// An epoch conflict, answered to the first send; the second is taken.
+    fn conflict_then_accepted(
+        sends: &std::sync::atomic::AtomicUsize,
+    ) -> impl Fn(&Value) -> Value + '_ {
+        move |frame| {
+            if sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return json!({
+                    "t": "error", "msg_id": frame["env"]["msg_id"],
+                    "code": "epoch_conflict", "detail": "",
+                });
+            }
+            accepted(frame)
+        }
+    }
+
+    /// Until the run waits for the winning commit: its commit discarded,
+    /// and a deadline more than `base` waiting.
+    async fn waiting_for_the_winner(node: &Memory, group: &str, base: usize) {
+        loop {
+            tokio::task::yield_now().await;
+            let discarded = Committer::new(node).has_pending_commit(group) == Ok(false);
+            if discarded && node.timer.waiting() > base {
+                return;
+            }
+        }
+    }
+
+    /// An epoch conflict discards the commit and waits for the commit that
+    /// won the epoch: once a frame handled moved the group on, it is built
+    /// again under a new id and sent.
+    #[tokio::test]
+    async fn an_epoch_conflict_waits_for_the_winner_and_builds_again() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let base = node.timer.waiting();
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let winner = async {
+            waiting_for_the_winner(&node, &group, base).await;
+            super::super::outbox::tests::write(&node, "UPDATE groups SET epoch = epoch + 1");
+            node.frame_done();
+        };
+        let ((ran, sent), ()) = tokio::join!(
+            run_once(
+                &node,
+                &mut peer,
+                seq,
+                &group,
+                conflict_then_accepted(&sends)
+            ),
+            winner
+        );
+        assert_eq!(ran, Err(Stop::Transient), "merged, then the hooks' seams");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_ne!(
+            sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"],
+            "built again"
+        );
+    }
+
+    /// With no winning commit coming, the wait ends after
+    /// `REBUILD_WAIT_SECS` and the commit is built again anyway.
+    #[tokio::test]
+    async fn an_epoch_conflict_with_no_winner_builds_again_after_the_wait() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let base = node.timer.waiting();
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let wait = async {
+            waiting_for_the_winner(&node, &group, base).await;
+            node.timer
+                .advance(Duration::from_secs_f64(REBUILD_WAIT_SECS - 1.0));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                sends.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "still waiting"
+            );
+            node.timer.advance(Duration::from_secs(1));
+        };
+        let ((ran, sent), ()) = tokio::join!(
+            run_once(
+                &node,
+                &mut peer,
+                seq,
+                &group,
+                conflict_then_accepted(&sends)
+            ),
+            wait
+        );
+        assert_eq!(ran, Err(Stop::Transient));
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_ne!(sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"]);
+    }
+
+    /// Why the core didn't build a commit, as the Python's `_build_commit`
+    /// takes it, class by class: none of the core's refusals is retried,
+    /// only a panic (`CoreError`) or a node that stopped is.
+    #[test]
+    fn a_commit_not_built_is_retried_only_when_the_python_retries_it() {
+        use agentconnect_core::Error;
+        for (call, want) in [
+            (Call::Core(Error::NothingToCommit), NotBuilt::Benign),
+            (Call::Core(Error::Unauthorized("x")), NotBuilt::Refused),
+            (Call::Core(Error::NotPermitted("x")), NotBuilt::Refused),
+            (Call::Core(Error::UnknownMember), NotBuilt::Other),
+            // The core's own storage failure is a refusal like any other
+            // (`AgentConnectError`), as the Python takes it.
+            (Call::Core(Error::Storage("disk".into())), NotBuilt::Other),
+            (Call::BadId, NotBuilt::Other),
+            (Call::NoGroup, NotBuilt::Other),
+            (Call::Panicked, NotBuilt::Retry(Stop::Transient)),
+            (Call::Stopped, NotBuilt::Retry(Stop::Transient)),
+        ] {
+            assert_eq!(not_built(call), want);
+        }
+    }
+
+    /// The core's failures, as a commit's checks read them (`_core_error`).
+    #[test]
+    fn a_core_failure_may_pass_only_as_the_pythons_does() {
+        use agentconnect_core::Error;
+        for (call, want) in [
+            (Call::Stopped, CoreError::Transient),
+            (Call::Panicked, CoreError::Transient),
+            (
+                Call::Core(Error::Storage("disk".into())),
+                CoreError::Transient,
+            ),
+            (
+                Call::Core(Error::NothingToCommit),
+                CoreError::Other("nothing_to_commit".into()),
+            ),
+            (Call::BadId, CoreError::Other("malformed".into())),
+            (Call::NoGroup, CoreError::Other("unknown_group".into())),
+        ] {
+            assert_eq!(call.core_error(), want);
+        }
+    }
+
+    /// A commit the core won't build ends its row as the Python's does, by
+    /// its class, and nothing is sent: nothing left to commit is benign; a
+    /// removal of an instance the group doesn't have, an intent no runtime
+    /// writes, or a group the core doesn't hold wasn't built.
+    #[tokio::test]
+    async fn a_commit_not_built_ends_its_row_by_its_class() {
+        let (_dir, node, group, mut peer) = connected().await;
+        for (intent, code) in [
+            (r#"{"type": "proposals"}"#, "benign"),
+            (
+                r#"{"type": "remove_instances", "instances": ["0000000000000000"]}"#,
+                "not_built",
+            ),
+            (r#"{"type": "no such intent"}"#, "not_built"),
+        ] {
+            let seq = queue_commit(&node, &group, intent);
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            assert_eq!(ran, Ok(Ran::Failed(code.into())), "{intent}");
+            assert!(sent.is_empty(), "{intent}: {sent:?}");
+        }
+        let c = Committer::new(&node);
+        assert_eq!(
+            c.build(
+                "AAAAAAAAAAAAAAAAAAAAAA",
+                &pyjson::loads(br#"{"type": "update"}"#, 4).unwrap()
+            ),
+            Err(NotBuilt::Other),
+            "a group the core doesn't hold"
+        );
+        assert_eq!(
+            c.build(
+                "not base64!",
+                &pyjson::loads(br#"{"type": "update"}"#, 4).unwrap()
+            ),
+            Err(NotBuilt::Other)
+        );
+    }
+
+    /// A commit another port builds waits for that port: nothing is built,
+    /// stored or sent, and the row stays queued.
+    #[tokio::test]
+    async fn a_commit_another_port_builds_waits_for_it() {
+        let (_dir, node, group, mut peer) = connected().await;
+        for intent in [
+            r#"{"type": "policy"}"#,
+            r#"{"type": "owner"}"#,
+            r#"{"type": "role"}"#,
+            r#"{"type": "drop_roles"}"#,
+            r#"{"type": "knock_add"}"#,
+            r#"{"type": "succession"}"#,
+            r#"{"type": "add", "request_id": "r"}"#,
+        ] {
+            let seq = queue_commit(&node, &group, intent);
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            assert_eq!(ran, Err(Stop::Transient), "{intent}");
+            assert!(sent.is_empty(), "{intent}");
+            assert_eq!(
+                state(&node, seq),
+                SqlValue::Text("queued".into()),
+                "{intent}"
+            );
+            let stored = query(
+                &node,
+                &format!(
+                    "SELECT json_extract(payload, '$.env') IS NULL FROM outbox WHERE seq = {seq}"
+                ),
+            );
+            assert_eq!(
+                stored,
+                [vec![SqlValue::Integer(1)]],
+                "{intent}: nothing stored"
+            );
+        }
+    }
+
+    /// The relay delivers a frame the inbound worker hasn't handled.
+    async fn delivered(node: &Memory, peer: &Peer) {
+        let (before, _) = node.frames_counted();
+        say(peer, &json!({"t": "deliver", "env": {}}));
+        while node.frames_counted().0 == before {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// An own commit's confirmation waits until every frame queued before
+    /// it was handled, however it ended (`_await_earlier_frames`), and no
+    /// longer than `CONFIRM_WAIT_SECS`: then the row runs again later.
+    #[tokio::test]
+    async fn a_confirmation_waits_for_the_frames_before_it_and_no_longer() {
+        let (_dir, node, group, peer) = connected().await;
+        let c = Committer::new(&node);
+        let (mark, done) = node.frames_counted();
+        assert_eq!(mark, done);
+        assert_eq!(c.await_earlier_frames(&group).await, Ok(()), "none waiting");
+        delivered(&node, &peer).await;
+        let base = node.timer.waiting();
+        // `join!` polls the wait first: its deadline is set before this runs.
+        let handled = async {
+            assert!(node.timer.waiting() > base, "waiting");
+            node.frame_done();
+        };
+        let (waited, ()) = tokio::join!(c.await_earlier_frames(&group), handled);
+        assert_eq!(waited, Ok(()));
+        // Owed and never handled: still waiting a second before the
+        // deadline, given up at it.
+        delivered(&node, &peer).await;
+        let base = node.timer.waiting();
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let wait = async {
+            let waited = c.await_earlier_frames(&group).await;
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            waited
+        };
+        let never = async {
+            assert!(node.timer.waiting() > base, "waiting");
+            node.timer
+                .advance(Duration::from_secs_f64(CONFIRM_WAIT_SECS - 1.0));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !finished.load(std::sync::atomic::Ordering::SeqCst),
+                "still waiting"
+            );
+            node.timer.advance(Duration::from_secs(1));
+        };
+        let (waited, ()) = tokio::join!(wait, never);
+        assert_eq!(waited, Err(Stop::Transient), "a frame still owed");
+    }
+
+    /// The store's part, one transaction each: a join's approval, its
+    /// invite's expiry, the decision and the joiner's name, and the invite's
+    /// consumption queued with the row's payload in one transaction as the
+    /// Python queues it. An id the random source couldn't give is never
+    /// queued. What other ports own waits for them.
+    #[tokio::test]
+    async fn the_host_methods_answer_or_wait_for_their_ports() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                invites::add_invite(
+                    tx,
+                    &invites::NewInvite {
+                        invite_id: "inv",
+                        group_id: &group,
+                        expires_at: 99,
+                        max_uses: 1,
+                        status: "open",
+                        replica: false,
+                        instance: None,
+                        pinned_only: false,
+                        no_fallback: false,
+                        or_introduced: false,
+                    },
+                    0,
+                )?;
+                invites::add_approval(
+                    tx,
+                    &invites::NewApproval {
+                        request_id: "req",
+                        invite_id: "inv",
+                        group_id: &group,
+                        request: "r",
+                        identity: "ac:v0:joiner",
+                        display_name: "Joiner",
+                        mailbox_id: "mbox-joiner",
+                        received_at: 0,
+                        kp_ref: None,
+                        instance_id: None,
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let approval = c.approval("req").unwrap().unwrap();
+        assert_eq!(approval.invite_id, "inv");
+        assert_eq!(c.invite_expires_at("inv"), Ok(Some(99)));
+        assert_eq!(c.invite_expires_at("none"), Ok(None));
+        c.set_approval_status("req", "approved").unwrap();
+        assert_eq!(c.approval("req").unwrap().unwrap().status, "approved");
+        c.set_display_name(&group, "ac:v0:joiner", "Joiner")
+            .unwrap();
+        assert_eq!(c.inbox_state("mbox-x", "m"), Ok(None));
+        c.kv_set("k", "v").unwrap();
+        assert_eq!(c.kv_get("k"), Ok(Some("v".into())));
+        let seq = queue_commit(&node, &group, r#"{"type": "add", "request_id": "req"}"#);
+        let payload =
+            pyjson::loads(br#"{"intent": {"type": "add"}, "consume_queued": true}"#, 8).unwrap();
+        let id = c.msg_id_or_flag(Some("consume-1".into()));
+        c.queue_consume("inv", &id, seq, &payload).unwrap();
+        let frames = query(
+            &node,
+            "SELECT kind, group_id IS NULL, payload FROM outbox WHERE kind = 'frame'",
+        );
+        assert_eq!(
+            frames,
+            [vec![
+                SqlValue::Text("frame".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text(
+                    r#"{"frame": {"t": "invite.consume", "invite_id": "inv", "msg_id": "consume-1"}, "msg_id": "consume-1"}"#.into()
+                ),
+            ]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT json_extract(payload, '$.consume_queued') FROM outbox WHERE seq = {seq}"
+                )
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
+        // The random source failed: nothing is queued under an empty id.
+        let flagged = Committer::new(&node);
+        assert_eq!(flagged.msg_id_or_flag(None), "");
+        assert_eq!(
+            flagged.queue_consume("inv", "", seq, &payload),
+            Err(Stop::Transient)
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM outbox WHERE kind = 'frame'"),
+            [vec![SqlValue::Integer(1)]]
+        );
+        assert_eq!(c.new_msg_id().len(), 22, "16 bytes, base64url");
+        c.wake_outbox();
+    }
+
+    /// What other ports own waits for them; the core's reads answer for a
+    /// group with nothing pending, and one it doesn't hold.
+    #[tokio::test]
+    async fn what_other_ports_own_waits_for_them() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        assert!(!c.drained(), "the relay's drain not handled");
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let approval = invites::Approval {
+            request_id: "req".into(),
+            invite_id: "inv".into(),
+            group_id: group.clone(),
+            request: String::new(),
+            identity: "ac:v0:joiner".into(),
+            display_name: "Joiner".into(),
+            mailbox_id: "mbox-joiner".into(),
+            received_at: 0,
+            status: "approving".into(),
+            instance_id: None,
+        };
+        let row_group = store_group(&node, &group);
+        let intent = Json::Null;
+        assert_eq!(c.knock_add_failed("req", "x"), Err(Stop::Transient));
+        assert_eq!(
+            c.knock_after_add(seq, &row_group, &intent, &intent).await,
+            Err(Stop::Transient)
+        );
+        assert_eq!(c.join_withdrawn(&group, &approval), Err(Stop::Transient));
+        assert_eq!(
+            c.undo_join(seq, &row_group, &intent, &approval),
+            Err(Stop::Transient)
+        );
+        assert_eq!(
+            c.welcome_failed(seq, &row_group, &intent, &approval),
+            Err(Stop::Transient)
+        );
+        assert_eq!(c.on_group_refused(&group, "x").await, Err(Stop::Transient));
+        assert_eq!(
+            c.mark_out_of_sync(&group, "r", "c").await,
+            Err(Stop::Transient)
+        );
+        // Nothing pending: nothing to discard, and nothing merged.
+        assert_eq!(
+            c.discard_pending_unless_merged(&group, b"x"),
+            Discard::Discarded
+        );
+        c.discard_pending_commit(&group);
+        assert_eq!(c.own_commit_merged(&group, b"x"), Ok(false));
+        assert_eq!(
+            c.has_pending_commit("AAAAAAAAAAAAAAAAAAAAAA"),
+            Err(CoreError::Other("unknown_group".into()))
+        );
+        c.emit(&group, "commit_test", Json::Object(Vec::new()))
+            .await
+            .unwrap();
+    }
+
+    fn store_group(node: &Memory, group: &str) -> GroupRow {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| store::groups::get(tx, group))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The cadence Update's commit runs in its own row through the commit
+    /// host, and its caller keeps that row by how it ended: here, nothing
+    /// left to commit, so `failed`. A run that reached a seam first runs
+    /// nothing.
+    #[tokio::test]
+    async fn the_cadence_updates_commit_runs_through_the_commit_host() {
+        use crate::send::AppHost as _;
+        let (_dir, node, group, _peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "proposals"}"#);
+        let (row, g) = row_and_group(&node, seq, &group);
+        let app = super::super::outbox::App::new(&node);
+        assert_eq!(app.run_commit(&row, &g).await, Ok("failed".into()));
+        assert!(!app.sas_defer(&group), "the SAS host's seam");
+        assert_eq!(app.run_commit(&row, &g).await, Err(Stop::Transient));
+    }
+
+    /// Each commit the core builds by itself is built, or refused by the
+    /// core's own kind, never retried; an intent's fields that aren't text
+    /// read as none.
+    #[tokio::test]
+    async fn every_commit_the_core_builds_is_built_or_refused_by_its_kind() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let own = format!("{:016x}", node.instance().instance_id());
+        for intent in [
+            r#"{"type": "update"}"#.to_owned(),
+            r#"{"type": "remove", "identity": "ac:v0:nobody"}"#.to_owned(),
+            format!(r#"{{"type": "remove_instances", "instances": ["{own}"]}}"#),
+            r#"{"type": "remove_instances", "instances": [7]}"#.to_owned(),
+            r#"{"type": "remove_instances"}"#.to_owned(),
+            r#"{"type": "withdraw_votes"}"#.to_owned(),
+            r#"{"type": "present"}"#.to_owned(),
+            r#"{"type": 5}"#.to_owned(),
+        ] {
+            let built = c.build(&group, &pyjson::loads(intent.as_bytes(), 8).unwrap());
+            assert!(
+                !matches!(built, Err(NotBuilt::Retry(_))),
+                "{intent}: {built:?}"
+            );
+            c.discard_pending_commit(&group);
+        }
+        assert_eq!(c.now(), node.now_secs());
+    }
+
+    /// A panic in the core is caught and may pass, as the Python's
+    /// `CoreError`; so does a node that stopped. A failure that fails is
+    /// the row's.
+    #[tokio::test]
+    async fn a_panic_in_the_core_or_a_stopped_node_may_pass() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let panicked = c.core(&group, |_, _| -> agentconnect_core::Result<()> {
+            panic!("in the core")
+        });
+        assert!(matches!(panicked, Err(Call::Panicked)));
+        let failed = crate::inbound::Failure {
+            kind: Kind::Fails,
+            group_id: None,
+            reason: "lock_order".into(),
+        };
+        assert_eq!(stop_of(failed), Stop::Error("lock_order".into()));
+        let env = pyjson::loads(
+            br#"{"sender": "mbox-x", "msg_id": "m", "group_id": "g"}"#,
+            4,
+        )
+        .unwrap();
+        assert_eq!(c.settle_recorded(&env).await, Ok(()));
+        node.stop().await;
+        let update = pyjson::loads(br#"{"type": "update"}"#, 4).unwrap();
+        assert_eq!(
+            c.build(&group, &update),
+            Err(NotBuilt::Retry(Stop::Transient))
+        );
+        assert_eq!(c.journal_confirms("k"), Err(CoreError::Transient));
+    }
+}

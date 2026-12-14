@@ -1498,7 +1498,18 @@ def send_commit_vectors() -> dict[str, Any]:
             case = _scripted_commit(case, i - 210)
         text = {"payload_text": json.dumps(case["payload"])}
         cases.append({"case": {**case, **text}, **_commit_run(json.loads(json.dumps(case)))})
-    return {"cases": cases}
+    from agentconnect.runtime import engine  # noqa: PLC0415 - only these vectors
+
+    limits = {
+        name: getattr(engine, name)
+        for name in (
+            "CONFIRM_WAIT_SECS",
+            "MAX_COMMIT_ATTEMPTS",
+            "NO_WINNER_LIMIT",
+            "REBUILD_WAIT_SECS",
+        )
+    }
+    return {"limits": limits, "cases": cases}
 
 
 # -- sending a frame -------------------------------------------------------------------

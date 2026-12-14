@@ -66,15 +66,42 @@ type Queued = (Value, OwnedSemaphorePermit);
 pub struct FrameSender {
     frames: mpsc::Sender<Queued>,
     bytes: Arc<Semaphore>,
+    queued: FramesIn,
 }
 
 /// The engine's end of the channel of frames.
 #[derive(Debug)]
 pub struct FrameReceiver {
     frames: mpsc::Receiver<Queued>,
+    queued: FramesIn,
+}
+
+/// How many frames the link has queued on a channel since it was made
+/// (`_frames_in`): an own commit's confirmation waits until the engine has
+/// handled as many.
+#[derive(Debug, Clone, Default)]
+pub struct FramesIn(Arc<std::sync::atomic::AtomicU64>);
+
+impl FramesIn {
+    /// The count now.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn add(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl FrameReceiver {
+    /// The count of frames queued on this channel, which goes on counting
+    /// wherever the receiver is.
+    #[must_use]
+    pub fn frames_in(&self) -> FramesIn {
+        self.queued.clone()
+    }
+
     /// The next frame, or `None` once the link is gone and the channel empty.
     /// Taking it frees its bytes for the link to read more.
     pub async fn recv(&mut self) -> Option<Value> {
@@ -100,11 +127,13 @@ impl FrameReceiver {
 #[must_use]
 pub fn frame_channel(frames: usize, bytes: usize) -> (FrameSender, FrameReceiver) {
     let (tx, rx) = mpsc::channel(frames);
+    let queued = FramesIn::default();
     let sender = FrameSender {
         frames: tx,
         bytes: Arc::new(Semaphore::new(bytes.max(MAX_FRAME))),
+        queued: queued.clone(),
     };
-    (sender, FrameReceiver { frames: rx })
+    (sender, FrameReceiver { frames: rx, queued })
 }
 
 impl FrameSender {
@@ -116,7 +145,11 @@ impl FrameSender {
             .acquire_many_owned(u32::try_from(MAX_FRAME).expect("a frame length fits a u32"))
             .await
             .ok()?;
-        Some(Room { place, bytes })
+        Some(Room {
+            place,
+            bytes,
+            queued: &self.queued,
+        })
     }
 }
 
@@ -124,6 +157,7 @@ impl FrameSender {
 struct Room<'a> {
     place: mpsc::Permit<'a, Queued>,
     bytes: OwnedSemaphorePermit,
+    queued: &'a FramesIn,
 }
 
 impl Room<'_> {
@@ -131,6 +165,9 @@ impl Room<'_> {
     /// that go back at once.
     fn send(mut self, frame: Value, len: usize) {
         drop(self.bytes.split(MAX_FRAME.saturating_sub(len)));
+        // Counted before it can be taken: whoever reads the count sees
+        // every frame already on the channel.
+        self.queued.add();
         self.place.send((frame, self.bytes));
     }
 }

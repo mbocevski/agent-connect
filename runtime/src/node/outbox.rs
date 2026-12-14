@@ -22,12 +22,12 @@
 //!
 //! Application messages go end to end: sealed in the group's current
 //! epoch under the client lock, stored with their envelope in one
-//! transaction, then sent. Frames go too ([`super::frames`]), but for a
-//! knock's (the knocker's port) and what a refused registration does to
-//! its group (groups). What still waits for its port: commits and the
-//! cadence Update (the
-//! node's commit host), leave proposals (groups), a floor grant (the
-//! floor), a ceremony message (the SAS host).
+//! transaction, then sent. So do commits, through the node's commit host
+//! (`commits`), as far as the ports that follow a merged commit allow.
+//! Frames go too ([`super::frames`]), but for a knock's (the knocker's
+//! port) and what a refused registration does to its group (groups). What
+//! still waits for its port: leave proposals (groups) and a floor grant
+//! (the floor).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
@@ -38,6 +38,7 @@ use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
 use super::Node;
+use super::commits::Committer;
 use crate::commit::Refusal;
 use crate::freshness;
 use crate::groups;
@@ -375,13 +376,13 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         })
     }
 
-    /// Commits: the node's commit host.
+    /// A commit's row, run by the node's commit host.
     fn run_commit<'a>(
         &'a self,
-        _: &'a OutboxRow,
-        _: &'a GroupRow,
+        row: &'a OutboxRow,
+        group: &'a GroupRow,
     ) -> BoxFuture<'a, Result<Ran, Stop>> {
-        ready(Err(seam("commits: the node's commit host")))
+        Box::pin(async move { Committer::new(self.node).run(row, group).await })
     }
 
     /// Leave proposals: groups.
@@ -694,14 +695,22 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
             .outbox_stored(|tx| store::groups::get(tx, group_id))
     }
 
-    /// The cadence Update's commit: the node's commit host.
+    /// The cadence Update's commit, run by the node's commit host in its
+    /// own row: `done` or `failed`.
     fn run_commit<'a>(
         &'a self,
-        _: &'a OutboxRow,
-        _: &'a GroupRow,
+        row: &'a OutboxRow,
+        group: &'a GroupRow,
     ) -> BoxFuture<'a, Result<String, Stop>> {
-        self.hit("the cadence Update: the node's commit host");
-        ready(Err(Stop::Transient))
+        Box::pin(async move {
+            if self.hit_any() {
+                return Err(Stop::Transient);
+            }
+            Ok(match Committer::new(self.node).run(row, group).await? {
+                Ran::Done => "done".to_owned(),
+                Ran::Failed(_) => "failed".to_owned(),
+            })
+        })
     }
 }
 
@@ -1406,7 +1415,6 @@ pub(super) mod tests {
         let cases: Vec<(&str, Change)> = vec![
             ("a floor grant", set("floor", "true")),
             ("a due cadence Update", Box::new(due)),
-            ("a commit", kind("commit")),
             ("a leave proposal", kind("proposal")),
             (
                 "a knock",
