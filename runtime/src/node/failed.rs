@@ -67,13 +67,32 @@ pub(super) fn count_violation<T: Transport + 'static, M: Timer + 'static>(
     identity: &str,
     reason: &str,
 ) -> Option<Json> {
+    counted(
+        t.node.violations(),
+        t.now_secs(),
+        settings,
+        group_id,
+        identity,
+        reason,
+    )
+}
+
+/// [`count_violation`] on the node's counters at `now`: one copy for every
+/// node, whatever its transport and timer.
+fn counted(
+    violations: &std::sync::Arc<std::sync::Mutex<crate::violations::Violations>>,
+    now: i64,
+    settings: &Settings,
+    group_id: &str,
+    identity: &str,
+    reason: &str,
+) -> Option<Json> {
     let threshold = knob(settings, "violation_threshold", 10);
     let window = knob(settings, "violation_window_secs", 600);
-    let violations = t.node.violations();
     let (alert, taken) = violations
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .counted(group_id, identity, reason, t.now_secs(), threshold, window);
+        .counted(group_id, identity, reason, now, threshold, window);
     if let Some(taken) = taken {
         let violations = std::sync::Arc::clone(violations);
         crate::after_commit::on_rollback(Box::new(move || {
@@ -92,6 +111,17 @@ pub(super) fn count_violation<T: Transport + 'static, M: Timer + 'static>(
             ("last_reason".into(), Json::String(a.last_reason)),
         ])
     })
+}
+
+/// The log line of a message that fails alone: the group by its tag, the
+/// kind and the error's type, nothing of the message or its sender.
+fn log_failed(group_id: Option<&str>, kind: &str, reason: &str) {
+    tracing::warn!(
+        group = %crate::log::hid_str(group_id),
+        kind,
+        error = reason,
+        "message_failed"
+    );
 }
 
 /// `data` with the sender a failure only claims, when the core never
@@ -179,12 +209,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let who = failed::sender(&labels.identity, checked);
         // The failure's kind only: its text may quote what it handled.
         let reason = failure.reason.as_str();
-        tracing::warn!(
-            group = %crate::log::hid_str(group_id.as_deref()),
-            kind = %labels.kind,
-            error = reason,
-            "message_failed"
-        );
+        log_failed(group_id.as_deref(), &labels.kind, reason);
         let scope = group_id.clone().unwrap_or_default();
         let active = group.as_ref().is_some_and(|g| g.status == "active");
         let behind = active
