@@ -42,8 +42,6 @@ const FLOOR: &str = "floor";
 const HOLDS: &str = "holds";
 /// A succession after a commit (`Succession.after_commit`).
 const SUCCESSION: &str = "succession";
-/// A newcomer's agent card, a queued control message (`_send_card`).
-const CARD: &str = "agent card";
 /// Closing an invite: its secret, its join requests and its revocation at
 /// the relay.
 const INVITES: &str = "invites";
@@ -499,8 +497,17 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         self.connections(|h, tx| connections::instances_gone(h, tx, group_id, &leaves))
     }
 
-    fn send_card<'r>(&'r self, _: &'r str, _: Vec<String>) -> Followup<'r> {
-        ready(Err(self.hit(CARD)))
+    /// A newcomer gets this instance's Agent Card (`_send_card`), queued
+    /// in the commit's own transaction, so it commits with the commit. A
+    /// failure that would fail alone still does.
+    fn send_card<'r>(&'r self, group_id: &'r str, to: Vec<String>) -> Followup<'r> {
+        ready(self.t.send_card(group_id, &to).map_err(|f| {
+            if f.kind == crate::inbound::Kind::Fails {
+                GroupError::Corrupt(f.reason)
+            } else {
+                GroupError::Failed(f.reason)
+            }
+        }))
     }
 
     fn succession_after_commit<'r>(&'r self, _: &'r str, _: &'r Json) -> Followup<'r> {
@@ -898,7 +905,6 @@ mod tests {
                 run(h.succession_after_commit(&group, &Json::Null))
             });
             check(HOLDS, &|h| run(h.drop_group_holds(&group)));
-            check(CARD, &|h| run(h.send_card(&group, Vec::new())));
             check(INVITES, &|h| h.forget_secret("s").is_err());
             check(INVITES, &|h| h.forget_invite_requests("i").is_err());
             check(INVITES, &|h| {

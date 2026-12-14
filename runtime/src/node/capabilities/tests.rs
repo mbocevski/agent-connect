@@ -237,3 +237,115 @@ async fn a_card_held_while_a_connection_ends_goes_once_it_is_over() {
     assert_eq!(rows[0].0, group);
     assert_eq!(rows[0].1["inner"]["kind"], "a2a.agent_card");
 }
+
+/// A newcomer's Agent Card from the groups' after-commit
+/// (`GroupsHost::send_card`): queued in the commit's own transaction, in
+/// that group, to the newcomer alone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_newcomer_gets_the_card_in_the_commits_own_transaction() {
+    use crate::groups::FollowupHost as _;
+
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    let before = queued(&node).len();
+    node.transact(None, |t| {
+        let host = crate::node::groups::GroupsHost::new(t);
+        let sent = crate::node::apply::run_to_end(
+            host.send_card(&group, vec!["ac:v0:newcomer".to_owned()]),
+        )
+        .unwrap();
+        assert!(sent.is_ok(), "queued");
+        Ok(())
+    })
+    .unwrap();
+    let rows = queued(&node)[before..].to_vec();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, group);
+    assert_eq!(rows[0].1["inner"]["kind"], "a2a.agent_card");
+    assert_eq!(
+        rows[0].1["inner"]["to"],
+        serde_json::json!(["ac:v0:newcomer"])
+    );
+}
+
+/// The groups' after-commit never fails a membership commit over our card
+/// (`_queue_card`): with no card, a card the A2A form refuses, a card the
+/// queue refuses (past a cap), and a card held while a rule's connection
+/// ends, the send answers Ok and nothing is queued; only the hold writes,
+/// its mark.
+#[tokio::test(flavor = "current_thread")]
+async fn card_trouble_never_fails_the_commit() {
+    use crate::groups::FollowupHost as _;
+
+    let cases = [
+        (None, false),
+        (Some(Json::from(&serde_json::json!({"name": 5}))), false),
+        (Some(card(&"x".repeat(81))), false),
+        (Some(card("Planner")), true),
+    ];
+    for (own, ending) in cases {
+        let a2a = Fake {
+            name: "a2a",
+            capabilities: capabilities(&["text"], own),
+        };
+        let (_dir, node, group) = started(vec![a2a], true);
+        if ending {
+            node.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                     request_id, rule_hash, approved_at, ending) VALUES (?, 'ac:v0:x', 'r', \
+                     'owner_domain', 'knock', 'kn-0', 'h', 0, 'revoked')",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        }
+        let before = queued(&node).len();
+        node.transact(None, |t| {
+            let host = crate::node::groups::GroupsHost::new(t);
+            let sent = crate::node::apply::run_to_end(
+                host.send_card(&group, vec!["ac:v0:newcomer".to_owned()]),
+            )
+            .unwrap();
+            assert!(sent.is_ok(), "never fails the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(queued(&node).len(), before, "nothing queued");
+        let held = node
+            .tx(|tx| crate::store::kv::get(tx, &crate::capabilities::held_key(&group)))
+            .unwrap();
+        assert_eq!(held.is_some(), ending, "only the hold writes its mark");
+    }
+}
+
+/// The card and its hold mark ride the commit's transaction: one that
+/// fails after them keeps neither.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_commit_keeps_neither_the_card_nor_its_hold() {
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    let before = queued(&node).len();
+    let failed: Result<(), crate::inbound::Failure> = node.transact(None, |t| {
+        t.send_card(&group, &["*".to_owned()])?;
+        t.stored(|tx| crate::store::kv::set(tx, &crate::capabilities::held_key(&group), "1"))?;
+        Err(crate::inbound::Failure {
+            kind: crate::inbound::Kind::Transient,
+            group_id: None,
+            reason: "rolled back".into(),
+        })
+    });
+    assert!(failed.is_err());
+    assert_eq!(queued(&node).len(), before, "no card");
+    let held = node
+        .tx(|tx| crate::store::kv::get(tx, &crate::capabilities::held_key(&group)))
+        .unwrap();
+    assert_eq!(held, None, "no hold");
+}

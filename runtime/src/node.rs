@@ -62,7 +62,7 @@ pub mod api;
 mod apply;
 #[allow(
     dead_code,
-    reason = "the groups' newcomer and the knocker's join call the senders, next"
+    reason = "the knocker's join and a rule connection's end call the other senders, next"
 )]
 mod capabilities;
 mod decide;
