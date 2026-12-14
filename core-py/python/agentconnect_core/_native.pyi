@@ -1,6 +1,6 @@
 import builtins
 import os
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import Any, final, override
 
 PROTOCOL_VERSION: int
@@ -140,6 +140,21 @@ class Node:
     def is_open(self) -> bool: ...
     def start(self, rules_active: bool, serves_restricted: bool) -> None: ...
     def stop(self) -> Awaitable[None]: ...
+    def call(
+        self,
+        handler: str,
+        *,
+        token: str | None,
+        human: bool,
+        restricted: bool,
+        restricted_socket: bool,
+        human_allowed: bool,
+        restricted_allowed: bool,
+        params: dict[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, bytes]: ...
+    @staticmethod
+    def routes() -> dict[str, tuple[bool, bool]]: ...
 
 @final
 class SasNonce:
@@ -642,6 +657,7 @@ def _arm_drop_gate_for_testing() -> None: ...
 def _drop_gate_for_testing() -> str: ...
 def _open_drop_gate_for_testing() -> None: ...
 def _set_isolation_for_testing(node: Node) -> None: ...
+def _in_the_runtime_for_testing(f: Callable[[], object]) -> object: ...
 def join_request_mac(
     invite_id: bytes, secret: bytes, key_package: bytes, mailbox_id: str, display_name: str
 ) -> bytes: ...

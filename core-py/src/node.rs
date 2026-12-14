@@ -20,12 +20,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use agentconnect_core::clock::SystemClock;
 use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::Holder;
+use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::IdentityError;
-use agentconnect_runtime::node::api::Isolation;
+use agentconnect_runtime::limits::MAX_DEPTH;
+use agentconnect_runtime::node::api::{Access, Isolation, Peer};
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, StorageError, TokioSpawn, TokioTimer, url_origin,
 };
+use agentconnect_runtime::pyjson::{Json, dumps, loads};
+use agentconnect_runtime::tokens::Presented;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -33,6 +37,8 @@ use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::{DataDirLockedError, SchemaTooNewError};
+
+mod routes;
 
 type Native = RustNode<NativeTransport, TokioTimer>;
 
@@ -161,10 +167,6 @@ fn volatile(keys: &Bound<'_, PyDict>) -> PyResult<MemoryKeyStore> {
 #[pyclass(module = "agentconnect_core._native")]
 pub struct Node {
     node: Mutex<Option<Arc<Native>>>,
-    #[expect(
-        dead_code,
-        reason = "the listing manager's start reads it, once the listing host is on main"
-    )]
     config: Config,
     started: Mutex<bool>,
 }
@@ -270,6 +272,8 @@ impl Node {
         let spawn = TokioSpawn::new(rt().handle().clone());
         let _entered = rt().enter();
         node.start(&spawn);
+        node.start_listings(&self.config, &spawn)
+            .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
         Ok(())
     }
 
@@ -286,6 +290,73 @@ impl Node {
         })
     }
 
+    /// Serve one local-API request on the node: `handler` is the Python
+    /// server's `RouteSpec` handler, `human` and `restricted` its access,
+    /// the three peer flags what the separate-OS-user gate found of the
+    /// connection, `params` the path and query parameters, and `body` the
+    /// request's body (`None` for none). The token is admitted here, so the
+    /// human's proof never leaves the call. Answers `(status, json)`: the
+    /// route's answer, or `{code, message}` as the Python server writes a
+    /// refusal. A handler that isn't on the node answers `501 not_ported`.
+    ///
+    /// Raises `RuntimeError` when called from inside the binding's own
+    /// runtime, where waiting on it would deadlock.
+    #[pyo3(signature = (
+        handler, *, token, human, restricted, restricted_socket, human_allowed,
+        restricted_allowed, params, body=None,
+    ))]
+    #[expect(clippy::too_many_arguments, reason = "one per field of the request")]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the access and the peer's flags"
+    )]
+    fn call<'py>(
+        &self,
+        py: Python<'py>,
+        handler: &str,
+        token: Option<String>,
+        human: bool,
+        restricted: bool,
+        restricted_socket: bool,
+        human_allowed: bool,
+        restricted_allowed: bool,
+        params: routes::Params,
+        body: Option<&[u8]>,
+    ) -> PyResult<(u16, Bound<'py, PyBytes>)> {
+        let token = token.map(Presented::new);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(PyRuntimeError::new_err(
+                "Node.call runs on a Python thread, not inside the binding's runtime",
+            ));
+        }
+        let node = self.running()?;
+        let request = Request {
+            handler,
+            token: token.as_ref(),
+            access: Access { human, restricted },
+            peer: Peer {
+                restricted_socket,
+                human_allowed,
+                restricted_allowed,
+            },
+            params: &params,
+            body,
+        };
+        let (status, data) = py.detach(|| answer(&node, &request));
+        Ok((status, PyBytes::new(py, data.as_bytes())))
+    }
+
+    /// The routes on the node: each `RouteSpec` handler with a row, and
+    /// who its row lets in, `(human, restricted)`. The Python server's
+    /// table is checked against it.
+    #[staticmethod]
+    fn routes() -> BTreeMap<&'static str, (bool, bool)> {
+        routes::HANDLERS
+            .iter()
+            .filter_map(|h| routes::row(h).map(|r| (*h, (r.access.human, r.access.restricted))))
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
         let state = if lock(&self.node).is_none() {
             "stopped"
@@ -296,6 +367,73 @@ impl Node {
         };
         format!("Node({state})")
     }
+}
+
+/// One request for [`Node::call`], with nothing of its values in `Debug`.
+struct Request<'r> {
+    handler: &'r str,
+    token: Option<&'r Presented>,
+    access: Access,
+    peer: Peer,
+    params: &'r routes::Params,
+    body: Option<&'r [u8]>,
+}
+
+/// The Python server's limit on a request's body (`MAX_BODY`).
+const MAX_BODY: usize = 1 << 20;
+
+/// `(status, json)` for `request`: its route's answer, or the refusal.
+fn answer(node: &Native, request: &Request<'_>) -> (u16, String) {
+    let answered = serve(node, request);
+    match answered {
+        Ok(json) => (200, dumps(&json)),
+        Err(e) => {
+            let payload = Json::Object(vec![
+                ("code".into(), Json::String(e.code)),
+                ("message".into(), Json::String(e.message)),
+            ]);
+            (e.status, dumps(&payload))
+        }
+    }
+}
+
+fn serve(node: &Native, request: &Request<'_>) -> Result<Json, ApiError> {
+    let Some(row) = routes::row(request.handler) else {
+        return Err(ApiError::new(
+            501,
+            "not_ported",
+            "this route isn't on the node yet",
+        ));
+    };
+    // The Python server's table is checked, never trusted alone: a route it
+    // would let more callers into than its row does is a bug there.
+    let given = request.access;
+    if (row.access.human && !given.human) || (given.restricted && !row.access.restricted) {
+        eprintln!(
+            "agentconnect: api_access_weaker_than_the_node handler={}",
+            request.handler
+        );
+        return Err(ApiError::new(500, "internal", "internal error"));
+    }
+    if request.body.is_some_and(|b| b.len() > MAX_BODY) {
+        return Err(ApiError::new(413, "too_large", "body too large"));
+    }
+    let caller = node.admit(request.token, row.access, request.peer)?;
+    let body = match request.body {
+        None | Some([]) => Json::Object(Vec::new()),
+        Some(text) => match loads(text, MAX_DEPTH) {
+            Ok(json @ Json::Object(_)) => json,
+            Ok(_) => {
+                return Err(ApiError::new(
+                    400,
+                    "bad_request",
+                    "body must be a JSON object",
+                ));
+            }
+            Err(_) => return Err(ApiError::new(400, "bad_request", "body is not JSON")),
+        },
+    };
+    (row.serve)(node, &caller, request.params, &body)
 }
 
 impl Node {
@@ -342,6 +480,15 @@ pub(crate) fn _set_isolation_for_testing(node: &Node) -> PyResult<()> {
     node.running()?
         .set_isolation(Isolation::default())
         .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))
+}
+
+/// **Tests only**: call `f` on a thread inside the binding's runtime, where
+/// [`Node::call`] refuses to wait. Only with the `test-hooks` feature,
+/// which the release wheel leaves off.
+#[cfg(feature = "test-hooks")]
+#[pyfunction]
+pub(crate) fn _in_the_runtime_for_testing(py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    py.detach(|| rt().block_on(async move { Python::attach(|py| f.call0(py)) }))
 }
 
 /// **Tests only**: a gate a node's drop waits at, where it has let the GIL

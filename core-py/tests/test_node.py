@@ -321,6 +321,25 @@ def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
     assert native._drop_gate_for_testing() == "opened"
 
 
+async def test_a_start_whose_listings_fail_is_never_run_again(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A start whose listings fail (their doors can't be read) has spawned
+    the node's workers already; a second start is refused rather than
+    spawning them again, and the node still stops."""
+    data, key = tmp_path / "data", rng.randbytes(32)
+    node = _open(data, {"db_key": key})
+    db = ac.Database(str(data / "daemon.sqlite3"), key)
+    db.execute_script("DROP TABLE doors;")
+    db.close()
+    with pytest.raises(RuntimeError, match="listings didn't start"):
+        node.start(rules_active=False, serves_restricted=False)
+    with pytest.raises(RuntimeError, match="starts once"):
+        node.start(rules_active=False, serves_restricted=False)
+    await node.stop()
+    assert not node.is_open
+
+
 async def test_a_start_that_fails_part_way_is_never_run_again(tmp_path: Path) -> None:
     """A start that fails after it began (here its setting of the isolation,
     which was set already) is never run a second time, so nothing it may

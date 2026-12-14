@@ -6,9 +6,10 @@ The core's ``test-hooks`` cargo feature adds bindings that only tests may use
 ``Client._commit_unchecked_for_testing``, ``DirectoryKey._issue_token_for_testing``,
 the module function ``_authorize_for_testing``, the node's drop gate,
 ``_arm_drop_gate_for_testing``, ``_drop_gate_for_testing`` and
-``_open_drop_gate_for_testing``, and ``_set_isolation_for_testing``).
-Release and reproducible builds leave the feature off; this checks the built
-extension, which names every binding it exports.
+``_open_drop_gate_for_testing``, ``_set_isolation_for_testing`` and
+``_in_the_runtime_for_testing``). Release and reproducible builds leave the
+feature off; this checks the built extension, which names every binding it
+exports.
 
 usage: scripts/check_wheel_hooks.py WHEEL [WHEEL ...]
 """
@@ -29,6 +30,7 @@ TEST_HOOKS = (
     b"_drop_gate_for_testing",
     b"_open_drop_gate_for_testing",
     b"_set_isolation_for_testing",
+    b"_in_the_runtime_for_testing",
 )
 
 

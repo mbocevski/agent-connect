@@ -74,6 +74,11 @@ def test_the_node_drop_gate_fails_a_wheel(tmp_path: Path, hook: str) -> None:
 def test_the_isolation_hook_fails_a_wheel(tmp_path: Path) -> None:
     hooked = _wheel(tmp_path, "isolation.whl", b"\x7fELF _set_isolation_for_testing")
     assert check.hooks_in(hooked) == ["_set_isolation_for_testing"]
+
+
+def test_the_runtime_thread_hook_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "runtime.whl", b"\x7fELF _in_the_runtime_for_testing")
+    assert check.hooks_in(hooked) == ["_in_the_runtime_for_testing"]
     assert check.main([str(hooked)]) == 1
 
 
