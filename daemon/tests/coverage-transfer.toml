@@ -9242,50 +9242,62 @@ note = ""
 ["test_relay_link.py::test_rest_to_a_loopback_relay_goes_direct"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/relay_proxy.rs::a_loopback_relay_never_goes_through_the_proxy",
+    "runtime/tests/relay_proxy_vectors.rs::each_client_takes_the_proxy_the_python_takes",
+]
 candidates = [
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "testdata/relay-auth.json",
 ]
-note = "With every proxy variable set (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, lower case too) and no NO_PROXY, a REST call to a 127.0.0.1 relay must reach it directly and the proxy must see no connection."
+note = "A REST request to a loopback relay is answered directly with every proxy variable set, and the proxy sees nothing; the vectors record the REST client direct for every loopback URL."
 
 ["test_relay_link.py::test_rest_to_a_remote_relay_honours_the_proxy"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/relay_proxy.rs::a_rest_request_goes_through_the_proxy",
+    "runtime/tests/relay_proxy_vectors.rs::each_client_takes_the_proxy_the_python_takes",
+]
 candidates = [
     "testdata/relay-auth.json",
     "testdata/relay-frames.json",
     "runtime/tests/relay_client.rs::the_relay_client_talks_to_the_real_relay",
 ]
-note = "A test must show a REST call to a non-loopback relay going to the HTTP proxy the environment names, tunnelled with CONNECT."
+note = "A REST request to a remote relay goes through the proxy HTTPS_PROXY names, by CONNECT with its credentials; the vectors record which proxy the REST client takes for each environment."
 
 ["test_relay_link.py::test_the_websocket_to_a_loopback_relay_goes_direct"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/relay_proxy.rs::a_loopback_relay_never_goes_through_the_proxy",
+    "runtime/tests/relay_proxy_vectors.rs::each_client_takes_the_proxy_the_python_takes",
+]
 candidates = [
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "testdata/relay-auth.json",
 ]
-note = "With every proxy variable set, the relay link to a 127.0.0.1 relay must connect and authenticate directly while the proxy sees no connection."
+note = "The WebSocket to a loopback relay opens directly with every proxy variable set, and the proxy sees nothing; the vectors record the WebSocket direct for every loopback URL."
 
 ["test_relay_link.py::test_the_websocket_to_a_remote_relay_honours_the_proxy"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/relay_proxy.rs::the_relays_websocket_goes_through_the_proxy",
+    "runtime/tests/relay_proxy_vectors.rs::each_client_takes_the_proxy_the_python_takes",
+]
 candidates = [
     "testdata/relay-auth.json",
     "testdata/relay-frames.json",
     "runtime/tests/relay_client.rs::the_relay_client_talks_to_the_real_relay",
 ]
-note = "A test must show the link to a non-loopback relay opening its WebSocket through the HTTP proxy the environment names, with CONNECT host:port."
+note = "The WebSocket to a remote relay opens through the proxy HTTPS_PROXY names, by CONNECT with its credentials; the vectors record which proxy the WebSocket takes for each environment."
 
 ["test_relay_refusals.py::test_a_challenge_it_cant_use_is_never_signed"]
 area = "relay_refusals"

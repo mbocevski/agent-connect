@@ -12,8 +12,11 @@
 //! `http://` reach only a relay on this machine
 //! ([`crate::relay::check_relay_url`]).
 //!
-//! Not here yet: the HTTP proxy the Python runtime takes from the
-//! environment off loopback.
+//! Off loopback, the relay's WebSocket and REST requests go through the
+//! HTTP proxy the environment names, by each Python client's own rules
+//! ([`super::proxy`]), over a `CONNECT` tunnel ([`super::tunnel`]). The
+//! pinned transport ([`PinnedTransport`]: owner files, the directory) never
+//! takes one, as the Python's `trust_env=False` clients don't.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -34,11 +37,13 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::pinned::PinnedTransport;
+use super::proxy::{self, Choice, Env, Proxy};
 use super::transport::{
     Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Transport, TransportError,
 };
+use super::tunnel::{self, Stream};
 /// How long a TCP connection may take to open.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = tunnel::CONNECT_TIMEOUT;
 
 type Https = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
@@ -50,6 +55,39 @@ pub struct NativeTransport {
     /// and HTTP alike: never the process's default provider, which another
     /// crate linking aws-lc would make ambiguous.
     tls: Arc<rustls::ClientConfig>,
+    /// Where the proxy variables are read from, at each connection.
+    proxy_env: ProxyEnv,
+}
+
+/// The environment the proxy variables come from.
+#[derive(Debug, Clone)]
+enum ProxyEnv {
+    /// The process's, read at each connection, as the Python reads it.
+    Process,
+    /// A fixed one, for a test.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    Fixed(Env),
+}
+
+impl ProxyEnv {
+    fn now(&self) -> Env {
+        match self {
+            Self::Process => Env::current(),
+            Self::Fixed(env) => env.clone(),
+        }
+    }
+}
+
+/// The TLS configuration every connection starts from: on the aws-lc-rs
+/// provider, never the process's default provider, which another crate
+/// linking aws-lc would make ambiguous. That provider has every safe
+/// protocol version, so this can't fail.
+fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the aws-lc-rs provider has the safe default protocol versions")
 }
 
 /// `e` and every error under it, so a failure says why ("client error
@@ -77,6 +115,26 @@ impl NativeTransport {
         Arc::clone(&self.tls)
     }
 
+    /// The same transport with its proxy variables taken from `env`, not
+    /// the process's.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_proxy_env(mut self, env: Env) -> Self {
+        self.proxy_env = ProxyEnv::Fixed(env);
+        self
+    }
+
+    /// A transport that trusts `roots` only, for a test's own certificates.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_roots(roots: rustls::RootCertStore) -> Self {
+        Self::of(Arc::new(
+            tls_builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+    }
+
     /// A transport with the OS's root certificates.
     ///
     /// # Errors
@@ -85,17 +143,14 @@ impl NativeTransport {
     pub fn new() -> Result<Self, TransportError> {
         use hyper_rustls::ConfigBuilderExt as _;
 
-        let failed = |e: &(dyn std::error::Error + 'static)| TransportError::Connection(chain(e));
-        let tls = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| failed(&e))?
+        let tls = tls_builder()
             .with_native_roots()
-            .map_err(|e| failed(&e))?
-            .with_no_client_auth(),
-        );
+            .map_err(|e| TransportError::Connection(chain(&e)))?
+            .with_no_client_auth();
+        Ok(Self::of(Arc::new(tls)))
+    }
+
+    fn of(tls: Arc<rustls::ClientConfig>) -> Self {
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
@@ -104,40 +159,101 @@ impl NativeTransport {
             .https_or_http()
             .enable_http1()
             .wrap_connector(tcp);
-        Ok(Self {
+        Self {
             http: Client::builder(TokioExecutor::new()).build(https),
             tls,
-        })
+            proxy_env: ProxyEnv::Process,
+        }
     }
 }
 
 /// A WebSocket the native transport opened.
 #[derive(Debug)]
 pub struct NativeConnection {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: Ws,
+}
+
+/// The WebSocket, over TCP to the relay or through a proxy's tunnel.
+enum Ws {
+    Direct(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    Proxied(WebSocketStream<MaybeTlsStream<Stream>>),
+}
+
+impl std::fmt::Debug for Ws {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Direct(_) => "Direct",
+            Self::Proxied(_) => "Proxied",
+        })
+    }
+}
+
+async fn send<S>(ws: &mut WebSocketStream<S>, frame: String) -> Result<(), TransportError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    ws.send(Message::text(frame))
+        .await
+        .map_err(|e| TransportError::Connection(chain(&e)))
+}
+
+/// Cancel-safe: `next` takes nothing from the stream until it yields.
+async fn recv<S>(ws: &mut WebSocketStream<S>) -> Result<Option<String>, TransportError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        match ws.next().await {
+            None | Some(Ok(Message::Close(_))) => return Ok(None),
+            Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
+            // Pings are answered by the library; the relay sends no
+            // binary frames (SPEC §8.2).
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(TransportError::Connection(chain(&e))),
+        }
+    }
 }
 
 impl Connection for NativeConnection {
     async fn send(&mut self, frame: String) -> Result<(), TransportError> {
-        self.ws
-            .send(Message::text(frame))
-            .await
-            .map_err(|e| TransportError::Connection(chain(&e)))
+        match &mut self.ws {
+            Ws::Direct(ws) => send(ws, frame).await,
+            Ws::Proxied(ws) => send(ws, frame).await,
+        }
     }
 
     /// Cancel-safe: `next` takes nothing from the stream until it yields.
     async fn recv(&mut self) -> Result<Option<String>, TransportError> {
-        loop {
-            match self.ws.next().await {
-                None | Some(Ok(Message::Close(_))) => return Ok(None),
-                Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
-                // Pings are answered by the library; the relay sends no
-                // binary frames (SPEC §8.2).
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(TransportError::Connection(chain(&e))),
-            }
+        match &mut self.ws {
+            Ws::Direct(ws) => recv(ws).await,
+            Ws::Proxied(ws) => recv(ws).await,
         }
     }
+}
+
+/// A URL's host (an IPv6 literal without its brackets) and port, the
+/// scheme's default when it names none.
+fn target(uri: &hyper::Uri) -> Result<(String, u16), TransportError> {
+    let host = uri
+        .host()
+        .ok_or_else(|| TransportError::Request("the URL names no host".into()))?;
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some("https" | "wss") => 443,
+        _ => 80,
+    });
+    Ok((host, port))
+}
+
+/// Where the environment would send a connection the client can't make:
+/// the proxy it names is one the client's parser refuses.
+fn unusable(raised: &str) -> TransportError {
+    TransportError::Connection(format!(
+        "the proxy the environment names can't be used ({raised})"
+    ))
 }
 
 impl Transport for NativeTransport {
@@ -148,19 +264,42 @@ impl Transport for NativeTransport {
         url: &str,
     ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
         let url = url.to_owned();
-        let tls = Connector::Rustls(Arc::clone(&self.tls));
+        let tls = Arc::clone(&self.tls);
+        let choice = proxy::ws_proxy(&self.proxy_env.now(), &url);
         async move {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(MAX_WS_MESSAGE))
                 .max_frame_size(Some(MAX_WS_MESSAGE));
-            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-                url,
-                Some(config),
-                true,
-                Some(tls),
-            )
-            .await
-            .map_err(|e| TransportError::Connection(chain(&e)))?;
+            let connector = Connector::Rustls(Arc::clone(&tls));
+            let ws = match choice {
+                Choice::Direct => {
+                    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                        url,
+                        Some(config),
+                        true,
+                        Some(connector),
+                    )
+                    .await
+                    .map_err(|e| TransportError::Connection(chain(&e)))?;
+                    Ws::Direct(ws)
+                }
+                Choice::Refused(raised) => return Err(unusable(raised)),
+                Choice::Proxy(proxy) => {
+                    let uri: hyper::Uri = url.parse().map_err(|e| failed(&e))?;
+                    let (host, port) = target(&uri)?;
+                    let stream =
+                        tunnel::open(&proxy, &host, port, &tls, tunnel::WS_HANDSHAKE).await?;
+                    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                        url,
+                        stream,
+                        Some(config),
+                        Some(connector),
+                    )
+                    .await
+                    .map_err(|e| TransportError::Connection(chain(&e)))?;
+                    Ws::Proxied(ws)
+                }
+            };
             Ok(NativeConnection { ws })
         }
     }
@@ -170,9 +309,17 @@ impl Transport for NativeTransport {
         request: HttpRequest,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let http = self.http.clone();
+        let tls = Arc::clone(&self.tls);
+        let choice = proxy::rest_proxy(&self.proxy_env.now(), &request.url);
         async move {
-            let req = hyper_request(request)?;
-            let response = http.request(req).await.map_err(|e| failed(&e))?;
+            let response = match choice {
+                Choice::Direct => http
+                    .request(hyper_request(request)?)
+                    .await
+                    .map_err(|e| failed(&e))?,
+                Choice::Refused(raised) => return Err(unusable(raised)),
+                Choice::Proxy(proxy) => proxied(&proxy, &tls, request).await?,
+            };
             let status = response.status().as_u16();
             let headers = headers_of(&response);
             let body = Limited::new(response.into_body(), MAX_BODY)
@@ -188,6 +335,65 @@ impl Transport for NativeTransport {
             })
         }
     }
+}
+
+/// One request through `proxy`'s tunnel: TLS to the relay inside it, then
+/// HTTP/1.1, the request in origin form with its `Host`.
+async fn proxied(
+    proxy: &Proxy,
+    tls: &Arc<rustls::ClientConfig>,
+    request: HttpRequest,
+) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
+    let uri: hyper::Uri = request.url.parse().map_err(|e| failed(&e))?;
+    if uri.scheme_str() != Some("https") {
+        // A relay off loopback is https:// only (check_relay_url).
+        return Err(TransportError::Request(
+            "only https:// goes through a proxy".into(),
+        ));
+    }
+    let (host, port) = target(&uri)?;
+    let stream = tunnel::open(proxy, &host, port, tls, tunnel::REST_HANDSHAKE).await?;
+    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| failed(&e))?;
+    let stream = tokio_rustls::TlsConnector::from(Arc::clone(tls))
+        .connect(name, stream)
+        .await
+        .map_err(|e| failed(&e))?;
+    // `Host`: the host, and the port unless it is https's; never userinfo.
+    let bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let authority = if port == 443 {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    };
+    let mut req = hyper_request(request)?;
+    let path = uri
+        .path_and_query()
+        .map_or("/", hyper::http::uri::PathAndQuery::as_str);
+    *req.uri_mut() = path.parse().map_err(|e| failed(&e))?;
+    if !req.headers().contains_key(hyper::header::HOST) {
+        req.headers_mut().insert(
+            hyper::header::HOST,
+            authority.parse().map_err(|e| failed(&e))?,
+        );
+    }
+    http1(stream, req).await.map_err(|e| failed(&e))
+}
+
+/// One request over `io`, HTTP/1.1. The connection runs on its own while
+/// the answer and its body are read, and ends when they are: one request
+/// per tunnel, as the Python's client per call.
+async fn http1(
+    io: tokio_rustls::client::TlsStream<Stream>,
+    req: hyper::Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, hyper::Error> {
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io)).await?;
+    tokio::spawn(connection);
+    sender.send_request(req).await
 }
 
 impl PinnedTransport for NativeTransport {
@@ -312,4 +518,32 @@ fn headers_of<B>(response: &hyper::Response<B>) -> Vec<(String, String)> {
 fn header_text(value: &[u8]) -> String {
     String::from_utf8(value.to_vec())
         .unwrap_or_else(|_| value.iter().map(|&b| char::from(b)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target;
+
+    /// A URL's host and port, the scheme's default when it names none; an
+    /// IPv6 literal without brackets; no host, a refusal.
+    #[test]
+    fn a_urls_target_is_its_host_and_port() {
+        let of = |url: &str| target(&url.parse().unwrap());
+        assert_eq!(
+            of("wss://relay.example.org").unwrap(),
+            ("relay.example.org".into(), 443)
+        );
+        assert_eq!(
+            of("ws://relay.example.org").unwrap(),
+            ("relay.example.org".into(), 80)
+        );
+        assert_eq!(
+            of("https://[2001:db8::1]:8443/x").unwrap(),
+            ("2001:db8::1".into(), 8443)
+        );
+        assert_eq!(
+            of("/v0/x").unwrap_err().to_string(),
+            "request: the URL names no host"
+        );
+    }
 }

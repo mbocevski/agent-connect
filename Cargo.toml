@@ -80,6 +80,7 @@ thiserror = "2.0.21"
 # Only what every host can take, the browser included (ADR-011); each crate
 # adds the rest it uses.
 tokio = { version = "1.54.1", features = ["macros", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-tungstenite = "0.30.0"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
