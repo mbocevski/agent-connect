@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,19 @@ DIST = REPO / "scripts" / "npm_dist.py"
 VERIFY = REPO / "scripts" / "verify-npm.sh"
 RELEASE_YML = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 JUSTFILE = (REPO / "justfile").read_text(encoding="utf-8")
-needs_npm = pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm")
+# The tests that run a real `npm pack` get 60 s, not the suite's 10. Packing the placeholder
+# takes about 0.2 s on a developer machine, warm or with an empty npm cache, but one run on a
+# CI runner (four test workers, a cold disk, node starting for the first time) went past 10 s
+# before it printed anything, and the same test passed in the other three Python jobs of that
+# run. The time is npm's start-up on a loaded runner, not the script's work (which is one
+# `npm --version` and one `npm pack`), so the limit is for those tests alone.
+_skip_without_npm = pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm")
+
+
+def needs_npm[F: Callable[..., object]](test: F) -> F:
+    return pytest.mark.timeout(60)(_skip_without_npm(test))
+
+
 needs_jq = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("jq", "bash", "python3")), reason="needs jq, bash, python3"
 )
