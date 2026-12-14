@@ -148,8 +148,11 @@ impl Frames for FakeFrames {
         Box::pin(async move { goes })
     }
 
-    fn gave_up<'a>(&'a self, group_id: Option<&'a str>, reason: &'a str) -> BoxFuture<'a, ()> {
-        self.record(Call::GaveUp(group_id.map(str::to_owned), reason.to_owned()));
+    fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()> {
+        self.record(Call::GaveUp(
+            failure.group_id.clone(),
+            failure.reason.clone(),
+        ));
         Box::pin(async {})
     }
 
@@ -365,6 +368,34 @@ async fn a_locked_keystore_is_never_counted_and_never_fails_alone() {
     let calls = s.frames.calls();
     assert!(calls.contains(&Call::GaveUp(Some("g".into()), "WaitsUnbounded".into())));
     assert!(!calls.iter().any(|c| matches!(c, Call::FailFrame(..))));
+    assert_eq!(count(&s, "m1"), 0, "uncounted");
+}
+
+/// What nothing on the node serves is tried once and given up at once,
+/// never counted and never failed alone, and the frame after it goes on:
+/// retried in place, it would hold up every frame behind it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_nothing_serves_is_tried_once_and_the_next_goes_on() {
+    let s = setup();
+    s.attempts
+        .counts
+        .borrow_mut()
+        .insert("m1".into(), MAX_ENTRY_ATTEMPTS - 1);
+    s.frames.answer("m1", vec![failing(Kind::NotServed)]);
+    run(&s, &[frame("m1"), frame("m2")]).await;
+    let calls = s.frames.calls();
+    let dispatched: Vec<_> = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Dispatch(_)))
+        .collect();
+    assert_eq!(
+        dispatched,
+        [&Call::Dispatch("m1"), &Call::Dispatch("m2")],
+        "tried once"
+    );
+    assert!(calls.contains(&Call::GaveUp(Some("g".into()), "NotServed".into())));
+    assert!(!calls.iter().any(|c| matches!(c, Call::FailFrame(..))));
+    assert!(calls.contains(&Call::Processed("m2")));
     assert_eq!(count(&s, "m1"), 0, "uncounted");
 }
 

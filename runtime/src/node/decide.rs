@@ -1166,7 +1166,7 @@ mod tests {
             let failed = receive(&node, &group, "m-1", &event, true)
                 .await
                 .expect_err(name);
-            assert_eq!(failed.kind, Kind::WaitsUnbounded, "{name}");
+            assert_eq!(failed.kind, Kind::NotServed, "{name}");
             assert!(
                 failed.reason.starts_with("not_ported:") && failed.reason.contains(port),
                 "{name}: {}",
@@ -1786,7 +1786,7 @@ mod tests {
                 hop: Some(0),
             };
             let failed = deciding.finish(Ok(made)).unwrap_err();
-            assert_eq!(failed.kind, Kind::WaitsUnbounded);
+            assert_eq!(failed.kind, Kind::NotServed);
             assert_eq!(failed.reason, "not_ported:floor: porter3");
             Ok::<_, Failure>(())
         })

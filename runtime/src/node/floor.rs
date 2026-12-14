@@ -454,7 +454,7 @@ mod tests {
         let got = node
             .transact(None, |t| accept(t, &group, &event, &inner))
             .unwrap_err();
-        assert_eq!(got.kind, Kind::WaitsUnbounded, "{got:?}");
+        assert_eq!(got.kind, Kind::NotServed, "{got:?}");
         assert_eq!(got.reason, "not_ported:send path", "{got:?}");
         assert_eq!(floor_row(&node, &group), before, "nothing kept");
     }

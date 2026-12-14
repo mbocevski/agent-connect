@@ -221,7 +221,10 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
         match journal.finish(&entry, step).await {
             Ok(()) => counter.uncount(Some(&key)),
             Err(failure)
-                if matches!(failure.kind, Kind::Transient | Kind::WaitsUnbounded) || welcome =>
+                if matches!(
+                    failure.kind,
+                    Kind::Transient | Kind::WaitsUnbounded | Kind::NotServed
+                ) || welcome =>
             {
                 // Retried by the inbound worker, which counts its give-ups
                 // against this entry. A Welcome's entry stays whatever

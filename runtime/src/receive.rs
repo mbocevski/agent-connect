@@ -892,7 +892,10 @@ pub async fn finish<F: Finishing + ?Sized>(
                 // The effects rolled back, but the cached view must follow
                 // the core now: local decisions use it.
                 f.refresh(group_id);
-                if matches!(failure.kind, Kind::Transient | Kind::WaitsUnbounded) {
+                if matches!(
+                    failure.kind,
+                    Kind::Transient | Kind::WaitsUnbounded | Kind::NotServed
+                ) {
                     return Err(failure);
                 }
                 // It would fail the same way on every retry and replay.

@@ -41,6 +41,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Transient => "transient",
         Kind::WaitsUnbounded => "waits_unbounded",
         Kind::Kept => "kept",
+        Kind::NotServed => unreachable!("a kind of the Rust runtime's only"),
     }
 }
 

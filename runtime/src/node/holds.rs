@@ -344,7 +344,7 @@ mod tests {
                 host.enqueue_send(&group, &Json::Null),
             ] {
                 let failed = seam.unwrap_err();
-                assert_eq!(failed.kind, Kind::WaitsUnbounded, "{failed:?}");
+                assert_eq!(failed.kind, Kind::NotServed, "{failed:?}");
             }
             Ok(())
         })

@@ -1089,7 +1089,7 @@ mod tests {
                         Some($call.map(|_| "done".to_owned()))
                     })
                     .unwrap_err();
-                assert_eq!(failed.kind, Kind::WaitsUnbounded, $name);
+                assert_eq!(failed.kind, Kind::NotServed, $name);
                 assert!(failed.reason.starts_with("not_ported"), $name);
                 assert_eq!(inbox(&node), before, $name);
             }};
@@ -1149,7 +1149,7 @@ mod tests {
                     Some(applied.unwrap().map(|()| "done".to_owned()))
                 })
                 .unwrap_err();
-            assert_eq!(failed.kind, Kind::WaitsUnbounded, "{name}");
+            assert_eq!(failed.kind, Kind::NotServed, "{name}");
             assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
             assert_eq!(inbox(&node), before, "{name}: nothing kept");
         }
@@ -1201,7 +1201,7 @@ mod tests {
                 )
             })
             .unwrap_err();
-        assert_eq!(failed.kind, Kind::WaitsUnbounded);
+        assert_eq!(failed.kind, Kind::NotServed);
         assert!(failed.reason.contains("freshness"), "{}", failed.reason);
     }
 
@@ -1522,7 +1522,7 @@ mod tests {
                 Some(Err(not_ported("test")))
             })
             .unwrap_err();
-        assert_eq!(failed.kind, Kind::WaitsUnbounded);
+        assert_eq!(failed.kind, Kind::NotServed);
         let suspended = node
             .apply("receive", &env(&group, "m-3"), false, |a| {
                 a.record("done", None, None).unwrap();

@@ -600,7 +600,7 @@ mod tests {
         let failed = || Err(StorageError::Backend("disk".into()));
         for answer in [Ok(()), failed()] {
             let waits = settled(answer, Some(SENDING)).unwrap_err();
-            assert_eq!(waits.kind, Kind::WaitsUnbounded);
+            assert_eq!(waits.kind, Kind::NotServed);
             assert_eq!(waits.reason, format!("not_ported:{SENDING}"));
         }
         assert_eq!(settled(Ok(()), None), Ok(()));
