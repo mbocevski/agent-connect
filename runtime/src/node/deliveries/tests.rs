@@ -73,8 +73,11 @@ impl Adapter for Recorder {
     fn restricted(&self) -> bool {
         self.mode == Mode::Restricted
     }
-    fn answers(&self) -> bool {
-        self.answers
+    fn capabilities(&self) -> crate::delivery::Capabilities {
+        crate::delivery::Capabilities {
+            answers: self.answers,
+            ..crate::delivery::Capabilities::default()
+        }
     }
     fn deliver(&self, _: &View, delivery: &Json) -> Handover {
         self.calls.fetch_add(1, Ordering::SeqCst);
