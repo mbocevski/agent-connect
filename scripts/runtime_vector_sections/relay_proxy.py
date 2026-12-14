@@ -12,8 +12,13 @@ reads the proxy (``InvalidProxy`` when it can't). Its REST client
 ``NO_PROXY`` patterns). A loopback relay is reached directly by both
 (``relay.on_loopback``), whatever the environment.
 
-``cases``: an environment (the proxy variables, in either case, and
-``REQUEST_METHOD``), a relay URL, and what each client does with it:
+Every environment is tried with every relay URL. To keep the file small,
+each is written once: ``envs`` (the proxy variables, in either case, and
+``REQUEST_METHOD``), ``urls``, the distinct ``outcomes``, and
+``table``, where ``table[e][u]`` is the index in ``outcomes`` of what
+the clients do with ``envs[e]`` and ``urls[u]``. An outcome is what each
+client does (``ws``, ``rest``, and ``rust_rest`` where the Rust is meant to
+differ):
 ``direct``; the proxy (``scheme``, ``host``, ``port``, and the
 ``Proxy-Authorization`` header the client sends, or ``null``); or what it
 raises. The credentials are drawn from the seed. Neither SOCKS library is
@@ -22,6 +27,7 @@ connects, the REST client when it is built.
 """
 
 import base64
+import json
 import os
 import random
 import ssl
@@ -240,26 +246,39 @@ def _environments(rng: random.Random) -> list[dict[str, str]]:
 def vectors(gen: Any) -> dict[str, Any]:
     rng = random.Random(gen.SEED + 9100)  # noqa: S311 - test vectors, not secrets
     saved = {k: os.environ[k] for k in VARIABLES if k in os.environ}
-    cases = []
+    envs: list[dict[str, str]] = []
+    outcomes: list[dict[str, Any]] = []
+    index: dict[str, int] = {}
+    table: list[list[int]] = []
     try:
         for env in _environments(rng):
+            envs.append(env)
+            row: list[int] = []
             for k in VARIABLES:
                 os.environ.pop(k, None)
             os.environ.update(env)
             client = _client()
             for url in URLS:
                 rest = _rest_url(url)
-                case = {"env": env, "url": url, "ws": _ws(url), "rest": _rest(client, rest)}
+                outcome = {"ws": _ws(url), "rest": _rest(client, rest)}
                 # httpx keeps a proxy port past 65535 and fails to connect
                 # to it; the Rust runtime refuses it before dialling.
-                if case["rest"].get("proxy", {}).get("port", 0) > 65535:  # noqa: PLR2004 - the largest port
-                    case["rust_rest"] = {"raises": "InvalidURL"}
-                cases.append(case)
+                if outcome["rest"].get("proxy", {}).get("port", 0) > 65535:  # noqa: PLR2004 - the largest port
+                    outcome["rust_rest"] = {"raises": "InvalidURL"}
+                key = json.dumps(outcome, sort_keys=True)
+                if key not in index:
+                    index[key] = len(outcomes)
+                    outcomes.append(outcome)
+                row.append(index[key])
+            table.append(row)
     finally:
         for k in VARIABLES:
             os.environ.pop(k, None)
         os.environ.update(saved)
     return {
         "about": "Which proxy the relay's WebSocket and REST clients take from the environment.",
-        "cases": cases,
+        "envs": envs,
+        "urls": URLS,
+        "outcomes": outcomes,
+        "table": table,
     }

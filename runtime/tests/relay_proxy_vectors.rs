@@ -26,38 +26,49 @@ fn each_client_takes_the_proxy_the_python_takes() {
         "/../testdata/runtime-relay-proxy.json"
     );
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() > 500);
+    // Every environment with every URL: `table[e][u]` names the outcome.
+    let envs = v["envs"].as_array().unwrap();
+    let urls = v["urls"].as_array().unwrap();
+    let outcomes = v["outcomes"].as_array().unwrap();
+    let table = v["table"].as_array().unwrap();
+    assert_eq!(table.len(), envs.len());
     let mut wrong = Vec::new();
-    for case in cases {
+    let mut cases = 0;
+    for (e, row) in envs.iter().zip(table) {
         let env = Env::of(
-            case["env"]
-                .as_object()
+            e.as_object()
                 .unwrap()
                 .iter()
                 .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())),
         );
-        let url = case["url"].as_str().unwrap();
-        let rest = if let Some(rest) = url.strip_prefix("wss") {
-            format!("https{rest}")
-        } else {
-            format!("http{}", &url[2..])
-        };
-        let ws = written(&ws_proxy(&env, url));
-        let http = written(&rest_proxy(&env, &rest));
-        let want_rest = case.get("rust_rest").unwrap_or(&case["rest"]);
-        if ws != case["ws"] || http != *want_rest {
-            wrong.push(format!(
-                "{} {url}: ws {ws} want {}; rest {http} want {}",
-                case["env"], case["ws"], want_rest
-            ));
+        let row = row.as_array().unwrap();
+        assert_eq!(row.len(), urls.len());
+        for (url, at) in urls.iter().zip(row) {
+            let url = url.as_str().unwrap();
+            let outcome = &outcomes[usize::try_from(at.as_u64().unwrap()).unwrap()];
+            let rest = if let Some(rest) = url.strip_prefix("wss") {
+                format!("https{rest}")
+            } else {
+                format!("http{}", &url[2..])
+            };
+            let ws = written(&ws_proxy(&env, url));
+            let http = written(&rest_proxy(&env, &rest));
+            let want_rest = outcome.get("rust_rest").unwrap_or(&outcome["rest"]);
+            if ws != outcome["ws"] || http != *want_rest {
+                wrong.push(format!(
+                    "{e} {url}: ws {ws} want {}; rest {http} want {}",
+                    outcome["ws"], want_rest
+                ));
+            }
+            cases += 1;
         }
     }
+    assert!(cases > 3000, "{cases}");
     assert!(
         wrong.is_empty(),
         "{} of {}:\n{}",
         wrong.len(),
-        cases.len(),
+        cases,
         wrong.join("\n")
     );
 }
