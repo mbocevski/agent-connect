@@ -705,6 +705,134 @@ pub fn returned<H: PolicyHost + ?Sized>(
     Ok(out)
 }
 
+/// The most instance ids a removal names (`MAX_INSTANCES`, SPEC 8.3: the
+/// group size).
+pub const MAX_INSTANCES: usize = 50;
+
+/// Whether `id` is an instance id: exactly 16 lowercase hex characters.
+/// The Python runtime's pattern also takes one with a trailing newline
+/// (`$` matches before it); this doesn't, deliberately.
+fn instance_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A member's removal as the local API asks for it (`ApiServer._remove`):
+/// some of `identity`'s instances (`remove_instances`), or, with no
+/// `instances`, every one of another member's (`remove_member`). The
+/// member is looked up in the store first, whatever the group's state.
+///
+/// # Errors
+///
+/// `not_found` for a member the store doesn't hold (or this identity, for a
+/// whole member), and the removal's own refusals.
+pub fn remove<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identity: &str,
+    instances: Option<&[String]>,
+    me: &str,
+    mine: &str,
+) -> Result<(), GroupError> {
+    let member = host
+        .members(group_id)?
+        .iter()
+        .any(|m| m.identity == identity);
+    match instances {
+        Some(ids) if member => remove_instances(host, group_id, identity, ids, mine),
+        Some(_) => Err(refused("not_found", "no such member").into()),
+        None if member && identity != me => remove_member(host, group_id, identity),
+        None => Err(refused("not_found", "no such other member").into()),
+    }
+}
+
+/// Queue the commit removing every instance of `identity` (`remove_member`,
+/// SPEC 9.2): the core checks this instance's role when it is built.
+///
+/// # Errors
+///
+/// `not_found` for a group that isn't active, or the store's failure.
+pub fn remove_member<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identity: &str,
+) -> Result<(), GroupError> {
+    let group = active_group(host, group_id)?;
+    let intent = Json::Object(vec![
+        ("type".into(), Json::from("remove")),
+        ("identity".into(), Json::from(identity)),
+    ]);
+    host.enqueue_commit(
+        &group.group_id,
+        &Json::Object(vec![("intent".into(), intent)]),
+    )
+}
+
+/// Queue the commit removing some of `identity`'s instances, such as a dead
+/// replica (`remove_instances`, SPEC 9.2). One's own identity's other
+/// instances need no permission; anyone else's need `remove`, which the
+/// core checks. This instance (`mine`) can't remove itself: it leaves.
+///
+/// # Errors
+///
+/// `not_found` for a group that isn't active, a member that isn't one or
+/// an instance it doesn't have; `bad_request` for ids that aren't 1 to
+/// [`MAX_INSTANCES`] instance ids, or that name this instance; the store's
+/// failure.
+pub fn remove_instances<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    identity: &str,
+    instance_ids: &[String],
+    mine: &str,
+) -> Result<(), GroupError> {
+    let group = active_group(host, group_id)?;
+    if instance_ids.is_empty()
+        || instance_ids.len() > MAX_INSTANCES
+        || !instance_ids.iter().all(|i| instance_id(i))
+    {
+        return Err(refused(
+            "bad_request",
+            format!("instances must list 1 to {MAX_INSTANCES} instance ids (16 hex characters)"),
+        )
+        .into());
+    }
+    let Some(member) = host
+        .members(group_id)?
+        .into_iter()
+        .find(|m| m.identity == identity)
+    else {
+        return Err(refused("not_found", "no such member").into());
+    };
+    let known: BTreeSet<String> = member
+        .instances
+        .iter()
+        .map(|i| crate::freshness::py_str(i.get("instance_id").unwrap_or(&serde_json::Value::Null)))
+        .collect();
+    if !instance_ids.iter().all(|i| known.contains(i)) {
+        return Err(refused("not_found", "no such instance of this member").into());
+    }
+    if instance_ids.iter().any(|i| i == mine) {
+        return Err(refused(
+            "bad_request",
+            "this instance can't remove itself: leave instead",
+        )
+        .into());
+    }
+    let named: BTreeSet<&String> = instance_ids.iter().collect();
+    let intent = Json::Object(vec![
+        ("type".into(), Json::from("remove_instances")),
+        ("identity".into(), Json::from(identity)),
+        (
+            "instances".into(),
+            Json::Array(named.into_iter().map(|i| Json::from(i.as_str())).collect()),
+        ),
+    ]);
+    host.enqueue_commit(
+        &group.group_id,
+        &Json::Object(vec![("intent".into(), intent)]),
+    )
+}
+
 /// Make a member an admin or a plain member (`set_role`; the owner's role
 /// changes with [`transfer_to`]). Only the owner may, which the core
 /// checks.

@@ -8,10 +8,11 @@
 //!   them, `policy_changes`). The agent may only turn `require_verified`
 //!   on, which tightens the gate (SPEC §10.4): any other field, or turning
 //!   it off, is the human's (`403 human_only`).
-//! - **Role** and **owner** are the human's alone; the node's methods take
-//!   its proof.
+//! - **Role**, **owner** and a member's **removal** are the human's alone;
+//!   the node's methods take its proof.
 
-use crate::errors::ApiError;
+use crate::errors::{ApiError, status_for};
+use crate::groups::GroupError;
 use crate::pyjson::Json;
 
 /// What a policy request asks for.
@@ -97,4 +98,93 @@ pub fn owner_request(body: &Json) -> Result<(String, bool), ApiError> {
         Some(_) => return Err(bad("keep_admin must be a boolean")),
     };
     Ok((string(body, "identity", None)?, keep))
+}
+
+/// `POST /v0/groups/{gid}/members/{identity}/remove`'s request (`_remove`):
+/// the instances to remove, or `None` for the whole member (no
+/// `instances`, or `null`).
+///
+/// # Errors
+///
+/// `400 bad_request` for `instances` that aren't a list of strings.
+pub fn remove_request(body: &Json) -> Result<Option<Vec<String>>, ApiError> {
+    match body.get("instances") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|i| match i {
+                Json::String(s) => Ok(s.clone()),
+                _ => Err(bad("instances must be a list of instance ids")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(bad("instances must be a list of instance ids")),
+    }
+}
+
+/// What a leave does (`GroupService.leave`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeavePlan {
+    /// This instance is the group's sole member: the group is gone at once
+    /// (`left`), and the relay may delete it.
+    Gone,
+    /// A leave is already under way (`leaving`): nothing new.
+    AlreadyLeaving,
+    /// Start the leave (`leaving`): its flags, the `control.leave`
+    /// notice and the leave proposal.
+    Start,
+}
+
+fn refused(code: &str, message: &str) -> GroupError {
+    GroupError::Refused(ApiError::new(status_for(code), code, message))
+}
+
+/// What `POST /v0/groups/{gid}/leave` does (`ApiServer._leave`,
+/// `AgentApi.leave`, `Engine.leave`, `GroupService.leave`), each fact
+/// read only when the ones before it haven't decided, in the Python's
+/// order: whether the caller sees the group (`_visible`, the agent's view
+/// for the human too); for an agent, whether the owner's close waits for
+/// the human (`close_pending`, `409 human_decides`); the group active;
+/// this instance its sole member; this owner bound to hand ownership over
+/// first (`403 forbidden`); a leave already under way.
+///
+/// # Errors
+///
+/// The refusals above, or what reading a fact failed with.
+#[allow(clippy::too_many_arguments)] // one fact each, read in order
+pub fn leave_plan(
+    human: bool,
+    shown: impl FnOnce() -> Result<bool, GroupError>,
+    close_pending: impl FnOnce() -> Result<bool, GroupError>,
+    active: impl FnOnce() -> Result<bool, GroupError>,
+    sole: impl FnOnce() -> Result<bool, GroupError>,
+    must_transfer: impl FnOnce() -> Result<bool, GroupError>,
+    leaving: impl FnOnce() -> Result<bool, GroupError>,
+) -> Result<LeavePlan, GroupError> {
+    if !shown()? {
+        return Err(refused("not_found", "no such active group"));
+    }
+    if !human && close_pending()? {
+        return Err(refused(
+            "human_decides",
+            "the owner asked everyone to leave: your human decides whether to",
+        ));
+    }
+    if !active()? {
+        return Err(refused("not_found", "no such active group"));
+    }
+    if sole()? {
+        return Ok(LeavePlan::Gone);
+    }
+    if must_transfer()? {
+        return Err(refused(
+            "forbidden",
+            "transfer ownership before leaving (SPEC 9.2)",
+        ));
+    }
+    Ok(if leaving()? {
+        LeavePlan::AlreadyLeaving
+    } else {
+        LeavePlan::Start
+    })
 }

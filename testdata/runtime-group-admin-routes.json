@@ -1,6 +1,14 @@
 {
 "about": "What the local API's policy, role and owner routes ask of the daemon for a request, as the Python handlers decide it (ApiServer._policy, _role, _owner and AgentApi.set_policy): for each route, caller and body, the refusal (status, code, message) or the call the handler makes.",
 "cases": [
+{"route":"policy","scope":"human","body":{"require_verified":true,"floor":"free"},"call":{"call":"change_policy","group_id":"g-1","fields":{"require_verified":true,"floor":"free"}}},
+{"route":"policy","scope":"agent","body":{"require_verified":true,"floor":"free"},"refused":{"status":403,"code":"human_only","message":"changing the group policy needs the human token, except turning require_verified on"}},
+{"route":"policy","scope":"human","body":{"floor":"free","require_verified":true},"call":{"call":"change_policy","group_id":"g-1","fields":{"floor":"free","require_verified":true}}},
+{"route":"policy","scope":"agent","body":{"floor":"free","require_verified":true},"refused":{"status":403,"code":"human_only","message":"changing the group policy needs the human token, except turning require_verified on"}},
+{"route":"policy","scope":"human","body":{"require_verified":true,"max_turns":3},"call":{"call":"change_policy","group_id":"g-1","fields":{"require_verified":true,"max_turns":3}}},
+{"route":"policy","scope":"agent","body":{"require_verified":true,"max_turns":3},"refused":{"status":403,"code":"human_only","message":"changing the group policy needs the human token, except turning require_verified on"}},
+{"route":"policy","scope":"human","body":{"require_verified":true,"succession":{"quorum":1}},"call":{"call":"change_policy","group_id":"g-1","fields":{"require_verified":true,"succession":{"quorum":1}}}},
+{"route":"policy","scope":"agent","body":{"require_verified":true,"succession":{"quorum":1}},"refused":{"status":403,"code":"human_only","message":"changing the group policy needs the human token, except turning require_verified on"}},
 {"route":"policy","scope":"human","body":{},"call":{"call":"change_policy","group_id":"g-1","fields":{}}},
 {"route":"policy","scope":"agent","body":{},"refused":{"status":403,"code":"human_only","message":"changing the group policy needs the human token, except turning require_verified on"}},
 {"route":"policy","scope":"human","body":{"require_verified":true},"call":{"call":"change_policy","group_id":"g-1","fields":{"require_verified":true}}},
