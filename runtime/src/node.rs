@@ -326,6 +326,11 @@ pub struct Node<T: Transport, M: Timer> {
     cleanup_departed_roles: bool,
     /// The listing manager, once started ([`Node::start_listings`]).
     listings: std::sync::OnceLock<Arc<dyn listing::ListingPort>>,
+    /// The name this runtime shows its peers (`Config::display_name`), in a
+    /// group it creates or joins.
+    display_name: String,
+    /// The adapter a new group starts with (`Config::default_adapter`).
+    default_adapter: String,
     /// The host's adapters and the events worker, once started
     /// ([`Node::start_adapters`]).
     adapters: adapters::State<T, M>,
@@ -537,6 +542,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
             cleanup_departed_roles: config.groups_cleanup_departed_roles,
             listings: std::sync::OnceLock::new(),
+            display_name: config.display_name.clone(),
+            default_adapter: config.default_adapter.clone(),
             adapters: adapters::State::default(),
             invites: invites::InviteState::of(config),
         })

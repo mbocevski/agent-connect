@@ -12,6 +12,7 @@
 
 mod events;
 mod group_admin;
+mod group_create;
 pub mod groups;
 pub(super) mod hosts;
 mod invites;

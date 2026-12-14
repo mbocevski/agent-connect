@@ -1,0 +1,178 @@
+//! Creating a group through the node's route, over the fixture data
+//! directory.
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::node::test_support::{Native, node, query};
+use crate::platform::SqlValue;
+use crate::tokens::HumanDigest;
+
+const TOKEN: &str = "human token";
+
+fn body(v: &Value) -> Json {
+    Json::from(v)
+}
+
+/// The fixture node, past its seeded random source's first group id: that
+/// is the fixture's own group's, so a create there would collide.
+fn fresh() -> (tempfile::TempDir, Native) {
+    let (dir, node, _group) = node();
+    {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        assert!(client.create_group("", "").is_err(), "the fixture's id");
+    }
+    (dir, node)
+}
+
+fn core_policy(node: &Native, group_id: &str) -> Option<Value> {
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let gid = agentconnect_core::encoding::b64_decode(group_id, "group_id").unwrap();
+    let group = client.load_group(&gid).unwrap()?;
+    Some(serde_json::from_slice(&group.policy().unwrap().to_json().unwrap()).unwrap())
+}
+
+fn texts(rows: &[Vec<SqlValue>]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .map(|v| match v {
+                    SqlValue::Text(t) => t.clone(),
+                    SqlValue::Integer(n) => n.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The human creates a group: the core holds it with the defaults, and the
+/// store records it (active, the config's adapter, this identity a member
+/// under its display name), with the relay's `group.create` frame queued.
+#[tokio::test]
+async fn a_created_group_is_in_the_core_and_recorded() {
+    let (_dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let answer = node
+        .create_group(&human, &body(&json!({"name": "Ops", "purpose": "deploys"})))
+        .unwrap();
+    let group_id = Value::from(&answer)["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let policy = core_policy(&node, &group_id).expect("the core holds it");
+    assert_eq!(policy["owner"], node.me());
+    let row = query(
+        &node,
+        &format!("SELECT name, purpose, status FROM groups WHERE group_id = '{group_id}'"),
+    );
+    assert_eq!(texts(&row), [["Ops", "deploys", "active"]]);
+    let me = query(
+        &node,
+        &format!(
+            "SELECT identity FROM members WHERE group_id = '{group_id}' AND identity = '{}'",
+            node.me()
+        ),
+    );
+    assert_eq!(me.len(), 1, "refreshed from the core");
+    let frames = query(&node, "SELECT payload FROM outbox WHERE kind = 'frame'");
+    assert!(
+        frames.iter().any(|r| matches!(&r[0],
+            SqlValue::Text(t) if t.contains("group.create") && t.contains(&group_id))),
+        "the frame: {frames:?}"
+    );
+}
+
+/// The policy asked for is set in the first epoch: the human's fields, the
+/// agent's `require_verified` only; anything more from the agent, or
+/// succession at creation, is refused, and the core holds nothing new.
+#[tokio::test]
+async fn the_policy_asked_for_is_set_at_creation() {
+    let (_dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let moderated = node
+        .create_group(
+            &human,
+            &body(&json!({"name": "g", "policy": {"floor": "moderated"}})),
+        )
+        .unwrap();
+    let id = Value::from(&moderated)["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(core_policy(&node, &id).unwrap()["floor"], "moderated");
+    let verified = node
+        .create_group(
+            &Caller::Agent,
+            &body(&json!({"name": "g", "policy": {"require_verified": true}})),
+        )
+        .unwrap();
+    let id = Value::from(&verified)["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(core_policy(&node, &id).unwrap()["require_verified"], true);
+    for (caller, b, want) in [
+        (
+            &Caller::Agent,
+            json!({"name": "g", "policy": {"floor": "moderated"}}),
+            (403, "human_only"),
+        ),
+        (
+            &human,
+            json!({"name": "g", "policy": {"succession": {"quorum": 1}}}),
+            (400, "bad_request"),
+        ),
+    ] {
+        let refused = node.create_group(caller, &body(&b)).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), want, "{b}");
+    }
+}
+
+/// A create whose records fail after the core made the group (here the
+/// outbox can't take the frame) answers its failure, and leaves neither a
+/// row nor the core's group: no MLS group is left that no record reaches.
+#[tokio::test]
+async fn a_create_whose_records_fail_leaves_no_core_group() {
+    let (_dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    node.tx(|tx| tx.execute("DROP TABLE outbox", &[]).map(drop))
+        .unwrap();
+    let groups_before = query(&node, "SELECT COUNT(*) FROM groups");
+    super::MADE.with(|m| *m.borrow_mut() = None);
+    let failed = node
+        .create_group(&human, &body(&json!({"name": "lost"})))
+        .unwrap_err();
+    assert_eq!(failed.status, 500);
+    let made = super::MADE
+        .with(|m| m.borrow_mut().take())
+        .expect("the core made one");
+    let made = agentconnect_core::encoding::b64(&made);
+    assert_eq!(core_policy(&node, &made), None, "the core's group is gone");
+    assert_eq!(query(&node, "SELECT COUNT(*) FROM groups"), groups_before);
+}
+
+/// The restricted tier can't create a group (the Python's route isn't one
+/// it may call): `404`, and the core holds nothing new.
+#[tokio::test]
+async fn the_restricted_tier_creates_no_group() {
+    let (_dir, node) = fresh();
+    super::MADE.with(|m| *m.borrow_mut() = None);
+    let refused = node
+        .create_group(&Caller::Restricted, &body(&json!({"name": "g"})))
+        .unwrap_err();
+    assert_eq!(
+        (
+            refused.status,
+            refused.code.as_str(),
+            refused.message.as_str()
+        ),
+        (404, "not_found", "no such endpoint")
+    );
+    assert_eq!(super::MADE.with(|m| m.borrow_mut().take()), None);
+}
