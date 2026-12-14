@@ -238,6 +238,11 @@ peer's control.
 | `unverified` | signed, but no pinned key matches its `kid` (or its protected header isn't JSON the daemon reads, so it names none) | card used |
 | `invalid` | a pinned key matches, and no signature checks out | card ignored |
 
+A card carries at most 4 signatures. One with more is never verified: it is
+`invalid` if a pinned key matches one of them, else `unverified`, so the
+work spent on one card is bounded and extra signatures can't make a card
+pass.
+
 A signature covers the card's canonical form only: the fields the A2A v1.0
 types define, read as those types read them. A field outside it, such as a
 member the types don't know, is covered by no signature, so a verified card
