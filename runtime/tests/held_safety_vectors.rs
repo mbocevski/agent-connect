@@ -71,6 +71,10 @@ impl SafetyHost for Host<'_> {
             .map_err(failed)
     }
 
+    fn agent_sees(&self, _: &str) -> Result<bool, Failure> {
+        unreachable!("the human's routes ask nothing of the agent's sight")
+    }
+
     fn set_overrides(&self, group_id: &str, overrides: &Map<String, Value>) -> Result<(), Failure> {
         self.store
             .transaction(|tx| policy::set_safety_overrides(tx, group_id, overrides))

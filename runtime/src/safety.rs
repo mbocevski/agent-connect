@@ -42,6 +42,51 @@ pub trait SafetyHost {
     ///
     /// The store's failure.
     fn set_overrides(&self, group_id: &str, overrides: &Map<String, Value>) -> Result<(), Failure>;
+
+    /// Whether the agent sees the group (`AgentApi._shown`): it has a row,
+    /// isn't hidden from the agent (an approved knock's, before the knocker
+    /// is in) and isn't the restricted tier's.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn agent_sees(&self, group_id: &str) -> Result<bool, Failure>;
+}
+
+/// A group the agent sees, as [`visible_to_agent`] found it. Nothing else
+/// makes one, so an agent's read can't skip the check: it takes this, never
+/// a bare group id.
+#[derive(Debug)]
+pub struct VisibleGroup {
+    group_id: String,
+}
+
+impl VisibleGroup {
+    /// The group's id.
+    #[must_use]
+    pub fn group_id(&self) -> &str {
+        &self.group_id
+    }
+}
+
+/// The agent's visibility check (`AgentApi._visible`): the group, if the
+/// agent sees it. A group it doesn't see answers as no such active group,
+/// in the words an inactive one gets, so the two can't be told apart.
+///
+/// # Errors
+///
+/// `not_found` for a group the agent doesn't see; the store's failure.
+pub fn visible_to_agent<H: SafetyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<VisibleGroup, SafetyError> {
+    if host.agent_sees(group_id)? {
+        Ok(VisibleGroup {
+            group_id: group_id.to_owned(),
+        })
+    } else {
+        Err(refused("not_found", "no such active group"))
+    }
 }
 
 /// Why a safety route refused, or failed.
@@ -104,6 +149,33 @@ pub fn safety_settings<H: SafetyHost + ?Sized>(
 ) -> Result<Json, SafetyError> {
     active(host, group_id)?;
     shown(host, group_id)
+}
+
+/// A group's settings in force and its overrides, for the agent
+/// (`AgentApi.safety`): read only, the same answer as the human's, of a
+/// group [`visible_to_agent`] found it sees. A change stays the human's
+/// ([`update_safety`]).
+///
+/// It takes the check's [`VisibleGroup`], so a read of a group the check
+/// didn't pass doesn't compile:
+///
+/// ```compile_fail,E0308
+/// use agentconnect_runtime::safety::{agent_safety_settings, SafetyHost};
+///
+/// fn skip<H: SafetyHost>(host: &H) {
+///     let _ = agent_safety_settings(host, "gA");
+/// }
+/// ```
+///
+/// # Errors
+///
+/// `not_found` for a group that isn't active; the store's failure.
+pub fn agent_safety_settings<H: SafetyHost + ?Sized>(
+    host: &H,
+    group: &VisibleGroup,
+) -> Result<Json, SafetyError> {
+    active(host, group.group_id())?;
+    shown(host, group.group_id())
 }
 
 /// The human changes a group's overrides (`update_safety`): `null` clears

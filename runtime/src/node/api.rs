@@ -12,6 +12,7 @@
 
 pub mod groups;
 pub(super) mod hosts;
+mod safety;
 pub mod trust;
 
 use std::cell::Cell;
