@@ -156,7 +156,8 @@ pub const UNDER_CORE_LOCK: &str = "a store transaction under the core's client l
 /// Why a store transaction is refused inside another on its thread: the
 /// connection's lock isn't reentrant, so on the same store it would wait on
 /// itself.
-pub const NESTED: &str = "a store transaction inside another on its thread";
+#[cfg(feature = "sqlite")]
+const NESTED: &str = "a store transaction inside another on its thread";
 
 /// Whether this thread holds the core's client lock ([`CoreHeld`]).
 #[must_use]
