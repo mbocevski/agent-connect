@@ -232,6 +232,14 @@ class A2AAdapter:
         self.facade: Facade | None = None
         self.facade_token: str | None = None
         self._deliverable: Callable[[Delivery], bool] | None = None
+        self._capabilities_changed: Callable[[], None] | None = None
+
+    def bind_capabilities_changed(self, notify: Callable[[], None]) -> None:
+        """Called by a host that keeps the adapters' capabilities rather than
+        asking each time (the Rust runtime's node): ``notify`` is called when
+        they change, which is when the local agent's card loads after start.
+        The host reads :meth:`capabilities` then."""
+        self._capabilities_changed = notify
 
     def bind_store(self, store: Store) -> None:
         """The daemon's database: the local agent's tasks are kept there,
@@ -750,6 +758,13 @@ class A2AAdapter:
         self._card_json = convert.to_json(card)
         self._client, self._plain = client, plain
         LOG.info("a2a_card_loaded", signature=status, skills=len(card.skills))
+        if self._capabilities_changed is not None:
+            try:
+                self._capabilities_changed()
+            except Exception:  # the host's failure, not the card's
+                # The card is loaded either way: a host that couldn't take
+                # the news reads capabilities() when it next asks.
+                LOG.warning("capabilities_notify_failed", adapter=self.name)
         return True
 
     def _forget(self, group_id: str) -> None:

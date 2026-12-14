@@ -921,6 +921,8 @@
 "test_trust_rules.py::test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint" = "uses PINNED from agentconnect.runtime.trust"
 
 [host]
+"test_a2a_adapter.py::test_a_card_that_loads_late_tells_the_host" = ""
+"test_a2a_adapter.py::test_a_host_that_fails_to_take_the_news_leaves_the_card_loaded" = ""
 "test_a2a_adapter.py::test_card_signatures" = ""
 "test_a2a_adapter.py::test_jwks_loading" = ""
 "test_a2a_adapter.py::test_parse_message_never_raises" = ""

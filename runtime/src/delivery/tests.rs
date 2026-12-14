@@ -946,3 +946,59 @@ async fn no_hand_over_starts_while_the_workers_end() {
     assert_eq!(handed, Handed::Retry);
     assert_eq!(calls(&s), Vec::<String>::new());
 }
+
+/// An adapter that says nothing of its capabilities has Python's defaults:
+/// it accepts text and data, has no Agent Card, and answers what triggers
+/// it; one that says answers its own.
+#[test]
+fn an_adapters_capabilities_default_to_the_pythons() {
+    struct Plain;
+    impl Adapter for Plain {
+        fn name(&self) -> &'static str {
+            "plain"
+        }
+        fn deliver(&self, _: &View, _: &Json) -> Handover {
+            unreachable!("not delivered to")
+        }
+        fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+            unreachable!("not told")
+        }
+        fn idle(&self) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+    }
+    struct Carded;
+    impl Adapter for Carded {
+        fn name(&self) -> &'static str {
+            "carded"
+        }
+        fn deliver(&self, _: &View, _: &Json) -> Handover {
+            unreachable!("not delivered to")
+        }
+        fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+            unreachable!("not told")
+        }
+        fn idle(&self) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                accepts: vec!["text".into()],
+                agent_card: Some(Json::Object(vec![(
+                    "name".into(),
+                    Json::String("Planner".into()),
+                )])),
+                answers: false,
+            }
+        }
+    }
+    let defaults = Capabilities::default();
+    assert_eq!(defaults.accepts, ["text", "data"]);
+    assert_eq!(defaults.agent_card, None);
+    assert!(defaults.answers);
+    assert_eq!(Plain.capabilities(), defaults);
+    let own = Carded.capabilities();
+    assert_eq!(own.accepts, ["text"]);
+    assert!(own.agent_card.is_some());
+    assert!(!own.answers);
+}
