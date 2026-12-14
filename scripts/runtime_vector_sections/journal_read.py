@@ -31,6 +31,7 @@ FILE = "runtime-journal-read.json"
 
 DAY = 86_400
 GROUPS = ["gA", "gB", "gC"]
+PAGE = 200  # what one read answers at most (the store's limit)
 
 
 def _seed(rng: random.Random, now: int) -> list[list[Any]]:
@@ -94,6 +95,29 @@ def _seed(rng: random.Random, now: int) -> list[list[Any]]:
     return out
 
 
+def _full(now: int) -> list[list[Any]]:
+    """One more audit row and transcript entry than a read answers (its
+    page, 200), so the page's size is pinned."""
+    out = _seed(random.Random(0), now)[:2]  # noqa: S311 - its two groups only
+    for k in range(PAGE + 1):
+        out.append(
+            [
+                "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, "
+                "decision, reason, class) VALUES ('gA', ?, 'in', 'ac:v0:sender-0', ?, "
+                "'a2a.message', 1, 'allow', '', 'decision')",
+                [now - PAGE + k, f"m{k}"],
+            ]
+        )
+        out.append(
+            [
+                "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner) "
+                "VALUES ('gA', ?, 'in', 'ac:v0:peer', ?, 'a2a.message', '{}')",
+                [now - PAGE + k, f"t{k}"],
+            ]
+        )
+    return out
+
+
 def _answer(call: Any) -> dict[str, Any]:
     try:
         return {"ok": asyncio.run(call)}
@@ -101,7 +125,7 @@ def _answer(call: Any) -> dict[str, Any]:
         return {"error": e.code, "message": str(e)}
 
 
-def _case(gen: Any, rng: random.Random) -> dict[str, Any]:
+def _case(gen: Any, rng: random.Random, full: bool = False) -> dict[str, Any]:
     key = hashlib.sha256(b"agentconnect/test/data-dir-db-key").digest()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "daemon.sqlite3"
@@ -109,7 +133,7 @@ def _case(gen: Any, rng: random.Random) -> dict[str, Any]:
         store = Store(path, key)
         try:
             now = gen.START + 80_000
-            seed = _seed(rng, now)
+            seed = _full(now) if full else _seed(rng, now)
             with store.tx():
                 for sql, params in seed:
                     store._db.execute(sql, params)  # the vectors write the rows as stored
@@ -154,5 +178,5 @@ def vectors(gen: Any) -> dict[str, Any]:
             "testdata/data-dir/daemon.sqlite3 with seeded audit rows, suppressed counts and "
             "transcript entries; each read with its group and after, and its answer or refusal."
         ),
-        "cases": [_case(gen, rng) for _ in range(25)],
+        "cases": [_case(gen, rng) for _ in range(25)] + [_case(gen, rng, full=True)],
     }
