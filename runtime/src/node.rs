@@ -357,6 +357,52 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Self::open_locked(config, keys, clock, timer, transport, options, held)
     }
 
+    /// The relay's REST client. Its `ts` starts at the last one a request
+    /// used, kept in the store, so a restart in the same second never signs
+    /// the same input again (one that isn't a number is a corrupt row, as
+    /// the Python's `int()` of it raises); each new one is kept before it is
+    /// signed.
+    fn rest_client(
+        config: &Config,
+        rest_base: &str,
+        instance: &Arc<Instance>,
+        (clock, timer, transport): (&Arc<dyn Clock>, &Arc<M>, &Arc<T>),
+        databases: &Arc<Databases>,
+    ) -> Result<RelayRest<T, M>, NodeError> {
+        let last_ts = match databases
+            .store()
+            .transaction(|tx| crate::store::kv::get(tx, REST_TS_KEY))?
+        {
+            None => 0,
+            Some(text) => text
+                .parse::<u64>()
+                .map_err(|_| StorageError::Corrupt("kv.relay/rest_ts".into()))?,
+        };
+        // Held weakly: a node that stopped lets its databases and the data
+        // directory's lock go, whatever the REST client keeps. A `ts` it
+        // can't store (a stopped node's, or a failed write) is never signed.
+        let stored = Arc::downgrade(databases);
+        let on_ts = move |ts: u64| -> Result<(), String> {
+            // Never on a thread inside a store transaction: `next_ts`
+            // refuses one before it takes its lock.
+            let databases = stored.upgrade().ok_or("stopped")?;
+            databases
+                .store()
+                .transaction(|tx| crate::store::kv::set(tx, REST_TS_KEY, &ts.to_string()))
+                .map_err(|e| e.to_string())
+        };
+        Ok(RelayRest::new(
+            rest_base,
+            config.relay_host.clone(),
+            Arc::clone(instance),
+            Arc::clone(clock),
+            Arc::clone(timer),
+            Arc::clone(transport),
+            last_ts,
+            Some(Box::new(on_ts)),
+        )?)
+    }
+
     fn open_locked(
         config: &Config,
         keys: Arc<dyn KeyStore>,
@@ -376,15 +422,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // failed database does.
         let tokens = Tokens::load(dir)?;
         let DataDir { mls, daemon } = DataDir::open(dir, keys.as_ref())?;
-        // The last `ts` a REST request used, so a restart in the same second
-        // never signs the same input again; one that isn't a number is a
-        // corrupt row, as the Python's int() of it raises.
-        let last_ts = match daemon.transaction(|tx| crate::store::kv::get(tx, REST_TS_KEY))? {
-            None => 0,
-            Some(text) => text
-                .parse::<u64>()
-                .map_err(|_| StorageError::Corrupt("kv.relay/rest_ts".into()))?,
-        };
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
         let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;
@@ -422,28 +459,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             store: Some(daemon),
             lock: held,
         });
-        // Held weakly: a node that stopped lets its databases and the data
-        // directory's lock go, whatever the REST client keeps. A `ts` it
-        // can't store (a stopped node's, or a failed write) is never signed.
-        let stored = Arc::downgrade(&databases);
-        let on_ts = move |ts: u64| -> Result<(), String> {
-            // Never on a thread inside a store transaction: `next_ts`
-            // refuses one before it takes its lock.
-            let databases = stored.upgrade().ok_or("stopped")?;
-            databases
-                .store()
-                .transaction(|tx| crate::store::kv::set(tx, REST_TS_KEY, &ts.to_string()))
-                .map_err(|e| e.to_string())
-        };
-        let rest = RelayRest::new(
+        let rest = Self::rest_client(
+            config,
             &rest_base,
-            config.relay_host.clone(),
-            Arc::clone(&instance),
-            Arc::clone(&clock),
-            Arc::clone(&timer),
-            Arc::clone(&transport),
-            last_ts,
-            Some(Box::new(on_ts)),
+            &instance,
+            (&clock, &timer, &transport),
+            &databases,
         )?;
         let policy = safety::safety(config, Arc::clone(&clock));
         Ok(Self {
