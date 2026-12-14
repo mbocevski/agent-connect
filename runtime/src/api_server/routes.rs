@@ -26,8 +26,9 @@ enum Segment {
     Param(String),
 }
 
-/// One route.
-#[derive(Clone, Debug, PartialEq)]
+/// One route. Its `Debug` shows where it is served and by what, not its
+/// shapes.
+#[derive(Clone, PartialEq)]
 pub struct Entry {
     /// Its method.
     pub method: String,
@@ -48,6 +49,16 @@ pub struct Entry {
     /// The restricted tier's agent may call it too.
     pub restricted: bool,
     segments: Vec<Segment>,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("handler", &self.handler)
+            .finish_non_exhaustive()
+    }
 }
 
 fn text(v: &Json, key: &str) -> String {
