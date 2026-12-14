@@ -10,6 +10,15 @@
 # the calls to GitHub. Don't wrap a push in the lock yourself. Use it by hand
 # for another heavy run: `scripts/suite-lock.sh just cov`.
 #
+# Runs take the lock in the order they asked for it. `flock` alone wakes any
+# one of its waiters and lets a run that arrives while the lock is free take
+# it, so a run could wait behind later ones for an hour. Each run that has to
+# wait makes a ticket, a file in <lock>.q/ named by the time and its pid,
+# holds a lock on it while it waits, and takes the lock only when every ticket
+# before its own is gone. A ticket whose lock is free belongs to a run that
+# died, and whoever finds it removes it. With no second free descriptor the run
+# waits in `flock` as it used to, unordered.
+#
 # The lock is a file, /tmp/ac-suite.lock, or the one AC_SUITE_LOCK names. A
 # command that is started inside the lock already (a run inside a run, or a
 # push someone wrapped in `flock` on the same file) doesn't wait for itself: it
@@ -44,10 +53,12 @@ refuse() { echo "suite-lock: $1; not running '$command' without the lock" >&2; e
 command="$1"
 inherited=""
 own=""
+second=""
 for ((n = 3; n < 64; n++)); do
     if [[ -e "/dev/fd/$n" ]]; then
         [[ ! -e "$lock" || ! "/dev/fd/$n" -ef "$lock" ]] || inherited="$inherited $n"
     elif [[ "$n" -le 9 ]]; then
+        second="$own"
         own="$n"
     fi
 done
@@ -68,20 +79,90 @@ taken=$?
 # 1 is `flock -n` saying someone has the lock. Anything else is the lock not
 # working, which is not a reason to wait and less of one to run.
 [[ "$taken" == 0 || "$taken" == 1 ]] || refuse "flock failed on $lock (exit $taken)"
-if [[ "$taken" == 1 ]]; then
+
+qdir="$lock.q"
+ticket=""
+# Whether any ticket is there: someone is, or was, in line.
+queue_has_tickets() {
+    local t
+    for t in "$qdir"/*; do
+        [[ ! -e "$t" ]] || return 0
+    done
+    return 1
+}
+say_waiting() {
+    if [[ "$waited_for_it" == 0 ]]; then
+        echo "suite-lock: another test run has the lock ($lock); waiting for it" >&2
+        waited_for_it=1
+    fi
+}
+
+have=0
+if [[ "$taken" == 0 ]]; then
+    # Free. It is ours at once unless others are in line, in which case it is theirs first.
+    if queue_has_tickets; then flock -u "$own"; else have=1; fi
+else
     # Held. By whoever started us, if one of the inherited descriptors can take
     # it again: only the description that holds a lock can.
-    ours=0
     for fd in $inherited; do
         if flock -n "$fd" 2>/dev/null; then
-            ours=1
+            have=2
             break
         fi
     done
-    if [[ "$ours" == 0 ]]; then
-        echo "suite-lock: another test run has the lock ($lock); waiting for it" >&2
-        waited_for_it=1
-        flock "$own" || refuse "waiting for $lock failed"
+fi
+
+if [[ "$have" == 0 ]]; then
+    # A ticket, held (locked) for as long as this run waits, when a second
+    # descriptor is free for it and the lock on it works.
+    if [[ -n "$second" ]]; then
+        mkdir -m 1777 "$qdir" 2>/dev/null || true
+        for _ in 1 2 3; do
+            now="$(date +%s%N 2>/dev/null)"
+            case "$now" in *[!0-9]* | "") now="$(date +%s)000000000" ;; esac
+            candidate="$qdir/$(printf '%020d' "$now")-$$"
+            if eval "exec $second>\"\$candidate\"" 2>/dev/null && flock -n "$second" 2>/dev/null; then
+                chmod 666 "$candidate" 2>/dev/null || true
+                # Not removed by someone who saw it before it was locked.
+                if [[ -e "$candidate" ]]; then
+                    ticket="$candidate"
+                    break
+                fi
+            fi
+            eval "exec $second>&-" 2>/dev/null
+        done
+    fi
+    # Said once the ticket is made: a run that says it waits is in line.
+    [[ "$taken" == 0 ]] || say_waiting
+    if [[ -n "$ticket" ]]; then
+        trap 'rm -f "$ticket"; exit 143' TERM
+        trap 'rm -f "$ticket"; exit 130' INT
+        trap 'rm -f "$ticket"' EXIT
+        while :; do
+            ahead=0
+            for t in "$qdir"/*; do
+                [[ -e "$t" ]] || continue
+                [[ "$t" != "$ticket" ]] || break
+                # Locked by a run that is waiting, or free: its run is gone.
+                if flock -n "$t" true 2>/dev/null; then
+                    rm -f "$t"
+                else
+                    ahead=1
+                    break
+                fi
+            done
+            [[ "$ahead" == 1 ]] || break
+            say_waiting
+            sleep "${AC_SUITE_LOCK_POLL:-2}"
+        done
+    fi
+    # Next in line: the lock is held, if at all, by the run that is ending.
+    flock "$own" || refuse "waiting for $lock failed"
+    if [[ -n "$ticket" ]]; then
+        rm -f "$ticket"
+        eval "exec $second>&-" 2>/dev/null
+        trap - EXIT TERM INT
+        ticket=""
     fi
 fi
 waited=$((SECONDS - started))
