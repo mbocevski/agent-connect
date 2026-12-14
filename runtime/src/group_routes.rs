@@ -8,8 +8,8 @@
 //!   them, `policy_changes`). The agent may only turn `require_verified`
 //!   on, which tightens the gate (SPEC §10.4): any other field, or turning
 //!   it off, is the human's (`403 human_only`).
-//! - **Role** and **owner** are the human's alone; the node's methods take
-//!   its proof.
+//! - **Role**, **owner** and a member's **removal** are the human's alone;
+//!   the node's methods take its proof.
 
 use crate::errors::ApiError;
 use crate::pyjson::Json;
@@ -97,4 +97,26 @@ pub fn owner_request(body: &Json) -> Result<(String, bool), ApiError> {
         Some(_) => return Err(bad("keep_admin must be a boolean")),
     };
     Ok((string(body, "identity", None)?, keep))
+}
+
+/// `POST /v0/groups/{gid}/members/{identity}/remove`'s request (`_remove`):
+/// the instances to remove, or `None` for the whole member (no
+/// `instances`, or `null`).
+///
+/// # Errors
+///
+/// `400 bad_request` for `instances` that aren't a list of strings.
+pub fn remove_request(body: &Json) -> Result<Option<Vec<String>>, ApiError> {
+    match body.get("instances") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|i| match i {
+                Json::String(s) => Ok(s.clone()),
+                _ => Err(bad("instances must be a list of instance ids")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(bad("instances must be a list of instance ids")),
+    }
 }

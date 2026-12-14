@@ -14,7 +14,9 @@ use super::super::tx::InTx;
 use super::{Caller, Stop};
 use crate::errors::ApiError;
 use crate::freshness;
-use crate::group_routes::{PolicyCall, owner_request, policy_request, role_request};
+use crate::group_routes::{
+    PolicyCall, owner_request, policy_request, remove_request, role_request,
+};
 use crate::groups;
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport};
@@ -178,6 +180,46 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let answer = groups::transfer_to(&host, group_id, &identity, keep_admin)
                 .map(|status| json_object! {"status": status})
                 .map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/members/{identity}/remove` (`ApiServer._remove`):
+    /// queue the commit removing another member (`remove_member`), or some
+    /// of a member's instances (`instances`, `remove_instances`). The
+    /// human's only.
+    ///
+    /// # Errors
+    ///
+    /// `bad_request`, `not_found`, `501 not_ported`, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    /// use agentconnect_runtime::pyjson::Json;
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.remove_member("gA", "ac:v0:x", &Json::Null);
+    /// }
+    /// ```
+    pub fn remove_member(
+        &self,
+        _human: &Human<'_>,
+        group_id: &str,
+        identity: &str,
+        body: &Json,
+    ) -> Result<Json, ApiError> {
+        let instances = remove_request(body)?;
+        let me = self.me();
+        let mine = self.instance.cert().instance_id_hex();
+        self.route(|t| {
+            let host = GroupsHost::new(t);
+            let answer =
+                groups::remove(&host, group_id, identity, instances.as_deref(), &me, &mine)
+                    .map(|()| json_object! {"status": "removing"})
+                    .map_err(Stop::from);
             (answer, host.seam())
         })
     }

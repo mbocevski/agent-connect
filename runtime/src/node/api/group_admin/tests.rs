@@ -194,3 +194,80 @@ async fn an_anchor_that_cant_hold_the_group_is_warned_about() {
     );
     assert_eq!(answer["status"], "committing");
 }
+
+/// The human removes another member: the removal's commit is queued and
+/// the route says `removing`. A member that isn't there, this identity as a
+/// whole, or this instance among some instances is refused, and nothing is
+/// queued.
+#[tokio::test]
+async fn a_member_is_removed_by_a_queued_commit() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let peer = "ac:v0:peer";
+    node.tx(|tx| {
+        tx.execute(
+            "INSERT INTO members (group_id, identity, instances) VALUES (?, ?, ?)",
+            &[
+                SqlValue::Text(group.clone()),
+                SqlValue::Text(peer.into()),
+                SqlValue::Text(r#"[{"instance_id": "0101010101010101"}]"#.into()),
+            ],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    let me = node.me();
+    let mine = node.instance.cert().instance_id_hex();
+    let code = |r: Result<Json, ApiError>| {
+        let e = r.unwrap_err();
+        (e.status, e.code, e.message)
+    };
+    assert_eq!(
+        code(node.remove_member(&human, &group, "ac:v0:nobody", &body(&json!({})))).2,
+        "no such other member"
+    );
+    assert_eq!(
+        code(node.remove_member(&human, &group, &me, &body(&json!({})))).2,
+        "no such other member"
+    );
+    assert_eq!(
+        code(node.remove_member(&human, &group, &me, &body(&json!({"instances": [mine]})))).0,
+        400
+    );
+    assert_eq!(
+        code(node.remove_member(&human, &group, peer, &body(&json!({"instances": "x"})))).0,
+        400
+    );
+    assert_eq!(outbox_commits(&node), 0);
+    let answer = node
+        .remove_member(&human, &group, peer, &body(&json!({})))
+        .unwrap();
+    assert_eq!(status(&answer), "removing");
+    let answer = node
+        .remove_member(
+            &human,
+            &group,
+            peer,
+            &body(&json!({"instances": ["0101010101010101"]})),
+        )
+        .unwrap();
+    assert_eq!(status(&answer), "removing");
+    let payloads: Vec<Value> = query(
+        &node,
+        "SELECT payload FROM outbox WHERE kind = 'commit' ORDER BY seq",
+    )
+    .iter()
+    .map(|r| match &r[0] {
+        SqlValue::Text(t) => serde_json::from_str::<Value>(t).unwrap()["intent"].clone(),
+        other => panic!("{other:?}"),
+    })
+    .collect();
+    assert_eq!(
+        payloads,
+        [
+            json!({"type": "remove", "identity": peer}),
+            json!({"type": "remove_instances", "identity": peer, "instances": ["0101010101010101"]}),
+        ]
+    );
+}
