@@ -814,6 +814,37 @@ mod tests {
         );
     }
 
+    /// A hop the store can't read never keeps a message from failing alone
+    /// (`_guard_failed` logs it): the loop guard lets it pass.
+    #[test]
+    fn a_hop_that_cant_be_read_lets_the_failure_through() {
+        let (_dir, node, group) = node();
+        let row = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| groups::get(tx, &group))
+            .unwrap()
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "reply_to": ["AAAAAAAAAAAAAAAAAAAAAA"], "body": {}});
+        let Value::Object(inner) = inner else {
+            unreachable!()
+        };
+        let passed = node.transact(None, |t| {
+            t.stored(|tx| {
+                tx.execute("ALTER TABLE hops RENAME TO hops_away", &[])
+                    .map(drop)
+            })?;
+            let verdict = guard_failed(t, &row, &inner);
+            t.stored(|tx| {
+                tx.execute("ALTER TABLE hops_away RENAME TO hops", &[])
+                    .map(drop)
+            })?;
+            verdict
+        });
+        assert_eq!(passed, Ok(()));
+    }
+
     /// What the node doesn't run yet keeps the message waiting, nothing
     /// written: a commit the core merged (its group marked out of sync), a
     /// Welcome the core joined (its group recorded), and a message whose
