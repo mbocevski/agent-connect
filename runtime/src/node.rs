@@ -83,6 +83,7 @@ mod joins;
 mod knocks;
 mod listing;
 mod notify;
+mod outbox;
 mod route;
 mod safety;
 mod sas;
@@ -288,6 +289,8 @@ pub struct Node<T: Transport, M: Timer> {
     events: events::EventsState,
     /// Queueing's wake-ups of the outbox.
     send: send::SendState,
+    /// The outbox worker's scheduling.
+    outbox: outbox::OutboxState,
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
     /// Wakes the group timer (`GroupService.wake`).
@@ -513,6 +516,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             send: send::SendState::default(),
+            outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
@@ -704,6 +708,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // here (`announce_inert`), read from the isolation the host set
         // before this start (`Node::set_isolation`).
         self.announce_inert();
+        // The queued rows, sealed and sent.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "outbox", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.outbox_worker().await })
+        });
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
     }

@@ -66,6 +66,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.send.wake.notify_one();
     }
 
+    /// Resolves once the outbox is woken (at once if it was woken since
+    /// the worker last waited).
+    pub(super) fn outbox_woken(&self) -> tokio::sync::futures::Notified<'_> {
+        self.send.wake.notified()
+    }
+
     /// How many times the outbox was woken.
     #[must_use]
     pub fn outbox_wakes(&self) -> u64 {
@@ -1392,6 +1398,23 @@ mod tests {
         assert_eq!(named(&map(json!({"to": ["*"]}))), Vec::<String>::new());
         assert_eq!(named(&map(json!({"to": ["ac:v0:a", 7]}))), ["ac:v0:a", "7"]);
         let (_dir, node, group) = node();
+        // A second seam keeps the first's port, on either side.
+        node.transact(None, |t| {
+            let sender = sender(t);
+            sender.hit("first");
+            sender.hit("second");
+            assert_eq!(sender.seam.get(), Some("first"));
+            let mut tx = t.lend();
+            let steps = Steps::new(t, &mut **tx);
+            let _ = steps.hit("first");
+            assert_eq!(
+                steps.hit("second"),
+                Stop::Error("not_ported: second".into())
+            );
+            assert_eq!(steps.seam(), Some("first"));
+            Ok::<(), Failure>(())
+        })
+        .unwrap();
         overrides(&node, &group, &json!({"transcript": true}));
         node.transact(None, |t| {
             let sender = sender(t);

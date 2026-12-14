@@ -228,7 +228,10 @@ async fn row_failed<H: WorkerHost + ?Sized>(
 ///
 /// A store failure that isn't an unreadable row (the caller backs off), or
 /// a failure telling whoever waits on a failed row.
-pub async fn step<H: WorkerHost + ?Sized>(host: &H, sched: &mut dyn Sched) -> Result<(), Stop> {
+pub async fn step<H: WorkerHost + ?Sized>(
+    host: &H,
+    sched: &mut (dyn Sched + Send),
+) -> Result<(), Stop> {
     // Before the row is chosen: a row picked while the link was down would
     // otherwise go right after the reconnect, past the wait for the drain.
     host.wait_connected().await;
