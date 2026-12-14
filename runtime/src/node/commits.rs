@@ -1224,7 +1224,7 @@ mod tests {
         let (_dir, node, group, _peer) = connected().await;
         let c = Committer::new(&node);
         let own = format!("{:016x}", node.instance().instance_id());
-        for intent in [
+        for (i, intent) in [
             r#"{"type": "update"}"#.to_owned(),
             r#"{"type": "remove", "identity": "ac:v0:nobody"}"#.to_owned(),
             format!(r#"{{"type": "remove_instances", "instances": ["{own}"]}}"#),
@@ -1233,12 +1233,13 @@ mod tests {
             r#"{"type": "withdraw_votes"}"#.to_owned(),
             r#"{"type": "present"}"#.to_owned(),
             r#"{"type": 5}"#.to_owned(),
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             let built = c.build(&group, &pyjson::loads(intent.as_bytes(), 8).unwrap());
-            assert!(
-                !matches!(built, Err(NotBuilt::Retry(_))),
-                "{intent}: {built:?}"
-            );
+            // By its place in the list: an intent may hold an instance id.
+            assert!(!matches!(built, Err(NotBuilt::Retry(_))), "intent {i}");
             c.discard_pending_commit(&group);
         }
         assert_eq!(c.now(), node.now_secs());
