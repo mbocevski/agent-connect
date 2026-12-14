@@ -395,6 +395,32 @@ async def test_a_message_with_no_journal_entry_is_settled_bare(group: GroupFixtu
     assert b.daemon.store.inbox_state(a.daemon.mailbox, "no-entry") is None
 
 
+async def test_a_hostile_sender_is_recorded_by_its_digest_only(group: GroupFixture) -> None:
+    """A sender a peer chose that is too long, or holds a line break or a
+    control character, is never recorded as it came, whether its failure
+    is recorded in full or bare: its rows name a digest of it, its reports
+    name ``invalid``, and its redelivery is still recognised."""
+    (_a, b), gid = await group(2)
+    e = b.daemon
+    hostile = "x" * 5000 + "\nforged: line\x00"
+    env = {"sender": hostile, "msg_id": "m-h", "group_id": gid, "kind": "application"}
+    assert await e._fail_message(env, ValueError("x"), checked=False) == "failed"
+    clean = engine_module._failed_env(env)["sender"]
+    assert clean.startswith("invalid:")
+    assert e.store.inbox_state(f"unchecked:{clean}", "m-h") == "failed"
+    assert audit_row(b, gid, "m-h")["sender"] == "unverified:invalid"
+    (failed,) = events(b, "message_failed")
+    assert (failed["sender"], failed["claimed_sender"]) == ("unverified", "invalid")
+    assert await e._fail_message(env, ValueError("x"), checked=False) == "failed"
+    assert len(events(b, "message_failed")) == 1, "its redelivery is recognised"
+    bare = {**env, "msg_id": "m-b"}
+    assert await e._fail_bare(bare)
+    assert e.store.inbox_state(f"unchecked:{clean}", "m-b") == "failed"
+    recorded = json.dumps([e.store.audit(gid), events(b, "message_failed")])
+    assert "forged" not in recorded
+    assert "x" * 100 not in recorded
+
+
 async def test_followups_and_bookkeeping_edges(
     group: GroupFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
