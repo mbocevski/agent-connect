@@ -55,6 +55,8 @@
 
 pub mod after_commit;
 pub mod agent_card;
+#[cfg(feature = "native")]
+pub mod api_server;
 pub mod approvals;
 pub mod backoff;
 pub mod budget;

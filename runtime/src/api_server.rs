@@ -1,0 +1,864 @@
+//! The local API's server (`ApiServer`, ADR-011 §3): its Unix socket, one
+//! request per connection, read and answered as the Python server reads and
+//! answers it.
+//!
+//! A connection is counted as pending until its request line and headers
+//! have arrived ([`pending`]): past a limit, one that hasn't finished gives
+//! way and is answered 503 `busy`. The head must arrive within
+//! [`HEADER_TIMEOUT_MS`] and the whole request within
+//! [`READ_TIMEOUT_MS`], or it is answered 408. The head is read by
+//! [`head`], which refuses anything ambiguous. What a request is routed to,
+//! who may call it and what it answers are [`Routes`]'s; a route refused
+//! before its body is read has that body read anyway, so the answer isn't
+//! lost to a reset. Every answer is [`reply`]'s: JSON, then the connection
+//! closes.
+//!
+//! Nothing of a request or an answer is logged: only that a connection was
+//! evicted, or that a route failed by its kind.
+
+pub mod gate;
+pub mod head;
+pub mod pending;
+pub mod reply;
+pub mod socket;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{oneshot, watch};
+
+use self::gate::{Gate, PeerCred};
+use self::head::{Bad, Head, MAX_BODY, MAX_HEADER};
+use self::pending::Entry;
+use crate::platform::{Clock, Timer};
+use crate::pyjson::Json;
+use crate::send::BoxFuture;
+
+/// How long the request line and headers may take, in ms
+/// (`HEADER_TIMEOUT`).
+pub const HEADER_TIMEOUT_MS: u64 = 2_000;
+
+/// How long a whole request may take, in ms (`READ_TIMEOUT`).
+pub const READ_TIMEOUT_MS: u64 = 10_000;
+
+/// An answer: its status and its JSON. Its `Debug` shows the status and
+/// an error's code only: a route's answer may carry a secret (an invite's
+/// URL, an identity export).
+#[derive(Clone, PartialEq)]
+pub struct Answer {
+    /// Its status.
+    pub status: u16,
+    /// Its body.
+    pub payload: Json,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = match self.payload.get("code") {
+            Some(Json::String(code)) => Some(code.as_str()),
+            _ => None,
+        };
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .field("code", &code)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Answer {
+    /// An error answer, `{"code", "message"}`.
+    #[must_use]
+    pub fn error(status: u16, code: &str, message: &str) -> Self {
+        Self {
+            status,
+            payload: reply::error(code, message),
+        }
+    }
+
+    fn bad(bad: Bad) -> Self {
+        let (status, code, message) = bad.answer();
+        Self::error(status, code, message)
+    }
+}
+
+/// What the server knows of a connection: the socket it came on and what
+/// the gate let in ([`gate::Admitted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conn {
+    /// It came on the restricted tier's socket.
+    pub restricted: bool,
+    /// Its peer's uid, with the separate-OS-user mode on.
+    pub peer: Option<u32>,
+    /// The human's token is taken from this peer.
+    pub human_allowed: bool,
+    /// The restricted tier's token is taken from this peer.
+    pub restricted_allowed: bool,
+}
+
+/// What a request is routed to and what it answers: the route table, the
+/// admission and the routes themselves.
+pub trait Routes: Send + Sync + 'static {
+    /// A request routed, ready to run with its body.
+    type Route: Send;
+
+    /// The route for `head` on `conn`, or the answer that refuses it
+    /// before its body is read (`_route`).
+    ///
+    /// # Errors
+    ///
+    /// The refusal's answer.
+    fn route(&self, head: &Head, conn: &Conn) -> Result<Self::Route, Answer>;
+
+    /// Run `route` with its body (`_run`).
+    fn run(&self, route: Self::Route, body: Vec<u8>) -> BoxFuture<'_, Answer>;
+}
+
+/// An unfinished connection: the policy's view, and how to make it give
+/// way.
+struct Slot {
+    entry: Entry,
+    evict: Option<oneshot::Sender<()>>,
+}
+
+/// What every connection's task shares.
+struct Shared<R: Routes, M: Timer> {
+    routes: R,
+    gate: Arc<dyn Gate>,
+    clock: Arc<dyn Clock>,
+    timer: Arc<M>,
+    /// The socket a connection came on, touched as it is used.
+    paths: [Option<PathBuf>; 2],
+    pending: Mutex<Vec<Slot>>,
+    next: AtomicU64,
+    stop: watch::Receiver<bool>,
+    /// Connections being served, for [`Server::stop`] to wait for.
+    active: watch::Sender<usize>,
+}
+
+fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The server, listening.
+pub struct Server {
+    path: PathBuf,
+    restricted: Option<PathBuf>,
+    stop: watch::Sender<bool>,
+    active: watch::Receiver<usize>,
+    accepts: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Server {
+    /// Bind the socket configured at `configured`, and the restricted
+    /// tier's if `gate` names one, open them as `gate` says, and serve
+    /// them (`ApiServer.start`).
+    ///
+    /// # Errors
+    ///
+    /// The sockets' ([`socket::bind`]), or the gate's in opening them.
+    pub fn start<R: Routes, M: Timer + 'static>(
+        configured: &Path,
+        routes: R,
+        gate: Arc<dyn Gate>,
+        clock: Arc<dyn Clock>,
+        timer: Arc<M>,
+    ) -> std::io::Result<Self> {
+        let (listener, path) = socket::bind(configured)?;
+        gate.publish(&path)?;
+        let restricted_tier = match gate.restricted_socket() {
+            Some(at) => {
+                let (listener, at) = socket::bind_exactly(&at)?;
+                gate.publish_restricted(&at)?;
+                Some((listener, at))
+            }
+            None => None,
+        };
+        let (stop, stopped) = watch::channel(false);
+        let (active, idle) = watch::channel(0usize);
+        let restricted = restricted_tier.as_ref().map(|(_, at)| at.clone());
+        let shared = Arc::new(Shared {
+            routes,
+            gate,
+            clock,
+            timer,
+            paths: [Some(path.clone()), restricted.clone()],
+            pending: Mutex::new(Vec::new()),
+            next: AtomicU64::new(0),
+            stop: stopped,
+            active,
+        });
+        tracing::info!(transport = "unix", "api_listening");
+        let mut accepts = vec![tokio::spawn(accept(listener, Arc::clone(&shared), false))];
+        if let Some((listener, _)) = restricted_tier {
+            accepts.push(tokio::spawn(accept(listener, shared, true)));
+        }
+        Ok(Self {
+            path,
+            restricted,
+            stop,
+            active: idle,
+            accepts,
+        })
+    }
+
+    /// Where it listens.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stop accepting, close every connection, wait for their tasks, and
+    /// remove the socket (`ApiServer.stop`).
+    pub async fn stop(mut self) {
+        let _ = self.stop.send(true);
+        for accept in self.accepts.drain(..) {
+            let _ = accept.await;
+        }
+        let _ = self.active.wait_for(|n| *n == 0).await;
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(tier) = &self.restricted {
+            let _ = std::fs::remove_file(tier);
+        }
+    }
+}
+
+async fn accept<R: Routes, M: Timer + 'static>(
+    listener: UnixListener,
+    shared: Arc<Shared<R, M>>,
+    restricted: bool,
+) {
+    let mut stop = shared.stop.clone();
+    loop {
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                shared.active.send_modify(|n| *n += 1);
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    serve(&shared, stream, restricted).await;
+                    shared.active.send_modify(|n| *n -= 1);
+                });
+            }
+        }
+    }
+}
+
+fn now_ms(clock: &dyn Clock) -> u64 {
+    clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// How reading a request ended short of its answer.
+enum Cut {
+    /// Answer this.
+    Answer(Answer),
+    /// Gave way to a newer connection: answer 503 `busy`.
+    Evicted,
+    /// The server is stopping, or the peer is gone: answer nothing.
+    Closed,
+}
+
+/// One connection: its request read, routed and answered (`_serve_one`).
+async fn serve<R: Routes, M: Timer>(
+    shared: &Shared<R, M>,
+    mut stream: UnixStream,
+    restricted: bool,
+) {
+    if let Some(path) = &shared.paths[usize::from(restricted)] {
+        socket::touch(path);
+    }
+    // The gate first, before a byte is read (`PeerGate.admit`).
+    let peer = stream.peer_cred().ok().map(|c| PeerCred {
+        uid: c.uid(),
+        gid: c.gid(),
+        pid: c.pid(),
+    });
+    let Some(admitted) = shared.gate.admit(peer, restricted) else {
+        let refused = Answer::error(403, "peer_refused", "user refused");
+        let _ = stream
+            .write_all(&reply::reply(refused.status, &refused.payload))
+            .await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+    let conn = Conn {
+        restricted,
+        peer: admitted.uid,
+        human_allowed: admitted.human_allowed,
+        restricted_allowed: admitted.restricted_allowed,
+    };
+    let id = shared.next.fetch_add(1, Ordering::Relaxed);
+    let started = shared.clock.now();
+    let mut evicted = admit(shared, id, conn.peer, started);
+    let answer = match request(shared, &mut stream, conn, id, started, &mut evicted).await {
+        Ok(answer) | Err(Cut::Answer(answer)) => Some(answer),
+        Err(Cut::Evicted) => {
+            tracing::info!("api_connection_evicted");
+            Some(Answer::error(503, "busy", "too many unfinished requests"))
+        }
+        Err(Cut::Closed) => None,
+    };
+    unpend(shared, id);
+    if let Some(answer) = answer {
+        let _ = stream
+            .write_all(&reply::reply(answer.status, &answer.payload))
+            .await;
+        let _ = stream.shutdown().await;
+    }
+}
+
+/// Count a new connection as pending, making one give way if the limits
+/// say so (`_admit`). The receiver it is told on if it gives way.
+fn admit<R: Routes, M: Timer>(
+    shared: &Shared<R, M>,
+    id: u64,
+    peer: Option<u32>,
+    at: SystemTime,
+) -> oneshot::Receiver<()> {
+    let now = now_ms(shared.clock.as_ref());
+    let mut pending = lock(&shared.pending);
+    let entries: Vec<Entry> = pending.iter().map(|s| s.entry.clone()).collect();
+    if let Some(victim) = pending::give_way(&entries, peer, now)
+        && let Some(at) = pending.iter().position(|s| s.entry.id == victim)
+        && let Some(evict) = pending.remove(at).evict
+    {
+        let _ = evict.send(());
+    }
+    let (tell, told) = oneshot::channel();
+    pending.push(Slot {
+        entry: Entry {
+            id,
+            peer,
+            since_ms: now_ms_at(at),
+            started: false,
+        },
+        evict: Some(tell),
+    });
+    told
+}
+
+fn now_ms_at(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn unpend<R: Routes, M: Timer>(shared: &Shared<R, M>, id: u64) -> Option<Slot> {
+    let mut pending = lock(&shared.pending);
+    let at = pending.iter().position(|s| s.entry.id == id)?;
+    Some(pending.remove(at))
+}
+
+fn mark_started<R: Routes, M: Timer>(shared: &Shared<R, M>, id: u64) {
+    if let Some(slot) = lock(&shared.pending).iter_mut().find(|s| s.entry.id == id) {
+        slot.entry.started = true;
+    }
+}
+
+/// Read up to `want` more bytes into `buf`, within `deadline`, unless told
+/// to give way or to stop.
+async fn read_more<R: Routes, M: Timer>(
+    shared: &Shared<R, M>,
+    stream: &mut UnixStream,
+    buf: &mut Vec<u8>,
+    want: usize,
+    deadline: SystemTime,
+    evicted: &mut oneshot::Receiver<()>,
+) -> Result<(), Cut> {
+    let mut chunk = vec![0u8; want.clamp(1, 64 << 10)];
+    let mut stop = shared.stop.clone();
+    tokio::select! {
+        read = stream.read(&mut chunk) => match read {
+            Ok(0) | Err(_) => Err(Cut::Answer(Answer::bad(Bad::Malformed))),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                Ok(())
+            }
+        },
+        told = &mut *evicted => match told {
+            Ok(()) => Err(Cut::Evicted),
+            // Its slot is held while it reads, so this can't happen; were
+            // it to, the connection closes rather than reading on unwatched.
+            Err(_) => Err(Cut::Closed),
+        },
+        _ = stop.wait_for(|s| *s) => Err(Cut::Closed),
+        () = shared.timer.sleep_until(deadline) => Err(Cut::Answer(Answer::bad(Bad::Timeout))),
+    }
+}
+
+/// Read, route and run one request (`_request`).
+async fn request<R: Routes, M: Timer>(
+    shared: &Shared<R, M>,
+    stream: &mut UnixStream,
+    conn: Conn,
+    id: u64,
+    started: SystemTime,
+    evicted: &mut oneshot::Receiver<()>,
+) -> Result<Answer, Cut> {
+    let head_by = started + Duration::from_millis(HEADER_TIMEOUT_MS);
+    let all_by = started + Duration::from_millis(READ_TIMEOUT_MS);
+    let mut buf = Vec::new();
+    let end = loop {
+        match head::end_of_head(&buf) {
+            Ok(Some(end)) => break end,
+            Ok(None) => {}
+            Err(bad) => return Err(Cut::Answer(Answer::bad(bad))),
+        }
+        // Never more than the head's reach before the blank line is found.
+        let want = (MAX_HEADER + 5).saturating_sub(buf.len());
+        let had = buf.len();
+        read_more(shared, stream, &mut buf, want, head_by.min(all_by), evicted).await?;
+        if had == 0 {
+            mark_started(shared, id);
+        }
+    };
+    // Its head arrived: it never gives way now. Its slot is kept while its
+    // body is read, so its eviction channel stays open.
+    let mut slot = unpend(shared, id);
+    let parsed = head::parse(&buf[..end]).map_err(|bad| Cut::Answer(Answer::bad(bad)))?;
+    let mut body = buf.split_off(end);
+    let routed = shared.routes.route(&parsed, &conn);
+    if routed.is_err() && parsed.length > 0 {
+        // Refused before its body was read: read the body (so the answer
+        // isn't lost to a reset) as an unfinished connection again.
+        if let Some(slot) = slot.take() {
+            lock(&shared.pending).push(slot);
+        }
+    }
+    while body.len() < parsed.length {
+        let want = parsed.length - body.len();
+        read_more(shared, stream, &mut body, want, all_by, evicted).await?;
+    }
+    body.truncate(parsed.length.min(MAX_BODY));
+    drop(slot);
+    match routed {
+        Err(answer) => Err(Cut::Answer(answer)),
+        Ok(route) => Ok(shared.routes.run(route, body).await),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{FakeClock, ManualTimer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Echoes the method, target and body; refuses `/refused` before its
+    /// body is read.
+    struct Echo;
+
+    impl Routes for Echo {
+        type Route = (String, String);
+
+        fn route(&self, head: &Head, _: &Conn) -> Result<Self::Route, Answer> {
+            if head.target == "/refused" {
+                return Err(Answer::error(401, "unauthorized", "no"));
+            }
+            Ok((head.method.clone(), head.target.clone()))
+        }
+
+        fn run(&self, (method, target): Self::Route, body: Vec<u8>) -> BoxFuture<'_, Answer> {
+            Box::pin(async move {
+                Answer {
+                    status: 200,
+                    payload: Json::Array(vec![
+                        Json::String(method),
+                        Json::String(target),
+                        Json::String(String::from_utf8_lossy(&body).into_owned()),
+                    ]),
+                }
+            })
+        }
+    }
+
+    struct Up {
+        _dir: tempfile::TempDir,
+        server: Server,
+        timer: Arc<ManualTimer>,
+    }
+
+    fn up() -> Up {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let server = Server::start(
+            &dir.path().join("agentconnectd.sock"),
+            Echo,
+            Arc::new(gate::OpenGate),
+            clock,
+            Arc::clone(&timer),
+        )
+        .unwrap();
+        Up {
+            _dir: dir,
+            server,
+            timer,
+        }
+    }
+
+    async fn exchange(up: &Up, request: &[u8]) -> String {
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        s.write_all(request).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    fn json_of(answer: &str) -> &str {
+        answer.split("\r\n\r\n").nth(1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_is_routed_run_and_answered_once() {
+        let up = up();
+        let answer = exchange(
+            &up,
+            b"POST /v0/x HTTP/1.1\r\nContent-Length: 2\r\n\r\nhiEXTRA",
+        )
+        .await;
+        assert_eq!(
+            answer,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 23\r\n\
+             connection: close\r\n\r\n[\"POST\", \"/v0/x\", \"hi\"]"
+        );
+        up.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn what_isnt_a_request_is_refused_as_the_python_refuses_it() {
+        let up = up();
+        for (request, status, code) in [
+            (&b"nonsense\r\n\r\n"[..], 400, "bad_request"),
+            (
+                b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                400,
+                "bad_request",
+            ),
+            (
+                b"GET / HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n",
+                413,
+                "too_large",
+            ),
+            (
+                b"GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+                413,
+                "too_large",
+            ),
+            // Cut short: the peer is gone before its body arrives.
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab",
+                400,
+                "bad_request",
+            ),
+        ] {
+            let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+            s.write_all(request).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+            assert!(
+                json_of(&answer).contains(&format!("\"code\": \"{code}\"")),
+                "{answer}"
+            );
+        }
+        // Headers past the reader's reach: exactly what it reads before it
+        // gives up, so nothing is left unread to reset the answer.
+        let mut long = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        long.resize(MAX_HEADER + 5, b'a');
+        assert!(exchange(&up, &long).await.starts_with("HTTP/1.1 400 "));
+        up.server.stop().await;
+    }
+
+    /// A route refused before its body is read has the body read anyway,
+    /// then answers its refusal.
+    #[tokio::test]
+    async fn a_refused_route_reads_its_body_before_it_answers() {
+        let up = up();
+        let answer = exchange(
+            &up,
+            b"POST /refused HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc",
+        )
+        .await;
+        assert!(
+            answer.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{answer}"
+        );
+        assert_eq!(
+            json_of(&answer),
+            r#"{"code": "unauthorized", "message": "no"}"#
+        );
+        up.server.stop().await;
+    }
+
+    async fn waiting(timer: &ManualTimer, n: usize) {
+        while timer.waiting() < n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A head not in within `HEADER_TIMEOUT_MS`, or a request not in within
+    /// `READ_TIMEOUT_MS`, is answered 408.
+    #[tokio::test]
+    async fn a_request_too_slow_is_answered_408() {
+        let up = up();
+        let mut slow_head = UnixStream::connect(up.server.path()).await.unwrap();
+        slow_head.write_all(b"GET / HT").await.unwrap();
+        waiting(&up.timer, 1).await;
+        up.timer.advance(Duration::from_millis(HEADER_TIMEOUT_MS));
+        let mut answer = String::new();
+        slow_head.read_to_string(&mut answer).await.unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "{answer}"
+        );
+        assert!(json_of(&answer).contains("request not received in time"));
+
+        let mut slow_body = UnixStream::connect(up.server.path()).await.unwrap();
+        slow_body
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab")
+            .await
+            .unwrap();
+        waiting(&up.timer, 1).await;
+        up.timer.advance(Duration::from_millis(HEADER_TIMEOUT_MS));
+        tokio::task::yield_now().await;
+        up.timer
+            .advance(Duration::from_millis(READ_TIMEOUT_MS - HEADER_TIMEOUT_MS));
+        let mut answer = String::new();
+        slow_body.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        up.server.stop().await;
+    }
+
+    /// Past `MAX_PENDING` unfinished connections, one that waited and sent
+    /// nothing gives way, answered 503 busy.
+    #[tokio::test]
+    async fn an_unfinished_connection_gives_way_answered_busy() {
+        let up = up();
+        let mut held = Vec::new();
+        for _ in 0..pending::MAX_PENDING {
+            held.push(UnixStream::connect(up.server.path()).await.unwrap());
+        }
+        waiting(&up.timer, pending::MAX_PENDING).await;
+        // They have waited long enough to give way (on the node's clock).
+        up.timer
+            .advance(Duration::from_millis(pending::EVICT_AFTER_MS));
+        let _newer = UnixStream::connect(up.server.path()).await.unwrap();
+        let mut answer = String::new();
+        held[0].read_to_string(&mut answer).await.unwrap();
+        assert_eq!(
+            answer,
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+             content-length: 59\r\nconnection: close\r\n\r\n\
+             {\"code\": \"busy\", \"message\": \"too many unfinished requests\"}"
+        );
+        drop(held);
+        up.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stopping_closes_the_connections_and_removes_the_socket() {
+        let up = up();
+        let path = up.server.path().to_owned();
+        let mut open = UnixStream::connect(&path).await.unwrap();
+        open.write_all(b"GET").await.unwrap();
+        waiting(&up.timer, 1).await;
+        up.server.stop().await;
+        let mut rest = Vec::new();
+        open.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "nothing answered");
+        assert!(!path.exists());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        /// Whatever arrives, once the peer has said all it will, the server
+        /// answers with one well-formed reply and closes, without waiting
+        /// for a timeout and without panicking.
+        #[test]
+        fn any_bytes_are_answered_once(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let answer = rt.block_on(async {
+                let up = up();
+                let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+                s.write_all(&bytes).await.unwrap();
+                s.shutdown().await.unwrap();
+                let mut answer = Vec::new();
+                s.read_to_end(&mut answer).await.unwrap();
+                up.server.stop().await;
+                answer
+            });
+            let text = String::from_utf8(answer).unwrap();
+            proptest::prop_assert!(text.starts_with("HTTP/1.1 "), "{text}");
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            proptest::prop_assert_eq!(body.len(), length);
+        }
+    }
+
+    /// A gate that lets in only `uid`, names a restricted socket in `dir`,
+    /// and records what it was asked.
+    struct Recording {
+        uid: u32,
+        tier: PathBuf,
+        asked: Mutex<Vec<(Option<u32>, bool)>>,
+        published: Mutex<Vec<PathBuf>>,
+    }
+
+    impl gate::Gate for Recording {
+        fn admit(&self, peer: Option<PeerCred>, restricted: bool) -> Option<gate::Admitted> {
+            lock(&self.asked).push((peer.map(|p| p.uid), restricted));
+            (peer.map(|p| p.uid) == Some(self.uid)).then_some(gate::Admitted {
+                uid: Some(self.uid),
+                human_allowed: !restricted,
+                restricted_allowed: restricted,
+            })
+        }
+
+        fn restricted_socket(&self) -> Option<PathBuf> {
+            Some(self.tier.clone())
+        }
+
+        fn publish(&self, socket: &Path) -> std::io::Result<()> {
+            lock(&self.published).push(socket.to_owned());
+            Ok(())
+        }
+
+        fn publish_restricted(&self, socket: &Path) -> std::io::Result<()> {
+            lock(&self.published).push(socket.to_owned());
+            Ok(())
+        }
+    }
+
+    /// Answers with what the server knows of the connection.
+    struct Who;
+
+    impl Routes for Who {
+        type Route = Conn;
+
+        fn route(&self, _: &Head, conn: &Conn) -> Result<Conn, Answer> {
+            Ok(*conn)
+        }
+
+        fn run(&self, conn: Conn, _: Vec<u8>) -> BoxFuture<'_, Answer> {
+            Box::pin(async move {
+                Answer {
+                    status: 200,
+                    payload: Json::Array(vec![
+                        Json::Bool(conn.restricted),
+                        Json::Bool(conn.human_allowed),
+                        Json::Bool(conn.restricted_allowed),
+                    ]),
+                }
+            })
+        }
+    }
+
+    /// The gate is asked with the peer's credentials before anything is
+    /// read: a refused peer is answered 403 at once; the restricted tier's
+    /// socket is bound beside the main one, opened by the gate, and its
+    /// connections are tagged as the tier's.
+    #[tokio::test]
+    async fn the_gate_is_asked_first_and_the_tier_has_its_own_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let gate = Arc::new(Recording {
+            uid: me,
+            tier: dir.path().join("agentconnect.sock"),
+            asked: Mutex::new(Vec::new()),
+            published: Mutex::new(Vec::new()),
+        });
+        let main = dir.path().join("agentconnectd.sock");
+        let server = Server::start(
+            &main,
+            Who,
+            Arc::clone(&gate) as Arc<dyn gate::Gate>,
+            clock,
+            timer,
+        )
+        .unwrap();
+        assert_eq!(
+            *lock(&gate.published),
+            [main.clone(), dir.path().join("agentconnect.sock")]
+        );
+        let ask = |path: PathBuf| async move {
+            let mut s = UnixStream::connect(path).await.unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            answer
+        };
+        assert!(ask(main.clone()).await.ends_with("[false, true, false]"));
+        assert!(
+            ask(dir.path().join("agentconnect.sock"))
+                .await
+                .ends_with("[true, false, true]")
+        );
+        assert_eq!(*lock(&gate.asked), [(Some(me), false), (Some(me), true)]);
+        server.stop().await;
+        assert!(!dir.path().join("agentconnect.sock").exists());
+
+        // A peer the gate refuses is answered before it sends a byte.
+        let refusing = Arc::new(Recording {
+            uid: me.wrapping_add(1),
+            tier: dir.path().join("t2.sock"),
+            asked: Mutex::new(Vec::new()),
+            published: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let server =
+            Server::start(&main, Who, refusing as Arc<dyn gate::Gate>, clock, timer).unwrap();
+        let mut s = UnixStream::connect(&main).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(
+            answer,
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 51\r\n\
+             connection: close\r\n\r\n{\"code\": \"peer_refused\", \"message\": \"user refused\"}"
+        );
+        server.stop().await;
+    }
+
+    /// An answer's `Debug` never shows its payload: an invite's answer
+    /// carries its URL, whose fragment is the invite's secret.
+    #[test]
+    fn an_answers_debug_shows_no_payload() {
+        let secret = agentconnect_core::encoding::b64(
+            &agentconnect_core::rng::Rng::for_test("api-server/answer-debug")
+                .array::<16>()
+                .unwrap(),
+        );
+        let url = format!("https://relay.example.org/i/abc#{secret}");
+        let invite = Answer {
+            status: 200,
+            payload: Json::Object(vec![
+                ("url".to_owned(), Json::String(url.clone())),
+                ("invite_id".to_owned(), Json::String("inv".to_owned())),
+            ]),
+        };
+        let shown = format!("{invite:?} {invite:#?}");
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(!shown.contains("relay.example.org"), "{shown}");
+        assert!(shown.contains("200"), "{shown}");
+        let refused = format!("{:?}", Answer::error(403, "peer_refused", "user refused"));
+        assert!(refused.contains("peer_refused"), "{refused}");
+        assert!(!refused.contains("user refused"), "{refused}");
+    }
+}

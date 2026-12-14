@@ -1,0 +1,5 @@
+{
+  "description": "How the local API's server reads a request and what it answers before any route runs (agentconnect.runtime.api.ApiServer: _request, _read_head, _reply): each case is sent as raw bytes, its writing side then closed, to the real Python runtime's API server on a Unix socket (no relay, a fake clock, a fixed seed, no token), and the bytes answered are recorded, as latin-1 text. A same case is one the Python refuses before routing: the Rust server answers the same bytes. A rust_refuses case is one the Python reads leniently and routes (two Content-Length headers, a Transfer-Encoding, an obs-fold, a bare LF, a byte that is not ASCII, an extra space in the request line, an unknown version, a second Authorization): the Rust reader refuses it as malformed, a deliberate difference, and the Python's answer is the record of it. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_http.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/api_http_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
