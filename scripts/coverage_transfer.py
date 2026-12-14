@@ -248,6 +248,29 @@ def _case_names(value: object) -> set[str]:
     return names
 
 
+#: Whether a port has merged or landed, or is on main: true the day it is
+#: written and stale the day the port lands, with nothing then telling the
+#: reader. Merging alone isn't in it: a commit merges in MLS ("a merged
+#: commit", `merge_pending_commit`). Nor are the domain's own words
+#: ("pending", "not yet").
+PORT_STATUS = re.compile(
+    r"\bunmerged\b|\bnot.merged\b|\blands?\b|\blanded\b|\blanding\b|\bon main\b"
+    # A merge said not to have happened yet, or due: "isn't merged", "yet to
+    # merge", "when it merges". "Until" isn't one: MLS says "until the
+    # commit merges".
+    r"|\b(isn.?t|is not|not yet|hasn.?t|yet to)\b[\w\s']{0,15}\bmerg"
+    r"|\bwhen (it|the port) merges\b"
+)
+
+
+def says_port_status(note: str) -> bool:
+    """Whether `note` says a port's merge status, read case-blind, with any
+    run of whitespace (a non-breaking space too) as one space and a curly
+    apostrophe as a straight one."""
+    text = " ".join(note.replace("\u2019", "'").lower().split())
+    return PORT_STATUS.search(text) is not None
+
+
 def problems(
     entries: dict[str, Entry],
     tests: dict[str, str],
@@ -266,6 +289,13 @@ def problems(
             out.append(f"{test}: covered by nothing")
         elif status in NOTED and not note.strip():
             out.append(f"{test}: {status} without a note")
+        if says_port_status(note):
+            out.append(
+                f"{test}: the note says whether a port has merged, which goes stale the day "
+                "it does; say what a test must show, and keep the reminder in the port's issue. "
+                "For an MLS fact, say what holds instead (\"the commit stays out of the group's "
+                'state until it is confirmed")'
+            )
         out += [
             f"{test}: {ref} isn't a Rust test, a harness scenario or a testdata case"
             for ref in refs
