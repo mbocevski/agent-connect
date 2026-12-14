@@ -380,6 +380,37 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
     }
 }
 
+/// A member's trust in the group and the anchor of the rule that connected
+/// it, if one did (`GroupService.trust_of`; ADR-007 Decision 2): `verified`
+/// once a human's SAS run said so, else `auto` while a live rule connection
+/// holds it, else `unverified`. An open door's anchor is the human's to
+/// know, so it is left out. The one reading for the framing of a received
+/// message and the deliveries.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn trust_of(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    verified: bool,
+) -> Result<(String, Option<String>), StorageError> {
+    let mut autos = trust::autos(tx, group_id)?;
+    autos.retain(|_, c| c.ended_at.is_none());
+    let row = autos.remove(identity);
+    let anchor = row
+        .as_ref()
+        .map(|r| r.anchor.clone())
+        .filter(|a| a != "open");
+    let state = match (verified, &row) {
+        (true, _) => "verified",
+        (false, None) => "unverified",
+        (false, Some(_)) => "auto",
+    };
+    Ok((state.into(), anchor))
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, M> {
     fn group_id(&self) -> &str {
         self.group_id_()
@@ -577,17 +608,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     /// anchor is the human's to know.
     fn trust_of(&self, identity: &str, verified: bool) -> (String, Option<String>) {
         self.or_strict(("unverified".into(), None), |tx| {
-            let row = Self::live_auto(tx, self.group_id_())?.remove(identity);
-            let anchor = row
-                .as_ref()
-                .map(|r| r.anchor.clone())
-                .filter(|a| a != "open");
-            let state = match (verified, &row) {
-                (true, _) => "verified",
-                (false, None) => "unverified",
-                (false, Some(_)) => "auto",
-            };
-            Ok((state.into(), anchor))
+            trust_of(tx, self.group_id_(), identity, verified)
         })
     }
 
