@@ -74,7 +74,7 @@ test-rust:
 # Temporary files go to RAM where there is some (scripts/ram-tmp.sh).
 # The harness (harness/) runs the real relay and directory binaries; build them first.
 test-py: build-relay-dev
-    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto
+    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15
 
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
 vectors:
@@ -199,7 +199,7 @@ nightly-relay-load:
     cargo nextest run --release -p agentconnect-core --locked --run-ignored only -E 'test(wire_sizes_fit_the_relay_caps)'
 
 nightly-py: build-relay-dev
-    AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto
+    AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15
 
 # Rust branch coverage (non-gating, needs a nightly toolchain)
 cov-rust-branch:
@@ -252,7 +252,7 @@ test-browser: build-relay-dev
 
 _cov-py-run: build-relay-dev
     mkdir -p target/cov
-    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --cov --cov-report=term-missing --cov-report=json:target/cov/python.json --cov-fail-under={{ cov_python }}
+    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15 --cov --cov-report=term-missing --cov-report=json:target/cov/python.json --cov-fail-under={{ cov_python }}
 
 
 # A user-facing branch must add a changelog fragment (changelog.d/<slug>.<section>.md); every fragment must be well formed
