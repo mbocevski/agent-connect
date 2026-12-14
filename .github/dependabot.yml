@@ -18,9 +18,18 @@ updates:
     # The one-line text rule depends on the Unicode version of these tables,
     # so a Unicode bump is a deliberate change that moves both exactly
     # pinned crates together (see the workspace Cargo.toml).
+    # The OpenMLS crates are pinned exactly and move together: a release of one
+    # can renumber the ciphersuite code points (the protocol's suite id,
+    # SPEC.md section 3.1), so moving to it is a protocol decision with new
+    # test vectors, not a routine update. Move them by hand, all five at once.
     ignore:
       - dependency-name: unicode-normalization
       - dependency-name: unicode-properties
+      - dependency-name: openmls
+      - dependency-name: openmls_libcrux_crypto
+      - dependency-name: openmls_memory_storage
+      - dependency-name: openmls_sqlite_storage
+      - dependency-name: openmls_traits
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
