@@ -1735,8 +1735,10 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
     def removal_failed(group_id: str, identity: str, code: str) -> None:
         script.call(f"removal_failed:{group_id}:{identity}:{code}")
 
-    async def emit(group_id: str, etype: str, **data: Any) -> None:
-        script.call(f"emit:{group_id}:{etype}:{json.dumps(data)}")
+    async def emit(group_id: str, etype: str, *, cause: str | None = None, **data: Any) -> None:
+        # The cause names the event (its id comes from it): never its data.
+        named = "" if cause is None else f":cause={cause}"
+        script.call(f"emit:{group_id}:{etype}:{json.dumps(data)}{named}")
 
     e = types.SimpleNamespace(
         link=types.SimpleNamespace(wait_connected=wait_connected),

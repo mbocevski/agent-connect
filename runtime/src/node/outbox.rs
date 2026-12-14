@@ -147,11 +147,44 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.outbox.sched).refused(seq, code)
     }
 
-    /// Record an event about `group_id`, in a transaction of its own; what
-    /// no retry passes (a lock-order refusal) fails the row.
-    pub(super) fn outbox_emit(&self, group_id: &str, kind: &str, data: &Json) -> Result<(), Stop> {
-        self.transact(None, |t| t.emit(Some(group_id), kind, None, data))
+    /// Record an event about `group_id`, named by `cause` when it has one,
+    /// in a transaction of its own; what no retry passes (a lock-order
+    /// refusal) fails the row.
+    pub(super) fn outbox_emit(
+        &self,
+        group_id: &str,
+        kind: &str,
+        cause: Option<&str>,
+        data: &Json,
+    ) -> Result<(), Stop> {
+        self.transact(None, |t| t.emit(Some(group_id), kind, cause, data))
             .map_err(stop_of)
+    }
+
+    /// A removal that ends a rule's connection failed for good
+    /// (`Rules.removal_failed`): the rules record it and the human hears
+    /// `auto_connection_end_failed`, in a transaction of its own, before the
+    /// row's `commit_failed`. A seam the rules reach waits for its port.
+    pub(super) fn outbox_removal_failed(
+        &self,
+        group_id: &str,
+        identity: &str,
+        code: &str,
+    ) -> Result<(), Stop> {
+        self.transact(None, |t| {
+            let host = super::api::hosts::ApiHost::new(t);
+            let told = {
+                let mut tx = t.lend();
+                crate::rules::connections::removal_failed(
+                    &host, &mut **tx, group_id, identity, code,
+                )
+            };
+            if let Some(port) = host.seam() {
+                return Err(super::inbound::not_ported(port));
+            }
+            told.map_err(super::inbound::storage)
+        })
+        .map_err(stop_of)
     }
 
     /// One short transaction of the store, its failure retried.
@@ -390,18 +423,18 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         let _ = seam("the SAS host");
     }
 
-    /// A removal is a commit: none runs before the node's commit host.
-    fn removal_failed(&self, _: &str, _: &str, _: &str) -> Result<(), Stop> {
-        Err(seam("the rules' removal_failed: groups"))
+    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
+        self.node.outbox_removal_failed(group_id, identity, code)
     }
 
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
         kind: &'a str,
+        cause: Option<&'a str>,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        ready(self.node.outbox_emit(group_id, kind, &data))
+        ready(self.node.outbox_emit(group_id, kind, cause, &data))
     }
 
     fn pulse(&self) {
@@ -945,10 +978,8 @@ pub(super) mod tests {
         assert_eq!(worker.fail_unreadable().unwrap(), None);
         assert_eq!(worker.notify(Json::Null).await, Err(Stop::Transient));
         worker.sas_send_failed(&Json::Null, "x");
-        assert_eq!(
-            worker.removal_failed(&group, "ac:v0:p", "x"),
-            Err(Stop::Transient)
-        );
+        // A removal for no rule's connection: nothing to tell.
+        assert_eq!(worker.removal_failed(&group, "ac:v0:p", "x"), Ok(()));
         assert_eq!(
             worker.finish_row(1, "failed", Some((&group, "m"))),
             Err(Stop::Transient)
@@ -957,6 +988,7 @@ pub(super) mod tests {
             .emit(
                 &group,
                 "send_failed",
+                None,
                 json_object! {"msg_id": "m", "code": "x"},
             )
             .await
@@ -1101,6 +1133,133 @@ pub(super) mod tests {
         assert_eq!(
             retried(StorageError::Backend("busy".into())),
             Stop::Transient
+        );
+    }
+
+    /// A commit row that fails for good tells the human `commit_failed`,
+    /// its event named by the row (`outbox/{seq}`) as the Python names it,
+    /// so the same failure seen twice is one event; the cause isn't put in
+    /// the event's data.
+    #[tokio::test]
+    async fn a_failed_commit_rows_event_is_named_by_its_row() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(
+            &node,
+            &format!("UPDATE groups SET status = 'left' WHERE group_id = '{group}'"),
+        );
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', '{group}', '{{\"intent\": {{\"type\": \"update\"}}}}', 0)"
+            ),
+        );
+        let seq = match &query(&node, "SELECT MAX(seq) FROM outbox")[0][0] {
+            SqlValue::Integer(seq) => *seq,
+            other => panic!("{other:?}"),
+        };
+        step(&node).await;
+        let rows = query(
+            &node,
+            "SELECT event_id, json_extract(data, '$.cause') IS NULL, \
+             json_extract(data, '$.code') FROM events WHERE type = 'commit_failed'",
+        );
+        let expected = crate::emit::event_id(
+            Some(&group),
+            "commit_failed",
+            Some(&format!("outbox/{seq}")),
+            &Json::Null,
+            &mut crate::emit::Causes::default(),
+            &Rng::for_test("unused: the cause names it"),
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            [vec![
+                SqlValue::Text(expected),
+                SqlValue::Integer(1),
+                SqlValue::Text("failed".into()),
+            ]]
+        );
+    }
+
+    /// A removal that was to end a rule's connection, failing for good:
+    /// the rules tell the human `auto_connection_end_failed` first, then the
+    /// row's `commit_failed`, each named as the Python names it. The
+    /// connection stays ending, so sends to the group stay refused.
+    #[tokio::test]
+    async fn a_failed_removal_ending_a_connection_is_told_before_its_commit() {
+        let (_dir, node, group, _peer) = connected().await;
+        let identity = "ac:v0:stranger";
+        write(
+            &node,
+            &format!("UPDATE groups SET status = 'left' WHERE group_id = '{group}'"),
+        );
+        write(
+            &node,
+            &format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, ending) VALUES ('{group}', '{identity}', 'r', 'a', \
+                 'knock', 'q', 'h', 0, 'revoked')"
+            ),
+        );
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES ('commit', \
+                 '{group}', '{{\"intent\": {{\"type\": \"remove\", \"identity\": \"{identity}\"}}}}', 0)"
+            ),
+        );
+        let seq = match &query(&node, "SELECT MAX(seq) FROM outbox")[0][0] {
+            SqlValue::Integer(seq) => *seq,
+            other => panic!("{other:?}"),
+        };
+        step(&node).await;
+        // The rules' events are the human's, of no group (`RuleService._told`).
+        let id = |group: Option<&str>, kind: &str, cause: String| {
+            SqlValue::Text(
+                crate::emit::event_id(
+                    group,
+                    kind,
+                    Some(&cause),
+                    &Json::Null,
+                    &mut crate::emit::Causes::default(),
+                    &Rng::for_test("unused: the cause names it"),
+                )
+                .unwrap(),
+            )
+        };
+        let now = node.now_secs();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT type, event_id, json_extract(data, '$.code') FROM events \
+                 WHERE type IN ('auto_connection_end_failed', 'commit_failed') ORDER BY seq",
+            ),
+            [
+                vec![
+                    SqlValue::Text("auto_connection_end_failed".into()),
+                    id(
+                        None,
+                        "auto_connection_end_failed",
+                        format!("auto/{group}/{identity}/end_failed/{now}")
+                    ),
+                    SqlValue::Text("failed".into()),
+                ],
+                vec![
+                    SqlValue::Text("commit_failed".into()),
+                    id(Some(&group), "commit_failed", format!("outbox/{seq}")),
+                    SqlValue::Text("failed".into()),
+                ],
+            ]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT ending, ended_at IS NULL FROM auto_connections"
+            ),
+            [vec![SqlValue::Text("revoked".into()), SqlValue::Integer(1)]],
+            "still ending, never ended by a failed removal"
         );
     }
 
@@ -1263,6 +1422,7 @@ pub(super) mod tests {
             .emit(
                 &group,
                 "send_failed",
+                None,
                 json_object! {"msg_id": "m", "code": "x"},
             )
             .await;

@@ -166,9 +166,14 @@ impl WorkerHost for Host<'_> {
         &'a self,
         group_id: &'a str,
         kind: &'a str,
+        cause: Option<&'a str>,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        self.call(format!("emit:{group_id}:{kind}:{}", pyjson::dumps(&data)));
+        let cause = cause.map_or_else(String::new, |c| format!(":cause={c}"));
+        self.call(format!(
+            "emit:{group_id}:{kind}:{}{cause}",
+            pyjson::dumps(&data)
+        ));
         ready(Ok(()))
     }
 
@@ -378,7 +383,13 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
         fn removal_failed(&self, _: &str, _: &str, _: &str) -> Result<(), Stop> {
             unreachable!()
         }
-        fn emit<'a>(&'a self, _: &'a str, _: &'a str, _: Json) -> BoxFuture<'a, Result<(), Stop>> {
+        fn emit<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: Json,
+        ) -> BoxFuture<'a, Result<(), Stop>> {
             unreachable!()
         }
         fn pulse(&self) {

@@ -129,11 +129,14 @@ pub trait WorkerHost: Sync {
     /// The store's.
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop>;
 
-    /// Emit an event about the group.
+    /// Emit an event about the group; `cause`, if any, names it (the
+    /// Python's `emit(..., cause=...)`, from which its id comes), and is
+    /// never part of its data.
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
         kind: &'a str,
+        cause: Option<&'a str>,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>>;
 
@@ -203,7 +206,7 @@ async fn row_failed<H: WorkerHost + ?Sized>(
     };
     if row.kind == "app" {
         let data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
-        return host.emit(group_id, "send_failed", data).await;
+        return host.emit(group_id, "send_failed", None, data).await;
     }
     let intent = row.payload.get("intent");
     let knock = matches!(intent, Some(i @ Json::Object(_)) if i.get("type") == Some(&Json::String("knock_add".into())));
@@ -216,8 +219,12 @@ async fn row_failed<H: WorkerHost + ?Sized>(
             host.removal_failed(group_id, &identity, code)?;
         }
         // (An approved knock's Add failing is the human's to hear.)
-        let data = json_object! {"cause": format!("outbox/{}", row.seq), "intent": json_of(kind), "code": code};
-        host.emit(group_id, "commit_failed", data).await?;
+        // Named by its row, as the Python names it (`cause=`): the event's
+        // id comes from it, and it isn't part of the event.
+        let cause = format!("outbox/{}", row.seq);
+        let data = json_object! {"intent": json_of(kind), "code": code};
+        host.emit(group_id, "commit_failed", Some(&cause), data)
+            .await?;
     }
     Ok(())
 }
