@@ -73,6 +73,12 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorHost<'b, 'a, T, M>
         format!("not_ported: {port}")
     }
 
+    /// A seam the send path hit, as the register's error: recorded, so the
+    /// message waits for its port.
+    fn seam_error(&self, port: &'static str) -> Error {
+        Error::Host(self.hit(port))
+    }
+
     /// The register's `answer` as the node reports it: a seam the host hit
     /// is the message's to wait for, whatever the register answered (what
     /// it wrote rolls back, and nothing is sent).
@@ -80,18 +86,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorHost<'b, 'a, T, M>
         match self.seam() {
             Some(port) => Err(not_ported(port)),
             None => answer.map_err(|e| failure(group_id, &e)),
-        }
-    }
-
-    /// Queue `m` in the transaction (`Engine.queue_message`). The send
-    /// path borrows the transaction itself, so the host gives its loan back
-    /// first, and borrows it again when it next reads or writes.
-    fn queue(&mut self, m: &Message) -> Result<Queued, Error> {
-        self.tx = None;
-        match self.t.queue(m) {
-            Ok(queued) => Ok(queued),
-            Err(Unsent::Seam(port)) => Err(Error::Host(self.hit(port))),
-            Err(Unsent::Failed(failure)) => Err(unsent(failure)),
         }
     }
 
@@ -128,11 +122,11 @@ fn core(e: &agentconnect_core::Error) -> Error {
     }
 }
 
-/// The send path's failure as the register's, its kind kept: a row it
-/// couldn't read and a broken lock order fail alone as the store's, any
-/// other that fails alone is the host's, and the rest are the store's,
-/// retried.
-fn unsent(failure: Failure) -> Error {
+/// The node's failure (the send path's, or recording an event's) as the
+/// register's, its kind kept: a row it couldn't read and a broken lock
+/// order fail alone as the store's, any other that fails alone is the
+/// host's, and the rest are the store's, retried.
+fn register_error(failure: Failure) -> Error {
     match (failure.kind, failure.reason.as_str()) {
         (Kind::Fails, "CorruptRow") => Error::Storage(StorageError::Corrupt(failure.reason)),
         (Kind::Fails, "LockOrder") => Error::Storage(StorageError::LockOrder(failure.reason)),
@@ -204,7 +198,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M
     fn emit(&mut self, group_id: &str, kind: &str, data: Json) -> Result<(), Error> {
         let t = self.t;
         t.emit_with(self.tx(), Some(group_id), kind, None, &data)
-            .map_err(|f| Error::Host(f.reason))
+            .map_err(register_error)
     }
 
     /// Recorded in the transaction and handed on once it commits: nothing
@@ -218,59 +212,117 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M
     ) -> Result<Value, Error> {
         let t = self.t;
         t.emit_with(self.tx(), Some(group_id), kind, Some(cause), &data)
-            .map_err(|f| Error::Host(f.reason))?;
+            .map_err(register_error)?;
         Ok(Value::Null)
     }
 
-    /// `_send_copy`: the daemon's own control to the instances that
-    /// joined, on nobody's behalf. A refusal propagates, as the Python's
-    /// `DaemonError` does.
+    /// [`send_copy`], the transaction given back first: the send path
+    /// borrows it itself.
     fn queue_copy(&mut self, group_id: &str, body: Json, to: Vec<String>) -> Result<String, Error> {
-        let copy = Message {
-            group_id: group_id.to_owned(),
-            body,
-            to: Some(to),
-            kind: FLOOR_KIND.to_owned(),
-            origin: "agent".to_owned(),
-            reply_to: None,
-            internal: false,
-            addressee: None,
-            floor_grant: false,
-            daemon_control: true,
-            instance: None,
-        };
-        match self.queue(&copy)? {
-            Queued::Done(msg_id, _) => Ok(msg_id),
-            Queued::Refused(refused) => Err(Error::Host(refused.code)),
-        }
+        self.tx = None;
+        send_copy(self.t, group_id, body, to, |p| self.seam_error(p))
     }
 
-    /// `FloorService.grant`'s `queue_message`: a grant the floor checked,
-    /// to the whole group, as `origin`. The send path's refusal is the
-    /// grant's answer.
+    /// [`send_grant`], the transaction given back first.
     fn queue_grant(
         &mut self,
         group_id: &str,
         body: Json,
         origin: &str,
     ) -> Result<String, GrantError> {
-        let grant = Message {
-            group_id: group_id.to_owned(),
-            body,
-            to: None,
-            kind: FLOOR_KIND.to_owned(),
-            origin: origin.to_owned(),
-            reply_to: None,
-            internal: false,
-            addressee: None,
-            floor_grant: true,
-            daemon_control: false,
-            instance: None,
-        };
-        match self.queue(&grant)? {
-            Queued::Done(msg_id, _) => Ok(msg_id),
-            Queued::Refused(refused) => Err(GrantError::Refused(refused)),
-        }
+        self.tx = None;
+        send_grant(self.t, group_id, body, origin, |p| self.seam_error(p))
+    }
+}
+
+/// Queue `m` in `t` (`Engine.queue_message`), which must not be lent
+/// ([`answered`]).
+fn queued<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    m: &Message,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<Queued, Error> {
+    answered(t.queue(m), seam)
+}
+
+/// What the send path answered, as the register's: a seam it hit is
+/// `seam`'s error, any other failure the register's with its kind kept
+/// ([`register_error`]).
+fn answered(
+    queued: Result<Queued, Unsent>,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<Queued, Error> {
+    match queued {
+        Ok(queued) => Ok(queued),
+        Err(Unsent::Seam(port)) => Err(seam(port)),
+        Err(Unsent::Failed(failure)) => Err(register_error(failure)),
+    }
+}
+
+/// `_send_copy`'s `queue_message`: the daemon's own control to the
+/// instances that joined, on nobody's behalf, in `t` (not lent). A refusal
+/// propagates, as the Python's `DaemonError` does.
+///
+/// # Errors
+///
+/// The send path's refusal or failure, or `seam`'s error for its seam.
+pub(super) fn send_copy<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    body: Json,
+    to: Vec<String>,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<String, Error> {
+    let copy = Message {
+        group_id: group_id.to_owned(),
+        body,
+        to: Some(to),
+        kind: FLOOR_KIND.to_owned(),
+        origin: "agent".to_owned(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: false,
+        daemon_control: true,
+        instance: None,
+    };
+    match queued(t, &copy, seam)? {
+        Queued::Done(msg_id, _) => Ok(msg_id),
+        Queued::Refused(refused) => Err(Error::Host(refused.code)),
+    }
+}
+
+/// `FloorService.grant`'s `queue_message`: a grant the floor checked, to
+/// the whole group, as `origin`, in `t` (not lent). The send path's refusal
+/// is the grant's answer.
+///
+/// # Errors
+///
+/// [`GrantError::Refused`], or the send path's failure (`seam`'s error for
+/// its seam).
+pub(super) fn send_grant<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    body: Json,
+    origin: &str,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<String, GrantError> {
+    let grant = Message {
+        group_id: group_id.to_owned(),
+        body,
+        to: None,
+        kind: FLOOR_KIND.to_owned(),
+        origin: origin.to_owned(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: true,
+        daemon_control: false,
+        instance: None,
+    };
+    match queued(t, &grant, seam)? {
+        Queued::Done(msg_id, _) => Ok(msg_id),
+        Queued::Refused(refused) => Err(GrantError::Refused(refused)),
     }
 }
 
@@ -354,11 +406,17 @@ pub(super) fn floor_confirmed<T: Transport + 'static, M: Timer + 'static>(
     })
 }
 
-/// The register's failure as the node reports it: the store's is
-/// transient, the rest fail the message alone.
+/// The register's failure as the node reports it, against the group: the
+/// store's as every store failure is read ([`Failure::of_storage`]: tried
+/// again, unless no retry passes); the rest fail the message alone.
 fn failure(group_id: &str, e: &Error) -> Failure {
     let (kind, reason) = match e {
-        Error::Storage(_) => (Kind::Transient, "StorageError"),
+        Error::Storage(s) => {
+            return Failure {
+                group_id: Some(group_id.to_owned()),
+                ..Failure::of_storage(s)
+            };
+        }
         Error::State(_) => (Kind::Fails, "FloorState"),
         Error::Host(_) => (Kind::Fails, "FloorError"),
     };
@@ -460,10 +518,22 @@ mod tests {
         );
         let host = failure(&group, &Error::Host("x".into()));
         assert_eq!(host.reason, "FloorError");
+        // A row the store can't read, and a broken lock order, fail alone
+        // as every store failure is read (`Failure::of_storage`), against
+        // the group.
+        for (e, reason) in [
+            (StorageError::Corrupt("floor_state".into()), "CorruptRow"),
+            (StorageError::LockOrder("bug".into()), "LockOrder"),
+        ] {
+            let got = failure(&group, &Error::Storage(e));
+            assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, reason));
+            assert_eq!(got.group_id.as_deref(), Some(group.as_str()));
+        }
+        assert_eq!(storage.group_id.as_deref(), Some(group.as_str()));
     }
 
-    /// An event the host can't record fails the register's call, as the
-    /// host's failure.
+    /// An event the host can't record fails the register's call as the
+    /// store's failure: retried, never failing the message alone.
     #[tokio::test]
     async fn an_event_that_cant_be_recorded_fails_the_call() {
         let (_dir, node, group) = node();
@@ -476,9 +546,16 @@ mod tests {
             let mut host = FloorHost::new(t);
             let data = || Json::Object(Vec::new());
             let told = host.emit(&group, "floor_changed", data());
-            assert!(matches!(told, Err(Error::Host(_))), "{told:?}");
+            assert!(
+                matches!(&told, Err(Error::Storage(s)) if !s.is_permanent()),
+                "{told:?}"
+            );
+            assert_eq!(failure(&group, &told.unwrap_err()).kind, Kind::Transient);
             let recorded = host.record(&group, "floor_changed", "c", data());
-            assert!(matches!(recorded, Err(Error::Host(_))), "{recorded:?}");
+            assert!(
+                matches!(&recorded, Err(Error::Storage(s)) if !s.is_permanent()),
+                "{recorded:?}"
+            );
             Ok(())
         })
         .unwrap();
@@ -1011,7 +1088,12 @@ mod tests {
         node.transact(None, |t| {
             let host = FloorHost::new(t);
             assert_eq!(host.settled(&group, Ok(5)), Ok(5));
-            assert_eq!(host.hit("holds"), "not_ported: holds");
+            // The send path's seam, as its answer reads it: recorded.
+            let seamed = answered(Err(Unsent::Seam("holds")), |p| host.seam_error(p));
+            assert!(
+                matches!(&seamed, Err(Error::Host(r)) if r == "not_ported: holds"),
+                "{seamed:?}"
+            );
             let _ = host.hit("floor");
             let got = host.settled(&group, Ok(())).unwrap_err();
             assert_eq!(
@@ -1032,7 +1114,7 @@ mod tests {
                 group_id: None,
                 reason: reason.into(),
             };
-            let e = unsent(failure);
+            let e = register_error(failure);
             let storage_fails = matches!(&e, Error::Storage(s) if s.is_permanent());
             (e, storage_fails)
         };

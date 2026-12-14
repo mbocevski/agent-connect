@@ -16,6 +16,7 @@ use serde_json::Value;
 use super::super::tx::InTx;
 use crate::floor::register as floor;
 use crate::introductions::{self, Leaf as IntroLeaf};
+use crate::node::floor as node_floor;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::rules::RulesHost;
@@ -455,39 +456,29 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
 }
 
 /// The send path's (`Engine.queue_message`, `Engine.inner`).
-pub(super) const SEND: &str = "send: porter2";
+pub(super) const SEND: &str = "send path";
 
 /// The floor register's host for the grant route: the route's transaction
 /// lent whole, the core read through the node's client.
 pub(super) struct FloorNode<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     host: &'c ApiHost<'b, 'a, T, M>,
-    tx: RefMut<'b, &'a mut dyn Tx>,
+    /// The route's transaction, lent to the host while it uses it; given
+    /// back while the send path queues a message on it.
+    tx: Option<RefMut<'b, &'a mut dyn Tx>>,
     me: String,
     instance: String,
     mailbox: String,
-    /// The origin a grant was handed to the send path with, for the tests
-    /// to see what the seam was given.
-    #[cfg(test)]
-    granted_as: Option<String>,
 }
 
 impl<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorNode<'c, 'b, 'a, T, M> {
-    /// The origin the grant was handed to the send path with, if one was.
-    #[cfg(test)]
-    pub(super) fn granted_as(&self) -> Option<&str> {
-        self.granted_as.as_deref()
-    }
-
     pub(super) fn new(host: &'c ApiHost<'b, 'a, T, M>) -> Self {
         let node = host.t.node;
         Self {
             host,
-            tx: host.t.lend(),
+            tx: None,
             me: node.me(),
             instance: format!("{:016x}", node.instance().instance_id()),
             mailbox: node.mailbox(),
-            #[cfg(test)]
-            granted_as: None,
         }
     }
 
@@ -517,7 +508,8 @@ impl<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorNode<'c, 'b, '
 
 impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '_, '_, T, M> {
     fn tx(&mut self) -> &mut dyn Tx {
-        &mut **self.tx
+        let t = self.host.t;
+        &mut ***self.tx.get_or_insert_with(|| t.lend())
     }
 
     fn me(&self) -> &str {
@@ -554,28 +546,27 @@ impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '
     }
 
     fn members(&mut self, group_id: &str) -> Result<Vec<crate::store::MemberRow>, floor::Error> {
-        Ok(members::of(&**self.tx, group_id)?)
+        Ok(members::of(self.tx(), group_id)?)
     }
 
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, floor::Error> {
-        Ok(crate::store::groups::get(&**self.tx, group_id)?.map(|g| g.status))
+        Ok(crate::store::groups::get(self.tx(), group_id)?.map(|g| g.status))
     }
 
     fn groups(&mut self) -> Result<Vec<(String, String)>, floor::Error> {
-        Ok(crate::store::groups::all(&**self.tx)?
+        Ok(crate::store::groups::all(self.tx())?
             .into_iter()
             .map(|g| (g.group_id, g.status))
             .collect())
     }
 
     fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, floor::Error> {
-        Ok(outbox::state_of(&**self.tx, msg_id)?)
+        Ok(outbox::state_of(self.tx(), msg_id)?)
     }
 
     fn emit(&mut self, group_id: &str, kind: &str, data: Json) -> Result<(), floor::Error> {
-        self.host
-            .t
-            .emit_with(&mut **self.tx, Some(group_id), kind, None, &data)
+        let t = self.host.t;
+        t.emit_with(self.tx(), Some(group_id), kind, None, &data)
             .map_err(|e| floor::Error::Host(e.reason))
     }
 
@@ -588,41 +579,48 @@ impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '
         cause: &str,
         data: Json,
     ) -> Result<Value, floor::Error> {
-        self.host
-            .t
-            .emit_with(&mut **self.tx, Some(group_id), kind, Some(cause), &data)
+        let t = self.host.t;
+        t.emit_with(self.tx(), Some(group_id), kind, Some(cause), &data)
             .map_err(|e| floor::Error::Host(e.reason))?;
         Ok(Value::Null)
     }
 
-    /// A seam ([`SEND`]): the send path builds and queues the copy.
+    /// The node's send path, as the floor's own host queues a copy
+    /// ([`node_floor::send_copy`]), the route's transaction given back
+    /// first. A seam it hits is the route's.
     fn queue_copy(
         &mut self,
-        _group_id: &str,
-        _body: Json,
-        _to: Vec<String>,
+        group_id: &str,
+        body: Json,
+        to: Vec<String>,
     ) -> Result<String, floor::Error> {
-        Err(floor::Error::Storage(self.host.hit(SEND)))
+        self.tx = None;
+        let host = self.host;
+        node_floor::send_copy(host.t, group_id, body, to, |p| route_seam(host, p))
     }
 
-    /// A seam ([`SEND`]): the send path builds and queues the grant, and
-    /// may refuse it as it refuses a message.
+    /// The node's send path, labelled with who asked
+    /// ([`node_floor::send_grant`]): it may refuse the grant as it refuses
+    /// a message, and that is the route's answer.
     fn queue_grant(
         &mut self,
-        _group_id: &str,
-        _body: Json,
+        group_id: &str,
+        body: Json,
         origin: &str,
     ) -> Result<String, floor::GrantError> {
-        // The send path labels the grant with it.
-        let _ = origin;
-        #[cfg(test)]
-        {
-            self.granted_as = Some(origin.to_owned());
-        }
-        Err(floor::GrantError::Failed(floor::Error::Storage(
-            self.host.hit(SEND),
-        )))
+        self.tx = None;
+        let host = self.host;
+        node_floor::send_grant(host.t, group_id, body, origin, |p| route_seam(host, p))
     }
+}
+
+/// A seam the send path hit, as the floor register's error: the route's,
+/// which answers it.
+fn route_seam<T: Transport + 'static, M: Timer + 'static>(
+    host: &ApiHost<'_, '_, T, M>,
+    port: &'static str,
+) -> floor::Error {
+    floor::Error::Storage(host.hit(port))
 }
 
 /// The groups' port (`Engine._refuse_if_ending`, `Freshness`).
@@ -1017,9 +1015,9 @@ mod tests {
 
     /// The floor register's host over a route's transaction: the core's
     /// view of the group, the store's, the events through the batch, and
-    /// the send path as a seam.
+    /// the node's send path.
     #[tokio::test]
-    async fn the_floor_host_reads_the_core_and_the_store_and_seams_the_send() {
+    async fn the_floor_host_reads_the_core_and_the_store_and_queues_through_the_send_path() {
         use floor::Host as _;
         let (_dir, node, group) = node();
         within(&node, |host| {
@@ -1043,8 +1041,18 @@ mod tests {
             for bad in [MALFORMED, UNKNOWN] {
                 assert!(matches!(f.epoch(bad), Err(floor::Error::Host(_))), "{bad}");
             }
-            assert!(f.queue_copy(&group, Json::Null, Vec::new()).is_err());
-            assert!(f.queue_grant(&group, Json::Null, "human").is_err());
+            // The send path refuses a body that isn't a floor's: the copy's
+            // refusal propagates, the grant's is its answer.
+            let copy = f.queue_copy(&group, Json::Null, Vec::new());
+            assert!(
+                matches!(&copy, Err(floor::Error::Host(code)) if code == "bad_request"),
+                "{copy:?}"
+            );
+            let grant = f.queue_grant(&group, Json::Null, "human");
+            assert!(
+                matches!(&grant, Err(floor::GrantError::Refused(_))),
+                "{grant:?}"
+            );
             // An event the transaction can't record is the host's failure.
             f.tx().execute("DROP TABLE events", &[]).unwrap();
             let data = || Json::Object(vec![]);
@@ -1057,6 +1065,9 @@ mod tests {
                 Err(floor::Error::Host(_))
             ));
             drop(f);
+            assert_eq!(host.seam(), None);
+            // A seam the send path hits is the route's, named.
+            assert!(matches!(route_seam(host, SEND), floor::Error::Storage(_)));
             assert_eq!(host.seam(), Some(SEND));
         });
     }
