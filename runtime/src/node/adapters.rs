@@ -138,6 +138,12 @@ impl<M: Timer + 'static> Adapters<M> {
             })
             .collect())
     }
+
+    /// The registered adapters' names, in the order the host registered
+    /// them.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.handlers.name())
+    }
 }
 
 /// What an adapter learns about the group (`GroupView`), if it still
@@ -183,6 +189,13 @@ pub enum StartError {
 /// The node's adapters, once started.
 pub(super) struct State<T: Transport, M: Timer> {
     pub(super) running: std::sync::OnceLock<Running<T, M>>,
+}
+
+impl<T: Transport, M: Timer> State<T, M> {
+    /// The host's adapters, once [`Node::start_adapters`] registered them.
+    pub(super) fn registry(&self) -> Option<&Arc<Adapters<M>>> {
+        self.running.get().map(|r| &r.registry)
+    }
 }
 
 impl<T: Transport, M: Timer> Default for State<T, M> {
