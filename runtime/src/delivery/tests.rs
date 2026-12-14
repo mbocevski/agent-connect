@@ -44,6 +44,10 @@ struct FakeAdapter {
     hold_gate: Arc<Notify>,
     /// Groups the boundary reported a handler ignoring its cancellation for.
     ignored: Mutex<Vec<String>>,
+    /// Messages whose handler calls [`FakeAdapter::closer`] (closes the
+    /// runtime, say) and then acks.
+    closes: Mutex<Vec<String>>,
+    closer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeAdapter {
@@ -93,11 +97,19 @@ impl Adapter for Arc<FakeAdapter> {
             .iter()
             .any(|m| m == msg_id)
             .then(|| self.hold_gate.clone());
+        let closer = lock(&self.closes)
+            .iter()
+            .any(|m| m == msg_id)
+            .then(|| lock(&self.closer).clone())
+            .flatten();
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         let inbox = self.inbox.clone();
         running.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
-            if let Some(hold) = hold {
+            if let Some(close) = closer {
+                close();
+                let _ = done_tx.send(Outcome::Ack);
+            } else if let Some(hold) = hold {
                 hold.notified().await;
                 let _ = done_tx.send(Outcome::Ack);
             } else {
@@ -363,6 +375,45 @@ async fn close_lets_a_handler_that_finishes_within_the_grace_finish() {
     assert!(closing.await, "every handler stopped");
     settle().await;
     assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0);
+    assert_eq!(s.taken(), [("m1".into(), "ack")], "m1 taken");
+    assert_eq!(calls(&s), ["m1"], "m2 never started: closing");
+}
+
+/// A real handler that closes the runtime and then returns, within the
+/// grace, is never cancelled for it: the close it started waits for it to
+/// return, says every handler stopped, and its delivery is taken.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handler_that_closes_the_runtime_and_returns_is_never_cancelled() {
+    let s = setup();
+    let closing: Arc<Mutex<Option<tokio::task::JoinHandle<bool>>>> = Arc::default();
+    let (d, c) = (s.deliveries.clone(), closing.clone());
+    *lock(&s.adapter.closer) = Some(Arc::new(move || {
+        let d = d.clone();
+        let close = tokio::spawn(async move { d.close(Duration::from_secs(30)).await });
+        *lock(&c) = Some(close);
+    }));
+    lock(&s.adapter.closes).push("m1".into());
+    s.add("g", "m1");
+    s.add("g", "m2");
+    s.deliveries.wake();
+    // A bound on a hang only: the close resolves on its own.
+    let closed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let started = lock(&closing).take();
+            if let Some(close) = started {
+                return close.await.unwrap();
+            }
+            settle().await;
+        }
+    })
+    .await
+    .expect("the close resolved");
+    assert!(closed, "every handler stopped");
+    assert_eq!(
+        s.adapter.cancelled.load(Ordering::SeqCst),
+        0,
+        "never cancelled"
+    );
     assert_eq!(s.taken(), [("m1".into(), "ack")], "m1 taken");
     assert_eq!(calls(&s), ["m1"], "m2 never started: closing");
 }
