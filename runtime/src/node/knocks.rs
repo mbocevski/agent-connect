@@ -28,7 +28,7 @@ use agentconnect_core::knock::VerifiedKnock;
 use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
-use super::{Databases, Node, lock};
+use super::{Databases, Node};
 use crate::after_commit;
 use crate::commit::{Built, NotBuilt, Refusal};
 use crate::emit::{self, Event, Recording};
@@ -290,7 +290,10 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         let Some(databases) = self.node.databases() else {
             return;
         };
-        let client = lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let deleted = match client.load_group(group_id) {
             Ok(Some(group)) => group.delete(&client),
             Ok(None) => Ok(()),
@@ -333,7 +336,10 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             .node
             .databases()
             .ok_or(CoreError::Malformed("the node has stopped"))?;
-        let client = lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let verified = client.restore_knock(secret)?;
         let mut group = client
             .load_group(group_id)?
@@ -600,7 +606,11 @@ mod tests {
 
     fn in_core(node: &Native, group: &str) -> bool {
         let gid = agentconnect_core::encoding::b64_decode(group, "group").unwrap();
-        lock(node.databases().unwrap().client())
+        node.databases()
+            .unwrap()
+            .client()
+            .lock()
+            .unwrap()
             .load_group(&gid)
             .unwrap()
             .is_some()
@@ -1096,7 +1106,10 @@ mod tests {
             .unwrap();
         let opened = door.open_knock(door.id(), &sealed, now).unwrap();
         let databases = node.databases().unwrap();
-        let client = lock(databases.client());
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let verified = client.verify_knock(opened).unwrap();
         // The node's seeded random source draws the fixture's own group's
         // id first: the next draw is a fresh group.
@@ -1171,7 +1184,12 @@ mod tests {
         let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
         host.delete_group(&gid);
         assert!(
-            lock(kept.client()).load_group(&gid).unwrap().is_some(),
+            kept.client()
+                .lock()
+                .unwrap()
+                .load_group(&gid)
+                .unwrap()
+                .is_some(),
             "the group is still in the core"
         );
     }
