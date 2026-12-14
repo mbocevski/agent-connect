@@ -76,6 +76,7 @@ pub mod floor;
 pub mod forkwatch;
 pub mod frame;
 pub mod freshness;
+pub mod gated;
 pub mod groups;
 pub mod held;
 pub mod identity;
