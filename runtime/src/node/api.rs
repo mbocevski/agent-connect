@@ -10,6 +10,7 @@
 //! ([`Presented`], zeroized when dropped and never shown): a [`Human`] can't
 //! cross into the host, so a proof never outlives the request that gave it.
 
+mod group_admin;
 pub mod groups;
 pub(super) mod hosts;
 pub mod journal;
@@ -87,6 +88,27 @@ pub(super) enum Stop {
 impl From<StorageError> for Stop {
     fn from(e: StorageError) -> Self {
         Self::Storage(e)
+    }
+}
+
+impl From<crate::groups::GroupError> for Stop {
+    fn from(e: crate::groups::GroupError) -> Self {
+        use crate::groups::GroupError;
+        match e {
+            GroupError::Refused(e) => Self::Refused(e),
+            GroupError::Failed(why) => Self::Storage(StorageError::Backend(why)),
+            GroupError::Corrupt(what) => Self::Storage(StorageError::Corrupt(what)),
+        }
+    }
+}
+
+impl From<crate::freshness::WarningError> for Stop {
+    fn from(e: crate::freshness::WarningError) -> Self {
+        use crate::freshness::WarningError;
+        match e {
+            WarningError::Api(e) => Self::Refused(e),
+            WarningError::Storage(e) => Self::Storage(e),
+        }
     }
 }
 
