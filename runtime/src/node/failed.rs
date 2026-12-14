@@ -575,10 +575,33 @@ mod tests {
         let hostile = format!("{}\nforged: line\u{0}", "x".repeat(5000));
         let env = json!({"v": 0, "kind": "application", "msg_id": "m-h", "sender": hostile,
             "group_id": group, "epoch": 0, "ct": "Y3Q"});
-        assert_eq!(
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&records);
+        let collector = crate::log::Collector::new(tracing::Level::TRACE, move |r| {
+            kept.lock().unwrap().push(r);
+        });
+        let state = tracing::subscriber::with_default(collector, || {
             node.fail_message(&env, &failure(), None, None, false)
-                .unwrap(),
-            "failed"
+        });
+        assert_eq!(state.unwrap(), "failed");
+        // The log names the group by its tag, the kind and the error's type:
+        // nothing of the sender.
+        let records: Vec<crate::log::Record> = std::mem::take(&mut *records.lock().unwrap());
+        let failed = records
+            .iter()
+            .find(|r| r.event == "message_failed")
+            .expect("logged");
+        let fields: Vec<&str> = failed.fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(fields, ["group", "kind", "error"]);
+        assert_eq!(failed.fields[0].1, crate::log::hid_str(Some(&group)));
+        assert_eq!(failed.fields[2].1, "ValueError");
+        let logged = format!(
+            "{:?}",
+            records.iter().map(|r| &r.fields).collect::<Vec<_>>()
+        );
+        assert!(
+            !logged.contains("forged") && !logged.contains("xxxxxxxx"),
+            "{logged}"
         );
         let rows = query(&node, "SELECT sender FROM inbox WHERE msg_id = 'm-h'");
         let SqlValue::Text(row) = &rows[0][0] else {
@@ -714,8 +737,13 @@ mod tests {
             .unwrap()
             .store()
             .transaction(|tx| {
-                tx.execute("ALTER TABLE events RENAME TO events_away", &[])
-                    .map(drop)
+                // The report is its last write: refused after the count.
+                tx.execute(
+                    "CREATE TRIGGER no_events BEFORE INSERT ON events \
+                     BEGIN SELECT RAISE(ABORT, 'no'); END",
+                    &[],
+                )
+                .map(drop)
             })
             .unwrap();
         let inner = json!({"v": 1, "kind": "a2a.message", "body": {}});
@@ -732,6 +760,28 @@ mod tests {
                 .violations(&group, "ac:v0:peer", now, 600),
             0,
             "given back"
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
+            SqlValue::Integer(0)
+        );
+        // A group whose safety settings can't be read can't have its failure
+        // recorded either: nothing is written, and the error is answered.
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO group_safety (group_id, settings) VALUES (?, '[]')",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let (env, event) = application(&group, "mbox-peer", "m-s", &inner);
+        assert!(
+            node.fail_message(&env, &failure(), Some(&event), None, true)
+                .is_err()
         );
         assert_eq!(
             query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
