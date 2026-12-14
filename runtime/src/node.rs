@@ -67,6 +67,7 @@ mod event;
 mod events;
 mod failed;
 mod floor;
+mod frames;
 mod fresh;
 mod group_timer;
 mod groups;

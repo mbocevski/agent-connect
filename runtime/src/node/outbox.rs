@@ -22,8 +22,10 @@
 //!
 //! Application messages go end to end: sealed in the group's current
 //! epoch under the client lock, stored with their envelope in one
-//! transaction, then sent. What still waits for its port: frames (the
-//! invites', joins' and knocks' ports), commits and the cadence Update (the
+//! transaction, then sent. Frames go too ([`super::frames`]), but for a
+//! knock's (the knocker's port) and what a refused registration does to
+//! its group (groups). What still waits for its port: commits and the
+//! cadence Update (the
 //! node's commit host), leave proposals (groups), a floor grant (the
 //! floor), a ceremony message (the SAS host).
 
@@ -353,9 +355,12 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
             .outbox_stored(|tx| store::groups::get(tx, group_id))
     }
 
-    /// Frames: the invites', joins' and knocks' ports.
-    fn run_frame<'a>(&'a self, _: &'a OutboxRow) -> BoxFuture<'a, Result<Ran, Stop>> {
-        ready(Err(seam("outbox frames: invites, joins and knocks")))
+    /// A frame row ([`crate::frame::run_frame`] over [`super::frames::Frames`]).
+    fn run_frame<'a>(&'a self, row: &'a OutboxRow) -> BoxFuture<'a, Result<Ran, Stop>> {
+        Box::pin(async move {
+            let frames = super::frames::Frames { node: self.node };
+            crate::frame::run_frame(&frames, row).await
+        })
     }
 
     fn run_app<'a>(
@@ -1357,7 +1362,13 @@ pub(super) mod tests {
             ("a due cadence Update", Box::new(due)),
             ("a commit", kind("commit")),
             ("a leave proposal", kind("proposal")),
-            ("a frame", kind("frame")),
+            (
+                "a knock",
+                Box::new(move |node, group, msg_id| {
+                    kind("frame")(node, group, msg_id);
+                    set("frame", r#"{"t": "knock"}"#)(node, group, msg_id);
+                }),
+            ),
         ];
         for (name, setup) in cases {
             let (_dir, node, group, mut peer) = connected().await;
