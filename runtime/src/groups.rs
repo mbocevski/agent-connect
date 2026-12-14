@@ -709,11 +709,10 @@ pub fn returned<H: PolicyHost + ?Sized>(
 /// group size).
 pub const MAX_INSTANCES: usize = 50;
 
-/// Whether `id` is an instance id as the Python runtime's
-/// `INSTANCE_ID.match` takes one: 16 lowercase hex characters, its `$`
-/// letting one trailing newline through.
+/// Whether `id` is an instance id: exactly 16 lowercase hex characters.
+/// The Python runtime's pattern also takes one with a trailing newline
+/// (`$` matches before it); this doesn't, deliberately.
 fn instance_id(id: &str) -> bool {
-    let id = id.strip_suffix('\n').unwrap_or(id);
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

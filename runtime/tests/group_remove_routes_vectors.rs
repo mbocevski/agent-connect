@@ -90,12 +90,43 @@ impl PolicyHost for Host<'_> {
     }
 }
 
+/// Whether the case's ids include one Python's pattern takes only through
+/// its trailing newline, and Python's answer came from a check after the
+/// format's (so the Rust runtime's format check answers instead).
+fn newline_past_the_format(case: &Value) -> bool {
+    let earlier = [
+        "no such member",
+        "no such other member",
+        "no such active group",
+        "instances must be a list of instance ids",
+    ];
+    let ids = case["body"]["instances"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let hexes =
+        |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let python_valid = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| hexes(s.strip_suffix('\n').unwrap_or(s)))
+    };
+    !ids.is_empty()
+        && ids.len() <= 50
+        && ids.iter().all(python_valid)
+        && ids
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.ends_with('\n')))
+        && !case["refused"]["message"]
+            .as_str()
+            .is_some_and(|m| earlier.contains(&m))
+}
+
 #[test]
 fn a_removal_decides_as_the_pythons() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-remove-routes.json");
     let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (mut queued, mut refused) = (0, 0);
+    let (mut queued, mut refused, mut newline) = (0, 0, 0);
     for (n, case) in vectors["cases"].as_array().unwrap().iter().enumerate() {
         let host = Host {
             case,
@@ -125,11 +156,20 @@ fn a_removal_decides_as_the_pythons() {
             }
             Err(other) => panic!("case {n}: {other:?}"),
         };
-        let want = json!({
+        let mut want = json!({
             "answer": case.get("answer"),
             "queued": case.get("queued"),
             "refused": case.get("refused"),
         });
+        if newline_past_the_format(case) {
+            // A deliberate difference: Python's `$` lets an id with a
+            // trailing newline past the format check, which then fails it
+            // later; the Rust runtime refuses it as malformed.
+            want = json!({"answer": null, "queued": null, "refused": {
+                "status": 400, "code": "bad_request",
+                "message": "instances must list 1 to 50 instance ids (16 hex characters)"}});
+            newline += 1;
+        }
         let got = json!({
             "answer": got.get("answer"),
             "queued": got.get("queued"),
@@ -140,5 +180,9 @@ fn a_removal_decides_as_the_pythons() {
     assert!(
         queued > 0 && refused > 0,
         "{queued} queued, {refused} refused"
+    );
+    assert!(
+        newline > 0,
+        "an id with a trailing newline is refused in some"
     );
 }
