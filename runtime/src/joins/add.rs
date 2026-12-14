@@ -73,13 +73,19 @@ pub enum AddError {
 impl AddError {
     /// How the commit runner takes it (`_build_commit`): `None` for a
     /// failure it reports as it is. Nothing left to commit is benign; an
-    /// Add this member may not make is refused; anything else wasn't built.
+    /// Add this member may not make is refused; a failure the core itself
+    /// says may pass runs the row again, counted toward its tries; anything
+    /// else wasn't built.
     #[must_use]
     pub fn not_built(&self) -> Option<NotBuilt> {
         match self {
             Self::Core(e) => Some(match e.kind() {
                 ErrorKind::NothingToCommit => NotBuilt::Benign,
                 ErrorKind::Unauthorized | ErrorKind::NotPermitted => NotBuilt::Refused,
+                // The core's own classification of a failure that may pass
+                // (storage, keys, randomness): the row runs again, the
+                // intent kept. A refusal is never this kind.
+                ErrorKind::Transient => NotBuilt::Transient,
                 _ => NotBuilt::Other,
             }),
             Self::Refused(e) => Some(match e.code.as_str() {

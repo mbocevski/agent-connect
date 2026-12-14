@@ -777,6 +777,34 @@ candidates = [
 ]
 note = ""
 
+["test_build_retry.py::test_a_build_that_fails_for_now_once_goes_through"]
+area = "build_retry"
+reaches = "uses NotConnectedError from agentconnect.relay"
+status = "covered"
+covered_by = [
+    "runtime/tests/send_commit_vectors.rs::a_build_that_may_pass_is_retried_until_the_rows_tries_run_out",
+]
+candidates = [
+    "harness/tests/test_knocks.py::test_a_welcome_refused_for_now_goes_once_after_a_restart",
+    "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
+    "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
+]
+note = "A build that fails with the core's transient kind once runs the row again, nothing sent, and is built the next time."
+
+["test_build_retry.py::test_a_build_that_panics_every_time_fails_its_row_once_the_tries_run_out"]
+area = "build_retry"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/send_commit_vectors.rs::a_build_that_may_pass_is_retried_until_the_rows_tries_run_out",
+]
+candidates = [
+    "runtime/tests/send_commit_vectors.rs::a_build_that_may_pass_is_retried_until_the_rows_tries_run_out",
+    "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
+    "harness/tests/test_twin.py::test_a_run_that_differs_fails_with_the_diff",
+]
+note = "A build that panics every time counts toward the row's tries and fails it, not built, after MAX_COMMIT_ATTEMPTS; the group's next row is built."
+
 ["test_callback.py::test_an_event_worker_that_dies_is_logged_and_replaced"]
 area = "callback"
 reaches = "uses Store from agentconnect.store"

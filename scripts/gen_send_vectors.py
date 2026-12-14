@@ -1178,6 +1178,8 @@ def _commit_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per 
             raise DaemonError("not_permitted", "x")
         if answer == "other":
             raise DaemonError("gone", "x")
+        if answer in ("transient", "panic"):
+            raise _core_exc(answer)
         out = {
             "epoch": case["built_epoch"],
             "msg_id": case["msg_id"],
@@ -1375,7 +1377,8 @@ def _commit_case(rng: random.Random) -> dict[str, Any]:
         "payload": payload,
         "groups": [group() for _ in range(rng.randint(1, 4))],
         "build": rng.choice(
-            ["ok"] * 8 + ["benign", "unchanged", "refused", "not_permitted", "other"]
+            ["ok"] * 8
+            + ["benign", "unchanged", "refused", "not_permitted", "other", "transient", "panic"]
         ),
         "built_epoch": built_epoch,
         "built_welcome": kind == "add" and rng.random() < 0.8,

@@ -16,7 +16,7 @@ use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
     Built, CommitHost, CoreError, Discard, NotBuilt, Refusal, run_commit,
 };
-use agentconnect_runtime::outbox::{Refused, Scheduler};
+use agentconnect_runtime::outbox::{MAX_COMMIT_ATTEMPTS, Refused, Scheduler};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
 use agentconnect_runtime::store::GroupRow;
@@ -266,7 +266,16 @@ impl CommitHost for Host<'_> {
     }
 
     fn build(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
-        let answer = self.case["build"].as_str().unwrap();
+        // A case made here may give one answer per build, in order.
+        let answer = match self.case.get("builds") {
+            Some(builds) => {
+                let mut taken = self.taken.lock().unwrap();
+                let n = taken.entry("builds").or_insert(0);
+                *n += 1;
+                builds[*n - 1].as_str().unwrap()
+            }
+            None => self.case["build"].as_str().unwrap(),
+        };
         self.call(format!(
             "build:{group_id}:{}:{answer}",
             pyjson::dumps(intent)
@@ -276,6 +285,9 @@ impl CommitHost for Host<'_> {
             "refused" | "not_permitted" => Err(NotBuilt::Refused),
             "other" => Err(NotBuilt::Other),
             "retry" => Err(NotBuilt::Retry(Stop::Transient)),
+            // The core's transient kind and a panic may pass: the row runs
+            // again, the intent kept, counted toward its tries.
+            "transient" | "panic" => Err(NotBuilt::Transient),
             _ => {
                 let msg_id = self.case["msg_id"].as_str().unwrap();
                 Ok(Built {
@@ -695,22 +707,14 @@ fn plain_case(payload: &str, answers: &[&str]) -> Value {
 }
 
 fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
-    let kv = case["kv"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))
-        .collect();
-    let host = Host {
-        case,
-        ordered: Json::Null,
-        calls: Mutex::default(),
-        taken: Mutex::default(),
-        kv: Mutex::new(kv),
-        ids: Mutex::new(0),
-        scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
-        sent: Mutex::default(),
-    };
+    let host = plain_host(case);
+    let result = run_on(&host, case);
+    let calls = host.calls.lock().unwrap().clone();
+    (result, calls)
+}
+
+/// Row 1 of `case`, run once more on `host`, whose not-now counts are kept.
+fn run_on(host: &Host<'_>, case: &Value) -> Result<Ran, Stop> {
     let row = OutboxRow {
         seq: 1,
         kind: "commit".into(),
@@ -719,9 +723,26 @@ fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
         state: "queued".into(),
     };
     let group = group_row(&json!({}), 2);
-    let result = block_on(run_commit(&host, &row, &group));
-    let calls = host.calls.lock().unwrap().clone();
-    (result, calls)
+    block_on(run_commit(host, &row, &group))
+}
+
+fn plain_host(case: &Value) -> Host<'_> {
+    let kv = case["kv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))
+        .collect();
+    Host {
+        case,
+        ordered: Json::Null,
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+        kv: Mutex::new(kv),
+        ids: Mutex::new(0),
+        scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        sent: Mutex::default(),
+    }
 }
 
 #[test]
@@ -879,9 +900,9 @@ fn a_refused_commit_whose_stored_bytes_cant_be_read_stops() {
 }
 
 /// A builder that can't read the store now (a knock's Add whose row read
-/// failed) postpones the row: nothing is sent, the intent isn't failed, and
-/// the row runs again, as the Python's `StorageError` out of `_build_commit`
-/// reaches the outbox loop.
+/// failed) postpones the row, uncounted: nothing is sent, the intent isn't
+/// failed, and the row runs again. (The Python runtime's outbox fails a row
+/// on such a store error; the Rust answer is the one kept.)
 #[test]
 fn a_commit_its_builder_cant_build_now_is_postponed_not_failed() {
     for intent in [
@@ -900,4 +921,81 @@ fn a_commit_its_builder_cant_build_now_is_postponed_not_failed() {
             "{intent}: {calls:?}"
         );
     }
+}
+
+/// A build that fails in a way that may pass (the core's transient kind, or
+/// a panic) runs the row again, nothing sent and the intent kept, and goes
+/// through once it builds. One that recurs counts toward the row's tries,
+/// as the relay's "not now" does, and the row fails, not built, once they
+/// run out: it never holds the group's later commits for ever.
+#[test]
+fn a_build_that_may_pass_is_retried_until_the_rows_tries_run_out() {
+    let mut once = plain_case(r#"{"intent": {"type": "update"}}"#, &["ok"]);
+    once["builds"] = json!(["transient", "ok"]);
+    let host = plain_host(&once);
+    assert_eq!(run_on(&host, &once), Err(Stop::Transient));
+    assert!(
+        !host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("request"))
+    );
+    assert_ne!(
+        run_on(&host, &once),
+        Err(Stop::Transient),
+        "built the second time"
+    );
+    assert!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("request"))
+    );
+
+    let mut always = plain_case(r#"{"intent": {"type": "update"}}"#, &["ok"]);
+    always["build"] = json!("panic");
+    let host = plain_host(&always);
+    for attempt in 1..MAX_COMMIT_ATTEMPTS {
+        assert_eq!(
+            run_on(&host, &always),
+            Err(Stop::Transient),
+            "try {attempt}"
+        );
+    }
+    assert_eq!(run_on(&host, &always), Ok(Ran::Failed("not_built".into())));
+    let calls = host.calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.starts_with("request")), "{calls:?}");
+}
+
+/// The commit's fan-out copy is handled while its confirmation waits for
+/// the frames delivered before the relay's answer: the copy confirmed it,
+/// so the recorded copy is settled and the row is done, with no second
+/// merge.
+#[test]
+fn a_fan_out_copy_handled_during_the_wait_confirms_the_commit() {
+    let mut case = plain_case(r#"{"intent": {"type": "update"}}"#, &["ok"]);
+    // No copy recorded before the wait, one after; its bytes are merged
+    // when looked at again.
+    case["inbox"] = json!([null, "done"]);
+    case["merged"] = json!([false, true]);
+    let (result, calls) = run_plain(&case);
+    assert_eq!(result, Ok(Ran::Done));
+    let wait = calls
+        .iter()
+        .position(|c| c.starts_with("await_earlier_frames"))
+        .unwrap();
+    let settle = calls
+        .iter()
+        .position(|c| c.starts_with("settle_recorded"))
+        .unwrap();
+    assert!(wait < settle, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("confirm_pending_commit")),
+        "{calls:?}"
+    );
 }
