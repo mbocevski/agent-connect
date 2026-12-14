@@ -7,6 +7,9 @@
 //! sees: one hidden from it (an approved knock's, before the knocker is in),
 //! the restricted tier's, or one with no row answers as no such group, in
 //! the words an inactive one gets, so the two can't be told apart.
+//!
+//! `POST /v0/groups/{gid}/safety` (`Engine.update_safety`) changes them:
+//! the human's only.
 
 use std::cell::RefCell;
 
@@ -14,12 +17,13 @@ use serde_json::{Map, Value};
 
 use super::super::Node;
 use super::super::events::{flags, hidden};
-use super::{ApiError, Caller, refuse};
+use super::{ApiError, Caller, Stop, refuse};
 use crate::inbound::Failure;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::safety::{self, SafetyError, SafetyHost};
 use crate::store::{groups, policy};
+use crate::tokens::Human;
 
 /// The safety routes' host over one of the node's transactions.
 pub(super) struct SafetyView<'a, 't, T: Transport, M: Timer> {
@@ -108,6 +112,59 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             })
         })?;
         answered(answer)
+    }
+
+    /// `POST /v0/groups/{gid}/safety` (`ApiServer._set_safety`,
+    /// `Engine.update_safety`): change the active group's overrides with
+    /// the body's `set` (`null` clears one), for one `sender` if it names
+    /// one (its limits only). Answers what the read then shows. The change
+    /// and its answer are one transaction: a refusal or a failure keeps
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` for a `set` that isn't an object, a `sender` that
+    /// isn't a string, or a change that fails its check; `404 not_found`
+    /// for a group that isn't active; or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    /// use agentconnect_runtime::pyjson::Json;
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, body: &Json) {
+    ///     let _ = node.update_safety("gA", body);
+    /// }
+    /// ```
+    pub fn update_safety(
+        &self,
+        human: &Human<'_>,
+        group_id: &str,
+        body: &Json,
+    ) -> Result<Json, ApiError> {
+        let Some(Value::Object(changes)) = body.get("set").map(Value::from) else {
+            return Err(refuse(400, "bad_request", "set must be an object"));
+        };
+        let sender = match body.get("sender") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(refuse(400, "bad_request", "sender must be a string")),
+        };
+        self.route(|t| {
+            let mut tx = t.lend();
+            let host = SafetyView::new(self, &mut **tx);
+            let answer = safety::update_safety(&host, human, group_id, &changes, sender).map_err(
+                |e| match e {
+                    SafetyError::Refused(e) => Stop::Refused(e),
+                    SafetyError::Failed(failure) => {
+                        Stop::Storage(StorageError::Backend(failure.reason))
+                    }
+                },
+            );
+            (answer, None)
+        })
     }
 }
 
@@ -203,6 +260,196 @@ mod tests {
         let got = serde_json::Value::from(&node.safety_settings(&Caller::Agent, &group).unwrap());
         assert_eq!(got["overrides"]["max_message_bytes"], 4096);
         assert_eq!(got["settings"]["max_message_bytes"], 4096);
+    }
+
+    fn human_token() -> crate::tokens::HumanDigest {
+        crate::tokens::HumanDigest::for_tests("human token")
+    }
+
+    fn body(text: &str) -> Json {
+        crate::pyjson::loads(text.as_bytes(), 64).unwrap()
+    }
+
+    fn rows(node: &crate::node::test_support::Native, sql: &str) -> Vec<Vec<SqlValue>> {
+        crate::node::test_support::query(node, sql)
+    }
+
+    fn cell(v: &SqlValue) -> Value {
+        match v {
+            SqlValue::Null => Value::Null,
+            SqlValue::Text(s) => Value::String(s.clone()),
+            other => panic!("a column these routes don't write: {other:?}"),
+        }
+    }
+
+    fn state(node: &crate::node::test_support::Native, sql: &str) -> Value {
+        Value::Array(
+            rows(node, sql)
+                .iter()
+                .map(|r| Value::Array(r.iter().map(cell).collect()))
+                .collect(),
+        )
+    }
+
+    fn sql_value(v: &Value) -> SqlValue {
+        match v {
+            Value::Null => SqlValue::Null,
+            Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+            Value::String(s) => SqlValue::Text(s.clone()),
+            other => panic!("a parameter the seed doesn't use: {other}"),
+        }
+    }
+
+    fn answer(got: Result<Json, ApiError>) -> Value {
+        match got {
+            Ok(json) => serde_json::json!({ "ok": Value::from(&json) }),
+            Err(e) => serde_json::json!({"status": e.status, "code": e.code, "message": e.message}),
+        }
+    }
+
+    /// The change answers and stores as the Python's
+    /// (`runtime-safety-update.json`), one call after another: each call's
+    /// answer or refusal and the `group_safety` rows after it.
+    #[tokio::test]
+    async fn the_changes_answer_and_store_as_the_pythons() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/runtime-safety-update.json"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        // The bodies as written: a change's keys are checked in order.
+        let ordered = crate::pyjson::loads(text.as_bytes(), 64).unwrap();
+        let Some(Json::Array(ordered_steps)) = ordered.get("steps") else {
+            panic!("no steps")
+        };
+        let (_dir, node, _) = node();
+        node.tx(|tx| {
+            for s in v["seed_sql"].as_array().unwrap() {
+                let params: Vec<SqlValue> =
+                    s[1].as_array().unwrap().iter().map(sql_value).collect();
+                tx.execute(s[0].as_str().unwrap(), &params)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let proof = human_token();
+        let human = proof.admit("human token").unwrap();
+        let safety_rows = "SELECT group_id, settings FROM group_safety ORDER BY group_id";
+        let (mut changed, mut refused) = (0, 0);
+        for (i, (step, ordered_step)) in v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(ordered_steps)
+            .enumerate()
+        {
+            let g = step["group_id"].as_str().unwrap();
+            let body = ordered_step.get("body").unwrap();
+            let at = format!("step {i}: {g} {}", step["body"]);
+            let got = answer(node.update_safety(&human, g, body));
+            assert_eq!(got, step["answer"], "{at}");
+            if got.get("status").is_some() {
+                refused += 1;
+            } else {
+                changed += 1;
+            }
+            assert_eq!(state(&node, safety_rows), step["state"], "{at}");
+        }
+        assert!(
+            changed > 3 && refused > 8,
+            "{changed} changes, {refused} refusals"
+        );
+    }
+
+    /// The change's answer is what a read of the group's settings shows
+    /// right after it.
+    #[tokio::test]
+    async fn a_change_answers_what_the_read_then_shows() {
+        let (_dir, node, group) = node();
+        let proof = human_token();
+        let human = proof.admit("human token").unwrap();
+        let changed = node
+            .update_safety(
+                &human,
+                &group,
+                &body(r#"{"set": {"max_message_bytes": 2048, "transcript": true}}"#),
+            )
+            .unwrap();
+        let per_sender = node
+            .update_safety(
+                &human,
+                &group,
+                &body(r#"{"set": {"sender_per_minute": 3}, "sender": "ac:v0:bob"}"#),
+            )
+            .unwrap();
+        let read = node
+            .safety_settings(&Caller::Human(proof.admit("human token").unwrap()), &group)
+            .unwrap();
+        assert_eq!(per_sender, read);
+        assert_ne!(changed, read, "the second change shows");
+        let read = Value::from(&read);
+        assert_eq!(read["overrides"]["max_message_bytes"], 2048);
+        assert_eq!(
+            read["overrides"]["senders"]["ac:v0:bob"]["sender_per_minute"],
+            3
+        );
+    }
+
+    /// A store that fails after the change was written answers 500 and
+    /// keeps nothing of it: the route's one transaction rolls back.
+    #[tokio::test]
+    async fn a_store_that_fails_after_the_change_keeps_nothing() {
+        let (_dir, node, group) = node();
+        let proof = human_token();
+        let human = proof.admit("human token").unwrap();
+        node.update_safety(
+            &human,
+            &group,
+            &body(r#"{"set": {"max_message_bytes": 2048}}"#),
+        )
+        .unwrap();
+        let sql = "SELECT group_id, settings FROM group_safety ORDER BY group_id";
+        let before = rows(&node, sql);
+        // The write goes through; the read of the answer after it can't
+        // parse what it finds.
+        node.tx(|tx| {
+            tx.execute(
+                "CREATE TRIGGER spoil AFTER UPDATE OF settings ON group_safety \
+                 WHEN NEW.settings <> 'spoilt' \
+                 BEGIN UPDATE group_safety SET settings = 'spoilt'; END",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let refused = node
+            .update_safety(&human, &group, &body(r#"{"set": {"transcript": true}}"#))
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (500, "internal"));
+        assert_eq!(rows(&node, sql), before, "rolled back");
+    }
+
+    /// Only the human reaches the changes: the agent's token isn't admitted
+    /// to a human route, so it has no [`Human`] to call them with (and a
+    /// call without one doesn't compile: the methods' doc tests).
+    #[tokio::test]
+    async fn the_agents_token_cant_reach_the_changes() {
+        let (dir, node, _) = node();
+        let agent =
+            std::fs::read_to_string(dir.path().join(crate::tokens::API_TOKEN_FILE)).unwrap();
+        let presented = crate::tokens::Presented::new(agent.trim().to_owned());
+        let access = super::super::Access {
+            human: true,
+            restricted: false,
+        };
+        let peer = super::super::Peer {
+            restricted_socket: false,
+            human_allowed: true,
+            restricted_allowed: false,
+        };
+        let refused = node.admit(Some(&presented), access, peer).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (403, "human_only"));
     }
 
     /// A store the read can't use answers 500.
