@@ -33,4 +33,7 @@ while IFS= read -r name; do
     args+=(-p "$name")
 done <<<"$names"
 cargo clean "${args[@]}"
+# What the target directory remembers of the checkout that last built in it
+# (scripts/hooks/fast-tests.sh) is gone with those builds.
+rm -f -- "$CARGO_TARGET_DIR/ac-built-from"
 echo "clean-workspace-artifacts: cleaned $((${#args[@]} / 2)) workspace packages in $CARGO_TARGET_DIR"

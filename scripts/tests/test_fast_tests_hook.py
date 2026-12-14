@@ -176,6 +176,83 @@ def test_a_build_root_that_is_not_safe_stops_the_push_before_any_build(pushed: P
     assert not (pushed.tmp / "just.log").exists(), "the tests did not start"
 
 
+# -- one checkout per target directory --------------------------------------------------
+
+
+def _record(directory: Path) -> Path:
+    return directory / "ac-built-from"
+
+
+def test_a_target_directory_that_has_no_record_gets_one_naming_this_checkout(
+    pushed: Pushed,
+) -> None:
+    target = pushed.tmp / "shared-target"
+    result = pushed.hook(CARGO_TARGET_DIR=str(target))
+    assert pushed.tested(), result.stdout
+    assert "WARNING" not in result.stdout
+    assert _record(target).read_text(encoding="utf-8").strip() == str(REPO.resolve())
+
+
+def test_a_target_directory_built_from_this_checkout_is_not_warned_about(
+    pushed: Pushed,
+) -> None:
+    target = pushed.tmp / "shared-target"
+    target.mkdir()
+    _record(target).write_text(f"{REPO.resolve()}\n", encoding="utf-8")
+    result = pushed.hook(CARGO_TARGET_DIR=str(target))
+    assert pushed.tested(), result.stdout
+    assert "WARNING" not in result.stdout
+
+
+def test_a_target_directory_last_built_from_another_checkout_is_warned_about_and_used(
+    pushed: Pushed,
+) -> None:
+    """Warned, not refused: the tests still run, and the record names this checkout from now on."""
+    target = pushed.tmp / "shared-target"
+    target.mkdir()
+    _record(target).write_text("/home/someone/other-worktree\n", encoding="utf-8")
+    result = pushed.hook(CARGO_TARGET_DIR=str(target))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pushed.tested()
+    assert "WARNING" in result.stdout
+    assert "/home/someone/other-worktree" in result.stdout
+    assert "one target directory per worktree" in result.stdout
+    assert _record(target).read_text(encoding="utf-8").strip() == str(REPO.resolve())
+
+
+def test_under_ac_strict_target_another_checkouts_directory_is_refused_and_nothing_runs(
+    pushed: Pushed,
+) -> None:
+    target = pushed.tmp / "shared-target"
+    target.mkdir()
+    _record(target).write_text("/home/someone/other-worktree\n", encoding="utf-8")
+    result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
+    assert result.returncode == 1
+    assert "AC_STRICT_TARGET is set: not running the tests" in result.stdout
+    assert not (pushed.tmp / "just.log").exists(), "the tests did not start"
+    assert _record(target).read_text(encoding="utf-8").strip() == "/home/someone/other-worktree"
+
+
+def test_ac_strict_target_does_not_refuse_a_directory_built_from_this_checkout(
+    pushed: Pushed,
+) -> None:
+    target = pushed.tmp / "shared-target"
+    target.mkdir()
+    _record(target).write_text(f"{REPO.resolve()}\n", encoding="utf-8")
+    result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pushed.tested()
+
+
+def test_the_default_directory_of_a_checkout_is_never_warned_about(pushed: Pushed) -> None:
+    """Unset, the directory is the checkout's own: a record there names it."""
+    result = pushed.hook(CARGO_TARGET_DIR="<unset>", AC_TARGET_PARENT=str(pushed.tmp))
+    assert pushed.tested(), result.stdout
+    assert "WARNING" not in result.stdout
+    (record,) = pushed.tmp.glob("ac-target-*/*/ac-built-from")
+    assert record.read_text(encoding="utf-8").strip() == str(REPO.resolve())
+
+
 def test_a_named_target_directory_is_left_alone(pushed: Pushed) -> None:
     named = str(pushed.tmp / "my-target")
     result = pushed.hook(CARGO_TARGET_DIR=named)
@@ -674,8 +751,10 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
     )
     read = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)[:}]", code)))
     # AC_SUITE_LOCK names where a skip is noted, after the decision is made;
-    # CARGO_TARGET_DIR is where the tests build, when they run.
+    # CARGO_TARGET_DIR is where the tests build, when they run, and
+    # AC_STRICT_TARGET only makes the hook refuse more: another checkout's target directory.
     assert read == [
+        "AC_STRICT_TARGET",
         "AC_SUITE_LOCK",
         "CARGO_TARGET_DIR",
         "PRE_COMMIT_REMOTE_BRANCH",
