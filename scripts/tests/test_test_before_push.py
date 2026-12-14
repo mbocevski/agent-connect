@@ -403,23 +403,27 @@ def test_an_entry_git_does_not_ignore_added_during_the_run_records_nothing(
     assert not checkout.marker.exists()
 
 
-def test_an_ignored_entry_removed_during_the_run_records_nothing(checkout: Checkout) -> None:
-    """Removed, or made again: either way a directory of tracked files changed
-    by more than an addition, and what the tests saw may not be what is there."""
-    (checkout.work / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+def test_an_ignored_entry_removed_or_made_again_during_the_run_still_records(
+    checkout: Checkout,
+) -> None:
+    """What git ignores is not the commit: a build that makes its output again (the binding
+    of the core, rebuilt into the source tree) changes no tracked file."""
+    (checkout.work / ".gitignore").write_text("scratch/\n*.so\n", encoding="utf-8")
+    (checkout.work / "pkg").mkdir()
     checkout.git("add", ".gitignore")
-    checkout.git("commit", "-qm", "chore: ignore scratch")
+    checkout.commit("pkg/__init__.py", "x = 1\n", "chore: ignore build output")
     (checkout.work / "scratch").mkdir()
+    (checkout.work / "pkg" / "_core.so").write_text("old\n", encoding="utf-8")
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
         '#!/bin/sh\necho tests >>"$LOG"\nrm -rf "$PWD/scratch" && mkdir "$PWD/scratch"\n'
+        'rm "$PWD/pkg/_core.so" && echo new >"$PWD/pkg/_core.so"\n'
         'echo "fast-tests: passed in 0 s"\n',
         encoding="utf-8",
     )
     result = checkout.run()
-    assert result.returncode == 1
-    assert "was changed while the tests ran" in result.stderr
-    assert not checkout.marker.exists()
+    assert result.returncode == 0, result.stderr
+    assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
 
 
 def test_a_tracked_file_moved_aside_and_back_during_the_run_records_nothing(
@@ -441,20 +445,21 @@ def test_a_tracked_file_moved_aside_and_back_during_the_run_records_nothing(
 
 
 @pytest.mark.parametrize("where", [".", "sub"])
-def test_a_file_made_and_removed_beside_tracked_files_during_the_run_records_nothing(
+def test_an_untracked_file_made_and_removed_during_the_run_is_not_seen(
     checkout: Checkout, where: str
 ) -> None:
-    """A module the tests import, say: not tracked, gone again, so the status is clean."""
+    """The one thing not seen (the header says so): a module the tests import, say, made and
+    gone again, so the status is clean and no tracked file changed. One that is left shows
+    in the status, and the commit is not recorded."""
     (checkout.work / "sub").mkdir()
     checkout.commit("sub/m.txt", "m\n", "feat: m")
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
         f'#!/bin/sh\necho tests >>"$LOG"\necho x >"$PWD/{where}/imported.py"\n'
-        f'rm "$PWD/{where}/imported.py"\n',
+        f'rm "$PWD/{where}/imported.py"\necho "fast-tests: passed in 0 s"\n',
         encoding="utf-8",
     )
     result = checkout.run()
-    assert result.returncode == 1
+    assert result.returncode == 0, result.stderr
     assert checkout.git("status", "--porcelain") == ""
-    assert "was changed while the tests ran" in result.stderr
-    assert not checkout.marker.exists()
+    assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
