@@ -1396,8 +1396,8 @@ note = ""
 ["test_groups.py::test_a_leaf_repeating_an_instance_id_is_a_new_instance"]
 area = "groups"
 reaches = "uses membership_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_events_vectors.rs::a_commits_membership_events_are_the_pythons"]
 candidates = [
     "harness/tests/test_group_roles.py::test_a_leaf_repeating_an_instance_id_never_passes_for_that_instance",
     "core/src/group/group_mode_tests.rs::a_repeated_instance_id_is_refused_by_the_committer_and_every_member",
@@ -1408,8 +1408,8 @@ note = ""
 ["test_groups.py::test_a_leave_and_a_removal_are_told_apart_by_the_summary"]
 area = "groups"
 reaches = "uses membership_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_events_vectors.rs::a_commits_membership_events_are_the_pythons"]
 candidates = [
     "harness/tests/test_group_membership.py::test_leaves_and_removals_converge_and_say_who",
     "harness/tests/test_group_leave_safety.py::test_a_removal_racing_a_leave_is_a_removal_for_the_leaver_too",
@@ -1420,8 +1420,10 @@ note = ""
 ["test_groups.py::test_a_policy_change_is_applied_to_the_policy_in_force"]
 area = "groups"
 reaches = "uses planned_policy from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_policy_vectors.rs::an_intent_plans_the_policy_as_the_python_does",
+]
 candidates = [
     "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy",
     "core/tests/group.rs::owner_policy_change_round_trips",
@@ -1432,20 +1434,23 @@ note = ""
 ["test_groups.py::test_a_request_becomes_the_policy_fields_it_changes"]
 area = "groups"
 reaches = "uses policy_changes from agentconnect.runtime.groups"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/group_policy_vectors.rs::a_request_changes_the_policy_as_the_python_says",
     "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy",
     "core/tests/group.rs::owner_policy_change_round_trips",
 ]
-note = ""
+note = "a_request_changes_the_policy_as_the_python_says covers max_agent_turns into loop_guard, floor pinning by default and both refusals; no vector or test has a request naming floor with floor_pinned false, which must keep floor_pinned false."
 
 ["test_groups.py::test_a_summary_journalled_before_the_core_reported_policies_says_roles_are_unknown"]
 area = "groups"
 reaches = "uses policy_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_events_vectors.rs::a_commits_policy_events_are_the_pythons",
+    "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
+]
 candidates = [
     "core/src/group/group_mode_tests.rs::a_journalled_summary_without_the_new_fields_still_reads",
     "harness/tests/test_group_roles.py::test_a_verification_from_before_the_upgrade_is_unknown",
@@ -1456,8 +1461,10 @@ note = ""
 ["test_groups.py::test_a_transfer_and_role_changes"]
 area = "groups"
 reaches = "uses planned_policy from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_policy_vectors.rs::an_intent_plans_the_policy_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_group_roles.py::test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_member",
     "core/src/policy.rs::policy_changes_follow_roles",
@@ -1468,8 +1475,11 @@ note = ""
 ["test_groups.py::test_departed_roles_only_narrow"]
 area = "groups"
 reaches = "uses planned_policy from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_policy_vectors.rs::an_intent_plans_the_policy_as_the_python_does",
+    "runtime/src/groups.rs::dropping_a_gone_moderators_role_clears_the_moderator",
+]
 candidates = [
     "harness/tests/test_group_roles.py::test_a_departed_admin_loses_the_role",
     "harness/tests/test_group_roles.py::test_only_the_owners_first_instance_in_sync_drops_departed_roles",
@@ -1480,8 +1490,8 @@ note = ""
 ["test_groups.py::test_instances_that_go_while_their_identity_stays"]
 area = "groups"
 reaches = "uses membership_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_events_vectors.rs::a_commits_membership_events_are_the_pythons"]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_with_another_instance_of_the_owner_stays",
     "harness/tests/test_group_membership.py::test_another_instance_of_the_leavers_identity_commits_its_leave",
@@ -1492,8 +1502,8 @@ note = ""
 ["test_groups.py::test_joins_say_whether_an_identity_or_an_instance_is_new"]
 area = "groups"
 reaches = "uses membership_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_events_vectors.rs::a_commits_membership_events_are_the_pythons"]
 candidates = [
     "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
     "harness/tests/test_group_membership.py::test_another_instance_of_the_leavers_identity_commits_its_leave",
@@ -1504,8 +1514,11 @@ note = ""
 ["test_groups.py::test_journal_entries_say_their_summaries_report_leaves"]
 area = "groups"
 reaches = "uses journal_context from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/journal_vectors.rs::a_context_leaves_the_ciphertext_out",
+    "runtime/tests/journal_vectors.rs::contexts_are_written_as_the_python_writes_them",
+]
 candidates = [
     "harness/tests/test_group_membership.py::test_leaves_and_removals_converge_and_say_who",
     "core/src/group/group_mode_tests.rs::removing_a_leaving_member_reports_a_leave",
@@ -1516,8 +1529,8 @@ note = ""
 ["test_groups.py::test_role_changes_come_from_the_summarys_policies"]
 area = "groups"
 reaches = "uses policy_events from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_events_vectors.rs::a_commits_policy_events_are_the_pythons"]
 candidates = [
     "harness/tests/test_group_roles.py::test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_member",
     "harness/tests/test_group_roles.py::test_an_admin_changes_the_floor_only",
@@ -1528,32 +1541,32 @@ note = ""
 ["test_groups.py::test_role_of"]
 area = "groups"
 reaches = "uses role_of from agentconnect.runtime.groups"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "core/src/policy.rs::roles_and_permissions",
     "harness/tests/test_group_roles.py::test_a_departed_admin_loses_the_role",
     "runtime/tests/group_policy_vectors.rs::roles_read_as_the_python_reads_them",
 ]
-note = ""
+note = "roles_read_as_the_python_reads_them covers owner, admin and member over lists and null admins; missing: a policy whose admins is a string containing the identity (\"admins\": \"x\") must read that identity as member."
 
 ["test_groups.py::test_the_update_threshold_is_spread_per_instance_and_epoch"]
 area = "groups"
 reaches = "uses UPDATE_AFTER_MESSAGES from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_group_membership.py::test_the_update_threshold_is_drawn_per_instance_and_epoch",
     "core/src/group/group_mode_tests.rs::an_update_may_not_change_its_instance_certificate",
     "core/src/group/group_mode_tests.rs::remove_instances_removes_only_the_named_leaves",
 ]
-note = ""
+note = "No Rust update threshold: a test must show the self-update threshold is drawn in [UPDATE_AFTER_MESSAGES - jitter, UPDATE_AFTER_MESSAGES], differs between instances, is the same for the same group, epoch and instance (a restart), and changes with the epoch; ideally against Python-recorded draws."
 
 ["test_groups.py::test_who_may_invite"]
 area = "groups"
 reaches = "uses may_invite from agentconnect.runtime.groups"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/group_policy_vectors.rs::roles_read_as_the_python_reads_them"]
 candidates = [
     "harness/tests/test_group_roles.py::test_an_inviter_that_may_no_longer_invite_closes_its_invites",
     "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
@@ -8746,32 +8759,35 @@ note = ""
 ["test_relay_link.py::test_a_deep_frame_is_dropped_before_it_is_parsed"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/relay_client.rs::a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_closes_it",
     "testdata/relay-frames.json",
     "runtime/src/relay/tests.rs::a_frame_one_byte_over_the_longest_is_dropped",
 ]
-note = ""
+note = "limits::loads refusing deep text before parsing is pinned (deep_json_is_refused_before_the_parser_runs), but no link test: a relay frame nested MAX_PAYLOAD_DEPTH + 1 levels on a live connection must be dropped and the next frame still reach the engine."
 
 ["test_relay_link.py::test_a_frame_nested_too_deep_to_parse_is_dropped"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_body_nested_too_deep_is_malformed",
     "harness/tests/test_poison_messages.py::test_json_too_deep_to_parse_is_malformed",
     "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
 ]
-note = ""
+note = "No link test sends a frame nested far past the parser's own limit (200 000 levels): it must be dropped without ending the connection, and the next deliver frame must reach the engine."
 
 ["test_relay_link.py::test_a_send_on_a_closed_socket_takes_the_link_down"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/relay/tests.rs::a_write_that_fails_takes_the_link_down",
+    "runtime/src/relay/tests.rs::a_dropped_link_fails_what_waits_then_reconnects_after_the_backoff",
+]
 candidates = [
     "runtime/src/relay/tests.rs::a_write_that_fails_takes_the_link_down",
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_refused_to_create_tells_the_human_and_takes_no_invites",
@@ -8782,20 +8798,26 @@ note = ""
 ["test_relay_link.py::test_link_answers_relay_pings_while_its_handler_is_busy"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/relay-auth.json",
     "testdata/relay-frames.json",
     "harness/tests/test_group_release.py::test_the_relays_answers_to_a_release",
 ]
-note = ""
+note = "Over the native transport, a relay that pings while the engine has not taken earlier frames must get its pongs and keep the connection up; no Rust test pings a live link."
 
 ["test_relay_link.py::test_link_authenticates_routes_replies_and_reconnects"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/relay/tests.rs::it_authenticates_then_hands_frames_over_with_the_drain_flag",
+    "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
+    "runtime/src/relay/tests.rs::a_dropped_link_fails_what_waits_then_reconnects_after_the_backoff",
+    "runtime/src/relay/tests.rs::nobody_to_connect_to_is_a_broken_link_that_tries_again",
+    "runtime/tests/relay_client.rs::the_relay_client_talks_to_the_real_relay",
+]
 candidates = [
     "runtime/src/relay/tests.rs::a_dropped_link_fails_what_waits_then_reconnects_after_the_backoff",
 ]
@@ -8804,52 +8826,56 @@ note = ""
 ["test_relay_link.py::test_link_retries_after_the_relay_refuses_a_connection_at_a_cap"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_relay_limits.py::test_the_relay_refuses_invite_text_that_is_not_one_line_text",
     "runtime/tests/relay_client.rs::a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_closes_it",
     "runtime/tests/relay_client.rs::the_native_transport_reads_up_to_the_cap_and_refuses_a_frame_past_it",
 ]
-note = ""
+note = "No Rust test of the relay's connection caps: an upgrade answered HTTP 503, and an `error` rate_limited frame then close 1013 after `auth`, must each leave the link down, back off and connect on the next attempt."
 
 ["test_relay_link.py::test_link_retries_on_failed_authentication"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = ["runtime/tests/relay_client.rs::the_native_transport_says_why_a_connection_failed"]
-note = ""
+note = "a_bad_handshake_is_never_up_and_tries_again and a_handshake_that_goes_wrong_ends_the_connection cover ready-first, a missing, non-base64 or short nonce, a wrong mailbox and a non-object challenge; still unpinned: a nonce that is not a string, a nonce longer than 32 bytes, a non-object frame in place of `ready`, and a relay that closes before sending anything. Each must reconnect after the backoff."
 
 ["test_relay_link.py::test_rest_maps_transport_and_body_errors"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/tests/relay_client.rs::the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_stream",
     "runtime/tests/pinned_transport.rs::trailers_are_skipped_and_a_broken_body_is_an_error",
     "runtime/tests/relay_client.rs::the_native_transport_reads_the_response_headers",
 ]
-note = ""
+note = "rest_calls_are_signed_and_their_errors_mapped pins relay_unreachable, internal (HTML 502) and bad_response (non-object); missing: a 200 body holding an integer no runtime holds exactly (a 23-digit one, past the 64-bit range) must map to bad_response."
 
 ["test_relay_link.py::test_rest_signs_again_once_when_a_restarted_relay_says_when"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/relay-auth.json",
     "testdata/relay-frames.json",
     "runtime/src/relay/tests.rs::a_restarting_relay_is_signed_again_once_after_its_wait",
 ]
-note = ""
+note = "a_restarting_relay_is_signed_again_once_after_its_wait pins one re-signed retry and no retry for a long wait or another code; missing: rate_limited with retry_after twice in a row retries only once and returns the second refusal, and rate_limited without retry_after is not retried."
 
 ["test_relay_link.py::test_rest_signs_every_request_with_a_fresh_ts"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/relay/tests.rs::rest_calls_are_signed_and_their_errors_mapped",
+    "runtime/src/relay/tests.rs::rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead",
+    "runtime/tests/relay_client.rs::the_relay_client_talks_to_the_real_relay",
+]
 candidates = [
     "runtime/tests/relay_client.rs::the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_stream",
     "runtime/src/relay/tests.rs::rest_edges_an_empty_body_a_host_it_cant_sign_for_and_no_answer",
@@ -8860,50 +8886,50 @@ note = ""
 ["test_relay_link.py::test_rest_to_a_loopback_relay_goes_direct"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "testdata/relay-auth.json",
 ]
-note = ""
+note = "With every proxy variable set (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, lower case too) and no NO_PROXY, a REST call to a 127.0.0.1 relay must reach it directly and the proxy must see no connection."
 
 ["test_relay_link.py::test_rest_to_a_remote_relay_honours_the_proxy"]
 area = "relay_link"
 reaches = "uses RelayRest from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/relay-auth.json",
     "testdata/relay-frames.json",
     "runtime/tests/relay_client.rs::the_relay_client_talks_to_the_real_relay",
 ]
-note = ""
+note = "The native transport takes no proxy from the environment; a test must show a REST call to a non-loopback relay goes to the configured HTTP proxy as an absolute-form request (GET http://host:port/v0/invites/...)."
 
 ["test_relay_link.py::test_the_websocket_to_a_loopback_relay_goes_direct"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "testdata/relay-auth.json",
 ]
-note = ""
+note = "With every proxy variable set, the relay link to a 127.0.0.1 relay must connect and authenticate directly while the proxy sees no connection."
 
 ["test_relay_link.py::test_the_websocket_to_a_remote_relay_honours_the_proxy"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "testdata/relay-auth.json",
     "testdata/relay-frames.json",
     "runtime/tests/relay_client.rs::the_relay_client_talks_to_the_real_relay",
 ]
-note = ""
+note = "The native transport takes no proxy from the environment; a test must show the link to a non-loopback relay opens its WebSocket through the HTTP proxy with CONNECT host:port."
 
 ["test_relay_refusals.py::test_a_challenge_it_cant_use_is_never_signed"]
 area = "relay_refusals"
@@ -8952,8 +8978,11 @@ note = ""
 ["test_replica_invites.py::test_a_pinned_replica_invite_admits_only_its_instance"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_replica_provisioning.py::test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
     "harness/tests/test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite",
@@ -8964,8 +8993,10 @@ note = ""
 ["test_replica_invites.py::test_a_registration_the_relay_never_took_is_dropped_here"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
     "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
@@ -8976,8 +9007,10 @@ note = ""
 ["test_replica_invites.py::test_a_registration_whose_revoke_cant_reach_the_relay_waits_for_the_sweep"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
@@ -8988,8 +9021,11 @@ note = ""
 ["test_replica_invites.py::test_an_approval_shows_the_joiners_instance_and_mailbox"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "core/tests/group.rs::wrong_invite_secret_fails_mac_and_welcome",
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_invite_uses.py::test_a_replayed_join_request_yields_one_approval",
     "runtime/src/invites.rs::a_created_invite_never_shows_its_link",
@@ -9000,8 +9036,11 @@ note = ""
 ["test_replica_invites.py::test_an_instance_pin_is_checked_when_the_invite_is_made"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+    "runtime/src/invites.rs::an_instance_id_is_sixteen_lowercase_hex_characters",
+]
 candidates = [
     "testdata/invite-kdf.json",
     "testdata/invite-urls.json",
@@ -9012,8 +9051,10 @@ note = ""
 ["test_replica_invites.py::test_an_invite_isnt_registered_inside_an_open_transaction"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "runtime/tests/group_invite_api_vectors.rs::an_invite_whose_expiry_the_store_cant_hold_isnt_registered",
     "harness/tests/test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite",
@@ -9024,8 +9065,11 @@ note = ""
 ["test_replica_invites.py::test_an_unsigned_request_on_a_replica_invite_is_dropped"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "core/tests/join_request_sig.rs::a_request_without_a_signature_is_refused",
+    "runtime/tests/join_receive_vectors.rs::join_requests_are_received_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_replica_provisioning.py::test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
     "harness/tests/test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite",
@@ -9036,8 +9080,10 @@ note = ""
 ["test_replica_invites.py::test_auto_approve_waits_for_the_human_on_an_unpinned_replica_invite"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_replica_provisioning.py::test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_the_human",
     "harness/tests/test_invite_uses.py::test_a_human_cannot_approve_more_than_max_uses",
@@ -9048,8 +9094,10 @@ note = ""
 ["test_replica_invites.py::test_other_identities_use_none_of_a_replica_invites_quota"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_replica_provisioning.py::test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_the_human",
     "harness/tests/test_replica_provisioning.py::test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
@@ -9060,8 +9108,10 @@ note = ""
 ["test_replica_invites.py::test_the_sweep_keeps_retrying_a_revoke_until_the_relay_takes_it"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
 candidates = [
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
     "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
@@ -9072,14 +9122,14 @@ note = ""
 ["test_replica_invites.py::test_two_requests_of_one_identity_differ_in_their_instance"]
 area = "replica_invites"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "harness/tests/test_invite_uses.py::test_a_replayed_join_request_yields_one_approval",
     "runtime/src/identity/tests.rs::an_instance_is_made_once_and_must_be_the_identitys",
     "runtime/tests/approvals.rs::a_request_whose_identity_isnt_one_fails_the_list",
 ]
-note = ""
+note = "The join-record vectors use one fixed instance id and have no case where a second request of the owner's identity on an unpinned replica invite becomes an approval; a test must show that on an unpinned replica invite two signed requests of the owner's identity from two instances (one re-sending a KeyPackage first sent to another invite) each become a pending approval showing its own instance id."
 
 ["test_restricted_endpoints.py::test_a_delivery_for_a_group_with_no_row_is_not_held_for_the_agent"]
 area = "restricted_endpoints"
