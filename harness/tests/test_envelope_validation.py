@@ -148,7 +148,7 @@ def test_envelope_shapes() -> None:
         "group_id": "g",
         "epoch": 3,
         "msg_id": "m",
-        "sender": "s",
+        "sender": "s".ljust(22, "_"),
         "routing": {"add": ["x"], "remove": []},
         "ct": "",
     }
@@ -163,6 +163,8 @@ def test_envelope_shapes() -> None:
         ({"kind": None}, "kind"),
         ({"msg_id": 7}, "ids"),
         ({"sender": "s" * 65}, "ids"),
+        ({"sender": "s"}, "ids"),
+        ({"sender": "s" * 21 + "\u202e"}, "ids"),
         ({"ct": None}, "ct"),
         ({"group_id": ""}, "group_id"),
         ({"epoch": -1}, "epoch"),

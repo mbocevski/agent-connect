@@ -953,7 +953,7 @@ mod tests {
         let door = "A".repeat(envelope::ID16_CHARS);
         for kind in envelope::KINDS {
             let mut env = serde_json::json!({"v": 0, "kind": kind, "msg_id": "m",
-                "sender": "s", "ct": ""});
+                "sender": "SenderMailbox-00000000", "ct": ""});
             match kind {
                 "knock" => env["door_id"] = door.clone().into(),
                 "join_request" => {}
@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn a_group_message_for_a_group_not_held_and_no_join_is_dropped() {
         let env = serde_json::json!({"v": 0, "kind": "proposal", "msg_id": "m",
-            "sender": "s", "ct": "", "group_id": "g", "epoch": 1});
+            "sender": "SenderMailbox-00000000", "ct": "", "group_id": "g", "epoch": 1});
         assert_eq!(route(&env, &None_).unwrap(), Route::Dropped);
     }
 

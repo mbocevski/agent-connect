@@ -151,7 +151,10 @@ class Node:
         return door_id
 
     async def deliver(self, door_id: str, sealed: bytes, sender: str = "mbox") -> str:
+        """Deliver a knock from the mailbox named `sender` (padded to a mailbox
+        id's 22 characters, SPEC 7.1)."""
         msg_id = b64(self.rng.randbytes(16))
+        sender = sender.ljust(22, "_")
         env = {
             "v": 0,
             "kind": "knock",
@@ -409,7 +412,7 @@ async def test_a_rolled_back_record_rebuilds_the_ledger(world: World) -> None:
                 "kind": "knock",
                 "door_id": door_id,
                 "msg_id": "m1",
-                "sender": "s",
+                "sender": "s_____________________",
                 "ct": b64(sealed),
             }
         )
@@ -529,7 +532,7 @@ def test_knock_envelope_shapes(
         "kind": "knock",
         "door_id": b64(bytes(16)),
         "msg_id": "m",
-        "sender": "s",
+        "sender": "s_____________________",
         "ct": "",
     }
     assert _envelope_problem(env) is None
@@ -538,7 +541,14 @@ def test_knock_envelope_shapes(
 
 async def test_a_malformed_knock_envelope_is_dropped_without_an_event(world: World) -> None:
     owner = world.node("owner")
-    env = {"v": 0, "kind": "knock", "door_id": "x", "msg_id": "m", "sender": "s", "ct": ""}
+    env = {
+        "v": 0,
+        "kind": "knock",
+        "door_id": "x",
+        "msg_id": "m",
+        "sender": "s_____________________",
+        "ct": "",
+    }
     await owner.engine._handle_frame({"t": "deliver", "env": env})
     assert owner.engine.store.events(limit=10) == []
     assert owner.audit() == []
@@ -550,7 +560,7 @@ async def test_a_join_request_cant_take_a_knocks_request_id(world: World) -> Non
         "v": 0,
         "kind": "join_request",
         "msg_id": "kn-AAAAAAAAAAAAAAAA",
-        "sender": "s",
+        "sender": "s_____________________",
         "ct": "e30",
     }
     await owner.engine._handle_frame({"t": "deliver", "env": env})
@@ -1212,13 +1222,13 @@ async def test_an_unmatched_welcome_is_ignored(world: World) -> None:
         "kind": "welcome_wrapped",
         "group_id": "g" * 22,
         "msg_id": "m1",
-        "sender": "s",
+        "sender": "s_____________________",
         "to": [k.engine.mailbox],
         "ct": b64(world.rng.randbytes(200)),
     }
     await k.engine._handle_frame({"t": "deliver", "env": env})
-    assert k.engine.store.inbox_state("welcome:s", "m1") == "done"
-    assert k.engine.store.inbox_state("s", "m1") is None
+    assert k.engine.store.inbox_state("welcome:s_____________________", "m1") == "done"
+    assert k.engine.store.inbox_state("s_____________________", "m1") is None
     assert k.knocks.knocks()[0]["status"] == "queued"
 
 
@@ -1230,7 +1240,7 @@ async def test_frames_for_an_unknown_group_are_parked_while_a_knock_waits(world:
         "group_id": "g" * 22,
         "epoch": 1,
         "msg_id": "m",
-        "sender": "s",
+        "sender": "s_____________________",
         "ct": "",
     }
     await k.engine._handle_frame({"t": "deliver", "env": dict(env)})
@@ -1276,7 +1286,14 @@ async def test_a_ct_that_isnt_base64_is_dropped(world: World) -> None:
     audited as a knock."""
     owner = world.node("owner")
     door_id = owner.add_door(world.door())
-    env = {"v": 0, "kind": "knock", "door_id": door_id, "msg_id": "m", "sender": "s", "ct": "A"}
+    env = {
+        "v": 0,
+        "kind": "knock",
+        "door_id": door_id,
+        "msg_id": "m",
+        "sender": "s_____________________",
+        "ct": "A",
+    }
     await owner.engine._handle_frame({"t": "deliver", "env": env})
     assert owner.audit() == []
 
@@ -1857,7 +1874,7 @@ class RemoteOwner:
             "kind": "welcome_wrapped",
             "group_id": b64(gid),
             "msg_id": b64(self.world.rng.randbytes(16)),
-            "sender": "owner-mailbox",
+            "sender": "owner-mailbox_________",
             "to": [self.k.engine.mailbox],
             "ct": b64(wrapped),
         }

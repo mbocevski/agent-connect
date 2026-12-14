@@ -766,13 +766,13 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     // request, a Welcome; and a message for a group this node doesn't hold,
     // parked (left unacked, nothing kept) while a Welcome may still come.
     let envs = [
-        json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "ac:v0:peer",
+        json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "PeerMailbox-0000000000",
             "door_id": door, "ct": "Y3Q"}),
-        json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": "ac:v0:peer",
+        json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": "PeerMailbox-0000000000",
             "ct": "Y3Q"}),
         json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
-            "sender": "ac:v0:peer", "group_id": group, "ct": "Y3Q"}),
-        json!({"v": 0, "kind": "application", "msg_id": "m-parked", "sender": "ac:v0:peer",
+            "sender": "PeerMailbox-0000000000", "group_id": group, "ct": "Y3Q"}),
+        json!({"v": 0, "kind": "application", "msg_id": "m-parked", "sender": "PeerMailbox-0000000000",
             "group_id": not_held, "epoch": 0, "ct": "Y3Q"}),
     ];
     for env in envs {
@@ -886,7 +886,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // settled bare: marked failed under its unchecked key, then acked. Its
     // full record can't be written here (the audit log is away), so the
     // handling that isn't the last leaves it.
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-9", "sender": "ac:v0:peer",
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-9", "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let frame = json!({"t": "deliver", "env": env});
     let audit = |sql: &str| {
@@ -1170,11 +1170,11 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-5", "sender": "ac:v0:peer",
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-5", "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let entry = JournalEntry {
         group_id: gid.clone(),
-        key: agentconnect_runtime::envelope::journal_key("ac:v0:peer", "m-5"),
+        key: agentconnect_runtime::envelope::journal_key("PeerMailbox-0000000000", "m-5"),
         welcome: false,
         context: json!({"env": env, "from_relay": true})
             .to_string()
@@ -1206,7 +1206,7 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     assert_eq!(
         rows,
         [vec![
-            SqlValue::Text("ac:v0:peer".into()),
+            SqlValue::Text("PeerMailbox-0000000000".into()),
             SqlValue::Text("m-5".into()),
             SqlValue::Text("failed".into()),
         ]]
@@ -1214,7 +1214,7 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     // A Welcome's: its group recorded out of sync is the joins' port.
     let welcome = JournalEntry {
         welcome: true,
-        key: "welcome:ac:v0:peer/w".into(),
+        key: "welcome:PeerMailbox-0000000000/w".into(),
         ..entry
     };
     assert!(FrameFailing::joined(&node, &welcome).is_some());
@@ -1248,7 +1248,7 @@ async fn a_recorded_message_is_never_recorded_again_as_unchecked() {
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-7", "sender": "ac:v0:peer",
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-7", "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let sender = agentconnect_runtime::envelope::inbox_sender(&env);
     node.databases()
@@ -1742,7 +1742,7 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let databases = node.databases().unwrap();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "ac:v0:peer",
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     // Finishing a processed message whose group can't be read: retried,
     // never taken as a group no longer active (whose message is dropped).
@@ -1818,7 +1818,7 @@ async fn a_corrupt_row_fails_its_message_alone() {
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let databases = node.databases().unwrap();
     let env = |msg_id: &str| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "ac:v0:peer",
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "PeerMailbox-0000000000",
             "group_id": group, "epoch": 0, "ct": "Y3Q"})
     };
     let store = |sql: &str, args: &[SqlValue]| {
@@ -1831,7 +1831,16 @@ async fn a_corrupt_row_fails_its_message_alone() {
     databases
         .store()
         .transaction(|tx| {
-            inbox::record(tx, "ac:v0:peer", "m-1", Some(&group), "done", 1, None, None)
+            inbox::record(
+                tx,
+                "PeerMailbox-0000000000",
+                "m-1",
+                Some(&group),
+                "done",
+                1,
+                None,
+                None,
+            )
         })
         .unwrap();
     // A blob: a TEXT column keeps it as one.
@@ -1893,10 +1902,10 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
         assert!(named, "the log names {owner}");
     };
 
-    let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "ac:v0:peer",
+    let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": "not a number", "ct": "Y3Q"});
     waits(node.handle_env(&commit).await, "2c groups");
-    let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "ac:v0:peer",
+    let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "PeerMailbox-0000000000",
         "ct": "Y3Q", "to": "not a list"});
     waits(node.handle_env(&join).await, "2c joins");
     waits(
@@ -1983,13 +1992,13 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
             .unwrap()
     };
     let env = |msg_id: &str, group_id: &str| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "ac:v0:peer",
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "PeerMailbox-0000000000",
             "group_id": group_id, "epoch": 0, "ct": "Y3Q"})
     };
     for (msg_id, state) in [("m-done", "done"), ("m-pending", "pending")] {
         sql(
             "INSERT INTO inbox (sender, msg_id, group_id, state, received_at, delivery) \
-             VALUES ('ac:v0:peer', ?, ?, ?, 0, '{}')",
+             VALUES ('PeerMailbox-0000000000', ?, ?, ?, 0, '{}')",
             &[
                 SqlValue::Text(msg_id.into()),
                 SqlValue::Text(group.clone()),
@@ -2069,6 +2078,66 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
         }
     );
     assert_eq!(Grouping::core_epoch(&node, &gid), 0);
+}
+
+/// An envelope whose `sender` isn't a mailbox id (SPEC 7.1: a control or
+/// format character, a confusable letter, another length) is dropped as
+/// malformed before anything reads it: acked, and never in an inbox row, an
+/// audit row or an event, its `relay_misbehaviour` report included.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sender_that_isnt_a_mailbox_id_reaches_no_row_or_event() {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    use agentconnect_runtime::receive::Dispatching as _;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let databases = node.databases().unwrap();
+    let text_of = |table: &str| -> String {
+        let rows = databases
+            .store()
+            .transaction(|tx| tx.query(&format!("SELECT * FROM {table}"), &[]))
+            .unwrap();
+        let mut text = String::new();
+        for row in rows {
+            for value in row {
+                if let SqlValue::Text(t) = value {
+                    text.push_str(&t);
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    };
+    let base = "A".repeat(21);
+    let senders = [
+        format!("{base}\u{202e}"),
+        format!("{base}\u{1b}"),
+        format!("{base}\u{0410}"),
+        "A".repeat(23),
+    ];
+    for (n, sender) in senders.iter().enumerate() {
+        let env = json!({"v": 0, "kind": "application", "msg_id": format!("m-{n}"),
+            "sender": sender, "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        node.handle_env(&env).await.unwrap();
+        assert_eq!(
+            node.acks_sent(),
+            n as u64 + 1,
+            "{sender:?}: dropped and acked"
+        );
+        for table in ["inbox", "audit", "events"] {
+            let seen = text_of(table);
+            assert!(
+                !seen.contains(sender.as_str()),
+                "{sender:?} in {table}: {seen}"
+            );
+        }
+    }
+    let reports = text_of("events");
+    assert!(reports.contains(r#""problem": "ids""#), "{reports}");
+    drop(databases);
+    node.stop().await;
 }
 
 /// A relay address the link can't use fails the open, and the data

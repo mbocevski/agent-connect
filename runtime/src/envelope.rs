@@ -8,6 +8,7 @@
 //! sender taking the blame.
 
 use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::identity::is_mailbox_id;
 use serde_json::Value;
 
 /// The envelope kinds (SPEC §7.1).
@@ -63,7 +64,11 @@ pub fn problem(env: &Value) -> Option<&'static str> {
         Some(Value::String(k)) if KINDS.contains(&k.as_str()) => k.as_str(),
         _ => return Some("kind"),
     };
-    if !short_str(env.get("msg_id")) || !short_str(env.get("sender")) {
+    // SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
+    // takes the envelope: one that can't be refused here, a control or
+    // format character, a confusable letter, is never stored or shown.
+    let sender = matches!(env.get("sender"), Some(Value::String(s)) if is_mailbox_id(s));
+    if !short_str(env.get("msg_id")) || !sender {
         return Some("ids");
     }
     match env.get("ct") {

@@ -815,7 +815,13 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
     kind = env.get("kind")
     if not isinstance(kind, str) or kind not in ENVELOPE_KINDS:
         return "kind"  # a list or object isn't hashable: test the type first
-    if not _short_str(env.get("msg_id")) or not _short_str(env.get("sender")):
+    sender = env.get("sender")
+    # SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
+    # takes the envelope: one that can't be, a control or format character,
+    # a confusable letter, is never stored or shown.
+    if not _short_str(env.get("msg_id")) or not (
+        isinstance(sender, str) and ac.is_mailbox_id(sender)
+    ):
         return "ids"
     if not isinstance(env.get("ct"), str) or not _canonical_b64(env["ct"]):
         # SPEC 7.1: one spelling. Refused here, for every kind, so a

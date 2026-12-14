@@ -142,7 +142,7 @@ async def owner(tmp_path: Path, rng: random.Random) -> Any:
         "kind": "knock",
         "door_id": door["id"],
         "msg_id": b64(rng.randbytes(16)),
-        "sender": "knocker",
+        "sender": "knocker_______________",
         "ct": VECTORS["valid"]["sealed"],
     }
     await engine._handle_frame({"t": "deliver", "env": env})

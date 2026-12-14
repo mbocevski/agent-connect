@@ -7,10 +7,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// A mailbox id's shape and length (SPEC §2): the core's, the one test
+/// every receiver makes too.
+pub use agentconnect_core::identity::{MAILBOX_ID_LEN, is_mailbox_id};
+
 /// Longest optional correlation `msg_id` on `group.create` / `invite.consume`.
 pub const MAX_CORRELATION_ID: usize = 64;
-/// Length of a base64url `mailbox_id` (SPEC §2).
-pub const MAILBOX_ID_LEN: usize = 22;
 /// Maximum number of recipients in a `welcome_wrapped` envelope.
 pub const MAX_WELCOME_RECIPIENTS: usize = 50;
 /// Maximum number of hints in a commit's `routing` object.
@@ -77,16 +79,6 @@ fn log_tag_with(key: &[u8; 32], id: &str) -> String {
         let _ = write!(out, "{b:02x}");
         out
     })
-}
-
-/// True if `s` is a well-formed `mailbox_id`.
-#[must_use]
-pub fn is_mailbox_id(s: &str) -> bool {
-    // 22 base64url characters carry 132 bits; accept any that decode (the
-    // last character may carry non-zero padding bits in a truncated hash).
-    s.len() == MAILBOX_ID_LEN
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 /// True if `s` is 16 random bytes in base64url (`group_id`, `invite_id`, `msg_id`).
