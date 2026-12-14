@@ -118,7 +118,7 @@ the branch is pushed: they are the PR's code, run as you, so run the train only
 on PRs that have been reviewed. Run
 the train as the user whose signing key is unlocked, and expect the
 `pre-push` hook's test run for each PR it rebases (with a shared cargo target,
-`CARGO_TARGET_DIR`, it first cleans the workspace's own artifacts there, so the
+`CARGO_TARGET_DIR`, unset meaning a directory of the train's own under `/tmp/ac-target`, it first cleans the workspace's own artifacts there, so the
 tests never run a binary that another checkout built, perhaps one that has since
 been removed: `scripts/clean-workspace-artifacts.sh`); with a queue it rebases
 and pushes nothing and needs no signing key.

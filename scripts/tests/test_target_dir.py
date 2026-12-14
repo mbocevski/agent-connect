@@ -38,6 +38,17 @@ def test_two_checkouts_with_one_name_get_two_directories(tmp_path: Path) -> None
     assert target_of(first) != target_of(second)
 
 
+def test_a_name_replaces_the_checkouts_own(tmp_path: Path) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    named = subprocess.run(
+        [str(SCRIPT), str(checkout), "train"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    own = target_of(checkout)
+    assert named.startswith("/tmp/ac-target/train-")  # noqa: S108
+    assert named.split("-")[-1] == own.split("-")[-1], "the same path, the same checksum"
+
+
 def test_a_missing_checkout_is_an_error(tmp_path: Path) -> None:
     result = subprocess.run(
         [str(SCRIPT), str(tmp_path / "nope")], capture_output=True, text=True, check=False

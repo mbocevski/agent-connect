@@ -1280,13 +1280,22 @@ def test_the_workspace_is_cleaned_in_a_shared_target_before_each_rebase_and_only
 
 def test_in_a_temporary_worktree_the_default_shared_target_is_cleaned(train: Train) -> None:
     """The temporary worktree is removed after the rebase, so what it built in
-    `target/` has to go before the next one builds there."""
+    the shared target has to go before the next one builds there. With none
+    named, that is a directory of the train's own under /tmp, never the
+    checkout's `target/` under the home directory."""
     train.env.pop("CARGO_TARGET_DIR", None)
     train.prs(p1={"behind": [1]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     (clean,) = _cleans(train)
-    assert clean.endswith(f"target={train.repo / 'target'}")
+    want = subprocess.run(
+        [str(SCRIPT.parent / "target-dir.sh"), str(train.repo), "train"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert re.fullmatch(r"/tmp/ac-target/train-\d+", want), want  # noqa: S108
+    assert clean.endswith(f"target={want}"), clean
 
 
 def test_a_clean_that_fails_stops_the_train_before_any_rebase(train: Train, tmp_path: Path) -> None:

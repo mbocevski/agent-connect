@@ -6,10 +6,12 @@
 # named like another tool's directory under /tmp/ac-target) never share a
 # target and reuse each other's binaries.
 #
-# usage: scripts/target-dir.sh <checkout>
+# usage: scripts/target-dir.sh <checkout> [name]
+# `name` replaces the directory's name in the result (the merge train, whose
+# builds are shared by checkouts that come and go, uses "train").
 set -euo pipefail
 
-checkout="${1:?usage: target-dir.sh <checkout>}"
+checkout="${1:?usage: target-dir.sh <checkout> [name]}"
 path="$(cd "$checkout" && pwd -P)"
 sum="$(printf '%s' "$path" | cksum | cut -d' ' -f1)"
-printf '/tmp/ac-target/%s-%s\n' "$(basename "$path")" "$sum"
+printf '/tmp/ac-target/%s-%s\n' "${2:-$(basename "$path")}" "$sum"
