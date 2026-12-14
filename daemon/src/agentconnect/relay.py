@@ -48,9 +48,14 @@ def on_loopback(url: str) -> bool:
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # An IPv4-mapped address (::ffff:127.0.0.1) is its IPv4 address. Unwrapped
+    # here, since `is_loopback` only says so from CPython 3.12.4 and 3.13.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
 
 
 # The relay's frame limit is 2 MiB of JSON; leave headroom.

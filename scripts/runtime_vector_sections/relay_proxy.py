@@ -62,6 +62,8 @@ URLS = [
     "ws://localhost.example.org",
     "ws://192.0.2.7:8080",
     "ws://[2001:db8::1]",
+    "ws://[::127.0.0.1]",
+    "ws://[::ffff:192.0.2.7]",
     "wss://[::ffff:127.0.0.1]",
     "wss://LocalHost:9443",
     "wss://user:pw@relay.example.org",
