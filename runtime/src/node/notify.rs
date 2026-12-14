@@ -328,7 +328,7 @@ mod tests {
     use super::*;
     use crate::delivery::{Handover, Outcome, View};
     use crate::emit::Event;
-    use crate::log::{Collector, Record};
+    use crate::log::Record;
     use crate::node::test_support::node_on;
     use crate::platform::{ManualTimer, NativeTransport, SqlValue, TokioSpawn};
 
@@ -512,10 +512,7 @@ mod tests {
     /// event's type only: nothing it raised reaches the log.
     #[tokio::test(flavor = "current_thread")]
     async fn a_raising_adapter_is_logged_by_name_only() {
-        let records: Arc<Mutex<Vec<Record>>> = Arc::default();
-        let sink = Arc::clone(&records);
-        let collector = Collector::new(tracing::Level::DEBUG, move |r| lock(&sink).push(r));
-        let _guard = tracing::subscriber::set_default(collector);
+        let records = crate::node::test_support::log_records();
         let bad = Recorder::new("bad", Mode::Raise);
         let (_dir, node, group, timer) = started(&[&bad], &["bad"]);
         emit(&node, &group, "member_spoke", 0);
@@ -523,9 +520,10 @@ mod tests {
         timer.advance(SETTINGS.retry_cap);
         settle().await;
         assert!(bad.calls.load(Ordering::SeqCst) >= 2, "tried again");
-        let failed: Vec<Record> = lock(&records)
+        let failed: Vec<Record> = lock(records)
             .iter()
             .filter(|r| r.event == "adapter_event_failed")
+            .filter(|r| r.fields.iter().any(|(k, v)| k == "adapter" && v == "bad"))
             .cloned()
             .collect();
         assert_ne!(failed.len(), 0, "the failure is logged");
