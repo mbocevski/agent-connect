@@ -949,6 +949,7 @@ mod tests {
         );
         stop.send_replace(true);
         assert!(poll(run.as_mut()).is_ready());
+    }
 
     /// The core's client lock is a leaf on the node: a store transaction
     /// asked for while this thread holds it is refused at once, never

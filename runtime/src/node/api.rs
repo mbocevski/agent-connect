@@ -443,6 +443,7 @@ mod tests {
             .unwrap();
         node.announce_inert();
         assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
+    }
 
     /// A route that met a lock-order bug answers `500 internal`, as any
     /// failure does, and the bug is logged as an error, never read as a
