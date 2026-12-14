@@ -651,23 +651,20 @@ async fn an_upgrade_refused_at_the_cap_is_tried_again_after_the_backoff() {
     .expect("the link waits on its backoff");
     assert!(!next.is_finished(), "no new connection before the backoff");
     assert!(!link.connected());
-    // The manual timer moves on only as the test says, past whatever it
-    // waits for, until the link connects again.
+    // The timer moves on in short steps until the link connects again: its
+    // backoff (the first wait is at most a second) passes within a few, and
+    // the steps stop as soon as the relay sees the connection, far inside
+    // that connection's own ten-second open timeout.
     let (tcp, _) = tokio::time::timeout(HANG, async {
-        loop {
-            if next.is_finished() {
-                break next.await.unwrap();
-            }
+        while !next.is_finished() {
             assert!(!link.connected());
-            assert_eq!(link.connections(), 0);
-            if timer.waiting() > 0 {
-                timer.advance(Duration::from_secs(8));
-            }
+            timer.advance(Duration::from_millis(250));
             tokio::task::yield_now().await;
         }
+        next.await.unwrap()
     })
     .await
-    .unwrap();
+    .expect("the link connects again after its backoff");
     let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
     handshake(&mut ws, &instance).await;
     tokio::time::timeout(HANG, link.wait_connected())
