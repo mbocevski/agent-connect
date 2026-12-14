@@ -10199,6 +10199,18 @@ candidates = [
 ]
 note = ""
 
+["test_runtime.py::test_a_create_whose_records_fail_leaves_no_core_group"]
+area = "runtime"
+reaches = "reads private rt._engine"
+status = "gap"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-leaves.json",
+    "harness/tests/test_fail_alone.py::test_a_commit_that_fails_before_the_core_puts_the_group_out_of_sync",
+    "harness/tests/test_relay_limits.py::test_a_lost_group_create_reply_leaves_the_group_in_sync",
+]
+note = "The node's create helper deletes the core group the same way, with its own test (POST /v0/groups on the node)."
+
 ["test_runtime.py::test_errors_map_to_one_answer_in_every_host"]
 area = "runtime"
 reaches = "uses DaemonError from agentconnect.runtime.engine"

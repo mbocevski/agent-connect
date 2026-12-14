@@ -795,6 +795,7 @@
 "test_rule_evaluation.py::test_removing_a_rule_doesnt_give_back_the_daily_ceiling" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_the_daily_ceiling_counts_across_rules" = "uses KINDS from agentconnect.runtime.trust"
 "test_rule_evaluation.py::test_uses_count_whether_or_not_the_connection_lasted" = "uses KINDS from agentconnect.runtime.trust"
+"test_runtime.py::test_a_create_whose_records_fail_leaves_no_core_group" = "reads private rt._engine"
 "test_runtime.py::test_errors_map_to_one_answer_in_every_host" = "uses DaemonError from agentconnect.runtime.engine"
 "test_sse.py::test_a_gap_is_signalled_when_the_count_limit_dropped_items" = "uses Store from agentconnect.store"
 "test_sse.py::test_a_message_handed_over_again_is_not_appended_twice" = "uses Store from agentconnect.store"
