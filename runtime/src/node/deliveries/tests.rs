@@ -589,3 +589,69 @@ async fn an_adapter_that_doesnt_answer_gets_context_only() {
     assert_eq!(addressed(&quiet), [false]);
     assert_eq!(addressed(&b), [true]);
 }
+
+/// A delivery no adapter can write out is reported (`message_failed`)
+/// through the node's one report window, shared with the receive path:
+/// once per group, sender and violation window, the failures in between
+/// counted toward the next report.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delivery_is_reported_once_per_window() {
+    use crate::deliver::Host as _;
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, group) = node_on(Arc::clone(&clock), timer);
+    let node = Arc::new(node);
+    let host = Host::new(
+        Arc::downgrade(&node),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    assert_eq!(host.failed_report(&group, PEER), Some(1), "the first");
+    host.failed_counted(&group, PEER, true);
+    assert_eq!(host.failed_report(&group, PEER), None, "within the window");
+    host.failed_counted(&group, PEER, false);
+    host.failed_counted(&group, PEER, false);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(
+        host.failed_report(&group, PEER),
+        Some(3),
+        "the two counted, and this one"
+    );
+    // The group's own window: an hour.
+    let hour = serde_json::json!({"violation_window_secs": 3600});
+    node.tx(|tx| crate::store::policy::set_safety_overrides(tx, &group, hour.as_object().unwrap()))
+        .unwrap();
+    host.failed_counted(&group, PEER, true);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(
+        host.failed_report(&group, PEER),
+        None,
+        "within the group's hour"
+    );
+    host.emit(&group, "message_failed", "cause-1", Json::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'message_failed'"
+        ),
+        [[SqlValue::Integer(1)]]
+    );
+    let gone = Host::<NativeTransport, ManualTimer>::new(
+        Weak::new(),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    assert_eq!(gone.failed_report(&group, PEER), None);
+    gone.failed_counted(&group, PEER, true);
+    assert!(
+        gone.emit(&group, "message_failed", "c", Json::Null)
+            .await
+            .is_err()
+    );
+}

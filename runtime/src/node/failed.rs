@@ -47,8 +47,12 @@ fn text<'v>(env: &'v Value, key: &str) -> Option<&'v str> {
     env.get(key).and_then(Value::as_str)
 }
 
+/// The violation window a group's settings don't set
+/// (`violation_window_secs`).
+pub(super) const DEFAULT_WINDOW: i64 = 600;
+
 /// A setting of the group's safety policy, else its default.
-fn knob(settings: &Settings, name: &str, default: i64) -> i64 {
+pub(super) fn knob(settings: &Settings, name: &str, default: i64) -> i64 {
     settings
         .get(name)
         .and_then(Value::as_i64)
@@ -88,7 +92,7 @@ fn counted(
     reason: &str,
 ) -> Option<Json> {
     let threshold = knob(settings, "violation_threshold", 10);
-    let window = knob(settings, "violation_window_secs", 600);
+    let window = knob(settings, "violation_window_secs", DEFAULT_WINDOW);
     let (alert, taken) = violations
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -237,7 +241,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 .settings(&**tx, &scope)
                 .map_err(|_| storage("settings"))?
         };
-        let window = knob(&settings, "violation_window_secs", 600);
+        let window = knob(&settings, "violation_window_secs", DEFAULT_WINDOW);
         let count = self
             .failed
             .lock()

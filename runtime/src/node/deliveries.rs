@@ -18,7 +18,7 @@ use agentconnect_core::encoding::b64_decode;
 use super::adapters::{Adapters, view};
 use super::decide;
 use super::inbound::stopped;
-use super::{ClockRef, Node};
+use super::{ClockRef, Node, lock};
 use crate::deliver::{self, Cursors, Handed, Member, Row};
 use crate::inbound::{BoxFuture, Failure};
 use crate::limits::MAX_PAYLOAD_DEPTH;
@@ -310,11 +310,34 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         })
     }
 
-    fn failed_report(&self, _group: &str, _identity: &str) -> Option<i64> {
-        None
+    /// The node's one report window per group and sender, shared with the
+    /// receive path's failures (`_failed_report`), over the group's
+    /// violation window. Settings the store can't read give the default
+    /// window: the human still hears of the failure, at most once in it.
+    fn failed_report(&self, group: &str, identity: &str) -> Option<i64> {
+        let node = self.node.upgrade()?;
+        let window = node
+            .tx(|tx| {
+                node.safety
+                    .settings(tx, group)
+                    .map_err(|_| StorageError::Backend("settings".into()))
+            })
+            .map_or(super::failed::DEFAULT_WINDOW, |settings| {
+                super::failed::knob(
+                    &settings,
+                    "violation_window_secs",
+                    super::failed::DEFAULT_WINDOW,
+                )
+            });
+        let count = lock(&node.failed).report(group, identity, deliver::Host::now(self), window)?;
+        Some(i64::try_from(count).unwrap_or(i64::MAX))
     }
 
-    fn failed_counted(&self, _group: &str, _identity: &str, _reported: bool) {}
+    fn failed_counted(&self, group: &str, identity: &str, reported: bool) {
+        if let Some(node) = self.node.upgrade() {
+            lock(&node.failed).counted(group, identity, deliver::Host::now(self), reported);
+        }
+    }
 
     fn emit<'a>(
         &'a self,
