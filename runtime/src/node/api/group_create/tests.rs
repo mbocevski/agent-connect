@@ -156,3 +156,23 @@ async fn a_create_whose_records_fail_leaves_no_core_group() {
     assert_eq!(core_policy(&node, &made), None, "the core's group is gone");
     assert_eq!(query(&node, "SELECT COUNT(*) FROM groups"), groups_before);
 }
+
+/// The restricted tier can't create a group (the Python's route isn't one
+/// it may call): `404`, and the core holds nothing new.
+#[tokio::test]
+async fn the_restricted_tier_creates_no_group() {
+    let (_dir, node) = fresh();
+    super::MADE.with(|m| *m.borrow_mut() = None);
+    let refused = node
+        .create_group(&Caller::Restricted, &body(&json!({"name": "g"})))
+        .unwrap_err();
+    assert_eq!(
+        (
+            refused.status,
+            refused.code.as_str(),
+            refused.message.as_str()
+        ),
+        (404, "not_found", "no such endpoint")
+    );
+    assert_eq!(super::MADE.with(|m| m.borrow_mut().take()), None);
+}

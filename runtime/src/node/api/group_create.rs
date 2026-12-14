@@ -53,10 +53,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// The request's refusal, `bad_request` for a policy the group service
+    /// `404 not_found` for the restricted tier's agent, which the route
+    /// doesn't let in (it can't make a main-agent group); the request's
+    /// refusal, `bad_request` for a policy the group service
     /// or the core refuses, `501 not_ported`, or `500 internal`.
     pub fn create_group(&self, caller: &Caller<'_>, body: &Json) -> Result<Json, ApiError> {
-        let call = create_request(matches!(caller, Caller::Human(_)), body)?;
+        let human = match caller {
+            Caller::Human(_) => true,
+            Caller::Agent => false,
+            Caller::Restricted => {
+                return Err(ApiError::new(404, "not_found", "no such endpoint"));
+            }
+        };
+        let call = create_request(human, body)?;
         self.route(|t| {
             let host = GroupsHost::new(t);
             let answer = self.create_on(t, &host, &call);
