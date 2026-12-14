@@ -233,7 +233,7 @@ a GitHub ruleset on `main`:
 | Formatting, lint, types, typos, secrets | `pre-commit` hook (prek) |
 | Conventional Commit message | `commit-msg` hook |
 | No direct pushes to `main` | `pre-push` hook (`scripts/hooks/no-push-main.sh`) |
-| Fast test tier passes | `pre-push` hook (`scripts/hooks/fast-tests.sh`: `just test`, one run at a time on a machine; not run again for a branch only rebased onto `main` with every commit unchanged) |
+| Fast test tier passes | `pre-push` hook (`scripts/hooks/fast-tests.sh`: `just test`, one run at a time on a machine; not run again for a branch only rebased onto `main` with every commit unchanged; builds in `/tmp/ac-target/<checkout name>-<checksum of its path>` when `CARGO_TARGET_DIR` is unset, so a push doesn't fill the home directory; `just clean-merged` removes that directory with the worktree) |
 | Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
 | Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |

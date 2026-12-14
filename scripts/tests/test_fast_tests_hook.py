@@ -29,6 +29,7 @@ pytestmark = [
 
 FAKE_JUST = """#!/bin/sh
 echo "just $*" >>"$JUST_LOG"
+echo "${CARGO_TARGET_DIR-<unset>}" >"$JUST_LOG.target"
 echo "the tests' own output"
 exit "${JUST_STATUS:-0}"
 """
@@ -140,6 +141,31 @@ def pushed(tmp_path: Path) -> Pushed:
     repo.git("switch", "-q", "feat")
     repo.git("fetch", "-q", "origin")
     return repo
+
+
+# -- where the tests build ---------------------------------------------------------------
+
+
+def test_the_tests_build_in_a_directory_of_their_own_when_none_is_named(pushed: Pushed) -> None:
+    result = pushed.hook(CARGO_TARGET_DIR="<unset>")
+    assert pushed.tested(), result.stdout
+    want = subprocess.run(
+        [str(REPO / "scripts" / "target-dir.sh"), str(REPO)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert re.fullmatch(rf"/tmp/ac-target/{re.escape(REPO.name)}-\d+", want), want  # noqa: S108
+    assert (pushed.tmp / "just.log.target").read_text(encoding="utf-8").strip() == want
+    assert f"building in {want}" in result.stdout
+
+
+def test_a_named_target_directory_is_left_alone(pushed: Pushed) -> None:
+    named = str(pushed.tmp / "my-target")
+    result = pushed.hook(CARGO_TARGET_DIR=named)
+    assert pushed.tested(), result.stdout
+    assert (pushed.tmp / "just.log.target").read_text(encoding="utf-8").strip() == named
+    assert "CARGO_TARGET_DIR is not set" not in result.stdout
 
 
 # -- the push that skips ---------------------------------------------------------------
@@ -613,9 +639,11 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
         if not line.lstrip().startswith("#")
     )
     read = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)[:}]", code)))
-    # AC_SUITE_LOCK names where a skip is noted, after the decision is made.
+    # AC_SUITE_LOCK names where a skip is noted, after the decision is made;
+    # CARGO_TARGET_DIR is where the tests build, when they run.
     assert read == [
         "AC_SUITE_LOCK",
+        "CARGO_TARGET_DIR",
         "PRE_COMMIT_REMOTE_BRANCH",
         "PRE_COMMIT_REMOTE_NAME",
         "PRE_COMMIT_TO_REF",

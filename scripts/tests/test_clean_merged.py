@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -238,6 +239,51 @@ def test_yes_and_mine_remove_the_branch_and_its_worktree(repo: Repo) -> None:
     assert not where.exists()
     assert repo.branches() == {"main"}
     assert str(where) not in repo.git("worktree", "list")
+
+
+def _build_dir_of(worktree: Path) -> Path:
+    out = subprocess.run(
+        [str(SCRIPT.parent / "target-dir.sh"), str(worktree)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return Path(out)
+
+
+def test_removing_a_worktree_removes_the_build_directory_the_hook_gave_it(repo: Repo) -> None:
+    """The pre-push hook builds in a directory derived from the worktree's path,
+    tens of gigabytes; it goes with the worktree, and no other does."""
+    where = merged(repo, "feat-1")
+    cache = _build_dir_of(where)
+    other = cache.parent / f"{cache.name}0-not-derived"
+    try:
+        (cache / "debug").mkdir(parents=True)
+        (cache / "debug" / "big").write_text("x", encoding="utf-8")
+        other.mkdir()
+        repo.run("--mine", "feat-*")
+        assert cache.is_dir(), "a dry run removes nothing"
+        result = repo.run("--yes", "--mine", "feat-*")
+        assert result.returncode == 0, result.stderr
+        assert f"removed its build directory {cache}" in result.stdout
+        assert not cache.exists()
+        assert other.is_dir(), "only the derived directory goes"
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+        shutil.rmtree(other, ignore_errors=True)
+
+
+def test_a_worktree_that_is_kept_keeps_its_build_directory(repo: Repo) -> None:
+    where = merged(repo, "feat-1")
+    (where / "scratch.txt").write_text("not committed", encoding="utf-8")
+    cache = _build_dir_of(where)
+    try:
+        cache.mkdir(parents=True)
+        repo.run("--yes", "--mine", "feat-*")
+        assert where.is_dir()
+        assert cache.is_dir()
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
 
 
 def test_a_merged_branch_without_a_worktree_is_removed_too(repo: Repo) -> None:
@@ -714,8 +760,6 @@ def test_the_script_forces_nothing_and_merges_nothing() -> None:
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     for banned in (
         "--force",
-        "rm -rf",
-        "rm -r",
         "git push",
         "gh pr merge",
         "gh api",
@@ -723,6 +767,15 @@ def test_the_script_forces_nothing_and_merges_nothing() -> None:
     ):
         assert banned not in code
     assert 'git worktree remove "$path"' in code
+    # The one deletion beyond git's own: a worktree's build directory, at idle
+    # priority, and only one whose path is a name and a checksum under
+    # /tmp/ac-target (the pattern that guards it).
+    removals = [line.strip() for line in code.splitlines() if re.search(r"\brm\b", line)]
+    assert removals == [
+        'nice -n 19 ionice -c3 rm -rf -- "$dir"',
+        'nice -n 19 rm -rf -- "$dir"',
+    ]
+    assert r'[[ "$dir" =~ ^/tmp/ac-target/[^/]+-[0-9]+$ && -d "$dir" && ! -L "$dir" ]]' in code
 
 
 def test_the_recipe_and_its_docs_exist() -> None:
