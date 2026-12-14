@@ -1155,7 +1155,7 @@ mod tests {
                 "a commit",
                 plain,
                 json!({"type": "commit", "epoch": 1}),
-                "rule connections",
+                "succession",
             ),
             ("a removal", plain, json!({"type": "removed"}), "holds"),
         ];

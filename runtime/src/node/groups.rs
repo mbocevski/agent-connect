@@ -17,6 +17,7 @@ use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{Group, MemberInfo};
 use agentconnect_core::{Client, SqliteStore};
 
+use super::api::hosts::ApiHost;
 use super::apply::Forks;
 use super::inbound::{not_ported, storage};
 use super::tx::InTx;
@@ -28,6 +29,7 @@ use crate::groups::{
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::{self, Json};
+use crate::rules::connections::{self, ConnectionsHost, Instance, Leaf};
 use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
 use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
@@ -40,9 +42,6 @@ const FLOOR: &str = "floor";
 const HOLDS: &str = "holds";
 /// A succession after a commit (`Succession.after_commit`).
 const SUCCESSION: &str = "succession";
-/// A rule's connections ending with their instances (`Rules.instances_gone`,
-/// `connection_ended`).
-const CONNECTIONS: &str = "rule connections";
 /// A newcomer's agent card, a queued control message (`_send_card`).
 const CARD: &str = "agent card";
 /// Closing an invite: its secret, its join requests and its revocation at
@@ -60,6 +59,22 @@ pub(super) struct GroupsHost<'b, 'a, T: Transport + 'static, M: Timer + 'static>
     seam: Cell<Option<&'static str>>,
     /// The random source failed for a message id.
     no_randomness: Cell<bool>,
+}
+
+/// A removed leaf as a commit's summary names it: its identity, its
+/// instance and the instance's mailbox, if it has one.
+fn removed_leaf(leaf: &Json) -> Option<Leaf> {
+    let text = |k: &str| match leaf.get(k) {
+        Some(Json::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    Some(Leaf {
+        identity: text("identity")?,
+        instance: Instance {
+            instance_id: text("instance_id_hex")?,
+            mailbox_id: text("mailbox_id"),
+        },
+    })
 }
 
 /// A leaf as the core-py's `members()` gives it, the fields the groups
@@ -149,6 +164,22 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     fn no_msg_id(&self) -> String {
         self.no_randomness.set(true);
         String::new()
+    }
+
+    /// The rule service's connections over the message's transaction,
+    /// through the trust routes' host, as one store step: all of it or
+    /// nothing, even if the caller goes on. A seam that host hit is this
+    /// host's.
+    fn connections<R>(
+        &self,
+        f: impl FnOnce(&dyn ConnectionsHost, &mut dyn crate::platform::Tx) -> Result<R, StorageError>,
+    ) -> Result<R, GroupError> {
+        let host = ApiHost::new(self.t);
+        let out = self.stored(|tx| crate::store::savepoint(tx, |tx| f(&host, tx)));
+        match host.seam() {
+            Some(port) => Err(self.hit(port)),
+            None => out,
+        }
     }
 
     fn stored<R>(
@@ -373,21 +404,22 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
         Err(self.hit(FRESHNESS))
     }
 
-    fn connection_ended(&self, _: &str, _: &str, _: &str) -> Result<Vec<Json>, GroupError> {
-        Err(self.hit(CONNECTIONS))
+    fn connection_ended(
+        &self,
+        group_id: &str,
+        identity: &str,
+        why: &str,
+    ) -> Result<Vec<Json>, GroupError> {
+        self.connections(|h, tx| connections::connection_ended(h, tx, group_id, identity, why))
     }
 
     fn void_introductions(&self, group_id: &str, identity: &str) -> Result<(), GroupError> {
         self.stored(|tx| crate::introductions::void_from(tx, group_id, identity).map(drop))
     }
 
-    /// The connections' events are a seam until they are wired: none
-    /// reaches here before then.
-    fn notify_soon(&self, events: Vec<Json>) {
-        if !events.is_empty() {
-            let _ = self.hit(CONNECTIONS);
-        }
-    }
+    /// The connections' events are recorded in the transaction and handed
+    /// on once it commits: nothing is left to hand on here.
+    fn notify_soon(&self, _: Vec<Json>) {}
 
     fn auto_connections(&self, group_id: &str) -> Result<Vec<(String, Json)>, GroupError> {
         Ok(self
@@ -456,8 +488,15 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         self.forks(|f| forkwatch::heard(f, group_id, mailbox, epoch, false))
     }
 
-    fn instances_gone(&self, _: &str, _: &[Json]) -> Result<Vec<Json>, GroupError> {
-        Err(self.hit(CONNECTIONS))
+    /// The instances a commit removed (`Rules.instances_gone`), as the
+    /// summary names them: a leaf it can't name is corrupt.
+    fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Json>, GroupError> {
+        let leaves = removed
+            .iter()
+            .map(removed_leaf)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| GroupError::Corrupt("summary.removed".into()))?;
+        self.connections(|h, tx| connections::instances_gone(h, tx, group_id, &leaves))
     }
 
     fn send_card<'r>(&'r self, _: &'r str, _: Vec<String>) -> Followup<'r> {
@@ -554,6 +593,172 @@ mod tests {
         let databases = node.databases().unwrap();
         let client = databases.client().lock().unwrap();
         client.load_group(&gid).unwrap().is_some()
+    }
+
+    const PEER: &str = "ac:v0:connected-peer";
+    const PEER_INSTANCE: &str = "5e1f0c2a9d3b7e64";
+
+    fn write(node: &Native, statements: &[(&str, Vec<SqlValue>)]) {
+        use crate::platform::Storage as _;
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                for (sql, params) in statements {
+                    tx.execute(sql, params)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A member a rule let in through a knock, whose instance a commit
+    /// has removed: the member row lists no instance left.
+    fn connected(node: &Native, group: &str) {
+        let text = |s: &str| SqlValue::Text(s.into());
+        write(
+            node,
+            &[
+                (
+                    "INSERT INTO members (group_id, identity, role, instances) \
+                     VALUES (?, ?, 'member', '[]')",
+                    vec![text(group), text(PEER)],
+                ),
+                (
+                    "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                     request_id, rule_hash, approved_at, mailbox_id) \
+                     VALUES (?, ?, 'pinned', 'pin', 'knock', 'req-peer', 'h1', 1, 'mb-peer')",
+                    vec![text(group), text(PEER)],
+                ),
+            ],
+        );
+    }
+
+    fn removed(identity: &str) -> Json {
+        Json::Object(vec![
+            ("identity".into(), Json::String(identity.into())),
+            ("instance_id_hex".into(), Json::String(PEER_INSTANCE.into())),
+            ("mailbox_id".into(), Json::String("mb-peer".into())),
+            ("leaf_index".into(), Json::Number(1.into())),
+        ])
+    }
+
+    fn ended(t: &InTx<'_, crate::platform::NativeTransport, crate::platform::TokioTimer>) -> bool {
+        let rows = t.lend().query(
+            "SELECT ended_at IS NOT NULL FROM auto_connections WHERE identity = ?",
+            &[SqlValue::Text(PEER.into())],
+        );
+        rows.unwrap()[0][0] == SqlValue::Integer(1)
+    }
+
+    fn events(
+        t: &InTx<'_, crate::platform::NativeTransport, crate::platform::TokioTimer>,
+    ) -> usize {
+        t.lend()
+            .query(
+                "SELECT 1 FROM events WHERE type = 'auto_connection_ended'",
+                &[],
+            )
+            .unwrap()
+            .len()
+    }
+
+    /// A commit that removed the instances a rule's connection brought in
+    /// ends the connection (`Rules.instances_gone`), told to the human in
+    /// the commit's transaction, with no seam left on the way: a removed
+    /// identity with no connection, or one ended already, changes nothing.
+    #[tokio::test]
+    async fn a_rule_connection_ends_with_the_instances_a_commit_removed() {
+        let (_dir, node, group) = node();
+        connected(&node, &group);
+        let _ = node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let other = h.instances_gone(&group, &[removed("ac:v0:someone-else")]);
+            assert_eq!(other.unwrap(), Vec::<Json>::new());
+            assert!(!ended(t));
+            // The events are recorded in the transaction: none to hand on.
+            assert_eq!(h.instances_gone(&group, &[removed(PEER)]).unwrap(), vec![]);
+            assert!(ended(t));
+            assert_eq!(events(t), 1);
+            h.notify_soon(Vec::new());
+            // Ended already: nothing more.
+            assert_eq!(h.connection_ended(&group, PEER, "removed").unwrap(), vec![]);
+            assert_eq!(events(t), 1);
+            assert_eq!(h.seam(), None);
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+    }
+
+    /// A commit that removed nobody (a plain Update, most commits) passes
+    /// the connections' step with nothing to do: no seam, no event, and a
+    /// live connection, even one whose member has no instance left, stays.
+    #[tokio::test]
+    async fn a_commit_that_removed_nobody_ends_no_connection() {
+        let (_dir, node, group) = node();
+        connected(&node, &group);
+        let _ = node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            assert_eq!(h.instances_gone(&group, &[]).unwrap(), Vec::<Json>::new());
+            assert!(!ended(t));
+            assert_eq!(events(t), 0);
+            assert_eq!(h.seam(), None);
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+    }
+
+    /// A removed leaf the summary can't name is corrupt: the message fails
+    /// alone.
+    #[tokio::test]
+    async fn a_removed_leaf_without_its_instance_is_corrupt() {
+        let (_dir, node, group) = node();
+        let _ = node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let leaf = Json::Object(vec![("identity".into(), Json::String(PEER.into()))]);
+            assert!(matches!(
+                h.instances_gone(&group, &[leaf]),
+                Err(GroupError::Corrupt(_))
+            ));
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+    }
+
+    /// Ending a connection is one store step: an event it can't record
+    /// takes back the connection's end too, though the caller goes on.
+    #[tokio::test]
+    async fn a_connections_end_that_fails_keeps_nothing() {
+        let (_dir, node, group) = node();
+        connected(&node, &group);
+        let _ = node.transact(None, |t| {
+            t.lend().execute("DROP TABLE events", &[]).unwrap();
+            let h = GroupsHost::new(t);
+            assert!(h.connection_ended(&group, PEER, "removed").is_err());
+            assert!(!ended(t), "the step rolled back");
+            assert_eq!(h.seam(), None, "the store's failure, not a seam");
+            Err::<(), _>(not_ported("test: roll back"))
+        });
+    }
+
+    /// A seam the rule service's host hits on the way (the agent card a
+    /// connection's hold kept back) is this host's: the message waits for
+    /// that port.
+    #[tokio::test]
+    async fn a_seam_on_the_connections_way_is_the_groups_hosts() {
+        let (_dir, node, group) = node();
+        connected(&node, &group);
+        write(
+            &node,
+            &[(
+                "INSERT INTO kv (key, value) VALUES (?, '1')",
+                vec![SqlValue::Text(format!("card_held/{group}"))],
+            )],
+        );
+        let _ = node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            assert!(h.connection_ended(&group, PEER, "removed").is_err());
+            assert_eq!(h.seam(), Some(super::super::api::hosts::CARD));
+            assert!(!ended(t), "rolled back with its step");
+            Err::<(), _>(not_ported("test: roll back"))
+        });
     }
 
     /// The host reads the core's state of the group and the store's rows,
@@ -685,14 +890,6 @@ mod tests {
             });
             check(FRESHNESS, &|h| {
                 run(h.freshness_after_commit(&group, &Json::Null, &[]))
-            });
-            check(CONNECTIONS, &|h| {
-                h.connection_ended(&group, "i", "w").is_err()
-            });
-            check(CONNECTIONS, &|h| h.instances_gone(&group, &[]).is_err());
-            check(CONNECTIONS, &|h| {
-                h.notify_soon(vec![Json::Null]);
-                true
             });
             check(FLOOR, &|h| {
                 run(h.floor_after_commit(&group, &Json::Null, &[]))
