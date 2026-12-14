@@ -347,12 +347,12 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     fn build(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
         let kind = text(intent, "type").unwrap_or_default();
         let port = if POLICY_INTENTS.contains(&kind) {
-            Some("policy commits: groups")
+            Some("policy commits")
         } else {
             match kind {
-                "knock_add" => Some("a knock's Add: knocks"),
-                "succession" => Some("succession commits: succession"),
-                "add" => Some("a join's Add: joins"),
+                "knock_add" => Some("knock add"),
+                "succession" => Some("succession commits"),
+                "add" => Some("join add"),
                 _ => None,
             }
         };
@@ -448,7 +448,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
     /// What a group's refusal does to it: groups.
     fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("a group's refusal: groups")) })
+        Box::pin(async { Err(seam("group refusal")) })
     }
 
     fn emit<'a>(
@@ -467,7 +467,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         _: &'a str,
         _: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("marking a group out of sync: groups")) })
+        Box::pin(async { Err(seam("group out of sync")) })
     }
 
     /// Until the group moved past `built_epoch` (gone, no longer active,
@@ -552,7 +552,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
     /// An approved knock's Add: knocks.
     fn knock_add_failed(&self, _: &str, _: &str) -> Result<(), Stop> {
-        Err(seam("a knock's Add: knocks"))
+        Err(seam("knock add"))
     }
 
     /// An approved knock's Add: knocks.
@@ -563,22 +563,22 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         _: &'a Json,
         _: &'a Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("a knock's Add: knocks")) })
+        Box::pin(async { Err(seam("knock add")) })
     }
 
     /// A join's Add: joins.
     fn join_withdrawn(&self, _: &str, _: &Approval) -> Result<bool, Stop> {
-        Err(seam("a join's Add: joins"))
+        Err(seam("join add"))
     }
 
     /// A join's Add: joins.
     fn undo_join(&self, _: i64, _: &GroupRow, _: &Json, _: &Approval) -> Result<(), Stop> {
-        Err(seam("a join's Add: joins"))
+        Err(seam("join add"))
     }
 
     /// A join's Add: joins.
     fn welcome_failed(&self, _: i64, _: &GroupRow, _: &Json, _: &Approval) -> Result<(), Stop> {
-        Err(seam("a join's Add: joins"))
+        Err(seam("join add"))
     }
 }
 
