@@ -561,7 +561,8 @@ mod tests {
     /// searches `inbox_pending` for the rows after the last one taken (a
     /// range on `seq`, so a wake never reads what an adapter already took)
     /// and sorts nothing, with or without an adapter's acks to skip; and the
-    /// group's pending load scans nothing. Plans, not times: what a wake
+    /// group's pending load finds its rows by their indexes, the oldest
+    /// without a sort. Plans, not times: what a wake
     /// reads doesn't grow with what is pending.
     #[test]
     fn a_groups_pending_rows_are_read_from_the_index_in_order() {
@@ -598,9 +599,26 @@ mod tests {
                 "{detail:?}"
             );
         }
-        for sql in [PENDING_BYTES, PENDING_OLDEST] {
+        // Each found by its index, the oldest without a sort.
+        for (sql, search) in [
+            (
+                PENDING_BYTES,
+                "SEARCH inbox_pending_bytes USING INDEX \
+                 sqlite_autoindex_inbox_pending_bytes_1 (group_id=?)",
+            ),
+            (
+                PENDING_OLDEST,
+                "SEARCH inbox USING INDEX inbox_pending (state=? AND group_id=?)",
+            ),
+        ] {
             let detail = plan(sql, &[t("g")]);
-            assert!(!detail.iter().any(|d| d.starts_with("SCAN")), "{detail:?}");
+            assert!(detail.iter().any(|d| d.starts_with(search)), "{detail:?}");
+            assert!(
+                !detail
+                    .iter()
+                    .any(|d| d.starts_with("SCAN") || d.contains("TEMP B-TREE")),
+                "{detail:?}"
+            );
         }
     }
 }
