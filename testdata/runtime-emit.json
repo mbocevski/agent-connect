@@ -12,6 +12,7 @@
 "delivery_stalled",
 "group_rejoined",
 "held_expired",
+"held_set_aside",
 "introduction_received",
 "introduction_used",
 "invite_flooded",

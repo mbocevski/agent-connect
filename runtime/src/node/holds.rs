@@ -28,7 +28,7 @@ use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::held::{self as table, HeldRow};
+use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{self, groups, inbox, tasks};
 
@@ -83,6 +83,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
         Ok(rows.iter().map(held::held_of).collect())
     }
 
+    fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure> {
+        let read = self.stored(|tx| table::held_read(tx, "pending"))?;
+        Ok((
+            read.rows.iter().map(held::held_of).collect(),
+            read.unreadable,
+        ))
+    }
+
     fn set_held_status(&self, hold_id: &str, status: &str) -> Result<bool, Failure> {
         self.stored(|tx| table::set_held_status(tx, hold_id, status))
     }
@@ -121,14 +129,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
     /// is left for the caller to tell.
     fn record(
         &self,
-        group_id: &str,
+        group_id: Option<&str>,
         kind: &str,
         cause: &str,
         data: &Json,
     ) -> Result<Option<Json>, Failure> {
         let mut tx = self.t.lend();
         self.t
-            .emit_with(&mut **tx, Some(group_id), kind, Some(cause), data)?;
+            .emit_with(&mut **tx, group_id, kind, Some(cause), data)?;
         Ok(None)
     }
 
@@ -165,6 +173,14 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
 
     fn held_rows(&self) -> Result<Vec<HeldRow>, Failure> {
         self.stored(|tx| table::held_items(tx, "pending"))
+    }
+
+    fn held_status(&self, hold_id: &str) -> Result<Option<String>, Failure> {
+        self.stored(|tx| table::held_status(tx, hold_id))
+    }
+
+    fn set_aside_rows(&self) -> Result<Vec<HeldPartial>, Failure> {
+        self.stored(|tx| table::held_listed(tx, "failed"))
     }
 
     fn add_held(&self, item: &HeldRow) -> Result<(), Failure> {
@@ -225,28 +241,45 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// peer isn't told; the human hears `held_expired`, the agent
     /// `send_failed` for its own send.
     ///
-    /// Every item due is tried, whatever happens to another: one that
-    /// can't be dropped (a row the store refuses to change, say) is tried
-    /// again on the next pass and holds up no other, where the Python's
-    /// loop stops at it.
+    /// Every item due is tried, whatever happens to another, as
+    /// [`held::expire_held`] does: a row that can't be read, and an item
+    /// whose drop met a row the store can't read, are set aside
+    /// ([`held::set_aside`], each in a transaction of its own); any other
+    /// failure (a row the store refuses to change, a lock-order bug) leaves
+    /// the item pending, to be tried again on the next pass, and holds up
+    /// no other.
     ///
     /// # Errors
     ///
-    /// The first failure, once every item due was tried; what was dropped
-    /// stays dropped.
+    /// The store's failure to list the items; else the first failure that
+    /// may pass, once every item was tried. What was done stays done.
     pub fn expire_held(&self) -> Result<(), Failure> {
-        let items = self.transact(None, |t| NodeHolds::new(t).held_items())?;
-        let now = self.now_secs();
-        let mut first = None;
-        for item in items.iter().filter(|i| now >= i.expires_at) {
-            let dropped = self.transact(None, |t| {
-                held::drop_hold(&NodeHolds::new(t), item, "expired", "expired").map(drop)
-            });
-            if let Err(e) = dropped {
-                first.get_or_insert(e);
-            }
-        }
-        first.map_or(Ok(()), Err)
+        let (items, unreadable) = self.transact(None, |t| NodeHolds::new(t).held_read())?;
+        // The pass is the one `held::expire_pass` holds; each of its steps
+        // here is a transaction of its own, done before its future is made,
+        // so the pass runs to its end without suspending.
+        let pass = held::expire_pass(
+            self.now_secs(),
+            &items,
+            &unreadable,
+            |item| {
+                ready(self.transact(None, |t| {
+                    held::drop_hold(&NodeHolds::new(t), item, "expired", "expired").map(drop)
+                }))
+            },
+            |aside, failure| {
+                ready(self.transact(None, |t| {
+                    held::set_aside(&NodeHolds::new(t), &aside, failure).map(drop)
+                }))
+            },
+        );
+        super::apply::run_to_end(pass).unwrap_or_else(|| {
+            Err(Failure {
+                kind: crate::inbound::Kind::Transient,
+                group_id: None,
+                reason: "BodySuspendedError".into(),
+            })
+        })
     }
 
     /// One pass of the held-items timer (`_held_timer_step`): what is due
@@ -427,7 +460,7 @@ mod tests {
             host.approve_task(&group, "ac:v0:peer", "t-2")?;
             let data = Json::Object(Vec::new());
             assert_eq!(
-                host.record(&group, "held_expired", "hold=h-1", &data)?,
+                host.record(Some(&group), "held_expired", "hold=h-1", &data)?,
                 None
             );
             host.wake();
@@ -727,6 +760,128 @@ mod tests {
             .unwrap();
         node.expire_held().unwrap();
         assert_eq!(status(&first), SqlValue::Text("expired".into()));
+    }
+
+    /// The human's listing, and the code `hold_id`'s view is refused with.
+    fn listing_and_view<M: Timer + 'static>(
+        node: &Node<crate::platform::NativeTransport, M>,
+        hold_id: &str,
+    ) -> (Vec<Json>, String) {
+        let digest = crate::tokens::HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        node.transact(None, |t| {
+            let host = NodeHolds::new(t);
+            let listed = held::held_messages(&host, &human, None).map_err(|_| "list".failure())?;
+            let refused = match held::held_message(&host, &human, hold_id) {
+                Err(held::RouteError::Refused(e)) => e.code,
+                other => panic!("{other:?}"),
+            };
+            Ok((listed, refused))
+        })
+        .unwrap()
+    }
+
+    /// One held row that can't be read (its size isn't a number), among
+    /// good ones past their window: the good ones expire, the unreadable one
+    /// is set aside (status `failed`, its inbox row dropped) and the human
+    /// hears `held_set_aside`, metadata only; the pass doesn't fail, the
+    /// next due ignores the item set aside, and a second pass changes
+    /// nothing. One whose drop meets a row the store can't read (its inbox
+    /// row's state) is set aside the same way.
+    #[tokio::test]
+    async fn a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires() {
+        use crate::platform::FakeClock;
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = crate::node::test_support::node_on(
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        for msg_id in ["m-1", "m-2", "m-3", "m-4"] {
+            hold_one(&node, &group, msg_id);
+        }
+        clock.advance(Duration::from_mins(30));
+        hold_one(&node, &group, "m-5");
+        let sql = |q: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(q, &[]).map(drop))
+                .unwrap();
+        };
+        sql("UPDATE held SET size = 'big' WHERE msg_id = 'm-2'");
+        // The drop reads m-4's inbox row's state, which isn't text.
+        sql("UPDATE inbox SET state = X'00' WHERE msg_id = 'm-4'");
+        clock.advance(Duration::from_mins(30));
+        assert_eq!(
+            node.held_step().unwrap(),
+            Some(node.now_secs() + 1800),
+            "m-5 is next, the items set aside aren't"
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT group_concat(msg_id || ':' || status || ':' || (payload IS NULL), ',') \
+                 FROM (SELECT * FROM held ORDER BY msg_id)"
+            ),
+            SqlValue::Text(
+                "m-1:expired:1,m-2:failed:1,m-3:expired:1,m-4:failed:1,m-5:pending:1".into()
+            )
+        );
+        assert_eq!(
+            count(&node, "SELECT state FROM inbox WHERE msg_id = 'm-2'"),
+            SqlValue::Text("dropped".into()),
+            "its message goes with it"
+        );
+        let hold = |msg_id: &str| {
+            count(
+                &node,
+                &format!("SELECT hold_id FROM held WHERE msg_id = '{msg_id}'"),
+            )
+        };
+        let SqlValue::Text(m2) = hold("m-2") else {
+            panic!("no hold id")
+        };
+        let SqlValue::Text(m4) = hold("m-4") else {
+            panic!("no hold id")
+        };
+        let set_aside = || {
+            count(
+                &node,
+                "SELECT group_concat(group_id || '|' || data, ',') FROM \
+                 (SELECT * FROM events WHERE type = 'held_set_aside' ORDER BY seq)",
+            )
+        };
+        let want = format!(
+            "{group}|{{\"hold_id\": \"{m2}\", \"group_id\": \"{group}\", \"direction\": \"in\", \
+             \"failure\": \"unreadable\"}},{group}|{{\"hold_id\": \"{m4}\", \"group_id\": \
+             \"{group}\", \"direction\": \"in\", \"failure\": \"fails\"}}"
+        );
+        assert_eq!(set_aside(), SqlValue::Text(want.clone()));
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'held_expired'"
+            ),
+            SqlValue::Integer(2)
+        );
+        node.expire_held().unwrap();
+        assert_eq!(set_aside(), SqlValue::Text(want), "set aside once");
+        // The human's listing shows them, not approvable; reading one is
+        // refused.
+        let (listed, refused) = listing_and_view(&node, &m2);
+        assert_eq!(refused, "set_aside");
+        let approvable: Vec<_> = listed
+            .iter()
+            .map(|m| m.get("approvable").cloned())
+            .collect();
+        assert_eq!(
+            approvable,
+            [None, Some(Json::Bool(false)), Some(Json::Bool(false))]
+        );
+        assert!(
+            listed[1].get("size").is_none(),
+            "what couldn't be read is left out"
+        );
     }
 
     /// The timer sleeps until the next item is due, or until a hold wakes

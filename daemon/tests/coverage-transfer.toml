@@ -1689,6 +1689,146 @@ covered_by = [
 candidates = ["runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing"]
 note = "An approval whose item another call rejected first is refused already_decided, naming rejected."
 
+["test_held_set_aside.py::test_a_column_of_the_wrong_type_is_unreadable_too"]
+area = "held_set_aside"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/src/store/held.rs::a_row_that_cant_be_read_fails_no_other",
+    "runtime/src/node/holds.rs::a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires",
+    "testdata/runtime-held-routes.json#set_aside",
+]
+candidates = [
+    "runtime/tests/invites_vectors.rs::a_row_of_the_wrong_type_is_refused",
+    "runtime/tests/listings_vectors.rs::a_row_of_the_wrong_type_is_refused",
+    "runtime/tests/outbox_vectors.rs::a_row_of_the_wrong_type_is_refused",
+]
+note = "A held row whose size isn't a number is unreadable: set aside, and listed without that column, approvable false."
+
+["test_held_set_aside.py::test_a_corrupt_held_row_is_set_aside_and_every_other_expires"]
+area = "held_set_aside"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/src/node/holds.rs::a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires",
+    "testdata/runtime-held-routes.json#set_aside",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+]
+candidates = [
+    "runtime/src/node/holds.rs::a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires",
+    "runtime/src/store/held.rs::a_row_that_cant_be_read_fails_no_other",
+    "runtime/tests/held_vectors.rs::held_items_expire_as_the_python_expires_them",
+]
+note = "One held row whose payload isn't JSON among good due ones: the good ones expire, it ends failed with its payload gone and held_set_aside recorded, and a second pass changes nothing."
+
+["test_held_set_aside.py::test_a_drop_that_fails_for_good_sets_the_item_aside"]
+area = "held_set_aside"
+reaches = "uses CorruptRowError from agentconnect.store"
+status = "covered"
+covered_by = [
+    "runtime/tests/held_vectors.rs::held_items_expire_as_the_python_expires_them",
+    "runtime/src/node/holds.rs::a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires",
+]
+candidates = [
+    "runtime/src/policy/tests.rs::drops",
+    "runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing",
+    "runtime/src/store/held.rs::a_row_that_cant_be_read_fails_no_other",
+]
+note = "A drop that fails the same way every time sets the item aside (held_set_aside, failure fails); the others expire and the pass doesn't fail."
+
+["test_held_set_aside.py::test_a_drop_that_meets_a_bug_is_never_set_aside"]
+area = "held_set_aside"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/held_vectors.rs::a_drop_that_meets_a_bug_is_never_set_aside",
+    "runtime/tests/held_vectors.rs::held_items_expire_as_the_python_expires_them",
+]
+candidates = [
+    "runtime/tests/held_vectors.rs::a_drop_that_meets_a_bug_is_never_set_aside",
+    "runtime/src/policy/tests.rs::drops",
+]
+note = "A drop that fails with a bug (not a row the store can't read) leaves the item pending with its payload, records no held_set_aside, and the pass answers it."
+
+["test_held_set_aside.py::test_a_failure_that_may_pass_holds_up_no_other_and_is_raised_after"]
+area = "held_set_aside"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/held_vectors.rs::held_items_expire_as_the_python_expires_them",
+    "runtime/src/node/holds.rs::an_item_that_cant_expire_holds_up_no_other",
+]
+candidates = [
+    "runtime/src/node/holds.rs::an_item_that_cant_expire_holds_up_no_other",
+    "harness/tests/test_knocks.py::test_a_welcome_the_relay_refuses_for_now_holds_up_no_other_group",
+    "runtime/src/delivery/tests.rs::a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails",
+]
+note = "A drop failing with a store error that may pass leaves its item pending, the others expire, the failure is answered after them, and the next pass expires it."
+
+["test_held_set_aside.py::test_approving_a_task_leaves_its_update_past_its_window_held"]
+area = "held_set_aside"
+reaches = "uses ApiServer from agentconnect.runtime.api"
+status = "gap"
+covered_by = []
+candidates = [
+    "testdata/runtime-held.json",
+    "testdata/runtime-held-queue.json",
+    "testdata/runtime-held-routes.json",
+]
+note = "a test of the human's approval routes on the node must show that approving a task's update leaves another of its held updates past its window held (status pending, inbox row held), with expiry failing; the node has no held routes on this branch"
+
+["test_held_set_aside.py::test_the_agents_approvals_answer_when_expiry_fails"]
+area = "held_set_aside"
+reaches = "uses ApiServer from agentconnect.runtime.api"
+status = "gap"
+covered_by = []
+candidates = [
+    "runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
+    "runtime/src/ownerfile.rs::the_first_check_that_fails_answers",
+]
+note = "a node test of the agent's approvals route must show that it still lists the agent's own held sends when the expiry pass before it fails, the failure logged as held_expiry_failed; the node has no agent approvals route on this branch"
+
+["test_held_set_aside.py::test_the_held_routes_answer_when_expiry_fails"]
+area = "held_set_aside"
+reaches = "uses ApiServer from agentconnect.runtime.api"
+status = "gap"
+covered_by = []
+candidates = [
+    "testdata/runtime-held-routes.json",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
+note = "a node test of the human's held routes must show that each still answers when the expiry pass before it fails, the failure logged as held_expiry_failed; the node has no held routes on this branch"
+
+["test_held_set_aside.py::test_the_held_routes_answer_with_a_corrupt_row"]
+area = "held_set_aside"
+reaches = "uses ApiServer from agentconnect.runtime.api"
+status = "covered"
+covered_by = [
+    "testdata/runtime-held-routes.json#set_aside",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+]
+candidates = [
+    "testdata/runtime-held-routes.json",
+    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
+]
+note = "With a corrupt held row the routes' expiry sets it aside; the listing shows it last with approvable false, and reading, approving or rejecting it is refused set_aside."
+
+["test_held_set_aside.py::test_the_timer_sets_a_row_that_cant_be_read_aside_at_once"]
+area = "held_set_aside"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/src/node/holds.rs::a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires",
+]
+candidates = [
+    "runtime/src/store/held.rs::a_row_that_cant_be_read_fails_no_other",
+    "runtime/src/node/holds.rs::a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires",
+    "runtime/src/listing/manager/tests.rs::an_event_row_the_store_cant_read_is_not_retried",
+]
+note = "The held timer's pass sets a row that can't be read aside at once, whatever its window: the node's held_step runs expiry before it looks for the next item due."
 ["test_housekeeping.py::test_a_failing_pass_on_reconnect_still_checks_the_joins"]
 area = "housekeeping"
 reaches = "reads private runtime._engine"

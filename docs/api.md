@@ -175,9 +175,9 @@ for messages (ADR-004).
 Two events follow your agent's held sends: `send_approved` (`msg_id`,
 `hold_id`: the human approved it, it goes out now) and `send_failed`
 (`msg_id`, `code`, and `hold_id` for a held send; `code` is `rejected`,
-`expired`, `cancelled` or `group_gone` for one). With the agent token the
+`expired`, `cancelled`, `group_gone` or `set_aside` for one). With the agent token the
 list leaves out the safety policy's own events (`message_held`,
-`held_expired`, `repeated_violations`, `message_failed`), `invite_flooded` (one of your
+`held_expired`, `held_set_aside`, `repeated_violations`, `message_failed`), `invite_flooded` (one of your
 invites gets more join requests than it can hold), `join_ledger_full`
 (the join ledger itself is full), `close_requested` (the owner asks
 everyone to leave; leaving is the human's decision) and the delivery events
@@ -832,7 +832,7 @@ Response:
 
 ### `GET /v0/approvals`
 
-Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know.
+Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.
 
 Accepts the api token or the human token.
 
@@ -878,7 +878,8 @@ Response:
     "size": int,
     "task_id": str | null,
     "created_at": int,
-    "expires_at": int
+    "expires_at": int,
+    "approvable"?: bool
   }],
   "automatic"?: [{
     "request_id": str,
@@ -2078,7 +2079,7 @@ Response:
 
 ### `GET /v0/events`
 
-Daemon events in order, at most 200 per call. With the agent token `seq` is the agent's own sequence, with no gap where an event it doesn't see was recorded, and `after` takes it; the human token's `seq` numbers every event. The agent token doesn't see the safety policy's events (`message_held`, `held_expired`, `repeated_violations`, `message_failed`, `tier_budget_exhausted`): they would tell the agent, and so a peer, what the policy did. Nor does it see the knocks your listing received (`knock_received`, `knock_approved`, `knock_rejected`, `knock_expired`, `knock_approval_failed`), `invite_flooded` (one of your invites gets more join requests than it can hold), `join_ledger_full` (the join ledger itself is full), `close_requested` (the owner asks everyone to leave: the human decides, and the agent gets the close itself through the delivery gates) and where the group's deliveries stand (`adapter_unavailable`, `adapter_available`, `delivery_stalled`, `delivery_resumed`). With `Accept: text/event-stream` it is instead a Server-Sent Events stream of messages and events from a durable feed (needs `"sse"` in `daemon.adapters`, else `409 no_sse_adapter`): each frame has `id` (the feed sequence number), `event` and one line of JSON `data`, in the payload shape of the webhook adapter. Send `Last-Event-ID` to resume after that id, also after a daemon restart; without it the stream starts live. Events are kept for `daemon.event_retention_days` once every adapter has them, and 100000 at most; the human's own (those the agent token doesn't see) only once the human token read them without `group`. `oldest_available` is the lowest `seq` retention may have left, and `gap` says that events after `after` are gone. The restricted token reads the restricted tier's events as JSON, by that agent's own sequence, and streams them, with the tier's messages, from a feed of their own (with `"sse"` listed and `isolation.restricted_users` set).
+Daemon events in order, at most 200 per call. With the agent token `seq` is the agent's own sequence, with no gap where an event it doesn't see was recorded, and `after` takes it; the human token's `seq` numbers every event. The agent token doesn't see the safety policy's events (`message_held`, `held_expired`, `held_set_aside`, `repeated_violations`, `message_failed`, `tier_budget_exhausted`): they would tell the agent, and so a peer, what the policy did. Nor does it see the knocks your listing received (`knock_received`, `knock_approved`, `knock_rejected`, `knock_expired`, `knock_approval_failed`), `invite_flooded` (one of your invites gets more join requests than it can hold), `join_ledger_full` (the join ledger itself is full), `close_requested` (the owner asks everyone to leave: the human decides, and the agent gets the close itself through the delivery gates) and where the group's deliveries stand (`adapter_unavailable`, `adapter_available`, `delivery_stalled`, `delivery_resumed`). With `Accept: text/event-stream` it is instead a Server-Sent Events stream of messages and events from a durable feed (needs `"sse"` in `daemon.adapters`, else `409 no_sse_adapter`): each frame has `id` (the feed sequence number), `event` and one line of JSON `data`, in the payload shape of the webhook adapter. Send `Last-Event-ID` to resume after that id, also after a daemon restart; without it the stream starts live. Events are kept for `daemon.event_retention_days` once every adapter has them, and 100000 at most; the human's own (those the agent token doesn't see) only once the human token read them without `group`. `oldest_available` is the lowest `seq` retention may have left, and `gap` says that events after `after` are gone. The restricted token reads the restricted tier's events as JSON, by that agent's own sequence, and streams them, with the tier's messages, from a feed of their own (with `"sse"` listed and `isolation.restricted_users` set).
 
 Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
@@ -2210,6 +2211,7 @@ This section is generated by `just docs-gen`. Edit the code, not this text.
 | 409 | `no_deliveries` | Deliveries: this runtime has no delivery queue (`daemon.adapters` has no `mcp`). |
 | 409 | `expired` | The invite or request has expired (a knock lapses an hour after it was sent). |
 | 409 | `invite_not_open` | The invite was used up, revoked or never open. |
+| 409 | `set_aside` | Held message: it couldn't be read and was set aside (`held_set_aside`); it can't be read, approved or rejected. |
 | 409 | `not_rejoinable` | Accept with `rejoin`: the group isn't one this instance was removed from, left, or is out of sync with. |
 | 409 | `rejoin_unverifiable` | Accept with `rejoin`: the daemon has no record of the group's creator to check the rejoin against (a group it lost before it kept one). |
 | 409 | `not_moderated` | Floor grant: the group's floor isn't `moderated`. |

@@ -1,5 +1,6 @@
 //! Contract vector `testdata/runtime-held.json`: held-message expiry
-//! (`held::expire_held`, `held::drop_hold`) makes the calls the Python
+//! (`held::expire_held`, `held::drop_hold`, `held::set_aside`) makes the
+//! calls the Python
 //! runtime's `Engine.expire_held` makes, in order, transactions included,
 //! and leaves each item with the same status (ADR-011). The Python side is
 //! `daemon/tests/test_runtime_vectors.py`.
@@ -9,9 +10,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use agentconnect_runtime::held::{self, Held, Holding};
-use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::inbound::{BoxFuture, CORRUPT_ROW, Failure, Kind};
 use agentconnect_runtime::json_object;
 use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::store::held::HeldPartial;
 use serde_json::{Value, json};
 
 /// The Python generator's stand-in engine.
@@ -26,12 +28,20 @@ impl Engine<'_> {
     fn call(&self, line: String) -> Result<(), Failure> {
         let mut calls = self.calls.borrow_mut();
         calls.push(line);
-        if self.case["fail_at"].as_u64() == Some(calls.len() as u64 - 1) {
-            return Err(Failure {
-                kind: Kind::Transient,
-                group_id: None,
-                reason: "injected".into(),
-            });
+        let at = Some(calls.len() as u64 - 1);
+        // A failure that may pass; a row the store can't read; a bug.
+        for (key, kind, reason) in [
+            ("fail_at", Kind::Transient, "injected"),
+            ("fails_at", Kind::Fails, CORRUPT_ROW),
+            ("bug_at", Kind::Fails, "LockOrder"),
+        ] {
+            if self.case[key].as_u64() == at {
+                return Err(Failure {
+                    kind,
+                    group_id: None,
+                    reason: reason.into(),
+                });
+            }
         }
         Ok(())
     }
@@ -57,6 +67,23 @@ fn held_of(v: &Value) -> Held {
         task_id: v["task_id"].as_str().map(str::to_owned),
         inbox_seq: v["inbox_seq"].as_i64(),
         expires_at: v["expires_at"].as_i64().unwrap(),
+    }
+}
+
+/// What the Python stand-in's row that can't be read has: the listed
+/// columns it names, and its inbox row.
+fn partial_of(v: &Value) -> HeldPartial {
+    let listed = ["hold_id", "group_id", "direction", "msg_id"]
+        .into_iter()
+        .filter_map(|k| {
+            let value = v.get(k)?.as_str()?;
+            Some((k.to_owned(), Json::String(value.into())))
+        })
+        .collect();
+    HeldPartial {
+        hold_id: v["hold_id"].as_str().unwrap().into(),
+        listed,
+        inbox_seq: v["inbox_seq"].as_i64(),
     }
 }
 
@@ -97,6 +124,18 @@ impl Holding for Engine<'_> {
             .collect())
     }
 
+    fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure> {
+        self.call("held_read".into())?;
+        let status = self.status.borrow();
+        let pending = |i: &&Value| status[i["hold_id"].as_str().unwrap()] == "pending";
+        let items = self.case["items"].as_array().unwrap().iter();
+        let unreadable = self.case["unreadable"].as_array().unwrap().iter();
+        Ok((
+            items.filter(pending).map(held_of).collect(),
+            unreadable.filter(pending).map(partial_of).collect(),
+        ))
+    }
+
     fn set_held_status(&self, hold_id: &str, status: &str) -> Result<bool, Failure> {
         self.call(format!("set_held_status:{hold_id}:{status}"))?;
         let mut all = self.status.borrow_mut();
@@ -133,14 +172,15 @@ impl Holding for Engine<'_> {
 
     fn record(
         &self,
-        group_id: &str,
+        group_id: Option<&str>,
         kind: &str,
         cause: &str,
         data: &Json,
     ) -> Result<Option<Json>, Failure> {
         // Unsorted: the event's text keeps the Python's key order.
         self.call(format!(
-            "record:{group_id}:{kind}:{cause}:{}",
+            "record:{}:{kind}:{cause}:{}",
+            group_id.unwrap_or("None"),
             pyjson::dumps(data)
         ))?;
         if self.listed("known_events", cause) {
@@ -186,6 +226,7 @@ fn held_items_expire_as_the_python_expires_them() {
             .as_array()
             .unwrap()
             .iter()
+            .chain(case["unreadable"].as_array().unwrap())
             .map(|i| {
                 (
                     i["hold_id"].as_str().unwrap().to_owned(),
@@ -216,4 +257,63 @@ fn held_items_expire_as_the_python_expires_them() {
         failures += usize::from(result.is_err());
     }
     assert!(failures > 5, "{failures}");
+    let set_aside = |kind: &str| {
+        let marker = format!(r#""failure": "{kind}""#);
+        cases
+            .iter()
+            .filter(|c| {
+                c["calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.as_str().unwrap().contains(&marker))
+            })
+            .count()
+    };
+    assert!(
+        set_aside("unreadable") > 5,
+        "rows that can't be read set aside"
+    );
+    assert!(set_aside("fails") > 2, "drops that fail for good set aside");
+}
+
+/// Only a row the store can't read is set aside, never a bug: a drop that
+/// fails with a lock-order bug (a failure that fails alone, but no corrupt
+/// row) leaves the item pending, records no `held_set_aside`, and the pass
+/// answers it, so the next pass tries the item again.
+#[test]
+fn a_drop_that_meets_a_bug_is_never_set_aside() {
+    let case = json!({
+        "now": 100,
+        "items": [{
+            "hold_id": "h1", "group_id": "g", "direction": "out", "sender": "ac:v0:me",
+            "msg_id": "m1", "kind": "a2a.message", "size": 1, "task_id": null,
+            "inbox_seq": null, "expires_at": 50,
+        }],
+        "unreadable": [],
+        "inbox": {},
+        "decided_elsewhere": [],
+        "known_events": [],
+        // held_read, tx, then the drop's first store call.
+        "bug_at": 2,
+    });
+    let engine = Engine {
+        case: &case,
+        calls: RefCell::default(),
+        status: RefCell::new([("h1".to_owned(), "pending".to_owned())].into()),
+        inbox: RefCell::default(),
+    };
+    let failed = block_on(held::expire_held(&engine)).unwrap_err();
+    assert_eq!(
+        (failed.kind, failed.reason.as_str()),
+        (Kind::Fails, "LockOrder")
+    );
+    assert_eq!(engine.status.borrow()["h1"], "pending");
+    let calls = engine.calls.into_inner();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains("held_set_aside") || c.contains(":failed")),
+        "{calls:?}"
+    );
 }

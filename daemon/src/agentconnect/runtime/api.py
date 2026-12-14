@@ -766,8 +766,16 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "approved, live or ended within the audit retention, so nothing there is taken "
         "for a decision still to make. With the agent token, `approvals` is empty, there "
         "is no `automatic`, and `messages` lists only the agent's own held sends: what is "
-        "held of the peers' messages, and who knocked, is the human's to know.",
-        response={"approvals": [APPROVAL], "messages": [_HELD], "automatic?": [_AUTOMATIC]},
+        "held of the peers' messages, and who knocked, is the human's to know. With the "
+        "human token, `messages` ends with the held messages set aside because they "
+        "couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only "
+        "the fields that could be read are there. Reading, approving or rejecting one "
+        "answers `409 set_aside`.",
+        response={
+            "approvals": [APPROVAL],
+            "messages": [{**_HELD, "approvable?": "bool"}],
+            "automatic?": [_AUTOMATIC],
+        },
     ),
     RouteSpec(
         "GET",
@@ -1405,7 +1413,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "Daemon events in order, at most 200 per call. With the agent token `seq` is the "
         "agent's own sequence, with no gap where an event it doesn't see was recorded, and "
         "`after` takes it; the human token's `seq` numbers every event. The agent token "
-        "doesn't see the safety policy's events (`message_held`, `held_expired`, "
+        "doesn't see the safety policy's events (`message_held`, `held_expired`, `held_set_aside`, "
         "`repeated_violations`, `message_failed`, `tier_budget_exhausted`): they would "
         "tell the agent, and so a "
         "peer, what the policy did. Nor does it see "
@@ -1619,6 +1627,12 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     (409, "invite_not_open", "The invite was used up, revoked or never open."),
     (
         409,
+        "set_aside",
+        "Held message: it couldn't be read and was set aside (`held_set_aside`); it can't "
+        "be read, approved or rejected.",
+    ),
+    (
+        409,
         "not_rejoinable",
         "Accept with `rejoin`: the group isn't one this instance was removed from, left, "
         "or is out of sync with.",
@@ -1828,26 +1842,36 @@ class ApiServer:
             return self.daemon.group_info(p["gid"])
         return await self._agent(p).group_info(p["gid"])
 
+    async def _expire_held(self) -> None:
+        """Expire what is due before a held route answers. A pass that fails
+        (a failure that may pass, raised once every item was tried) is
+        logged by its type only, and the route still answers: an item past
+        its window is neither listed nor decided either way."""
+        try:
+            await self.daemon.expire_held()
+        except Exception as e:
+            LOG.warning("held_expiry_failed", error=type(e).__name__)
+
     async def _list_approvals(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
         if p.get(SCOPE) != "human":
             return await self.agent.approvals()
-        await self.daemon.expire_held()
+        await self._expire_held()
         return {
             "approvals": self.daemon.approvals(),
-            "messages": self.daemon.held_messages(),
+            "messages": self.daemon.held_messages(set_aside=True),
             "automatic": self.daemon.automatic(),
         }
 
     async def _held_message(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
-        await self.daemon.expire_held()
+        await self._expire_held()
         return self.daemon.held_message(p["hid"])
 
     async def _approve_message(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
-        await self.daemon.expire_held()
+        await self._expire_held()
         return self.daemon.approve_message(p["hid"])
 
     async def _reject_message(self, p: dict[str, str], _b: dict[str, Any]) -> Any:
-        await self.daemon.expire_held()
+        await self._expire_held()
         return await self.daemon.reject_message(p["hid"])
 
     async def _remove(self, p: dict[str, str], b: dict[str, Any]) -> Any:

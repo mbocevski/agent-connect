@@ -483,7 +483,7 @@ the daemon's own (loop-guard pauses, Agent Cards) are never held.
 When a message is held, the daemon records a `message_held` event with its
 metadata (who, which kind, its size, when the hold expires), never its
 content, in the same transaction as the hold, so a crash can't lose it.
-The policy's events (`message_held`, `held_expired`,
+The policy's events (`message_held`, `held_expired`, `held_set_aside`,
 `repeated_violations`, `message_failed`) are for the human: they are not passed to the
 agent's adapter, and `GET /v0/events` leaves them out for the agent token
 (`agentconnect events` uses the human token). An agent that heard of a hold
@@ -549,7 +549,16 @@ is dropped without telling the sender, and the daemon raises
 `held_expired` (and `send_failed` with code `expired` for an outbound one).
 A timer expires each hold when its window ends, with or without traffic, so
 held plaintext doesn't outlive it (a failure is logged and retried after a
-backoff, and the timer keeps running); each hold is decided once, however many
+backoff, and the timer keeps running). One hold that can't expire holds up no
+other. A held message the store can't read (its held row, or a row its drop
+reads) is set aside: its content is deleted, it is never delivered, and
+the daemon raises `held_set_aside` (`hold_id`, `group_id`, `direction` and
+`failure`: `unreadable` or `fails`; no content), and the agent's own held
+send fails at once with `send_failed` code `set_aside`. It stays in the human's
+listing with `approvable: false` and only the fields that could be read, and
+reading, approving or rejecting it answers `409 set_aside`. Any other failure,
+a bug included, never sets a hold aside: the hold stays pending and is tried
+again on the next pass. Each hold is decided once, however many
 callers race to expire, approve or reject it. When the group ends (you
 leave or are removed), its held messages are dropped, and each of your
 agent's held sends fails with `send_failed` code `group_gone`.

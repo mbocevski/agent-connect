@@ -12,7 +12,8 @@ them.
 * ``testdata/runtime-held-routes.json``: holding a message and the human's
   routes for it (``Engine``: ``_new_hold``, ``_hold_inbound``,
   ``_hold_outbound``, ``held_messages``, ``held_message``,
-  ``approve_message``, ``reject_message`` and ``_drop_group_holds``), the
+  ``approve_message``, ``reject_message``, ``_drop_group_holds``, and
+  ``expire_held`` with ``_set_aside`` over rows that can't be read), the
   real methods over a stand-in engine and the real store, story by story:
   each answer or refusal, every call outside the store in order, the events
   to notify and the ``held`` rows (``runtime/tests/held_routes_vectors.rs``).
@@ -244,6 +245,7 @@ class HeldEngine:
             )
         )
         store.set_inbox_state = self._set_inbox_state
+        store.inbox_row_state = lambda seq: world["inbox"].get(str(seq), {}).get("state")
         # A decision another call commits between the route's check and its
         # own transaction: applied as the transaction begins, outside it.
         real_set, real_tx = store.set_held_status, store.tx
@@ -317,6 +319,8 @@ for _name in (
     "reject_message",
     "_drop_group_holds",
     "_already_decided",
+    "expire_held",
+    "_set_aside",
 ):
     setattr(HeldEngine, _name, getattr(Engine, _name))
 
@@ -416,7 +420,25 @@ class RoutesScenario:
         self._step(
             "held_messages",
             {"direction": direction},
-            lambda: Engine.held_messages(cast("Engine", self.engine), direction),
+            lambda: Engine.held_messages(cast("Engine", self.engine), direction, set_aside=True),
+        )
+
+    def corrupt(self, hold_id: str, column: str, value: str) -> None:
+        """Write a value no reader can interpret into a held row."""
+
+        def write() -> None:
+            self.store._db.execute(
+                f"UPDATE held SET {column} = ? WHERE hold_id = ?",  # noqa: S608 - the story's
+                (value, hold_id),
+            )
+
+        self._step("corrupt", {"hold_id": hold_id, "column": column, "value": value}, write)
+
+    def expire(self) -> None:
+        self._step(
+            "expire",
+            {},
+            lambda: asyncio.run(Engine.expire_held(cast("Engine", self.engine))),
         )
 
     def view(self, hold_id: str) -> None:
@@ -562,7 +584,45 @@ def _story_reject_and_group_gone(s: RoutesScenario) -> None:
     s.listing()
 
 
-ROUTE_STORIES = (_story_both_ways, _story_windows, _story_tasks, _story_reject_and_group_gone)
+def _story_set_aside(s: RoutesScenario) -> None:
+    """Rows that can't be read (a payload that isn't JSON, a size that isn't a
+    number) are set aside on the next expiry pass, within their window or
+    not: status failed, an inbound one's inbox row dropped, held_set_aside
+    for the human. Every other item due still expires. The human's listing
+    shows them last, with what could be read and approvable false; reading,
+    approving or rejecting one is refused set_aside. A second pass changes
+    nothing."""
+    s.hold_in(G1, "ac:v0:alice", "a-1", _msg("one"), 30)
+    s.hold_out(G1, "a-2", _msg("two"))
+    s.hold_in(G2, "ac:v0:bob", "a-3", _msg("three"), 31)
+    s.world["ttl"] = 7200
+    s.hold_out(G2, "a-4", _msg("four"))
+    h1, h2 = s.hold_id(G1, "in", "a-1"), s.hold_id(G1, "out", "a-2")
+    h3, h4 = s.hold_id(G2, "in", "a-3"), s.hold_id(G2, "out", "a-4")
+    s.corrupt(h2, "payload", "not json")
+    s.corrupt(h3, "size", "big")
+    s.listing()
+    s.world["now"] = START + 3600
+    s.expire()
+    s.listing()
+    s.listing("in")
+    s.listing("out")
+    s.view(h2)
+    s.approve(h3)
+    s.reject(h2)
+    s.view(h4)
+    s.view(h1)
+    s.expire()
+    s.listing()
+
+
+ROUTE_STORIES = (
+    _story_both_ways,
+    _story_windows,
+    _story_tasks,
+    _story_reject_and_group_gone,
+    _story_set_aside,
+)
 
 
 def routes_vectors() -> dict[str, Any]:
