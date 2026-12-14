@@ -103,6 +103,16 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 
+# The test suites run in the dev and test profiles, and the crypto they spend
+# their time in (ML-KEM-768, X25519, Ed25519, hashing) is in the dependencies:
+# built unoptimised it makes a test that sets up a group of five members take
+# seconds, and a loaded machine pushes the slowest past their limit. The
+# dependencies are optimised, once; the workspace's own crates stay at the
+# default level, so their debug info, coverage and incremental builds are as
+# they were. (The `mutants` profile below does the same.)
+[profile.dev.package."*"]
+opt-level = 2
+
 # runtime-wasm's release build (scripts/wasm.sh), as spike B measured it.
 [profile.wasm]
 inherits = "release"
