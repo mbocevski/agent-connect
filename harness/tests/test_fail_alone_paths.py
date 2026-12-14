@@ -421,6 +421,47 @@ async def test_a_hostile_sender_is_recorded_by_its_digest_only(group: GroupFixtu
     assert "x" * 100 not in recorded
 
 
+async def test_a_committed_transaction_whose_event_cant_be_handed_on_answers_its_result(
+    group: GroupFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once its writes committed, a transaction answers its result even if
+    handing one of its events on fails: a caller that retried on an error
+    would repeat what is already recorded. The event stays recorded,
+    unnotified, and the events worker hands it on."""
+    (_a, b), gid = await group(2)
+    e = b.daemon
+    real = e._queue_event
+    calls = {"n": 0}
+
+    def failing_once(event: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            msg = "the store can't be read"
+            raise RuntimeError(msg)
+        real(event)
+
+    monkeypatch.setattr(e, "_queue_event", failing_once)
+
+    def deferred() -> None:
+        msg = "an effect outside the store failed"
+        raise RuntimeError(msg)
+
+    async def body() -> str:
+        await e.emit(gid, "out_of_sync", reason="test")
+        e._defer(deferred)  # it fails after the commit too
+        return "done"
+
+    assert await e._apply("test", body) == "done", "its result, not the failure"
+    (recorded,) = [ev for ev in e.store.events(limit=10_000) if ev["type"] == "out_of_sync"]
+    unnotified = [ev["event_id"] for ev in e.store.unnotified_events()]
+    assert recorded["event_id"] in unnotified, "left unnotified, not lost"
+    monkeypatch.undo()
+    # It was left unnotified; the events worker, woken, hands it on.
+    await b.wait(
+        lambda: all(ev["event_id"] != recorded["event_id"] for ev in e.store.unnotified_events())
+    )
+
+
 async def test_followups_and_bookkeeping_edges(
     group: GroupFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

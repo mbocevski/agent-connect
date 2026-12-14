@@ -1859,10 +1859,22 @@ class Engine:
         finally:
             self._batch = self._after = None
         self.failpoints.hit(f"{path}.after_tx")
+        # Committed: whatever follows answers the result. A caller that
+        # retried on an error would repeat what is already recorded (a send
+        # queued twice), so a failure here is logged by its type only. An
+        # event not handed on stays recorded and unnotified, and the events
+        # worker hands it on: recording it woke the worker (`emit`), and a
+        # human's own event was recorded as notified already.
         for action in after:
-            action()
+            try:
+                action()
+            except Exception as e:
+                LOG.warning("after_commit_failed", error=type(e).__name__)
         for event in batch:
-            await self._notify(event)
+            try:
+                await self._notify(event)
+            except Exception as e:
+                LOG.warning("notify_failed", error=type(e).__name__)
         return result
 
     async def _notify(self, event: Event) -> None:
