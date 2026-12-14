@@ -91,7 +91,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Notifying for Host<T, M> {
     }
 
     fn unnotified_for(&self, group_id: Option<&str>, adapter: &str) -> Result<Vec<Row>, Failure> {
-        let found = self.tx(|tx| events::unnotified_for(tx, group_id, adapter, PAGE))?;
+        // An adapter reads only what its kind could see when each event was
+        // recorded; the rest is passed for it, and settles with the group's
+        // others, in the same transaction.
+        let restricted = self.adapters.get(adapter).map(|e| e.restricted);
+        let found = self.tx(|tx| {
+            if let Some(restricted) = restricted
+                && events::pass_unseen(tx, group_id, adapter, restricted)? != 0
+            {
+                let names = self.adapters.adapter_names(tx, group_id)?;
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                events::settle(tx, group_id, &names)?;
+            }
+            events::unnotified_for(tx, group_id, adapter, PAGE)
+        })?;
         // A row with no id (an older schema's) can't be marked accepted, so
         // it isn't handed over.
         Ok(found
@@ -599,5 +612,108 @@ mod tests {
             &spawn,
         )
         .unwrap();
+    }
+
+    /// The last event recorded: its id.
+    fn last_event(node: &Native) -> String {
+        match &node
+            .tx(|tx| tx.query("SELECT event_id FROM events ORDER BY seq DESC LIMIT 1", &[]))
+            .unwrap()[0][0]
+        {
+            SqlValue::Text(id) => id.clone(),
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    fn sql(node: &Native, statement: &str, value: &str) {
+        node.tx(|tx| {
+            tx.execute(statement, &[SqlValue::Text(value.to_owned())])
+                .map(drop)
+        })
+        .unwrap();
+    }
+
+    /// What a group's adapters were handed after its row changed: its
+    /// events are held (its list names no registered adapter) while one is
+    /// recorded, `recorded` sets who could see that one, `now` changes the
+    /// group's row, and a second event wakes the worker.
+    struct Handed {
+        _dir: tempfile::TempDir,
+        node: Arc<Native>,
+        plain: Arc<Recorder>,
+        tier: Arc<Recorder>,
+        first: String,
+    }
+
+    async fn handed(recorded: &str, now: &str) -> Handed {
+        let clock = Arc::new(FakeClock::default());
+        let manual = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_on(clock, manual);
+        let node = Arc::new(node);
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let (plain, tier) = (
+            Recorder::new("hook", Mode::Ack),
+            Recorder::new("tier", Mode::Ack),
+        );
+        node.start_adapters(
+            vec![
+                Arc::clone(&plain) as Arc<dyn Adapter>,
+                Arc::new(Restricted(Arc::clone(&tier))) as Arc<dyn Adapter>,
+            ],
+            SETTINGS,
+            vec!["gone".into()],
+            &spawn,
+        )
+        .unwrap();
+        settle().await;
+        emit(&node, &group, "member_spoke", 0);
+        let first = last_event(&node);
+        sql(
+            &node,
+            &format!("UPDATE events SET {recorded} WHERE event_id = ?"),
+            &first,
+        );
+        sql(&node, now, &group);
+        emit(&node, &group, "member_spoke", 1);
+        settle().await;
+        Handed {
+            _dir: dir,
+            node,
+            plain,
+            tier,
+            first,
+        }
+    }
+
+    /// An event recorded for the restricted tier only reaches no plain
+    /// adapter, though its group is no tier group by the time it is handed
+    /// over; it still settles.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tier_only_event_reaches_no_plain_adapter_after_the_flag_is_cleared() {
+        let h = handed(
+            "restricted_seq = 1000000 + seq, agent_seq = NULL",
+            "UPDATE groups SET tier = 0, adapters = '[\"hook\"]' WHERE group_id = ?",
+        )
+        .await;
+        let seen = h.plain.seen();
+        assert!(!seen.contains(&h.first), "the tier's event: {seen:?}");
+        assert_eq!(seen.len(), 1, "the agent's next one still arrives");
+        assert_eq!(unnotified(&h.node), 0, "both settle");
+    }
+
+    /// An event recorded for the agent only reaches no restricted endpoint,
+    /// though its group is a tier group by the time it is handed over; it
+    /// still settles.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_agent_only_event_reaches_no_restricted_endpoint_after_the_group_turns_tier() {
+        let h = handed(
+            "agent_seq = 1000000 + seq, restricted_seq = NULL",
+            "UPDATE groups SET tier = 1, adapters = '[\"tier\"]' WHERE group_id = ?",
+        )
+        .await;
+        let seen = h.tier.seen();
+        assert!(!seen.contains(&h.first), "the agent's event: {seen:?}");
+        assert_eq!(seen.len(), 1, "the tier's next one still arrives");
+        assert_eq!(unnotified(&h.node), 0, "both settle");
     }
 }
