@@ -87,6 +87,17 @@ pub(super) fn retried(e: StorageError) -> Stop {
     stop
 }
 
+/// A node failure, as it ends the row it met: one that fails (a corrupt
+/// row, a lock-order refusal) fails the row alone, never retried; the rest
+/// may pass, and the row runs again.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+pub(super) fn stop_of(f: crate::inbound::Failure) -> Stop {
+    match f.kind {
+        Kind::Fails => Stop::Error(f.reason),
+        _ => Stop::Transient,
+    }
+}
+
 /// A port not landed yet: the row waits for it.
 pub(super) fn seam(port: &'static str) -> Stop {
     tracing::warn!(owner = port, "not_ported");
@@ -140,10 +151,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// no retry passes (a lock-order refusal) fails the row.
     pub(super) fn outbox_emit(&self, group_id: &str, kind: &str, data: &Json) -> Result<(), Stop> {
         self.transact(None, |t| t.emit(Some(group_id), kind, None, data))
-            .map_err(|f| match f.kind {
-                Kind::Fails => Stop::Error(f.reason),
-                _ => Stop::Transient,
-            })
+            .map_err(stop_of)
     }
 
     /// One short transaction of the store, its failure retried.
@@ -918,7 +926,7 @@ pub(super) mod tests {
     /// time.
     #[tokio::test]
     async fn the_host_methods_answer_or_wait_for_their_ports() {
-        let (_dir, node, group, _peer) = connected().await;
+        let (_dir, node, group, mut peer) = connected().await;
         let queue = NodeQueue { node: &node };
         let row = OutboxRow {
             seq: 1,
@@ -981,10 +989,21 @@ pub(super) mod tests {
             Err(Stop::Transient),
             "a seam's run waits"
         );
+        // Answered at once, not after a wait for the relay: nothing was
+        // sent once a seam was hit.
+        let request = tokio::select! {
+            biased;
+            answer = app.request(Json::Null, "m") => answer,
+            () = std::future::ready(()) => panic!("it waited for an answer: it sent"),
+        };
         assert_eq!(
-            app.request(Json::Null, "m").await,
+            request,
             Err(Stop::Transient),
             "nothing is sent once a seam was hit"
+        );
+        assert!(
+            matches!(peer.from_runtime.try_recv(), Err(TryRecvError::Empty)),
+            "nothing reached the relay"
         );
         assert_eq!(app.seal_tx(&mut |_| Ok(None)), Err(Stop::Transient));
     }
@@ -1211,5 +1230,42 @@ pub(super) mod tests {
                 "{name}: nothing sent"
             );
         }
+    }
+
+    /// A node failure that fails (a corrupt row, a lock-order refusal)
+    /// fails the row alone, never retried; one that may pass runs the row
+    /// again. The outbox's events go through it.
+    #[test]
+    fn a_failure_that_fails_fails_the_row_never_retried() {
+        let failure = |kind| crate::inbound::Failure {
+            kind,
+            group_id: None,
+            reason: "LockOrder".into(),
+        };
+        assert_eq!(
+            stop_of(failure(Kind::Fails)),
+            Stop::Error("LockOrder".into())
+        );
+        assert_eq!(stop_of(failure(Kind::Transient)), Stop::Transient);
+        assert_eq!(stop_of(failure(Kind::WaitsUnbounded)), Stop::Transient);
+    }
+
+    /// The outbox's event about a group whose row no reader can interpret
+    /// fails the row alone, never retried for ever.
+    #[tokio::test]
+    async fn an_event_the_outbox_cant_record_for_good_fails_its_row() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(
+            &node,
+            "UPDATE groups SET hidden = 'not a flag', tier = 'not a flag'",
+        );
+        let emitted = Worker { node: &node }
+            .emit(
+                &group,
+                "send_failed",
+                json_object! {"msg_id": "m", "code": "x"},
+            )
+            .await;
+        assert!(matches!(emitted, Err(Stop::Error(_))), "{emitted:?}");
     }
 }
