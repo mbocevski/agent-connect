@@ -15,7 +15,7 @@ use super::{Node, child};
 use crate::after_commit;
 use crate::backoff::Backoff;
 use crate::expire::KEPT_SECRETS;
-use crate::groups::{Delay, GroupError, InviteHost, RevokeFailure, Revoked};
+use crate::groups::{Delay, GroupError, InviteHost, InviteRevokeHost, RevokeFailure, Revoked};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
@@ -189,6 +189,12 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteHost for NodeInvites<'_, 
         self.node.stored(|tx| groups::get(tx, group_id))
     }
 
+    fn wake(&self) {
+        self.node.wake_groups();
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> InviteRevokeHost for NodeInvites<'_, T, M> {
     fn forget_secret(&self, name: &str) -> Result<(), GroupError> {
         self.node.forget_secret(name)
     }
@@ -217,10 +223,6 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteHost for NodeInvites<'_, 
                 .await
                 .map_err(revoke_failure)
         })
-    }
-
-    fn wake(&self) {
-        self.node.wake_groups();
     }
 }
 
@@ -358,6 +360,45 @@ mod tests {
         assert!(woken(&node), "outside a transaction: at once");
         InviteHost::wake(&NodeInvites { node: &node });
         assert!(woken(&node), "the timer's own host");
+        node.stop().await;
+    }
+
+    /// A commit that closes this instance's invites only marks them
+    /// `revoking` and wakes the timer once it commits: inside its
+    /// transaction nothing is deleted and nothing is sent (its host has no
+    /// way to: it has `InviteHost`, never `InviteRevokeHost`). The timer's
+    /// pass then drops each one's secret and join requests, outside any
+    /// transaction.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_commit_closes_invites_and_the_timer_then_revokes_them() {
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) =
+            node_on_keys(clock, timer, Arc::clone(&keys) as Arc<dyn KeyStore>);
+        let now = node.now_secs();
+        closed(&node, keys.as_ref(), "inv-c", &group, now + 60);
+        node.stored(|tx| invites::set_invite_status(tx, "inv-c", "open"))
+            .unwrap();
+        node.transact(None, |t| {
+            crate::groups::close_invites(&GroupsHost::new(t), &group, false).unwrap();
+            assert!(!woken(&node), "not before the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(status(&node, "inv-c").as_deref(), Some("revoking"));
+        assert!(
+            keys.get("invite/inv-c").unwrap().is_some(),
+            "kept until the pass"
+        );
+        assert!(woken(&node), "woken once it committed");
+        let mut revoke = node.timer_backoff();
+        assert_eq!(node.group_timer_step(&mut revoke).await, Ok(None));
+        assert_eq!(keys.get("invite/inv-c").unwrap(), None);
+        let ledger = sql(&node, |tx| {
+            tx.query("SELECT COUNT(*) FROM join_ledger", &[])
+        });
+        assert_eq!(ledger, vec![vec![SqlValue::Integer(0)]]);
         node.stop().await;
     }
 

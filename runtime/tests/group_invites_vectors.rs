@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use agentconnect_runtime::groups::{
-    Delay, GroupError, InviteHost, RevokeFailure, Revoked, close_invites, revoke_closed_invites,
+    Delay, GroupError, InviteHost, InviteRevokeHost, RevokeFailure, Revoked, close_invites,
+    revoke_closed_invites,
 };
 use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::invites::InviteRow;
@@ -103,6 +104,12 @@ impl InviteHost for Host<'_> {
         }))
     }
 
+    fn wake(&self) {
+        self.call("defer:wake".into());
+    }
+}
+
+impl InviteRevokeHost for Host<'_> {
     fn forget_secret(&self, name: &str) -> Result<(), GroupError> {
         self.call(format!("forget_secret:{name}"));
         Ok(())
@@ -140,10 +147,6 @@ impl InviteHost for Host<'_> {
                 Some(code) => Err(RevokeFailure::Relay(code.into())),
             }
         })
-    }
-
-    fn wake(&self) {
-        self.call("defer:wake".into());
     }
 }
 

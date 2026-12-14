@@ -13,7 +13,7 @@ use agentconnect_core::invite::Invite;
 use zeroize::Zeroizing;
 
 use crate::errors::{ApiError, status_for};
-use crate::groups::{GroupError, InviteHost, may_invite, may_remove};
+use crate::groups::{GroupError, InviteRevokeHost, may_invite, may_remove};
 use crate::ledger::join_quota;
 use crate::pyjson::Json;
 use crate::relay::RelayError;
@@ -63,8 +63,8 @@ fn relay_refusal(e: &RelayError) -> GroupError {
 }
 
 /// What creating, revoking and accepting invites ask of the rest of the
-/// runtime, beyond closing them ([`InviteHost`]).
-pub trait InviteApiHost: InviteHost {
+/// runtime, beyond revoking them ([`InviteRevokeHost`]).
+pub trait InviteApiHost: InviteRevokeHost {
     /// This instance's identity (`me`).
     fn me(&self) -> String;
 

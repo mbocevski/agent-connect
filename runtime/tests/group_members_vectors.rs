@@ -11,8 +11,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use agentconnect_runtime::groups::{
-    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost, Revoked,
-    after_commit, check_leaves, follow_policy, on_leave_proposed, on_removed, refresh, trust_state,
+    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, InviteRevokeHost, MemberHost,
+    PolicyHost, Revoked, after_commit, check_leaves, follow_policy, on_leave_proposed, on_removed,
+    refresh, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::invites::InviteRow;
@@ -180,6 +181,12 @@ impl InviteHost for Host<'_> {
         PolicyHost::group(self, group_id)
     }
 
+    fn wake(&self) {
+        self.call("defer:wake".into());
+    }
+}
+
+impl InviteRevokeHost for Host<'_> {
     fn forget_secret(&self, _: &str) -> Result<(), GroupError> {
         unreachable!("not asked here")
     }
@@ -198,10 +205,6 @@ impl InviteHost for Host<'_> {
 
     fn revoke_invite<'a>(&'a self, _: &'a str) -> Revoked<'a> {
         unreachable!("not asked here")
-    }
-
-    fn wake(&self) {
-        self.call("defer:wake".into());
     }
 }
 
