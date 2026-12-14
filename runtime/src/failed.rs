@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::envelope;
 use crate::limits::{self, KNOWN_KINDS};
@@ -32,15 +33,20 @@ pub const MAX_FAILED_TRACKED: usize = 10_000;
 pub const MAX_ID_LEN_CHARS: usize = envelope::MAX_ID_LEN;
 
 /// Whether a peer's `sender` may be recorded as it came: within the
-/// envelope's bound, and with no control character or line or paragraph
-/// separator, so no record or report it reaches holds a peer's line break
-/// or terminal escape.
+/// envelope's bound, with no control character, no line or paragraph
+/// separator and no format character (bidirectional overrides and
+/// isolates, zero-width characters, the byte order mark), so no record or
+/// report it reaches holds a peer's line break, terminal escape or text
+/// that displays as something it isn't.
 fn bounded(sender: &str) -> bool {
     !sender.is_empty()
         && sender.chars().count() <= MAX_ID_LEN_CHARS
-        && !sender
-            .chars()
-            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+        && !sender.chars().any(|c| {
+            c.is_control()
+                || c == '\u{2028}'
+                || c == '\u{2029}'
+                || c.general_category() == GeneralCategory::Format
+        })
 }
 
 /// `env` as a failure records it: a string `sender` that isn't within the
@@ -336,6 +342,11 @@ mod tests {
             "mbox\u{2028}".into(),
             "mbox\u{7f}".into(),
             "mbox\u{85}".into(),
+            "mb\u{202e}cod.exe".into(),
+            "mbox\u{2067}".into(),
+            "mbox\u{200b}".into(),
+            "mbox\u{feff}".into(),
+            "mbox\u{2066}x\u{2069}".into(),
         ];
         for sender in hostile {
             let raw = env(&Value::String(sender.clone()));

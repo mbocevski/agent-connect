@@ -1875,6 +1875,46 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
     node.stop().await;
 }
 
+/// A message that fails alone is logged once its failure is recorded, by
+/// its group's tag, its kind and its error's type: nothing of the message
+/// or of a hostile sender reaches the log.
+#[tokio::test]
+async fn a_failed_message_is_logged_by_its_group_tag_kind_and_error_only() {
+    use agentconnect_runtime::inbound::{Cause, Failure, Frames as _, Kind};
+
+    let _ = records();
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let hostile = format!("{}\nforged: line\u{0}", "x".repeat(5000));
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-logged", "sender": hostile,
+        "group_id": group, "epoch": 0, "ct": "Y3Q"});
+    let frame = json!({"t": "deliver", "env": env});
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    assert!(node.fail_frame(&frame, Cause::Failed(failure), false).await);
+    let logged = records().lock().unwrap().clone();
+    let tag = Value::String(agentconnect_runtime::log::hid_str(Some(&group)));
+    let failed: Vec<_> = logged
+        .iter()
+        .filter(|r| r.event == "message_failed" && r.fields.first().is_some_and(|(_, v)| *v == tag))
+        .collect();
+    assert_eq!(failed.len(), 1, "logged once, after its record");
+    let fields: Vec<&str> = failed[0].fields.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(fields, ["group", "kind", "error"]);
+    assert_eq!(failed[0].fields[2].1, "ValueError");
+    let all = format!("{:?}", logged.iter().map(|r| &r.fields).collect::<Vec<_>>());
+    assert!(
+        !all.contains("forged") && !all.contains("xxxxxxxx"),
+        "nothing of the sender"
+    );
+    node.stop().await;
+}
+
 /// A message recorded already is settled and acked again, unless it is
 /// pending while its group's pending messages are past their limits (here:
 /// the oldest waited more than a week): then its copy stays at the relay,

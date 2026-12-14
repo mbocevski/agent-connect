@@ -113,8 +113,9 @@ fn counted(
     })
 }
 
-/// The log line of a message that fails alone: the group by its tag, the
-/// kind and the error's type, nothing of the message or its sender.
+/// The log line of a message that fails alone, once its failure is
+/// recorded: the group by its tag, the kind and the error's type, nothing of
+/// the message or its sender.
 fn log_failed(group_id: Option<&str>, kind: &str, reason: &str) {
     tracing::warn!(
         group = %crate::log::hid_str(group_id),
@@ -209,7 +210,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let who = failed::sender(&labels.identity, checked);
         // The failure's kind only: its text may quote what it handled.
         let reason = failure.reason.as_str();
-        log_failed(group_id.as_deref(), &labels.kind, reason);
+        {
+            // Said once it is recorded: a failure that waits on a seam and
+            // rolls back isn't one yet.
+            let (group, kind, error) = (group_id.clone(), labels.kind.clone(), reason.to_owned());
+            crate::after_commit::after_commit(Box::new(move || {
+                log_failed(group.as_deref(), &kind, &error);
+            }));
+        }
         let scope = group_id.clone().unwrap_or_default();
         let active = group.as_ref().is_some_and(|g| g.status == "active");
         let behind = active
@@ -600,33 +608,10 @@ mod tests {
         let hostile = format!("{}\nforged: line\u{0}", "x".repeat(5000));
         let env = json!({"v": 0, "kind": "application", "msg_id": "m-h", "sender": hostile,
             "group_id": group, "epoch": 0, "ct": "Y3Q"});
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let kept = std::sync::Arc::clone(&records);
-        let collector = crate::log::Collector::new(tracing::Level::TRACE, move |r| {
-            kept.lock().unwrap().push(r);
-        });
-        let state = tracing::subscriber::with_default(collector, || {
+        assert_eq!(
             node.fail_message(&env, &failure(), None, None, false)
-        });
-        assert_eq!(state.unwrap(), "failed");
-        // The log names the group by its tag, the kind and the error's type:
-        // nothing of the sender.
-        let records: Vec<crate::log::Record> = std::mem::take(&mut *records.lock().unwrap());
-        let failed = records
-            .iter()
-            .find(|r| r.event == "message_failed")
-            .expect("logged");
-        let fields: Vec<&str> = failed.fields.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(fields, ["group", "kind", "error"]);
-        assert_eq!(failed.fields[0].1, crate::log::hid_str(Some(&group)));
-        assert_eq!(failed.fields[2].1, "ValueError");
-        let logged = format!(
-            "{:?}",
-            records.iter().map(|r| &r.fields).collect::<Vec<_>>()
-        );
-        assert!(
-            !logged.contains("forged") && !logged.contains("xxxxxxxx"),
-            "{logged}"
+                .unwrap(),
+            "failed"
         );
         let rows = query(&node, "SELECT sender FROM inbox WHERE msg_id = 'm-h'");
         let SqlValue::Text(row) = &rows[0][0] else {
@@ -658,6 +643,36 @@ mod tests {
             query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
             SqlValue::Integer(1)
         );
+    }
+
+    /// A hostile sender settled bare, its handlings exhausted and its full
+    /// record impossible (here: the audit log is away), is keyed by its
+    /// digest too: the bare record keeps nothing of it.
+    #[tokio::test]
+    async fn a_hostile_sender_settled_bare_is_keyed_by_its_digest() {
+        use crate::inbound::{Cause, Frames};
+        let (_dir, node, group) = node();
+        let sql = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        sql("ALTER TABLE audit RENAME TO audit_away");
+        let hostile = format!("{}\nforged", "x".repeat(300));
+        let env = json!({"v": 0, "kind": "application", "msg_id": "m-b", "sender": hostile,
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let frame = json!({"t": "deliver", "env": env});
+        assert!(
+            node.fail_frame(&frame, Cause::Failed(failure()), true)
+                .await
+        );
+        sql("ALTER TABLE audit_away RENAME TO audit");
+        let rows = query(&node, "SELECT sender FROM inbox WHERE msg_id = 'm-b'");
+        let clean = failed::sanitized(&env);
+        assert_eq!(rows, [vec![text(&envelope::unchecked_sender(&clean))]]);
+        assert!(!format!("{rows:?}").contains("forged"));
     }
 
     /// This instance's own confirmed commit that fails alone counts against
@@ -812,6 +827,28 @@ mod tests {
             query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
             SqlValue::Integer(0)
         );
+    }
+
+    /// A Welcome the core joined whose failure is to be recorded waits for
+    /// the groups' port to record its group, whatever the store holds of
+    /// it: nothing is written, and its entry isn't consumed.
+    #[test]
+    fn a_joined_welcomes_failure_waits_for_its_group_to_be_recorded() {
+        let (_dir, node, _group) = node();
+        let welcome = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-jw",
+            "sender": "mbox-peer", "ct": "Y3Q"});
+        // A group the store doesn't hold yet: only the joined Welcome's
+        // own seam can stop it.
+        let joined = ("bm90LWhlbGQtYnktdGhlLXN0b3Jl".to_owned(), None);
+        let waits = node
+            .fail_message(&welcome, &failure(), None, Some(&joined), true)
+            .unwrap_err();
+        assert_eq!(waits.reason, "not_ported:groups");
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-jw'")[0][0],
+            SqlValue::Integer(0)
+        );
+        assert_eq!(events(&node, "message_failed"), Vec::<Value>::new());
     }
 
     /// A hop the store can't read never keeps a message from failing alone
