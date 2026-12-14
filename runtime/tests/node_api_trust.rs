@@ -792,7 +792,26 @@ fn the_keeper_meets_the_withdraw_contract() {
         keeper.keep("h", PEER, BROUGHT, "k4");
         let held = Arc::clone(&keeper);
         let takeable: Takeable = Arc::new(move || held.takeable());
-        check_withdraw(&*keeper, &takeable, "g", PEER, &["k1", "k2"], commit);
+        check_withdraw(&*keeper, &takeable, "g", PEER, None, &["k1", "k2"], commit);
+    }
+    // Only the instance a rule connection brought: the sender's other
+    // instance keeps its message.
+    for commit in [true, false] {
+        let keeper = Keeper::new("keeper", false);
+        keeper.keep("g", PEER, BROUGHT, "k1");
+        keeper.keep("g", PEER, "0000000000000001", "k2");
+        let held = Arc::clone(&keeper);
+        let takeable: Takeable = Arc::new(move || held.takeable());
+        let brought = std::collections::BTreeSet::from([BROUGHT.to_owned()]);
+        check_withdraw(
+            &*keeper,
+            &takeable,
+            "g",
+            PEER,
+            Some(&brought),
+            &["k1"],
+            commit,
+        );
     }
 }
 

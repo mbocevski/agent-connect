@@ -14,8 +14,9 @@ use crate::after_commit;
 pub type Takeable = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Check `adapter`'s [`Adapter::withdraw`] for the end of `identity`'s
-/// connection to `group` (all its instances), where `theirs` are the ids of
-/// the messages the adapter holds from that sender and `takeable` says what
+/// connection to `group` (only from its `instances`, when given, as a
+/// revoke of the instances a rule connection brought asks), where `theirs`
+/// are the ids of the messages the adapter holds from those instances and `takeable` says what
 /// its agent could take from it now (every message it holds, by id). Run it
 /// twice on adapters set up the same way, a fresh one each time: once with
 /// `commit` true, once false.
@@ -36,6 +37,7 @@ pub fn check_withdraw(
     takeable: &Takeable,
     group: &str,
     identity: &str,
+    instances: Option<&BTreeSet<String>>,
     theirs: &[&str],
     commit: bool,
 ) {
@@ -53,7 +55,7 @@ pub fn check_withdraw(
     let forgot = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let outcome: Result<(), ()> = after_commit::transaction(|| {
         let Withdrawal { gone, forget } = adapter
-            .withdraw(group, identity, None::<&BTreeSet<String>>)
+            .withdraw(group, identity, instances)
             .unwrap_or_else(|e| panic!("a keeping adapter refused to withdraw: {e}"));
         let mut given: Vec<&str> = gone.iter().map(|w| w.msg_id.as_str()).collect();
         given.sort_unstable();
@@ -213,7 +215,7 @@ mod tests {
     fn check(keep: &Arc<Keep>, commit: bool) {
         let held = Arc::clone(keep);
         let takeable: Takeable = Arc::new(move || held.takeable());
-        check_withdraw(&**keep, &takeable, "g", "peer", &["a"], commit);
+        check_withdraw(&**keep, &takeable, "g", "peer", None, &["a"], commit);
     }
 
     /// An adapter that holds back meets the contract, committed or not.
