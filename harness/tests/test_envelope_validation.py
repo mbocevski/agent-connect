@@ -181,7 +181,7 @@ def test_envelope_shapes() -> None:
         "epoch": 3,
         "msg_id": "m",
         "sender": "s".ljust(22, "_"),
-        "routing": {"add": ["x"], "remove": []},
+        "routing": {"add": ["x".ljust(22, "_")], "remove": []},
         "ct": "",
     }
     assert _envelope_problem(good) is None
@@ -205,6 +205,9 @@ def test_envelope_shapes() -> None:
         ({"epoch": -1}, "epoch"),
         ({"epoch": False}, "epoch"),
         ({"to": "all"}, "to"),
+        ({"to": ["*"]}, "to"),
+        ({"to": ["s" * 21 + "\ud800"]}, "to"),
+        ({"routing": {"add": ["s" * 21 + "\ud800"]}}, "routing"),
         ({"routing": {"remove": "x"}}, "routing"),
     ]:
         assert _envelope_problem({**good, **change}) == problem, change

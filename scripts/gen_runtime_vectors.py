@@ -2562,9 +2562,11 @@ def _envelope_base(rng: random.Random, kind: str) -> dict[str, Any]:
     if kind in ("commit", "proposal", "application"):
         env["epoch"] = rng.randint(0, 2**40)
     if rng.random() < 0.4:
-        env["to"] = ["t" * rng.choice([1, 64]) for _ in range(rng.randint(0, 2))]
+        env["to"] = [_mailbox(rng) for _ in range(rng.randint(0, 2))]
     if kind == "commit" and rng.random() < 0.5:
-        env["routing"] = {k: ["r"] for k in rng.sample(["add", "remove"], rng.randint(0, 2))}
+        env["routing"] = {
+            k: [_mailbox(rng)] for k in rng.sample(["add", "remove"], rng.randint(0, 2))
+        }
     return env
 
 
@@ -5155,6 +5157,20 @@ def _odd_values(field: str) -> list[Any]:
         return [v for v in ENVELOPE_ODD_VALUES if not isinstance(v, list | dict)]
     if field == "sender":
         return ENVELOPE_ODD_VALUES + SENDER_ODD_VALUES
+    good = "alice".ljust(22, "_")
+    if field == "to":
+        # SPEC 7.1: mailbox ids only, as the relay checks them ("*" is the
+        # inner message's `to`, never the envelope's).
+        bad = [*SENDER_ODD_VALUES, "*"]
+        return [*ENVELOPE_ODD_VALUES, [good], [good, good], *([good, b] for b in bad)]
+    if field == "routing":
+        bad = [*SENDER_ODD_VALUES, "*"]
+        return [
+            *ENVELOPE_ODD_VALUES,
+            {"add": [good], "remove": [good]},
+            {"add": None},
+            *({k: [good, b]} for b in bad for k in ("add", "remove")),
+        ]
     return ENVELOPE_ODD_VALUES
 
 
