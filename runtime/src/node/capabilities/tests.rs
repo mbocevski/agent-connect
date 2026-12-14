@@ -26,6 +26,16 @@ impl Adapter for Fake {
     fn on_event(&self, _: Option<&Json>, _: &crate::emit::Event) -> Handover {
         quiet()
     }
+    /// Keeps nothing after its ack: nothing to give back.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+        Ok(Vec::new())
+    }
+
     fn idle(&self) -> crate::delivery::BoxFuture<()> {
         Box::pin(async {})
     }

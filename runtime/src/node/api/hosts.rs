@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::super::tx::InTx;
+use crate::deliver;
 use crate::floor::register as floor;
 use crate::introductions::{self, Leaf as IntroLeaf};
 use crate::node::floor as node_floor;
@@ -27,15 +28,12 @@ use crate::rules::revoke::{QueuedRemoval, RevokeHost};
 use crate::store::introductions::{self as intro_store, Void};
 use crate::store::policy::{self, AuditRow};
 use crate::store::trust::AutoConnection;
-use crate::store::{invites, knocks, members, outbox};
+use crate::store::{inbox, invites, knocks, members, outbox};
 use crate::trust::Introduced;
 
 /// The knock service's (`Knocks.add_failed`): ending a knock's approval
 /// before its Add builds its group's deletion and tells the human.
 pub(super) const KNOCKS: &str = "knocks";
-/// The delivery path's (`Engine._drop_if_ending` and the adapters' kept
-/// deliveries).
-pub(super) const DELIVERIES: &str = "deliveries";
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
@@ -48,6 +46,34 @@ pub(in crate::node) struct ApiHost<'b, 'a, T: Transport + 'static, M: Timer + 's
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
+    /// A `connection_ending` drop of a message `identity` sent, in the
+    /// audit log (`Engine.drop_pending_from`'s audit).
+    fn ending_audit(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        identity: &str,
+        msg_id: &str,
+        kind: &str,
+        size: usize,
+    ) -> Result<(), StorageError> {
+        policy::audit_add(
+            tx,
+            &AuditRow {
+                group_id,
+                at: self.t.now_secs(),
+                direction: "in",
+                sender: identity,
+                msg_id,
+                kind,
+                size: i64::try_from(size).unwrap_or(i64::MAX),
+                decision: "drop",
+                reason: "connection_ending",
+            },
+            self.t.node.kept.audit,
+        )
+    }
+
     pub(in crate::node) fn new(t: &'b InTx<'a, T, M>) -> Self {
         Self {
             t,
@@ -183,21 +209,45 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
         Ok(())
     }
 
-    /// A seam ([`DELIVERIES`]) while the group has a delivery waiting for an
-    /// adapter (`Store.pending_deliveries`): the Python goes through them to
-    /// drop the sender's. With none waiting, and no adapter on the node
-    /// keeping one, there is nothing to drop.
+    /// Drop what `identity` (only its `held` instances, when given) sent to
+    /// the group that still waits for an adapter (`Engine.drop_pending_from`):
+    /// each such pending delivery is dropped and audited as
+    /// `connection_ending`, and then every registered adapter gives back
+    /// what it kept of that sender's ([`Adapter::withdraw`]), audited the
+    /// same way. All of it is in the route's transaction, so no adapter is
+    /// handed that sender's message after its connection ends, and a
+    /// refusal rolls the whole step back.
+    ///
+    /// [`Adapter::withdraw`]: crate::delivery::Adapter::withdraw
     fn drop_pending_from(
         &self,
         tx: &mut dyn Tx,
         group_id: &str,
-        _identity: &str,
-        _held: Option<&BTreeSet<String>>,
+        identity: &str,
+        held: Option<&BTreeSet<String>>,
     ) -> Result<(), StorageError> {
-        if crate::store::inbox::pending(tx, Some(group_id), Some(1), None, 0)?.is_empty() {
-            return Ok(());
+        let rows: Vec<deliver::Row> = inbox::pending(tx, Some(group_id), None, None, 0)?
+            .into_iter()
+            .map(|r| deliver::Row {
+                seq: r.seq,
+                msg_id: r.msg_id,
+                group_id: r.group_id,
+                delivery: r.delivery,
+            })
+            .collect();
+        for gone in deliver::sent_by(&rows, identity, held).map_err(failure)? {
+            inbox::set_state(tx, gone.seq, "dropped")?;
+            self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
         }
-        Err(self.hit(DELIVERIES))
+        let withdrawn = self
+            .t
+            .node
+            .withdraw(group_id, identity, held)
+            .map_err(|e| StorageError::Backend(format!("withdraw refused: {e}")))?;
+        for gone in withdrawn {
+            self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
+        }
+        Ok(())
     }
 
     /// A card held back while a connection in the group ended
@@ -923,7 +973,7 @@ mod tests {
             assert!(host.add_failed(&mut **tx, "r", "why").is_err());
             assert_eq!(host.seam(), Some(KNOCKS));
             // A later seam doesn't replace the first.
-            let _ = host.hit(DELIVERIES);
+            let _ = host.hit("later");
             assert_eq!(host.seam(), Some(KNOCKS));
         });
     }

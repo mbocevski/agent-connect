@@ -38,6 +38,16 @@ impl Adapter for Scripted {
             stopped: Box::pin(async {}),
         }
     }
+    /// Keeps nothing after its ack: nothing to give back.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+        Ok(Vec::new())
+    }
+
     fn idle(&self) -> Handing<()> {
         Box::pin(async {})
     }

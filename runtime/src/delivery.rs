@@ -42,7 +42,7 @@
 //! core-py. It is behind the `stand-in` feature, which only core-py
 //! enables, so no engine picks it up by accident.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -145,7 +145,46 @@ pub trait Adapter: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
     }
+
+    /// Forget what `identity` (only its `instances`, when given) sent in
+    /// `group` that the agent may still get, and give each one back for the
+    /// audit log (`Withdraws.withdraw`). The node calls it inside the
+    /// transaction that ends the sender's connection, after that sender's
+    /// pending deliveries are dropped, so nothing it kept reaches the agent
+    /// after the connection ends. It has no default: an adapter that keeps
+    /// a message after acknowledging it (a queue a tool call takes from, a
+    /// feed consumers resume from, context for a later message) can't forget
+    /// to give it back, and one that keeps nothing says so. What it forgets
+    /// in memory isn't restored if that transaction rolls back.
+    ///
+    /// # Errors
+    ///
+    /// [`WithdrawRefused`]: it can't withdraw there; the step that ends the
+    /// connection rolls back, and nothing is dropped.
+    fn withdraw(
+        &self,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Withdrawn>, WithdrawRefused>;
 }
+
+/// A message an adapter gave back when its sender's connection ended: what
+/// the audit log records of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// The message's id.
+    pub msg_id: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its size, in characters of its JSON (as the Python's `len`).
+    pub size: usize,
+}
+
+/// An adapter that can't withdraw inside the step that ends a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct WithdrawRefused(pub &'static str);
 
 /// What an adapter accepts and the Agent Card it speaks for its groups with
 /// (`agentconnect.adapter.Capabilities`, the fields the node sends).
@@ -427,6 +466,20 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     #[must_use]
     pub fn name(&self) -> &str {
         self.adapter.name()
+    }
+
+    /// Its adapter's [`Adapter::withdraw`].
+    ///
+    /// # Errors
+    ///
+    /// The adapter's [`WithdrawRefused`].
+    pub fn withdraw(
+        &self,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Withdrawn>, WithdrawRefused> {
+        self.adapter.withdraw(group, identity, instances)
     }
 
     /// Hand `delivery` of `group` over: [`Handed::Ack`] or

@@ -133,6 +133,16 @@ impl Adapter for Arc<EventAdapter> {
         }
     }
 
+    /// Keeps nothing after its ack: nothing to give back.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+        Ok(Vec::new())
+    }
+
     fn idle(&self) -> Handing<()> {
         let (running, stopped) = (self.running.clone(), self.stopped.clone());
         Box::pin(async move {

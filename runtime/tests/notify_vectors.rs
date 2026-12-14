@@ -91,6 +91,19 @@ impl Adapter for Recorder {
         }
     }
 
+    /// Keeps nothing after its ack: nothing to give back.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<
+        Vec<agentconnect_runtime::delivery::Withdrawn>,
+        agentconnect_runtime::delivery::WithdrawRefused,
+    > {
+        Ok(Vec::new())
+    }
+
     fn idle(&self) -> Handing<()> {
         Box::pin(async {})
     }

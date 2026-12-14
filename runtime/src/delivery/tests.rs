@@ -156,6 +156,16 @@ impl Adapter for Arc<FakeAdapter> {
         unreachable!("the delivery tests hand over no events")
     }
 
+    /// Keeps nothing after its ack: nothing to give back.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+        Ok(Vec::new())
+    }
+
     fn idle(&self) -> BoxFuture<()> {
         let (running, stopped) = (self.running.clone(), self.stopped.clone());
         Box::pin(async move {
@@ -645,6 +655,16 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
             self.deliver(&Json::Null, &Json::Null)
         }
+        /// Keeps nothing after its ack: nothing to give back.
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+            Ok(Vec::new())
+        }
+
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
@@ -963,6 +983,16 @@ fn an_adapters_capabilities_default_to_the_pythons() {
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
             unreachable!("not told")
         }
+        /// Keeps nothing after its ack: nothing to give back.
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+            Ok(Vec::new())
+        }
+
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
@@ -978,6 +1008,16 @@ fn an_adapters_capabilities_default_to_the_pythons() {
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
             unreachable!("not told")
         }
+        /// Keeps nothing after its ack: nothing to give back.
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<Vec<crate::delivery::Withdrawn>, crate::delivery::WithdrawRefused> {
+            Ok(Vec::new())
+        }
+
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }

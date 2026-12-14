@@ -35,7 +35,7 @@
 //! where this refuses a row whose fields aren't of the types either runtime
 //! writes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -587,6 +587,54 @@ impl Stored {
 /// Characters, as Python's `len` counts them.
 fn chars(text: &str) -> usize {
     text.chars().count()
+}
+
+/// A pending delivery that the end of its sender's connection drops: its
+/// row, and what the audit log records of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    /// Its place in the inbox.
+    pub seq: i64,
+    /// Its message id (the inbox row's).
+    pub msg_id: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its size, in characters of its inner message's JSON.
+    pub size: usize,
+}
+
+/// Of a group's pending `rows`, those `identity` sent (only from its
+/// `instances`, when given), for the end of its connection to drop
+/// (`Engine.drop_pending_from`, `_drop_if_ending` with `sent_by`). A row
+/// without a delivery or a group is left alone.
+///
+/// # Errors
+///
+/// A stored delivery that can't be read (`Delivery.from_json` raises).
+pub fn sent_by(
+    rows: &[Row],
+    identity: &str,
+    instances: Option<&BTreeSet<String>>,
+) -> Result<Vec<Dropped>, Failure> {
+    let mut dropped = Vec::new();
+    for row in rows {
+        let (Some(delivery), Some(_)) = (row.delivery.as_ref(), row.group_id.as_ref()) else {
+            continue;
+        };
+        let stored = Stored::read(delivery)?;
+        if stored.identity != identity
+            || instances.is_some_and(|only| !only.contains(&stored.instance_id))
+        {
+            continue;
+        }
+        dropped.push(Dropped {
+            seq: row.seq,
+            msg_id: row.msg_id.clone(),
+            kind: stored.kind,
+            size: chars(&pyjson::dumps(&Json::Object(stored.inner))),
+        });
+    }
+    Ok(dropped)
 }
 
 /// Drop a pending delivery whose sender's connection is ending
