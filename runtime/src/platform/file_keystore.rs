@@ -7,6 +7,10 @@
 //! secret with `/` written `__`, replaced atomically (a fresh file beside
 //! it, synced, then renamed into place).
 //!
+//! A name with `__` before its `/` is refused, unlike in the Python, so
+//! `a/b` and `a__b` can never share the file `a__b`; no name the Python
+//! runtime keeps has one (`runtime-file-keystore.json`'s `runtime_names`).
+//!
 //! It reads more carefully than the Python: a key file must be a regular
 //! file (never a symlink, which isn't followed), owned by the directory's
 //! owner, with no group or other bits; the directory must not be a
@@ -140,9 +144,12 @@ impl FileKeyStore {
 impl KeyStore for FileKeyStore {
     fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         let path = self.path(name)?;
+        // `O_NONBLOCK`: a FIFO planted at the name opens at once, to be
+        // refused as not a regular file, instead of waiting for a writer.
+        // A regular file ignores it.
         let mut file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(file) => file,
@@ -194,11 +201,15 @@ fn read_private(file: &mut File, owner: u32) -> Result<Zeroizing<Vec<u8>>, KeySt
     if meta.uid() != owner || meta.mode() & 0o077 != 0 {
         return Err(backend(PRIVATE_FIX));
     }
-    // Sized up front, so the buffer is never moved (and an old copy left
-    // behind) while it is read.
+    // Exactly the length it had, into a buffer made at that size, so the
+    // buffer is never moved (and an old copy left behind); a file that grew
+    // or shrank meanwhile is refused.
     let len = usize::try_from(meta.len()).map_err(|_| backend("a key file is too large"))?;
-    let mut secret = Zeroizing::new(Vec::with_capacity(len.saturating_add(1)));
-    file.read_to_end(&mut secret).map_err(io)?;
+    let mut secret = Zeroizing::new(vec![0; len]);
+    file.read_exact(&mut secret).map_err(io)?;
+    if file.read(&mut *Zeroizing::new([0u8; 1])).map_err(io)? != 0 {
+        return Err(backend("a key file changed while it was read"));
+    }
     Ok(secret)
 }
 

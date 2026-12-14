@@ -21,7 +21,9 @@ pub enum KeyStoreError {
 /// Whether `name` is a secret name a keystore takes
 /// (`agentconnect.keystore._check_name`): a lowercase letter, then up to 40
 /// of `a-z0-9_.-`, then optionally `/` and 1 to 64 of `A-Za-z0-9_-`.
-/// Unlike the Python's rule, a trailing newline isn't let through.
+/// Stricter than the Python's rule: a trailing newline isn't let through,
+/// and neither is `__` before the `/`, which the file keystore would keep
+/// in the same file as the name with a `/` there (`a__b` and `a/b`).
 ///
 /// # Errors
 ///
@@ -35,6 +37,7 @@ pub(crate) fn check_name(name: &str) -> Result<(), KeyStoreError> {
     let mut chars = head.chars();
     let head_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && head.len() <= 41
+        && !head.contains("__")
         && chars
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
     let tail_ok = tail.is_none_or(|t| {
