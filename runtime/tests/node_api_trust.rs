@@ -951,6 +951,41 @@ async fn an_unreadable_row_doesnt_block_the_revoke() {
     node.stop().await;
 }
 
+/// A revoke that fails after every adapter answered (here, the audit of
+/// what the adapter gave back) rolls back whole, and the adapter still
+/// holds what it kept: it forgets only once the revoke commits, so a failed
+/// revoke, whose connection stays live, loses nothing.
+#[tokio::test]
+async fn a_revoke_that_fails_after_the_withdraw_leaves_the_adapters_as_they_were() {
+    let keeper = Keeper::new("keeper", false);
+    let (_dir, node, token, group) = revoking(vec![Arc::clone(&keeper) as Arc<dyn Adapter>]).await;
+    keeper.keep(&group, PEER, BROUGHT, "k-brought");
+    run_sql(
+        &node,
+        &[(
+            "CREATE TRIGGER fail_withdrawn_audit BEFORE INSERT ON audit \
+             WHEN NEW.msg_id = 'k-brought' BEGIN SELECT RAISE(ABORT, 'audit refused'); END",
+            Vec::new(),
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("the audit failed");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(store_tables(&node), before, "nothing kept");
+    assert_eq!(
+        inbox_states(&node)[0],
+        ("m-brought".into(), "pending".into())
+    );
+    assert_eq!(keeper.kept(), ["k-brought"], "forgot nothing");
+    node.stop().await;
+}
+
 /// Abandoning the group's last ending connection releases a card a hold
 /// kept back (`card_after_hold`), in the abandon's own transaction: the
 /// hold's mark is cleared with it.
