@@ -409,7 +409,7 @@ impl Adapter for PyAdapter {
     ) -> Result<Withdrawal, WithdrawRefused> {
         debug_assert!(false, "a Python adapter is never on a node");
         Err(WithdrawRefused(
-            "a Python adapter withdraws through end_connection on the loop thread",
+            "python adapter withdraws through end_connection on the loop thread",
         ))
     }
 

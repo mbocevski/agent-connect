@@ -743,7 +743,7 @@ impl Adapter for Keeper {
         instances: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Withdrawal, WithdrawRefused> {
         if self.refuses {
-            return Err(WithdrawRefused("can't withdraw here"));
+            return Err(WithdrawRefused("cannot withdraw here"));
         }
         let from = |g: &str, s: &str, i: &str| {
             g == group && s == identity && instances.is_none_or(|only| only.contains(i))
