@@ -324,7 +324,10 @@ def train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
         "GIT_CONFIG_NOSYSTEM": "1",
         "FAKE_STATE": str(tmp_path / "state.json"),
         "FAKE_LOG": str(tmp_path / "calls.log"),
+        # Where the shared target's root is made, in place of /tmp.
+        "AC_TARGET_PARENT": str(tmp_path / "tmp"),
     }
+    (tmp_path / "tmp").mkdir()
     origin = tmp_path / "origin.git"
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=env, check=True)
@@ -1293,8 +1296,11 @@ def test_in_a_temporary_worktree_the_default_shared_target_is_cleaned(train: Tra
         capture_output=True,
         text=True,
         check=True,
+        env={**os.environ, "AC_TARGET_PARENT": train.env["AC_TARGET_PARENT"]},
     ).stdout.strip()
-    assert re.fullmatch(r"/tmp/ac-target/train-\d+", want), want  # noqa: S108
+    assert re.fullmatch(
+        rf"{re.escape(train.env['AC_TARGET_PARENT'])}/ac-target-\d+/train-\d+", want
+    )
     assert clean.endswith(f"target={want}"), clean
 
 

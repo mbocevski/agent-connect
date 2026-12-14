@@ -44,12 +44,19 @@ usage() {
     exit 2
 }
 
-# Remove a worktree's build directory under /tmp/ac-target, at idle priority.
-# Only a directory the hook derives (a name and a checksum under that prefix)
-# is removed; anything else is left alone.
+# Remove a worktree's build directory under the per-user root, at idle
+# priority. Only a directory the hook derives is removed: one component under
+# a root that scripts/target-dir.sh finds safe (a real directory of yours that
+# others can't write to), named a name and a checksum, itself a real directory
+# of yours and not a link. Anything else is left alone.
 remove_cache() {
-    local dir="$1"
-    [[ "$dir" =~ ^/tmp/ac-target/[^/]+-[0-9]+$ && -d "$dir" && ! -L "$dir" ]] || return 0
+    local dir="$1" root
+    [[ -n "$dir" ]] || return 0
+    root="$("$scripts/target-dir.sh" --no-create --root)" || {
+        echo "clean-merged: left its build directory $dir: the root is not safe to delete under" >&2
+        return 0
+    }
+    [[ "$dir" == "$root"/* && "${dir#"$root"/}" =~ ^[^/]+-[0-9]+$ && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 0
     if command -v ionice >/dev/null 2>&1; then
         nice -n 19 ionice -c3 rm -rf -- "$dir"
     else
@@ -272,7 +279,7 @@ while IFS= read -r branch; do
     if [[ -n "$path" ]]; then
         # Where the pre-push hook builds for this worktree when no target
         # directory is named (tens of gigabytes), found before the worktree goes.
-        cache="$("$scripts/target-dir.sh" "$path" 2>/dev/null || true)"
+        cache="$("$scripts/target-dir.sh" --no-create "$path" || true)"
         # Without --force: git refuses a worktree with changes, a second lock on
         # what was checked above.
         if ! git worktree remove "$path" 2>/dev/null; then

@@ -82,6 +82,7 @@ class Pushed:
             "GIT_CONFIG_NOSYSTEM": "1",
             "JUST_LOG": str(self.tmp / "just.log"),
             "AC_SUITE_LOCK": str(self.tmp / "suite.lock"),
+            "AC_TARGET_PARENT": str(self.tmp),
             "PRE_COMMIT_FROM_REF": shared or "<unset>",
             "PRE_COMMIT_TO_REF": self.head() if new is None else new,
             "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/feat",
@@ -146,18 +147,33 @@ def pushed(tmp_path: Path) -> Pushed:
 # -- where the tests build ---------------------------------------------------------------
 
 
-def test_the_tests_build_in_a_directory_of_their_own_when_none_is_named(pushed: Pushed) -> None:
-    result = pushed.hook(CARGO_TARGET_DIR="<unset>")
-    assert pushed.tested(), result.stdout
-    want = subprocess.run(
-        [str(REPO / "scripts" / "target-dir.sh"), str(REPO)],
+def target_dir(parent: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(REPO / "scripts" / "target-dir.sh"), *args],
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout.strip()
-    assert re.fullmatch(rf"/tmp/ac-target/{re.escape(REPO.name)}-\d+", want), want  # noqa: S108
+        check=False,
+        env={**os.environ, "AC_TARGET_PARENT": str(parent)},
+    )
+
+
+def test_the_tests_build_in_a_directory_of_their_own_when_none_is_named(pushed: Pushed) -> None:
+    result = pushed.hook(CARGO_TARGET_DIR="<unset>", AC_TARGET_PARENT=str(pushed.tmp))
+    assert pushed.tested(), result.stdout
+    want = target_dir(pushed.tmp, str(REPO)).stdout.strip()
+    assert want.startswith(f"{pushed.tmp}/ac-target-{os.getuid()}/{REPO.name}-"), want
     assert (pushed.tmp / "just.log.target").read_text(encoding="utf-8").strip() == want
     assert f"building in {want}" in result.stdout
+
+
+def test_a_build_root_that_is_not_safe_stops_the_push_before_any_build(pushed: Pushed) -> None:
+    (pushed.tmp / f"ac-target-{os.getuid()}").symlink_to(pushed.tmp)
+    result = pushed.hook(CARGO_TARGET_DIR="<unset>", AC_TARGET_PARENT=str(pushed.tmp))
+    assert result.returncode == 1
+    assert "target-dir: refusing" in result.stderr + result.stdout
+    assert "no safe build directory" in result.stdout
+    assert not pushed.tested()
+    assert not (pushed.tmp / "just.log").exists(), "the tests did not start"
 
 
 def test_a_named_target_directory_is_left_alone(pushed: Pushed) -> None:
@@ -596,7 +612,24 @@ def test_without_flock_the_tests_run_all_the_same_and_the_hook_says_so(pushed: P
     """As on macOS, here with a PATH that has everything the hook uses but flock."""
     tools = pushed.tmp / "tools"
     tools.mkdir()
-    for tool in ("bash", "sh", "git", "mktemp", "grep", "cat", "rm", "cut", "wc", "tr", "dirname"):
+    for tool in (
+        "bash",
+        "sh",
+        "git",
+        "mktemp",
+        "grep",
+        "cat",
+        "rm",
+        "cut",
+        "wc",
+        "tr",
+        "dirname",
+        "basename",
+        "id",
+        "stat",
+        "cksum",
+        "mkdir",
+    ):
         found = shutil.which(tool)
         assert found is not None, tool
         (tools / tool).symlink_to(found)
@@ -712,6 +745,7 @@ class RealPushes:
             "GIT_CONFIG_NOSYSTEM": "1",
             "JUST_LOG": str(self.log),
             "AC_SUITE_LOCK": str(tmp_path / "suite.lock"),
+            "AC_TARGET_PARENT": str(tmp_path),
             "PREK_HOME": str(tmp_path / "prek-home"),
         }
         origin = tmp_path / "origin.git"
@@ -729,7 +763,11 @@ class RealPushes:
         ):
             self.git("config", key, value)
         (self.work / "scripts" / "hooks").mkdir(parents=True)
-        for rel in ("scripts/hooks/fast-tests.sh", "scripts/suite-lock.sh"):
+        for rel in (
+            "scripts/hooks/fast-tests.sh",
+            "scripts/suite-lock.sh",
+            "scripts/target-dir.sh",
+        ):
             shutil.copy2(REPO / rel, self.work / rel)
         (self.work / ".pre-commit-config.yaml").write_text(RUNNER_CONFIG, encoding="utf-8")
         self.commit("base.txt", "chore: base")

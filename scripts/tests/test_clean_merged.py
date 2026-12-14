@@ -165,8 +165,11 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
         # /proc (macOS), where it removes no worktree at all. The tests about a
         # process in a worktree point it at the real /proc.
         "AC_CLEAN_PROC": str(tmp_path / "no-processes"),
+        # Where the build directories' root is made, in place of /tmp.
+        "AC_TARGET_PARENT": str(tmp_path / "tmp"),
     }
     (tmp_path / "no-processes").mkdir()
+    (tmp_path / "tmp").mkdir()
     origin = tmp_path / "origin.git"
     main = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=env, check=True)
@@ -241,12 +244,14 @@ def test_yes_and_mine_remove_the_branch_and_its_worktree(repo: Repo) -> None:
     assert str(where) not in repo.git("worktree", "list")
 
 
-def _build_dir_of(worktree: Path) -> Path:
+def _build_dir_of(repo: Repo, worktree: Path) -> Path:
+    """The hook's build directory for the worktree; its root is made, private."""
     out = subprocess.run(
         [str(SCRIPT.parent / "target-dir.sh"), str(worktree)],
         capture_output=True,
         text=True,
         check=True,
+        env=repo.env,
     ).stdout.strip()
     return Path(out)
 
@@ -255,35 +260,72 @@ def test_removing_a_worktree_removes_the_build_directory_the_hook_gave_it(repo: 
     """The pre-push hook builds in a directory derived from the worktree's path,
     tens of gigabytes; it goes with the worktree, and no other does."""
     where = merged(repo, "feat-1")
-    cache = _build_dir_of(where)
+    cache = _build_dir_of(repo, where)
     other = cache.parent / f"{cache.name}0-not-derived"
-    try:
-        (cache / "debug").mkdir(parents=True)
-        (cache / "debug" / "big").write_text("x", encoding="utf-8")
-        other.mkdir()
-        repo.run("--mine", "feat-*")
-        assert cache.is_dir(), "a dry run removes nothing"
-        result = repo.run("--yes", "--mine", "feat-*")
-        assert result.returncode == 0, result.stderr
-        assert f"removed its build directory {cache}" in result.stdout
-        assert not cache.exists()
-        assert other.is_dir(), "only the derived directory goes"
-    finally:
-        shutil.rmtree(cache, ignore_errors=True)
-        shutil.rmtree(other, ignore_errors=True)
+    (cache / "debug").mkdir(parents=True)
+    (cache / "debug" / "big").write_text("x", encoding="utf-8")
+    other.mkdir()
+    repo.run("--mine", "feat-*")
+    assert cache.is_dir(), "a dry run removes nothing"
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert result.returncode == 0, result.stderr
+    assert f"removed its build directory {cache}" in result.stdout
+    assert not cache.exists()
+    assert other.is_dir(), "only the derived directory goes"
+    assert cache.parent.is_dir(), "the root stays"
 
 
 def test_a_worktree_that_is_kept_keeps_its_build_directory(repo: Repo) -> None:
     where = merged(repo, "feat-1")
     (where / "scratch.txt").write_text("not committed", encoding="utf-8")
-    cache = _build_dir_of(where)
-    try:
-        cache.mkdir(parents=True)
-        repo.run("--yes", "--mine", "feat-*")
-        assert where.is_dir()
-        assert cache.is_dir()
-    finally:
-        shutil.rmtree(cache, ignore_errors=True)
+    cache = _build_dir_of(repo, where)
+    cache.mkdir()
+    repo.run("--yes", "--mine", "feat-*")
+    assert where.is_dir()
+    assert cache.is_dir()
+
+
+def test_a_root_that_is_a_symbolic_link_deletes_nothing_through_it(
+    repo: Repo, tmp_path: Path
+) -> None:
+    """Anyone may make a name in /tmp: a link in place of the root must not
+    send the deletion somewhere else."""
+    where = merged(repo, "feat-1")
+    cache = _build_dir_of(repo, where)
+    root = cache.parent
+    root.rmdir()
+    outside = tmp_path / "outside"
+    precious = outside / cache.name / "precious.txt"
+    precious.parent.mkdir(parents=True)
+    precious.write_text("keep", encoding="utf-8")
+    root.symlink_to(outside)
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert precious.read_text(encoding="utf-8") == "keep"
+    assert "target-dir: refusing" in result.stderr
+    assert "symbolic link" in result.stderr
+
+
+def test_a_root_others_can_write_deletes_nothing_under_it(repo: Repo) -> None:
+    where = merged(repo, "feat-1")
+    cache = _build_dir_of(repo, where)
+    cache.mkdir()
+    cache.parent.chmod(0o777)
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert cache.is_dir()
+    assert "mode is 777" in result.stderr
+
+
+def test_a_build_directory_that_is_a_link_is_not_followed(repo: Repo, tmp_path: Path) -> None:
+    where = merged(repo, "feat-1")
+    cache = _build_dir_of(repo, where)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep", encoding="utf-8")
+    cache.symlink_to(outside)
+    result = repo.run("--yes", "--mine", "feat-*")
+    assert result.returncode == 0, result.stderr
+    assert (outside / "precious.txt").read_text(encoding="utf-8") == "keep"
+    assert cache.is_symlink(), "left as it was"
 
 
 def test_a_merged_branch_without_a_worktree_is_removed_too(repo: Repo) -> None:
@@ -768,14 +810,17 @@ def test_the_script_forces_nothing_and_merges_nothing() -> None:
         assert banned not in code
     assert 'git worktree remove "$path"' in code
     # The one deletion beyond git's own: a worktree's build directory, at idle
-    # priority, and only one whose path is a name and a checksum under
-    # /tmp/ac-target (the pattern that guards it).
+    # priority, and only one that is a name and a checksum directly under the
+    # per-user root target-dir.sh finds safe (the test that guards it).
     removals = [line.strip() for line in code.splitlines() if re.search(r"\brm\b", line)]
     assert removals == [
         'nice -n 19 ionice -c3 rm -rf -- "$dir"',
         'nice -n 19 rm -rf -- "$dir"',
     ]
-    assert r'[[ "$dir" =~ ^/tmp/ac-target/[^/]+-[0-9]+$ && -d "$dir" && ! -L "$dir" ]]' in code
+    assert (
+        r'[[ "$dir" == "$root"/* && "${dir#"$root"/}" =~ ^[^/]+-[0-9]+$ && -d "$dir" '
+        r'&& ! -L "$dir" && -O "$dir" ]]'
+    ) in code
 
 
 def test_the_recipe_and_its_docs_exist() -> None:
