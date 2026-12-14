@@ -47,6 +47,15 @@ impl EventsState {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// A one-off event's id randomness, for the hosts that raise events.
+    #[allow(
+        dead_code,
+        reason = "the knock hooks use it, which the node's commit worker calls"
+    )]
+    pub(super) fn event_rng(&self) -> &Rng {
+        &self.events.rng
+    }
+
     /// Raise `kind` for `group_id` (`Engine.emit`, outside a batch): its id
     /// from `cause`, else from the scope entered, else from its data.
     ///

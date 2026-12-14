@@ -748,11 +748,25 @@ pub fn ends_at(
     tx: &dyn Tx,
     c: &AutoConnection,
 ) -> Result<Option<i64>, StorageError> {
+    ends_at_with(tx, c, h.tier_lifetime(tx, &c.group_id)?)
+}
+
+/// [`ends_at`] with the restricted tier's connection lifetime already read
+/// (`tier_lifetime`, `None` for a group that isn't a tier's).
+///
+/// # Errors
+///
+/// The store's.
+pub fn ends_at_with(
+    tx: &dyn Tx,
+    c: &AutoConnection,
+    tier_lifetime: Option<i64>,
+) -> Result<Option<i64>, StorageError> {
     let mut ends: Vec<i64> = c.expires_at.into_iter().collect();
     if let Some(l) = rule_lifetime(tx, &c.rule)? {
         ends.push(c.approved_at.saturating_add(l));
     }
-    if let Some(t) = h.tier_lifetime(tx, &c.group_id)? {
+    if let Some(t) = tier_lifetime {
         ends.push(c.approved_at.saturating_add(t));
     }
     Ok(ends.into_iter().min())
