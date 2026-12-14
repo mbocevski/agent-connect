@@ -217,3 +217,70 @@ async fn the_node_answers_each_caller_from_its_store() {
         .unwrap_err();
     assert_eq!((huge.status, huge.code.as_str()), (500, "internal"));
 }
+
+/// Each caller reads its own view and nothing of another's: the agent
+/// never the human's events (`message_held`) nor the restricted tier's,
+/// the tier's agent only its tier's groups' events; and each answer's
+/// `oldest_available` follows that caller's own purge mark.
+#[tokio::test(flavor = "current_thread")]
+async fn each_caller_reads_its_own_view_and_purge_mark() {
+    let (_dir, node, group) = node();
+    let set = |sql: &str, params: &[crate::platform::SqlValue]| {
+        node.tx(|tx| tx.execute(sql, params).map(drop)).unwrap();
+    };
+    let text = |s: &str| crate::platform::SqlValue::Text(s.to_owned());
+    let emit = |kind: &str| {
+        node.emit_event(Some(&group), kind, None, &Json::Object(Vec::new()))
+            .unwrap();
+    };
+    // While the group is a tier's: the tier's agent's, never the main agent's.
+    set(
+        "UPDATE groups SET tier = 1 WHERE group_id = ?",
+        &[text(&group)],
+    );
+    emit("member_left");
+    set(
+        "UPDATE groups SET tier = 0 WHERE group_id = ?",
+        &[text(&group)],
+    );
+    // The main agent's, and one of the safety policy's, the human's alone.
+    emit("member_joined");
+    emit("message_held");
+    emit("member_joined");
+    for (key, mark) in [
+        ("events/purged", "40"),
+        ("events/purged_agent", "20"),
+        ("events/purged_restricted", "10"),
+    ] {
+        set(
+            "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+            &[text(key), text(mark)],
+        );
+    }
+    let digest = HumanDigest::for_tests("human token");
+    let human = Caller::Human(digest.admit("human token").unwrap());
+    let read = |caller: &Caller<'_>| {
+        let got = Value::from(&node.events(caller, None, Some(&group)).unwrap());
+        let kinds: Vec<String> = got["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_owned())
+            .collect();
+        (kinds, got["oldest_available"].as_i64().unwrap())
+    };
+    let (humans, oldest) = read(&human);
+    assert!(humans.iter().any(|k| k == "message_held"), "{humans:?}");
+    assert!(humans.iter().any(|k| k == "member_left"), "{humans:?}");
+    assert_eq!(oldest, 41, "the human's mark");
+    let (agents, oldest) = read(&Caller::Agent);
+    assert_eq!(
+        agents,
+        ["member_joined", "member_joined"],
+        "the agent's alone"
+    );
+    assert_eq!(oldest, 21, "the agent's mark");
+    let (tiers, oldest) = read(&Caller::Restricted);
+    assert_eq!(tiers, ["member_left"], "the tier's alone");
+    assert_eq!(oldest, 11, "the tier's mark");
+}
