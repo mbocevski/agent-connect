@@ -633,6 +633,112 @@ mod tests {
         );
     }
 
+    /// The other paths of a failure: one with no group (a join request) is
+    /// recorded against no group; a Welcome that fails ends the wait for
+    /// it; a merged commit of a group already out of sync ends the earlier
+    /// epoch's SAS runs and is recorded; an inner message with a problem
+    /// isn't judged by the loop guard.
+    #[test]
+    fn a_failure_without_a_group_a_welcome_and_a_known_unsynced_commit_are_recorded() {
+        let (_dir, node, group) = node();
+        let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "mbox-peer",
+            "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&join, &failure(), None, None, false)
+                .unwrap(),
+            "failed"
+        );
+        assert_eq!(
+            query(&node, "SELECT group_id FROM inbox WHERE msg_id = 'm-j'"),
+            [vec![SqlValue::Null]]
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| store::kv::set(tx, WELCOME_WAITING, "1700000000"))
+            .unwrap();
+        let welcome = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-w",
+            "sender": "mbox-peer", "ct": "Y3Q"});
+        node.fail_message(&welcome, &failure(), None, None, true)
+            .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = '{WELCOME_WAITING}'")
+            ),
+            [vec![text("")]],
+            "it waits no more"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE groups SET out_of_sync = 1", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let merged = json!({"type": "commit", "committer": {"identity": "ac:v0:peer"}});
+        assert_eq!(
+            node.fail_message(&commit, &failure(), Some(&merged), None, true)
+                .unwrap(),
+            "failed",
+            "already out of sync: recorded, its SAS runs ended"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE groups SET out_of_sync = 0", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "hop": "not a number", "body": {}});
+        let (odd, event) = application(&group, "mbox-peer", "m-o", &inner);
+        assert_eq!(
+            node.fail_message(&odd, &failure(), Some(&event), None, true)
+                .unwrap(),
+            "failed",
+            "an inner message with a problem isn't judged by the loop guard"
+        );
+    }
+
+    /// A failure whose transaction rolls back after it was counted (here:
+    /// its report can't be written) gives the count back: its retry counts
+    /// it once.
+    #[test]
+    fn a_failure_that_rolls_back_gives_its_violation_back() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("ALTER TABLE events RENAME TO events_away", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "body": {}});
+        let (env, event) = application(&group, "mbox-peer", "m-r", &inner);
+        assert!(
+            node.fail_message(&env, &failure(), Some(&event), None, true)
+                .is_err()
+        );
+        let now = node.now_secs();
+        assert_eq!(
+            node.violations()
+                .lock()
+                .unwrap()
+                .violations(&group, "ac:v0:peer", now, 600),
+            0,
+            "given back"
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
+            SqlValue::Integer(0)
+        );
+    }
+
     /// What the node doesn't run yet keeps the message waiting, nothing
     /// written: a commit the core merged (its group marked out of sync), a
     /// Welcome the core joined (its group recorded), and a message whose
