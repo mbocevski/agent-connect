@@ -649,9 +649,10 @@ async fn a_delivery_waiting_rolls_the_revoke_back() {
 }
 
 /// Abandoning the group's last ending connection releases a card a hold
-/// kept back: sending it is the send path's.
+/// kept back (`card_after_hold`), in the abandon's own transaction: the
+/// hold's mark is cleared with it.
 #[tokio::test]
-async fn a_held_card_rolls_the_abandon_back() {
+async fn a_held_card_goes_with_the_abandon() {
     let (_dir, node, token, group) = opened_with_rules();
     let mut setup = vec![rule_row("pinned", "pinned", &pins())];
     setup.extend(connection(&group, Some("revoked")));
@@ -664,9 +665,22 @@ async fn a_held_card_rolls_the_abandon_back() {
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
     };
-    rolls_back(&node, "agent card: porter2", || {
-        node.trust_revoke(&human, &group, None, false, true)
-    });
+    let abandoned = node
+        .trust_revoke(&human, &group, None, false, true)
+        .map(|j| serde_json::Value::from(&j));
+    assert_eq!(abandoned.unwrap()["status"], "abandoned");
+    let held = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT 1 FROM kv WHERE key = ?",
+                &[txt(&format!("card_held/{group}"))],
+            )
+        })
+        .unwrap();
+    assert!(held.is_empty(), "the hold is over");
     node.stop().await;
 }
 

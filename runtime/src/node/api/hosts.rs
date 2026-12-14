@@ -26,7 +26,7 @@ use crate::rules::revoke::{QueuedRemoval, RevokeHost};
 use crate::store::introductions::{self as intro_store, Void};
 use crate::store::policy::{self, AuditRow};
 use crate::store::trust::AutoConnection;
-use crate::store::{invites, knocks, kv, members, outbox};
+use crate::store::{invites, knocks, members, outbox};
 use crate::trust::Introduced;
 
 /// The knock service's (`Knocks.add_failed`): ending a knock's approval
@@ -35,8 +35,6 @@ pub(super) const KNOCKS: &str = "knocks: porter";
 /// The delivery path's (`Engine._drop_if_ending` and the adapters' kept
 /// deliveries).
 pub(super) const DELIVERIES: &str = "deliveries: porter2";
-/// The send path's (`Engine._queue_card`).
-pub(in crate::node) const CARD: &str = "agent card: porter2";
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
@@ -59,6 +57,25 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
     /// The port a seam hit, if one did: the first one.
     pub(in crate::node) fn seam(&self) -> Option<&'static str> {
         self.seam.get()
+    }
+
+    /// What a transaction it lent out ([`InTx::over`]) did, settled into
+    /// the route's: its outbox wake carried over, so its rows go out once
+    /// the route commits. Anything else it raised (an event, a delivery
+    /// wake, a group to forget, a SAS mark) only a node transaction tells
+    /// after its own commit, which the lent one never sees: it fails rather
+    /// than lose that.
+    fn settle(&self, inner: &InTx<'_, T, M>) -> Result<(), StorageError> {
+        if inner.outbox_woken() {
+            self.t.wake_outbox();
+        }
+        if inner.raised_nothing() {
+            Ok(())
+        } else {
+            Err(StorageError::Corrupt(
+                "a lent transaction raised what only a node transaction tells".into(),
+            ))
+        }
     }
 
     pub(super) fn hit(&self, port: &'static str) -> StorageError {
@@ -182,17 +199,21 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
         Err(self.hit(DELIVERIES))
     }
 
-    /// A seam ([`CARD`]) when the group has a card held back
-    /// (`card_held/{group}`) and no connection in it is ending: the Python
-    /// sends it then.
+    /// A card held back while a connection in the group ended
+    /// (`card_held/{group}`) goes to the whole group once none is ending
+    /// (`card_after_hold`), queued in this transaction. Queueing it raises
+    /// nothing a node transaction tells after its commit; if it did, it
+    /// fails rather than lose that.
     fn card_after_hold(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-        if !crate::store::trust::ending(tx, group_id)?.is_empty() {
-            return Ok(());
-        }
-        if kv::get(tx, &format!("card_held/{group_id}"))?.is_none() {
-            return Ok(());
-        }
-        Err(self.hit(CARD))
+        let t = self.t.over(tx);
+        t.card_after_hold(group_id).map_err(|f| {
+            if f.kind == crate::inbound::Kind::Fails {
+                StorageError::Corrupt(f.reason)
+            } else {
+                StorageError::Backend(f.reason)
+            }
+        })?;
+        self.settle(&t)
     }
 
     fn audit(&self, tx: &mut dyn Tx, entry: &Audit) -> Result<(), StorageError> {
@@ -882,13 +903,37 @@ mod tests {
             assert!(host.add_failed(&mut **tx, "r", "why").is_err());
             assert_eq!(host.seam(), Some(KNOCKS));
             // A later seam doesn't replace the first.
-            let _ = host.hit(CARD);
+            let _ = host.hit(DELIVERIES);
             assert_eq!(host.seam(), Some(KNOCKS));
         });
     }
 
     /// An event the route's transaction can't record is the store's
     /// failure, for the connections' host and the revokes' alike.
+    /// A transaction lent out and run as an `InTx` of its own settles into
+    /// the route's: its outbox wake is carried over; anything else it raised
+    /// (a delivery wake, here) fails the route rather than be lost.
+    #[tokio::test]
+    async fn a_lent_transaction_settles_its_wake_and_refuses_the_rest() {
+        let (_dir, node, _group) = node();
+        let wakes = node.outbox_wakes();
+        node.transact(None, |t| {
+            let host = ApiHost::new(t);
+            let mut tx = t.lend();
+            let inner = t.over(&mut **tx);
+            inner.wake_outbox();
+            assert_eq!(host.settle(&inner), Ok(()));
+            inner.wake_delivery();
+            assert!(matches!(host.settle(&inner), Err(StorageError::Corrupt(_))));
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            node.outbox_wakes() > wakes,
+            "the inner wake reached the route's commit"
+        );
+    }
+
     #[tokio::test]
     async fn an_event_that_cant_be_recorded_is_the_stores_failure() {
         let (_dir, node, _group) = node();
@@ -956,7 +1001,7 @@ mod tests {
         let before = node.tx(|tx| Ok(count(&*tx, "SELECT 1 FROM kv"))).unwrap();
         let e = node
             .route(|t| {
-                let wrote = kv::set(&mut **t.lend(), "swallowed", "1");
+                let wrote = crate::store::kv::set(&mut **t.lend(), "swallowed", "1");
                 (wrote.map_err(super::super::Stop::Storage), Some(KNOCKS))
             })
             .unwrap_err();

@@ -42,8 +42,6 @@ const FLOOR: &str = "floor";
 const HOLDS: &str = "holds";
 /// A succession after a commit (`Succession.after_commit`).
 const SUCCESSION: &str = "succession";
-/// A newcomer's agent card, a queued control message (`_send_card`).
-const CARD: &str = "agent card";
 /// Closing an invite: its secret, its join requests and its revocation at
 /// the relay.
 const INVITES: &str = "invites";
@@ -499,8 +497,17 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         self.connections(|h, tx| connections::instances_gone(h, tx, group_id, &leaves))
     }
 
-    fn send_card<'r>(&'r self, _: &'r str, _: Vec<String>) -> Followup<'r> {
-        ready(Err(self.hit(CARD)))
+    /// A newcomer gets this instance's Agent Card (`_send_card`), queued
+    /// in the commit's own transaction, so it commits with the commit. A
+    /// failure that would fail alone still does.
+    fn send_card<'r>(&'r self, group_id: &'r str, to: Vec<String>) -> Followup<'r> {
+        ready(self.t.send_card(group_id, &to).map_err(|f| {
+            if f.kind == crate::inbound::Kind::Fails {
+                GroupError::Corrupt(f.reason)
+            } else {
+                GroupError::Failed(f.reason)
+            }
+        }))
     }
 
     fn succession_after_commit<'r>(&'r self, _: &'r str, _: &'r Json) -> Followup<'r> {
@@ -738,11 +745,12 @@ mod tests {
         });
     }
 
-    /// A seam the rule service's host hits on the way (the agent card a
-    /// connection's hold kept back) is this host's: the message waits for
-    /// that port.
+    /// The agent card a connection's hold kept back goes once no
+    /// connection in the group is ending (`card_after_hold`), in this
+    /// transaction: the hold's mark is cleared, and with no adapter that
+    /// has a card, nothing is queued.
     #[tokio::test]
-    async fn a_seam_on_the_connections_way_is_the_groups_hosts() {
+    async fn a_held_card_goes_once_the_connection_ended() {
         let (_dir, node, group) = node();
         connected(&node, &group);
         write(
@@ -752,13 +760,25 @@ mod tests {
                 vec![SqlValue::Text(format!("card_held/{group}"))],
             )],
         );
-        let _ = node.transact(None, |t| {
+        let queued = || {
+            node.tx(|tx| tx.query("SELECT 1 FROM outbox WHERE group_id IS NOT NULL", &[]))
+                .unwrap()
+                .len()
+        };
+        let before = queued();
+        node.transact(None, |t| {
             let h = GroupsHost::new(t);
-            assert!(h.connection_ended(&group, PEER, "removed").is_err());
-            assert_eq!(h.seam(), Some(super::super::api::hosts::CARD));
-            assert!(!ended(t), "rolled back with its step");
-            Err::<(), _>(not_ported("test: roll back"))
-        });
+            assert!(h.connection_ended(&group, PEER, "removed").is_ok());
+            assert_eq!(h.seam(), None);
+            assert!(ended(t));
+            Ok(())
+        })
+        .unwrap();
+        let held = node
+            .tx(|tx| crate::store::kv::get(&*tx, &format!("card_held/{group}")))
+            .unwrap();
+        assert_eq!(held, None, "the hold is over");
+        assert_eq!(queued(), before, "no adapter has a card");
     }
 
     /// The host reads the core's state of the group and the store's rows,
@@ -898,7 +918,6 @@ mod tests {
                 run(h.succession_after_commit(&group, &Json::Null))
             });
             check(HOLDS, &|h| run(h.drop_group_holds(&group)));
-            check(CARD, &|h| run(h.send_card(&group, Vec::new())));
             check(INVITES, &|h| h.forget_secret("s").is_err());
             check(INVITES, &|h| h.forget_invite_requests("i").is_err());
             check(INVITES, &|h| {

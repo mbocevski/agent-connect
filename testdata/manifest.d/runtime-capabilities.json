@@ -1,0 +1,5 @@
+{
+  "description": "What this instance tells a group it accepts, and when it sends its own Agent Card (the word filter, the first carded adapter, a card the A2A form refuses never sent, a card held while a connection ends and sent once it is over), as the Python runtime's send_capabilities, _queue_card and card_after_hold do. Written by the capabilities section; replayed by runtime/tests/capabilities_vectors.rs.",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

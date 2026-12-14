@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{ClockRef, Node, lock, notify};
-use crate::delivery::{Adapter, Gate, Handlers, Settings};
+use crate::delivery::{Adapter, Capabilities, Gate, Handlers, Settings};
 use crate::inbound::Failure;
 use crate::platform::{Spawn, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -34,6 +34,11 @@ pub(super) struct Entry<M: Timer> {
     pub(super) handlers: Arc<Handler<M>>,
     /// It is one of the restricted tier's endpoints.
     pub(super) restricted: bool,
+    /// What it accepts and its Agent Card as they stand now: read from the
+    /// adapter at start, then replaced whole when the host says they
+    /// changed ([`Node::set_capabilities`]). Its own lock, never held with
+    /// the store's.
+    pub(super) capabilities: Mutex<Capabilities>,
 }
 
 /// The host's adapters, in the order it registered them.
@@ -112,6 +117,27 @@ impl<M: Timer + 'static> Adapters<M> {
     pub(super) fn get(&self, name: &str) -> Option<&Entry<M>> {
         self.entries.iter().find(|e| e.handlers.name() == name)
     }
+
+    /// The group's adapters, in the order it goes to them
+    /// ([`Adapters::adapter_names`]), each with its capabilities as they
+    /// stand now (`targets(group)`, then `capabilities()`).
+    pub(super) fn capabilities_of(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+    ) -> Result<Vec<(String, Capabilities)>, StorageError> {
+        Ok(self
+            .adapter_names(tx, Some(group_id))?
+            .into_iter()
+            .filter_map(|name| {
+                let entry = self.get(&name)?;
+                // Taken inside the store's transaction, and so always after
+                // it: nothing takes the store while it holds a snapshot.
+                let capabilities = lock(&entry.capabilities).clone();
+                Some((name, capabilities))
+            })
+            .collect())
+    }
 }
 
 /// What an adapter learns about the group (`GroupView`), if it still
@@ -156,7 +182,7 @@ pub enum StartError {
 
 /// The node's adapters, once started.
 pub(super) struct State<T: Transport, M: Timer> {
-    running: std::sync::OnceLock<Running<T, M>>,
+    pub(super) running: std::sync::OnceLock<Running<T, M>>,
 }
 
 impl<T: Transport, M: Timer> Default for State<T, M> {
@@ -170,6 +196,8 @@ impl<T: Transport, M: Timer> Default for State<T, M> {
 /// The registry and its runners while they run: what the node's stop
 /// closes.
 pub(super) struct Running<T: Transport, M: Timer> {
+    /// The registry the runners and the senders read.
+    pub(super) registry: Arc<Adapters<M>>,
     events: Events<notify::Host<T, M>, ClockRef, Arc<M>>,
     gate: Arc<Gate<ClockRef, Arc<M>>>,
     handlers: Vec<Arc<Handler<M>>>,
@@ -207,6 +235,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .into_iter()
             .map(|a| Entry {
                 restricted: a.restricted(),
+                capabilities: Mutex::new(a.capabilities()),
                 handlers: Handlers::new(a, Arc::clone(&gate)),
             })
             .collect();
@@ -217,11 +246,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             warned: Mutex::new(HashSet::new()),
         });
         let events = Events::new(
-            Arc::new(notify::Host::new(Arc::downgrade(self), registry)),
+            Arc::new(notify::Host::new(
+                Arc::downgrade(self),
+                Arc::clone(&registry),
+            )),
             Arc::clone(&gate),
             super::child(&self.backoff_rng),
         );
         let running = Running {
+            registry,
             events,
             gate,
             handlers,
