@@ -15,6 +15,7 @@ pub mod groups;
 pub(super) mod hosts;
 pub mod journal;
 mod safety;
+mod send;
 pub mod status;
 pub mod trust;
 

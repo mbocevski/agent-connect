@@ -629,6 +629,15 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     /// A store failure, or a step whose port hasn't landed (named): the
     /// caller's transaction rolls back.
     pub(super) fn queue_message(&self, m: &Message) -> Result<Queued, Failure> {
+        self.queue_message_seamed(m).0
+    }
+
+    /// [`Self::queue_message`], with the port of the seam a step hit, if
+    /// one did: a route answers it `501 not_ported`, naming the port.
+    pub(super) fn queue_message_seamed(
+        &self,
+        m: &Message,
+    ) -> (Result<Queued, Failure>, Option<&'static str>) {
         let sender = Sender {
             t: self,
             me: self.node.me(),
@@ -637,7 +646,8 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
             failure: RefCell::new(None),
         };
         let queued = send::queue_message(&sender, m);
-        sender.answer(queued)
+        let seam = sender.seam.get();
+        (sender.answer(queued), seam)
     }
 }
 
