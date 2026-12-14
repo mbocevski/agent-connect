@@ -150,7 +150,8 @@ impl ReceiveHost for Host<'_> {
                 identity: self.identity().into(),
                 display_name: "Jo".into(),
                 mailbox_id: sender.into(),
-                instance_id: "0000000000000000".into(),
+                // The case's own instance, where it names one.
+                instance_id: format!("{:016x}", self.c("instance_id").as_u64().unwrap_or(0)),
                 key_package_ref: b64_decode(self.c("kp_ref").as_str().unwrap(), "kp").unwrap(),
                 forget_after: START + 90_000,
             },

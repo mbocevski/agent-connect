@@ -149,7 +149,13 @@
 {"fields":"{\"floor\": false}","ok":"{\"floor\": false, \"floor_pinned\": true}"},
 {"fields":"{\"require_verified\": 12, \"max_members\": true, \"nope\": 1}","error":"bad_request","message":"unknown policy field(s): nope"},
 {"fields":"{\"nope\": 0, \"remove\": \"admins\"}","error":"bad_request","message":"unknown policy field(s): nope"},
-{"fields":"{\"floor_pinned\": 0}","ok":"{\"floor_pinned\": 0}"}
+{"fields":"{\"floor_pinned\": 0}","ok":"{\"floor_pinned\": 0}"},
+{"fields":"{\"max_agent_turns\": 4, \"invite\": \"members\"}","ok":"{\"invite\": \"members\", \"loop_guard\": {\"max_agent_turns\": 4}}"},
+{"fields":"{\"floor\": \"mention\"}","ok":"{\"floor\": \"mention\", \"floor_pinned\": true}"},
+{"fields":"{\"floor\": \"free\", \"floor_pinned\": false}","ok":"{\"floor\": \"free\", \"floor_pinned\": false}"},
+{"fields":"{\"floor_moderator\": null}","ok":"{\"floor_moderator\": null}"},
+{"fields":"{}","error":"bad_request","message":"nothing to change"},
+{"fields":"{\"owner\": \"x\"}","error":"bad_request","message":"unknown policy field(s): owner"}
 ],
 "planned_policy": [
 {"current":"{\"admins\": [\"ac:v0:bob\", \"ac:v0:dave\", 7], \"floor_moderator\": \"ac:v0:carol\", \"remove\": \"admins\", \"floor\": false}","intent":"{\"type\": \"policy\", \"changes\": {\"invite\": null, \"loop_guard\": {\"max_agent_turns\": 5}, \"admins\": [\"ac:v0:carol\", \"ac:v0:bob\", 7], \"succession\": {\"after\": 3600}, \"remove\": null, \"max_members\": \"x\", \"require_verified\": \"x\"}}","present":["ac:v0:dave"],"ok":"{\"admins\": [\"ac:v0:carol\", \"ac:v0:bob\", 7], \"floor_moderator\": \"ac:v0:carol\", \"remove\": null, \"floor\": false, \"invite\": null, \"loop_guard\": {\"max_agent_turns\": 5}, \"succession\": {\"after\": 3600}, \"max_members\": \"x\", \"require_verified\": \"x\"}"},
@@ -853,6 +859,10 @@
 {"policy":"{}","identity":"ac:v0:alice","may_invite":false,"may_remove":false,"role":"member","holders":[]},
 {"policy":"{\"floor_moderator\": \"ac:v0:carol\", \"invite\": null, \"succession\": null, \"owner\": \"ac:v0:alice\", \"max_members\": 12, \"require_verified\": null, \"admins\": [\"ac:v0:alice\", \"ac:v0:carol\", 7]}","identity":"ac:v0:dave","may_invite":false,"may_remove":false,"role":"member","holders":["7","ac:v0:alice","ac:v0:carol"]},
 {"policy":"{\"max_members\": null, \"floor\": \"x\", \"invite\": null, \"admins\": [\"ac:v0:alice\", \"ac:v0:dave\", \"ac:v0:carol\"], \"floor_moderator\": \"ac:v0:dave\", \"remove\": \"members\", \"freshness\": null, \"owner\": \"ac:v0:dave\", \"require_verified\": 0, \"succession\": {\"after\": 3600}}","identity":"ac:v0:dave","may_invite":true,"may_remove":true,"role":"owner","holders":["ac:v0:alice","ac:v0:carol","ac:v0:dave"]},
-{"policy":"{\"owner\": \"ac:v0:dave\", \"floor_pinned\": true, \"max_members\": true, \"loop_guard\": {\"max_agent_turns\": 8}, \"floor_moderator\": null, \"remove\": \"admins\", \"admins\": [\"ac:v0:dave\", \"ac:v0:bob\", 7], \"invite\": \"admins\", \"require_verified\": 1.0, \"succession\": false}","identity":"ac:v0:carol","may_invite":false,"may_remove":false,"role":"member","holders":["7","ac:v0:bob","ac:v0:dave"]}
+{"policy":"{\"owner\": \"ac:v0:dave\", \"floor_pinned\": true, \"max_members\": true, \"loop_guard\": {\"max_agent_turns\": 8}, \"floor_moderator\": null, \"remove\": \"admins\", \"admins\": [\"ac:v0:dave\", \"ac:v0:bob\", 7], \"invite\": \"admins\", \"require_verified\": 1.0, \"succession\": false}","identity":"ac:v0:carol","may_invite":false,"may_remove":false,"role":"member","holders":["7","ac:v0:bob","ac:v0:dave"]},
+{"policy":"{\"owner\": \"o\", \"admins\": [\"x\"]}","identity":"o","may_invite":true,"may_remove":true,"role":"owner","holders":["x"]},
+{"policy":"{\"owner\": \"o\", \"admins\": [\"x\"]}","identity":"x","may_invite":false,"may_remove":false,"role":"admin","holders":["x"]},
+{"policy":"{\"owner\": \"o\", \"admins\": [\"x\"]}","identity":"y","may_invite":false,"may_remove":false,"role":"member","holders":["x"]},
+{"policy":"{\"owner\": \"o\", \"admins\": \"x\"}","identity":"x","may_invite":false,"may_remove":false,"role":"member","holders":[]}
 ]
 }

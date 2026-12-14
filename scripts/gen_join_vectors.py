@@ -384,7 +384,7 @@ def _record_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - one 
             identity=case["identity"],
             display_name="Jo",
             mailbox_id=sender,
-            instance_id=0,
+            instance_id=case.get("instance_id", 0),
             key_package_ref=base64.urlsafe_b64decode(case["kp_ref"] + "=="),
             forget_after=START + 90_000,
         )
@@ -571,6 +571,41 @@ def record_vectors() -> dict[str, Any]:
     cases = []
     for _ in range(200):
         case = _record_case(rng)
+        cases.append({"case": case, **_record_run(case)})
+    # The owner's identity on an unpinned replica invite, from two instances:
+    # the second while the first waits. Each is a pending approval showing
+    # its own instance, so a KeyPackage of another instance is told apart
+    # from the replica.
+    for n, (instance_id, pending) in enumerate(((0xA1, 0), (0xB2, 1))):
+        case = _record_case(rng) | {
+            "invite": {
+                "invite_id": "inv1",
+                "group_id": GROUP,
+                "expires_at": START + 86_400,
+                "max_uses": 5,
+                "status": "open",
+                "replica": True,
+                "instance": None,
+                "pinned_only": False,
+                "no_fallback": False,
+                "or_introduced": False,
+            },
+            "identity": ME,
+            "instance_id": instance_id,
+            "msg_id": _b64(bytes([n + 1]) * 16),
+            "kp_ref": _b64(bytes([n + 3]) * 16),
+            "ledger_count": 0,
+            "ledger_seen": False,
+            "remember": None,
+            "room": None,
+            "group": {"owner": ME, "remove": "owner"},
+            "earlier": None,
+            "ruled": None,
+            "approval_taken": False,
+            "identity_pending": pending,
+            "invite_pending": pending,
+            "auto_approve": False,
+        }
         cases.append({"case": case, **_record_run(case)})
     return {"cases": cases}
 

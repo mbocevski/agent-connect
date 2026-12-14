@@ -955,6 +955,36 @@ def policy_vectors() -> dict[str, Any]:
                 "holders": sorted(groups._role_holders(policy)),
             }
         )
+    # The requests and readings the Python tests name, scripted after the
+    # random ones: a floor that pins itself unless the request says not to,
+    # and admins that aren't a list.
+    for fields in (
+        {"max_agent_turns": 4, "invite": "members"},
+        {"floor": "mention"},
+        {"floor": "free", "floor_pinned": False},
+        {"floor_moderator": None},
+        {},
+        {"owner": "x"},
+    ):
+        changes.append(
+            {"fields": json.dumps(fields), **_answer(lambda f=fields: groups.policy_changes(f))}
+        )
+    for policy, who in (
+        ({"owner": "o", "admins": ["x"]}, "o"),
+        ({"owner": "o", "admins": ["x"]}, "x"),
+        ({"owner": "o", "admins": ["x"]}, "y"),
+        ({"owner": "o", "admins": "x"}, "x"),
+    ):
+        roles.append(
+            {
+                "policy": json.dumps(policy),
+                "identity": who,
+                "may_invite": groups.may_invite(policy, who),
+                "may_remove": groups.may_remove(policy, who),
+                "role": groups.role_of(policy, who),
+                "holders": sorted(groups._role_holders(policy)),
+            }
+        )
     return {"policy_changes": changes, "planned_policy": planned, "roles": roles}
 
 
