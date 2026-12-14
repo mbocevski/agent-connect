@@ -126,17 +126,25 @@ impl Expiring for Engine<'_> {
         *self.parked.borrow_mut() = false;
     }
 
-    fn retention(&self, _now: i64) -> BoxFuture<'_, Result<(), Failure>> {
-        let result = [
-            "forget_old",
-            "replay_purge",
-            "expire_held",
-            "safety_purge",
-            "trim_tables",
-        ]
-        .into_iter()
-        .try_for_each(|step| self.call(step.into()));
+    fn forget_old(&self, _now: i64) -> Result<(), Failure> {
+        self.call("forget_old".into())
+    }
+
+    fn purge_join_ledger(&self, _now: i64) -> Result<(), Failure> {
+        self.call("replay_purge".into())
+    }
+
+    fn expire_held(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        let result = self.call("expire_held".into());
         Box::pin(async move { result })
+    }
+
+    fn purge_safety(&self) -> Result<(), Failure> {
+        self.call("safety_purge".into())
+    }
+
+    fn trim_tables(&self, _now: i64) -> Result<(), Failure> {
+        self.call("trim_tables".into())
     }
 }
 
@@ -196,4 +204,53 @@ fn the_pass_does_what_the_python_does() {
         failures += usize::from(result.is_err());
     }
     assert!(failures > 10, "{failures}");
+}
+
+/// A step that fails on every pass (here the kept secrets' list, which no
+/// pass can read) holds up none of the steps after it: every pass still
+/// expires the invites and joins, drops the parked frames and runs every
+/// retention step, then answers that failure.
+#[test]
+fn a_step_failing_for_good_holds_up_none_after_it() {
+    let now = 1_800_000_000;
+    let case = json!({
+        "connected": true,
+        "invites": [{"invite_id": "i0", "expires_at": now - 1}],
+        "pending": [{"invite_id": "j0", "meta": {"expires_at": now - 100}}],
+        "keystore": {},
+        "may_join": false,
+    });
+    let engine = Engine {
+        case: &case,
+        calls: RefCell::default(),
+        kv: RefCell::new(BTreeMap::from([(KEPT_SECRETS.to_owned(), "x".to_owned())])),
+        parked: RefCell::new(true),
+    };
+    for _ in 0..2 {
+        engine.calls.borrow_mut().clear();
+        *engine.parked.borrow_mut() = true;
+        let failure = block_on(expire::expire(&engine, now)).unwrap_err();
+        assert_eq!(failure.kind, Kind::Fails);
+        assert_eq!(
+            *engine.calls.borrow(),
+            [
+                "note_online",
+                "invites:open",
+                "set_invite_status:i0:expired",
+                "delete:invite/i0",
+                "forget_invite_requests:[\"i0\"]",
+                "pending_joins",
+                "finish_join:j0:expired",
+                "delete:join/j0",
+                "emit:join_failed:j0:expired",
+                "may_join",
+                "forget_old",
+                "replay_purge",
+                "expire_held",
+                "safety_purge",
+                "trim_tables",
+            ]
+        );
+        assert!(!*engine.parked.borrow());
+    }
 }

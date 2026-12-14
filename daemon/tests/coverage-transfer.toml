@@ -1610,6 +1610,30 @@ covered_by = [
 candidates = ["runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing"]
 note = "An approval whose item another call rejected first is refused already_decided, naming rejected."
 
+["test_housekeeping.py::test_a_failing_pass_on_reconnect_still_checks_the_joins"]
+area = "housekeeping"
+reaches = "reads private runtime._engine"
+status = "gap"
+covered_by = []
+candidates = [
+    "harness/tests/test_invite_uses.py::test_check_joins_tolerates_relay_trouble",
+    "harness/tests/test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass",
+    "runtime/src/node/inbound.rs::a_frame_that_keeps_failing_reconnects_at_a_backoff_never_in_a_loop",
+]
+note = "a node test must show that a housekeeping pass failing on (re)connect still runs the pending joins' check and the unregistered invites' abandonment; the node doesn't run housekeeping on connect yet"
+
+["test_housekeeping.py::test_a_step_failing_for_good_holds_up_none_after_it"]
+area = "housekeeping"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = ["runtime/tests/expire_vectors.rs::a_step_failing_for_good_holds_up_none_after_it"]
+candidates = [
+    "runtime/tests/expire_vectors.rs::a_step_failing_for_good_holds_up_none_after_it",
+    "harness/tests/test_multi_adapter.py::test_a_failing_adapter_holds_up_and_loses_nothing_for_another",
+    "harness/tests/test_embedded_lifecycle.py::test_a_stuck_handler_holds_up_its_group_only",
+]
+note = "A kept-secrets list no pass can read fails its step on every pass; the invites, joins, parked and retention steps still run, then the failure is answered."
+
 ["test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"

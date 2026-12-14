@@ -6237,6 +6237,9 @@ def expire_vectors() -> dict[str, Any]:
         kv: dict[str, str] = {}
         if rng.random() < 0.5:
             kv[eng.KEPT_SECRETS] = json.dumps(rng.sample(names, rng.randint(0, 3)))
+            if rng.random() < 0.1:
+                # A list no pass can read: the step fails every time.
+                kv[eng.KEPT_SECRETS] = "x"
         waiting = rng.choice(
             [None, "", str(now), str(now - hop + 1), str(now - hop), str(now - hop - 5), "x"]
         )
@@ -6276,9 +6279,10 @@ def expire_vectors() -> dict[str, Any]:
             "noted while connected, kept secrets retried, open invites past their expiry, "
             "pending joins past their invite's expiry and the grace (their expires_at any "
             "JSON value), a Welcome waiting (fresh, stale or not a number), parked frames, the "
-            "keystore deleting, deferring or refusing each secret, and the store failing at "
-            "call fail_at; then the retention steps. calls is every call in order, kv_after "
-            "the key-value entries after, failed whether the pass ended on an error. The Rust "
+            "keystore deleting, deferring or refusing each secret, a kept list that isn't one, "
+            "and the store failing at call fail_at; then the retention steps. Each step runs "
+            "whatever an earlier one met. calls is every call in order, kv_after the key-value "
+            "entries after, failed whether the pass answered an error (its first). The Rust "
             "runtime must do the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
         ),
         "limits": {

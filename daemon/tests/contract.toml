@@ -155,6 +155,8 @@
 "test_held_decided.py::test_a_reject_that_lost_to_a_reject_answers_rejected" = "uses Store from agentconnect.store"
 "test_held_decided.py::test_a_reject_that_lost_to_an_approval_says_it_was_approved" = "uses Store from agentconnect.store"
 "test_held_decided.py::test_an_approval_that_lost_to_a_reject_says_it_was_rejected" = "uses Store from agentconnect.store"
+"test_housekeeping.py::test_a_failing_pass_on_reconnect_still_checks_the_joins" = "reads private runtime._engine"
+"test_housekeeping.py::test_a_step_failing_for_good_holds_up_none_after_it" = "reads private runtime._engine"
 "test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token" = "uses ROUTE_SPECS from agentconnect.runtime.api"
 "test_human_only_routes.py::test_provisioning_a_replica_is_the_clis_alone" = "uses ROUTE_SPECS from agentconnect.runtime.api"
 "test_human_only_routes.py::test_rejoining_a_group_is_the_humans" = "uses ApiError from agentconnect.runtime.api"
