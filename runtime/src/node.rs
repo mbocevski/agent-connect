@@ -71,6 +71,7 @@ mod groups;
 mod holds;
 mod inbound;
 mod introductions;
+mod invites;
 #[cfg_attr(
     not(test),
     expect(
@@ -328,6 +329,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// The host's adapters and the events worker, once started
     /// ([`Node::start_adapters`]).
     adapters: adapters::State<T, M>,
+    /// What the invites' host keeps: the configuration it reads and the
+    /// invites being registered in this run.
+    invites: invites::InviteState,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -534,6 +538,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             cleanup_departed_roles: config.groups_cleanup_departed_roles,
             listings: std::sync::OnceLock::new(),
             adapters: adapters::State::default(),
+            invites: invites::InviteState::of(config),
         })
     }
 

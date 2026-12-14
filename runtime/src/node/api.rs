@@ -13,6 +13,7 @@
 mod group_admin;
 pub mod groups;
 pub(super) mod hosts;
+mod invites;
 pub mod journal;
 mod safety;
 pub mod status;
