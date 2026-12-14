@@ -36,5 +36,24 @@
 {"body":"x","status":400,"code":"bad_request","message":"body is not JSON"},
 {"body":"{\"a\": 1} trailing","status":400,"code":"bad_request","message":"body is not JSON"},
 {"body":"ÿ","status":400,"code":"bad_request","message":"body is not JSON"}
+],
+"routing": [
+{"method":"GET","target":"/v0/status","kind":"same","python":"/v0/status"},
+{"method":"DELETE","target":"/v0/status","kind":"same","python":405},
+{"method":"GET","target":"/v0/nowhere","kind":"same","python":404},
+{"method":"GET","target":"/v0/status?x=1&y","kind":"same","python":"/v0/status"},
+{"method":"GET","target":"/v0/status/","kind":"same","python":404},
+{"method":"GET","target":"/v0/%73tatus","kind":"same","python":404},
+{"method":"GET","target":"/v0/trust/rules/preview","kind":"same","python":"/v0/trust/rules/{name}"},
+{"method":"DELETE","target":"/v0/invites/accept","kind":"same","python":"/v0/invites/{invite_id}"},
+{"method":"GET","target":"/v0/groups/a.b-c_9:z/safety","kind":"same","python":"/v0/groups/{gid}/safety"},
+{"method":"GET","target":"/v0/groups/.../safety","kind":"same","python":"/v0/groups/{gid}/safety"},
+{"method":"GET","target":"/v0/groups/%2E%2E/safety","kind":"same","python":404},
+{"method":"GET","target":"/v0/groups/a/b/safety","kind":"same","python":404},
+{"method":"GET","target":"/v0/groups/../safety","kind":"rust_refuses","python":"/v0/groups/{gid}/safety"},
+{"method":"GET","target":"/v0/groups/./safety","kind":"rust_refuses","python":"/v0/groups/{gid}/safety"},
+{"method":"POST","target":"/v0/groups/../safety","kind":"rust_refuses","python":"/v0/groups/{gid}/safety"},
+{"method":"DELETE","target":"/v0/trust/rules/..","kind":"rust_refuses","python":"/v0/trust/rules/{name}"},
+{"method":"GET","target":"/v0/trust/rules/.","kind":"rust_refuses","python":"/v0/trust/rules/{name}"}
 ]
 }

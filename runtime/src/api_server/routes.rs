@@ -7,7 +7,8 @@
 //! A route's path is matched as the Python matches it: exactly, its
 //! `{name}` segments each one or more of `A-Z a-z 0-9 _ : . -`, against the
 //! target's path before any `?`, undecoded. Only an origin-form target can
-//! match: an absolute-form one, or `*`, matches nothing.
+//! match: an absolute-form one, or `*`, matches nothing. A parameter that is
+//! `.` or `..` matches nothing either, where the Python's regex takes it.
 
 use std::sync::OnceLock;
 
@@ -133,7 +134,9 @@ impl Entry {
                     // parameter runs to the first character outside it.
                     let end = rest.find(|c: char| !param_char(c)).unwrap_or(rest.len());
                     let value = &rest[..end];
-                    if value.is_empty() {
+                    // "." and ".." are in the class, but no id is either:
+                    // refused, so no handler can ever be handed a path step.
+                    if value.is_empty() || value == "." || value == ".." {
                         return None;
                     }
                     params.push((name.clone(), value.to_owned()));

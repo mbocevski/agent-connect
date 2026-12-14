@@ -31,7 +31,7 @@ from agentconnect.config import Config
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
-from agentconnect.runtime.api import MAX_HEADER, ApiServer, Route
+from agentconnect.runtime.api import MAX_HEADER, ROUTE_SPECS, ApiServer, Route
 from agentconnect.runtime.errors import ApiError
 
 FILE = "runtime-api-http.json"
@@ -223,6 +223,50 @@ async def _bodies() -> list[dict[str, Any]]:
     return out
 
 
+# Targets as the Python's ``_route`` matches them (its own regexes, in the
+# table's order, the path before any ``?``): the route's path, or 405 or 404.
+# A ``.`` or ``..`` parameter the Rust table refuses (404) where the Python
+# takes it.
+_TARGETS = [
+    ("GET", "/v0/status", _SAME),
+    ("DELETE", "/v0/status", _SAME),
+    ("GET", "/v0/nowhere", _SAME),
+    ("GET", "/v0/status?x=1&y", _SAME),
+    ("GET", "/v0/status/", _SAME),
+    ("GET", "/v0/%73tatus", _SAME),
+    ("GET", "/v0/trust/rules/preview", _SAME),
+    ("DELETE", "/v0/invites/accept", _SAME),
+    ("GET", "/v0/groups/a.b-c_9:z/safety", _SAME),
+    ("GET", "/v0/groups/.../safety", _SAME),
+    ("GET", "/v0/groups/%2E%2E/safety", _SAME),
+    ("GET", "/v0/groups/a/b/safety", _SAME),
+    ("GET", "/v0/groups/../safety", _RUST_REFUSES),
+    ("GET", "/v0/groups/./safety", _RUST_REFUSES),
+    ("POST", "/v0/groups/../safety", _RUST_REFUSES),
+    ("DELETE", "/v0/trust/rules/..", _RUST_REFUSES),
+    ("GET", "/v0/trust/rules/.", _RUST_REFUSES),
+]
+
+
+def _routing() -> list[dict[str, Any]]:
+    async def nothing(_args: dict[str, str], _data: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    routes = [Route(s.method, s.path, nothing) for s in ROUTE_SPECS]
+    out = []
+    for method, target, kind in _TARGETS:
+        path = target.partition("?")[0]
+        found: str | int = 404
+        for spec, route in zip(ROUTE_SPECS, routes, strict=True):
+            if route.regex.match(path):
+                if route.method == method:
+                    found = spec.path
+                    break
+                found = 405
+        out.append({"method": method, "target": target, "kind": kind, "python": found})
+    return out
+
+
 def vectors(gen: Any) -> dict[str, Any]:
     del gen
     cases = _cases()
@@ -235,4 +279,5 @@ def vectors(gen: Any) -> dict[str, Any]:
         "max_header": MAX_HEADER,
         "cases": cases,
         "bodies": bodies,
+        "routing": _routing(),
     }

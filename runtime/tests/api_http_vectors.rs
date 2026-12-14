@@ -131,3 +131,36 @@ fn a_body_is_read_as_the_python_reads_it() {
         }
     }
 }
+
+/// A target is routed as the Python's `_route` routes it: the same route,
+/// or 405, or 404. A `.` or `..` parameter, which the Python's regex takes,
+/// matches no route here, so it is 404 whatever its method.
+#[test]
+fn a_target_is_routed_as_the_python_routes_it() {
+    use agentconnect_runtime::api_server::routes::{Found, find};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-api-http.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (mut same, mut refused) = (0, 0);
+    for case in v["routing"].as_array().unwrap() {
+        let method = case["method"].as_str().unwrap();
+        let target = case["target"].as_str().unwrap();
+        let got = match find(method, target) {
+            Found::Route(entry, _, _) => Value::from(entry.path.as_str()),
+            Found::WrongMethod => Value::from(405),
+            Found::Nowhere => Value::from(404),
+        };
+        match case["kind"].as_str().unwrap() {
+            "same" => {
+                same += 1;
+                assert_eq!(got, case["python"], "{case}");
+            }
+            "rust_refuses" => {
+                refused += 1;
+                assert!(case["python"].is_string(), "{case}");
+                assert_eq!(got, Value::from(404), "{case}");
+            }
+            other => panic!("a kind: {other}"),
+        }
+    }
+    assert!(same >= 12 && refused >= 5, "{same} {refused}");
+}
