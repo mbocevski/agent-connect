@@ -278,4 +278,40 @@ mod tests {
             }
         }
     }
+
+    /// No path reaches two routes of one method: a route's own path, with
+    /// each parameter filled by any literal segment of the table, matches
+    /// no other route of its method, so the table's order never decides.
+    #[test]
+    fn no_path_reaches_two_routes_of_one_method() {
+        let t = table();
+        let literals: Vec<&str> = t
+            .iter()
+            .flat_map(|e| e.path.split('/'))
+            .filter(|s| !s.is_empty() && !s.contains('{'))
+            .chain(["x1"])
+            .collect();
+        for a in t {
+            let mut paths = vec![String::new()];
+            for seg in a.path.split('/').skip(1) {
+                let fills: Vec<&str> = if seg.contains('{') {
+                    literals.clone()
+                } else {
+                    vec![seg]
+                };
+                paths = paths
+                    .iter()
+                    .flat_map(|p| fills.iter().map(move |f| format!("{p}/{f}")))
+                    .collect();
+            }
+            for path in &paths {
+                let both: Vec<_> = t
+                    .iter()
+                    .filter(|b| b.method == a.method && b.matches(path).is_some())
+                    .map(|b| b.path.as_str())
+                    .collect();
+                assert_eq!(both.len(), 1, "{} {path}: {both:?}", a.method);
+            }
+        }
+    }
 }
