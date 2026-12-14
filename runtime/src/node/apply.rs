@@ -1194,7 +1194,7 @@ mod tests {
                 a.record("done", None, None).unwrap();
                 Some(
                     a.groups(|h| {
-                        let _ = crate::groups::MemberHost::freshness_entered_epoch(h, &group, 1);
+                        let _ = h.hit_for_tests();
                         Some(Ok(()))
                     })
                     .map(|()| "done".to_owned()),
@@ -1202,7 +1202,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(failed.kind, Kind::NotServed);
-        assert!(failed.reason.contains("freshness"), "{}", failed.reason);
+        assert!(failed.reason.contains("tests"), "{}", failed.reason);
     }
 
     /// A groups' follow-up that would suspend inside the transaction fails

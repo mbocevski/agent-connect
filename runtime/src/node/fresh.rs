@@ -137,7 +137,7 @@ pub(super) struct FreshState {
     /// with a pass's rollback, which puts its plan back.
     timer: Arc<freshness::Timer>,
     /// Wakes the timer ([`Node::fresh_worker`]).
-    wake: Arc<Notify>,
+    pub(super) wake: Arc<Notify>,
 }
 
 /// Freshness's host over one of the node's transactions ([`TimerHost`]):
