@@ -10,15 +10,18 @@
 use agentconnect_core::listing::{ListingToken, TokenGrant};
 use agentconnect_runtime::config::DirectoryConfig;
 use agentconnect_runtime::held::ToHold;
+use agentconnect_runtime::journal::Step;
 use agentconnect_runtime::listing::Draft;
 use agentconnect_runtime::listing::plan::Event as PlannedEvent;
+use agentconnect_runtime::make::Made;
 use agentconnect_runtime::notify::Row as NotifyRow;
-use agentconnect_runtime::policy::{HoldRequest, Inbound, Outbound, Settings};
+use agentconnect_runtime::policy::{Decision, HoldRequest, Inbound, Outbound, Settings};
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::send::Message;
 use agentconnect_runtime::store::events::Event as StoredEvent;
 use agentconnect_runtime::store::held::HeldRow;
-use agentconnect_runtime::store::invites::{Approval, NewApproval};
+use agentconnect_runtime::store::inbox::InboxRow;
+use agentconnect_runtime::store::invites::{Approval, NewApproval, PendingJoin};
 use agentconnect_runtime::store::knocks::KnockRequestRow;
 use agentconnect_runtime::store::listings::ListingRow;
 use agentconnect_runtime::store::outbox::OutboxRow;
@@ -315,4 +318,68 @@ fn listing_row() -> ListingRow {
         created_at: 0,
         updated_at: 0,
     }
+}
+
+#[test]
+fn a_stored_delivery_hides_its_json_wherever_it_is_kept_or_made() {
+    let inbox = InboxRow {
+        seq: 1,
+        sender: SHOWN.into(),
+        msg_id: "m".into(),
+        group_id: None,
+        delivery: Some(body()),
+        state: "pending".into(),
+    };
+    redacted(&format!("{inbox:?}"), "delivery");
+    let row = agentconnect_runtime::deliver::Row {
+        seq: 1,
+        msg_id: SHOWN.into(),
+        group_id: None,
+        delivery: Some(body()),
+    };
+    redacted(&format!("{row:?}"), "delivery");
+    let made = Made {
+        delivery: Some(body()),
+        decision: Decision::drop(SHOWN),
+        kind: "a2a.message".into(),
+        hop: None,
+    };
+    redacted(&format!("{made:?}"), "delivery");
+}
+
+#[test]
+fn a_join_request_the_joiner_waits_on_hides_its_meta() {
+    let pending = PendingJoin {
+        invite_id: SHOWN.into(),
+        meta: body(),
+        display_name: "n".into(),
+    };
+    redacted(&format!("{pending:?}"), "meta");
+}
+
+#[test]
+fn a_journal_step_hides_the_envelope_it_carries_in_every_variant() {
+    let env = || inner();
+    let steps = [
+        Step::KnockWelcome {
+            env: env(),
+            knock_id: SHOWN.into(),
+            sender: "s".into(),
+        },
+        Step::Welcome {
+            env: env(),
+            invite_id: SHOWN.into(),
+            sender: "s".into(),
+        },
+        Step::Message {
+            env: env(),
+            from_relay: true,
+            path: SHOWN,
+        },
+    ];
+    for step in steps {
+        redacted(&format!("{step:?}"), "env");
+        redacted(&format!("{step:#?}"), "env");
+    }
+    assert_eq!(format!("{:?}", Step::Drop), "Drop");
 }

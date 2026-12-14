@@ -25,7 +25,7 @@ use crate::pyjson::{self, Json};
 pub const STORED_DEPTH: usize = limits::MAX_DEPTH + 8;
 
 /// A row of `inbox` (`agentconnect.store.InboxRow`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct InboxRow {
     /// Its place in the inbox: rows are handed over in this order.
     pub seq: i64,
@@ -40,6 +40,11 @@ pub struct InboxRow {
     /// `pending`, `done`, `dropped` or another step of processing.
     pub state: String,
 }
+
+crate::redact::redacting_debug!(InboxRow {
+    shown: [seq, sender, msg_id, group_id, state],
+    hidden: [delivery],
+});
 
 const ROW: &str = "SELECT seq, sender, msg_id, group_id, delivery, state FROM inbox";
 

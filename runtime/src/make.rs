@@ -47,7 +47,7 @@ pub struct TaskFacts {
 }
 
 /// What the message became.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Made {
     /// The delivery, as the inbox keeps it; `None`: dropped.
     pub delivery: Option<Json>,
@@ -59,6 +59,11 @@ pub struct Made {
     /// The hop the loop guard acts on; `None` for a human's message.
     pub hop: Option<u64>,
 }
+
+crate::redact::redacting_debug!(Made {
+    shown: [decision, kind, hop],
+    hidden: [delivery],
+});
 
 /// The runtime's side of [`make`].
 pub trait Making {

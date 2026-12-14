@@ -532,7 +532,7 @@ pub fn ledger_purge(tx: &mut dyn Tx, now: i64) -> Result<u64, StorageError> {
 const META_DEPTH: usize = limits::MAX_DEPTH + 8;
 
 /// A join this instance started and is waiting on (`Store.pending_joins`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PendingJoin {
     /// The invite it joins with.
     pub invite_id: String,
@@ -541,6 +541,11 @@ pub struct PendingJoin {
     /// The name it asked to join under.
     pub display_name: String,
 }
+
+crate::redact::redacting_debug!(PendingJoin {
+    shown: [invite_id, display_name],
+    hidden: [meta],
+});
 
 /// Start a join with `invite_id`, replacing one before (`add_join`).
 ///

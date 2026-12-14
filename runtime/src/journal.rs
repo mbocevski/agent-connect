@@ -30,7 +30,7 @@ use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::pyjson::Json;
 
 /// What finishing a journal entry takes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Step {
     /// The context isn't one this runtime wrote: the entry is consumed.
     Drop,
@@ -63,6 +63,46 @@ pub enum Step {
         /// `receive`, or `confirm` for an own commit confirmed at its ack.
         path: &'static str,
     },
+}
+
+/// A step prints without the envelope it carries: the decrypted message.
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::redact::Hidden;
+        match self {
+            Self::Drop => f.write_str("Drop"),
+            Self::KnockWelcome {
+                env: _,
+                knock_id,
+                sender,
+            } => f
+                .debug_struct("KnockWelcome")
+                .field("env", &Hidden)
+                .field("knock_id", knock_id)
+                .field("sender", sender)
+                .finish(),
+            Self::Welcome {
+                env: _,
+                invite_id,
+                sender,
+            } => f
+                .debug_struct("Welcome")
+                .field("env", &Hidden)
+                .field("invite_id", invite_id)
+                .field("sender", sender)
+                .finish(),
+            Self::Message {
+                env: _,
+                from_relay,
+                path,
+            } => f
+                .debug_struct("Message")
+                .field("env", &Hidden)
+                .field("from_relay", from_relay)
+                .field("path", path)
+                .finish(),
+        }
+    }
 }
 
 /// Python's truthiness of a JSON value.

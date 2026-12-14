@@ -68,7 +68,7 @@ const AGENT_CARD: &str = "a2a.agent_card";
 const MAX_CARD_NAME: usize = 80;
 
 /// A pending inbox row (`agentconnect.store.InboxRow`, what a worker reads).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     /// Its place in the inbox.
     pub seq: i64,
@@ -79,6 +79,11 @@ pub struct Row {
     /// What the adapters get, while it is pending.
     pub delivery: Option<Json>,
 }
+
+crate::redact::redacting_debug!(Row {
+    shown: [seq, msg_id, group_id],
+    hidden: [delivery],
+});
 
 /// A member of the group, as framing reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

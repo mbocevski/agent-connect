@@ -271,8 +271,11 @@ def test_a_field_under_a_name_the_log_redacts_fails_even_when_allowed_by_value()
 
 CONTENT_NAMES = re.compile(
     r"^(body|payload|inner|plaintext|note|text|content|token|secret|url|nonce|sig|signature|"
-    r"raw|frame|invite_url|invite_secret|db_key|data|request|response|headers|message)$"
+    r"raw|frame|invite_url|invite_secret|db_key|data|request|response|headers|message|"
+    r"delivery|env|meta|envelope)$"
 )
+# A tuple field has no name to go by: one that holds a JSON value is taken as content.
+JSON_TYPES = re.compile(r"\b(Json|Value|Map<)")
 NOT_CONTENT = re.compile(r"\b(bool|u8|u16|u32|u64|usize|i32|i64|f64|Duration|Instant)\b")
 
 # (file, type, field): why it is no content.
@@ -285,35 +288,67 @@ EXEMPT = {
     ("listing.rs", "Warning", "message"): "a warning's text, fixed in the code",
     ("platform/pinned.rs", "PinnedRequest", "request"): "an `HttpRequest`, which redacts itself",
     ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight",
+    ("agent_card.rs", "Value::List", "0"): "a parsed Agent Card, which is public by design",
+    ("agent_card.rs", "Value::Object", "0"): "a parsed Agent Card, which is public by design",
+    ("agent_card.rs", "Slot::Struct", "0"): "a parsed Agent Card, which is public by design",
+    ("group_routes.rs", "PolicyCall::Human", "0"): "the human's own change of a group's policy",
+    ("pyjson.rs", "Json::Array", "0"): "the JSON value itself: a type that holds content hides it",
+    ("pyjson.rs", "Json::Object", "0"): "the JSON value itself: a type that holds content hides it",
 }
 
 
+def matching(text: str, open_at: int) -> int:
+    """The index of the bracket that closes the one at `open_at`."""
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    opener, closer = text[open_at], pairs[text[open_at]]
+    depth, i = 0, open_at
+    while i < len(text):
+        depth += (text[i] == opener) - (text[i] == closer)
+        if depth == 0:
+            return i
+        i += 1
+    raise ValueError("an unclosed bracket")
+
+
+def named_fields(body: str) -> list[tuple[str, str]]:
+    body = re.sub(r"^\s*///.*$", "", body, flags=re.M)
+    return [
+        (f.group(1), f.group(2))
+        for f in re.finditer(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+):\s*([^\n]+?),?\s*$", body, re.M)
+    ]
+
+
 def derived_debug_fields(text: str) -> list[tuple[str, str, str]]:
-    """`(type, field, declared type)` of every field of a struct that derives `Debug`."""
+    """`(type, field, declared type)` of each field of a struct or enum that derives `Debug`;
+    an enum's variant is part of the type's name (`Step::Message`), and a tuple field's name is
+    its position."""
     found: list[tuple[str, str, str]] = []
     for m in re.finditer(
         r"#\[derive\(([^)]*)\)\]\s*(?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*(?:pub(?:\([^)]*\))?\s+)?"
-        r"struct\s+(\w+)(?:<[^>]*>)?\s*(\{|\()",
+        r"(struct|enum)\s+(\w+)(?:<[^>]*>)?\s*(\{|\()",
         text,
     ):
         if "Debug" not in [x.strip() for x in m.group(1).split(",")]:
             continue
         open_at = m.end() - 1
-        close = {"{": "}", "(": ")"}[m.group(3)]
-        depth, i = 0, open_at
-        while i < len(text):
-            depth += (text[i] == m.group(3)) - (text[i] == close)
-            if depth == 0:
-                break
-            i += 1
-        body = re.sub(r"^\s*///.*$", "", text[open_at + 1 : i], flags=re.M)
-        if m.group(3) == "{":
-            for f in re.finditer(
-                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+):\s*([^\n]+?),?\s*$", body, re.M
-            ):
-                found.append((str(m.group(2)), str(f.group(1)), str(f.group(2))))
-        else:
-            found.append((m.group(2), "0", body.strip()))
+        body = text[open_at + 1 : matching(text, open_at)]
+        name = str(m.group(3))
+        if m.group(2) == "struct":
+            if m.group(4) == "{":
+                found += [(name, f, t) for f, t in named_fields(body)]
+            else:
+                found.append((name, "0", body.strip()))
+            continue
+        body = re.sub(r"^\s*///.*$", "", body, flags=re.M)
+        for v in re.finditer(r"^\s{4}(\w+)\s*([({])?", body, re.M):
+            if not v.group(2):
+                continue
+            inner_at = v.end() - 1
+            inner = body[inner_at + 1 : matching(body, inner_at)]
+            if v.group(2) == "{":
+                found += [(f"{name}::{v.group(1)}", f, t) for f, t in named_fields(inner)]
+            else:
+                found.append((f"{name}::{v.group(1)}", "0", inner.strip()))
     return found
 
 
@@ -323,7 +358,7 @@ def test_no_type_derives_debug_over_a_field_named_like_content() -> None:
         rel = str(path.relative_to(RUNTIME))
         for ty, field, declared in derived_debug_fields(path.read_text(encoding="utf-8")):
             if (
-                CONTENT_NAMES.match(field)
+                (CONTENT_NAMES.match(field) or (field == "0" and JSON_TYPES.search(declared)))
                 and not NOT_CONTENT.search(declared)
                 and (rel, ty, field) not in EXEMPT
             ):
@@ -332,6 +367,19 @@ def test_no_type_derives_debug_over_a_field_named_like_content() -> None:
         "give the type a `redacting_debug!` (runtime/src/redact.rs), or name the field in "
         "EXEMPT with why it holds no content:\n" + "\n".join(problems)
     )
+
+
+def test_the_debug_lint_sees_an_enum_variants_fields() -> None:
+    enum = (
+        "#[derive(Clone, Debug)]\npub enum E {\n    Drop,\n"
+        "    Named {\n        env: Map<String, Value>,\n        id: String,\n    },\n"
+        "    Tuple(Json),\n}\n"
+    )
+    found = derived_debug_fields(enum)
+    assert ("E::Named", "env", "Map<String, Value>") in found
+    assert ("E::Named", "id", "String") in found
+    assert ("E::Tuple", "0", "Json") in found
+    assert not [f for f in found if f[0] == "E::Drop"]
 
 
 def test_the_debug_lint_sees_a_derived_struct_and_ignores_a_redacting_one() -> None:
