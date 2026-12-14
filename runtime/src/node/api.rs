@@ -327,6 +327,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     refused.set(Some(e));
                     Err(rolled_back())
                 }
+                // A lock-order bug is said as one (`Failure::of_storage`),
+                // never read as a store hiccup.
+                Err(Stop::Storage(e @ StorageError::LockOrder(_))) => Err(Failure::of_storage(&e)),
                 Err(Stop::Storage(e)) => Err(Failure {
                     kind: Kind::Transient,
                     group_id: None,
@@ -361,9 +364,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::log::{Collector, Record};
     use crate::node::test_support::{Native, node, query};
     use crate::platform::{SqlValue, TokioSpawn};
 
@@ -439,5 +443,62 @@ mod tests {
             .unwrap();
         node.announce_inert();
         assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
+    }
+
+    /// A route that met a lock-order bug answers `500 internal`, as any
+    /// failure does, and the bug is logged as an error, never read as a
+    /// store hiccup; a store failure is still the store's.
+    #[test]
+    fn a_lock_order_bug_in_a_route_is_logged_as_one() {
+        let (_dir, node, _) = node();
+        let records = Arc::new(Mutex::new(Vec::<Record>::new()));
+        let kept = Arc::clone(&records);
+        let collector = Collector::new(tracing::Level::TRACE, move |r| {
+            kept.lock().unwrap().push(r);
+        });
+        let (bug, other) = tracing::subscriber::with_default(collector, || {
+            let failed = |e: StorageError| node.route::<()>(|_| (Err(Stop::Storage(e)), None));
+            (
+                failed(StorageError::LockOrder(
+                    crate::platform::UNDER_CORE_LOCK.into(),
+                )),
+                failed(StorageError::Backend("disk".into())),
+            )
+        });
+        assert_eq!(bug.unwrap_err().status, 500);
+        assert_eq!(other.unwrap_err().status, 500);
+        let logged: Vec<_> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let reason = r
+                    .fields
+                    .iter()
+                    .find(|(k, _)| k == "reason")
+                    .map(|(_, v)| v.to_string());
+                (r.level, r.event.clone(), reason)
+            })
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                (
+                    tracing::Level::ERROR,
+                    "store_lock_order_broken".to_owned(),
+                    None
+                ),
+                (
+                    tracing::Level::WARN,
+                    "api_internal".to_owned(),
+                    Some(r#""LockOrder""#.to_owned())
+                ),
+                (
+                    tracing::Level::WARN,
+                    "api_internal".to_owned(),
+                    Some(r#""StorageError""#.to_owned())
+                ),
+            ]
+        );
     }
 }

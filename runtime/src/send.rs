@@ -36,7 +36,7 @@ use serde_json::Value;
 
 use crate::limits::{MAX_KEYS, RateLimiter};
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
-use crate::platform::Tx;
+use crate::platform::{StorageError, Tx};
 use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Inbound, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
@@ -60,6 +60,28 @@ pub enum Stop {
     Transient,
     /// Anything else: the row fails (code `failed`).
     Error(String),
+}
+
+impl Stop {
+    /// A store failure while running a row: postponed, as a store failure
+    /// is retried, except what no retry passes
+    /// ([`StorageError::is_permanent`]): a lock-order bug, logged as an
+    /// error, and a row no reader can interpret, logged by its table and
+    /// column only. Those fail the row, never retried quietly.
+    #[must_use]
+    pub fn of_storage(e: &StorageError) -> Self {
+        match e {
+            StorageError::LockOrder(what) => {
+                tracing::error!(what = %what, "store_lock_order_broken");
+                Self::Error("lock_order".into())
+            }
+            StorageError::Corrupt(what) => {
+                tracing::warn!(what = %what, "store_row_unreadable");
+                Self::Error("corrupt_row".into())
+            }
+            _ => Self::Transient,
+        }
+    }
 }
 
 /// How a run of a row ended.
@@ -1471,6 +1493,44 @@ mod tests {
 
     fn json(text: &str) -> Json {
         pyjson::loads(text.as_bytes(), 64).unwrap()
+    }
+
+    /// A store failure in the outbox postpones its row, except what no
+    /// retry passes: a lock-order bug (logged as an error) and a row no
+    /// reader can interpret (logged by its table and column) fail it.
+    #[test]
+    fn a_lock_order_bug_or_a_corrupt_row_fails_the_row_and_any_other_failure_postpones_it() {
+        use crate::log::{Collector, Record};
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Record>::new()));
+        let kept = std::sync::Arc::clone(&records);
+        let collector = Collector::new(tracing::Level::TRACE, move |r| {
+            kept.lock().unwrap().push(r);
+        });
+        let (bug, corrupt, other) = tracing::subscriber::with_default(collector, || {
+            (
+                Stop::of_storage(&StorageError::LockOrder(
+                    crate::platform::UNDER_CORE_LOCK.into(),
+                )),
+                Stop::of_storage(&StorageError::Corrupt("groups.policy".into())),
+                Stop::of_storage(&StorageError::Backend("disk".into())),
+            )
+        });
+        assert_eq!(bug, Stop::Error("lock_order".into()));
+        assert_eq!(corrupt, Stop::Error("corrupt_row".into()));
+        assert_eq!(other, Stop::Transient);
+        let logged: Vec<_> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| (r.level, r.event.clone()))
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                (tracing::Level::ERROR, "store_lock_order_broken".to_owned()),
+                (tracing::Level::WARN, "store_row_unreadable".to_owned()),
+            ]
+        );
     }
 
     #[test]

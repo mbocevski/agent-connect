@@ -577,4 +577,28 @@ mod corrupt_tests {
         assert!(named("x").is_corrupt());
         assert!(!StorageError::Backend("disk".into()).is_corrupt());
     }
+
+    /// What no retry can pass fails its message alone, never retried: a row
+    /// no reader can interpret, and a store transaction asked for under the
+    /// core's client lock (a lock-order bug). The backend's failures are
+    /// retried.
+    #[test]
+    fn a_lock_order_bug_fails_alone_like_a_corrupt_row() {
+        use crate::inbound::{Failure, Kind};
+        let bug = StorageError::LockOrder(crate::platform::UNDER_CORE_LOCK.into());
+        assert!(bug.is_permanent());
+        assert!(StorageError::Corrupt("t.c".into()).is_permanent());
+        assert!(!StorageError::Backend("disk".into()).is_permanent());
+        let failed = Failure::of_storage(&bug);
+        assert_eq!(
+            (failed.kind, failed.reason.as_str()),
+            (Kind::Fails, "LockOrder")
+        );
+        assert!(!failed.retried());
+        assert_eq!(crate::emit::stored(bug).kind, Kind::Fails);
+        assert_eq!(
+            crate::emit::stored(StorageError::Backend("disk".into())).kind,
+            Kind::Transient
+        );
+    }
 }

@@ -444,7 +444,7 @@ impl Recording for InTx<'_> {
 /// what reads it alone ([`Failure::of_storage`]).
 #[allow(clippy::needless_pass_by_value)] // a map_err callback
 pub(crate) fn stored(e: StorageError) -> Failure {
-    if e.is_corrupt() {
+    if e.is_permanent() {
         return Failure::of_storage(&e);
     }
     Failure {

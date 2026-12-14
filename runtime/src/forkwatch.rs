@@ -59,10 +59,10 @@ pub enum Error {
 
 impl Error {
     /// Whether trying again may succeed: a store failure, but not a row it
-    /// can't read.
+    /// can't read or a lock order the node broke.
     #[must_use]
     pub fn transient(&self) -> bool {
-        matches!(self, Self::Storage(e) if !e.is_corrupt())
+        matches!(self, Self::Storage(e) if !e.is_permanent())
     }
 }
 
