@@ -163,7 +163,7 @@ fn the_route_reads_as_the_pythons_handlers_do() {
 
 /// On a node's store: the human reads every event and, without a group,
 /// marks them read; the agent reads by its own sequence; an `after` that
-/// isn't an integer is 400, and one past the store's is 500.
+/// isn't an integer, or is past an `i64`, is 400.
 #[tokio::test(flavor = "current_thread")]
 async fn the_node_answers_each_caller_from_its_store() {
     let (_dir, node, group) = node();
@@ -211,10 +211,22 @@ async fn the_node_answers_each_caller_from_its_store() {
     assert_eq!(agent_seqs, gap_free, "the agent's own sequence");
     let bad = node.events(&Caller::Agent, Some("x"), None).unwrap_err();
     assert_eq!((bad.status, bad.code.as_str()), (400, "bad_request"));
-    let huge = node
-        .events(&Caller::Agent, Some("9223372036854775808"), None)
-        .unwrap_err();
-    assert_eq!((huge.status, huge.code.as_str()), (500, "internal"));
+    // The largest cursor is read; one past it is the client's error, never
+    // a 500.
+    let largest = node.events(&Caller::Agent, Some("9223372036854775807"), None);
+    assert!(largest.is_ok(), "{largest:?}");
+    for past in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        &"9".repeat(60),
+    ] {
+        let huge = node.events(&Caller::Agent, Some(past), None).unwrap_err();
+        assert_eq!(
+            (huge.status, huge.code.as_str()),
+            (400, "bad_request"),
+            "{past}"
+        );
+    }
 }
 
 /// Each caller reads its own view and nothing of another's: the agent

@@ -23,7 +23,7 @@ pub(crate) const PAGE: i64 = 200;
 pub(crate) enum After {
     /// An integer an `i64` holds.
     Int(i64),
-    /// An integer past an `i64`: the store can't bind it.
+    /// An integer past an `i64`, which no cursor is.
     Huge,
     /// Not an integer this route reads.
     Bad,
@@ -171,8 +171,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// `400 bad_request` for an `after` that isn't an integer; `500
-    /// internal` for one past what the store holds, or the store's failure.
+    /// `400 bad_request` for an `after` that isn't an integer, or is one
+    /// past an `i64`; `500 internal` for the store's failure.
     pub fn events(
         &self,
         caller: &Caller<'_>,
@@ -184,9 +184,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .map_or(After::Int(0), cursor)
         {
             After::Int(after) => after,
-            // As the API's catch-all answers `int()`'s ValueError.
-            After::Bad => return Err(refuse(400, "bad_request", "malformed request")),
-            After::Huge => return Err(super::internal("OverflowError")),
+            // As the API's catch-all answers `int()`'s ValueError. A cursor
+            // past an `i64` is the client's too: never a 500, where the
+            // Python's store raises on binding it.
+            After::Bad | After::Huge => {
+                return Err(refuse(400, "bad_request", "malformed request"));
+            }
         };
         let group = group.filter(|g| !g.is_empty());
         let reader = match caller {
