@@ -1,0 +1,5 @@
+{
+  "description": "What a message that fails alone is reported with and when (agentconnect.runtime.engine: _failure_labels, _failure_sender, Engine._failed_report and Engine._failed_counted): envelopes and core events of every shape, sound or not, with the identity, kind, size and inner message reported; who a failure is reported against, checked by the core or not; and seeded runs of failures with the count each message_failed event carries and the (group, sender) pairs tracked, under small caps. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/failed.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/failed_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

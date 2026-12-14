@@ -71,6 +71,7 @@ pub mod envelope;
 pub mod errors;
 pub mod evaluation;
 pub mod expire;
+pub mod failed;
 pub mod floor;
 pub mod forkwatch;
 pub mod frame;
