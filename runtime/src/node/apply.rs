@@ -1213,7 +1213,7 @@ mod tests {
                 a.record("done", None, None).unwrap();
                 Some(
                     a.groups(|h| {
-                        let _ = crate::groups::FollowupHost::sas_on_epoch_changed(h, &group, "c");
+                        let _ = crate::groups::MemberHost::freshness_entered_epoch(h, &group, 1);
                         Some(Ok(()))
                     })
                     .map(|()| "done".to_owned()),
@@ -1221,7 +1221,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(failed.kind, Kind::WaitsUnbounded);
-        assert!(failed.reason.contains("SAS"), "{}", failed.reason);
+        assert!(failed.reason.contains("freshness"), "{}", failed.reason);
     }
 
     /// A groups' follow-up that would suspend inside the transaction fails
