@@ -938,7 +938,7 @@ mod tests {
             let failed = node
                 .queue_message(&agents(&group, "a2a.message", &text()))
                 .expect_err(name);
-            assert_eq!(failed.kind, Kind::WaitsUnbounded, "{name}");
+            assert_eq!(failed.kind, Kind::NotServed, "{name}");
             assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
             assert_eq!(written(&node), before, "{name}");
             assert_eq!(node.outbox_wakes(), wakes, "{name}");
