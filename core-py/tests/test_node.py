@@ -79,7 +79,7 @@ def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
         "daemon": {"data_dir": str(data)},
         "a2a": {"card_keys_file": str(keys)},
     }
-    with pytest.raises(ValueError, match="card keys file didn't load") as caught:
+    with pytest.raises(ValueError, match="card keys file didn't load: it isn't JSON") as caught:
         ac.Node.open(
             json.dumps(tables),
             config_path=tmp_path / "config.toml",
@@ -89,6 +89,37 @@ def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
             holder="daemon",
         )
     assert "hunter2" not in str(caught.value)
+
+
+def test_a_card_keys_file_holding_a_private_key_says_so_without_its_kid_or_key(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    secret = base64.urlsafe_b64encode(rng.randbytes(32)).rstrip(b"=").decode()
+    kid = f"kid-{rng.getrandbits(32):08x}"
+    keys = tmp_path / "card-keys.json"
+    jwk = {"kty": "OKP", "crv": "Ed25519", "kid": kid, "d": secret}
+    keys.write_text(json.dumps({"keys": [jwk]}))
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(tmp_path / "data")},
+        "a2a": {"card_keys_file": str(keys)},
+    }
+    with pytest.raises(ValueError, match="private key material") as caught:
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+            holder="daemon",
+        )
+    text = str(caught.value)
+    assert text == (
+        "the card keys file didn't load: a key holds private key material (`d`): "
+        "pin public keys only"
+    )
+    assert secret not in text
+    assert kid not in text
 
 
 async def test_a_node_dropped_without_a_stop_releases_the_data_directory(

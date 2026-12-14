@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentconnect_core::clock::SystemClock;
+use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::Holder;
 use agentconnect_runtime::errors::ApiError;
@@ -72,8 +73,23 @@ fn open_error(e: &NodeError) -> PyErr {
         NodeError::Relay(_) => PyRuntimeError::new_err("the relay link didn't open"),
         NodeError::Rng(_) => PyRuntimeError::new_err("no randomness"),
         NodeError::Tokens(_) => PyRuntimeError::new_err("the local API's tokens didn't load"),
-        NodeError::CardKeys(_) => PyValueError::new_err("the card keys file didn't load"),
+        NodeError::CardKeys(e) => PyValueError::new_err(card_keys_reason(e)),
     }
+}
+
+/// Why the card keys file didn't load, in our own words: what to fix, never
+/// anything read from the file (a key's `kid` among it).
+fn card_keys_reason(e: &KeysError) -> String {
+    let why = match e {
+        KeysError::Unreadable(_) => "it can't be read".to_owned(),
+        KeysError::NotJson => "it isn't JSON".to_owned(),
+        KeysError::NotAList => "its `keys` isn't a list".to_owned(),
+        KeysError::BadAlgorithm(_) => "a key's `alg` can't be used".to_owned(),
+        KeysError::PrivateKey { member, .. } => {
+            format!("a key holds private key material (`{member}`): pin public keys only")
+        }
+    };
+    format!("the card keys file didn't load: {why}")
 }
 
 /// `text` with each of the config's URL values shown as the transport's
