@@ -1,0 +1,5 @@
+{
+  "description": "What the local API's create route asks of the daemon for a request, as the Python handlers decide it (ApiServer._create_group and AgentApi.create_group): the refusal, or the name, purpose and policy fields the engine's create_group is called with. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_create_routes.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/group_create_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

@@ -11,6 +11,7 @@
 //! cross into the host, so a proof never outlives the request that gave it.
 
 mod group_admin;
+mod group_create;
 pub mod groups;
 pub(super) mod hosts;
 pub mod journal;

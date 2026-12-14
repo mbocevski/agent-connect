@@ -188,3 +188,57 @@ pub fn leave_plan(
         LeavePlan::Start
     })
 }
+
+/// What a create request asks for (`Engine.create_group`'s arguments).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateCall {
+    /// The group's name.
+    pub name: String,
+    /// Its purpose.
+    pub purpose: String,
+    /// The policy fields over the defaults (`policy_changes`), or none.
+    pub policy: Option<Json>,
+}
+
+/// `POST /v0/groups`'s request (`ApiServer._create_group`,
+/// `AgentApi.create_group`): `human` is the caller's scope. The human's
+/// non-empty `policy` is passed as it is (the group service reads it); the
+/// agent may only ask for `require_verified`, a boolean, which tightens the
+/// gate. An empty policy, or the agent's `require_verified: false`, is the
+/// defaults.
+///
+/// # Errors
+///
+/// `400 bad_request` for a name or purpose that isn't a string, a policy
+/// that isn't an object, or a `require_verified` that isn't a boolean;
+/// `403 human_only` for the agent's policy beyond `require_verified`.
+pub fn create_request(human: bool, body: &Json) -> Result<CreateCall, ApiError> {
+    let name = string(body, "name", None)?;
+    let purpose = string(body, "purpose", Some(""))?;
+    let empty = Json::Object(Vec::new());
+    let Json::Object(policy) = body.get("policy").unwrap_or(&empty) else {
+        return Err(bad("policy must be an object"));
+    };
+    if human && !policy.is_empty() {
+        return Ok(CreateCall {
+            name,
+            purpose,
+            policy: Some(Json::Object(policy.clone())),
+        });
+    }
+    if policy.iter().any(|(k, _)| k != "require_verified") {
+        return Err(human_only(
+            "a group policy beyond require_verified needs the human token",
+        ));
+    }
+    let verified = match policy.iter().find(|(k, _)| k == "require_verified") {
+        None | Some((_, Json::Bool(false))) => false,
+        Some((_, Json::Bool(true))) => true,
+        Some(_) => return Err(bad("require_verified must be a boolean")),
+    };
+    Ok(CreateCall {
+        name,
+        purpose,
+        policy: verified.then(|| Json::Object(vec![("require_verified".into(), Json::Bool(true))])),
+    })
+}
