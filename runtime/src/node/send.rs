@@ -1393,6 +1393,29 @@ mod tests {
         assert_eq!(reply, [vec![SqlValue::Text(r#"["m-bystander"]"#.into())]]);
     }
 
+    /// The agent's task update addressed to a member that never triggered
+    /// this instance, for a task it answers no request of, names no request
+    /// (`_task_request`): it replies to nothing.
+    #[tokio::test]
+    async fn a_task_update_to_a_member_that_never_triggered_it_names_no_request() {
+        let (_dir, node, group) = node();
+        let mut update = agents(
+            &group,
+            "a2a.task_status",
+            &json!({"taskId": "t-8", "status": {"state": "working"}}),
+        );
+        update.addressee = Some(vec![PEER.into()]);
+        let m = queued(&node, &update);
+        let reply = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{m}'"
+            ),
+        );
+        assert_eq!(reply, [vec![SqlValue::Null]]);
+    }
+
     /// A message id the random source can't give is none, never a fixed
     /// one (two sends would share it at the relay); a queued message then
     /// fails, and nothing of it is written, even if the caller commits.

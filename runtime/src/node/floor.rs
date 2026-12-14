@@ -1153,4 +1153,140 @@ mod tests {
         assert_eq!(query(&node, "SELECT * FROM outbox"), before);
         assert_eq!(node.outbox_wakes(), wakes);
     }
+
+    /// The fixture's group moderated in the core, this instance holding its
+    /// floor, and a commit joining a newcomer: the copy the commit owes it.
+    fn holding(node: &Native, group: &str) -> (Json, String) {
+        moderated_core(node, group);
+        after_commit(node, group, &summary(node, 1, &[]), &[]).unwrap();
+        let (event, inner) = own_grant(node, Some(1));
+        node.transact(None, |t| accept(t, group, &event, &inner))
+            .unwrap();
+        let newcomer = "ac:v0:newcomer".to_owned();
+        (summary(node, 1, &[(&newcomer, "mb-newcomer")]), newcomer)
+    }
+
+    /// The commit's floor, `sql` run first in its transaction, as the
+    /// groups' host reports it; the transaction rolls back.
+    fn after_commit_with(
+        node: &Native,
+        group: &str,
+        sql: &str,
+        summary: &Json,
+        joined: &[String],
+    ) -> Failure {
+        node.transact(None, |t| {
+            t.stored(|tx| tx.execute(sql, &[]).map(drop))?;
+            let h = GroupsHost::new(t);
+            let done = run_to_end(h.floor_after_commit(group, summary, joined)).unwrap();
+            assert_eq!(h.seam(), None, "{sql}");
+            Err::<(), _>(done.map_or_else(|e| h.failure(group, e), |()| panic!("{sql}: done")))
+        })
+        .unwrap_err()
+    }
+
+    /// A copy the send path can't queue (the store failed under it) is the
+    /// store's failure, and the commit's message is tried again; a copy the
+    /// send path refuses (the group is no longer active) fails the message
+    /// alone, as the Python's `DaemonError` does. Neither keeps anything.
+    #[tokio::test]
+    async fn a_copy_that_cant_be_queued_is_retried_and_a_refused_one_fails_alone() {
+        let (_dir, node, group) = node();
+        let (joined, newcomer) = holding(&node, &group);
+        let to = [newcomer];
+        let before = floor_row(&node, &group);
+        let got = after_commit_with(&node, &group, "DROP TABLE outbox", &joined, &to);
+        assert_eq!(got.kind, Kind::Transient, "{got:?}");
+        let got = after_commit_with(
+            &node,
+            &group,
+            "UPDATE groups SET status = 'left'",
+            &joined,
+            &to,
+        );
+        assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "CoreError"));
+        assert_eq!(floor_row(&node, &group), before);
+        assert_eq!(floor_queued(&node).len(), 0);
+    }
+
+    /// A summary of an epoch the core has already left records no facts
+    /// for it: only the current epoch's are the core's to give.
+    #[tokio::test]
+    async fn a_summary_of_an_epoch_the_core_has_left_records_no_facts_for_it() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        let facts = || floor_row(&node, &group).1["facts"].clone();
+        let before = facts();
+        after_commit(&node, &group, &summary(&node, 0, &[]), &[]).unwrap();
+        assert_eq!(facts(), before);
+        assert_eq!(facts().get("1"), None);
+        after_commit(&node, &group, &summary(&node, 1, &[]), &[]).unwrap();
+        assert_eq!(facts()["1"]["mode"], "moderated");
+    }
+
+    /// A grant at or below the register's folded bound changes nothing and
+    /// writes nothing: no grant can come after the value it was folded into.
+    #[tokio::test]
+    async fn a_grant_below_the_folded_bound_writes_nothing() {
+        let (_dir, node, group) = node();
+        moderated(&node, &group, &json!({}));
+        let me = node.me();
+        let instance = format!("{:016x}", node.instance().instance_id());
+        let bound = json!([0, 5, me, instance]);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE floor_state SET state = json_set(state, '$.bound', json(?)) \
+                     WHERE group_id = ?",
+                    &[
+                        SqlValue::Text(bound.to_string()),
+                        SqlValue::Text(group.clone()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let (writes, holder) = (
+            query(&node, "SELECT * FROM floor_writes"),
+            floor_row(&node, &group).0,
+        );
+        let (event, inner) = own_grant(&node, Some(0));
+        node.transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap();
+        assert_eq!(query(&node, "SELECT * FROM floor_writes"), writes);
+        assert_eq!(floor_row(&node, &group).0, holder);
+    }
+
+    /// A message to seal as this instance's grant that isn't an object is
+    /// refused as unreadable, never sealed.
+    #[tokio::test]
+    async fn a_grant_to_seal_that_isnt_an_object_is_refused() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            let sealed = register::seal(&mut host, &group, &mut Json::Null, "m-1", 0);
+            assert!(matches!(sealed, Err(Error::State(_))), "{sealed:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A confirmation the store fails under is postponed (tried again),
+    /// never failed for good.
+    #[tokio::test]
+    async fn a_confirmation_the_store_fails_under_is_postponed() {
+        let (_dir, node, group) = node();
+        pending_grant(&node, &group, &json!({}));
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE floor_state", &[]).map(drop))
+            .unwrap();
+        assert_eq!(
+            floor_confirmed(&node, &group, "m-own"),
+            Err(Stop::Transient)
+        );
+    }
 }
