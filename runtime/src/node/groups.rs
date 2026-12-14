@@ -407,6 +407,16 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
     }
 }
 
+/// A SAS runs' failure as the groups answer it: one that may pass if
+/// tried again stays so; any other (a row no reader can interpret, the core
+/// refusing, a run's state unreadable) fails the message alone.
+fn sas_failure(f: Failure) -> GroupError {
+    match f.kind {
+        Kind::Transient => GroupError::Failed(f.reason),
+        _ => GroupError::Failed(format!("{CORE_REFUSED}{}", f.reason)),
+    }
+}
+
 fn ready<'r>(r: Result<(), GroupError>) -> Followup<'r> {
     Box::pin(async move { r })
 }
@@ -477,12 +487,7 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
             .with_runs(self.t, Some(group_id), |h, runs| {
                 crate::sas::run::on_epoch_changed(h, runs, group_id, Some(committer))
             })
-            .map_err(|f| match f.kind {
-                // A store's failure may pass if tried again; anything else
-                // (the core refused, a run's state unreadable) won't.
-                Kind::Transient => GroupError::Failed(f.reason),
-                _ => GroupError::Failed(format!("{CORE_REFUSED}{}", f.reason)),
-            })
+            .map_err(sas_failure)
     }
 
     fn drop_group_holds<'r>(&'r self, _: &'r str) -> Followup<'r> {
@@ -768,6 +773,24 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A SAS runs' failure keeps its kind through the groups: a transient
+    /// one is tried again, one that would repeat fails the message alone.
+    #[test]
+    fn a_sas_failure_keeps_its_kind_through_the_groups() {
+        let of = |kind, reason: &str| {
+            let f = Failure {
+                kind,
+                group_id: None,
+                reason: reason.into(),
+            };
+            group_failure(None, "g", sas_failure(f)).kind
+        };
+        assert_eq!(of(Kind::Transient, "StorageError"), Kind::Transient);
+        for reason in ["CorruptRow", "LockOrder", "CoreError", "SasState"] {
+            assert_eq!(of(Kind::Fails, reason), Kind::Fails, "{reason}");
+        }
     }
 
     /// The store failing while an epoch change ends the SAS state fails
