@@ -1,0 +1,206 @@
+//! The file keystore (`agentconnect.keystore.FileKeystore`): one file per
+//! secret in a data directory's `keys/`, so a 0.1.x data directory opens
+//! with its keys.
+//!
+//! The layout is the Python's, byte for byte: the directory is 0700, each
+//! secret is a 0600 file holding its bytes as they are, named after the
+//! secret with `/` written `__`, replaced atomically (a fresh file beside
+//! it, synced, then renamed into place).
+//!
+//! It reads more carefully than the Python: a key file must be a regular
+//! file (never a symlink, which isn't followed), owned by the directory's
+//! owner, with no group or other bits; the directory must not be a
+//! symlink. What it read comes back zeroized when dropped. A failure says
+//! what kind it was, never a name's file, a path or a secret.
+
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zeroize::Zeroizing;
+
+use super::keystore::{KeyStore, KeyStoreError, check_name};
+
+/// What a key file that isn't private is refused with: what to fix, never
+/// which key it is. A 0.1.x daemon read such a file; this one doesn't.
+pub(crate) const PRIVATE_FIX: &str = "a key file is readable by others or owned by another user: \
+     make each file in keys/ mode 0600 (chmod 600) and owned by the daemon's user";
+
+/// How many names a temporary file tries before giving up.
+const TMP_TRIES: u32 = 16;
+
+/// Each temporary file's own number, with the process id.
+static TMP: AtomicU64 = AtomicU64::new(0);
+
+fn backend(why: &str) -> KeyStoreError {
+    KeyStoreError::Backend(why.to_owned())
+}
+
+/// An I/O failure by its kind only: its text may name a path.
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn io(e: std::io::Error) -> KeyStoreError {
+    KeyStoreError::Backend(format!("key file: {:?}", e.kind()))
+}
+
+/// A temporary file that won't be renamed into place, removed: the
+/// failure that stopped it, by its kind.
+fn discard(tmp: &Path, e: std::io::Error) -> KeyStoreError {
+    let _ = fs::remove_file(tmp);
+    io(e)
+}
+
+/// [`KeyStore`] over a directory of key files, as the Python keeps them.
+pub struct FileKeyStore {
+    dir: PathBuf,
+    /// The directory's owner: every key file must be theirs.
+    owner: u32,
+}
+
+impl fmt::Debug for FileKeyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileKeyStore(...)")
+    }
+}
+
+impl FileKeyStore {
+    /// The keystore in `dir`, made (with its parents) if missing, and made
+    /// 0700 (`private_dir`).
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Backend`] when `dir` is a symlink or not a
+    /// directory, or it can't be made.
+    pub fn open(dir: &Path) -> Result<Self, KeyStoreError> {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(backend("the keystore directory is a symlink"));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(backend("the keystore directory is not a directory"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(io)?,
+            Err(e) => return Err(io(e)),
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
+        let owner = fs::symlink_metadata(dir).map_err(io)?.uid();
+        Ok(Self {
+            dir: dir.to_owned(),
+            owner,
+        })
+    }
+
+    /// The file `name` is kept in.
+    fn path(&self, name: &str) -> Result<PathBuf, KeyStoreError> {
+        check_name(name)?;
+        Ok(self.dir.join(name.replace('/', "__")))
+    }
+
+    /// A fresh 0600 file beside `path` holding `secret`, synced: its path.
+    fn fresh(&self, path: &Path, secret: &[u8]) -> Result<PathBuf, KeyStoreError> {
+        let file = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        for _ in 0..TMP_TRIES {
+            let n = TMP.fetch_add(1, Ordering::Relaxed);
+            let tmp = self
+                .dir
+                .join(format!(".{file}.{}-{n}.tmp", std::process::id()));
+            let mut out = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)
+            {
+                Ok(out) => out,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(e)),
+            };
+            let written = out
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .and_then(|()| out.write_all(secret))
+                .and_then(|()| out.sync_all());
+            drop(out);
+            return written.map(|()| tmp.clone()).map_err(|e| discard(&tmp, e));
+        }
+        Err(backend("no temporary key file could be made"))
+    }
+}
+
+impl KeyStore for FileKeyStore {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        let path = self.path(name)?;
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            // `O_NOFOLLOW` on a symlink.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(backend("a key file is a symlink"));
+            }
+            Err(e) => return Err(io(e)),
+        };
+        read_private(&mut file, self.owner).map(Some)
+    }
+
+    fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        let path = self.path(name)?;
+        let tmp = self.fresh(&path, secret)?;
+        fs::rename(&tmp, &path).map_err(|e| discard(&tmp, e))
+    }
+
+    /// Linked into place, which refuses a name that exists (a symlink
+    /// among them): the entry appears whole, or not at all.
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+        let path = self.path(name)?;
+        let tmp = self.fresh(&path, secret)?;
+        let linked = fs::hard_link(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+        match fs::remove_file(self.path(name)?) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io(e)),
+        }
+    }
+}
+
+/// A key file's bytes: it must be a regular file `owner`'s alone.
+fn read_private(file: &mut File, owner: u32) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(backend("a key file is not a regular file"));
+    }
+    if meta.uid() != owner || meta.mode() & 0o077 != 0 {
+        return Err(backend(PRIVATE_FIX));
+    }
+    // Sized up front, so the buffer is never moved (and an old copy left
+    // behind) while it is read.
+    let len = usize::try_from(meta.len()).map_err(|_| backend("a key file is too large"))?;
+    let mut secret = Zeroizing::new(Vec::with_capacity(len.saturating_add(1)));
+    file.read_to_end(&mut secret).map_err(io)?;
+    Ok(secret)
+}
+
+#[cfg(test)]
+mod tests;
