@@ -182,8 +182,10 @@ Python. Don't use `pip install` or global venvs.
   `scripts/suite-lock.sh just cov`. Push with `just pr` or
   `just update-branch`, not a bare `git push`. Git opens its connection to
   GitHub before the pre-push hook runs, so a hook that waits its turn for the
-  lock holds an open connection, and GitHub cuts one that waits a quarter of
-  an hour after its tests have passed. Those two run the fast tier first
+  lock holds an open connection, and a push that waited a quarter of an hour
+  was lost after its tests had passed (a connection held that long has been
+  lost somewhere on the path from this machine; GitHub's idle limit isn't the
+  cause). Those two run the fast tier first
   (`scripts/test-before-push.sh`, under the suite lock, no connection open),
   and write the commit that passed to `<git dir>/ac-tested-push`. Then they
   push, and the hook skips the fast tier for exactly that commit with a clean
