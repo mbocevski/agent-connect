@@ -2319,7 +2319,7 @@ class Engine:
         ):
             held.append(env)
 
-    async def expire(self) -> None:
+    async def expire(self) -> None:  # noqa: PLR0915 - one pass, its steps in order
         """SPEC 6.1/4.3: secrets don't outlive their invites. An open invite
         past ``expires_at`` is marked expired and its secret deleted; a
         pending join past its invite's expiry (plus a grace period for an
@@ -2353,29 +2353,48 @@ class Engine:
             if self.link.connected:
                 self._note_online()
 
+        # An invite or a join ends only once its secret was deleted, or kept
+        # for a later pass: if neither can be done (a kept list no pass can
+        # read), it stays as it is and is tried again, rather than ending
+        # with its secret left in the keystore for good (SPEC 6.3).
+        # Each invite and join on its own: one that fails holds up neither
+        # the others nor the ended invites' requests; the first failure is
+        # the step's.
         def invites() -> None:
-            ended = []
+            ended, failed = [], None
             for invite in self.store.invites("open"):
                 if now >= int(invite["expires_at"]):
-                    self.store.set_invite_status(invite["invite_id"], "expired")
-                    self._forget_secret(f"invite/{invite['invite_id']}")
+                    try:
+                        self._forget_secret(f"invite/{invite['invite_id']}")
+                        self.store.set_invite_status(invite["invite_id"], "expired")
+                    except Exception as e:  # kept, raised after the rest
+                        failed = failed or e
+                        continue
                     ended.append(str(invite["invite_id"]))
             self._forget_invite_requests(*ended)
+            if failed is not None:
+                raise failed
 
         async def joins() -> None:
             waiting = self._welcome_waiting()
             pending_joins = self.store.pending_joins()
+            failed = None
             for pending in [] if waiting else pending_joins:
                 expires = pending["meta"].get("expires_at")
                 if isinstance(expires, int) and now >= expires + JOIN_CLOSED_GRACE_SECS:
                     invite_id = pending["invite_id"]
-                    self.store.finish_join(invite_id, "expired")
-                    self._forget_secret(f"join/{invite_id}")
-                    await self.emit(None, "join_failed", invite_id=invite_id, reason="expired")
+                    try:
+                        self._forget_secret(f"join/{invite_id}")
+                        self.store.finish_join(invite_id, "expired")
+                        await self.emit(None, "join_failed", invite_id=invite_id, reason="expired")
+                    except Exception as e:  # kept, raised after the rest
+                        failed = failed or e
             mark = self.store.kv_get(WELCOME_WAITING) or ""
             if mark != "" and (not waiting or not pending_joins):
                 # Stale (the Welcome can't come again), or no join left to wait.
                 self.store.kv_set(WELCOME_WAITING, "")
+            if failed is not None:
+                raise failed
 
         def parked() -> None:
             if self._parked and not self._may_join():

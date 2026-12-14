@@ -269,32 +269,53 @@ fn py_int(v: Option<&Value>) -> Option<i64> {
 
 /// The open invites past their expiry expire, their secrets go and their
 /// join requests are forgotten.
+///
+/// An invite or a join ends only once its secret was deleted, or kept for
+/// a later pass: if neither can be done (a kept list no pass can read), it
+/// stays as it is and is tried again, rather than ending with its secret
+/// left in the keystore for good (SPEC §6.3). Each on its own: one that
+/// fails holds up neither the others nor the ended invites' requests, and
+/// the first failure is the step's.
 fn expire_invites<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
-    let mut ended = Vec::new();
+    let (mut ended, mut failed) = (Vec::new(), None);
     for invite in host.open_invites()? {
         if now >= invite.expires_at {
-            host.expire_invite(&invite.invite_id)?;
-            forget_secret(host, &format!("invite/{}", invite.invite_id))?;
-            ended.push(invite.invite_id);
+            let done = forget_secret(host, &format!("invite/{}", invite.invite_id))
+                .and_then(|()| host.expire_invite(&invite.invite_id));
+            match done {
+                Ok(()) => ended.push(invite.invite_id),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
     }
-    host.forget_invite_requests(&ended)
+    host.forget_invite_requests(&ended)?;
+    failed.map_or(Ok(()), Err)
 }
 
 /// Unless a Welcome waits, the pending joins past their expiry and the
-/// grace fail; a stale waiting mark is cleared.
+/// grace fail, each on its own as an invite does; a stale waiting mark is
+/// cleared.
 async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
     let waiting = welcome_waiting(host, now)?;
     let pending = host.pending_joins()?;
+    let mut failed = None;
     if !waiting {
         for join in &pending {
             let Some(expires) = py_int(join.expires_at.as_ref()) else {
                 continue;
             };
             if now >= expires + JOIN_CLOSED_GRACE_SECS {
-                host.expire_join(&join.invite_id)?;
-                forget_secret(host, &format!("join/{}", join.invite_id))?;
-                host.join_failed(&join.invite_id).await?;
+                let done = match forget_secret(host, &format!("join/{}", join.invite_id))
+                    .and_then(|()| host.expire_join(&join.invite_id))
+                {
+                    Ok(()) => host.join_failed(&join.invite_id).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = done {
+                    failed.get_or_insert(e);
+                }
             }
         }
     }
@@ -303,7 +324,7 @@ async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fa
         // Stale (the Welcome can't come again), or no join left to wait.
         host.kv_set(WELCOME_WAITING, "")?;
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// The first failure of the pass's steps, each logged by its step.

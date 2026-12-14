@@ -1634,6 +1634,20 @@ candidates = [
 ]
 note = "A kept-secrets list no pass can read fails its step on every pass; the invites, joins, parked and retention steps still run, then the failure is answered."
 
+["test_housekeeping.py::test_an_invite_whose_secret_can_be_neither_deleted_nor_kept_stays_open"]
+area = "housekeeping"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays",
+]
+candidates = [
+    "runtime/tests/expire_vectors.rs::an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays",
+    "harness/tests/test_fail_alone.py::test_secrets_a_locked_keyring_kept_go_once_it_opens",
+    "harness/tests/test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite",
+]
+note = "With the kept list unreadable, an expired invite whose secret the keystore defers stays open while another ends, so its secret is never orphaned; the Rust test also covers a join."
+
 ["test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"

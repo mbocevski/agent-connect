@@ -15,7 +15,7 @@ import pytest
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.identity import Seeded
-from agentconnect.keystore import FileKeystore
+from agentconnect.keystore import FileKeystore, KeystoreError
 from agentconnect.runtime import Options, Runtime
 from agentconnect.runtime import engine as eng
 
@@ -111,3 +111,34 @@ async def test_a_failing_pass_on_reconnect_still_checks_the_joins(
     monkeypatch.setattr(engine, "_abandon_unregistered_invites", abandon)
     await engine._on_connected()
     assert after == ["check_joins", "abandon"]
+
+
+async def test_an_invite_whose_secret_can_be_neither_deleted_nor_kept_stays_open(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the kept list unreadable, an expired invite whose secret the
+    keystore can't delete now stays open, so a later pass still deletes its
+    secret; ended, nothing would ever delete it (SPEC 6.3). Another expired
+    invite, whose secret goes, still ends."""
+    engine = runtime._engine
+    gid = engine.create_group("g", "")
+    engine.store.kv_set(eng.KEPT_SECRETS, "x")
+    for invite_id in ("deferred", "deleted"):
+        engine.store.add_invite(invite_id, gid, NOW - 10, 1, NOW - 100)
+    delete = engine.keystore.delete
+
+    def deferring(name: str) -> None:
+        if name == "invite/deferred":
+            raise KeystoreError("locked")
+        delete(name)
+
+    monkeypatch.setattr(engine.keystore, "delete", deferring)
+    with pytest.raises(json.JSONDecodeError):
+        await engine.expire()
+    assert (engine.store.invite("deferred") or {}).get("status") == "open"
+    assert (engine.store.invite("deleted") or {}).get("status") == "expired"
+    # Once the list is readable again, the next pass keeps it and ends it.
+    engine.store.kv_set(eng.KEPT_SECRETS, "[]")
+    await engine.expire()
+    assert (engine.store.invite("deferred") or {}).get("status") == "expired"
+    assert json.loads(engine.store.kv_get(eng.KEPT_SECRETS) or "[]") == ["invite/deferred"]

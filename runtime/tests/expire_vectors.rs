@@ -236,12 +236,12 @@ fn a_step_failing_for_good_holds_up_none_after_it() {
             [
                 "note_online",
                 "invites:open",
-                "set_invite_status:i0:expired",
                 "delete:invite/i0",
+                "set_invite_status:i0:expired",
                 "forget_invite_requests:[\"i0\"]",
                 "pending_joins",
-                "finish_join:j0:expired",
                 "delete:join/j0",
+                "finish_join:j0:expired",
                 "emit:join_failed:j0:expired",
                 "may_join",
                 "forget_old",
@@ -253,4 +253,58 @@ fn a_step_failing_for_good_holds_up_none_after_it() {
         );
         assert!(!*engine.parked.borrow());
     }
+}
+
+/// With the kept list unreadable, an expired invite whose secret the
+/// keystore can't delete now stays open: ended, its secret would be left in
+/// the keystore with nothing to delete it (SPEC §6.3). Another expired
+/// invite, whose secret goes, still ends and its requests are forgotten;
+/// the same holds for joins.
+#[test]
+fn an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays() {
+    let now = 1_800_000_000;
+    let case = json!({
+        "connected": false,
+        "invites": [
+            {"invite_id": "i0", "expires_at": now - 1},
+            {"invite_id": "i1", "expires_at": now - 1},
+        ],
+        "pending": [
+            {"invite_id": "j0", "meta": {"expires_at": now - 100}},
+            {"invite_id": "j1", "meta": {"expires_at": now - 100}},
+        ],
+        "keystore": {"invite/i0": "deferred", "join/j0": "deferred"},
+        "may_join": false,
+    });
+    let engine = Engine {
+        case: &case,
+        calls: RefCell::default(),
+        kv: RefCell::new(BTreeMap::from([(KEPT_SECRETS.to_owned(), "x".to_owned())])),
+        parked: RefCell::new(false),
+    };
+    let failure = block_on(expire::expire(&engine, now)).unwrap_err();
+    assert_eq!(failure.kind, Kind::Fails);
+    let calls = engine.calls.into_inner();
+    assert_eq!(
+        calls[..10],
+        [
+            "invites:open",
+            "delete:invite/i0",
+            "delete:invite/i1",
+            "set_invite_status:i1:expired",
+            "forget_invite_requests:[\"i1\"]",
+            "pending_joins",
+            "delete:join/j0",
+            "delete:join/j1",
+            "finish_join:j1:expired",
+            "emit:join_failed:j1:expired",
+        ]
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains(":i0:") || c.contains(":j0:")),
+        "{calls:?}"
+    );
+    assert_eq!(engine.kv.into_inner()[KEPT_SECRETS], "x", "never rewritten");
 }
