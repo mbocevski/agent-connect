@@ -611,6 +611,38 @@ def test_an_old_plain_seen_file_moves_into_the_encrypted_database(tmp_path: Path
     db.close()
 
 
+async def test_a_card_that_loads_late_tells_the_host(sockdir: Path, tmp_path: Path) -> None:
+    # A host that keeps the adapters' capabilities hears when the local
+    # agent's card loads after start, once, and reads the new card then.
+    uds = sockdir / "late.sock"
+    agent = AgentServer(HelloWorldExecutor(), "late", uds=uds)
+    adapter = A2AAdapter(
+        A2AOptions(
+            local_agent_url="http://localhost/",
+            local_agent_socket=uds,
+            receiver_uids=frozenset({os.geteuid()}),
+            data_dir=tmp_path,
+        )
+    )
+    told: list[Any] = []
+    adapter.bind_capabilities_changed(lambda: told.append(adapter.capabilities().agent_card))
+    await adapter.on_outbound(Sent())
+    assert adapter.capabilities().agent_card is None
+    assert told == [], "no card, nothing to tell"
+    await agent.start()
+    try:
+        d = delivery("m1", text("there now?"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        assert len(told) == 1
+        assert told[0] is not None
+        assert told[0] == adapter.capabilities().agent_card
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        assert len(told) == 1, "told once, not on every delivery"
+    finally:
+        await adapter.aclose()
+        await agent.stop()
+
+
 async def test_the_agent_going_away_after_its_card_is_a_retry(tmp_path: Path) -> None:
     agent = AgentServer(HelloWorldExecutor(), "brief")
     await agent.start()
