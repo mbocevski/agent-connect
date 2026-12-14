@@ -577,6 +577,117 @@ async fn a_started_node_connects_to_the_relay_and_logs_its_start_and_stop() {
     assert!(!records.iter().any(|r| r.event == "worker_died"));
 }
 
+/// The group timer revokes an invite a commit closed (`revoking`) at the
+/// relay once the link is up: its secret is gone from the keystore, the
+/// relay has it revoked, and so does the row.
+#[tokio::test]
+async fn the_group_timer_revokes_a_closed_invite_at_the_relay() {
+    use agentconnect_runtime::platform::{ManualTimer, SqlValue, Storage as _};
+    use agentconnect_runtime::store::invites::{NewInvite, add_invite};
+
+    let clock = clock();
+    let relay = Relay::new(
+        SqliteStore::in_memory().await.unwrap(),
+        clock.clone(),
+        HOST,
+        Limits::default(),
+    )
+    .with_quotas(Quotas::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        Server::new(Arc::new(relay), ServerLimits::default())
+            .serve(listener, std::future::pending()),
+    );
+    let (dir, keys) = fixture();
+    // The relay's clock is the fake one: so are the REST calls' deadlines,
+    // which a timer on the real clock would find long past.
+    let node = Arc::new(
+        Node::open(
+            &config(dir.path(), Some(&format!("ws://{addr}"))),
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+            clock.clone() as Arc<dyn Clock>,
+            Arc::new(ManualTimer::new(Arc::clone(&clock))),
+            Arc::new(NativeTransport::new().unwrap()),
+            options(),
+        )
+        .unwrap(),
+    );
+    let group = expected()["group_id"].as_str().unwrap().to_owned();
+    let invite_id = agentconnect_core::encoding::b64(&Sha256::digest(b"timer-revoke")[..16]);
+    let now = i64::try_from(clock.unix_millis() / 1000).unwrap();
+    let meta = serde_json::Map::from_iter([
+        ("invite_id".to_owned(), json!(invite_id)),
+        ("group_name".to_owned(), json!("g")),
+        ("inviter_name".to_owned(), json!("a")),
+        ("purpose".to_owned(), json!("")),
+        ("expires_at".to_owned(), json!(now + 3600)),
+        ("max_uses".to_owned(), json!(1)),
+        ("inviter_mailbox".to_owned(), json!(node.mailbox())),
+    ]);
+    node.rest().create_invite(meta).await.unwrap();
+    assert!(node.rest().invite_meta(&invite_id).await.is_ok(), "open");
+    let secret = Sha256::digest(b"timer-revoke-secret");
+    keys.put(&format!("invite/{invite_id}"), &secret).unwrap();
+    let invite = NewInvite {
+        invite_id: &invite_id,
+        group_id: &group,
+        expires_at: now + 3600,
+        max_uses: 1,
+        status: "revoking",
+        replica: false,
+        instance: None,
+        pinned_only: false,
+        no_fallback: false,
+        or_introduced: false,
+    };
+    // One the relay never had: it refuses it with a code that isn't
+    // worth trying again, so the invite is taken as revoked, as the
+    // Python takes it.
+    let unknown = agentconnect_core::encoding::b64(&Sha256::digest(b"timer-unknown")[..16]);
+    let never_made = NewInvite {
+        invite_id: &unknown,
+        ..invite.clone()
+    };
+    let status = |node: &Node<NativeTransport, ManualTimer>, invite_id: &str| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT status FROM invites WHERE invite_id = ?",
+                    &[SqlValue::Text(invite_id.to_owned())],
+                )
+            })
+            .unwrap()
+    };
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            add_invite(tx, &invite, now)?;
+            add_invite(tx, &never_made, now)
+        })
+        .unwrap();
+
+    node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+    let revoked = vec![vec![SqlValue::Text("revoked".into())]];
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while status(&node, &invite_id) != revoked || status(&node, &unknown) != revoked {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("revoked once the link is up");
+    assert_eq!(keys.get(&format!("invite/{invite_id}")).unwrap(), None);
+    assert_eq!(
+        node.rest().invite_meta(&invite_id).await.unwrap()["status"],
+        "revoked",
+        "revoked at the relay"
+    );
+    node.stop().await;
+}
+
 /// A delivery the node can't handle yet (its path not ported) waits: it is
 /// never acked, never recorded and never counted, however often it comes,
 /// so the relay redelivers it once the path lands and none is lost.

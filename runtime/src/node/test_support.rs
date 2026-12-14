@@ -31,6 +31,15 @@ pub(crate) fn node_on<M: crate::platform::Timer + 'static>(
     clock: Arc<FakeClock>,
     timer: Arc<M>,
 ) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
+    node_on_keys(clock, timer, Arc::new(MemoryKeyStore::new()))
+}
+
+/// [`node_on`] with `keys` as its keystore (the database key is put in it).
+pub(crate) fn node_on_keys<M: crate::platform::Timer + 'static>(
+    clock: Arc<FakeClock>,
+    timer: Arc<M>,
+    keys: Arc<dyn KeyStore>,
+) -> (tempfile::TempDir, Node<NativeTransport, M>, String) {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
     let expected: Value =
         serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -39,7 +48,6 @@ pub(crate) fn node_on<M: crate::platform::Timer + 'static>(
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata.join("data-dir").join(name), dir.path().join(name)).unwrap();
     }
-    let keys = Arc::new(MemoryKeyStore::new());
     keys.put(
         DB_KEY,
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
@@ -58,7 +66,7 @@ pub(crate) fn node_on<M: crate::platform::Timer + 'static>(
     let clock: Arc<dyn Clock> = clock;
     let node = Node::open(
         &cfg,
-        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        keys,
         clock,
         timer,
         Arc::new(NativeTransport::new().unwrap()),

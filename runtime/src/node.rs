@@ -41,6 +41,7 @@ mod event;
 mod events;
 mod floor;
 mod fresh;
+mod group_timer;
 mod groups;
 mod inbound;
 mod introductions;
@@ -166,10 +167,6 @@ pub struct Node<T: Transport, M: Timer> {
     identity: Arc<Identity>,
     /// The keystore it opened with: invite and join secrets are read and
     /// deleted through it while it runs.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the invites' timer and the join's Add read it")
-    )]
     keys: Arc<dyn KeyStore>,
     /// Signed REST calls to the relay (`Engine.rest`).
     rest: Arc<RelayRest<T, M>>,
@@ -190,6 +187,8 @@ pub struct Node<T: Transport, M: Timer> {
     events: events::EventsState,
     /// The received introductions' rates (`Introductions`).
     introductions: Mutex<crate::introductions::Introductions>,
+    /// Wakes the group timer (`GroupService.wake`).
+    group_wake: Arc<tokio::sync::Notify>,
     tokens: Tokens,
     isolation: std::sync::OnceLock<api::Isolation>,
     /// Whether the rules that count for nothing here were told this start
@@ -375,6 +374,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             inbound: inbound::InboundState::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             introductions: Mutex::new(crate::introductions::Introductions::new()),
+            group_wake: Arc::new(tokio::sync::Notify::new()),
             tokens,
             isolation: std::sync::OnceLock::new(),
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
@@ -390,10 +390,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The keystore the node opened with.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the invites' timer and the join's Add read it")
-    )]
     pub(crate) fn keys(&self) -> &dyn KeyStore {
         self.keys.as_ref()
     }
@@ -525,6 +521,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "sas", move || {
             let node = Arc::clone(&node);
             Box::pin(async move { node.sas_worker().await })
+        });
+        // The membership timer: the invites closed meanwhile revoked first.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "group_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.group_timer().await })
         });
         // SPEC 11.8's notices for the human: rules that count for nothing
         // here (`announce_inert`), read from the isolation the host set

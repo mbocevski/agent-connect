@@ -934,7 +934,7 @@ pub fn close_invites<H: InviteHost + ?Sized>(
 /// The store's, or a revocation that failed other than with a relay code.
 pub async fn revoke_closed_invites<H: InviteHost + ?Sized>(
     host: &H,
-    delay: &mut dyn Delay,
+    delay: &mut (dyn Delay + Send),
 ) -> Result<Option<f64>, GroupError> {
     let mut retry = false;
     for invite in host.invites("revoking")? {
