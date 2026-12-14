@@ -150,14 +150,19 @@ pub struct Capabilities {
     /// Its Agent Card, if it has one: checked against the card's schema
     /// when it is sent, never when it is set.
     pub agent_card: Option<Json>,
+    /// Whether an agent behind it answers the messages that trigger it: of
+    /// a group's adapters, a triggering message goes to the one that sent
+    /// what it replies to, else the first that answers.
+    pub answers: bool,
 }
 
 impl Default for Capabilities {
-    /// Python's: `text` and `data`, and no card.
+    /// Python's: `text` and `data`, no card, and it answers.
     fn default() -> Self {
         Self {
             accepts: vec!["text".into(), "data".into()],
             agent_card: None,
+            answers: true,
         }
     }
 }

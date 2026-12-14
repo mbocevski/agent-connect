@@ -948,8 +948,8 @@ async fn no_hand_over_starts_while_the_workers_end() {
 }
 
 /// An adapter that says nothing of its capabilities has Python's defaults:
-/// it accepts text and data and has no Agent Card; one that says answers
-/// its own.
+/// it accepts text and data, has no Agent Card, and answers what triggers
+/// it; one that says answers its own.
 #[test]
 fn an_adapters_capabilities_default_to_the_pythons() {
     struct Plain;
@@ -988,14 +988,17 @@ fn an_adapters_capabilities_default_to_the_pythons() {
                     "name".into(),
                     Json::String("Planner".into()),
                 )])),
+                answers: false,
             }
         }
     }
     let defaults = Capabilities::default();
     assert_eq!(defaults.accepts, ["text", "data"]);
     assert_eq!(defaults.agent_card, None);
+    assert!(defaults.answers);
     assert_eq!(Plain.capabilities(), defaults);
     let own = Carded.capabilities();
     assert_eq!(own.accepts, ["text"]);
     assert!(own.agent_card.is_some());
+    assert!(!own.answers);
 }
