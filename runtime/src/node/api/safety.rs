@@ -66,6 +66,11 @@ impl<T: Transport, M: Timer> SafetyHost for SafetyView<'_, '_, T, M> {
         let mut tx = self.tx.borrow_mut();
         policy::set_safety_overrides(&mut **tx, group_id, overrides).map_err(|e| failed(&e))
     }
+
+    fn agent_sees(&self, group_id: &str) -> Result<bool, Failure> {
+        let tx = self.tx.borrow();
+        Ok(!hidden(flags(&**tx, group_id).map_err(|e| failed(&e))?))
+    }
 }
 
 fn answered(out: Result<Json, SafetyError>) -> Result<Json, ApiError> {
@@ -90,17 +95,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// let in; or `500 internal`.
     pub fn safety_settings(&self, caller: &Caller<'_>, group_id: &str) -> Result<Json, ApiError> {
         let answer = self.api_tx(|tx| {
-            if !matches!(caller, Caller::Human(_)) && hidden(flags(&*tx, group_id)?) {
-                return Ok(Err(SafetyError::Refused(refuse(
-                    404,
-                    "not_found",
-                    "no such active group",
-                ))));
-            }
             let host = SafetyView::new(self, tx);
             Ok(match caller {
                 Caller::Human(proof) => safety::safety_settings(&host, proof, group_id),
-                Caller::Agent => safety::agent_safety_settings(&host, group_id),
+                Caller::Agent => safety::visible_to_agent(&host, group_id)
+                    .and_then(|group| safety::agent_safety_settings(&host, &group)),
                 Caller::Restricted => Err(SafetyError::Refused(refuse(
                     404,
                     "not_found",

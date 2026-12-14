@@ -2,9 +2,10 @@
 //! engine's do (`runtime-safety-read.json`): the human's
 //! (`safety::safety_settings`) and the agent's
 //! (`safety::agent_safety_settings`), on seeded copies of the data-directory
-//! fixture. The agent's refusal for a group it doesn't see is the node's
-//! (its tests); here, each group the agent was refused is one it doesn't see
-//! or that isn't active.
+//! fixture, the agent's through the visibility check
+//! (`safety::visible_to_agent`), so its refusals for a group it doesn't see
+//! are compared too. The node answers the check with its own rule (its
+//! tests); the host here with the rows' flags.
 
 use std::path::{Path, PathBuf};
 
@@ -70,6 +71,12 @@ impl SafetyHost for Host<'_> {
     fn set_overrides(&self, _: &str, _: &Map<String, Value>) -> Result<(), Failure> {
         unreachable!("the reads write nothing")
     }
+    fn agent_sees(&self, group_id: &str) -> Result<bool, Failure> {
+        self.store
+            .transaction(|tx| groups::get(tx, group_id))
+            .map(|g| g.is_some_and(|g| !g.hidden && !g.tier))
+            .map_err(failed)
+    }
 }
 
 fn answer(got: Result<Json, SafetyError>) -> Value {
@@ -117,20 +124,18 @@ fn the_safety_settings_read_as_the_pythons_for_both_callers() {
             let at = format!("case {c}, {g}");
             let human_read = answer(safety::safety_settings(&host, &human, g));
             assert_eq!(human_read, read["human"], "{at}, human");
-            let agent_read = answer(safety::agent_safety_settings(&host, g));
-            if read["agent"].get("ok").is_some() {
-                assert_eq!(agent_read, read["agent"], "{at}, agent");
-                continue;
-            }
-            refused += 1;
-            assert_eq!(read["agent"]["message"], "no such active group", "{at}");
-            let row = store.transaction(|tx| groups::get(tx, g)).unwrap();
-            let unseen = row.as_ref().is_none_or(|r| r.hidden || r.tier);
-            assert!(
-                unseen || human_read.get("error").is_some(),
-                "{at}: refused to the agent, though it sees the active group"
+            let agent_read = answer(
+                safety::visible_to_agent(&host, g)
+                    .and_then(|group| safety::agent_safety_settings(&host, &group)),
             );
+            assert_eq!(agent_read, read["agent"], "{at}, agent");
+            if read["agent"].get("error").is_some() && human_read.get("ok").is_some() {
+                refused += 1;
+            }
         }
     }
-    assert!(refused > 0, "the vectors refuse the agent somewhere");
+    assert!(
+        refused > 0,
+        "the vectors refuse the agent a group the human reads"
+    );
 }
