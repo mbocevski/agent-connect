@@ -819,8 +819,10 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
     # SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
     # takes the envelope: one that can't be, a control or format character,
     # a confusable letter, is never stored or shown.
+    # A mailbox id is ASCII: one that isn't (a lone surrogate among them,
+    # which the binding can't take as text) is none, without asking it.
     if not _short_str(env.get("msg_id")) or not (
-        isinstance(sender, str) and ac.is_mailbox_id(sender)
+        isinstance(sender, str) and sender.isascii() and ac.is_mailbox_id(sender)
     ):
         return "ids"
     if not isinstance(env.get("ct"), str) or not _canonical_b64(env["ct"]):

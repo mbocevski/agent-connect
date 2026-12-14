@@ -165,6 +165,9 @@ def test_envelope_shapes() -> None:
         ({"sender": "s" * 65}, "ids"),
         ({"sender": "s"}, "ids"),
         ({"sender": "s" * 21 + "\u202e"}, "ids"),
+        # A lone surrogate (json.loads makes one of "\ud800"): no mailbox id,
+        # and nothing the binding can take as text.
+        ({"sender": "s" * 21 + "\ud800"}, "ids"),
         ({"ct": None}, "ct"),
         ({"group_id": ""}, "group_id"),
         ({"epoch": -1}, "epoch"),
