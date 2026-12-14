@@ -225,18 +225,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// peer isn't told; the human hears `held_expired`, the agent
     /// `send_failed` for its own send.
     ///
+    /// Every item due is tried, whatever happens to another: one that
+    /// can't be dropped (a row the store refuses to change, say) is tried
+    /// again on the next pass and holds up no other, where the Python's
+    /// loop stops at it.
+    ///
     /// # Errors
     ///
-    /// The first failure; what came before it stays done.
+    /// The first failure, once every item due was tried; what was dropped
+    /// stays dropped.
     pub fn expire_held(&self) -> Result<(), Failure> {
         let items = self.transact(None, |t| NodeHolds::new(t).held_items())?;
         let now = self.now_secs();
+        let mut first = None;
         for item in items.iter().filter(|i| now >= i.expires_at) {
-            self.transact(None, |t| {
+            let dropped = self.transact(None, |t| {
                 held::drop_hold(&NodeHolds::new(t), item, "expired", "expired").map(drop)
-            })?;
+            });
+            if let Err(e) = dropped {
+                first.get_or_insert(e);
+            }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     /// One pass of the held-items timer (`_held_timer_step`): what is due
@@ -666,6 +676,57 @@ mod tests {
         );
         clock.advance(Duration::from_mins(30));
         assert_eq!(node.held_step().unwrap(), None, "nothing left held");
+    }
+
+    /// One item whose drop fails every time (here a trigger that refuses its
+    /// update) stops no other: every item due is tried, each in its own
+    /// transaction, and the first failure is still answered, so the timer
+    /// tries the failing one again.
+    #[tokio::test]
+    async fn an_item_that_cant_expire_holds_up_no_other() {
+        use crate::platform::FakeClock;
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = crate::node::test_support::node_on(
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        hold_one(&node, &group, "m-1");
+        hold_one(&node, &group, "m-2");
+        clock.advance(Duration::from_hours(2));
+        // The item the pass reaches first is the one that can't expire.
+        let items = node
+            .transact(None, |t| NodeHolds::new(t).held_items())
+            .unwrap();
+        let (first, other) = (items[0].msg_id.clone(), items[1].msg_id.clone());
+        let stuck = format!(
+            "CREATE TRIGGER stuck BEFORE UPDATE ON held WHEN old.msg_id = '{first}' \
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(&stuck, &[]).map(drop))
+            .unwrap();
+        assert!(node.expire_held().is_err(), "the first failure is answered");
+        let status = |msg_id: &str| {
+            count(
+                &node,
+                &format!("SELECT status FROM held WHERE msg_id = '{msg_id}'"),
+            )
+        };
+        assert_eq!(status(&first), SqlValue::Text("pending".into()));
+        assert_eq!(
+            status(&other),
+            SqlValue::Text("expired".into()),
+            "tried all the same"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TRIGGER stuck", &[]).map(drop))
+            .unwrap();
+        node.expire_held().unwrap();
+        assert_eq!(status(&first), SqlValue::Text("expired".into()));
     }
 
     /// The timer sleeps until the next item is due, or until a hold wakes
