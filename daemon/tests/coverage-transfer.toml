@@ -1195,6 +1195,28 @@ candidates = [
 ]
 note = ""
 
+["test_failure_labels.py::test_a_hostile_sender_is_never_recorded_as_it_came"]
+area = "failure_labels"
+reaches = "uses _failed_env from agentconnect.runtime.engine"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_fail_alone_paths.py::test_a_hostile_sender_is_recorded_by_its_digest_only",
+    "runtime/tests/node.rs::a_recorded_message_is_never_recorded_again_as_unchecked",
+    "harness/tests/test_floor.py::test_a_copy_never_carries_a_grant_the_sender_takes_back",
+]
+note = ""
+
+["test_failure_labels.py::test_a_sound_sender_is_recorded_as_it_came"]
+area = "failure_labels"
+reaches = "uses _failed_env from agentconnect.runtime.engine"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_fail_alone_paths.py::test_a_hostile_sender_is_recorded_by_its_digest_only",
+]
+note = ""
+
 ["test_failure_labels.py::test_placeholders_and_values"]
 area = "failure_labels"
 reaches = "uses _failure_labels from agentconnect.runtime.engine"

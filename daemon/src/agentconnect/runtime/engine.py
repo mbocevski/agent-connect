@@ -47,6 +47,7 @@ import json
 import random
 import re
 import secrets
+import unicodedata
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
 from dataclasses import dataclass, replace
@@ -517,6 +518,28 @@ def _retry_reason(e: BaseException) -> tuple[str | None, str]:
     return None, type(e).__name__
 
 
+def _bounded_sender(sender: str) -> bool:
+    """Whether a peer's ``sender`` may be recorded as it came: within the
+    envelope's bound, with no control character or line or paragraph
+    separator, so no record or report it reaches holds a peer's line break
+    or terminal escape."""
+    return 0 < len(sender) <= MAX_ID_LEN and not any(
+        unicodedata.category(c) == "Cc" or c in "\u2028\u2029" for c in sender
+    )
+
+
+def _failed_env(env: dict[str, Any]) -> dict[str, Any]:
+    """``env`` as a failure records it: a string ``sender`` that isn't
+    :func:`_bounded_sender` is replaced by ``invalid:<hex>``, the first 16
+    bytes of its SHA-256, so the same text gets the same record (its
+    redelivery is still recognised) and nothing of it is kept."""
+    sender = env.get("sender")
+    if not isinstance(sender, str) or _bounded_sender(sender):
+        return env
+    digest = hashlib.sha256(sender.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return {**env, "sender": f"invalid:{digest}"}
+
+
 def _failure_labels(env: dict[str, Any], event: Any) -> tuple[str, str, int, dict[str, Any] | None]:
     """What a failed message is reported with: the sender's identity, the
     message kind, its size and its inner message (``None`` if there is
@@ -525,7 +548,11 @@ def _failure_labels(env: dict[str, Any], event: Any) -> tuple[str, str, int, dic
     the identity, ``unknown`` for the kind, 0 for the size), so a report
     can't fail on the input that failed the message."""
     sender = env.get("sender")
-    identity = f"mailbox:{sender}" if isinstance(sender, str) else "unknown"
+    if isinstance(sender, str):
+        # A sender no record keeps (:func:`_failed_env`) is named by nothing of it.
+        identity = f"mailbox:{sender}" if _bounded_sender(sender) else "invalid"
+    else:
+        identity = "unknown"
     outer = env.get("kind")
     kind = outer if isinstance(outer, str) and outer in ENVELOPE_KINDS else "unknown"
     ct = env.get("ct")
@@ -2946,6 +2973,7 @@ class Engine:
         """Mark ``env``'s message failed in the inbox, unless it is recorded
         already; its group, if it names one. Unless the core ``checked`` its
         sender, under :func:`unchecked_sender`."""
+        env = _failed_env(env)
         sender, msg_id = inbox_sender(env), str(env["msg_id"])
         row = sender if checked else unchecked_sender(env)
         named = env.get("group_id")
@@ -3004,6 +3032,7 @@ class Engine:
         (a redelivery is then handled again), and the failure is reported
         against no member (:func:`_failure_sender`): all such failures of a
         group count together."""
+        raw, env = env, _failed_env(env)
         sender, msg_id = str(env["sender"]), str(env["msg_id"])
         row = inbox_sender(env) if checked else unchecked_sender(env)
         state = self.store.inbox_state(inbox_sender(env), msg_id) or self.store.inbox_state(
@@ -3017,7 +3046,7 @@ class Engine:
         group = None if group_id is None else self.store.group(group_id)
         etype = event.get("type") if isinstance(event, dict) else None
         self.failpoints.hit("poison.report")
-        identity, kind, size, inner = _failure_labels(env, event)
+        identity, kind, size, inner = _failure_labels(raw, event)
         identity, audited, claimed = _failure_sender(identity, checked)
         # The type only: an exception's text may quote what it handled.
         reason = type(error).__name__
