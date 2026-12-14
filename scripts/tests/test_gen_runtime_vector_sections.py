@@ -92,5 +92,7 @@ def test_a_section_for_a_file_the_generator_writes_itself_is_refused(tmp_path: P
 
 def test_the_sections_in_the_repository_write_files_that_have_an_entry() -> None:
     manifest = (REPO / "testdata" / "MANIFEST.json").read_text(encoding="utf-8")
-    for out in gen.section_outputs():
+    # Only the names are looked at, so the vectors aren't made: that took ten
+    # seconds and more on a busy machine, for nothing the test reads.
+    for out in gen.section_files():
         assert out.name in manifest or (REPO / "testdata" / "manifest.d" / out.name).exists()
