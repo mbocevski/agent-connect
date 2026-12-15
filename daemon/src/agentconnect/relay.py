@@ -35,8 +35,10 @@ LOG = log.get("agentconnect.relay")
 def on_loopback(url: str) -> bool:
     """Whether ``url`` names this host: ``localhost`` or a loopback
     literal. Such a relay is reached directly, never through a proxy from
-    the environment; a remote relay honours ``HTTP(S)_PROXY`` and
-    ``ALL_PROXY``, which an operator may need."""
+    the environment; a remote relay is reached through the one the
+    environment names, which an operator may need: the WebSocket takes
+    ``WSS_PROXY``, ``SOCKS_PROXY`` or ``HTTPS_PROXY`` (``websockets``), REST
+    ``HTTPS_PROXY`` or ``ALL_PROXY`` (``httpx``)."""
     try:
         host = urlsplit(url).hostname
     except ValueError:
@@ -46,9 +48,14 @@ def on_loopback(url: str) -> bool:
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # An IPv4-mapped address (::ffff:127.0.0.1) is its IPv4 address. Unwrapped
+    # here, since `is_loopback` only says so from CPython 3.12.4 and 3.13.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
 
 
 # The relay's frame limit is 2 MiB of JSON; leave headroom.

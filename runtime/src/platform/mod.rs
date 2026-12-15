@@ -19,10 +19,14 @@ mod keystore;
 #[cfg(feature = "native")]
 mod native;
 mod pinned;
+#[cfg(feature = "native")]
+pub mod proxy;
 mod spawn;
 pub(crate) mod storage;
 mod timer;
 mod transport;
+#[cfg(feature = "native")]
+mod tunnel;
 
 pub use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
 pub use failpoints::{Action, ArmedFailpoints, FailpointError, Failpoints, NoFailpoints};

@@ -451,9 +451,12 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "relay_url",
         "required",
         "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A remote relay "
-        "is reached through `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` when one is set "
-        "(`NO_PROXY` excepted); a loopback one (`localhost`, 127.0.0.0/8, `::1`) always "
-        "directly.",
+        "is reached through the HTTP proxy the environment names, if any: the WebSocket "
+        "takes `WSS_PROXY`, then `SOCKS_PROXY`, then `HTTPS_PROXY`; REST requests take "
+        "`HTTPS_PROXY`, then `ALL_PROXY`. `NO_PROXY` names hosts reached directly (each "
+        "client matches it its own way), and a lowercase variable wins over its uppercase "
+        "one. A SOCKS proxy isn't supported: the connection fails, it doesn't go direct. A "
+        "loopback relay (`localhost`, 127.0.0.0/8, `::1`) is always reached directly.",
         "AC_RELAY_URL",
     ),
     ConfigKey(

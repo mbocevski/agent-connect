@@ -18,7 +18,16 @@ from agentconnect.relay import NotConnectedError, RelayLink, b64, on_loopback
 
 @pytest.mark.parametrize(
     "url",
-    ["ws://localhost:8080", "http://127.0.0.1", "ws://127.8.9.10:1", "http://[::1]:8080/v0"],
+    [
+        "ws://localhost:8080",
+        "http://127.0.0.1",
+        "ws://127.8.9.10:1",
+        "http://[::1]:8080/v0",
+        # IPv4-mapped loopback, on every interpreter (CPython 3.12.3 says
+        # no by itself).
+        "wss://[::ffff:127.0.0.1]",
+        "ws://[::ffff:7f08:90a]:1",
+    ],
 )
 def test_this_host_is_reached_directly(url: str) -> None:
     assert on_loopback(url)
@@ -31,6 +40,8 @@ def test_this_host_is_reached_directly(url: str) -> None:
         "ws://localhost.example.org",
         "ws://192.0.2.7:8080",
         "ws://[2001:db8::1]",
+        "ws://[::ffff:192.0.2.7]",
+        "ws://[::127.0.0.1]",  # IPv4-compatible, not mapped: not this host
         "ws://[::1",  # not a URL
         "relay.example.org",  # no host to read
         "",
