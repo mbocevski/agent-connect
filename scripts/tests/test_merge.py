@@ -255,7 +255,10 @@ def test_a_flagged_title_on_a_dependabot_pr_is_refused(tmp_path: Path) -> None:
     assert "AI-tool attribution" in result.stderr
 
 
-CHECKS = json.dumps([{"name": "ci-ok", "bucket": "pass"}])
+MACOS = "platforms / test (macos-arm64)"
+LINUX_ARM = "platforms / test (linux-arm64)"
+CI_OK = {"name": "ci-ok", "bucket": "pass"}
+CHECKS = json.dumps([CI_OK, {"name": MACOS, "bucket": "pass"}])
 QUEUED = json.dumps(
     {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}}
 )
@@ -347,6 +350,195 @@ def test_without_a_queue_a_green_pr_is_squash_merged_bound_to_its_head(tmp_path:
     assert "--body  " in merge or merge.rstrip().endswith("--body")
     # Bound to the head that was checked, so a push in between is refused.
     assert "--match-head-commit abc123" in merge
+
+
+# -- macOS: a pull request merged by itself has passed there ---------------------------
+#
+# CI leaves the macOS job out of a pull request's run when a batch can test it
+# (TESTING.md). Merged without a batch, the pull request's own run is all there
+# is, so it has to include macOS, or to have needed no platform job at all.
+
+
+def _merge_with(tmp_path: Path, checks: list[dict[str, str]]) -> subprocess.CompletedProcess[str]:
+    return _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=json.dumps(checks),
+        FAKE_QUEUE_JSON=NO_QUEUE,
+    )
+
+
+def _not_merged(tmp_path: Path) -> bool:
+    return not [line for line in _calls(tmp_path).splitlines() if line.startswith("merge ")]
+
+
+def test_a_pr_whose_run_left_macos_out_is_not_merged_by_itself(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": LINUX_ARM, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert "merge refused: #7 has no macOS result" in result.stderr
+    # The way out, as it is typed.
+    assert "'just merge-train --batch 7'" in result.stderr
+    assert "the 'macos' label" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_pr_with_no_platform_check_at_all_is_not_merged_by_itself(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("bucket", ["pending", "fail", "cancel", "skipping", "", "passed"])
+def test_a_macos_job_that_hasnt_passed_refuses_the_merge(tmp_path: Path, bucket: str) -> None:
+    result = _merge_with(
+        tmp_path,
+        [CI_OK, {"name": MACOS, "bucket": bucket}, {"name": "platforms", "bucket": "pass"}],
+    )
+    assert result.returncode == 1
+    assert f"the macOS job of #7 ('{MACOS}') has not passed (it is: {bucket})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_pr_that_needed_no_platform_job_merges_without_one(tmp_path: Path) -> None:
+    """A change to documents alone: `changes` skipped the platform jobs."""
+    result = _merge_with(tmp_path, [CI_OK, {"name": "platforms", "bucket": "skipping"}])
+    assert result.returncode == 0, result.stderr
+    assert "macOS: not needed, the platform jobs were skipped for this change" in result.stdout
+    assert not _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("bucket", ["pass", "pending", "fail", "cancel", ""])
+def test_only_a_skip_of_the_platform_jobs_stands_in_for_macos(tmp_path: Path, bucket: str) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": "platforms", "bucket": bucket}])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "platforms / test (macos-arm64) ",
+        "platforms / test (macos-arm64)x",
+        "x platforms / test (macos-arm64)",
+        "test (macos-arm64)",
+        "Platforms / test (macos-arm64)",
+        "nightly / platforms / test (macos-arm64)",
+    ],
+)
+def test_no_other_checks_name_counts_as_the_macos_job(tmp_path: Path, name: str) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": name, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_a_skipped_platform_job_doesnt_excuse_a_macos_job_that_failed(tmp_path: Path) -> None:
+    result = _merge_with(
+        tmp_path,
+        [CI_OK, {"name": MACOS, "bucket": "fail"}, {"name": "platforms", "bucket": "skipping"}],
+    )
+    assert result.returncode == 1
+    assert "has not passed (it is: fail)" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+# -- two checks of one name -------------------------------------------------------------
+#
+# A name can be listed twice (a re-run, a second workflow with a job of that
+# name). Every check of the name has to say the same: the first one listed is
+# not the answer.
+
+
+def _both_orders(*checks: dict[str, str]) -> list[list[dict[str, str]]]:
+    return [list(checks), list(reversed(checks))]
+
+
+@pytest.mark.parametrize("other", ["fail", "pending", "skipping", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_required_check_listed_twice_has_to_have_passed_both_times(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders(CI_OK, {"name": "ci-ok", "bucket": other})[order]
+    result = _merge_with(tmp_path, [*twice, {"name": MACOS, "bucket": "pass"}])
+    assert result.returncode == 1
+    assert f"required check 'ci-ok': {other}" in result.stderr
+    assert "required checks are not all green" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("other", ["fail", "pending", "skipping", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders({"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": other})
+    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    assert result.returncode == 1
+    assert f"has not passed (it is: {other})" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+@pytest.mark.parametrize("other", ["pass", "fail", "pending", "cancel", ""])
+@pytest.mark.parametrize("order", [0, 1])
+def test_the_platform_jobs_count_as_skipped_only_when_every_such_check_is(
+    tmp_path: Path, other: str, order: int
+) -> None:
+    twice = _both_orders(
+        {"name": "platforms", "bucket": "skipping"}, {"name": "platforms", "bucket": other}
+    )
+    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
+
+
+def test_checks_listed_twice_that_agree_are_taken(tmp_path: Path) -> None:
+    passed = [CI_OK, CI_OK, {"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": "pass"}]
+    assert _merge_with(tmp_path, passed).returncode == 0
+    again = tmp_path / "again"
+    again.mkdir()
+    skipped = {"name": "platforms", "bucket": "skipping"}
+    result = _merge_with(again, [CI_OK, skipped, skipped])
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_macos_pass_is_said_in_the_output(tmp_path: Path) -> None:
+    result = _merge_with(tmp_path, [CI_OK, {"name": MACOS, "bucket": "pass"}])
+    assert result.returncode == 0, result.stderr
+    assert f"macOS: '{MACOS}' passed on this head" in result.stdout
+
+
+def test_with_a_merge_queue_the_macos_rule_is_not_applied(tmp_path: Path) -> None:
+    """A queue takes no batch, so there would be no way in; the repository has
+    none, and CONTRIBUTING.md says what to settle before it gets one."""
+    result = _run(
+        tmp_path,
+        _pr_with_ids(),
+        _sigs(("aaa1111", GOOD)),
+        FAKE_CHECKS_JSON=json.dumps([CI_OK]),
+        FAKE_ENQUEUE_JSON=QUEUED,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_macos_checks_name_is_the_one_ci_gives_it() -> None:
+    workflows = REPO / ".github" / "workflows"
+    ci = (workflows / "ci.yml").read_text(encoding="utf-8")
+    platforms = (workflows / "platform-tests.yml").read_text(encoding="utf-8")
+    assert "\n  platforms:\n" in ci
+    assert "    name: test (${{ matrix.name }})\n" in platforms
+    assert '"name":"macos-arm64"' in platforms
+    assert '"name":"linux-arm64"' in platforms
+    for script in ("merge.sh", "merge-train.sh"):
+        text = (REPO / "scripts" / script).read_text(encoding="utf-8")
+        assert f"macos_check='{MACOS}'" in text, script
+        assert "platforms_job='platforms'" in text, script
+    assert f"linux_arm_check='{LINUX_ARM}'" in (REPO / "scripts" / "merge-train.sh").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_without_a_queue_a_branch_behind_main_is_refused(tmp_path: Path) -> None:

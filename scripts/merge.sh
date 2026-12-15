@@ -5,7 +5,10 @@
 # Refuses unless: PR is open, not draft, targets main, has no do-not-merge
 # label, has no merge conflicts, has only GitHub-verified (signed) commits, has
 # a Conventional Commit title, and every check listed in
-# .github/required-checks.txt has passed on the PR.
+# .github/required-checks.txt has passed on the PR. Merged by itself (no merge
+# queue, no train branch) it must also have passed on macOS, which its own run
+# includes only for a PR no batch will take or one with the `macos` label; any
+# other goes in through `just merge-train --batch`.
 #
 # Then, if main has a merge queue (scripts/has-merge-queue.sh; GitHub offers
 # them to organisation-owned repositories only), it puts the PR in the queue,
@@ -152,16 +155,50 @@ jq -r '.title + "\n" + (.body // "")' <<<"$pr_json" \
     || fail "PR title/body contains AI-tool attribution or tooling references"
 
 checks_json="$(gh pr checks "$pr" --json name,bucket 2>/dev/null || echo '[]')"
+# What the checks of one name say together: "pass" when there is at least one
+# and every one of them passed, "missing" when there is none, and otherwise
+# what the first that didn't pass says. A name can be listed twice (a re-run, a
+# job of the same name in another workflow), and the first one listed is not
+# the answer.
+verdict_of() {
+    jq -r --arg n "$1" '[.[] | select(.name == $n) | (.bucket // "")] | if length == 0 then "missing" elif all(.[]; . == "pass") then "pass" else ([.[] | select(. != "pass")][0]) end' <<<"$checks_json"
+}
 missing=0
 while IFS= read -r check; do
     [[ -z "$check" || "$check" == \#* ]] && continue
-    bucket="$(jq -r --arg n "$check" '[.[] | select(.name == $n)][0].bucket // "missing"' <<<"$checks_json")"
+    bucket="$(verdict_of "$check")" || fail "couldn't read the checks of #$pr"
     if [[ "$bucket" != "pass" ]]; then
         echo "  required check '$check': $bucket" >&2
         missing=1
     fi
 done <"$root/.github/required-checks.txt"
 [[ "$missing" -eq 0 ]] || fail "required checks are not all green"
+
+# macOS. CI leaves the macOS job out of a pull request's run when a batch can
+# test it: the batch's run, on its train branch, has every job, and a PR of a
+# batch merges on that run (below). Merged by itself, the PR's own run is all
+# that tested it, so it has to have passed on macOS: its run includes the job
+# when no batch will take the PR (it changes .github/, a bot wrote it, it comes
+# from a fork) or when it carries the `macos` label. The one PR that needs no
+# macOS result is one whose change needed no platform job at all, which shows
+# as the `platforms` job skipped. Not with a merge queue, which takes no batch.
+macos_check='platforms / test (macos-arm64)'
+platforms_job='platforms'
+if [[ "$queue" == 0 && -z "$train" ]]; then
+    macos="$(verdict_of "$macos_check")" || fail "couldn't read the checks of #$pr"
+    case "$macos" in
+        pass) echo "macOS: '$macos_check' passed on this head" ;;
+        missing)
+            # Skipped: there is such a check, and every one of them says so.
+            skipped="$(jq -r --arg n "$platforms_job" '[.[] | select(.name == $n) | .bucket] | length > 0 and all(.[]; . == "skipping")' <<<"$checks_json")" \
+                || fail "couldn't read the checks of #$pr"
+            [[ "$skipped" == "true" ]] \
+                || fail "#$pr has no macOS result: its run left the macOS job out, as it does for a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
+            echo "macOS: not needed, the platform jobs were skipped for this change"
+            ;;
+        *) fail "the macOS job of #$pr ('$macos_check') has not passed (it is: $macos)" ;;
+    esac
+fi
 
 # A PR of a tested batch: everything the header lists. Sets main_before to the
 # main it checked and landing_tree to the tree the merge has to leave there.

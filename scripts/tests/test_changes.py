@@ -230,6 +230,66 @@ def test_all_runs_everything_even_with_docs_only_paths() -> None:
     assert ran(everything=True) == set(JOBS)
 
 
+# --- macOS on a pull request ---
+
+WORKFLOW_PATHS = (
+    ".github/workflows/ci.yml",
+    ".github/actions/scan-image/action.yml",
+    ".github/required-checks.txt",
+    ".github/x",
+)
+OTHER_PATHS = (
+    "core/src/lib.rs",
+    "daemon/agentconnect/cli.py",
+    "docs/api.md",
+    "scripts/changes.py",
+    "justfile",
+    ".github",
+    ".githubx/workflows/ci.yml",
+    "docs/.github/workflows/ci.yml",
+    " .github/workflows/ci.yml",
+    "no-rule-places-this",
+)
+
+
+@pytest.mark.parametrize("path", WORKFLOW_PATHS)
+def test_a_change_under_dot_github_asks_for_macos_on_the_pull_request(path: str) -> None:
+    """Such a pull request can't go in a batch, whose run would test it on
+    macOS, so its own run has to."""
+    assert ch.classify([path])["platform_macos"] == "true"
+    assert ch.classify(["docs/api.md", path, "core/src/lib.rs"])["platform_macos"] == "true"
+
+
+@pytest.mark.parametrize("path", OTHER_PATHS)
+def test_no_other_change_asks_for_macos_on_the_pull_request(path: str) -> None:
+    out = ch.classify([path])
+    assert out["platform_macos"] == "false"
+    assert ch.classify([])["platform_macos"] == "false"
+
+
+def test_a_run_of_everything_includes_macos() -> None:
+    assert ch.classify(["docs/api.md"], everything=True)["platform_macos"] == "true"
+    assert ch.classify([], everything=True)["platform_macos"] == "true"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("path", WORKFLOW_PATHS + OTHER_PATHS)
+def test_the_rule_is_the_one_that_keeps_a_pull_request_out_of_a_batch(path: str) -> None:
+    """scripts/merge-train.sh refuses a batch a pull request whose changes
+    include a path under .github/. The two have to agree: what a batch won't
+    test on macOS, the pull request's own run does."""
+    train = (REPO / "scripts" / "merge-train.sh").read_text(encoding="utf-8")
+    rule = '[[ "$path" != .github/* ]] || workflow=1'
+    assert rule in train
+    refused = subprocess.run(
+        ["bash", "-c", f'workflow=0; path="$1"; {rule}; echo "$workflow"', "bash", path],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert (refused == "1") == (ch.classify([path])["platform_macos"] == "true")
+
+
 def test_group_outputs() -> None:
     out = ch.classify(["relay/src/lib.rs", "docs/x.md"])
     assert (out["rust"], out["python"], out["docs"], out["ci"]) == (
