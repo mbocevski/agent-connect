@@ -18,10 +18,12 @@ use agentconnect_core::group::{Group, MemberInfo};
 use agentconnect_core::{Client, SqliteStore};
 
 use super::api::hosts::ApiHost;
-use super::apply::Forks;
+use super::apply::{Forks, run_to_end};
+use super::fresh::FreshTx;
 use super::inbound::{not_ported, storage};
 use super::tx::InTx;
 use crate::forkwatch;
+use crate::freshness;
 use crate::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost,
     RevokeFailure, Revoked,
@@ -34,8 +36,6 @@ use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
 use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
 
-/// Epoch freshness's hooks (`Freshness.entered_epoch`, `after_commit`).
-const FRESHNESS: &str = "freshness";
 /// The floor after a commit (`Floor.after_commit`).
 const FLOOR: &str = "floor";
 /// The held messages of a group that is gone (`_drop_group_holds`).
@@ -115,6 +115,12 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     /// The port a seam hit, if one did: the first one.
     pub(super) fn seam(&self) -> Option<&'static str> {
         self.seam.get()
+    }
+
+    /// Hit a seam no port ever closes, for tests of what a seam hit does.
+    #[cfg(test)]
+    pub(super) fn hit_for_tests(&self) -> GroupError {
+        self.hit("tests")
     }
 
     /// The groups' answer, unless the random source failed on the way: a
@@ -236,6 +242,16 @@ fn fork_error(e: forkwatch::Error) -> GroupError {
     match e {
         forkwatch::Error::Storage(e) => GroupError::from(e),
         forkwatch::Error::State(what) => GroupError::Corrupt(what.into()),
+    }
+}
+
+/// A freshness hook's failure as the groups take it, its kind kept: one
+/// that fails alone (a stored state this runtime wouldn't write, a lock
+/// order broken) fails the message alone, anything else is retried.
+fn fresh_error(f: Failure) -> GroupError {
+    match f.kind {
+        Kind::Fails => GroupError::Corrupt(f.reason),
+        _ => GroupError::Failed(f.reason),
     }
 }
 
@@ -398,8 +414,10 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
         self.stored(|tx| kv::delete(tx, key))
     }
 
-    fn freshness_entered_epoch(&self, _: &str, _: i64) -> Result<(), GroupError> {
-        Err(self.hit(FRESHNESS))
+    /// This instance is in `epoch` now (`Freshness.entered_epoch`), in the
+    /// message's transaction.
+    fn freshness_entered_epoch(&self, group_id: &str, epoch: i64) -> Result<(), GroupError> {
+        freshness::entered_epoch(&FreshTx::new(self.t), group_id, epoch).map_err(GroupError::from)
     }
 
     fn connection_ended(
@@ -518,13 +536,19 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         ready(Err(self.hit(FLOOR)))
     }
 
+    /// A merged commit's newcomers and policy (`Freshness.after_commit`),
+    /// in the message's transaction: its events are told and the timer
+    /// woken once it commits.
     fn freshness_after_commit<'r>(
         &'r self,
-        _: &'r str,
-        _: &'r Json,
-        _: &'r [String],
+        group_id: &'r str,
+        summary: &'r Json,
+        joined: &'r [String],
     ) -> Followup<'r> {
-        ready(Err(self.hit(FRESHNESS)))
+        let host = FreshTx::new(self.t);
+        let done = run_to_end(freshness::after_commit(&host, group_id, summary, joined))
+            .unwrap_or_else(|| Err(storage("suspended")));
+        ready(done.map_err(fresh_error))
     }
 
     fn sas_on_epoch_changed(&self, group_id: &str, committer: &str) -> Result<(), GroupError> {
@@ -905,12 +929,6 @@ mod tests {
                 assert!(failure.reason.contains(port), "{port}");
             };
             let run = |f: Followup<'_>| crate::node::apply::run_to_end(f).unwrap().is_err();
-            check(FRESHNESS, &|h| {
-                h.freshness_entered_epoch(&group, 1).is_err()
-            });
-            check(FRESHNESS, &|h| {
-                run(h.freshness_after_commit(&group, &Json::Null, &[]))
-            });
             check(FLOOR, &|h| {
                 run(h.floor_after_commit(&group, &Json::Null, &[]))
             });
@@ -927,9 +945,9 @@ mod tests {
             });
             // The first seam hit is the one named.
             let h = GroupsHost::new(t);
-            let _ = crate::node::apply::run_to_end(h.floor_after_commit(&group, &Json::Null, &[]));
+            let _ = h.hit_for_tests();
             let _ = h.forget_secret("s");
-            assert_eq!(h.seam(), Some(FLOOR));
+            assert_eq!(h.seam(), Some("tests"));
             // An empty notice is nothing to tell.
             let h = GroupsHost::new(t);
             h.notify_soon(Vec::new());
@@ -1209,5 +1227,180 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    // -- epoch freshness's hooks ----------------------------------------------
+
+    /// `freshness = {interval: 60, identities: 1}` on the group, as stored.
+    fn freshness_on(
+        t: &InTx<'_, crate::platform::NativeTransport, crate::platform::TokioTimer>,
+        group: &str,
+    ) {
+        t.stored(|tx| {
+            tx.execute(
+                r#"UPDATE groups SET policy = json_set(policy, '$.freshness',
+                   json('{"interval": 60, "identities": 1}')) WHERE group_id = ?"#,
+                &[SqlValue::Text(group.into())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    }
+
+    /// The group's stored freshness, read in `t`.
+    fn fresh_state(
+        t: &InTx<'_, crate::platform::NativeTransport, crate::platform::TokioTimer>,
+        group: &str,
+    ) -> Option<crate::freshness::State> {
+        t.stored(|tx| kv::get(tx, &format!("freshness/{group}")))
+            .unwrap()
+            .map(|raw| crate::freshness::State::from_json(&raw).unwrap())
+    }
+
+    #[allow(clippy::cast_precision_loss)] // seconds
+    fn secs(node: &Native) -> f64 {
+        node.clock.unix_millis() as f64 / 1000.0
+    }
+
+    /// A merged commit's epoch is the one this instance entered, now: the
+    /// stored state keeps it, through the groups' host, with no seam.
+    #[tokio::test]
+    async fn the_epoch_a_commit_enters_is_recorded() {
+        let (_dir, node, group) = node();
+        let now = secs(&node);
+        node.transact(None, |t| {
+            freshness_on(t, &group);
+            t.stored(|tx| {
+                kv::set(
+                    tx,
+                    &format!("freshness/{group}"),
+                    &crate::freshness::State::new(BTreeSet::new(), BTreeSet::new()).to_json(),
+                )
+            })?;
+            let h = GroupsHost::new(t);
+            h.freshness_entered_epoch(&group, 7).unwrap();
+            assert_eq!(h.seam(), None);
+            assert_eq!(fresh_state(t, &group).unwrap().entered, Some((7, now)));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// After a merged commit: a newcomer waits to count, and a policy that
+    /// turned `freshness` on starts the state stale and tells the human,
+    /// as `Freshness.after_commit` does; the timer wakes once it commits.
+    #[tokio::test]
+    async fn after_a_commit_a_newcomer_waits_and_freshness_starts_stale() {
+        let (_dir, node, group) = node();
+        let now = secs(&node);
+        let woken = node.fresh.wake.notified();
+        tokio::pin!(woken);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        node.transact(None, |t| {
+            freshness_on(t, &group);
+            t.stored(|tx| {
+                tx.execute(
+                    "INSERT INTO members (group_id, identity, role, instances) \
+                     VALUES (?, 'ac:v0:new', 'member', '[]')",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })?;
+            let h = GroupsHost::new(t);
+            let summary = pyjson::loads(br#"{"epoch": 3}"#, 4).unwrap();
+            let joined = vec!["ac:v0:new".to_owned()];
+            crate::node::apply::run_to_end(h.freshness_after_commit(&group, &summary, &joined))
+                .unwrap()
+                .unwrap();
+            assert_eq!(h.seam(), None);
+            let state = fresh_state(t, &group).unwrap();
+            assert!(state.stale, "stale from the start");
+            assert_eq!(state.turns, 1);
+            assert_eq!(state.entered, Some((3, now)));
+            assert!(!state.countable.contains("ac:v0:new"), "waits to count");
+            assert_eq!(
+                state.newcomers.get("ac:v0:new"),
+                Some(&(3, BTreeSet::new()))
+            );
+            Ok(())
+        })
+        .unwrap();
+        let told = node
+            .transact(None, |t| {
+                t.stored(|tx| {
+                    tx.query(
+                        "SELECT data FROM events WHERE group_id = ? AND type = 'group_stale'",
+                        &[SqlValue::Text(group.clone())],
+                    )
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            told,
+            [vec![SqlValue::Text(
+                r#"{"reason": "too_few_heard", "heard": 0, "needed": 1}"#.into()
+            )]]
+        );
+        assert!(woken.as_mut().poll(&mut cx).is_ready(), "the timer woke");
+    }
+
+    /// The hook wakes the timer only once its transaction commits.
+    #[tokio::test]
+    async fn the_hook_wakes_the_timer_only_after_the_commit() {
+        let (_dir, node, group) = node();
+        let rolled = node.transact(None, |t| {
+            freshness_on(t, &group);
+            let h = GroupsHost::new(t);
+            let summary = pyjson::loads(br#"{"epoch": 1}"#, 4).unwrap();
+            crate::node::apply::run_to_end(h.freshness_after_commit(&group, &summary, &[]))
+                .unwrap()
+                .unwrap();
+            Err::<(), _>(not_ported("test roll back"))
+        });
+        assert!(rolled.is_err());
+        let woken = node.fresh.wake.notified();
+        tokio::pin!(woken);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(woken.as_mut().poll(&mut cx).is_pending(), "rolled back");
+    }
+
+    /// A store failure in the hooks is retried; a freshness state this
+    /// runtime wouldn't write fails the message alone.
+    #[tokio::test]
+    async fn a_store_failure_retries_and_a_corrupt_state_fails_alone() {
+        let (_dir, node, group) = node();
+        let summary = pyjson::loads(br#"{"epoch": 1}"#, 4).unwrap();
+        node.transact(None, |t| {
+            freshness_on(t, &group);
+            t.stored(|tx| kv::set(tx, &format!("freshness/{group}"), "not json"))?;
+            let h = GroupsHost::new(t);
+            let e = h.freshness_entered_epoch(&group, 2).unwrap_err();
+            let failure = h.failure(&group, e);
+            assert_eq!(
+                (failure.kind, failure.reason.as_str()),
+                (Kind::Fails, "CorruptRow")
+            );
+            let e = crate::node::apply::run_to_end(h.freshness_after_commit(&group, &summary, &[]))
+                .unwrap()
+                .unwrap_err();
+            let failure = h.failure(&group, e);
+            assert_eq!(failure.kind, Kind::Fails);
+            assert_eq!(h.seam(), None);
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+        node.transact(None, |t| {
+            t.stored(|tx| tx.execute("DROP TABLE kv", &[]).map(drop))?;
+            let h = GroupsHost::new(t);
+            let e = h.freshness_entered_epoch(&group, 2).unwrap_err();
+            assert_eq!(h.failure(&group, e).kind, Kind::Transient);
+            let e = crate::node::apply::run_to_end(h.freshness_after_commit(&group, &summary, &[]))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(h.failure(&group, e).kind, Kind::Transient);
+            assert_eq!(h.seam(), None);
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
     }
 }

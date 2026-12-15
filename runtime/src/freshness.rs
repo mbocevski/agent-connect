@@ -24,7 +24,9 @@ use crate::store::{GroupRow, MemberRow};
 
 mod timer;
 
-pub use timer::{SendError, Timer, TimerHost, after_commit, entered_epoch, seal, settle_anchored};
+pub use timer::{
+    Mark, SendError, Timer, TimerHost, after_commit, entered_epoch, seal, settle_anchored,
+};
 
 /// The beacon's kind.
 pub const BEACON: &str = "control.beacon";
@@ -573,8 +575,10 @@ pub fn would_hold(
 
 // -- hearing beacons -------------------------------------------------------------
 
-/// What hearing a beacon writes through the runtime.
-pub trait FreshHost: FreshRead + Sync {
+/// What hearing a beacon writes through the runtime. Not `Sync`: the
+/// node's host works over one of its transactions, which stays on its
+/// thread, and drives the hooks to their end there.
+pub trait FreshHost: FreshRead {
     /// Store `value` under `key` (`kv_set`).
     ///
     /// # Errors

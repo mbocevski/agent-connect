@@ -58,7 +58,7 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 
 /// A uniform draw in `[0, 1)` from `rng`; 1.0 (the slower choice) if the
 /// source fails, as [`crate::backoff::Backoff`] draws its jitter.
-fn unit(rng: &Rng) -> f64 {
+pub(super) fn unit(rng: &Rng) -> f64 {
     rng.array::<8>().map_or(1.0, |b| {
         f64::from_bits(0x3FF0_0000_0000_0000 | (u64::from_be_bytes(b) >> 12)) - 1.0
     })
