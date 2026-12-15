@@ -40,7 +40,7 @@ pub struct Inspect {
 }
 
 /// `POST /v0/knocks`'s body, as the knock service is asked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Knock {
     /// The listing reference.
     pub listing: String,
@@ -56,6 +56,18 @@ pub struct Knock {
     /// human names one.
     pub owner_domain: Option<String>,
 }
+
+// The note is the knocker's own words: never shown.
+crate::redact::redacting_debug!(Knock {
+    shown: [
+        listing,
+        listing_sha256,
+        display_name,
+        domain_check,
+        owner_domain
+    ],
+    hidden: [note],
+});
 
 fn bad(message: String) -> ApiError {
     ApiError::new(400, "bad_request", message)

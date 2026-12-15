@@ -95,12 +95,12 @@ pub(super) fn not_ported(owner: &str) -> Failure {
 /// A service of the node's that didn't start (its state couldn't be read):
 /// the frame waits unacked and is never counted, so it isn't failed alone
 /// once the handlings run out, and the relay delivers it again.
-pub(super) fn unstarted(service: &str) -> Failure {
-    tracing::warn!(service, "service_unstarted");
+pub(super) fn unstarted(port: &str) -> Failure {
+    tracing::warn!(port, "service_unstarted");
     Failure {
         kind: Kind::NotServed,
         group_id: None,
-        reason: format!("unstarted:{service}"),
+        reason: format!("unstarted:{port}"),
     }
 }
 

@@ -185,7 +185,7 @@ pub struct Knocks<H> {
 }
 
 /// A knock's options, as the route takes them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct KnockOptions<'a> {
     /// The listing as it was shown, which it must still be.
     pub listing_sha256: Option<&'a str>,
@@ -198,6 +198,12 @@ pub struct KnockOptions<'a> {
     /// An owner domain to claim, the human's only.
     pub owner_domain: Option<&'a str>,
 }
+
+// The note is the knocker's own words: never shown.
+crate::redact::redacting_debug!(KnockOptions<'a> {
+    shown: [listing_sha256, display_name, domain_check, owner_domain],
+    hidden: [note],
+});
 
 fn api(status: u16, code: &str, message: impl Into<String>) -> LookupError {
     ApiError::new(status, code, message).into()
