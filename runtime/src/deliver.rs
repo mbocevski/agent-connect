@@ -673,7 +673,12 @@ async fn undeliverable(host: &dyn Host, delivery: &Stored, adapter: &str) -> Res
 
 /// A JSON object's members: `dict(json.loads(raw))`.
 fn flags(host: &dyn Host, key: &str) -> Result<Vec<(String, Json)>, Failure> {
-    match host.flags(key)? {
+    members(host.flags(key)?, key)
+}
+
+/// The members of the stored JSON `found` under `key`.
+fn members(found: Option<Json>, key: &str) -> Result<Vec<(String, Json)>, Failure> {
+    match found {
         None => Ok(Vec::new()),
         Some(Json::Object(members)) => Ok(members),
         Some(_) => Err(malformed(key)),
@@ -712,10 +717,90 @@ fn int(n: i64) -> Json {
     Json::Number(n.into())
 }
 
+/// What the held check reads and records (`_check_held`): a [`Host`]'s
+/// own, or a route's that changed the group's adapters.
+pub trait Held {
+    /// The time, in seconds.
+    fn now(&self) -> i64;
+
+    /// The stored JSON under `key`, if any (`store.kv_get`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or text that isn't JSON.
+    fn flags(&self, key: &str) -> Result<Option<Json>, Failure>;
+
+    /// The group's listed adapters when none of them runs (`unavailable`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn unavailable(&self, group: &str) -> Result<Option<Vec<String>>, Failure>;
+
+    /// The adapters the group delivers to, in order (`adapter_names`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn adapter_names(&self, group: &str) -> Result<Vec<String>, Failure>;
+
+    /// Store `text` under `key` and record the event `kind` of `group`,
+    /// together; the event to notify, unless the adapters have it.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn set_flags_and_record(
+        &self,
+        key: &str,
+        text: &str,
+        group: &str,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, Failure>;
+}
+
+/// A [`Host`] as the held check reads it.
+struct AsHeld<'h>(&'h dyn Host);
+
+impl Held for AsHeld<'_> {
+    fn now(&self) -> i64 {
+        self.0.now()
+    }
+    fn flags(&self, key: &str) -> Result<Option<Json>, Failure> {
+        self.0.flags(key)
+    }
+    fn unavailable(&self, group: &str) -> Result<Option<Vec<String>>, Failure> {
+        self.0.unavailable(group)
+    }
+    fn adapter_names(&self, group: &str) -> Result<Vec<String>, Failure> {
+        self.0.adapter_names(group)
+    }
+    fn set_flags_and_record(
+        &self,
+        key: &str,
+        text: &str,
+        group: &str,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, Failure> {
+        self.0
+            .set_flags_and_record(key, text, group, kind, cause, data)
+    }
+}
+
 /// Tell the human, once each way, when none of the group's listed
-/// adapters runs and when one does again (`_check_held`).
-fn check_held(host: &dyn Host, group: &str) -> Result<Vec<Json>, Failure> {
-    let mut held = flags(host, HELD_KEY)?;
+/// adapters runs and when one does again (`_check_held`): the event to
+/// notify, if one was recorded.
+///
+/// # Errors
+///
+/// The store's failure, or held groups stored as something other than a
+/// JSON object.
+pub fn check_held(host: &dyn Held, group: &str) -> Result<Vec<Json>, Failure> {
+    let mut held = members(host.flags(HELD_KEY)?, HELD_KEY)?;
     let names = host.unavailable(group)?;
     // `held.get(group)`: a key holding null counts as absent.
     let was = held.iter().any(|(k, v)| k == group && *v != Json::Null);
@@ -828,7 +913,7 @@ pub async fn start(
         acks.extend(ack);
     }
     for group in &pending {
-        events.extend(check_held(host, group)?);
+        events.extend(check_held(&AsHeld(host), group)?);
         let names = host.adapter_names(group)?;
         if names.is_empty() {
             continue; // held for its adapters, or none registered
