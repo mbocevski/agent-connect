@@ -1,0 +1,338 @@
+//! The local API's router: a request's route found in the table
+//! ([`routes`]), its token admitted by the node ([`Node::admit`]), its
+//! scope's cap taken, its body read as JSON, and its handler run
+//! (`ApiServer._route`, `_authorize`, `_run`).
+//!
+//! A route's handler is named in the table; [`BOUND`] binds each name to
+//! what serves it on the node, and [`NOT_PORTED`] lists the names whose
+//! routes aren't on the node yet, which answer 501 `not_ported`. Every name
+//! in the table is in exactly one of the two, and every name in either is
+//! in the table, checked at start in a debug build and by a test.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::head::Head;
+use super::routes::{self, Entry, Found};
+use super::{Answer, Conn, Routes};
+use crate::errors::ApiError;
+use crate::node::Node;
+use crate::node::api::{Access, Caller, Peer};
+use crate::platform::{Timer, Transport};
+use crate::pyjson::{self, Json};
+use crate::send::BoxFuture;
+use crate::tokens::Presented;
+
+/// The agent's requests in flight at once (`MAX_AGENT_REQUESTS`).
+pub const MAX_AGENT_REQUESTS: usize = 48;
+/// The human's requests in flight at once (`MAX_HUMAN_REQUESTS`).
+pub const MAX_HUMAN_REQUESTS: usize = 16;
+/// The restricted tier's requests in flight at once
+/// (`MAX_RESTRICTED_REQUESTS`).
+pub const MAX_RESTRICTED_REQUESTS: usize = 16;
+
+/// `Node::admit`'s refusal of the human token from a user the gate
+/// doesn't let use it (`PeerGate.human_allowed`).
+const HUMAN_REFUSED: &str = "the human token is not accepted from this user";
+
+/// How deep a request's body may nest.
+const BODY_DEPTH: usize = 64;
+
+/// The handlers the node serves, by the table's name. None yet: each
+/// route's group binds its names as it lands.
+pub const BOUND: &[&str] = &[];
+
+/// The table's handler names not served on the node yet: their routes
+/// answer 501 `not_ported`.
+pub const NOT_PORTED: &[&str] = &[
+    "_accept",
+    "_agent_introductions",
+    "_approve",
+    "_approve_message",
+    "_audit",
+    "_claim_domain",
+    "_claimed_domain",
+    "_create_group",
+    "_create_invite",
+    "_deliveries",
+    "_deliveries_ack",
+    "_deliveries_release",
+    "_events",
+    "_floor",
+    "_group_info",
+    "_held_message",
+    "_inspect",
+    "_introduce",
+    "_knock",
+    "_knock_inspect",
+    "_knocks",
+    "_leave",
+    "_list_approvals",
+    "_list_groups",
+    "_listing_preview",
+    "_listing_publish",
+    "_listing_status",
+    "_listing_withdraw",
+    "_listings_search",
+    "_owner",
+    "_policy",
+    "_reject",
+    "_reject_message",
+    "_remove",
+    "_revoke",
+    "_role",
+    "_rule",
+    "_rule_commit",
+    "_rule_disable",
+    "_rule_preview",
+    "_rule_remove",
+    "_rules",
+    "_safety",
+    "_sas_cancel",
+    "_sas_labels",
+    "_sas_mismatch",
+    "_sas_peer_started",
+    "_sas_run",
+    "_sas_start",
+    "_send",
+    "_set_adapters",
+    "_set_safety",
+    "_status",
+    "_stay",
+    "_succession",
+    "_succession_present",
+    "_succession_vote",
+    "_succession_withdraw",
+    "_transcript",
+    "_trust_connections",
+    "_trust_revoke",
+    "_trust_revoke_introduced",
+    "_verify",
+];
+
+/// Whether every handler name in the table is bound or listed as not
+/// ported, never both, and every name in either is in the table.
+#[must_use]
+pub fn bindings_complete() -> bool {
+    let table: std::collections::BTreeSet<&str> =
+        routes::table().iter().map(|e| e.handler.as_str()).collect();
+    let bound: std::collections::BTreeSet<&str> = BOUND.iter().copied().collect();
+    let not_ported: std::collections::BTreeSet<&str> = NOT_PORTED.iter().copied().collect();
+    bound.is_disjoint(&not_ported)
+        && bound
+            .union(&not_ported)
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            == table
+}
+
+/// A scope's requests in flight, counted against its cap.
+#[derive(Default)]
+struct Caps {
+    agent: AtomicUsize,
+    human: AtomicUsize,
+    restricted: AtomicUsize,
+}
+
+/// One request counted against its scope's cap, until it is dropped.
+pub struct Held {
+    count: Arc<Caps>,
+    scope: Scope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Agent,
+    Human,
+    Restricted,
+}
+
+impl Caps {
+    fn of(&self, scope: Scope) -> &AtomicUsize {
+        match scope {
+            Scope::Agent => &self.agent,
+            Scope::Human => &self.human,
+            Scope::Restricted => &self.restricted,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.count.of(self.scope).fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn take(caps: &Arc<Caps>, scope: Scope) -> Result<Held, Answer> {
+    let (cap, message) = match scope {
+        Scope::Agent => (MAX_AGENT_REQUESTS, "too many agent requests"),
+        Scope::Human => (MAX_HUMAN_REQUESTS, "too many human requests"),
+        Scope::Restricted => (MAX_RESTRICTED_REQUESTS, "too many restricted requests"),
+    };
+    let count = caps.of(scope);
+    if count
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < cap).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return Err(Answer::error(503, "busy", message));
+    }
+    Ok(Held {
+        count: Arc::clone(caps),
+        scope,
+    })
+}
+
+/// A request's bearer token as the Python reads it: `Bearer` in any case,
+/// then everything after the first space; `None` if that isn't there.
+#[must_use]
+pub fn bearer(head: &Head) -> Option<Presented> {
+    let (scheme, token) = head.header("authorization")?.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
+        .then(|| Presented::new(token.to_owned()))
+}
+
+impl From<ApiError> for Answer {
+    fn from(e: ApiError) -> Self {
+        Self::error(e.status, &e.code, &e.message)
+    }
+}
+
+/// A request routed and admitted, ready to run with its body.
+pub struct Routed {
+    /// Its route.
+    pub entry: &'static Entry,
+    /// Its path's and its query's parameters.
+    pub params: Vec<(String, String)>,
+    /// The query's.
+    pub query: Vec<(String, String)>,
+    /// The token it presented, for its handler's own admission.
+    pub token: Presented,
+    /// Who its route lets in.
+    pub access: Access,
+    /// What the gate let in.
+    pub peer: Peer,
+    /// Its `Accept` header.
+    pub accept: String,
+    /// Its `Last-Event-ID` header.
+    pub last_event_id: String,
+    _held: Held,
+}
+
+/// The router, over a node.
+pub struct Router<T: Transport + 'static, M: Timer + 'static> {
+    node: Arc<Node<T, M>>,
+    caps: Arc<Caps>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
+    /// The router over `node`.
+    #[must_use]
+    pub fn new(node: Arc<Node<T, M>>) -> Self {
+        debug_assert!(
+            bindings_complete(),
+            "a route's handler is neither bound nor listed"
+        );
+        Self {
+            node,
+            caps: Arc::new(Caps::default()),
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
+    type Route = Routed;
+
+    fn route(&self, head: &Head, conn: &Conn) -> Result<Routed, Answer> {
+        let (entry, params, query) = match routes::find(&head.method, &head.target) {
+            Found::Route(entry, params, query) => (entry, params, query),
+            Found::WrongMethod => {
+                return Err(Answer::error(
+                    405,
+                    "method_not_allowed",
+                    "method not allowed",
+                ));
+            }
+            Found::Nowhere => return Err(Answer::error(404, "not_found", "no such endpoint")),
+        };
+        let access = Access {
+            human: entry.human,
+            restricted: entry.restricted,
+        };
+        let peer = Peer {
+            restricted_socket: conn.restricted,
+            human_allowed: conn.human_allowed,
+            restricted_allowed: conn.restricted_allowed,
+        };
+        let token = bearer(head);
+        let admitted = self.node.admit(token.as_ref(), access, peer);
+        if let Err(e) = &admitted
+            && e.message == HUMAN_REFUSED
+        {
+            // As the Python's gate logs it: the user the human token was
+            // refused from, never the token.
+            if let Some(uid) = conn.peer {
+                tracing::warn!(uid, "api_human_refused");
+            } else {
+                tracing::warn!("api_human_refused");
+            }
+        }
+        let scope = match admitted? {
+            Caller::Human(_) => Scope::Human,
+            Caller::Agent => Scope::Agent,
+            Caller::Restricted => Scope::Restricted,
+        };
+        let counted = take(&self.caps, scope)?;
+        Ok(Routed {
+            entry,
+            params,
+            query,
+            // Admitted, so present: `admit` refuses a missing token.
+            token: token.unwrap_or_else(|| Presented::new(String::new())),
+            access,
+            peer,
+            accept: head.header("accept").unwrap_or_default().to_owned(),
+            last_event_id: head.header("last-event-id").unwrap_or_default().to_owned(),
+            _held: counted,
+        })
+    }
+
+    fn run(&self, routed: Routed, body: Vec<u8>) -> BoxFuture<'_, Answer> {
+        Box::pin(async move {
+            let body = match read_body(&body) {
+                Ok(body) => body,
+                Err(answer) => return answer,
+            };
+            let _ = body;
+            // Not on the node yet: each route's group binds its names.
+            Answer::error(
+                501,
+                "not_ported",
+                &format!("{} isn't served by the node yet", routed.entry.handler),
+            )
+        })
+    }
+}
+
+/// A request's body as the Python's `_run` reads it: nothing is `{}`;
+/// otherwise a JSON object, a repeated key keeping its first place and its
+/// last value, as a Python dict does.
+///
+/// # Errors
+///
+/// 400 for a body that isn't JSON, or isn't an object.
+pub fn read_body(body: &[u8]) -> Result<Json, Answer> {
+    if body.is_empty() {
+        return Ok(Json::Object(Vec::new()));
+    }
+    match pyjson::loads(body, BODY_DEPTH) {
+        Ok(object @ Json::Object(_)) => Ok(object),
+        Ok(_) => Err(Answer::error(
+            400,
+            "bad_request",
+            "body must be a JSON object",
+        )),
+        Err(_) => Err(Answer::error(400, "bad_request", "body is not JSON")),
+    }
+}

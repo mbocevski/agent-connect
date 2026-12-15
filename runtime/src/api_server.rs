@@ -20,6 +20,8 @@ pub mod gate;
 pub mod head;
 pub mod pending;
 pub mod reply;
+pub mod router;
+pub mod routes;
 pub mod socket;
 
 use std::path::{Path, PathBuf};
@@ -44,6 +46,11 @@ pub const HEADER_TIMEOUT_MS: u64 = 2_000;
 
 /// How long a whole request may take, in ms (`READ_TIMEOUT`).
 pub const READ_TIMEOUT_MS: u64 = 10_000;
+
+/// How long a request being run may still take once the server stops, in
+/// ms: then it is dropped, so a route that never returns can't hold the
+/// node's stop.
+pub const STOP_GRACE_MS: u64 = 5_000;
 
 /// An answer: its status and its JSON. Its `Debug` shows the status and
 /// an error's code only: a route's answer may carry a secret (an invite's
@@ -297,7 +304,18 @@ async fn serve<R: Routes, M: Timer>(
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     let started = shared.clock.now();
     let mut evicted = admit(shared, id, conn.peer, started);
-    let answer = match request(shared, &mut stream, conn, id, started, &mut evicted).await {
+    let served = request(shared, &mut stream, conn, id, started, &mut evicted);
+    let stopped = async {
+        let mut stop = shared.stop.clone();
+        let _ = stop.wait_for(|s| *s).await;
+        let grace = shared.clock.now() + Duration::from_millis(STOP_GRACE_MS);
+        shared.timer.sleep_until(grace).await;
+    };
+    let finished = tokio::select! {
+        finished = served => finished,
+        () = stopped => Err(Cut::Closed),
+    };
+    let answer = match finished {
         Ok(answer) | Err(Cut::Answer(answer)) => Some(answer),
         Err(Cut::Evicted) => {
             tracing::info!("api_connection_evicted");
@@ -392,6 +410,12 @@ async fn read_more<R: Routes, M: Timer>(
     }
 }
 
+/// How much more may be read of a head that has `had` bytes and no blank
+/// line yet: never past the reach the reader looks within.
+fn head_room(had: usize) -> usize {
+    (MAX_HEADER + 5).saturating_sub(had)
+}
+
 /// Read, route and run one request (`_request`).
 async fn request<R: Routes, M: Timer>(
     shared: &Shared<R, M>,
@@ -411,7 +435,7 @@ async fn request<R: Routes, M: Timer>(
             Err(bad) => return Err(Cut::Answer(Answer::bad(bad))),
         }
         // Never more than the head's reach before the blank line is found.
-        let want = (MAX_HEADER + 5).saturating_sub(buf.len());
+        let want = head_room(buf.len());
         let had = buf.len();
         read_more(shared, stream, &mut buf, want, head_by.min(all_by), evicted).await?;
         if had == 0 {
@@ -421,8 +445,11 @@ async fn request<R: Routes, M: Timer>(
     // Its head arrived: it never gives way now. Its slot is kept while its
     // body is read, so its eviction channel stays open.
     let mut slot = unpend(shared, id);
-    let parsed = head::parse(&buf[..end]).map_err(|bad| Cut::Answer(Answer::bad(bad)))?;
+    let parsed = head::parse(&buf[..end]);
     let mut body = buf.split_off(end);
+    // The head, a token among its headers, isn't kept past its parsing.
+    zeroize::Zeroize::zeroize(&mut buf);
+    let parsed = parsed.map_err(|bad| Cut::Answer(Answer::bad(bad)))?;
     let routed = shared.routes.route(&parsed, &conn);
     if routed.is_err() && parsed.length > 0 {
         // Refused before its body was read: read the body (so the answer
@@ -860,5 +887,149 @@ mod tests {
         let refused = format!("{:?}", Answer::error(403, "peer_refused", "user refused"));
         assert!(refused.contains("peer_refused"), "{refused}");
         assert!(!refused.contains("user refused"), "{refused}");
+    }
+
+    /// Never answers: a route stuck for ever.
+    struct Stuck;
+
+    impl Routes for Stuck {
+        type Route = ();
+
+        fn route(&self, _: &Head, _: &Conn) -> Result<(), Answer> {
+            Ok(())
+        }
+
+        fn run(&self, (): (), _: Vec<u8>) -> BoxFuture<'_, Answer> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A route that never returns holds the server's stop no longer than
+    /// `STOP_GRACE_MS`: then it is dropped and the stop completes.
+    #[tokio::test]
+    async fn a_stuck_route_holds_the_stop_no_longer_than_its_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let server = Server::start(
+            &dir.path().join("s.sock"),
+            Stuck,
+            Arc::new(gate::OpenGate),
+            clock,
+            Arc::clone(&timer),
+        )
+        .unwrap();
+        let mut s = UnixStream::connect(server.path()).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        // The route is running once only its sleepers are left: none here.
+        tokio::task::yield_now().await;
+        let stopping = tokio::spawn(server.stop());
+        while timer.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!stopping.is_finished(), "waits for the route first");
+        timer.advance(Duration::from_millis(STOP_GRACE_MS));
+        stopping.await.unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "dropped, not answered");
+    }
+
+    /// A refused peer is answered before the server could start to read:
+    /// no deadline is ever set for its request.
+    #[tokio::test]
+    async fn a_refused_peer_is_answered_before_any_read_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let refusing = Arc::new(Recording {
+            uid: rustix::process::geteuid().as_raw().wrapping_add(1),
+            tier: dir.path().join("t.sock"),
+            asked: Mutex::new(Vec::new()),
+            published: Mutex::new(Vec::new()),
+        });
+        let server = Server::start(
+            &dir.path().join("s.sock"),
+            Echo,
+            refusing as Arc<dyn gate::Gate>,
+            clock,
+            Arc::clone(&timer),
+        )
+        .unwrap();
+        let mut s = UnixStream::connect(server.path()).await.unwrap();
+        let mut answer = Vec::new();
+        let waiting = async {
+            while timer.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let answered_first = tokio::select! {
+            biased;
+            read = s.read_to_end(&mut answer) => read.is_ok(),
+            () = waiting => false,
+        };
+        assert!(answered_first, "it began to read a refused peer's request");
+        assert!(
+            String::from_utf8(answer)
+                .unwrap()
+                .starts_with("HTTP/1.1 403 Forbidden\r\n")
+        );
+        server.stop().await;
+    }
+
+    /// The head is read no further than the reader looks: with no blank
+    /// line, the server stops reading at `MAX_HEADER + 5` bytes, whatever
+    /// more the peer sends.
+    #[tokio::test]
+    async fn a_head_with_no_end_is_read_no_further_than_its_reach() {
+        let up = up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        let (mut read_half, mut write_half) = s.split();
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let writing = async {
+            let chunk = vec![b'a'; 1024];
+            // The server stops reading once past its reach; the rest it
+            // never takes, so the writes past the socket's buffers block.
+            let mut left = 64;
+            while left > 0 && write_half.write_all(&chunk).await.is_ok() {
+                sent.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+                left -= 1;
+            }
+        };
+        let mut answer = Vec::new();
+        let reading = read_half.read_to_end(&mut answer);
+        tokio::select! {
+            () = writing => {}
+            _ = reading => {}
+        }
+        let mut more = Vec::new();
+        let _ = read_half.read_to_end(&mut more).await;
+        answer.extend(more);
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        up.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn binding_leaves_no_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_listener, at) = socket::bind(&dir.path().join("s.sock")).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [at.file_name().unwrap().to_owned()]);
+    }
+
+    /// A head's reads never take more than the reader's reach in all.
+    #[test]
+    fn a_head_is_never_read_past_its_reach() {
+        assert_eq!(head_room(0), MAX_HEADER + 5);
+        assert_eq!(head_room(MAX_HEADER), 5);
+        assert_eq!(head_room(MAX_HEADER + 5), 0);
+        assert_eq!(head_room(MAX_HEADER + 99), 0);
+        for had in [0, 1, 100, MAX_HEADER, MAX_HEADER + 4] {
+            assert_eq!(had + head_room(had), MAX_HEADER + 5);
+        }
     }
 }

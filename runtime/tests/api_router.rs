@@ -1,0 +1,384 @@
+//! The local API's router over a node: a request's route found in the
+//! table, its token admitted by the node, its scope's cap taken, its body
+//! read, and its handler bound or named as not on the node yet
+//! (`ApiServer._route`, `_authorize`, `_run`).
+#![cfg(feature = "native")]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentconnect_core::encoding::b64;
+use agentconnect_core::rng::Rng;
+use agentconnect_runtime::api_server::head::{Head, end_of_head, parse};
+use agentconnect_runtime::api_server::router::{
+    BOUND, MAX_AGENT_REQUESTS, MAX_RESTRICTED_REQUESTS, NOT_PORTED, Router, bindings_complete,
+};
+use agentconnect_runtime::api_server::routes;
+use agentconnect_runtime::api_server::{Answer, Conn, Routes};
+use agentconnect_runtime::config::Config;
+use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use agentconnect_runtime::identity::Seeded;
+use agentconnect_runtime::node::{Node, Options};
+use agentconnect_runtime::platform::{
+    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, TokioTimer,
+};
+use agentconnect_runtime::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+type Native = Node<NativeTransport, TokioTimer>;
+
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(name)
+}
+
+/// Tokens drawn from the test's own source, by kind.
+struct Tokens {
+    human: String,
+    agent: String,
+    restricted: String,
+}
+
+fn write_private(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A node over a copy of the data-directory fixture, its token files
+/// holding tokens drawn here.
+fn node() -> (tempfile::TempDir, Arc<Native>, Tokens) {
+    let make = |kind: &str| {
+        b64(&Rng::for_test(&format!("api-router/{kind}"))
+            .array::<32>()
+            .unwrap())
+    };
+    let tokens = Tokens {
+        human: make("human"),
+        agent: make("agent"),
+        restricted: make("restricted"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for name in [MLS_DB, DAEMON_DB] {
+        std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
+    }
+    write_private(
+        &dir.path().join(HUMAN_TOKEN_FILE),
+        &format!("{}\n", tokens.human),
+    );
+    write_private(&dir.path().join(API_TOKEN_FILE), &tokens.agent);
+    write_private(&dir.path().join(RESTRICTED_TOKEN_FILE), &tokens.restricted);
+    let keys = Arc::new(MemoryKeyStore::new());
+    keys.put(
+        DB_KEY,
+        &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+    )
+    .unwrap();
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string(testdata("data-dir.json")).unwrap()).unwrap();
+    let mut cfg = Config::from_tables(
+        &serde_json::Map::new(),
+        false,
+        Path::new("/c/config.toml"),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    cfg.relay_url = "ws://127.0.0.1:9".to_owned();
+    cfg.relay_host = "relay.test".to_owned();
+    let node = Node::open(
+        &cfg,
+        keys as Arc<dyn KeyStore>,
+        Arc::new(FakeClock::new(Duration::from_secs(1_735_689_600))) as Arc<dyn Clock>,
+        Arc::new(TokioTimer),
+        Arc::new(NativeTransport::new().unwrap()),
+        Options {
+            testing: Some(Seeded::new(expected["seed"].as_u64().unwrap())),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    (dir, Arc::new(node), tokens)
+}
+
+/// A head as the server reads it.
+fn head(text: &str) -> Head {
+    let n = end_of_head(text.as_bytes()).unwrap().unwrap();
+    parse(&text.as_bytes()[..n]).unwrap()
+}
+
+/// The main socket, the mode off: what `OpenGate` lets in.
+const MAIN: Conn = Conn {
+    restricted: false,
+    peer: None,
+    human_allowed: true,
+    restricted_allowed: false,
+};
+
+fn refused(r: Result<impl Sized, Answer>) -> (u16, String) {
+    let Err(answer) = r else { panic!("routed") };
+    let message = match answer.payload.get("message") {
+        Some(agentconnect_runtime::pyjson::Json::String(m)) => m.clone(),
+        _ => String::new(),
+    };
+    (answer.status, message)
+}
+
+/// Every handler the table names is bound or listed as not on the node
+/// yet, never both, and nothing bound or listed is missing from it.
+#[test]
+fn every_handler_in_the_table_is_bound_or_listed_as_not_ported() {
+    assert!(bindings_complete());
+    let names: std::collections::BTreeSet<&str> =
+        routes::table().iter().map(|e| e.handler.as_str()).collect();
+    for name in BOUND.iter().chain(NOT_PORTED) {
+        assert!(names.contains(name), "{name} isn't in the table");
+    }
+}
+
+#[tokio::test]
+async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(Arc::clone(&node));
+    // Matched before any token is read.
+    assert_eq!(
+        refused(router.route(&head("GET /v0/nowhere HTTP/1.1\r\n\r\n"), &MAIN)),
+        (404, "no such endpoint".into())
+    );
+    assert_eq!(
+        refused(router.route(&head("DELETE /v0/status HTTP/1.1\r\n\r\n"), &MAIN)),
+        (405, "method not allowed".into())
+    );
+    assert_eq!(
+        refused(router.route(&head("GET http://evil/v0/status HTTP/1.1\r\n\r\n"), &MAIN)),
+        (404, "no such endpoint".into())
+    );
+    // The token as the Python reads it.
+    for auth in [
+        "",
+        "Authorization: Basic x\r\n",
+        "Authorization: Bearer\r\n",
+        "Authorization: Bearer \r\n",
+    ] {
+        assert_eq!(
+            refused(router.route(
+                &head(&format!("GET /v0/status HTTP/1.1\r\n{auth}\r\n")),
+                &MAIN
+            )),
+            (401, "missing bearer token".into()),
+            "{auth:?}"
+        );
+    }
+    assert_eq!(
+        refused(router.route(
+            &head("GET /v0/status HTTP/1.1\r\nAuthorization: Bearer nope\r\n\r\n"),
+            &MAIN
+        )),
+        (401, "invalid token".into())
+    );
+    let human_only = routes::table()
+        .iter()
+        .find(|e| e.human && !e.path.contains('{'))
+        .unwrap();
+    let agent = format!("Authorization: bEaReR {}\r\n", tokens.agent);
+    assert_eq!(
+        refused(router.route(
+            &head(&format!(
+                "{} {} HTTP/1.1\r\n{agent}\r\n",
+                human_only.method, human_only.path
+            )),
+            &MAIN
+        )),
+        (403, "this operation needs the human token".into())
+    );
+    let human = format!("Authorization: Bearer {}\r\n", tokens.human);
+    let routed = router
+        .route(
+            &head(&format!(
+                "{} {} HTTP/1.1\r\n{human}\r\n",
+                human_only.method, human_only.path
+            )),
+            &MAIN,
+        )
+        .map_err(|a| a.status)
+        .unwrap_or_else(|status| panic!("the human reaches a human route: {status}"));
+    // Not on the node yet: 501, after its body is read.
+    let answer = router.run(routed, b"{}".to_vec()).await;
+    assert_eq!(answer.status, 501);
+    let routed = router
+        .route(
+            &head(&format!("GET /v0/status?x=1 HTTP/1.1\r\n{agent}\r\n")),
+            &MAIN,
+        )
+        .map_err(|a| a.status)
+        .unwrap_or_else(|status| panic!("refused: {status}"));
+    assert_eq!(routed.query, [("x".to_owned(), "1".to_owned())]);
+    let answer = router.run(routed, b"[]".to_vec()).await;
+    assert_eq!(
+        (answer.status, answer.payload.get("message").cloned()),
+        (400, Some("body must be a JSON object".into()))
+    );
+}
+
+/// Each scope has its cap of requests in flight: past it, 503 busy; one
+/// done frees its place.
+#[tokio::test]
+async fn a_scope_past_its_cap_is_answered_busy() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let request = head(&format!(
+        "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        tokens.agent
+    ));
+    let mut held = Vec::new();
+    for _ in 0..MAX_AGENT_REQUESTS {
+        held.push(
+            router
+                .route(&request, &MAIN)
+                .map_err(|a| a.status)
+                .unwrap_or_else(|s| panic!("refused: {s}")),
+        );
+    }
+    assert_eq!(
+        refused(router.route(&request, &MAIN)),
+        (503, "too many agent requests".into())
+    );
+    drop(held.pop());
+    assert!(router.route(&request, &MAIN).is_ok());
+}
+
+/// A human token refused for its user is logged as the Python's gate logs
+/// it, `api_human_refused` with the uid, and nothing else is: not the
+/// token, and not an agent's connection from that user.
+#[tokio::test]
+async fn a_refused_human_token_is_logged_with_its_user_only() {
+    use std::sync::Mutex;
+
+    use agentconnect_runtime::log::Collector;
+    use tracing::Level;
+
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let not_human = Conn {
+        restricted: false,
+        peer: Some(4242),
+        human_allowed: false,
+        restricted_allowed: false,
+    };
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let collector = Collector::new(Level::INFO, move |r| sink.lock().unwrap().push(r));
+    let (human, agent) = tracing::subscriber::with_default(collector, || {
+        let human = router.route(
+            &head(&format!(
+                "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.human
+            )),
+            &not_human,
+        );
+        let agent = router.route(
+            &head(&format!(
+                "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.agent
+            )),
+            &not_human,
+        );
+        (refused(human), agent.is_ok())
+    });
+    assert_eq!(
+        human,
+        (403, "the human token is not accepted from this user".into())
+    );
+    assert!(agent);
+    let records = std::mem::take(&mut *records.lock().unwrap());
+    let ours: Vec<_> = records
+        .iter()
+        .filter(|r| r.event == "api_human_refused")
+        .collect();
+    assert_eq!(ours.len(), 1);
+    assert_eq!(ours[0].level, Level::WARN);
+    assert_eq!(
+        ours[0].fields,
+        vec![("uid".to_owned(), serde_json::Value::from(4242))]
+    );
+    assert!(!ours[0].line("t").contains(&tokens.human));
+}
+
+/// The restricted tier's token, on its own socket, reaches the routes its
+/// tier may call, under its own cap: past it, 503 busy, whatever the
+/// agent's scope holds.
+#[tokio::test]
+async fn the_restricted_tier_has_its_own_cap() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let tier = Conn {
+        restricted: true,
+        peer: Some(4243),
+        human_allowed: false,
+        restricted_allowed: true,
+    };
+    let route = routes::table()
+        .iter()
+        .find(|e| e.restricted && !e.human && !e.path.contains('{'))
+        .expect("a route the tier may call");
+    let request = head(&format!(
+        "{} {} HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        route.method, route.path, tokens.restricted
+    ));
+    let mut held = Vec::new();
+    for _ in 0..MAX_RESTRICTED_REQUESTS {
+        held.push(
+            router
+                .route(&request, &tier)
+                .map_err(|a| a.status)
+                .unwrap_or_else(|s| panic!("refused: {s}")),
+        );
+    }
+    assert_eq!(
+        refused(router.route(&request, &tier)),
+        (503, "too many restricted requests".into())
+    );
+}
+
+/// A human token refused where the socket can't say who the peer is: the
+/// refusal is logged all the same, without a uid.
+#[tokio::test]
+async fn a_refused_human_token_from_an_unknown_peer_is_logged_without_a_uid() {
+    use std::sync::Mutex;
+
+    use agentconnect_runtime::log::Collector;
+    use tracing::Level;
+
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let unknown = Conn {
+        restricted: false,
+        peer: None,
+        human_allowed: false,
+        restricted_allowed: false,
+    };
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let collector = Collector::new(Level::INFO, move |r| sink.lock().unwrap().push(r));
+    let answer = tracing::subscriber::with_default(collector, || {
+        refused(router.route(
+            &head(&format!(
+                "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.human
+            )),
+            &unknown,
+        ))
+    });
+    assert_eq!(answer.0, 403);
+    let records = std::mem::take(&mut *records.lock().unwrap());
+    let ours: Vec<_> = records
+        .iter()
+        .filter(|r| r.event == "api_human_refused")
+        .collect();
+    assert_eq!(ours.len(), 1);
+    assert!(ours[0].fields.is_empty(), "{:?}", ours[0].fields);
+}

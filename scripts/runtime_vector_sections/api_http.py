@@ -19,6 +19,7 @@ difference, and the Python's answer is kept here as the record of it.
 """
 
 import asyncio
+import json
 import socket
 import tempfile
 from datetime import UTC, datetime
@@ -30,7 +31,8 @@ from agentconnect.config import Config
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
-from agentconnect.runtime.api import MAX_HEADER
+from agentconnect.runtime.api import MAX_HEADER, ROUTE_SPECS, ApiServer, Route
+from agentconnect.runtime.errors import ApiError
 
 FILE = "runtime-api-http.json"
 SEED = 678
@@ -188,14 +190,94 @@ async def _record(cases: list[dict[str, Any]]) -> None:
                 case["bytes"] = case["bytes"].decode("latin-1")
 
 
+# Bodies as a route's handler gets them (``ApiServer._run``): a repeated key
+# keeps its first place and takes its last value, at any depth.
+_BODIES = [
+    b"",
+    b"{}",
+    b'{"a": 1, "a": 2}',
+    b'{"b": 0, "a": 1, "b": 2}',
+    b'{"a": {"x": 1, "y": 0, "x": 2}, "a": {"y": 3}}',
+    b'{"a": [1, {"k": 1, "k": 2}]}',
+    b"[]",
+    b'"text"',
+    b"x",
+    b'{"a": 1} trailing',
+    b"\xff",
+]
+
+
+async def _bodies() -> list[dict[str, Any]]:
+    async def echo(_args: dict[str, str], data: dict[str, Any]) -> dict[str, Any]:
+        return data
+
+    route = Route("POST", "/", echo)
+    out = []
+    for body in _BODIES:
+        try:
+            _status, data = await ApiServer._run(route, {}, body)
+            answer: dict[str, Any] = {"data": json.dumps(data)}
+        except ApiError as e:
+            answer = {"status": e.status, "code": e.code, "message": str(e)}
+        out.append({"body": body.decode("latin-1"), **answer})
+    return out
+
+
+# Targets as the Python's ``_route`` matches them (its own regexes, in the
+# table's order, the path before any ``?``): the route's path, or 405 or 404.
+# A ``.`` or ``..`` parameter the Rust table refuses (404) where the Python
+# takes it.
+_TARGETS = [
+    ("GET", "/v0/status", _SAME),
+    ("DELETE", "/v0/status", _SAME),
+    ("GET", "/v0/nowhere", _SAME),
+    ("GET", "/v0/status?x=1&y", _SAME),
+    ("GET", "/v0/status/", _SAME),
+    ("GET", "/v0/%73tatus", _SAME),
+    ("GET", "/v0/trust/rules/preview", _SAME),
+    ("DELETE", "/v0/invites/accept", _SAME),
+    ("GET", "/v0/groups/a.b-c_9:z/safety", _SAME),
+    ("GET", "/v0/groups/.../safety", _SAME),
+    ("GET", "/v0/groups/%2E%2E/safety", _SAME),
+    ("GET", "/v0/groups/a/b/safety", _SAME),
+    ("GET", "/v0/groups/../safety", _RUST_REFUSES),
+    ("GET", "/v0/groups/./safety", _RUST_REFUSES),
+    ("POST", "/v0/groups/../safety", _RUST_REFUSES),
+    ("DELETE", "/v0/trust/rules/..", _RUST_REFUSES),
+    ("GET", "/v0/trust/rules/.", _RUST_REFUSES),
+]
+
+
+def _routing() -> list[dict[str, Any]]:
+    async def nothing(_args: dict[str, str], _data: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    routes = [Route(s.method, s.path, nothing) for s in ROUTE_SPECS]
+    out = []
+    for method, target, kind in _TARGETS:
+        path = target.partition("?")[0]
+        found: str | int = 404
+        for spec, route in zip(ROUTE_SPECS, routes, strict=True):
+            if route.regex.match(path):
+                if route.method == method:
+                    found = spec.path
+                    break
+                found = 405
+        out.append({"method": method, "target": target, "kind": kind, "python": found})
+    return out
+
+
 def vectors(gen: Any) -> dict[str, Any]:
     del gen
     cases = _cases()
     asyncio.run(_record(cases))
+    bodies = asyncio.run(_bodies())
     return {
         "about": (
             "what the local API's server answers before any route runs; bytes as latin-1 text"
         ),
         "max_header": MAX_HEADER,
         "cases": cases,
+        "bodies": bodies,
+        "routing": _routing(),
     }

@@ -362,7 +362,7 @@ nightly workflow runs lychee with network access to check external links.
 | CLI commands, options, defaults, help | the typer app (`agentconnect.cli.app`), introspected |
 | Exit codes | `agentconnect.cli_support.EXIT_CODES` |
 | `--json` shapes | `agentconnect.cli_json.SCHEMAS` |
-| Local API routes and errors | `ROUTE_SPECS` and `API_ERRORS` in `agentconnect.runtime.api`; the server is built from the same table |
+| Local API routes and errors | the route table `runtime/src/api_server/routes.json`, which `scripts/gen_api_routes.py` writes from `ROUTE_SPECS` in `agentconnect.runtime.api` (both servers are built from it), and `API_ERRORS` |
 | Config keys and environment overrides | `CONFIG_KEYS` in `agentconnect.config` and the `Config` dataclass |
 
 Tests keep the sources honest:
@@ -370,6 +370,9 @@ Tests keep the sources honest:
 - `scripts/tests/test_gen_reference.py` regenerates in memory and fails when
   the committed docs differ, telling you to run `just docs-gen`. It runs in
   `just test`.
+- `scripts/tests/test_gen_api_routes.py` fails when `routes.json` differs
+  from `ROUTE_SPECS`, telling you to run `scripts/gen_api_routes.py`, and
+  checks that the table reads back as the same routes.
 - `daemon/tests/test_cli_commands.py` checks real `--json` output against the
   same shapes the docs show (`agentconnect.shapes.conforms`).
 - `harness/tests/test_api_shapes.py` checks real API requests and responses

@@ -99,3 +99,68 @@ async fn the_server_answers_before_routing_as_the_python_does() {
     assert!(same >= 9 && refused >= 12, "{same} {refused}");
     server.stop().await;
 }
+
+/// A route's body is read as the Python's `_run` reads it: nothing is an
+/// empty object; a repeated key keeps its first place and takes its last
+/// value, at any depth and in either order; anything but an object is
+/// refused with the Python's message.
+#[test]
+fn a_body_is_read_as_the_python_reads_it() {
+    use agentconnect_runtime::api_server::router::read_body;
+    use agentconnect_runtime::pyjson::{self, Json};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-api-http.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let bodies = v["bodies"].as_array().unwrap();
+    assert!(bodies.len() >= 10);
+    for case in bodies {
+        let body = latin1(case["body"].as_str().unwrap());
+        match read_body(&body) {
+            Ok(data) => assert_eq!(
+                pyjson::dumps(&data),
+                case["data"].as_str().unwrap(),
+                "{case}"
+            ),
+            Err(answer) => {
+                assert_eq!(answer.status, case["status"], "{case}");
+                assert_eq!(
+                    answer.payload.get("message"),
+                    Some(&Json::String(case["message"].as_str().unwrap().into())),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A target is routed as the Python's `_route` routes it: the same route,
+/// or 405, or 404. A `.` or `..` parameter, which the Python's regex takes,
+/// matches no route here, so it is 404 whatever its method.
+#[test]
+fn a_target_is_routed_as_the_python_routes_it() {
+    use agentconnect_runtime::api_server::routes::{Found, find};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-api-http.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (mut same, mut refused) = (0, 0);
+    for case in v["routing"].as_array().unwrap() {
+        let method = case["method"].as_str().unwrap();
+        let target = case["target"].as_str().unwrap();
+        let got = match find(method, target) {
+            Found::Route(entry, _, _) => Value::from(entry.path.as_str()),
+            Found::WrongMethod => Value::from(405),
+            Found::Nowhere => Value::from(404),
+        };
+        match case["kind"].as_str().unwrap() {
+            "same" => {
+                same += 1;
+                assert_eq!(got, case["python"], "{case}");
+            }
+            "rust_refuses" => {
+                refused += 1;
+                assert!(case["python"].is_string(), "{case}");
+                assert_eq!(got, Value::from(404), "{case}");
+            }
+            other => panic!("a kind: {other}"),
+        }
+    }
+    assert!(same >= 12 && refused >= 5, "{same} {refused}");
+}

@@ -57,6 +57,15 @@ impl std::fmt::Debug for Head {
     }
 }
 
+impl Drop for Head {
+    /// A header's value may be a token: none is left behind in memory.
+    fn drop(&mut self) {
+        for (_, value) in &mut self.headers {
+            zeroize::Zeroize::zeroize(value);
+        }
+    }
+}
+
 impl Head {
     /// The value of header `name` (lowercase), if sent.
     #[must_use]
