@@ -54,8 +54,13 @@ def _walk_sources(root: Path, suite: str) -> list[Path]:
     return found
 
 
-def _references(root: Path, suite: str, name: str) -> bool:
-    return any(name in p.read_text(encoding="utf-8") for p in _walk_sources(root, suite))
+def _references(texts: dict[str, list[str]], root: Path, suite: str, name: str) -> bool:
+    """Whether a test source of ``suite`` mentions ``name``. The sources of a suite are
+    walked and read once per check (``texts``), not once per file listed: the walk of the
+    whole repository took most of the check's time."""
+    if suite not in texts:
+        texts[suite] = [p.read_text(encoding="utf-8") for p in _walk_sources(root, suite)]
+    return any(name in text for text in texts[suite])
 
 
 # Each script that writes data files: the module that lists the files it writes
@@ -71,10 +76,25 @@ GENERATORS = {
 }
 
 
-def _generator(root: Path, name: str, paths: object) -> tuple[str | None, list[str]]:
+def _written(root: Path, script: str) -> set[str]:
+    """The files the generator ``script`` writes, from its module that lists them."""
+    names_module, sections = GENERATORS[script]
+    spec = importlib.util.spec_from_file_location("check_manifest_generator", root / names_module)
+    if spec is None or spec.loader is None:
+        raise ImportError(names_module)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return set(module.output_names(root / sections))
+
+
+def _generator(
+    root: Path, name: str, paths: object, writes: dict[str, set[str] | Exception]
+) -> tuple[str | None, list[str]]:
     """The script that writes ``name`` (its file name) and what is wrong with the
     entry's ``generated_by``: a listed generator and its sections, whose list of
-    files has this one."""
+    files has this one. What a generator writes is worked out once per check
+    (``writes``): it parses every section module, and doing that for each of the
+    entries was most of the check's time."""
     if (
         not isinstance(paths, list)
         or not 1 <= len(paths) <= 2  # noqa: PLR2004 - the script and its sections
@@ -85,18 +105,15 @@ def _generator(root: Path, name: str, paths: object) -> tuple[str | None, list[s
         listed = ", ".join(f"[{s!r}, {d[1]!r}]" for s, d in GENERATORS.items())
         return None, [f"{name}: 'generated_by' must be one of {listed} (or the script alone)"]
     script = paths[0]
-    names_module, sections = GENERATORS[script]
-    try:
-        spec = importlib.util.spec_from_file_location(
-            "check_manifest_generator", root / names_module
-        )
-        if spec is None or spec.loader is None:
-            raise ImportError(names_module)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        written = set(module.output_names(root / sections))
-    except Exception as exc:
-        return Path(script).name, [f"{name}: {names_module} can't list the files: {exc!r}"]
+    names_module = GENERATORS[script][0]
+    if script not in writes:
+        try:
+            writes[script] = _written(root, script)
+        except Exception as exc:
+            writes[script] = exc
+    written = writes[script]
+    if isinstance(written, Exception):
+        return Path(script).name, [f"{name}: {names_module} can't list the files: {written!r}"]
     if Path(name).name not in written:
         return Path(script).name, [f"{name}: {script} doesn't write it"]
     return Path(script).name, []
@@ -162,6 +179,8 @@ def check(root: Path) -> list[str]:
         for name in sorted(entries.keys() - on_disk)
     )
 
+    texts: dict[str, list[str]] = {}
+    writes: dict[str, set[str] | Exception] = {}
     for name, entry in sorted(entries.items()):
         if not isinstance(entry, dict):
             problems.append(f"{name}: its entry isn't an object")
@@ -172,7 +191,7 @@ def check(root: Path) -> list[str]:
             continue
         script = None
         if "generated_by" in entry:
-            script, bad = _generator(root, name, entry["generated_by"])
+            script, bad = _generator(root, name, entry["generated_by"], writes)
             problems.extend(bad)
             if script is None:  # no generator to hold it to
                 continue
@@ -182,7 +201,7 @@ def check(root: Path) -> list[str]:
             elif name in on_disk:
                 # A generated file's Python test is the one that loads its script.
                 needle = script if script is not None and suite == "python" else Path(name).name
-                if not _references(root, suite, needle):
+                if not _references(texts, root, suite, needle):
                     problems.append(f"{name}: no {suite} test references it")
     return problems
 
