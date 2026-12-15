@@ -407,6 +407,16 @@ mod tests {
         assert_eq!(kept[0].1, "s1", "s0, the least recently counted, went");
     }
 
+    /// Counters for no pair at all count nothing: the counter made for a
+    /// violation is evicted at once, so it never alerts.
+    #[test]
+    fn counters_for_no_pair_count_nothing() {
+        let mut none = Violations::new(0);
+        assert_eq!(none.counted("g", "s", "malformed", 10, 1, 60), (None, None));
+        assert_eq!(none.violations("g", "s", 10, 60), 0);
+        assert_eq!(none.snapshot(), Vec::new());
+    }
+
     /// A count given back leaves its counter, and the alert mark it set or
     /// replaced goes back to what it was; a reason that isn't a violation
     /// counts nothing; a counter gone meanwhile gives back nothing.

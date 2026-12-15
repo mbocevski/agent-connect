@@ -240,3 +240,47 @@ fn a_rule_whose_fields_arent_its_kinds_shape_picks_nothing() {
         assert_eq!(picked(&odd), None, "{odd}");
     }
 }
+
+/// A kept introduction whose signed object isn't a blob (a row the Python
+/// store never writes) is refused as corrupt, not read.
+#[test]
+fn an_introduction_whose_object_isnt_a_blob_is_corrupt() {
+    let (_dir, store) = open();
+    let derived =
+        |label: &str| Sha256::digest(format!("agentconnect/test/intro-store/{label}")).to_vec();
+    let row = IntroductionRow {
+        intro_id: "intro-corrupt".into(),
+        group_id: "g".into(),
+        introducer: "ac:v0:introducer".into(),
+        instance_id: "0101010101010101".into(),
+        introduced: "ac:v0:introduced".into(),
+        issued_at: 1_800_000_000,
+        expires_at: 1_800_086_400,
+        origin: "human".into(),
+        object: derived("object"),
+        sig_key: derived("sig_key"),
+        received_at: 1_800_000_000,
+        status: "unused".into(),
+        request_id: None,
+    };
+    store
+        .transaction(|tx| introductions::add(tx, &row))
+        .unwrap();
+    assert_eq!(
+        store.transaction(|tx| introductions::get(tx, "intro-corrupt")),
+        Ok(Some(row))
+    );
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE introductions SET object = 'not a blob' WHERE intro_id = ?",
+                &[SqlValue::Text("intro-corrupt".into())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    assert_eq!(
+        store.transaction(|tx| introductions::get(tx, "intro-corrupt")),
+        Err(StorageError::Corrupt("introductions".into()))
+    );
+}

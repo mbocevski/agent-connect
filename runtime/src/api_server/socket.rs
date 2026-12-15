@@ -217,6 +217,50 @@ mod tests {
         assert_eq!(bind_path(&long), bound, "the same path, the same socket");
     }
 
+    /// A long path that names no file (it ends in `..`) can't be resolved
+    /// beside its directory: it is hashed as it is spelled.
+    #[test]
+    fn a_long_path_naming_no_file_is_hashed_as_spelled() {
+        let long = PathBuf::from(format!("/{}/..", "d".repeat(120)));
+        let digest = Sha256::digest(long.as_os_str().as_encoded_bytes());
+        let hex = digest[..8].iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+        assert_eq!(
+            bind_path(&long),
+            Path::new(&format!("/tmp/agentconnect-{}", euid())).join(format!("{hex}.sock"))
+        );
+    }
+
+    /// What the file system refuses is the caller's error, and nothing is
+    /// left behind: a directory to bind in that can't be made, a socket
+    /// whose directory is missing, and one under a file.
+    #[test]
+    fn a_socket_where_the_file_system_refuses_one_fails_with_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let e = prepare_bind_dir(&missing.join("short/s.sock")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let e = bind_exactly(&missing.join("s.sock")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!missing.exists(), "nothing made");
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let e = bind_exactly(&file.join("s.sock")).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A directory that exists but isn't this user's.
+        let e = prepare_bind_dir(Path::new("/s.sock")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        // Root owns `/`, so root is told its mode instead.
+        assert!(
+            euid() == 0 || e.to_string() == "/ must be owned by this user",
+            "{e}"
+        );
+    }
+
     #[tokio::test]
     async fn the_socket_is_0600_and_a_file_that_isnt_one_is_never_replaced() {
         let dir = tempfile::tempdir().unwrap();

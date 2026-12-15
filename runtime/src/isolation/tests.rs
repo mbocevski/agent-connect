@@ -447,6 +447,75 @@ fn a_relative_path_is_taken_from_the_current_directory() {
     );
 }
 
+/// Where [`a_child_whose_current_directory_is_gone`] makes, enters and
+/// removes its current directory.
+const GONE_CWD: &str = "AGENTCONNECT_TEST_ISOLATION_GONE_CWD";
+
+/// A relative path whose current directory was removed can't be checked:
+/// the start-up checks refuse it, naming the path and the error, rather
+/// than take it as missing. The current directory is the whole process's,
+/// so a child of this test binary removes its own.
+#[test]
+fn a_relative_path_with_no_current_directory_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "isolation::tests::a_child_whose_current_directory_is_gone",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(GONE_CWD, tmp.path().join("gone"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // It ran the checks, not only the filter.
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!tmp.path().join("gone").exists());
+}
+
+/// Not a test of its own: the child
+/// [`a_relative_path_with_no_current_directory_is_refused`] starts.
+#[test]
+fn a_child_whose_current_directory_is_gone() {
+    let Some(dir) = std::env::var_os(GONE_CWD) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir(&dir).unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert!(std::env::current_dir().is_err(), "the directory is gone");
+    let refused = |r: Result<()>, prefix: &str| {
+        let IsolationError(msg) = r.unwrap_err();
+        assert!(msg.starts_with(prefix), "{msg}");
+        assert!(msg.len() > prefix.len(), "the error is named: {msg}");
+    };
+    // The data directory's own lstat finds nothing there, so the walk
+    // above it is what refuses.
+    refused(
+        check_data_dir(Path::new("data"), euid()),
+        "cannot check the directories above data: ",
+    );
+    refused(
+        check_parents(Path::new("agent/x"), euid(), true),
+        "cannot check the directories above agent/x: ",
+    );
+    let IsolationError(msg) = inside(Path::new("agent"), Path::new("/")).unwrap_err();
+    assert!(msg.starts_with("cannot check agent: "), "{msg}");
+    // An absolute path needs no current directory.
+    assert_eq!(inside(Path::new("/a/b"), Path::new("/a")), Ok(true));
+    assert_eq!(check_parents(Path::new("/"), euid(), false), Ok(()));
+}
+
 #[test]
 fn links_past_the_limit_are_refused() {
     let tmp = tempfile::tempdir().unwrap();

@@ -456,6 +456,31 @@ async fn a_group_without_a_running_adapter_is_flagged_and_told() {
     );
 }
 
+/// A message whose relay ack was kept back for its delivery is acked at
+/// the relay once it is done, and once only; one that was acked when it
+/// came is not acked again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_kept_unacked_is_acked_once_it_is_delivered() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    node.tx(|tx| inbox::mark_unacked(tx, PEER, "m-0")).unwrap();
+    let before = node.acks_sent();
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"]);
+    assert_eq!(state(&node, "m-0"), "done");
+    assert_eq!(node.acks_sent(), before + 1, "acked at the relay");
+    assert_eq!(
+        query(&node, "SELECT unacked FROM inbox WHERE msg_id = 'm-0'"),
+        [[SqlValue::Integer(0)]]
+    );
+    receive(&node, &group, "m-1", "a2a.message", "{}");
+    settle().await;
+    assert_eq!(state(&node, "m-1"), "done");
+    assert_eq!(node.acks_sent(), before + 1, "nothing more to ack");
+}
+
 /// The node's stop closes the delivery workers: a hand-over under way gets
 /// the grace, then is cancelled, and the stop returns; the delivery stays
 /// pending for the next start.

@@ -133,6 +133,37 @@ async fn the_policy_asked_for_is_set_at_creation() {
     }
 }
 
+/// A name or purpose the core refuses for a group (too long, or not text)
+/// is the caller's `400 bad_request`, in the core's words, and nothing is
+/// made or recorded.
+#[tokio::test]
+async fn a_name_or_purpose_the_core_refuses_is_a_bad_request() {
+    let (_dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let groups_before = query(&node, "SELECT COUNT(*) FROM groups");
+    let long = "n".repeat(agentconnect_core::policy::MAX_NAME_CHARS + 1);
+    for (b, why) in [
+        (json!({"name": long}), "group name too long"),
+        (json!({"name": "g", "purpose": "a\u{1}b"}), "purpose text"),
+        (
+            json!({"name": long, "policy": {"floor": "moderated"}}),
+            "group name too long",
+        ),
+    ] {
+        super::MADE.with(|m| *m.borrow_mut() = None);
+        let refused = node.create_group(&human, &body(&b)).unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (400, "bad_request"),
+            "{b}"
+        );
+        assert!(refused.message.contains(why), "{}", refused.message);
+        assert_eq!(super::MADE.with(|m| m.borrow_mut().take()), None, "{b}");
+    }
+    assert_eq!(query(&node, "SELECT COUNT(*) FROM groups"), groups_before);
+}
+
 /// A create whose records fail after the core made the group (here the
 /// outbox can't take the frame) answers its failure, and leaves neither a
 /// row nor the core's group: no MLS group is left that no record reaches.

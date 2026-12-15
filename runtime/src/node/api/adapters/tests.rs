@@ -237,6 +237,43 @@ async fn a_change_wakes_the_workers_and_a_refusal_doesnt() {
     node.stop().await;
 }
 
+/// A pin and its removal are logged by the group's tag and whether a list
+/// is pinned: never the adapters' names.
+#[tokio::test]
+async fn a_pin_is_logged_by_the_groups_tag_and_whether_it_pins() {
+    let records = crate::node::test_support::log_records();
+    let (_dir, node, group) = started(0, &["a2a".into()]);
+    let tag = crate::log::hid_str(Some(&group));
+    let proof = human_token();
+    let human = proof.admit("human token").unwrap();
+    node.set_adapters(&human, &group, &body(r#"{"adapters": ["webhook"]}"#))
+        .unwrap();
+    // A refusal pins nothing, so says nothing.
+    node.set_adapters(&human, &group, &body(r#"{"adapters": ["sse"]}"#))
+        .unwrap_err();
+    node.set_adapters(&human, &group, &body(r#"{"adapters": null}"#))
+        .unwrap();
+    let logged: Vec<_> = records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.event == "group_adapters_set")
+        .filter(|r| r.fields.iter().any(|(k, v)| k == "group" && *v == tag))
+        .map(|r| (r.level, r.fields.clone()))
+        .collect();
+    let line = |pinned: bool| {
+        (
+            tracing::Level::INFO,
+            vec![
+                ("group".to_owned(), Value::String(tag.clone())),
+                ("pinned".to_owned(), Value::Bool(pinned)),
+            ],
+        )
+    };
+    assert_eq!(logged, [line(true), line(false)]);
+    node.stop().await;
+}
+
 /// A store that fails after the pin was written answers 500 and keeps
 /// nothing: the pin, the held groups and the event roll back with the
 /// route's one transaction, and nobody is woken.
