@@ -3,10 +3,12 @@
 # the commit that passed. `just pr` and `just update-branch` call this.
 #
 # Why: git connects to the remote first and runs the pre-push hooks after, so a
-# push that waits for the suite lock holds an open SSH
-# connection for as long as the queue is, and GitHub closes it after a quarter
-# of an hour or so even with keepalives: the tests pass and the push is lost.
-# Here the tests run first, with no connection open.
+# push that waits for the suite lock holds an open SSH connection for as long
+# as the queue is. Pushes that waited a quarter of an hour or more were lost
+# after their tests passed (exit 141). The cause is not GitHub's idle limit: a
+# connection held idle for 55 minutes with keepalives was not closed. It is
+# somewhere on the path from this machine, and not holding a connection while
+# the tests run avoids it. Here the tests run first, with no connection open.
 #
 # It runs the checkout's own pre-push hook (scripts/hooks/fast-tests.sh) with
 # the environment a push of HEAD to <branch> would give it, so the same rules
