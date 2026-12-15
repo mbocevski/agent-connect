@@ -345,11 +345,12 @@ no_macos() {
     stop "its run has no macOS job, which CI leaves out of a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, then run the train again"
 }
 # Prints "pass" when the checks ($2) have at least one of the name ($1) and
-# every one of them passed. A name can be listed twice (a re-run, a job of that
-# name in another workflow), and the first one listed is not the answer.
+# every one of them passed; otherwise the bucket of the first that didn't, or
+# "missing" when there is none. A name can be listed twice (a re-run, a job of
+# that name in another workflow), and the first one listed is not the answer.
 all_passed() {
     jq -r --arg n "$1" '[.[] | select(.name == $n) | .bucket]
-        | if length > 0 and all(.[]; . == "pass") then "pass" else "not" end' <<<"$2" 2>/dev/null || echo not
+        | if length == 0 then "missing" else ((map(select(. != "pass")) | .[0]) // "pass") end' <<<"$2" 2>/dev/null || echo missing
 }
 # Succeeds when the checks show a run whose platform jobs started without the
 # macOS one: the Linux arm64 job is there and the macOS job is not.

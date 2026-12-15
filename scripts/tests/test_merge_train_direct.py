@@ -1448,7 +1448,9 @@ def test_a_green_rerun_of_the_lower_numbered_run_counts(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
-            "checks": [[check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED]],
+            "checks": [
+                [check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED, ON_MACOS]
+            ],
         }
     )
     result = train.run("1")
@@ -1469,6 +1471,7 @@ def test_the_cancelled_run_of_the_higher_id_says_nothing_beside_a_green_rerun(
                     check_of("ci-ok", "pass", 1),
                     check_of("lint", "pass", 1),
                     SCANNED,
+                    ON_MACOS,
                 ]
             ],
         }
@@ -1483,7 +1486,7 @@ def test_a_failure_in_the_rerun_that_started_last_stops_the_train(train: Train) 
         p1={
             "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
             "checks": [
-                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED],
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, ON_MACOS],
             ],
         }
     )
@@ -1498,7 +1501,7 @@ def test_a_pass_in_the_run_a_rerun_replaced_doesnt_count(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
-            "checks": [[check_of("ci-ok", "pass", 2), SCANNED]],
+            "checks": [[check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]],
         }
     )
     result = train.run("1", timeout=0)
@@ -1511,7 +1514,9 @@ def test_runs_that_started_together_are_told_apart_by_id(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(1, started=LATER), run_of(2, started=LATER)]],
-            "checks": [[check_of("ci-ok", "cancel", 1), check_of("ci-ok", "pass", 2), SCANNED]],
+            "checks": [
+                [check_of("ci-ok", "cancel", 1), check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]
+            ],
         }
     )
     result = train.run("1")
@@ -1534,6 +1539,7 @@ def test_another_workflows_runs_are_judged_on_their_own_start(train: Train) -> N
                     check_of("ci-ok", "pass", 4),
                     check_of("lint", "pass", 4),
                     check_of("CodeQL", "pass", 9),
+                    check_of(MAC, "pass", 4),
                 ]
             ],
         }
@@ -1546,7 +1552,7 @@ def test_another_workflows_runs_are_judged_on_their_own_start(train: Train) -> N
 
 
 def test_a_wait_names_the_required_check_that_is_missing(train: Train) -> None:
-    without = [check_of("lint", "pass", 1), SCANNED]
+    without = [check_of("lint", "pass", 1), SCANNED, ON_MACOS]
     train.prs(
         p1={
             "runs": [[run_of(1)]],
@@ -1559,7 +1565,7 @@ def test_a_wait_names_the_required_check_that_is_missing(train: Train) -> None:
 
 
 def test_a_long_wait_says_so_again_every_fourth_poll(train: Train) -> None:
-    without = [check_of("lint", "pass", 1), SCANNED]
+    without = [check_of("lint", "pass", 1), SCANNED, ON_MACOS]
     stuck = [without] * 9
     train.prs(
         p1={"runs": [[run_of(1)]], "checks": [*stuck, [check_of("ci-ok", "pass", 1), *without]]}
@@ -1610,7 +1616,7 @@ def test_two_workflows_with_one_name_dont_drop_each_others_failing_check(train: 
                 ]
             ],
             "checks": [
-                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED],
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, ON_MACOS],
             ],
         }
     )
@@ -1629,7 +1635,9 @@ def test_runs_of_one_workflow_id_are_still_judged_together(train: Train) -> None
                     run_of(1, "ci", started=LATER, workflow_id=12),
                 ]
             ],
-            "checks": [[check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED]],
+            "checks": [
+                [check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED, ON_MACOS]
+            ],
         }
     )
     result = train.run("1")
@@ -1648,7 +1656,9 @@ def test_a_run_without_a_workflow_id_is_never_superseded(train: Train) -> None:
                     run_of(1, "ci", started=EARLIER, workflow_id=None),
                 ]
             ],
-            "checks": [[check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED]],
+            "checks": [
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, ON_MACOS]
+            ],
         }
     )
     result = train.run("1")
