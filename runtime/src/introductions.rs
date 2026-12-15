@@ -392,9 +392,65 @@ struct Checked {
 pub struct Introductions {
     arrivals: BTreeMap<String, VecDeque<i64>>,
     audited: BTreeMap<(String, String), i64>,
+    /// What the calls since [`Introductions::taken`] counted.
+    taken: Taken,
+}
+
+/// What [`Introductions::on_message`] counted: given back
+/// ([`Introductions::give_back`]) if the transaction it ran in rolls back,
+/// so a message tried again isn't counted twice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    /// Each arrival counted: its sender and time.
+    arrivals: Vec<(String, i64)>,
+    /// Each audit stamp written, with the one it replaced.
+    audited: Vec<((String, String), Option<i64>)>,
+}
+
+impl Taken {
+    /// Whether nothing was counted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many counts it holds: arrivals and audit stamps.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.arrivals.len() + self.audited.len()
+    }
 }
 
 impl Introductions {
+    /// How many of `sender`'s arrivals are counted.
+    #[cfg(test)]
+    pub(crate) fn arrived(&self, sender: &str) -> usize {
+        self.arrivals.get(sender).map_or(0, VecDeque::len)
+    }
+
+    /// What was counted since the last call, and start again.
+    pub fn taken(&mut self) -> Taken {
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Give back what `taken` counted: its arrivals leave their senders'
+    /// windows, and its audit stamps are as they were.
+    pub fn give_back(&mut self, taken: &Taken) {
+        for (sender, at) in &taken.arrivals {
+            if let Some(times) = self.arrivals.get_mut(sender)
+                && let Some(i) = times.iter().rposition(|t| t == at)
+            {
+                times.remove(i);
+            }
+        }
+        for (key, before) in taken.audited.iter().rev() {
+            match before {
+                Some(at) => self.audited.insert(key.clone(), *at),
+                None => self.audited.remove(key),
+            };
+        }
+    }
+
     /// No arrivals yet.
     #[must_use]
     pub fn new() -> Self {
@@ -418,7 +474,8 @@ impl Introductions {
             {
                 return Ok(());
             }
-            self.audited.insert(key, now);
+            let before = self.audited.insert(key.clone(), now);
+            self.taken.audited.push((key, before));
         }
         h.audit_drop(tx, group_id, sender, &format!("introduction:{reason}"))
     }
@@ -435,6 +492,7 @@ impl Introductions {
             return false;
         }
         times.push_back(now);
+        self.taken.arrivals.push((sender.to_owned(), now));
         true
     }
 
@@ -455,6 +513,9 @@ impl Introductions {
         sender: &Sender,
         inner: &Json,
     ) -> Result<(), StorageError> {
+        // What this call counts, for the caller to collect
+        // ([`Introductions::taken`]).
+        self.taken = Taken::default();
         let introducer = sender.identity.as_str();
         if !self.take(h.now(), introducer) {
             return self.drop_one(h, tx, group_id, introducer, "rate_limited");
@@ -1044,6 +1105,45 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// What is given back is what was taken: the arrival counted (not a
+    /// later one at the same second's neighbour), and the audit stamps as
+    /// they were before, the last written first.
+    #[test]
+    fn what_is_given_back_is_what_was_taken() {
+        let mut i = Introductions::new();
+        assert!(i.take(100, "a"));
+        let kept = i.taken();
+        assert!(i.take(100, "a"));
+        assert!(i.take(101, "a"));
+        let key = ("a".to_owned(), "rate_limited".to_owned());
+        i.audited.insert(key.clone(), 50);
+        i.taken.audited.push((key.clone(), None));
+        let before = i.audited.insert(key.clone(), 60);
+        i.taken.audited.push((key.clone(), before));
+        let taken = i.taken();
+        assert!(!taken.is_empty() && !kept.is_empty());
+        assert!(i.taken().is_empty(), "collected");
+        i.give_back(&taken);
+        assert_eq!(i.arrived("a"), 1, "the one kept");
+        assert_eq!(i.arrivals["a"], [100]);
+        assert_eq!(i.audited.get(&key), None, "as before the first stamp");
+        // An arrival already gone, or a sender unknown, is nothing to give.
+        i.give_back(&taken);
+        assert_eq!(i.arrived("a"), 0);
+        i.give_back(&taken);
+        assert_eq!(i.arrived("a"), 0);
+        assert!(Taken::default().is_empty());
+        // An arrival the window already let go of isn't given back for a
+        // later one.
+        let mut i = Introductions::new();
+        assert!(i.take(100, "a"));
+        let gone = i.taken();
+        assert!(i.take(161, "a"), "100 left the window");
+        let _ = i.taken();
+        i.give_back(&gone);
+        assert_eq!(i.arrivals["a"], [161]);
+    }
 
     /// The check `listed` and `pick` share: fields that aren't the
     /// introductions kind's shape list no introducer, never one a rule can't

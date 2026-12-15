@@ -488,13 +488,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
         let inner = self.daemon_inner(plaintext)?;
         let host = IntroHost::new(self.t);
         let mut tx = self.t.lend();
-        let handled = self.t.node.introductions().on_message(
-            &host,
-            &mut **tx,
-            self.group_id,
-            &sender,
-            &inner,
-        );
+        let (handled, taken) = {
+            let mut introductions = self.t.node.introductions();
+            let handled =
+                introductions.on_message(&host, &mut **tx, self.group_id, &sender, &inner);
+            (handled, introductions.taken())
+        };
+        // What it counted is the message's transaction's: given back unless
+        // that commits, so a message tried again isn't counted twice.
+        if !taken.is_empty() {
+            let shared = self.t.node.introductions_state();
+            crate::after_commit::on_rollback(Box::new(move || {
+                // Counts left poisoned aren't decided on again.
+                let _ = shared.lock().map(|mut i| i.give_back(&taken));
+            }));
+        }
         // A seam the service hit rolls it back whatever it answered: a
         // value-returning stub lets it carry on, on a placeholder.
         match (handled, host.seam()) {
@@ -900,6 +908,13 @@ mod tests {
         json!({"type": "application", "epoch": 0, "replayed": replayed,
             "sender": {"identity": "ac:v0:peer", "instance_id_hex": "00", "mailbox_id": "mb-peer"},
             "plaintext": agentconnect_core::encoding::b64(&plaintext)})
+    }
+
+    /// An identity of a key derived from the per-run seed.
+    fn identity_for(label: &str) -> String {
+        agentconnect_core::Identity::generate(&agentconnect_core::Rng::for_test(label))
+            .unwrap()
+            .id()
     }
 
     fn inner_of(kind: &str, body: &Value) -> Value {
@@ -1376,38 +1391,7 @@ mod tests {
             host.audit_drop(&mut **tx, &group, "ac:v0:p", "r").unwrap();
             assert_eq!(audited(&**tx), before + 1, "its audit row");
             assert_eq!(host.seam(), None);
-            assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 501);
-            assert_eq!(host.seam(), Some("groups: porter2"));
-            assert!(host.is_stale(&group));
-            // Rules aren't active on this node: refused, not a seam.
-            assert_eq!(host.require_rules_active().unwrap_err().status, 409);
-            assert!(
-                host.create_introduction(
-                    b"g",
-                    "r",
-                    "i",
-                    0,
-                    0,
-                    agentconnect_core::introduction::Origin::Human
-                )
-                .is_err()
-            );
-            assert_eq!(host.inner("k", &Json::Null, &[], "agent", 0), Json::Null);
-            assert_eq!(host.msg_id(), "");
-            assert!(
-                host.enqueue_app(&mut **tx, &group, &Json::Null, "m")
-                    .is_err()
-            );
-            // The route's transaction, lent whole: let go of ours first.
             drop(tx);
-            let mut ran = false;
-            host.transaction(&mut |_| {
-                ran = true;
-                Ok(())
-            })
-            .unwrap();
-            assert!(ran, "runs in the route's transaction");
-            assert_eq!(host.seam(), Some("groups: porter2"), "the first one");
             Err::<(), _>(not_ported("test"))
         })
         .unwrap_err();
@@ -1416,6 +1400,227 @@ mod tests {
             super::super::introductions::instance_id(&json!({"instance_id": 5})),
             "5"
         );
+    }
+
+    /// The introductions' sending side over a route's transaction: the
+    /// group to send to, the core's signed introduction, the inner message
+    /// and its seq, a savepoint per transaction and the queued message.
+    /// What isn't ported is a seam, the first one hit named.
+    #[tokio::test]
+    async fn the_introductions_host_sends_over_the_routes_transaction() {
+        use crate::introductions::IntroductionsHost;
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            // The sending side: the group to send to is an active one.
+            host.refuse_if_ending(&group).unwrap();
+            assert_eq!(host.refuse_if_ending("nope").unwrap_err().code, "not_found");
+            assert_eq!(host.seam(), None);
+            // The core signs the introduction.
+            let gid = agentconnect_core::encoding::b64_decode(&group, "g").unwrap();
+            let someone = identity_for("someone");
+            let signed = host
+                .create_introduction(
+                    &gid,
+                    &someone,
+                    &identity_for("introduced"),
+                    1_735_689_600,
+                    60,
+                    agentconnect_core::introduction::Origin::Human,
+                )
+                .unwrap();
+            let signed = crate::pyjson::loads(&signed, 64).unwrap();
+            assert!(matches!(signed.get("intro_id"), Some(Json::String(_))));
+            let origin = agentconnect_core::introduction::Origin::Human;
+            assert!(
+                host.create_introduction(b"g", "r", "i", 0, 0, origin)
+                    .is_err()
+            );
+            // The inner message, its seq the next one.
+            let to = [someone.clone()];
+            let body = Json::Object(vec![("k".into(), Json::Null)]);
+            let first = host.inner("control.introduction", &body, &to, "human", 0);
+            let second = host.inner("control.introduction", &body, &to, "human", 0);
+            let seq = |m: &Json| match m.get("seq") {
+                Some(Json::Number(n)) => n.as_i64().unwrap(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(seq(&second), seq(&first) + 1);
+            assert_eq!(first.get("sender"), Some(&Json::String(node.me())));
+            assert_eq!(
+                first.get("kind"),
+                Some(&Json::String("control.introduction".into()))
+            );
+            assert_eq!(first.get("origin"), Some(&Json::String("human".into())));
+            assert_eq!(first.get("body"), Some(&body));
+            assert_eq!(host.msg_id().len(), 22);
+            // A transaction is a savepoint: what failed is gone, what went
+            // through stays.
+            let failed = host.transaction(&mut |tx| {
+                kv::set(tx, "k/x", "v")?;
+                Err(StorageError::Backend("no".into()))
+            });
+            assert!(failed.is_err());
+            host.transaction(&mut |tx| {
+                assert_eq!(kv::get(tx, "k/x")?, None);
+                host.enqueue_app(tx, &group, &first, "m-1")
+            })
+            .unwrap();
+            // Nothing is sent to a group whose connections are all ending.
+            t.stored(|tx| {
+                crate::store::trust::add_auto(
+                    tx,
+                    &crate::store::trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: someone.clone(),
+                        rule: "r".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "q".into(),
+                        rule_hash: "h".into(),
+                        ending: Some("revoked".into()),
+                        ..crate::store::trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+            assert_eq!(host.refuse_if_ending(&group).unwrap_err().code, "not_sent");
+            assert!(host.is_stale(&group));
+            // Rules aren't active on this node: refused, not a seam.
+            assert_eq!(host.require_rules_active().unwrap_err().status, 409);
+            assert_eq!(host.seam(), Some("freshness"), "the first one");
+            Err::<(), _>(not_ported("test"))
+        })
+        .unwrap_err();
+    }
+
+    /// An agent's introduction, where the human allowed it, in a group of
+    /// two: signed, queued with the transaction and the outbox woken once
+    /// it commits. Its inner message's `seq` that couldn't be read fails
+    /// the queueing.
+    #[tokio::test]
+    async fn an_introduction_is_signed_and_queued_on_the_routes_transaction() {
+        use crate::introductions::{self, Asker, IntroductionsHost};
+        let (_dir, node, group) = node();
+        let peer = identity_for("peer");
+        let introduced = identity_for("introduced");
+        let wakes = node.outbox_wakes();
+        let out = node
+            .transact(None, |t| {
+                t.stored(|tx| {
+                    kv::set(tx, "introductions/agent_allowed", &format!("[\"{group}\"]"))?;
+                    tx.execute(
+                        "INSERT INTO members (group_id, identity, role, verified, instances) \
+                         VALUES (?, ?, 'member', 0, '[]')",
+                        &[SqlValue::Text(group.clone()), SqlValue::Text(peer.clone())],
+                    )
+                    .map(drop)
+                })?;
+                let host = IntroHost::new(t);
+                let out = introductions::introduce(&host, Asker::Agent, &group, &introduced, false)
+                    .unwrap();
+                assert_eq!(host.seam(), None);
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(out.get("recipient"), Some(&Json::String(peer.clone())));
+        assert_eq!(
+            out.get("introduced"),
+            Some(&Json::String(introduced.clone()))
+        );
+        // The data directory's own rows stay; one more is the introduction.
+        let rows = query(
+            &node,
+            "SELECT kind, group_id, json_extract(payload, '$.inner.kind'), \
+             json_extract(payload, '$.inner.to') FROM outbox \
+             WHERE payload LIKE '%control.introduction%'",
+        );
+        assert_eq!(
+            rows,
+            [vec![
+                SqlValue::Text("app".into()),
+                SqlValue::Text(group.clone()),
+                SqlValue::Text("control.introduction".into()),
+                SqlValue::Text(format!("[\"{peer}\"]")),
+            ]]
+        );
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once it committed");
+        // The seq can't be read: nothing is queued.
+        node.transact(None, |t| {
+            t.stored(|tx| tx.execute("DROP TABLE kv", &[]).map(drop))?;
+            let host = IntroHost::new(t);
+            let inner = host.inner("k", &Json::Null, &[], "agent", 0);
+            let queued = host.transaction(&mut |tx| host.enqueue_app(tx, &group, &inner, "m-2"));
+            assert!(queued.is_err());
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+        // The core refuses to sign an introduction with no lifetime; a store that
+        // can't read the group is an internal error; an agent's day of
+        // introductions that can't be read is corrupt, and refuses.
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            let unknown = [7; 16];
+            let origin = agentconnect_core::introduction::Origin::Human;
+            let someone = identity_for("someone");
+            let core = host.create_introduction(&unknown, &someone, &introduced, 0, 0, origin);
+            assert!(core.is_err());
+            t.stored(|tx| kv::set(tx, &format!("introductions/agent_sent/{group}"), "{}"))?;
+            let corrupt = introductions::introduce(&host, Asker::Agent, &group, &introduced, false);
+            assert!(corrupt.is_err());
+            t.stored(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))?;
+            assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 500);
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+        // A message id the random source couldn't make: the id is empty, and
+        // the queueing fails, so nothing goes out under it.
+        node.transact(None, |t| {
+            let host = IntroHost::new(t);
+            assert_eq!(host.msg_id().len(), 22, "the random source works");
+            let inner = host.inner("k", &Json::Null, &[], "agent", 0);
+            assert_eq!(host.no_msg_id(), "");
+            assert_eq!(host.msg_id_of(None), "", "none from the random source");
+            let queued = host.transaction(&mut |tx| host.enqueue_app(tx, &group, &inner, ""));
+            assert!(queued.is_err());
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+    }
+
+    /// What a received introduction counted is given back when its
+    /// transaction rolls back, so the message tried again isn't counted
+    /// twice; one that commits stays counted.
+    #[tokio::test]
+    async fn a_rolled_back_introduction_leaves_the_counts_as_they_were() {
+        let (_dir, node, group) = node();
+        let inner = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
+        let event = event_of(&inner, false);
+        for _ in 0..crate::introductions::INTRODUCTIONS_PER_MINUTE + 2 {
+            node.apply("receive", &env(&group, "m-intro"), false, |a| {
+                a.daemon_only(&event).unwrap();
+                Some(Err(not_ported("test roll back")))
+            })
+            .unwrap_err();
+        }
+        assert_eq!(node.introductions().arrived("ac:v0:peer"), 0);
+        node.apply("receive", &env(&group, "m-intro"), false, |a| {
+            Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(node.introductions().arrived("ac:v0:peer"), 1);
+        // Past the sender's minute, an introduction is dropped and commits;
+        // once its drop's audit row is stamped, the next one counts nothing,
+        // and there is nothing to give back.
+        let limit = crate::introductions::INTRODUCTIONS_PER_MINUTE;
+        for _ in 0..=limit {
+            node.apply("receive", &env(&group, "m-intro"), false, |a| {
+                Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+            })
+            .unwrap();
+        }
+        assert_eq!(node.introductions().arrived("ac:v0:peer"), limit);
     }
 
     /// The fork watch's host over the lent transaction: its clock, this

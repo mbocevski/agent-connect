@@ -394,6 +394,9 @@ fn step(
             };
             let inner = Json::from(&a[2]);
             in_tx(h, |tx| intros.on_message(h, tx, text(0), &sender, &inner))?;
+            // What a call counted is its own, never earlier calls' too,
+            // collected or not: one arrival and one audit stamp at most.
+            assert!(intros.taken().len() <= 2);
             Value::Null
         }
         "candidates" => {
