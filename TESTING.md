@@ -86,7 +86,10 @@ took a third of the macOS job's Python time, so they are skipped on macOS and
 run under bash 3.2 on Linux: the `train-tests` job, which always runs and
 which `ci-ok` waits for. It runs `scripts/train-tests-bash32.sh` inside the
 official bash 3.2 image, pinned by digest in `scripts/train-tests-bash32.image`,
-with the checkout mounted read-only. To run it yourself:
+with the checkout mounted read-only. The suite lock's tests
+(`scripts/tests/test_suite_lock.py`) run there as well: the lock's script is
+in every contributor's pre-push hook, and on macOS, which has no `flock`,
+most of its tests skip themselves. To run the job yourself:
 
 ```sh
 docker run --rm --volume "$PWD:/src:ro" "$(cat scripts/train-tests-bash32.image)" sh /src/scripts/train-tests-bash32.sh

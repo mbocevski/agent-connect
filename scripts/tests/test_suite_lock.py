@@ -437,5 +437,14 @@ def test_no_recipe_or_script_wraps_a_push_in_the_lock() -> None:
         if path.name == "suite-lock.sh":
             continue
         text = path.read_text(encoding="utf-8")
+        if path.name == "train-tests-bash32.sh":
+            # It runs these tests under bash 3.2 and insists the tool is there
+            # for them. It names the tool once in its code, and pushes nothing.
+            code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+            assert [line.strip() for line in code if "flock" in line] == [
+                "for tool in git jq bash python3 uv flock; do"
+            ]
+            assert not any("suite-lock" in line or "push" in line for line in code)
+            continue
         assert "flock" not in text, path.name
         assert "suite-lock" not in text, path.name
