@@ -1202,8 +1202,8 @@ mod tests {
 
     /// The cadence Update's commit runs in its own row through the commit
     /// host, and its caller keeps that row by how it ended: here, nothing
-    /// left to commit, so `failed`. A run that reached a seam first runs
-    /// nothing.
+    /// left to commit, so `failed`. No SAS run is under way, so nothing
+    /// defers it.
     #[tokio::test]
     async fn the_cadence_updates_commit_runs_through_the_commit_host() {
         use crate::send::AppHost as _;
@@ -1212,8 +1212,8 @@ mod tests {
         let (row, g) = row_and_group(&node, seq, &group);
         let app = super::super::outbox::App::new(&node);
         assert_eq!(app.run_commit(&row, &g).await, Ok("failed".into()));
-        assert!(!app.sas_defer(&group), "the SAS host's seam");
-        assert_eq!(app.run_commit(&row, &g).await, Err(Stop::Transient));
+        assert!(!app.sas_defer(&group), "no SAS run under way");
+        assert_eq!(app.run_commit(&row, &g).await, Ok("failed".into()));
     }
 
     /// Each commit the core builds by itself is built, or refused by the

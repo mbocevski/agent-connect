@@ -1388,7 +1388,6 @@ pub(super) mod tests {
     /// backoff: nothing is stored for it and nothing reaches the relay.
     #[tokio::test]
     async fn every_seam_postpones_its_row_and_sends_nothing() {
-        type Setup = fn(&Memory, &str, &str);
         type Change = Box<dyn Fn(&Memory, &str, &str)>;
         let set = |key: &'static str, value: &'static str| -> Change {
             Box::new(move |node, _, msg_id| {
@@ -1401,7 +1400,6 @@ pub(super) mod tests {
                 );
             })
         };
-        let due: Setup = |node, _, _| write(node, "UPDATE groups SET last_own_commit_at = 0");
         let kind = |k: &'static str| -> Change {
             Box::new(move |node, _, msg_id| {
                 write(
@@ -1414,7 +1412,6 @@ pub(super) mod tests {
         };
         let cases: Vec<(&str, Change)> = vec![
             ("a floor grant", set("floor", "true")),
-            ("a due cadence Update", Box::new(due)),
             ("a leave proposal", kind("proposal")),
             (
                 "a knock",
