@@ -947,11 +947,12 @@ async fn a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off() {
     node.stop().await;
 }
 
-/// A grant that passes every check is queued by the send path: it waits
-/// for that port, and nothing is kept. The fixture's group, which this
-/// daemon alone is in, moderated by a commit of its own first.
+/// A grant that passes every check is queued by the send path: the answer
+/// carries the msg id of the `control.floor` it queued, taken when it is
+/// sealed. The fixture's group, which this daemon alone is in, moderated by
+/// a commit of its own first.
 #[tokio::test]
-async fn a_floor_grant_rolls_back_at_the_send_path() {
+async fn a_floor_grant_is_queued_by_the_send_path() {
     let (_dir, node, token, group) = opened_with_rules();
     {
         let databases = node.databases().unwrap();
@@ -969,9 +970,28 @@ async fn a_floor_grant_rolls_back_at_the_send_path() {
         restricted: false,
     };
     let caller = node.admit(Some(&presented), access, peer).unwrap();
-    rolls_back(&node, "send: porter2", || {
-        node.grant_floor(&caller, &group, None)
-    });
+    let granted = Value::from(&node.grant_floor(&caller, &group, None).unwrap());
+    assert_eq!(granted["status"], "granted");
+    let msg_id = granted["msg_id"].as_str().unwrap().to_owned();
+    let queued = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT json_extract(payload, '$.floor'), json_extract(payload, '$.inner.kind') \
+                 FROM outbox WHERE json_extract(payload, '$.msg_id') = ?",
+                &[SqlValue::Text(msg_id)],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        queued,
+        [vec![
+            SqlValue::Integer(1),
+            SqlValue::Text("control.floor".into())
+        ]]
+    );
     // And to a member that isn't one: refused before the send path.
     let e = node
         .grant_floor(&caller, &group, Some("ac:v0:nobody"))

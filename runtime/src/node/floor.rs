@@ -8,11 +8,13 @@
 //! the store's; the events it raises are recorded in the transaction and
 //! handed on once it commits.
 //!
-//! What isn't on the node yet is a seam: the send path, which a copy of
-//! the floor for instances that joined, and a grant of this instance's,
-//! go out through. A seam records which port it hit
-//! ([`FloorHost::seam`]) and fails, so the transaction rolls back and the
-//! message waits for that port.
+//! A copy of the floor for instances that joined, and a grant of this
+//! instance's, are queued through the node's send path in the same
+//! transaction ([`InTx::queue`]), as the Python's `queue_message`. Neither
+//! meets a seam of the send path's today (a floor message is never held
+//! for approval, nor asks the floor whom it triggers); if one did, the host
+//! records which port it hit ([`FloorHost::seam`]) and fails, so the
+//! transaction rolls back and the message waits for that port.
 
 use std::cell::{Cell, RefMut};
 use std::sync::PoisonError;
@@ -22,22 +24,23 @@ use serde_json::{Map, Value};
 
 use super::Node;
 use super::inbound::not_ported;
+use super::send::{Queued, Unsent};
 use super::tx::InTx;
+use crate::floor::FLOOR_KIND;
 use crate::floor::register::{self, ClientMember, Error, GrantError, Host};
 use crate::inbound::{Failure, Kind};
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
-use crate::send::Stop;
+use crate::send::{Message, Stop};
 use crate::store::{MemberRow, groups, members, outbox};
-
-/// The send path: a copy of the floor, and a grant of this instance's.
-const SEND: &str = "send path";
 
 /// The floor register's host over one of the node's transactions.
 pub(super) struct FloorHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
-    tx: RefMut<'b, &'a mut dyn Tx>,
+    /// The transaction, lent to the host while it uses it; given back
+    /// while the send path queues a message on it.
+    tx: Option<RefMut<'b, &'a mut dyn Tx>>,
     me: String,
     instance: String,
     mailbox: String,
@@ -45,11 +48,12 @@ pub(super) struct FloorHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> 
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorHost<'b, 'a, T, M> {
-    /// Over `t`, whose transaction it borrows until it is dropped.
+    /// Over `t`, whose transaction it borrows while it uses it, until it
+    /// is dropped.
     pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
         Self {
             t,
-            tx: t.lend(),
+            tx: None,
             me: t.node.me(),
             instance: format!("{:016x}", t.node.instance().instance_id()),
             mailbox: t.node.mailbox(),
@@ -67,6 +71,22 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> FloorHost<'b, 'a, T, M>
             self.seam.set(Some(port));
         }
         format!("not_ported: {port}")
+    }
+
+    /// A seam the send path hit, as the register's error: recorded, so the
+    /// message waits for its port.
+    fn seam_error(&self, port: &'static str) -> Error {
+        Error::Host(self.hit(port))
+    }
+
+    /// The register's `answer` as the node reports it: a seam the host hit
+    /// is the message's to wait for, whatever the register answered (what
+    /// it wrote rolls back, and nothing is sent).
+    fn settled<R>(&self, group_id: &str, answer: Result<R, Error>) -> Result<R, Failure> {
+        match self.seam() {
+            Some(port) => Err(not_ported(port)),
+            None => answer.map_err(|e| failure(group_id, &e)),
+        }
     }
 
     /// Run `f` on the group's core state.
@@ -102,9 +122,23 @@ fn core(e: &agentconnect_core::Error) -> Error {
     }
 }
 
+/// The node's failure (the send path's, or recording an event's) as the
+/// register's, its kind kept: a row it couldn't read and a broken lock
+/// order fail alone as the store's, any other that fails alone is the
+/// host's, and the rest are the store's, retried.
+fn register_error(failure: Failure) -> Error {
+    match (failure.kind, failure.reason.as_str()) {
+        (Kind::Fails, "CorruptRow") => Error::Storage(StorageError::Corrupt(failure.reason)),
+        (Kind::Fails, "LockOrder") => Error::Storage(StorageError::LockOrder(failure.reason)),
+        (Kind::Fails, _) => Error::Host(failure.reason),
+        _ => Error::Storage(StorageError::Backend(failure.reason)),
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M> {
     fn tx(&mut self) -> &mut dyn Tx {
-        &mut **self.tx
+        let t = self.t;
+        &mut ***self.tx.get_or_insert_with(|| t.lend())
     }
 
     fn me(&self) -> &str {
@@ -142,29 +176,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M
     }
 
     fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, Error> {
-        Ok(members::of(&**self.tx, group_id)?)
+        Ok(members::of(self.tx(), group_id)?)
     }
 
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
-        Ok(groups::get(&**self.tx, group_id)?.map(|g| g.status))
+        Ok(groups::get(self.tx(), group_id)?.map(|g| g.status))
     }
 
     fn groups(&mut self) -> Result<Vec<(String, String)>, Error> {
-        Ok(groups::all(&**self.tx)?
+        Ok(groups::all(self.tx())?
             .into_iter()
             .map(|g| (g.group_id, g.status))
             .collect())
     }
 
     fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, Error> {
-        Ok(outbox::state_of(&**self.tx, msg_id)?)
+        Ok(outbox::state_of(self.tx(), msg_id)?)
     }
 
     /// Recorded in the transaction and handed on once it commits.
     fn emit(&mut self, group_id: &str, kind: &str, data: Json) -> Result<(), Error> {
-        self.t
-            .emit_with(&mut **self.tx, Some(group_id), kind, None, &data)
-            .map_err(|f| Error::Host(f.reason))
+        let t = self.t;
+        t.emit_with(self.tx(), Some(group_id), kind, None, &data)
+            .map_err(register_error)
     }
 
     /// Recorded in the transaction and handed on once it commits: nothing
@@ -176,21 +210,135 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M
         cause: &str,
         data: Json,
     ) -> Result<Value, Error> {
-        self.t
-            .emit_with(&mut **self.tx, Some(group_id), kind, Some(cause), &data)
-            .map_err(|f| Error::Host(f.reason))?;
+        let t = self.t;
+        t.emit_with(self.tx(), Some(group_id), kind, Some(cause), &data)
+            .map_err(register_error)?;
         Ok(Value::Null)
     }
 
-    /// The send path: its port.
-    fn queue_copy(&mut self, _: &str, _: Json, _: Vec<String>) -> Result<String, Error> {
-        Err(Error::Host(self.hit(SEND)))
+    /// [`send_copy`], the transaction given back first: the send path
+    /// borrows it itself.
+    fn queue_copy(&mut self, group_id: &str, body: Json, to: Vec<String>) -> Result<String, Error> {
+        self.tx = None;
+        send_copy(self.t, group_id, body, to, |p| self.seam_error(p))
     }
 
-    /// The send path: its port.
-    fn queue_grant(&mut self, _: &str, _: Json, _: &str) -> Result<String, GrantError> {
-        Err(GrantError::Failed(Error::Host(self.hit(SEND))))
+    /// [`send_grant`], the transaction given back first.
+    fn queue_grant(
+        &mut self,
+        group_id: &str,
+        body: Json,
+        origin: &str,
+    ) -> Result<String, GrantError> {
+        self.tx = None;
+        send_grant(self.t, group_id, body, origin, |p| self.seam_error(p))
     }
+}
+
+/// Queue `m` in `t` (`Engine.queue_message`), which must not be lent
+/// ([`answered`]).
+fn queued<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    m: &Message,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<Queued, Error> {
+    answered(t.queue(m), seam)
+}
+
+/// What the send path answered, as the register's: a seam it hit is
+/// `seam`'s error, any other failure the register's with its kind kept
+/// ([`register_error`]).
+fn answered(
+    queued: Result<Queued, Unsent>,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<Queued, Error> {
+    match queued {
+        Ok(queued) => Ok(queued),
+        Err(Unsent::Seam(port)) => Err(seam(port)),
+        Err(Unsent::Failed(failure)) => Err(register_error(failure)),
+    }
+}
+
+/// `_send_copy`'s `queue_message`: the daemon's own control to the
+/// instances that joined, on nobody's behalf, in `t` (not lent). A refusal
+/// propagates, as the Python's `DaemonError` does.
+///
+/// # Errors
+///
+/// The send path's refusal or failure, or `seam`'s error for its seam.
+pub(super) fn send_copy<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    body: Json,
+    to: Vec<String>,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<String, Error> {
+    let copy = Message {
+        group_id: group_id.to_owned(),
+        body,
+        to: Some(to),
+        kind: FLOOR_KIND.to_owned(),
+        origin: "agent".to_owned(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: false,
+        daemon_control: true,
+        instance: None,
+    };
+    match queued(t, &copy, seam)? {
+        Queued::Done(msg_id, _) => Ok(msg_id),
+        Queued::Refused(refused) => Err(Error::Host(refused.code)),
+    }
+}
+
+/// `FloorService.grant`'s `queue_message`: a grant the floor checked, to
+/// the whole group, as `origin`, in `t` (not lent). The send path's refusal
+/// is the grant's answer.
+///
+/// # Errors
+///
+/// [`GrantError::Refused`], or the send path's failure (`seam`'s error for
+/// its seam).
+pub(super) fn send_grant<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    body: Json,
+    origin: &str,
+    seam: impl FnOnce(&'static str) -> Error,
+) -> Result<String, GrantError> {
+    let grant = Message {
+        group_id: group_id.to_owned(),
+        body,
+        to: None,
+        kind: FLOOR_KIND.to_owned(),
+        origin: origin.to_owned(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: true,
+        daemon_control: false,
+        instance: None,
+    };
+    match queued(t, &grant, seam)? {
+        Queued::Done(msg_id, _) => Ok(msg_id),
+        Queued::Refused(refused) => Err(GrantError::Refused(refused)),
+    }
+}
+
+/// The floor's part of a merged commit (`FloorService.after_commit`), in
+/// the commit's transaction: the register's answer, and the send path's
+/// seam if it hit one (which is the message's to wait for, whatever the
+/// register answered).
+pub(super) fn after_commit<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    summary: &Value,
+    joined: &[String],
+) -> (Result<(), Error>, Option<&'static str>) {
+    let mut host = FloorHost::new(t);
+    let done = register::after_commit(&mut host, group_id, summary, joined);
+    (done, host.seam())
 }
 
 /// The grant a received application event carries, if it is a
@@ -221,19 +369,14 @@ pub(super) fn accept<T: Transport + 'static, M: Timer + 'static>(
     };
     let mut host = FloorHost::new(t);
     let accepted = register::accept(&mut host, group_id, epoch, identity, instance, inner);
-    // A seam it hit is the message's to wait for, whatever it answered:
-    // what it wrote rolls back, and nothing is sent.
-    match host.seam() {
-        Some(port) => Err(not_ported(port)),
-        None => accepted.map_err(|e| failure(group_id, &e)),
-    }
+    host.settled(group_id, accepted)
 }
 
 /// The relay took this instance's `control.floor` `msg_id`
 /// (`FloorService.confirmed`), in a transaction of its own: for the outbox
 /// worker once the relay accepted the row. The write is final, and the
 /// instances that joined since it was sealed get a copy if it changes the
-/// settled value. A seam it hits (a copy goes through the send path) and a
+/// settled value, queued in the same transaction. A seam it hits and a
 /// store failure postpone the row (`Stop::Transient`); a stored state it
 /// can't read fails it.
 ///
@@ -255,10 +398,7 @@ pub(super) fn floor_confirmed<T: Transport + 'static, M: Timer + 'static>(
     node.transact(None, |t| {
         let mut host = FloorHost::new(t);
         let done = register::confirmed(&mut host, group_id, msg_id);
-        match host.seam() {
-            Some(port) => Err(not_ported(port)),
-            None => done.map_err(|e| failure(group_id, &e)),
-        }
+        host.settled(group_id, done)
     })
     .map_err(|f| match f.kind {
         Kind::Fails => Stop::Error(f.reason),
@@ -266,11 +406,17 @@ pub(super) fn floor_confirmed<T: Transport + 'static, M: Timer + 'static>(
     })
 }
 
-/// The register's failure as the node reports it: the store's is
-/// transient, the rest fail the message alone.
+/// The register's failure as the node reports it, against the group: the
+/// store's as every store failure is read ([`Failure::of_storage`]: tried
+/// again, unless no retry passes); the rest fail the message alone.
 fn failure(group_id: &str, e: &Error) -> Failure {
     let (kind, reason) = match e {
-        Error::Storage(_) => (Kind::Transient, "StorageError"),
+        Error::Storage(s) => {
+            return Failure {
+                group_id: Some(group_id.to_owned()),
+                ..Failure::of_storage(s)
+            };
+        }
         Error::State(_) => (Kind::Fails, "FloorState"),
         Error::Host(_) => (Kind::Fails, "FloorError"),
     };
@@ -286,7 +432,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::node::test_support::node;
+    use crate::groups::FollowupHost as _;
+    use crate::node::apply::run_to_end;
+    use crate::node::groups::GroupsHost;
+    use crate::node::test_support::{Native, node, query};
     use crate::platform::{SqlValue, Storage as _};
 
     /// The host's own answers, over the fixture's group: the core's policy
@@ -320,9 +469,17 @@ mod tests {
             assert_eq!(recorded.unwrap(), Value::Null);
             assert!(matches!(host.epoch("AAAA"), Err(Error::Host(_))));
             assert!(matches!(host.epoch("not base64!"), Err(Error::Host(_))));
-            assert!(host.queue_copy(&group, Json::Null, Vec::new()).is_err());
-            assert!(host.queue_grant(&group, Json::Null, "human").is_err());
-            assert_eq!(host.seam(), Some("send path"));
+            // The send path refuses a body that isn't a floor's: as the
+            // Python's DaemonError, the copy's propagates, the grant's is
+            // its answer.
+            let copy = host.queue_copy(&group, Json::Null, Vec::new());
+            assert!(
+                matches!(&copy, Err(Error::Host(code)) if code == "bad_request"),
+                "{copy:?}"
+            );
+            let grant = host.queue_grant(&group, Json::Null, "human");
+            assert!(matches!(&grant, Err(GrantError::Refused(_))), "{grant:?}");
+            assert_eq!(host.seam(), None);
             Ok(())
         })
         .unwrap();
@@ -361,10 +518,22 @@ mod tests {
         );
         let host = failure(&group, &Error::Host("x".into()));
         assert_eq!(host.reason, "FloorError");
+        // A row the store can't read, and a broken lock order, fail alone
+        // as every store failure is read (`Failure::of_storage`), against
+        // the group.
+        for (e, reason) in [
+            (StorageError::Corrupt("floor_state".into()), "CorruptRow"),
+            (StorageError::LockOrder("bug".into()), "LockOrder"),
+        ] {
+            let got = failure(&group, &Error::Storage(e));
+            assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, reason));
+            assert_eq!(got.group_id.as_deref(), Some(group.as_str()));
+        }
+        assert_eq!(storage.group_id.as_deref(), Some(group.as_str()));
     }
 
-    /// An event the host can't record fails the register's call, as the
-    /// host's failure.
+    /// An event the host can't record fails the register's call as the
+    /// store's failure: retried, never failing the message alone.
     #[tokio::test]
     async fn an_event_that_cant_be_recorded_fails_the_call() {
         let (_dir, node, group) = node();
@@ -377,9 +546,16 @@ mod tests {
             let mut host = FloorHost::new(t);
             let data = || Json::Object(Vec::new());
             let told = host.emit(&group, "floor_changed", data());
-            assert!(matches!(told, Err(Error::Host(_))), "{told:?}");
+            assert!(
+                matches!(&told, Err(Error::Storage(s)) if !s.is_permanent()),
+                "{told:?}"
+            );
+            assert_eq!(failure(&group, &told.unwrap_err()).kind, Kind::Transient);
             let recorded = host.record(&group, "floor_changed", "c", data());
-            assert!(matches!(recorded, Err(Error::Host(_))), "{recorded:?}");
+            assert!(
+                matches!(&recorded, Err(Error::Storage(s)) if !s.is_permanent()),
+                "{recorded:?}"
+            );
             Ok(())
         })
         .unwrap();
@@ -441,22 +617,22 @@ mod tests {
         (event, inner.as_object().unwrap().clone())
     }
 
-    /// A grant that moves what instances that joined later were told needs
-    /// a copy sent to them: the send path's seam, so the message waits for
-    /// its port and nothing is kept.
+    /// A grant that moves what instances that joined later were told
+    /// queues them a copy, with the grant's move, in the message's
+    /// transaction.
     #[tokio::test]
-    async fn a_grant_that_needs_a_copy_waits_for_the_send_path() {
+    async fn a_grant_that_needs_a_copy_queues_one() {
         let (_dir, node, group) = node();
         let later = json!({"1": {"identities": ["ac:v0:later"], "copier": true}});
         moderated(&node, &group, &later);
-        let before = floor_row(&node, &group);
         let (event, inner) = own_grant(&node, Some(0));
-        let got = node
-            .transact(None, |t| accept(t, &group, &event, &inner))
-            .unwrap_err();
-        assert_eq!(got.kind, Kind::NotServed, "{got:?}");
-        assert_eq!(got.reason, "not_ported:send path", "{got:?}");
-        assert_eq!(floor_row(&node, &group), before, "nothing kept");
+        node.transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap();
+        assert_eq!(floor_row(&node, &group).0, SqlValue::Text(node.me()));
+        let copies = floor_queued(&node);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0]["inner"]["to"], json!(["ac:v0:later"]));
+        assert_eq!(copies[0]["inner"]["body"]["copy"]["join"], 1);
     }
 
     /// The grant's sender is the one MLS authenticated, never the inner's
@@ -561,19 +737,18 @@ mod tests {
     }
 
     /// A confirmation that changes what instances that joined later were
-    /// told needs a copy, the send path's seam: the row is postponed, and
-    /// nothing is kept. A state it can't read fails the row.
+    /// told queues them a copy in its transaction. A state it can't read
+    /// fails the row.
     #[tokio::test]
-    async fn a_confirmation_needing_a_copy_is_postponed() {
+    async fn a_confirmation_needing_a_copy_queues_one() {
         let (_dir, node, group) = node();
         let later = json!({"1": {"identities": ["ac:v0:later"], "copier": true}});
         pending_grant(&node, &group, &later);
-        let before = floor_row(&node, &group);
-        assert_eq!(
-            floor_confirmed(&node, &group, "m-own"),
-            Err(Stop::Transient)
-        );
-        assert_eq!(floor_row(&node, &group), before, "nothing kept");
+        floor_confirmed(&node, &group, "m-own").unwrap();
+        assert_eq!(floor_row(&node, &group).1["pending"], json!({}));
+        let copies = floor_queued(&node);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0]["inner"]["to"], json!(["ac:v0:later"]));
         node.databases()
             .unwrap()
             .store()
@@ -586,5 +761,532 @@ mod tests {
             floor_confirmed(&node, &group, "m-own"),
             Err(Stop::Error(_))
         ));
+    }
+
+    /// The `control.floor` rows queued, their payloads.
+    fn floor_queued(node: &Native) -> Vec<Value> {
+        node.transact(None, |t| t.stored(|tx| outbox::in_state(tx, "queued")))
+            .unwrap()
+            .into_iter()
+            .map(|row| Value::from(&row.payload))
+            .filter(|p| row_kind(p) == Some(FLOOR_KIND))
+            .collect()
+    }
+
+    fn row_kind(payload: &Value) -> Option<&str> {
+        payload.get("inner")?.get("kind")?.as_str()
+    }
+
+    /// The fixture's group, its floor moderated by a commit of its own: the
+    /// core is at epoch 1, its owner (this instance) the moderator.
+    fn moderated_core(node: &Native, group: &str) {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let raw = b64_decode(group, "group").unwrap();
+        let mut g = client.load_group(&raw).unwrap().unwrap();
+        let mut policy = g.policy().unwrap();
+        policy.floor = agentconnect_core::policy::Floor::Moderated;
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+    }
+
+    /// The core's summary of this instance's commit in `epoch`, adding the
+    /// instances `added` (identity, mailbox id).
+    fn summary(node: &Native, epoch: u64, added: &[(&str, &str)]) -> Json {
+        let added: Vec<Value> = added
+            .iter()
+            .map(|(identity, mailbox)| json!({"identity": identity, "mailbox_id": mailbox}))
+            .collect();
+        Json::from(
+            &json!({"epoch": epoch, "committer": {"identity": node.me()},
+            "added": added, "removed": []}),
+        )
+    }
+
+    /// The groups' `floor_after_commit` over a transaction of its own, the
+    /// groups host's failure if it fails.
+    fn after_commit(
+        node: &Native,
+        group: &str,
+        summary: &Json,
+        joined: &[String],
+    ) -> Result<(), Failure> {
+        node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            let done = run_to_end(h.floor_after_commit(group, summary, joined)).unwrap();
+            assert_eq!(h.seam(), None, "no seam");
+            done.map_err(|e| h.failure(group, e))
+        })
+    }
+
+    const FLOOR_TABLES: [&str; 3] = [
+        "SELECT * FROM floor_state",
+        "SELECT * FROM floor_writes",
+        "SELECT * FROM outbox",
+    ];
+
+    /// A merged commit through the groups' host hits no seam, and keeps
+    /// the new epoch's facts as the register does.
+    #[tokio::test]
+    async fn a_merged_commit_keeps_the_new_epochs_facts_as_the_register_does() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        let summary = summary(&node, 1, &[]);
+        let mut expected = None;
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            register::after_commit(&mut host, &group, &Value::from(&summary), &[]).unwrap();
+            drop(host);
+            let tables = FLOOR_TABLES.map(|sql| t.stored(|tx| tx.query(sql, &[])).unwrap());
+            expected = Some(tables);
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+        after_commit(&node, &group, &summary, &[]).unwrap();
+        assert_eq!(Some(FLOOR_TABLES.map(|sql| query(&node, sql))), expected);
+        assert_eq!(
+            floor_row(&node, &group).1["facts"]["1"]["mode"],
+            "moderated"
+        );
+    }
+
+    /// A commit that joins a newcomer to a moderated floor someone holds
+    /// queues it one copy of the floor, as the Python's `_send_copy`: a
+    /// daemon control to the newcomer's identities, hop 0, replying to
+    /// nothing, the floor's holder, its counter and where it comes from.
+    #[tokio::test]
+    async fn a_commit_that_joins_a_newcomer_queues_it_a_copy() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        let (me, instance) = (node.me(), format!("{:016x}", node.instance().instance_id()));
+        after_commit(&node, &group, &summary(&node, 1, &[]), &[]).unwrap();
+        let (event, inner) = own_grant(&node, Some(1));
+        node.transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap();
+        assert_eq!(floor_row(&node, &group).0, SqlValue::Text(me.clone()));
+        assert_eq!(floor_queued(&node).len(), 0);
+        let newcomer = "ac:v0:newcomer".to_owned();
+        let joined = summary(&node, 1, &[(&newcomer, "mb-newcomer")]);
+        after_commit(&node, &group, &joined, std::slice::from_ref(&newcomer)).unwrap();
+        let copies = floor_queued(&node);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let copy = &copies[0]["inner"];
+        assert_eq!(copy["to"], json!([newcomer]));
+        assert_eq!(copy["origin"], "agent");
+        assert_eq!(copy["hop"], 0);
+        assert_eq!(copy.get("reply_to"), None);
+        assert_eq!(copy.get("addressee"), None);
+        assert_eq!(
+            copy["body"],
+            json!({"holder": me, "counter": 1, "copy": {"epoch": 1, "sender": me,
+                "instance": instance, "join": 1, "seq": 1}})
+        );
+        assert_eq!(copies[0]["floor"], true);
+        assert_eq!(floor_row(&node, &group).1["joins"]["1"]["seq"], 1);
+    }
+
+    /// The Python's queued grant (`runtime-queue-message.json`): the outbox
+    /// payload of the agent's `control.floor` it queued.
+    fn python_grant() -> Json {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/runtime-queue-message.json");
+        let cases: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let case = cases["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["case"]["kind"] == "control.floor"
+                    && c["case"]["floor_grant"] == true
+                    && c["ended"]["status"] == "queued"
+            })
+            .unwrap();
+        let prefix = format!(
+            "enqueue:app:{}:",
+            case["case"]["group_id"].as_str().unwrap()
+        );
+        let call = case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|c| c.strip_prefix(&prefix))
+            .unwrap();
+        pyjson::loads(call.as_bytes(), MAX_PAYLOAD_DEPTH).unwrap()
+    }
+
+    fn keys(j: &Json) -> Vec<&str> {
+        let mut keys = Vec::new();
+        if let Json::Object(fields) = j {
+            keys.extend(fields.iter().map(|(k, _)| k.as_str()));
+        }
+        keys
+    }
+
+    fn field<'j>(j: &'j Json, name: &str) -> &'j Json {
+        j.get(name).unwrap_or(&Json::Null)
+    }
+
+    /// A grant that passes its checks is queued as the Python queues it:
+    /// a `control.floor` to the whole group, taken when it is sealed, as
+    /// the origin that asked; its msg id is the answer's.
+    #[tokio::test]
+    async fn a_grant_that_passes_its_checks_is_queued_as_the_python_queues_it() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        let me = node.me();
+        let python = python_grant();
+        for (n, origin) in ["agent", "human"].into_iter().enumerate() {
+            let granted = node
+                .transact(None, |t| {
+                    let mut host = FloorHost::new(t);
+                    let granted = register::grant(&mut host, &group, Some(&me), origin);
+                    assert_eq!(host.seam(), None);
+                    Ok(granted)
+                })
+                .unwrap()
+                .unwrap();
+            let granted = Value::from(&granted);
+            assert_eq!(granted["status"], "granted");
+            let rows = query(
+                &node,
+                &format!(
+                    "SELECT payload FROM outbox WHERE json_extract(payload, '$.msg_id') = '{}'",
+                    granted["msg_id"].as_str().unwrap()
+                ),
+            );
+            assert_eq!(rows.len(), 1, "{origin}");
+            let SqlValue::Text(text) = &rows[0][0] else {
+                panic!("{rows:?}")
+            };
+            let payload = pyjson::loads(text.as_bytes(), MAX_PAYLOAD_DEPTH).unwrap();
+            let (inner, py_inner) = (field(&payload, "inner"), field(&python, "inner"));
+            assert_eq!(keys(&payload), keys(&python), "{origin}");
+            assert_eq!(keys(inner), keys(py_inner), "{origin}");
+            assert_eq!(field(&payload, "floor"), field(&python, "floor"));
+            for name in ["v", "to", "kind"] {
+                assert_eq!(
+                    field(inner, name),
+                    field(py_inner, name),
+                    "{origin}: {name}"
+                );
+            }
+            assert_eq!(field(inner, "origin"), &Json::String(origin.into()));
+            let body = Value::from(field(inner, "body"));
+            assert_eq!(body, json!({"holder": me, "counter": 0}), "{origin}");
+            if origin == "agent" {
+                assert_eq!(field(inner, "hop"), field(py_inner, "hop"));
+            }
+            assert_eq!(floor_queued(&node).len(), n + 1);
+        }
+    }
+
+    /// A grant the send path refuses (a connection in the group is
+    /// ending) answers with the send path's refusal, and nothing of it is
+    /// written even when the caller commits.
+    #[tokio::test]
+    async fn a_grant_the_send_path_refuses_is_its_refusal_and_writes_nothing() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::trust::add_auto(
+                    tx,
+                    &crate::store::trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: "ac:v0:jo".into(),
+                        rule: "friends".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "r1".into(),
+                        rule_hash: "h".into(),
+                        ending: Some("revoked".into()),
+                        ..crate::store::trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let tables = || {
+            ["outbox", "audit", "floor_state", "floor_writes"]
+                .map(|table| query(&node, &format!("SELECT * FROM {table}")))
+        };
+        let before = tables();
+        let granted = node
+            .transact(None, |t| {
+                let mut host = FloorHost::new(t);
+                Ok(register::grant(&mut host, &group, None, "agent"))
+            })
+            .unwrap();
+        match granted {
+            Err(GrantError::Refused(e)) => assert_eq!(e.code, "not_sent"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(tables(), before);
+    }
+
+    /// A grant is never held for the human's approval, even in a group
+    /// that holds what its agent sends: `control.floor` isn't a kind the
+    /// policy holds, so it is queued, and no seam is hit.
+    #[tokio::test]
+    async fn a_grant_is_never_held_for_approval() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                let overrides = json!({"require_approval": "outbound"});
+                crate::store::policy::set_safety_overrides(
+                    tx,
+                    &group,
+                    overrides.as_object().unwrap(),
+                )
+            })
+            .unwrap();
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            let granted = register::grant(&mut host, &group, None, "agent");
+            assert!(granted.is_ok(), "{granted:?}");
+            assert_eq!(host.seam(), None);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(floor_queued(&node).len(), 1);
+    }
+
+    /// A store failure in the floor's part of a commit is retried; a floor
+    /// register that can't be read fails the message alone.
+    #[tokio::test]
+    async fn a_store_failure_after_a_commit_is_retried_and_a_corrupt_register_fails_alone() {
+        let (_dir, node, group) = node();
+        let summary = summary(&node, 0, &[]);
+        let failed = |sql: &str| {
+            node.transact(None, |t| {
+                t.stored(|tx| tx.execute(sql, &[]).map(drop))?;
+                let h = GroupsHost::new(t);
+                let done = run_to_end(h.floor_after_commit(&group, &summary, &[])).unwrap();
+                let e = done.unwrap_err();
+                assert_eq!(h.seam(), None, "{sql}");
+                Err::<(), _>(h.failure(&group, e))
+            })
+            .unwrap_err()
+        };
+        let got = failed("DROP TABLE floor_state");
+        assert_eq!(got.kind, Kind::Transient, "{got:?}");
+        let got = failed("UPDATE floor_state SET state = '{\"facts\": 5}'");
+        assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "CorruptRow"));
+    }
+
+    /// A seam the host hit is what the node reports, whatever the
+    /// register answered: the first one, named, waiting for its port.
+    #[tokio::test]
+    async fn a_seam_the_host_hit_is_what_the_message_waits_for() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let host = FloorHost::new(t);
+            assert_eq!(host.settled(&group, Ok(5)), Ok(5));
+            // The send path's seam, as its answer reads it: recorded.
+            let seamed = answered(Err(Unsent::Seam("holds")), |p| host.seam_error(p));
+            assert!(
+                matches!(&seamed, Err(Error::Host(r)) if r == "not_ported: holds"),
+                "{seamed:?}"
+            );
+            let _ = host.hit("floor");
+            let got = host.settled(&group, Ok(())).unwrap_err();
+            assert_eq!(
+                (got.kind, got.reason.as_str()),
+                (Kind::NotServed, "not_ported:holds")
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The send path's failure, as the register's, keeps its kind.
+    #[test]
+    fn the_send_paths_failure_keeps_its_kind() {
+        let of = |kind, reason: &str| {
+            let failure = Failure {
+                kind,
+                group_id: None,
+                reason: reason.into(),
+            };
+            let e = register_error(failure);
+            let storage_fails = matches!(&e, Error::Storage(s) if s.is_permanent());
+            (e, storage_fails)
+        };
+        assert!(of(Kind::Fails, "CorruptRow").1);
+        assert!(of(Kind::Fails, "LockOrder").1);
+        assert!(matches!(of(Kind::Fails, "x").0, Error::Host(_)));
+        let (retried, fails) = of(Kind::Transient, "queue");
+        assert!(matches!(retried, Error::Storage(_)) && !fails);
+    }
+
+    /// What a grant and a copy queue goes back with their transaction:
+    /// nothing is kept, and the outbox isn't woken.
+    #[tokio::test]
+    async fn a_rolled_back_transaction_keeps_no_copy_or_grant() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        let me = node.me();
+        let (before, wakes) = (query(&node, "SELECT * FROM outbox"), node.outbox_wakes());
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            register::grant(&mut host, &group, Some(&me), "human").unwrap();
+            let body = json!({"holder": me, "counter": 1,
+                "copy": {"epoch": 1, "sender": me, "instance": host.instance(), "join": 1, "seq": 1}});
+            host.queue_copy(&group, Json::from(&body), vec!["ac:v0:later".into()])
+                .unwrap();
+            drop(host);
+            assert_eq!(
+                t.stored(|tx| tx.query("SELECT * FROM outbox", &[]))
+                    .unwrap()
+                    .len(),
+                before.len() + 2
+            );
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+        assert_eq!(query(&node, "SELECT * FROM outbox"), before);
+        assert_eq!(node.outbox_wakes(), wakes);
+    }
+
+    /// The fixture's group moderated in the core, this instance holding its
+    /// floor, and a commit joining a newcomer: the copy the commit owes it.
+    fn holding(node: &Native, group: &str) -> (Json, String) {
+        moderated_core(node, group);
+        after_commit(node, group, &summary(node, 1, &[]), &[]).unwrap();
+        let (event, inner) = own_grant(node, Some(1));
+        node.transact(None, |t| accept(t, group, &event, &inner))
+            .unwrap();
+        let newcomer = "ac:v0:newcomer".to_owned();
+        (summary(node, 1, &[(&newcomer, "mb-newcomer")]), newcomer)
+    }
+
+    /// The commit's floor, `sql` run first in its transaction, as the
+    /// groups' host reports it; the transaction rolls back.
+    fn after_commit_with(
+        node: &Native,
+        group: &str,
+        sql: &str,
+        summary: &Json,
+        joined: &[String],
+    ) -> Failure {
+        node.transact(None, |t| {
+            t.stored(|tx| tx.execute(sql, &[]).map(drop))?;
+            let h = GroupsHost::new(t);
+            let done = run_to_end(h.floor_after_commit(group, summary, joined)).unwrap();
+            assert_eq!(h.seam(), None, "{sql}");
+            Err::<(), _>(done.map_or_else(|e| h.failure(group, e), |()| panic!("{sql}: done")))
+        })
+        .unwrap_err()
+    }
+
+    /// A copy the send path can't queue (the store failed under it) is the
+    /// store's failure, and the commit's message is tried again; a copy the
+    /// send path refuses (the group is no longer active) fails the message
+    /// alone, as the Python's `DaemonError` does. Neither keeps anything.
+    #[tokio::test]
+    async fn a_copy_that_cant_be_queued_is_retried_and_a_refused_one_fails_alone() {
+        let (_dir, node, group) = node();
+        let (joined, newcomer) = holding(&node, &group);
+        let to = [newcomer];
+        let before = floor_row(&node, &group);
+        let got = after_commit_with(&node, &group, "DROP TABLE outbox", &joined, &to);
+        assert_eq!(got.kind, Kind::Transient, "{got:?}");
+        let got = after_commit_with(
+            &node,
+            &group,
+            "UPDATE groups SET status = 'left'",
+            &joined,
+            &to,
+        );
+        assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "CoreError"));
+        assert_eq!(floor_row(&node, &group), before);
+        assert_eq!(floor_queued(&node).len(), 0);
+    }
+
+    /// A summary of an epoch the core has already left records no facts
+    /// for it: only the current epoch's are the core's to give.
+    #[tokio::test]
+    async fn a_summary_of_an_epoch_the_core_has_left_records_no_facts_for_it() {
+        let (_dir, node, group) = node();
+        moderated_core(&node, &group);
+        let facts = || floor_row(&node, &group).1["facts"].clone();
+        let before = facts();
+        after_commit(&node, &group, &summary(&node, 0, &[]), &[]).unwrap();
+        assert_eq!(facts(), before);
+        assert_eq!(facts().get("1"), None);
+        after_commit(&node, &group, &summary(&node, 1, &[]), &[]).unwrap();
+        assert_eq!(facts()["1"]["mode"], "moderated");
+    }
+
+    /// A grant at or below the register's folded bound changes nothing and
+    /// writes nothing: no grant can come after the value it was folded into.
+    #[tokio::test]
+    async fn a_grant_below_the_folded_bound_writes_nothing() {
+        let (_dir, node, group) = node();
+        moderated(&node, &group, &json!({}));
+        let me = node.me();
+        let instance = format!("{:016x}", node.instance().instance_id());
+        let bound = json!([0, 5, me, instance]);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE floor_state SET state = json_set(state, '$.bound', json(?)) \
+                     WHERE group_id = ?",
+                    &[
+                        SqlValue::Text(bound.to_string()),
+                        SqlValue::Text(group.clone()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let (writes, holder) = (
+            query(&node, "SELECT * FROM floor_writes"),
+            floor_row(&node, &group).0,
+        );
+        let (event, inner) = own_grant(&node, Some(0));
+        node.transact(None, |t| accept(t, &group, &event, &inner))
+            .unwrap();
+        assert_eq!(query(&node, "SELECT * FROM floor_writes"), writes);
+        assert_eq!(floor_row(&node, &group).0, holder);
+    }
+
+    /// A message to seal as this instance's grant that isn't an object is
+    /// refused as unreadable, never sealed.
+    #[tokio::test]
+    async fn a_grant_to_seal_that_isnt_an_object_is_refused() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            let mut host = FloorHost::new(t);
+            let sealed = register::seal(&mut host, &group, &mut Json::Null, "m-1", 0);
+            assert!(matches!(sealed, Err(Error::State(_))), "{sealed:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A confirmation the store fails under is postponed (tried again),
+    /// never failed for good.
+    #[tokio::test]
+    async fn a_confirmation_the_store_fails_under_is_postponed() {
+        let (_dir, node, group) = node();
+        pending_grant(&node, &group, &json!({}));
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE floor_state", &[]).map(drop))
+            .unwrap();
+        assert_eq!(
+            floor_confirmed(&node, &group, "m-own"),
+            Err(Stop::Transient)
+        );
     }
 }

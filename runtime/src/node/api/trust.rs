@@ -350,8 +350,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// `not_found`, `not_moderated` or `not_permitted`, `501 not_ported`
-    /// once the grant passes them (the send path), or `500 internal`.
+    /// `not_found`, `not_moderated` or `not_permitted`, the send path's
+    /// refusal once the grant passes them, or `500 internal`.
     pub fn grant_floor(
         &self,
         caller: &Caller<'_>,
@@ -360,20 +360,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<Json, ApiError> {
         self.route(|t| {
             let host = ApiHost::new(t);
-            let answer = Self::grant_on(t, &host, caller, group_id, holder, |_| {});
+            let answer = Self::grant_on(t, &host, caller, group_id, holder);
             (answer, host.seam())
         })
     }
 
-    /// The floor grant's body over the route's transaction; `seen` sees the
-    /// floor's host once the grant is done.
+    /// The floor grant's body over the route's transaction.
     fn grant_on(
         t: &InTx<'_, T, M>,
         host: &ApiHost<'_, '_, T, M>,
         caller: &Caller<'_>,
         group_id: &str,
         holder: Option<&str>,
-        seen: impl FnOnce(&FloorNode<'_, '_, '_, T, M>),
     ) -> Result<Json, Stop> {
         let shown = match caller {
             Caller::Human(_) => Ok(true),
@@ -394,9 +392,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     "agent"
                 };
                 let mut f = FloorNode::new(host);
-                let granted = floor::grant(&mut f, group_id, holder, origin);
-                seen(&f);
-                granted.map_err(Stop::from)
+                floor::grant(&mut f, group_id, holder, origin).map_err(Stop::from)
             }
         }
     }
@@ -790,25 +786,39 @@ mod tests {
         internal(&e);
     }
 
-    /// A grant that passes its checks reaches the send path labelled with
-    /// who asked: the human's as "human", an agent's, the restricted
-    /// tier's included, as "agent", never "human" (a peer never holds a
-    /// human's message back). The fixture's group, moderated by a commit
-    /// of its own, and a tier group for the restricted tier.
+    /// The fixture's group, its floor moderated by a commit of its own.
+    fn moderated(node: &Native, group: &str) {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let raw = agentconnect_core::encoding::b64_decode(group, "group").unwrap();
+        let mut g = client.load_group(&raw).unwrap().unwrap();
+        let mut policy = g.policy().unwrap();
+        policy.floor = agentconnect_core::policy::Floor::Moderated;
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+    }
+
+    /// The queued payload of `msg_id`, if one was queued.
+    fn queued_payload(node: &Native, msg_id: &str) -> Option<Value> {
+        node.transact(None, |t| {
+            t.stored(|tx| crate::store::outbox::in_state(tx, "queued"))
+        })
+        .unwrap()
+        .into_iter()
+        .map(|row| Value::from(&row.payload))
+        .find(|p| p["msg_id"] == msg_id)
+    }
+
+    /// A grant that passes its checks is queued labelled with who asked:
+    /// the human's as "human", an agent's, the restricted tier's included,
+    /// as "agent", never "human" (a peer never holds a human's message
+    /// back). The fixture's group, moderated by a commit of its own, and a
+    /// tier group for the restricted tier.
     #[tokio::test]
-    async fn a_floor_grant_reaches_the_send_path_labelled_with_who_asked() {
+    async fn a_floor_grant_is_queued_labelled_with_who_asked() {
         let digest = HumanDigest::for_tests(TOKEN);
         let (_dir, node, group) = node();
-        {
-            let databases = node.databases().unwrap();
-            let client = databases.client().lock().unwrap();
-            let raw = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
-            let mut g = client.load_group(&raw).unwrap().unwrap();
-            let mut policy = g.policy().unwrap();
-            policy.floor = agentconnect_core::policy::Floor::Moderated;
-            let out = g.set_policy(&client, &policy).unwrap();
-            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
-        }
+        moderated(&node, &group);
         let callers = [
             (Caller::Human(digest.admit(TOKEN).unwrap()), "human", false),
             (Caller::Agent, "agent", false),
@@ -818,18 +828,66 @@ mod tests {
             if tier {
                 run_sql(&node, "UPDATE groups SET tier = 1");
             }
-            let _ = node.transact(None, |t| {
-                let host = ApiHost::new(t);
-                let mut granted = None;
-                let answer = Native::grant_on(t, &host, &caller, &group, None, |f| {
-                    granted = f.granted_as().map(str::to_owned);
-                });
-                assert!(answer.is_err(), "{want}: the send path is a seam");
-                assert_eq!(host.seam(), Some(super::super::hosts::SEND), "{want}");
-                assert_eq!(granted.as_deref(), Some(want));
-                Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
-            });
+            let granted = node.grant_floor(&caller, &group, None).unwrap();
+            let msg_id = Value::from(&granted)["msg_id"].clone();
+            let payload = queued_payload(&node, msg_id.as_str().unwrap()).unwrap();
+            assert_eq!(payload["inner"]["origin"], want);
         }
+    }
+
+    /// The grant route (`POST /v0/groups/{gid}/floor`): a grant that passes
+    /// its checks answers with the msg id of the `control.floor` it queued
+    /// to the group, taken when it is sealed; one the send path refuses (a
+    /// connection in the group is ending) answers with that refusal, and
+    /// nothing of it is written.
+    #[tokio::test]
+    async fn the_floor_route_queues_a_grant_or_answers_the_send_paths_refusal() {
+        let human = HumanDigest::for_tests(TOKEN);
+        let (_dir, node, group) = node();
+        moderated(&node, &group);
+        let me = node.me();
+        let caller = Caller::Human(human.admit(TOKEN).unwrap());
+        let granted = Value::from(&node.grant_floor(&caller, &group, Some(&me)).unwrap());
+        assert_eq!(granted["status"], "granted");
+        assert_eq!(granted["holder"], me.as_str());
+        let payload = queued_payload(&node, granted["msg_id"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["floor"], true);
+        assert_eq!(payload["inner"]["kind"], "control.floor");
+        assert_eq!(payload["inner"]["to"], json!(["*"]));
+        assert_eq!(
+            payload["inner"]["body"],
+            json!({"holder": me, "counter": 0})
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::trust::add_auto(
+                    tx,
+                    &crate::store::trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: "ac:v0:jo".into(),
+                        rule: "friends".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "r1".into(),
+                        rule_hash: "h".into(),
+                        ending: Some("revoked".into()),
+                        ..crate::store::trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let tables = || {
+            ["outbox", "audit", "floor_state", "floor_writes"].map(|table| {
+                crate::node::test_support::query(&node, &format!("SELECT * FROM {table}"))
+            })
+        };
+        let before = tables();
+        let e = node.grant_floor(&caller, &group, None).unwrap_err();
+        assert_eq!(e.code, "not_sent", "{e:?}");
+        assert_eq!(tables(), before);
     }
 
     /// The restricted tier's agent sees only a tier group: the fixture's

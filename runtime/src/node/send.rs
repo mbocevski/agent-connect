@@ -627,6 +627,26 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
     }
 }
 
+/// Why queueing in a transaction stopped: a step whose port hasn't landed
+/// (its port), or a failure.
+#[derive(Debug)]
+pub(super) enum Unsent {
+    /// A seam: the port it hit.
+    Seam(&'static str),
+    /// The store's failure, or the random source's.
+    Failed(Failure),
+}
+
+impl From<Unsent> for Failure {
+    /// A seam waits for its port; a failure is as it is.
+    fn from(unsent: Unsent) -> Self {
+        match unsent {
+            Unsent::Seam(port) => not_ported(port),
+            Unsent::Failed(failure) => failure,
+        }
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     /// Queue `m` in this transaction (`Engine.queue_message`).
     ///
@@ -635,7 +655,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     /// A store failure, or a step whose port hasn't landed (named): the
     /// caller's transaction rolls back.
     pub(super) fn queue_message(&self, m: &Message) -> Result<Queued, Failure> {
-        self.queue_message_seamed(m).0
+        self.queue(m).map_err(Failure::from)
     }
 
     /// [`Self::queue_message`], with the port of the seam a step hit, if
@@ -644,6 +664,19 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
         &self,
         m: &Message,
     ) -> (Result<Queued, Failure>, Option<&'static str>) {
+        match self.queue(m) {
+            Err(Unsent::Seam(port)) => (Err(not_ported(port)), Some(port)),
+            other => (other.map_err(Failure::from), None),
+        }
+    }
+
+    /// [`InTx::queue_message`], a seam's port as it is: for a host that
+    /// records the seams it hits. The transaction must not be lent.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsent`].
+    pub(super) fn queue(&self, m: &Message) -> Result<Queued, Unsent> {
         let sender = Sender {
             t: self,
             me: self.node.me(),
@@ -652,8 +685,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
             failure: RefCell::new(None),
         };
         let queued = send::queue_message(&sender, m);
-        let seam = sender.seam.get();
-        (sender.answer(queued), seam)
+        sender.answer(queued)
     }
 }
 
@@ -671,17 +703,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
 
     /// What queueing answered, unless a seam was hit or a question met a
     /// store failure on the way: then that, whatever it answered.
-    fn answer(self, queued: Result<(String, &'static str), QueueError>) -> Result<Queued, Failure> {
+    fn answer(self, queued: Result<(String, &'static str), QueueError>) -> Result<Queued, Unsent> {
         if let Some(port) = self.seam.get() {
-            return Err(not_ported(port));
+            return Err(Unsent::Seam(port));
         }
         if let Some(failure) = self.failure.into_inner() {
-            return Err(failure);
+            return Err(Unsent::Failed(failure));
         }
         match queued {
             Ok((msg_id, state)) => Ok(Queued::Done(msg_id, state)),
             Err(QueueError::Refused(refusal)) => Ok(Queued::Refused(refusal)),
-            Err(QueueError::Stop(_)) => Err(storage("queue")),
+            Err(QueueError::Stop(_)) => Err(Unsent::Failed(storage("queue"))),
         }
     }
 }
@@ -1265,11 +1297,17 @@ mod tests {
                 let sender = sender(t);
                 assert!(!sender.own_trigger(&group, &inner), "strict: no");
                 assert!(sender.failure.borrow().is_some(), "recorded");
-                sender.answer(Ok(("m-1".into(), "queued")))
+                sender
+                    .answer(Ok(("m-1".into(), "queued")))
+                    .map_err(Failure::from)
             })
             .unwrap_err();
         assert_eq!(failed.kind, Kind::Transient);
-        let answered = node.transact(None, |t| sender(t).answer(Ok(("m-1".into(), "queued"))));
+        let answered = node.transact(None, |t| {
+            sender(t)
+                .answer(Ok(("m-1".into(), "queued")))
+                .map_err(Failure::from)
+        });
         assert!(matches!(answered, Ok(Queued::Done(_, "queued"))));
     }
 
@@ -1355,6 +1393,29 @@ mod tests {
         assert_eq!(reply, [vec![SqlValue::Text(r#"["m-bystander"]"#.into())]]);
     }
 
+    /// The agent's task update addressed to a member that never triggered
+    /// this instance, for a task it answers no request of, names no request
+    /// (`_task_request`): it replies to nothing.
+    #[tokio::test]
+    async fn a_task_update_to_a_member_that_never_triggered_it_names_no_request() {
+        let (_dir, node, group) = node();
+        let mut update = agents(
+            &group,
+            "a2a.task_status",
+            &json!({"taskId": "t-8", "status": {"state": "working"}}),
+        );
+        update.addressee = Some(vec![PEER.into()]);
+        let m = queued(&node, &update);
+        let reply = query(
+            &node,
+            &format!(
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{m}'"
+            ),
+        );
+        assert_eq!(reply, [vec![SqlValue::Null]]);
+    }
+
     /// A message id the random source can't give is none, never a fixed
     /// one (two sends would share it at the relay); a queued message then
     /// fails, and nothing of it is written, even if the caller commits.
@@ -1368,7 +1429,9 @@ mod tests {
             .transact(None, |t| {
                 let sender = sender(t);
                 assert_eq!(sender.msg_id_or_fail(None), String::new());
-                sender.answer(Ok((String::new(), "queued")))
+                sender
+                    .answer(Ok((String::new(), "queued")))
+                    .map_err(Failure::from)
             })
             .unwrap_err();
         assert_eq!(failed.kind, Kind::Transient);
