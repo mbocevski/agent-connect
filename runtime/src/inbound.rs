@@ -95,7 +95,19 @@ pub struct Failure {
     pub reason: String,
 }
 
+/// The reason of a failure that came from a row the store can't read
+/// ([`Failure::of_storage`]).
+pub const CORRUPT_ROW: &str = "CorruptRow";
+
 impl Failure {
+    /// Whether it came from a row the store can't read
+    /// ([`crate::platform::StorageError::Corrupt`]), and from nothing else:
+    /// a lock-order bug or another failure that fails alone is not one.
+    #[must_use]
+    pub fn is_corrupt_row(&self) -> bool {
+        self.kind == Kind::Fails && self.reason == CORRUPT_ROW
+    }
+
     /// A step that went through the store and failed there, by its type
     /// only: a row the store can't read fails the message alone (reading
     /// it again finds the same; logged by its table and column, never its
@@ -109,7 +121,7 @@ impl Failure {
             return Self {
                 kind: Kind::Fails,
                 group_id: None,
-                reason: "CorruptRow".into(),
+                reason: CORRUPT_ROW.into(),
             };
         }
         if let crate::platform::StorageError::LockOrder(what) = e {

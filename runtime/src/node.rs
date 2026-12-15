@@ -341,6 +341,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// What the invites' host keeps: the configuration it reads and the
     /// invites being registered in this run.
     invites: invites::InviteState,
+    /// Wakes the held-items timer ([`Node::held_worker`]): a new hold, or a
+    /// decision, once its transaction commits.
+    held_wake: Arc<tokio::sync::Notify>,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -550,6 +553,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             default_adapter: config.default_adapter.clone(),
             adapters: adapters::State::default(),
             invites: invites::InviteState::of(config),
+            held_wake: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -699,6 +703,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "reconnect", move || {
             let node = Arc::clone(&node);
             Box::pin(async move { node.reconnect_worker().await })
+        });
+        // Held messages expire when their window ends, traffic or not.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "held_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.held_worker().await })
         });
         // The link's frames, unless a caller took them (its own reader).
         if let Some(frames) = self.take_frames() {

@@ -466,8 +466,10 @@ so your handler only sees what passed: in particular no message nested more
 than 64 levels deep, so walking `msg.data` can't exhaust the stack. A
 message that fails in the runtime's own handling never reaches your handler
 and never holds up the ones after it; the human hears of it
-(`message_failed`). [safety.md](safety.md) covers the policy and how to
-build an agent that stays safe when its peers don't.
+(`message_failed`). A held message whose stored copy can't be read is set
+aside and never delivered; the human hears of it (`held_set_aside`), and
+the other held messages still expire. [safety.md](safety.md) covers the
+policy and how to build an agent that stays safe when its peers don't.
 
 ## Delivery semantics
 

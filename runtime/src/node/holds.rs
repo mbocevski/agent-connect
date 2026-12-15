@@ -7,22 +7,28 @@
 //! it commits or rolls back with the message; the event is handed to the
 //! adapters once it commits.
 //!
+//! The held-items timer ([`Node::held_worker`]) drops what is past its
+//! window ([`Node::expire_held`]), traffic or not, so a held message's
+//! plaintext doesn't outlive it.
+//!
 //! What isn't on the node yet is a seam: an approved message's release to
 //! the delivery workers and an approved send's queueing (the human's
-//! routes), which fail with their port. The held-items timer isn't on the
-//! node yet either, so waking it does nothing until its port lands.
+//! routes), which fail with their port.
 
 use std::future::ready;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::Node;
 use super::inbound::{Stored, not_ported};
 use super::tx::InTx;
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::held::{self as table, HeldRow};
+use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{self, groups, inbox, tasks};
 
@@ -77,6 +83,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
         Ok(rows.iter().map(held::held_of).collect())
     }
 
+    fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure> {
+        let read = self.stored(|tx| table::held_read(tx, "pending"))?;
+        Ok((
+            read.rows.iter().map(held::held_of).collect(),
+            read.unreadable,
+        ))
+    }
+
     fn set_held_status(&self, hold_id: &str, status: &str) -> Result<bool, Failure> {
         self.stored(|tx| table::set_held_status(tx, hold_id, status))
     }
@@ -115,19 +129,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
     /// is left for the caller to tell.
     fn record(
         &self,
-        group_id: &str,
+        group_id: Option<&str>,
         kind: &str,
         cause: &str,
         data: &Json,
     ) -> Result<Option<Json>, Failure> {
         let mut tx = self.t.lend();
         self.t
-            .emit_with(&mut **tx, Some(group_id), kind, Some(cause), data)?;
+            .emit_with(&mut **tx, group_id, kind, Some(cause), data)?;
         Ok(None)
     }
 
-    /// The held-items timer isn't on the node yet.
-    fn wake(&self) {}
+    /// Once the transaction commits: a hold rolled back wakes nothing.
+    fn wake(&self) {
+        let wake = Arc::clone(&self.t.node.held_wake);
+        crate::after_commit::after_commit(Box::new(move || wake.notify_one()));
+    }
 
     /// Once the outermost transaction commits (`_checkpoint_decided`): the
     /// decided content doesn't stay in the store's write-ahead log. Best
@@ -156,6 +173,14 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
 
     fn held_rows(&self) -> Result<Vec<HeldRow>, Failure> {
         self.stored(|tx| table::held_items(tx, "pending"))
+    }
+
+    fn held_status(&self, hold_id: &str) -> Result<Option<String>, Failure> {
+        self.stored(|tx| table::held_status(tx, hold_id))
+    }
+
+    fn set_aside_rows(&self) -> Result<Vec<HeldPartial>, Failure> {
+        self.stored(|tx| table::held_listed(tx, "failed"))
     }
 
     fn add_held(&self, item: &HeldRow) -> Result<(), Failure> {
@@ -209,6 +234,106 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     fn released(&self) {}
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Drop the held items past their approval window (`expire_held`): each
+    /// in a transaction of its own, as the Python's `_drop_hold` opens one,
+    /// so an item dropped stays dropped whatever happens to the next. The
+    /// peer isn't told; the human hears `held_expired`, the agent
+    /// `send_failed` for its own send.
+    ///
+    /// Every item due is tried, whatever happens to another, as
+    /// [`held::expire_held`] does: a row that can't be read, and an item
+    /// whose drop met a row the store can't read, are set aside
+    /// ([`held::set_aside`], each in a transaction of its own); any other
+    /// failure (a row the store refuses to change, a lock-order bug) leaves
+    /// the item pending, to be tried again on the next pass, and holds up
+    /// no other.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure to list the items; else the first failure that
+    /// may pass, once every item was tried. What was done stays done.
+    pub fn expire_held(&self) -> Result<(), Failure> {
+        let (items, unreadable) = self.transact(None, |t| NodeHolds::new(t).held_read())?;
+        // The pass is the one `held::expire_pass` holds; each of its steps
+        // here is a transaction of its own, done before its future is made,
+        // so the pass runs to its end without suspending.
+        let pass = held::expire_pass(
+            self.now_secs(),
+            &items,
+            &unreadable,
+            |item| {
+                ready(self.transact(None, |t| {
+                    held::drop_hold(&NodeHolds::new(t), item, "expired", "expired").map(drop)
+                }))
+            },
+            |aside, failure| {
+                ready(self.transact(None, |t| {
+                    held::set_aside(&NodeHolds::new(t), &aside, failure).map(drop)
+                }))
+            },
+        );
+        super::apply::run_to_end(pass).unwrap_or_else(|| {
+            Err(Failure {
+                kind: crate::inbound::Kind::Transient,
+                group_id: None,
+                reason: "BodySuspendedError".into(),
+            })
+        })
+    }
+
+    /// One pass of the held-items timer (`_held_timer_step`): what is due
+    /// dropped, and when the next item is due, if one is held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::expire_held`].
+    pub fn held_step(&self) -> Result<Option<i64>, Failure> {
+        self.expire_held()?;
+        let items = self.transact(None, |t| NodeHolds::new(t).held_items())?;
+        Ok(items.iter().map(|i| i.expires_at).min())
+    }
+
+    /// The held-items timer (`_held_timer`): a pass when an item is due or
+    /// a hold or decision wakes it, until the node stops. A pass that fails
+    /// is logged by its kind only and tried again after a backoff (1 s up
+    /// to 300 s); the timer keeps running.
+    pub(super) async fn held_worker(&self) {
+        let mut backoff = crate::backoff::Backoff::new(
+            1.0,
+            300.0,
+            crate::backoff::Backoff::DEFAULT_FACTOR,
+            super::child(&self.backoff_rng),
+        )
+        .expect("constant settings");
+        loop {
+            let woken = self.held_wake.notified();
+            let due = match self.held_step() {
+                Ok(due) => {
+                    backoff.reset();
+                    due
+                }
+                Err(failure) => {
+                    tracing::warn!(reason = %failure.reason, "held_timer_failed");
+                    let until = self.clock.now() + backoff.next_duration();
+                    self.timer.sleep_until(until).await;
+                    continue;
+                }
+            };
+            match due {
+                Some(at) => {
+                    let at = UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap_or(0));
+                    tokio::select! {
+                        () = self.timer.sleep_until(at) => {}
+                        () = woken => {}
+                    }
+                }
+                None => woken.await,
+            }
+        }
+    }
+}
+
 /// Hold a received message for the human (`_hold_inbound`), in its
 /// effects' transaction, after its inbox row was recorded `held`: the row
 /// keeps the message, and this records the held item and `message_held`.
@@ -255,7 +380,10 @@ mod tests {
     use crate::node::test_support::{Native, node};
     use crate::platform::{SqlValue, Storage as _};
 
-    fn count(node: &Native, sql: &str) -> SqlValue {
+    fn count<M: Timer + 'static>(
+        node: &Node<crate::platform::NativeTransport, M>,
+        sql: &str,
+    ) -> SqlValue {
         node.databases()
             .unwrap()
             .store()
@@ -332,7 +460,7 @@ mod tests {
             host.approve_task(&group, "ac:v0:peer", "t-2")?;
             let data = Json::Object(Vec::new());
             assert_eq!(
-                host.record(&group, "held_expired", "hold=h-1", &data)?,
+                host.record(Some(&group), "held_expired", "hold=h-1", &data)?,
                 None
             );
             host.wake();
@@ -506,6 +634,350 @@ mod tests {
         assert_eq!(
             got.unwrap().map(|d| d.reason),
             Some("require_approval".into())
+        );
+    }
+
+    /// Hold `msg_id` from the peer in `group`, as a received message is:
+    /// its inbox row recorded held, then the hold.
+    fn hold_one<M: Timer + 'static>(
+        node: &Node<crate::platform::NativeTransport, M>,
+        group: &str,
+        msg_id: &str,
+    ) {
+        node.transact(None, |t| {
+            let now = t.now_secs();
+            let delivery = delivery();
+            t.stored(|tx| {
+                inbox::record(
+                    tx,
+                    "mb-peer",
+                    msg_id,
+                    Some(group),
+                    "held",
+                    now,
+                    Some(&delivery),
+                    None,
+                )
+            })?;
+            hold_inbound(t, group, ("mb-peer", msg_id), &delivery, 10)
+        })
+        .unwrap();
+    }
+
+    /// Held items past their window are dropped, each in a transaction of
+    /// its own, and the human hears `held_expired`; one still in its window
+    /// stays. The peer isn't told: nothing goes out.
+    #[tokio::test]
+    async fn the_items_past_their_window_expire() {
+        use crate::platform::FakeClock;
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = crate::node::test_support::node_on(
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        hold_one(&node, &group, "m-1");
+        clock.advance(Duration::from_mins(30));
+        hold_one(&node, &group, "m-2");
+        assert_eq!(
+            node.held_step().unwrap(),
+            Some(node.now_secs() + 1800),
+            "m-1 is due next"
+        );
+        clock.advance(Duration::from_mins(30));
+        assert_eq!(
+            node.held_step().unwrap(),
+            Some(node.now_secs() + 1800),
+            "m-2 is next"
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT group_concat(msg_id || ':' || status) FROM held"
+            ),
+            SqlValue::Text("m-1:expired,m-2:pending".into())
+        );
+        assert_eq!(
+            count(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("dropped".into())
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'held_expired'"
+            ),
+            SqlValue::Integer(1)
+        );
+        clock.advance(Duration::from_mins(30));
+        assert_eq!(node.held_step().unwrap(), None, "nothing left held");
+    }
+
+    /// One item whose drop fails every time (here a trigger that refuses its
+    /// update) stops no other: every item due is tried, each in its own
+    /// transaction, and the first failure is still answered, so the timer
+    /// tries the failing one again.
+    #[tokio::test]
+    async fn an_item_that_cant_expire_holds_up_no_other() {
+        use crate::platform::FakeClock;
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = crate::node::test_support::node_on(
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        hold_one(&node, &group, "m-1");
+        hold_one(&node, &group, "m-2");
+        clock.advance(Duration::from_hours(2));
+        // The item the pass reaches first is the one that can't expire.
+        let items = node
+            .transact(None, |t| NodeHolds::new(t).held_items())
+            .unwrap();
+        let (first, other) = (items[0].msg_id.clone(), items[1].msg_id.clone());
+        let stuck = format!(
+            "CREATE TRIGGER stuck BEFORE UPDATE ON held WHEN old.msg_id = '{first}' \
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(&stuck, &[]).map(drop))
+            .unwrap();
+        assert!(node.expire_held().is_err(), "the first failure is answered");
+        let status = |msg_id: &str| {
+            count(
+                &node,
+                &format!("SELECT status FROM held WHERE msg_id = '{msg_id}'"),
+            )
+        };
+        assert_eq!(status(&first), SqlValue::Text("pending".into()));
+        assert_eq!(
+            status(&other),
+            SqlValue::Text("expired".into()),
+            "tried all the same"
+        );
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TRIGGER stuck", &[]).map(drop))
+            .unwrap();
+        node.expire_held().unwrap();
+        assert_eq!(status(&first), SqlValue::Text("expired".into()));
+    }
+
+    /// The human's listing, and the code `hold_id`'s view is refused with.
+    fn listing_and_view<M: Timer + 'static>(
+        node: &Node<crate::platform::NativeTransport, M>,
+        hold_id: &str,
+    ) -> (Vec<Json>, String) {
+        let digest = crate::tokens::HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        node.transact(None, |t| {
+            let host = NodeHolds::new(t);
+            let listed = held::held_messages(&host, &human, None).map_err(|_| "list".failure())?;
+            let refused = match held::held_message(&host, &human, hold_id) {
+                Err(held::RouteError::Refused(e)) => e.code,
+                other => panic!("{other:?}"),
+            };
+            Ok((listed, refused))
+        })
+        .unwrap()
+    }
+
+    /// One held row that can't be read (its size isn't a number), among
+    /// good ones past their window: the good ones expire, the unreadable one
+    /// is set aside (status `failed`, its inbox row dropped) and the human
+    /// hears `held_set_aside`, metadata only; the pass doesn't fail, the
+    /// next due ignores the item set aside, and a second pass changes
+    /// nothing. One whose drop meets a row the store can't read (its inbox
+    /// row's state) is set aside the same way.
+    #[tokio::test]
+    async fn a_held_row_that_cant_be_read_is_set_aside_and_every_other_expires() {
+        use crate::platform::FakeClock;
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = crate::node::test_support::node_on(
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        for msg_id in ["m-1", "m-2", "m-3", "m-4"] {
+            hold_one(&node, &group, msg_id);
+        }
+        clock.advance(Duration::from_mins(30));
+        hold_one(&node, &group, "m-5");
+        let sql = |q: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(q, &[]).map(drop))
+                .unwrap();
+        };
+        sql("UPDATE held SET size = 'big' WHERE msg_id = 'm-2'");
+        // The drop reads m-4's inbox row's state, which isn't text.
+        sql("UPDATE inbox SET state = X'00' WHERE msg_id = 'm-4'");
+        clock.advance(Duration::from_mins(30));
+        assert_eq!(
+            node.held_step().unwrap(),
+            Some(node.now_secs() + 1800),
+            "m-5 is next, the items set aside aren't"
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT group_concat(msg_id || ':' || status || ':' || (payload IS NULL), ',') \
+                 FROM (SELECT * FROM held ORDER BY msg_id)"
+            ),
+            SqlValue::Text(
+                "m-1:expired:1,m-2:failed:1,m-3:expired:1,m-4:failed:1,m-5:pending:1".into()
+            )
+        );
+        assert_eq!(
+            count(&node, "SELECT state FROM inbox WHERE msg_id = 'm-2'"),
+            SqlValue::Text("dropped".into()),
+            "its message goes with it"
+        );
+        let hold = |msg_id: &str| {
+            count(
+                &node,
+                &format!("SELECT hold_id FROM held WHERE msg_id = '{msg_id}'"),
+            )
+        };
+        let SqlValue::Text(m2) = hold("m-2") else {
+            panic!("no hold id")
+        };
+        let SqlValue::Text(m4) = hold("m-4") else {
+            panic!("no hold id")
+        };
+        let set_aside = || {
+            count(
+                &node,
+                "SELECT group_concat(group_id || '|' || data, ',') FROM \
+                 (SELECT * FROM events WHERE type = 'held_set_aside' ORDER BY seq)",
+            )
+        };
+        let want = format!(
+            "{group}|{{\"hold_id\": \"{m2}\", \"group_id\": \"{group}\", \"direction\": \"in\", \
+             \"failure\": \"unreadable\"}},{group}|{{\"hold_id\": \"{m4}\", \"group_id\": \
+             \"{group}\", \"direction\": \"in\", \"failure\": \"fails\"}}"
+        );
+        assert_eq!(set_aside(), SqlValue::Text(want.clone()));
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'held_expired'"
+            ),
+            SqlValue::Integer(2)
+        );
+        node.expire_held().unwrap();
+        assert_eq!(set_aside(), SqlValue::Text(want), "set aside once");
+        // The human's listing shows them, not approvable; reading one is
+        // refused.
+        let (listed, refused) = listing_and_view(&node, &m2);
+        assert_eq!(refused, "set_aside");
+        let approvable: Vec<_> = listed
+            .iter()
+            .map(|m| m.get("approvable").cloned())
+            .collect();
+        assert_eq!(
+            approvable,
+            [None, Some(Json::Bool(false)), Some(Json::Bool(false))]
+        );
+        assert!(
+            listed[1].get("size").is_none(),
+            "what couldn't be read is left out"
+        );
+    }
+
+    /// The timer sleeps until the next item is due, or until a hold wakes
+    /// it once its transaction commits; a pass that fails is tried again
+    /// after a backoff, and the timer goes on.
+    #[tokio::test]
+    async fn the_timer_expires_what_is_due_and_wakes_on_a_new_hold() {
+        use crate::platform::{FakeClock, ManualTimer};
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) =
+            crate::node::test_support::node_on(Arc::clone(&clock), Arc::clone(&timer));
+        let node = Arc::new(node);
+        let worker = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.held_worker().await }
+        });
+        let pending =
+            |node: &Node<_, _>| count(node, "SELECT COUNT(*) FROM held WHERE status = 'pending'");
+        // Nothing held: it waits to be woken, not on the timer.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(timer.waiting(), 0);
+        // A hold wakes it, and it sleeps until the hold's window ends.
+        hold_one(&*node, &group, "m-1");
+        for _ in 0..10_000 {
+            if timer.waiting() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(timer.waiting(), 1, "asleep until m-1 is due");
+        timer.advance(Duration::from_hours(1));
+        for _ in 0..10_000 {
+            if pending(&*node) == SqlValue::Integer(0) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pending(&*node), SqlValue::Integer(0), "expired");
+        // A pass that fails (the held table gone) backs off and goes on.
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE held", &[]).map(drop))
+            .unwrap();
+        node.held_wake.notify_one();
+        for _ in 0..10_000 {
+            if timer.waiting() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(timer.waiting(), 1, "backing off");
+        timer.advance(Duration::from_mins(5));
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!worker.is_finished(), "still running");
+        worker.abort();
+    }
+
+    /// A hold wakes the timer only once its transaction commits: one rolled
+    /// back wakes nothing.
+    #[tokio::test]
+    async fn a_hold_rolled_back_wakes_nothing() {
+        let (_dir, node, group) = node();
+        let rolled_back = node.transact(None, |t| {
+            let now = t.now_secs();
+            let delivery = delivery();
+            t.stored(|tx| {
+                inbox::record(
+                    tx,
+                    "mb-peer",
+                    "m-1",
+                    Some(&group),
+                    "held",
+                    now,
+                    Some(&delivery),
+                    None,
+                )
+            })?;
+            hold_inbound(t, &group, ("mb-peer", "m-1"), &delivery, 10)?;
+            Err::<(), _>("stopped".failure())
+        });
+        assert!(rolled_back.is_err());
+        let woken = node.held_wake.notified();
+        tokio::pin!(woken);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(woken.as_mut().poll(&mut cx).is_pending(), "not woken");
+        hold_one(&node, &group, "m-2");
+        assert!(
+            woken.as_mut().poll(&mut cx).is_ready(),
+            "woken once it committed"
         );
     }
 }

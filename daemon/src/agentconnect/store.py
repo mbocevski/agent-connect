@@ -962,6 +962,12 @@ class OpenConnectionError(Exception):
         self.group_id, self.identity = group_id, identity
 
 
+class CorruptRowError(ValueError):
+    """A stored row no reader can interpret (a column of another type, JSON
+    that doesn't parse): reading it again finds the same. Named by its
+    table only, never its values."""
+
+
 def _instances_json(instances: Sequence[str] | None) -> str | None:
     return None if instances is None or len(instances) == 0 else json.dumps(sorted(instances))
 
@@ -1807,10 +1813,69 @@ class Store:
         "status",
     )
 
+    # Each column's type as written (text, a whole number, or either or
+    # NULL): a value of another type is a row no reader can interpret.
+    _HELD_TYPES: tuple[tuple[type, bool], ...] = (
+        (str, False),  # hold_id
+        (str, False),  # group_id
+        (str, False),  # direction
+        (str, False),  # sender
+        (str, False),  # instance
+        (str, False),  # msg_id
+        (str, False),  # kind
+        (int, False),  # size
+        (str, True),  # task_id
+        (int, True),  # inbox_seq
+        (str, True),  # payload
+        (int, False),  # created_at
+        (int, False),  # expires_at
+        (str, False),  # status
+    )
+    # What a held listing shows of a row (never its content, where it
+    # waits, or its status).
+    _HELD_LISTED = (
+        "hold_id",
+        "group_id",
+        "direction",
+        "sender",
+        "instance",
+        "msg_id",
+        "kind",
+        "size",
+        "task_id",
+        "created_at",
+        "expires_at",
+    )
+
+    def _held_value(self, i: int, value: Any) -> bool:
+        kind, nullable = self._HELD_TYPES[i]
+        if value is None:
+            return nullable
+        return isinstance(value, kind) and not isinstance(value, bool)
+
     def _held(self, row: tuple[Any, ...]) -> dict[str, Any]:
+        """A held row, every column; :class:`CorruptRowError` for a row no
+        reader can interpret (a column of another type, a payload that isn't
+        JSON)."""
+        if not all(self._held_value(i, v) for i, v in enumerate(row)):
+            raise CorruptRowError("held")
         d = dict(zip(self._HELD_COLUMNS, row, strict=True))
-        d["payload"] = None if d["payload"] is None else json.loads(d["payload"])
+        try:
+            d["payload"] = None if d["payload"] is None else json.loads(d["payload"])
+        except (ValueError, RecursionError):
+            raise CorruptRowError("held") from None
         return d
+
+    def _held_listed(self, row: tuple[Any, ...]) -> dict[str, Any] | None:
+        """What can be read of a held row's listed columns, in the listing's
+        order; None if not even its hold id can."""
+        if not self._held_value(0, row[0]):
+            return None
+        return {
+            column: row[i]
+            for i, column in enumerate(self._HELD_COLUMNS)
+            if column in self._HELD_LISTED and self._held_value(i, row[i])
+        }
 
     def held(self, hold_id: str) -> dict[str, Any] | None:
         row = self._one(
@@ -1819,13 +1884,59 @@ class Store:
         )
         return None if row is None else self._held(row)
 
-    def held_items(self, status: str = "pending") -> list[dict[str, Any]]:
+    def held_status(self, hold_id: str) -> str | None:
+        """A held item's status alone, whether or not the rest of its row
+        can be read."""
+        row = self._one("SELECT status FROM held WHERE hold_id = ?", hold_id)
+        if row is None:
+            return None
+        status = row[0]
+        if not isinstance(status, str):
+            raise CorruptRowError("held")
+        return status
+
+    def held_read(
+        self, status: str = "pending"
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The held items in ``status``, oldest first, each row read on its
+        own: the items that can be read, and what can be read of those that
+        can't (:meth:`_held_listed`, with ``inbox_seq`` when it can be read),
+        so one such row fails no other. A row whose hold id can't be read
+        either raises :class:`CorruptRowError`."""
         rows = self._all(
             f"SELECT {', '.join(self._HELD_COLUMNS)} FROM held "  # noqa: S608
             "WHERE status = ? ORDER BY created_at, hold_id",
             status,
         )
-        return [self._held(r) for r in rows]
+        items, unreadable = [], []
+        for row in rows:
+            try:
+                items.append(self._held(row))
+            except CorruptRowError:
+                partial = self._held_listed(row)
+                if partial is None:
+                    raise
+                # Where its message waits, if that can be read.
+                at = self._HELD_COLUMNS.index("inbox_seq")
+                if row[at] is not None and self._held_value(at, row[at]):
+                    partial["inbox_seq"] = row[at]
+                unreadable.append(partial)
+        return items, unreadable
+
+    def held_items(self, status: str = "pending") -> list[dict[str, Any]]:
+        """The held items in ``status`` that can be read (:meth:`held_read`)."""
+        return self.held_read(status)[0]
+
+    def held_listed(self, status: str) -> list[dict[str, Any]]:
+        """What can be read of the listed columns of every held row in
+        ``status``, oldest first; a row whose hold id can't be read is left
+        out."""
+        rows = self._all(
+            f"SELECT {', '.join(self._HELD_COLUMNS)} FROM held "  # noqa: S608
+            "WHERE status = ? ORDER BY created_at, hold_id",
+            status,
+        )
+        return [listed for row in rows if (listed := self._held_listed(row)) is not None]
 
     def set_held_status(self, hold_id: str, status: str) -> bool:
         """Decide a pending held item; its payload (plaintext) is no longer

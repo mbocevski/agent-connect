@@ -143,6 +143,7 @@ from agentconnect.schemas import CONTROL_WORD, normalize
 from agentconnect.store import (
     GROUP_ADAPTERS_KEY,
     SAS_RESET_NOTICE,
+    CorruptRowError,
     GroupRow,
     InboxRow,
     OpenConnectionError,
@@ -250,6 +251,7 @@ HUMAN_EVENTS = (
         {
             "message_held",
             "held_expired",
+            "held_set_aside",
             "repeated_violations",
             # ADR-007 Decision 6: the restricted endpoint mustn't learn of it.
             "tier_budget_exhausted",
@@ -392,6 +394,12 @@ class DaemonError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def _held_set_aside() -> DaemonError:
+    """A held item set aside (:meth:`Engine._set_aside`) can't be read,
+    approved or rejected."""
+    return DaemonError("set_aside", "this held message couldn't be read; it was set aside")
 
 
 def canonical(obj: Any) -> bytes:
@@ -4960,17 +4968,30 @@ class Engine:
         )
         return [] if event is None else [event]
 
-    def held_messages(self, direction: str | None = None) -> list[dict[str, Any]]:
+    def held_messages(
+        self, direction: str | None = None, *, set_aside: bool = False
+    ) -> list[dict[str, Any]]:
         """Messages waiting for the human's approval, metadata only; with
-        ``direction`` (``in`` or ``out``) only those."""
+        ``direction`` (``in`` or ``out``) only those. With ``set_aside`` (the
+        human's listing), the items set aside follow, with what could be
+        read of them and ``approvable: false`` (:meth:`_set_aside`)."""
         now = self.now()
-        return [
+        listed = [
             {k: v for k, v in item.items() if k not in HELD_PRIVATE}
             for item in self.store.held_items()
             if now < int(item["expires_at"]) and direction in (None, item["direction"])
         ]
+        if set_aside:
+            listed += [
+                item | {"approvable": False}
+                for item in self.store.held_listed("failed")
+                if direction in (None, item.get("direction"))
+            ]
+        return listed
 
     def _pending_hold(self, hold_id: str) -> dict[str, Any]:
+        if self.store.held_status(hold_id) == "failed":
+            raise _held_set_aside()
         item = self.store.held(hold_id)
         if item is None or item["status"] != "pending":
             raise DaemonError("not_found", "no such held message")
@@ -5037,6 +5058,10 @@ class Engine:
                 # The task's updates held behind this one (its request for
                 # input, its end) follow the human's decision (SPEC 9.3).
                 for queued in self._task_holds(item):
+                    if self.now() >= int(queued["expires_at"]):
+                        # Past its window, though no pass dropped it yet (one
+                        # that failed): it stays held, to be dropped.
+                        continue
                     if self.store.set_held_status(str(queued["hold_id"]), "approved"):
                         self._release_inbound(queued)
                         self._audit_hold(queued, "approved")
@@ -5068,9 +5093,10 @@ class Engine:
         """A held message another call decided after this call's check
         (SPEC 10.2): the answer names what happened to it, so the human is
         never told of a decision that didn't take place."""
-        item = self.store.held(hold_id)
-        status = "decided" if item is None else str(item["status"])
-        return DaemonError("already_decided", f"the held message was already {status}")
+        status = self.store.held_status(hold_id)
+        if status == "failed":
+            return _held_set_aside()
+        return DaemonError("already_decided", f"the held message was already {status or 'decided'}")
 
     def _task_holds(self, item: dict[str, Any]) -> list[dict[str, Any]]:
         """The other held inbound updates of ``item``'s task (its sender's,
@@ -5168,13 +5194,78 @@ class Engine:
     async def expire_held(self) -> None:
         """Held messages past ``approval_ttl_secs`` are dropped silently (the
         peer is not told) and the human gets ``held_expired``. Runs on a timer
-        (:meth:`_held_timer`), so plaintext doesn't outlive the window."""
+        (:meth:`_held_timer`), so plaintext doesn't outlive the window.
+
+        Every item is tried, each in its own transaction, whatever another
+        met. A held row the store can't read, or an item whose drop meets a
+        row it can't read (:class:`CorruptRowError`), is set aside
+        (:meth:`_set_aside`) and never tried again; never one that met a bug.
+        Any other failure leaves the item pending for the next pass, and the
+        first such failure is raised once every item was tried."""
         now = self.now()
-        for item in self.store.held_items():
+        items, unreadable = self.store.held_read()
+        first: Exception | None = None
+        for partial in unreadable:
+            try:
+                for event in self._set_aside(partial, "unreadable"):
+                    await self._notify(event)
+            except Exception as e:  # kept, raised after the rest
+                first = first or e
+        for item in items:
             if now < int(item["expires_at"]):
                 continue
-            for event in self._drop_hold(item, "expired", "expired"):
-                await self._notify(event)
+            try:
+                for event in self._drop_hold(item, "expired", "expired"):
+                    await self._notify(event)
+            except CorruptRowError:
+                try:
+                    for event in self._set_aside(item, "fails"):
+                        await self._notify(event)
+                except Exception as e:  # kept, raised after the rest
+                    first = first or e
+            except Exception as e:  # kept, raised after the rest
+                first = first or e
+        if first is not None:
+            raise first
+
+    def _set_aside(self, item: dict[str, Any], failure: str) -> list[Event]:
+        """A held item the store can't read (``failure``: ``unreadable`` for a
+        held row that can't be read, ``fails`` for a drop that met a row it
+        can't read) is set aside, in a transaction of its own: its
+        status is ``failed`` and its plaintext goes (a peer's message's
+        inbox row still held is dropped), so it is never delivered and never
+        tried again. The human gets ``held_set_aside``, with what
+        could be read of where it was (no content, no reason), and still sees
+        it listed; the agent gets ``send_failed`` (code ``set_aside``) for its
+        own send. Returns the events to notify."""
+        hold_id = str(item["hold_id"])
+        with self.store.tx():
+            if not self.store.set_held_status(hold_id, "failed"):
+                return []
+            # A peer's message waits in its inbox row: dropped with it. A
+            # row whose state can't be read is left as it is.
+            seq = item.get("inbox_seq")
+            if item.get("direction") == "in" and seq is not None:
+                try:
+                    state = self.store.inbox_row_state(int(seq))
+                except CorruptRowError:
+                    state = None
+                if state == "held":
+                    self.store.set_inbox_state(int(seq), "dropped")
+            group_id, cause = item.get("group_id"), f"hold={hold_id}/set_aside"
+            data = {k: item[k] for k in ("hold_id", "group_id", "direction") if k in item}
+            data["failure"] = failure
+            events = [self._record(group_id, "held_set_aside", cause, data)]
+            if item.get("direction") == "out":
+                # The agent's own send won't go out: told at once, as for
+                # one that expired.
+                sent = {k: item[k] for k in ("msg_id",) if k in item}
+                sent |= {"hold_id": hold_id, "code": "set_aside"}
+                events.append(self._record(group_id, "send_failed", cause, sent))
+        LOG.warning("held_set_aside", hold=log.hid(hold_id), failure=failure)
+        self._checkpoint_decided()
+        self._held_wake.set()
+        return [e for e in events if e is not None]
 
     async def _drop_group_holds(self, group_id: str) -> None:
         """The group ended: its held messages are dropped, and the agent's own
@@ -5205,11 +5296,13 @@ class Engine:
     async def _held_timer_step(self) -> None:
         """Wait for the next expiry (or a new hold), then expire what is due."""
         self._held_wake.clear()
-        pending = self.store.held_items()
-        if not pending:
+        pending, unreadable = self.store.held_read()
+        if not pending and not unreadable:
             await self._held_wake.wait()
             return
-        delay = min(int(item["expires_at"]) for item in pending) - self.now()
+        # A row that can't be read is due now: it is set aside.
+        due = [int(item["expires_at"]) for item in pending]
+        delay = 0 if unreadable else min(due) - self.now()
         if delay > 0:
             sleep = asyncio.ensure_future(self.clock.sleep(delay))
             woken = asyncio.ensure_future(self._held_wake.wait())

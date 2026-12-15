@@ -9,6 +9,13 @@
 //! it, and the events are recorded: the human's `held_expired` on expiry,
 //! the agent's `send_failed` for its own send. The events are handed to the
 //! adapters after the transaction commits.
+//!
+//! Expiry tries every item, each in its own transaction ([`expire_held`]).
+//! One the store can't read (its held row, or a row its drop reads) is set
+//! aside ([`set_aside`]), never one that met a bug: its status
+//! is `failed`, its plaintext goes, the human hears `held_set_aside`, and
+//! no pass tries it again. Any other failure is tried again on the next
+//! pass, and holds up no other item.
 
 use agentconnect_core::encoding::b64;
 use serde_json::Value;
@@ -20,7 +27,7 @@ use crate::platform::{StorageError, Tx};
 use crate::policy::{Decision, HoldRequest, Settings, task_ended, task_of};
 use crate::pyjson::{self, Json};
 use crate::send::canonical;
-use crate::store::held::{self as table, HeldRow};
+use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::tasks;
 use crate::tokens::Human;
 
@@ -76,6 +83,15 @@ pub trait Holding {
     /// The store's failure.
     fn held_items(&self) -> Result<Vec<Held>, Failure>;
 
+    /// The pending held items, oldest first, each row read on its own
+    /// (`held_read`): the items that read, and what can be read of the rows
+    /// that don't.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or a row whose hold id can't be read.
+    fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure>;
+
     /// Decide a pending held item (its payload goes); `false` if it was
     /// decided already.
     ///
@@ -112,15 +128,16 @@ pub trait Holding {
     /// The store's failure.
     fn audit(&self, item: &Held, decision: &str) -> Result<(), Failure>;
 
-    /// Record an event in the current transaction; the event to notify, or
-    /// `None` if the adapters already have it (`_record`).
+    /// Record an event in the current transaction, about `group_id` or
+    /// none; the event to notify, or `None` if the adapters already have it
+    /// (`_record`).
     ///
     /// # Errors
     ///
     /// The store's failure.
     fn record(
         &self,
-        group_id: &str,
+        group_id: Option<&str>,
         kind: &str,
         cause: &str,
         data: &Json,
@@ -216,7 +233,12 @@ fn drop_in_tx<H: Holding + ?Sized>(
     host.audit(item, status)?;
     if status == "expired" {
         let cause = format!("hold={}/expired", item.hold_id);
-        events.extend(host.record(&item.group_id, "held_expired", &cause, &held_event(item))?);
+        events.extend(host.record(
+            Some(&item.group_id),
+            "held_expired",
+            &cause,
+            &held_event(item),
+        )?);
     }
     if item.direction == "out" {
         let data = object(vec![
@@ -225,7 +247,7 @@ fn drop_in_tx<H: Holding + ?Sized>(
             ("code", text(code)),
         ]);
         let cause = format!("hold={}/{status}", item.hold_id);
-        events.extend(host.record(&item.group_id, "send_failed", &cause, &data)?);
+        events.extend(host.record(Some(&item.group_id), "send_failed", &cause, &data)?);
     }
     Ok(Some(events))
 }
@@ -255,23 +277,209 @@ pub fn drop_hold<H: Holding + ?Sized>(
     Ok(events)
 }
 
-/// Drop the held items past their approval window (`expire_held`), and
-/// hand their events to the adapters.
+/// A held item to set aside ([`set_aside`]): what could be read of where
+/// it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aside {
+    /// Its id.
+    pub hold_id: String,
+    /// Its group, if it could be read.
+    pub group_id: Option<String>,
+    /// `in` or `out`, if it could be read.
+    pub direction: Option<String>,
+    /// An inbound message's inbox row, if it could be read.
+    pub inbox_seq: Option<i64>,
+    /// Its message id, if it could be read.
+    pub msg_id: Option<String>,
+}
+
+impl Aside {
+    /// An item that was read.
+    #[must_use]
+    pub fn of(item: &Held) -> Self {
+        Self {
+            hold_id: item.hold_id.clone(),
+            group_id: Some(item.group_id.clone()),
+            direction: Some(item.direction.clone()),
+            inbox_seq: item.inbox_seq,
+            msg_id: Some(item.msg_id.clone()),
+        }
+    }
+
+    /// A row that couldn't be read.
+    #[must_use]
+    pub fn of_partial(row: &HeldPartial) -> Self {
+        Self {
+            hold_id: row.hold_id.clone(),
+            group_id: row.text("group_id").map(str::to_owned),
+            direction: row.text("direction").map(str::to_owned),
+            inbox_seq: row.inbox_seq,
+            msg_id: row.text("msg_id").map(str::to_owned),
+        }
+    }
+}
+
+/// Set a held item aside that the store can't read (`_set_aside`), in a
+/// transaction of its own: its status is `failed` and its plaintext goes
+/// (a peer's message's inbox row still held is dropped), so it is never
+/// delivered and never tried again. `failure` is `unreadable` for a held
+/// row that can't be read, `fails` for a drop that met a row the store
+/// can't read. The human hears `held_set_aside` with
+/// what could be read of where it was, never content or a reason, and
+/// still sees it listed ([`held_messages`]); the agent hears `send_failed`
+/// (code `set_aside`) for its own send. The events to notify.
 ///
 /// # Errors
 ///
-/// The first failure; what came before it stays done.
-pub async fn expire_held<H: Holding + ?Sized>(host: &H) -> Result<(), Failure> {
-    let now = host.now();
-    for item in host.held_items()? {
-        if now < item.expires_at {
-            continue;
+/// The store's failure; the transaction rolls back.
+pub fn set_aside<H: Holding + ?Sized>(
+    host: &H,
+    item: &Aside,
+    failure: &str,
+) -> Result<Vec<Json>, Failure> {
+    let mut decided = false;
+    let events = host.in_transaction(&mut || {
+        decided = false;
+        if !host.set_held_status(&item.hold_id, "failed")? {
+            return Ok(Vec::new());
         }
-        for event in drop_hold(host, &item, "expired", "expired")? {
-            host.notify(&event).await?;
+        // A peer's message waits in its inbox row: dropped with it. A row
+        // whose state can't be read is left as it is.
+        if item.direction.as_deref() == Some("in")
+            && let Some(seq) = item.inbox_seq
+        {
+            let state = match host.inbox_state(seq) {
+                Err(e) if e.is_corrupt_row() => None,
+                other => other?,
+            };
+            if state.as_deref() == Some("held") {
+                host.set_inbox_state(seq, "dropped")?;
+            }
         }
+        let mut data = vec![("hold_id", text(&item.hold_id))];
+        if let Some(group_id) = &item.group_id {
+            data.push(("group_id", text(group_id)));
+        }
+        if let Some(direction) = &item.direction {
+            data.push(("direction", text(direction)));
+        }
+        data.push(("failure", text(failure)));
+        let cause = format!("hold={}/set_aside", item.hold_id);
+        let group_id = item.group_id.as_deref();
+        let mut events: Vec<Json> = host
+            .record(group_id, "held_set_aside", &cause, &object(data))?
+            .into_iter()
+            .collect();
+        if item.direction.as_deref() == Some("out") {
+            // The agent's own send won't go out: told at once, as for one
+            // that expired.
+            let mut sent = Vec::new();
+            if let Some(msg_id) = &item.msg_id {
+                sent.push(("msg_id", text(msg_id)));
+            }
+            sent.push(("hold_id", text(&item.hold_id)));
+            sent.push(("code", text("set_aside")));
+            events.extend(host.record(group_id, "send_failed", &cause, &object(sent))?);
+        }
+        decided = true;
+        Ok(events)
+    })?;
+    if decided {
+        tracing::warn!(
+            hold = %crate::log::hid_str(Some(&item.hold_id)),
+            failure,
+            "held_set_aside"
+        );
+        host.checkpoint();
+        host.wake();
+    }
+    Ok(events)
+}
+
+/// Drop `item`, past its window, and hand its events to the adapters.
+async fn expire_one<H: Holding + ?Sized>(host: &H, item: &Held) -> Result<(), Failure> {
+    for event in drop_hold(host, item, "expired", "expired")? {
+        host.notify(&event).await?;
     }
     Ok(())
+}
+
+/// Set `item` aside, and hand its event to the adapters.
+async fn aside_one<H: Holding + ?Sized>(
+    host: &H,
+    item: &Aside,
+    failure: &str,
+) -> Result<(), Failure> {
+    for event in set_aside(host, item, failure)? {
+        host.notify(&event).await?;
+    }
+    Ok(())
+}
+
+/// One expiry pass, the only one (`expire_held`; [`expire_held`] and the
+/// node's run it): every row that can't be read is set aside
+/// (`unreadable`), then every item past its window at `now` is dropped,
+/// each by `drop_one` in a transaction of its own, whatever another met. A
+/// drop that meets a row the store can't read
+/// ([`Failure::is_corrupt_row`]) sets the item aside (`fails`); any other
+/// failure, a lock-order bug included, leaves the item pending for the next
+/// pass. `aside_one` sets an item aside ([`set_aside`]).
+///
+/// # Errors
+///
+/// The first failure that wasn't a row the store can't read, or of setting
+/// an item aside, once every item was tried. What was done stays done.
+pub async fn expire_pass<D, DF, A, AF>(
+    now: i64,
+    items: &[Held],
+    unreadable: &[HeldPartial],
+    mut drop_one: D,
+    mut aside_one: A,
+) -> Result<(), Failure>
+where
+    D: FnMut(&Held) -> DF,
+    DF: Future<Output = Result<(), Failure>>,
+    A: FnMut(Aside, &'static str) -> AF,
+    AF: Future<Output = Result<(), Failure>>,
+{
+    let mut first = None;
+    for row in unreadable {
+        if let Err(e) = aside_one(Aside::of_partial(row), "unreadable").await {
+            first.get_or_insert(e);
+        }
+    }
+    for item in items.iter().filter(|i| now >= i.expires_at) {
+        let failed = match drop_one(item).await {
+            Err(e) if e.is_corrupt_row() => aside_one(Aside::of(item), "fails").await,
+            other => other,
+        };
+        if let Err(e) = failed {
+            first.get_or_insert(e);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+/// Drop the held items past their approval window (`expire_held`), and
+/// hand each one's events to the adapters as it goes ([`expire_pass`]).
+///
+/// # Errors
+///
+/// The store's failure to list the items; else as [`expire_pass`].
+pub async fn expire_held<H: Holding + ?Sized>(host: &H) -> Result<(), Failure> {
+    let now = host.now();
+    let (items, unreadable) = host.held_read()?;
+    expire_pass(
+        now,
+        &items,
+        &unreadable,
+        |item| {
+            let item = item.clone();
+            async move { expire_one(host, &item).await }
+        },
+        |aside, failure| async move { aside_one(host, &aside, failure).await },
+    )
+    .await
 }
 
 // -- the human's routes, and holding (`Engine._new_hold` ... `approve_message`) --
@@ -295,6 +503,22 @@ pub trait HeldRoutes: Holding {
     ///
     /// The store's failure.
     fn held_rows(&self) -> Result<Vec<HeldRow>, Failure>;
+
+    /// A held item's status alone (`held_status`), whether or not the rest
+    /// of its row can be read.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn held_status(&self, hold_id: &str) -> Result<Option<String>, Failure>;
+
+    /// What can be read of the items set aside (status `failed`), oldest
+    /// first (`held_listed`).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn set_aside_rows(&self) -> Result<Vec<HeldPartial>, Failure>;
 
     /// Keep `item` for the human (`Store.add_held`): a hold id already
     /// stored changes nothing.
@@ -492,7 +716,7 @@ pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Json
         host.wake();
         let cause = format!("hold={}", item.hold_id);
         let event = host.record(
-            m.group_id,
+            Some(m.group_id),
             "message_held",
             &cause,
             &held_event(&held_of(&item)),
@@ -540,8 +764,10 @@ fn listed(row: &HeldRow) -> Vec<(String, Json)> {
 }
 
 /// The messages waiting for the human's approval, metadata only; with
-/// `direction` (`in` or `out`) only those (`held_messages`). An item past
-/// its window is not listed, though the timer hasn't dropped it yet.
+/// `direction` (`in` or `out`) only those (`held_messages`, with
+/// `set_aside`). An item past its window is not listed, though the timer
+/// hasn't dropped it yet. The items set aside follow, with what could be
+/// read of them and `approvable: false`.
 ///
 /// # Errors
 ///
@@ -552,12 +778,29 @@ pub fn held_messages<H: HeldRoutes + ?Sized>(
     direction: Option<&str>,
 ) -> Result<Vec<Json>, RouteError> {
     let now = host.now();
-    Ok(host
+    let mut out: Vec<Json> = host
         .held_rows()?
         .iter()
         .filter(|r| held_shown(r, now, direction))
         .map(|r| Json::Object(listed(r)))
-        .collect())
+        .collect();
+    for row in host.set_aside_rows()? {
+        if direction.is_none_or(|d| row.text("direction") == Some(d)) {
+            let mut members = row.listed;
+            members.push(("approvable".into(), Json::Bool(false)));
+            out.push(Json::Object(members));
+        }
+    }
+    Ok(out)
+}
+
+/// The refusal for an item set aside: it can't be read, approved or
+/// rejected.
+fn set_aside_refusal() -> RouteError {
+    refused(
+        "set_aside",
+        "this held message couldn't be read; it was set aside",
+    )
 }
 
 /// Whether the human's list shows the held item `r` at `now`: within its
@@ -569,6 +812,9 @@ pub(crate) fn held_shown(r: &HeldRow, now: i64, direction: Option<&str>) -> bool
 
 /// A pending item within its window (`_pending_hold`).
 fn pending<H: HeldRoutes + ?Sized>(host: &H, hold_id: &str) -> Result<HeldRow, RouteError> {
+    if host.held_status(hold_id)?.as_deref() == Some("failed") {
+        return Err(set_aside_refusal());
+    }
     let item = host
         .held_row(hold_id)?
         .filter(|r| r.status == "pending")
@@ -618,8 +864,11 @@ pub fn held_message<H: HeldRoutes + ?Sized>(
 /// human is never told of a decision that didn't take place.
 fn already_decided<H: HeldRoutes + ?Sized>(host: &H, hold_id: &str) -> Result<RouteError, Failure> {
     let status = host
-        .held_row(hold_id)?
-        .map_or_else(|| "decided".to_owned(), |r| r.status);
+        .held_status(hold_id)?
+        .unwrap_or_else(|| "decided".to_owned());
+    if status == "failed" {
+        return Ok(set_aside_refusal());
+    }
     Ok(refused(
         "already_decided",
         &format!("the held message was already {status}"),
@@ -674,7 +923,7 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
                 ("hold_id".into(), text(hold_id)),
             ]);
             let cause = format!("hold={hold_id}/approved");
-            events.extend(host.record(&item.group_id, "send_approved", &cause, &data)?);
+            events.extend(host.record(Some(&item.group_id), "send_approved", &cause, &data)?);
         }
         if let Some(task_id) = &item.task_id
             && item.direction == "in"
@@ -848,4 +1097,119 @@ pub fn hold_for_approval(
         tasks::set_task_state(tx, r.group_id, r.sender, task, "pending", now)?;
     }
     Ok(Some(Decision::hold("require_approval")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::future::ready;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::inbound::CORRUPT_ROW;
+
+    fn item(hold_id: &str, expires_at: i64) -> Held {
+        Held {
+            hold_id: hold_id.into(),
+            group_id: "g".into(),
+            direction: "out".into(),
+            sender: "ac:v0:me".into(),
+            msg_id: format!("m-{hold_id}"),
+            kind: "a2a.message".into(),
+            size: 1,
+            task_id: None,
+            inbox_seq: None,
+            expires_at,
+        }
+    }
+
+    fn failure(kind: Kind, reason: &str) -> Failure {
+        Failure {
+            kind,
+            group_id: None,
+            reason: reason.into(),
+        }
+    }
+
+    /// A pass's answer, the items it dropped and those it set aside (with
+    /// why), in order.
+    type Pass = (Result<(), Failure>, Vec<String>, Vec<(String, String)>);
+
+    /// One pass over `items` (and `unreadable`, by hold id) at time 100, the
+    /// drop of `h1` failing with `failed`: the answer, the items dropped and
+    /// the items set aside, in order.
+    fn pass(failed: Option<&Failure>, unreadable: &[&str]) -> Pass {
+        let items = [item("h1", 50), item("h2", 50), item("h3", 500)];
+        let unreadable: Vec<HeldPartial> = unreadable
+            .iter()
+            .map(|h| HeldPartial {
+                hold_id: (*h).into(),
+                listed: Vec::new(),
+                inbox_seq: None,
+            })
+            .collect();
+        let dropped = RefCell::new(Vec::new());
+        let aside = RefCell::new(Vec::new());
+        let run = expire_pass(
+            100,
+            &items,
+            &unreadable,
+            |item| {
+                dropped.borrow_mut().push(item.hold_id.clone());
+                ready(match failed {
+                    Some(f) if item.hold_id == "h1" => Err(f.clone()),
+                    _ => Ok(()),
+                })
+            },
+            |item, why| {
+                aside.borrow_mut().push((item.hold_id, why.to_owned()));
+                ready(Ok(()))
+            },
+        );
+        let Poll::Ready(answer) = pin!(run).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("the pass suspended");
+        };
+        (answer, dropped.into_inner(), aside.into_inner())
+    }
+
+    /// A drop that fails with a bug (a lock-order one: it fails alone, but
+    /// no row is unreadable) never sets its item aside: the item stays
+    /// pending, every other item due is still dropped, and the failure is
+    /// answered after them.
+    #[test]
+    fn a_lock_order_failure_is_never_set_aside() {
+        let (answer, dropped, aside) = pass(Some(&failure(Kind::Fails, "LockOrder")), &[]);
+        assert_eq!(answer.unwrap_err().reason, "LockOrder");
+        assert_eq!(dropped, ["h1", "h2"], "h3 isn't due");
+        assert_eq!(aside, Vec::<(String, String)>::new(), "never set aside");
+    }
+
+    /// A drop that meets a row the store can't read sets its item aside
+    /// (`fails`), and the pass doesn't fail; a row that can't be read at all
+    /// is set aside first (`unreadable`).
+    #[test]
+    fn a_corrupt_row_sets_the_item_aside() {
+        let (answer, dropped, aside) = pass(Some(&failure(Kind::Fails, CORRUPT_ROW)), &["u1"]);
+        answer.unwrap();
+        assert_eq!(dropped, ["h1", "h2"]);
+        assert_eq!(
+            aside,
+            [
+                ("u1".to_owned(), "unreadable".to_owned()),
+                ("h1".to_owned(), "fails".to_owned())
+            ]
+        );
+    }
+
+    /// A failure that may pass leaves the item pending too, and is answered
+    /// after the rest; a clean pass answers nothing.
+    #[test]
+    fn a_transient_failure_is_answered_after_the_rest() {
+        let (answer, dropped, aside) = pass(Some(&failure(Kind::Transient, "StorageError")), &[]);
+        assert_eq!(answer.unwrap_err().kind, Kind::Transient);
+        assert_eq!(dropped, ["h1", "h2"]);
+        assert_eq!(aside, Vec::<(String, String)>::new());
+        assert!(pass(None, &[]).0.is_ok());
+    }
 }

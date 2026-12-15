@@ -6845,26 +6845,32 @@ def log_vectors() -> dict[str, Any]:
 
 
 def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
-    """The real ``Engine.expire_held`` (with ``_drop_hold``, ``_task_holds``,
-    ``_audit_hold`` and ``_held_event``) on a stand-in engine whose held
-    items leave the pending list once decided: every call in order, and
-    whether the pass failed."""
+    """The real ``Engine.expire_held`` (with ``_drop_hold``, ``_set_aside``,
+    ``_task_holds``, ``_audit_hold`` and ``_held_event``) on a stand-in
+    engine whose held items leave the pending list once decided: every call
+    in order, and whether the pass failed."""
     import asyncio  # noqa: PLC0415 - only these vectors
     import contextlib  # noqa: PLC0415
     import sqlite3  # noqa: PLC0415
     import types  # noqa: PLC0415
 
     from agentconnect.runtime import engine as eng  # noqa: PLC0415
+    from agentconnect.store import CorruptRowError  # noqa: PLC0415
 
     calls: list[str] = []
     items = [dict(i) for i in case["items"]]
-    status = {i["hold_id"]: "pending" for i in items}
+    unreadable = [dict(i) for i in case.get("unreadable", [])]
+    status = {i["hold_id"]: "pending" for i in items + unreadable}
     inbox = dict(case["inbox"])
 
     def call(line: str) -> None:
         calls.append(line)
         if len(calls) - 1 == case.get("fail_at"):
             raise sqlite3.OperationalError("injected")
+        if len(calls) - 1 == case.get("fails_at"):
+            raise CorruptRowError("injected")
+        if len(calls) - 1 == case.get("bug_at"):
+            raise TypeError("injected")
 
     @contextlib.contextmanager
     def tx() -> Any:
@@ -6884,6 +6890,18 @@ def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
     def held_items() -> list[dict[str, Any]]:
         call("held_items")
         return [dict(i) for i in items if status[i["hold_id"]] == "pending"]
+
+    def held_read() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        call("held_read")
+        return (
+            [dict(i) for i in items if status[i["hold_id"]] == "pending"],
+            [dict(i) for i in unreadable if status[i["hold_id"]] == "pending"],
+        )
+
+    def inbox_row_state(seq: int) -> str | None:
+        call(f"inbox_row:{seq}")
+        state = inbox.get(str(seq))
+        return None if state is None else str(state)
 
     def set_held_status(hold_id: str, to: str) -> bool:
         call(f"set_held_status:{hold_id}:{to}")
@@ -6915,8 +6933,10 @@ def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         store=types.SimpleNamespace(
             tx=tx,
             held_items=held_items,
+            held_read=held_read,
             set_held_status=set_held_status,
             inbox_row=inbox_row,
+            inbox_row_state=inbox_row_state,
             set_inbox_state=set_inbox_state,
         ),
         safety=types.SimpleNamespace(
@@ -6931,12 +6951,12 @@ def _held_case(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         _held_wake=types.SimpleNamespace(set=lambda: calls.append("wake")),
         _checkpoint_decided=lambda: calls.append("checkpoint"),
     )
-    for name in ("_drop_hold", "_task_holds", "_audit_hold", "_held_event"):
+    for name in ("_drop_hold", "_set_aside", "_task_holds", "_audit_hold", "_held_event"):
         setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
     failed = False
     try:
         asyncio.run(eng.Engine.expire_held(cast("eng.Engine", engine)))
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, ValueError, TypeError):
         failed = True
     return {**case, "calls": calls, "failed": failed, "status_after": status}
 
@@ -6969,10 +6989,26 @@ def held_vectors() -> dict[str, Any]:
                     "expires_at": now + rng.choice([-50, -1, 0, 1, 50]),
                 }
             )
+        # Rows that can't be read, with what can be: set aside.
+        unreadable = []
+        for j in range(rng.choice([0, 0, 0, 1, 2])):
+            row: dict[str, Any] = {"hold_id": f"u{j}"}
+            if rng.random() < 0.8:
+                row["group_id"] = rng.choice(["g", "h"])
+            if rng.random() < 0.8:
+                row["direction"] = rng.choice(["in", "out"])
+            if rng.random() < 0.7:
+                row["msg_id"] = f"mu{j}"
+            if rng.random() < 0.6:
+                row["inbox_seq"] = 200 + j
+                if rng.random() < 0.8:
+                    inbox[str(200 + j)] = rng.choice(["held", "held", "done"])
+            unreadable.append(row)
         hold_ids = [i["hold_id"] for i in items]
         case: dict[str, Any] = {
             "now": now,
             "items": items,
+            "unreadable": unreadable,
             "inbox": inbox,
             "decided_elsewhere": rng.sample(hold_ids, min(len(hold_ids), rng.randint(0, 1))),
             "known_events": [
@@ -6983,6 +7019,12 @@ def held_vectors() -> dict[str, Any]:
         }
         if rng.random() < 0.15:
             case["fail_at"] = rng.randint(0, 10)
+        if rng.random() < 0.15:
+            # A row the store can't read: the item it hits is set aside.
+            case["fails_at"] = rng.randint(1, 10)
+        if rng.random() < 0.15:
+            # A bug (a lock-order one, say): never set aside, retried.
+            case["bug_at"] = rng.randint(1, 10)
         cases.append(_held_case(case))
     return {
         "description": (
@@ -6990,11 +7032,15 @@ def held_vectors() -> dict[str, Any]:
             "_task_holds, _audit_hold and _held_event, SPEC 10.2) against a stand-in engine: "
             "pending held items in and out, some past their expires_at, some linked to a task "
             "with further held updates, some with an inbox row still held, some decided "
-            "elsewhere first, some whose event the adapter already has, and the store failing "
-            "at call fail_at (a transaction rolls back what it changed). calls is every call "
-            "in order (tx, commit and rollback included), status_after each item's status and "
-            "failed whether the pass ended on an error. The Rust runtime must do the same "
-            "(ADR-011). Written by scripts/gen_runtime_vectors.py."
+            "elsewhere first, some whose event the adapter already has, rows that can't be read "
+            "(unreadable: what can be read of each), the store failing at call fail_at with a "
+            "failure that may pass (a transaction rolls back what it changed, the item stays "
+            "pending, every other item is tried and the pass fails after), at call fails_at "
+            "with a row the store can't read (the item is set aside: failed, held_set_aside) "
+            "and at call bug_at with a bug (as one that may pass: never set aside). calls is "
+            "every call in order (tx, commit and rollback included), status_after each item's "
+            "status and failed whether the pass ended on an error. The Rust runtime must do "
+            "the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
         ),
         "cases": cases,
     }

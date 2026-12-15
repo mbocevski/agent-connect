@@ -17,7 +17,7 @@ use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Tx};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::Store;
-use agentconnect_runtime::store::held::{self as held_store, HeldRow};
+use agentconnect_runtime::store::held::{self as held_store, HeldPartial, HeldRow};
 use agentconnect_runtime::tokens::HumanDigest;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -60,6 +60,8 @@ struct Engine<'a> {
     store: &'a Store<SqlCipherStorage>,
     world: RefCell<Value>,
     calls: RefCell<Vec<Value>>,
+    /// The events handed to the adapters (expiry's).
+    notified: RefCell<Vec<Json>>,
     /// Fail `release_inbound` (a store failure inside an approval).
     fail_release: bool,
 }
@@ -122,6 +124,11 @@ impl Holding for Engine<'_> {
         Ok(rows.iter().map(held_of).collect())
     }
 
+    fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure> {
+        let read = self.read(|tx| held_store::held_read(tx, "pending"))?;
+        Ok((read.rows.iter().map(held_of).collect(), read.unreadable))
+    }
+
     fn set_held_status(&self, hold_id: &str, status: &str) -> Result<bool, Failure> {
         self.read(|tx| held_store::set_held_status(tx, hold_id, status))
     }
@@ -160,7 +167,7 @@ impl Holding for Engine<'_> {
 
     fn record(
         &self,
-        group_id: &str,
+        group_id: Option<&str>,
         kind: &str,
         cause: &str,
         data: &Json,
@@ -183,8 +190,10 @@ impl Holding for Engine<'_> {
         self.call(json!(["checkpoint"]));
     }
 
-    fn notify<'a>(&'a self, _event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
-        unreachable!("the routes hand their events back")
+    fn notify<'a>(&'a self, event: &'a Json) -> BoxFuture<'a, Result<(), Failure>> {
+        // Expiry's; the routes hand their events back.
+        self.notified.borrow_mut().push(event.clone());
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -195,6 +204,14 @@ impl HeldRoutes for Engine<'_> {
 
     fn held_rows(&self) -> Result<Vec<HeldRow>, Failure> {
         self.read(|tx| held_store::held_items(tx, "pending"))
+    }
+
+    fn held_status(&self, hold_id: &str) -> Result<Option<String>, Failure> {
+        self.read(|tx| held_store::held_status(tx, hold_id))
+    }
+
+    fn set_aside_rows(&self) -> Result<Vec<HeldPartial>, Failure> {
+        self.read(|tx| held_store::held_listed(tx, "failed"))
     }
 
     fn add_held(&self, item: &HeldRow) -> Result<(), Failure> {
@@ -341,6 +358,24 @@ fn run(h: &Engine<'_>, op: &str, args: &Value, ordered: &Json) -> (Json, Vec<Jso
             one("ok", Json::Null),
             held::drop_group_holds(h, &s("group_id")).unwrap(),
         ),
+        "corrupt" => {
+            // A row no reader can interpret, written as the Python step does.
+            let sql = format!("UPDATE held SET {} = ? WHERE hold_id = ?", s("column"));
+            let args = [SqlValue::Text(s("value")), SqlValue::Text(s("hold_id"))];
+            h.store
+                .transaction(|tx| tx.execute(&sql, &args).map(drop))
+                .unwrap();
+            (one("ok", Json::Null), Vec::new())
+        }
+        "expire" => {
+            let r = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(held::expire_held(h));
+            assert!(r.is_ok(), "{r:?}");
+            let events = std::mem::take(&mut *h.notified.borrow_mut());
+            (one("ok", Json::Null), events)
+        }
         other => panic!("unknown op {other}"),
     }
 }
@@ -389,6 +424,7 @@ fn the_held_routes_do_what_the_python_does_step_by_step() {
             store: &store,
             world: RefCell::new(Value::Null),
             calls: RefCell::new(Vec::new()),
+            notified: RefCell::new(Vec::new()),
             fail_release: false,
         };
         let mut rows = json!([]);
@@ -428,6 +464,7 @@ fn an_approval_that_fails_releases_nothing() {
             "decided_elsewhere": {},
         })),
         calls: RefCell::new(Vec::new()),
+        notified: RefCell::new(Vec::new()),
         fail_release: true,
     };
     let inner = Json::Object(vec![("kind".into(), Json::String("a2a.message".into()))]);
@@ -468,6 +505,7 @@ fn a_hold_id_taken_by_another_message_is_refused() {
             "now": 100, "ttl": 60, "inbox": {}, "groups": {}, "decided_elsewhere": {}
         })),
         calls: RefCell::new(Vec::new()),
+        notified: RefCell::new(Vec::new()),
         fail_release: false,
     };
     let id = held::hold_id("g", "in", "m");
@@ -541,6 +579,9 @@ impl Holding for Shared<'_> {
     fn held_items(&self) -> Result<Vec<Held>, Failure> {
         unreachable!()
     }
+    fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure> {
+        unreachable!()
+    }
     fn set_held_status(&self, _: &str, _: &str) -> Result<bool, Failure> {
         unreachable!()
     }
@@ -556,7 +597,13 @@ impl Holding for Shared<'_> {
     fn audit(&self, _: &Held, _: &str) -> Result<(), Failure> {
         unreachable!()
     }
-    fn record(&self, _: &str, _: &str, cause: &str, _: &Json) -> Result<Option<Json>, Failure> {
+    fn record(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        cause: &str,
+        _: &Json,
+    ) -> Result<Option<Json>, Failure> {
         if self.fail_record {
             return Err(failed("injected"));
         }
@@ -574,6 +621,12 @@ impl HeldRoutes for Shared<'_> {
         self.on(|tx| held_store::held(tx, hold_id))
     }
     fn held_rows(&self) -> Result<Vec<HeldRow>, Failure> {
+        unreachable!()
+    }
+    fn held_status(&self, _: &str) -> Result<Option<String>, Failure> {
+        unreachable!()
+    }
+    fn set_aside_rows(&self) -> Result<Vec<HeldPartial>, Failure> {
         unreachable!()
     }
     fn add_held(&self, item: &HeldRow) -> Result<(), Failure> {

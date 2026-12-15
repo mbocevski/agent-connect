@@ -205,7 +205,11 @@ fn a_row_the_python_store_wouldnt_write_is_refused() {
                 &[],
             )?;
             assert!(held::held(tx, "h").is_err(), "a payload that isn't JSON");
-            assert!(held::held_items(tx, "pending").is_err());
+            // Listed apart, failing no other row (`held_read`).
+            assert!(held::held_items(tx, "pending")?.is_empty());
+            let read = held::held_read(tx, "pending")?;
+            assert_eq!(read.unreadable.len(), 1);
+            assert_eq!(read.unreadable[0].hold_id, "h");
             tx.execute(
                 "UPDATE held SET payload = NULL, size = 'x' WHERE hold_id = 'h'",
                 &[],
