@@ -330,6 +330,40 @@ def test_a_tracked_file_changed_and_put_back_during_the_run_records_nothing(
     assert checkout.calls() == ["tests", "tests"]
 
 
+def _find_without_cnewer(checkout: Checkout) -> None:
+    """A `find` that refuses `-cnewer`, as busybox's does: the change times then come from stat."""
+    real = shutil.which("find")
+    fake = checkout.tmp / "bin" / "find"
+    fake.write_text(
+        f'#!/bin/sh\nfor a in "$@"; do [ "$a" = -cnewer ] && exit 1; done\nexec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+
+def test_without_find_cnewer_a_tracked_file_put_back_still_records_nothing(
+    checkout: Checkout,
+) -> None:
+    _find_without_cnewer(checkout)
+    changing = checkout.tmp / "bin" / "just"
+    changing.write_text(
+        '#!/bin/sh\necho tests >>"$LOG"\nsleep 1\necho broken >"$PWD/a.txt"\n'
+        "git checkout -q -- a.txt\n",
+        encoding="utf-8",
+    )
+    result = checkout.run()
+    assert result.returncode == 1
+    assert "a.txt was changed while the tests ran" in result.stderr
+    assert not checkout.marker.exists()
+
+
+def test_without_find_cnewer_an_untouched_tree_is_recorded(checkout: Checkout) -> None:
+    _find_without_cnewer(checkout)
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    assert checkout.marker.read_text(encoding="utf-8") == checkout.head() + "\n"
+
+
 def test_a_write_of_the_same_content_during_the_run_records_nothing_either(
     checkout: Checkout,
 ) -> None:

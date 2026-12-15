@@ -542,6 +542,20 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     (repo / ".github" / "required-checks.txt").write_text("ci-ok\n", encoding="utf-8")
     (repo / "scripts").mkdir()
     shutil.copy(SCRIPTS / "hygiene.py", repo / "scripts" / "hygiene.py")
+    # The fast tier, which the train runs before it pushes (scripts/test-before-push.sh runs
+    # the checkout's own hook): it says it ran, and fails when the test asks it to.
+    (repo / "scripts" / "hooks").mkdir()
+    fast = repo / "scripts" / "hooks" / "fast-tests.sh"
+    fast.write_text(
+        "#!/bin/sh\n"
+        'echo "fast-tier $(git rev-parse HEAD)" >>"$FAKE_LOG"\n'
+        f'if [ -e "{tmp_path / "fast-tier-fails"}" ]; then\n'
+        '  echo "fast-tests: failed (exit 1)"; exit 1\n'
+        "fi\n"
+        'echo "fast-tests: passed in 0 s"\n',
+        encoding="utf-8",
+    )
+    fast.chmod(0o755)
     (repo / ".gitignore").write_text("/target/\n", encoding="utf-8")
     (repo / "f.txt").write_text("base\n", encoding="utf-8")
     w.git("add", ".")
@@ -614,6 +628,44 @@ def test_the_push_runs_the_hooks_without_the_checks_made_on_each_pr(world: World
     result = world.train("--batch", "1")
     assert result.returncode == 0, result.stderr
     assert seen.read_text(encoding="utf-8") == "origin changelog=true docs=true readme=true\n"
+
+
+def test_the_fast_tier_runs_on_the_train_branch_before_the_push_and_the_hook_skips_it(
+    world: World,
+) -> None:
+    """The push waits for the suite lock inside the hook, with GitHub's connection open, and
+    a push that waited long was lost after its tests passed. The tier runs first, here, and
+    the hook finds the commit it passed."""
+    world.prs(1)
+    seen = world.repo.parent / "hook.txt"
+    hook = world.repo / ".git" / "hooks" / "pre-push"
+    hook.write_text(
+        "#!/bin/sh\n"
+        'marker="$(git rev-parse --absolute-git-dir)/ac-tested-push"\n'
+        f'echo "hook $(git rev-parse HEAD) $(cat "$marker")" >>"{seen}"\n'
+        f'echo "hook" >>"{world.log_path}"\n',
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    # The tier ran once, and before the hook.
+    order = [c.split()[0] for c in world.calls() if c.startswith(("fast-tier", "hook"))]
+    assert order == ["fast-tier", "hook"]
+    # The hook saw the commit it was to push as the one that passed.
+    hook_head, tested = seen.read_text(encoding="utf-8").split()[1:]
+    assert hook_head == tested
+
+
+def test_a_train_whose_fast_tier_fails_pushes_nothing(world: World) -> None:
+    world.prs(1)
+    (world.repo.parent / "fast-tier-fails").write_text("", encoding="utf-8")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "the fast tier failed on train/" in result.stderr
+    assert "nothing was pushed" in result.stderr
+    assert world.train_branches() == []
+    assert world.merged() == []
 
 
 def test_a_push_the_hooks_refuse_stops_the_train(world: World) -> None:

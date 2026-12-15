@@ -773,8 +773,15 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
     # shellcheck disable=SC2031  # the caller's value, not the rebase subshell's
     target="${CARGO_TARGET_DIR:-$("$here/target-dir.sh" "$root" train)}"
     [[ -n "$target" ]] || stop_batch "there is no safe build directory under /tmp (see above); set CARGO_TARGET_DIR"
-    if ! (
+    status=0
+    (
         cd "$dir" && CARGO_TARGET_DIR="$target" "$here/clean-workspace-artifacts.sh" . || exit 1
+        # The fast tier runs here, before the push opens its connection to
+        # GitHub, as for `just pr` and `just update-branch`: the pre-push hook
+        # waits its turn for the suite lock, and a push that waited a quarter of
+        # an hour with one open was lost after its tests passed. The hook then
+        # skips the tier for exactly this commit (scripts/test-before-push.sh).
+        CARGO_TARGET_DIR="$target" "$here/test-before-push.sh" "$remote" "$name" || exit 3
         # shellcheck source=scripts/ssh-keepalive.sh
         source "$here/ssh-keepalive.sh" || exit 1
         # The pre-push hooks run. Three of their checks are about one pull
@@ -785,7 +792,11 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
         # request. The fast tier still runs.
         CARGO_TARGET_DIR="$target" SKIP_CHANGELOG=true SKIP_DOCS=true SKIP_README=true \
             git push "$remote" "HEAD:refs/heads/$name"
-    ) >"$log" 2>&1 </dev/null; then
+    ) >"$log" 2>&1 </dev/null || status=$?
+    if [[ "$status" == 3 ]]; then
+        show_log
+        stop_batch "the fast tier failed on $name; nothing was pushed"
+    elif [[ "$status" != 0 ]]; then
         show_log
         stop_batch "couldn't push $name"
     fi
