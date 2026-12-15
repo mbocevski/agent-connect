@@ -89,6 +89,8 @@ pub mod identity;
 pub mod inbound;
 pub mod introductions;
 pub mod invites;
+#[cfg(feature = "native")]
+pub mod isolation;
 pub mod joins;
 pub mod journal;
 pub mod knocks;

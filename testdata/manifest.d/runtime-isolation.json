@@ -1,0 +1,5 @@
+{
+  "description": "The separate-OS-user mode's gate as agentconnect.isolation decides it: PeerGate.admit over the mode on or off, the main or the restricted socket, sets of users and every kind of peer (each user, an unknown one, one whose credentials can't be read), with peer_uid, human_allowed, restricted_allowed and the events logged; check_private, check_data_dir, check_agent_dir, check_parents and _inside on directory layouts built under a temporary root, links and modes included; and PeerGate.from_config on config tables over such layouts, each refusal with its message. Paths are relative to the root and messages name the root and the ids by role. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/isolation.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/isolation_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

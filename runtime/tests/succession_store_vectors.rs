@@ -151,3 +151,39 @@ fn the_succession_votes_table_is_the_pythons_call_by_call() {
         }
     }
 }
+
+/// A kept vote whose `vote` column isn't a blob (a row the Python store
+/// never writes) is refused as corrupt, not read as some other vote.
+#[test]
+fn a_vote_that_isnt_a_blob_is_corrupt() {
+    let (_dir, store) = open();
+    let row = VoteRow {
+        group_id: "g-corrupt".into(),
+        voter: "ac:v0:voter".into(),
+        old_owner: "ac:v0:old".into(),
+        new_owner: "ac:v0:new".into(),
+        round: 1,
+        seq: 1,
+        expires_at: 2_000_000_000,
+        vote: Sha256::digest(b"agentconnect/test/succession-store/vote").to_vec(),
+        received_at: 1_800_000_000,
+    };
+    store.transaction(|tx| succession::put(tx, &row)).unwrap();
+    let kept = store
+        .transaction(|tx| succession::votes(tx, "g-corrupt"))
+        .unwrap();
+    assert_eq!(kept, [row]);
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE succession_votes SET vote = 'not a blob' WHERE group_id = ?",
+                &[SqlValue::Text("g-corrupt".into())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    assert_eq!(
+        store.transaction(|tx| succession::votes(tx, "g-corrupt")),
+        Err(StorageError::Corrupt("succession_votes".into()))
+    );
+}

@@ -31,6 +31,9 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = [
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 js-sys = "0.3.106"
 libc = "0.2.191"
+# getpwnam_r and getgrnam_r for the separate-OS-user mode's names, without
+# unsafe code in the runtime.
+nix = { version = "0.32.0", default-features = false, features = ["user"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
 # OpenMLS is pre-1.0: pin exactly. The PQ hybrid ciphersuite is behind the

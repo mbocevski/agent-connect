@@ -173,3 +173,25 @@ fn the_limit_counts_only_live_marks_that_nothing_pins() {
     assert!(see_limited(&db, "d", "pinned", Some(live), 3));
     assert!(kept(&db, "d", "pinned"));
 }
+
+/// A seen listing whose kept bytes aren't a blob (a row the Python store
+/// never writes) is refused as corrupt: the rollback guard never compares
+/// against something it can't read.
+#[test]
+fn a_seen_listing_whose_bytes_arent_a_blob_is_corrupt() {
+    use agentconnect_runtime::platform::{SqlValue, StorageError};
+    let (_dir, db) = db();
+    see(&db, "dir.example", "odd", NOW, None);
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE listings_seen SET last = 'not a blob' WHERE name = ?",
+            &[SqlValue::Text("odd".into())],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    assert_eq!(
+        db.transaction(|tx| seen(tx, "dir.example", "odd")),
+        Err(StorageError::Corrupt("listings_seen".into()))
+    );
+}

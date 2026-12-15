@@ -282,6 +282,8 @@ mod tests {
             "GET / HTTP/2\r\n\r\n",
             "G(T / HTTP/1.1\r\n\r\n",
             "\r\n\r\n",
+            // Not ended by the blank line.
+            "GET / HTTP/1.1\r\n",
         ] {
             assert_eq!(head(text), Err(Bad::Malformed), "{text:?}");
         }

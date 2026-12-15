@@ -97,6 +97,8 @@ async fn the_agent_only_turns_require_verified_on_where_it_sees() {
         (json!({"require_verified": false}), (403, "human_only")),
         (json!({"floor": "moderated"}), (403, "human_only")),
         (json!({"require_verified": "yes"}), (400, "bad_request")),
+        // A body that isn't an object turns nothing on.
+        (json!(["require_verified"]), (403, "human_only")),
     ] {
         let refused = node
             .change_policy(&Caller::Agent, &group, &body(&b))
@@ -177,6 +179,51 @@ async fn roles_and_the_owner_are_checked_against_the_members() {
         (400, "bad_request".into())
     );
     assert_eq!(outbox_commits(&node), 0);
+}
+
+/// The human makes a member an admin and hands ownership over to it: each
+/// commit is queued with its intent and the route says `committing`; a
+/// role the member already has is `unchanged`, and queues nothing.
+#[tokio::test]
+async fn a_role_and_the_ownership_are_changed_by_queued_commits() {
+    let (_dir, node, group) = node();
+    let peer = core_peer(&node, &group);
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let unchanged = node
+        .set_role(&human, &group, &peer, &body(&json!({"role": "member"})))
+        .unwrap();
+    assert_eq!(status(&unchanged), "unchanged");
+    assert_eq!(outbox_commits(&node), 0);
+    let admin = node
+        .set_role(&human, &group, &peer, &body(&json!({"role": "admin"})))
+        .unwrap();
+    assert_eq!(status(&admin), "committing");
+    let owner = node
+        .transfer_ownership(
+            &human,
+            &group,
+            &body(&json!({"identity": peer, "keep_admin": false})),
+        )
+        .unwrap();
+    assert_eq!(status(&owner), "committing");
+    let intents: Vec<Value> = query(
+        &node,
+        "SELECT payload FROM outbox WHERE kind = 'commit' ORDER BY seq",
+    )
+    .iter()
+    .map(|r| match &r[0] {
+        SqlValue::Text(t) => serde_json::from_str::<Value>(t).unwrap()["intent"].clone(),
+        other => panic!("{other:?}"),
+    })
+    .collect();
+    assert_eq!(
+        intents,
+        [
+            json!({"type": "role", "identity": peer, "role": "admin"}),
+            json!({"type": "owner", "identity": peer, "keep_admin": false}),
+        ]
+    );
 }
 
 /// The human's change of an anchored freshness that can't hold the group

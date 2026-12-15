@@ -558,6 +558,49 @@ mod tests {
         assert_eq!(events(&node, "message_failed").len(), 1);
     }
 
+    /// A recorded failure is logged once, by its group's tag, the message's
+    /// kind and the error's type: nothing of the body or the sender.
+    #[test]
+    fn a_recorded_failure_is_logged_by_its_group_tag_kind_and_error_only() {
+        let records = crate::node::test_support::log_records();
+        let (_dir, node, group) = node();
+        let tag = crate::log::hid_str(Some(&group));
+        let inner = json!({"v": 1, "kind": "a2a.message", "body": {"text": "secret words"}});
+        let (env, event) = application(&group, "mbox-peer", "m-log", &inner);
+        let logged = || -> Vec<crate::log::Record> {
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.event == "message_failed")
+                .filter(|r| r.fields.iter().any(|(k, v)| k == "group" && *v == tag))
+                .cloned()
+                .collect()
+        };
+        node.fail_message(&env, &failure(), Some(&event), None, true)
+            .unwrap();
+        let once = logged();
+        assert_eq!(once.len(), 1, "{once:?}");
+        assert_eq!(once[0].level, tracing::Level::WARN);
+        assert_eq!(
+            once[0].fields,
+            [
+                ("group".to_owned(), json!(tag)),
+                ("kind".to_owned(), json!("a2a.message")),
+                ("error".to_owned(), json!("ValueError")),
+            ]
+        );
+        let line = once[0].line("t");
+        assert!(
+            !line.contains("secret") && !line.contains("mbox-peer"),
+            "{line}"
+        );
+        // Answered from its row: not logged again.
+        node.fail_message(&env, &failure(), Some(&event), None, true)
+            .unwrap();
+        assert_eq!(logged().len(), 1);
+    }
+
     /// A message whose sender the core never checked counts against no
     /// member: its row is in the unchecked key space, its audit sender and
     /// its reports name `unverified`, with the claimed sender a detail, and
