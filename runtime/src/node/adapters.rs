@@ -3,7 +3,8 @@
 //! boundary ([`Handlers`]) behind one [`Gate`]; the adapters a group goes to
 //! ([`targets`]); the view an adapter is shown; and the start and close of
 //! the runners that hand over through them (the events worker,
-//! [`notify`](super::notify)).
+//! [`notify`](super::notify), and the delivery workers,
+//! [`deliveries`](super::deliveries)).
 //!
 //! An adapter that fails every time, or never returns, holds up only its
 //! own workers: each (group, adapter) has a worker of its own, and a
@@ -15,8 +16,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{ClockRef, Node, lock, notify};
-use crate::delivery::{Adapter, Capabilities, Gate, Handlers, Settings};
+use super::{ClockRef, Node, deliveries, lock, notify};
+use crate::deliver::Cursors;
+use crate::delivery::{Adapter, Capabilities, Deliveries, Gate, Handlers, Settings};
 use crate::inbound::Failure;
 use crate::platform::{Spawn, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -113,6 +115,14 @@ impl<M: Timer + 'static> Adapters<M> {
         })
     }
 
+    /// Whether `adapter`'s agent answers the messages that trigger it, as
+    /// its capabilities stand now (`Capabilities.answers`); an adapter not
+    /// registered doesn't.
+    pub(super) fn answers(&self, adapter: &str) -> bool {
+        self.get(adapter)
+            .is_some_and(|e| lock(&e.capabilities).answers)
+    }
+
     /// The adapter registered as `name`, if one is.
     pub(super) fn get(&self, name: &str) -> Option<&Entry<M>> {
         self.entries.iter().find(|e| e.handlers.name() == name)
@@ -180,15 +190,19 @@ pub enum StartError {
     Duplicate(String),
 }
 
-/// The node's adapters, once started.
+/// The node's adapters, once started, and where each delivery worker has
+/// read to (`Engine._cursors`), which a held message the human approved
+/// rewinds for its group (`_release_inbound`).
 pub(super) struct State<T: Transport, M: Timer> {
     pub(super) running: std::sync::OnceLock<Running<T, M>>,
+    pub(super) cursors: Arc<Cursors>,
 }
 
 impl<T: Transport, M: Timer> Default for State<T, M> {
     fn default() -> Self {
         Self {
             running: std::sync::OnceLock::new(),
+            cursors: Arc::default(),
         }
     }
 }
@@ -199,6 +213,7 @@ pub(super) struct Running<T: Transport, M: Timer> {
     /// The registry the runners and the senders read.
     pub(super) registry: Arc<Adapters<M>>,
     events: Events<notify::Host<T, M>, ClockRef, Arc<M>>,
+    deliveries: Deliveries<deliveries::Host<T, M>, ClockRef, Arc<M>>,
     gate: Arc<Gate<ClockRef, Arc<M>>>,
     handlers: Vec<Arc<Handler<M>>>,
     grace: Duration,
@@ -206,10 +221,11 @@ pub(super) struct Running<T: Transport, M: Timer> {
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Register the host's `adapters`, in the order given, and start the
-    /// events worker (`Engine._events`) over them, with the handlers'
-    /// timeout and backoff `settings`: the recorded events not every
-    /// adapter has are handed over now, and each new one as it is recorded.
-    /// A second start does nothing.
+    /// events worker (`Engine._events`) and the delivery workers
+    /// (`Engine._start_deliveries`) over them, with the handlers' timeout
+    /// and backoff `settings`: the recorded events and pending deliveries
+    /// not every adapter has are handed over now, and each new one as it
+    /// comes. A second start does nothing.
     ///
     /// # Errors
     ///
@@ -239,7 +255,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 handlers: Handlers::new(a, Arc::clone(&gate)),
             })
             .collect();
-        let handlers = entries.iter().map(|e| Arc::clone(&e.handlers)).collect();
+        let handlers: Vec<Arc<Handler<M>>> =
+            entries.iter().map(|e| Arc::clone(&e.handlers)).collect();
         let registry = Arc::new(Adapters {
             entries,
             config: config_adapters,
@@ -253,9 +270,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Arc::clone(&gate),
             super::child(&self.backoff_rng),
         );
+        let deliveries = Deliveries::new(
+            Arc::new(deliveries::Host::new(
+                Arc::downgrade(self),
+                Arc::clone(&registry),
+                ClockRef(Arc::clone(&self.clock)),
+                self.me(),
+                Arc::clone(&self.adapters.cursors),
+            )),
+            Arc::clone(&gate),
+            handlers.clone(),
+            super::child(&self.backoff_rng),
+        );
         let running = Running {
             registry,
             events,
+            deliveries,
             gate,
             handlers,
             grace: settings.cancel_grace,
@@ -268,6 +298,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         running.events.start(Arc::clone(spawn));
         running.events.wake();
+        running.deliveries.start(Arc::clone(spawn));
+        running.deliveries.wake();
         let node = Arc::downgrade(self);
         self.spawn_worker(&**spawn, "events_wake", move || {
             let node = node.clone();
@@ -279,6 +311,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     node.events_woken().await;
                     if let Some(running) = node.adapters.running.get() {
                         running.events.wake();
+                    }
+                }
+            })
+        });
+        let node = Arc::downgrade(self);
+        self.spawn_worker(&**spawn, "delivery_wake", move || {
+            let node = node.clone();
+            Box::pin(async move {
+                let Some(node) = node.upgrade() else {
+                    return;
+                };
+                loop {
+                    node.delivery_woken().await;
+                    if let Some(running) = node.adapters.running.get() {
+                        running.deliveries.wake();
                     }
                 }
             })

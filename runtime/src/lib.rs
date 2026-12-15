@@ -121,6 +121,7 @@ pub mod succession;
 pub mod targets;
 pub mod tier;
 pub mod tokens;
+pub mod triggered;
 pub mod trust;
 #[cfg(feature = "sqlite")]
 pub mod vfs_data_dir;

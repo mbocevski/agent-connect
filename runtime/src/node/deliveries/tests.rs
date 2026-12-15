@@ -1,0 +1,704 @@
+//! The delivery workers on a node over the fixture data directory: what
+//! reaches the adapters, what holds it back, and what is recorded.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agentconnect_core::clock::FakeClock;
+
+use crate::delivery::{Adapter, Handover, Outcome, Settings, View};
+use crate::emit::Event;
+use crate::node::lock;
+use crate::node::test_support::node_on;
+use crate::platform::{ManualTimer, NativeTransport, Spawn, SqlValue, TokioSpawn};
+use crate::pyjson::{self, Json};
+use crate::store::{inbox, trust};
+
+use super::super::Node;
+use super::*;
+
+type Native = Node<NativeTransport, ManualTimer>;
+
+const PEER: &str = "ac:v0:peer";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Ack,
+    /// Never answers: it stops only when cancelled.
+    Never,
+    /// Acks, as one of the restricted tier's endpoints.
+    Restricted,
+}
+
+/// An adapter that records the deliveries handed to it.
+struct Recorder {
+    name: &'static str,
+    mode: Mode,
+    /// Whether its agent answers the messages that trigger it.
+    answers: bool,
+    seen: Mutex<Vec<Json>>,
+    calls: AtomicUsize,
+}
+
+impl Recorder {
+    fn new(name: &'static str, mode: Mode) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            mode,
+            answers: true,
+            seen: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn seen(&self) -> Vec<Json> {
+        lock(&self.seen).clone()
+    }
+
+    fn msg_ids(&self) -> Vec<String> {
+        self.seen()
+            .iter()
+            .map(|d| match d.get("msg_id") {
+                Some(Json::String(s)) => s.clone(),
+                other => panic!("a delivery without its msg_id: {other:?}"),
+            })
+            .collect()
+    }
+}
+
+impl Adapter for Recorder {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn restricted(&self) -> bool {
+        self.mode == Mode::Restricted
+    }
+    fn capabilities(&self) -> crate::delivery::Capabilities {
+        crate::delivery::Capabilities {
+            answers: self.answers,
+            ..crate::delivery::Capabilities::default()
+        }
+    }
+    fn deliver(&self, _: &View, delivery: &Json) -> Handover {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let outcome = match self.mode {
+            Mode::Ack | Mode::Restricted => {
+                lock(&self.seen).push(delivery.clone());
+                Some(Outcome::Ack)
+            }
+            Mode::Never => None,
+        };
+        Handover {
+            outcome: match outcome {
+                Some(o) => Box::pin(async move { o }),
+                None => Box::pin(std::future::pending()),
+            },
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Ack }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn idle(&self) -> crate::delivery::BoxFuture<()> {
+        Box::pin(async {})
+    }
+}
+
+const SETTINGS: Settings = Settings {
+    timeout: Duration::from_secs(10),
+    retry_base: Duration::from_secs(1),
+    retry_cap: Duration::from_secs(4),
+    cancel_grace: Duration::from_secs(5),
+};
+
+async fn settle() {
+    for _ in 0..300 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn opened() -> (tempfile::TempDir, Arc<Native>, String, Arc<ManualTimer>) {
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, group) = node_on(clock, Arc::clone(&timer));
+    (dir, Arc::new(node), group, timer)
+}
+
+fn start(node: &Arc<Native>, adapters: &[&Arc<Recorder>], config: &[&str]) {
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    let list = adapters
+        .iter()
+        .map(|a| Arc::clone(a) as Arc<dyn Adapter>)
+        .collect();
+    node.start_adapters(
+        list,
+        SETTINGS,
+        config.iter().map(|s| (*s).to_owned()).collect(),
+        &spawn,
+    )
+    .unwrap();
+}
+
+fn write(node: &Native, sql: &str, params: &[SqlValue]) {
+    node.tx(|tx| tx.execute(sql, params).map(drop)).unwrap();
+}
+
+fn query(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
+    node.tx(|tx| tx.query(sql, &[])).unwrap()
+}
+
+fn text(s: &str) -> SqlValue {
+    SqlValue::Text(s.to_owned())
+}
+
+/// A pending delivery of `kind` from the peer's instance `00`, as the
+/// receive path records it (`Delivery.to_json`), addressed to this
+/// instance.
+fn receive(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str) {
+    received(node, group, msg_id, kind, body, &[]);
+}
+
+/// [`receive`], replying to `reply_to`.
+fn received(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str, reply_to: &[&str]) {
+    let reply_to = serde_json::to_string(reply_to).unwrap();
+    let text = format!(
+        r#"{{"group_id": "{group}", "msg_id": "{msg_id}", "kind": "{kind}", "body": {body},
+        "sender": {{"identity": "{PEER}", "instance_id": "00", "verified": false}}, "to": [],
+        "addressed_to_me": true, "scope": "s", "trust_state": {{}}, "origin": "o",
+        "hop": 0, "inner": {{"kind": "{kind}", "body": {body}, "reply_to": {reply_to}}}}}"#
+    );
+    let delivery = pyjson::loads(text.as_bytes(), 16).unwrap();
+    node.tx(|tx| {
+        inbox::record(
+            tx,
+            PEER,
+            msg_id,
+            Some(group),
+            "pending",
+            0,
+            Some(&delivery),
+            Some(0),
+        )
+    })
+    .unwrap();
+    crate::settle::Settle::wake_delivery(node);
+}
+
+fn state(node: &Native, msg_id: &str) -> String {
+    match &query(
+        node,
+        &format!("SELECT state FROM inbox WHERE msg_id = '{msg_id}'"),
+    )[0][0]
+    {
+        SqlValue::Text(s) => s.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn member(node: &Native, group: &str, verified: bool) {
+    write(
+        node,
+        "INSERT INTO members (group_id, identity, display_name, verified, instances) \
+         VALUES (?, ?, 'Peer', ?, '[{\"instance_id\": \"00\"}]')",
+        &[
+            text(group),
+            text(PEER),
+            SqlValue::Integer(i64::from(verified)),
+        ],
+    );
+}
+
+fn field<'j>(delivery: &'j Json, path: &[&str]) -> Option<&'j Json> {
+    path.iter().try_fold(delivery, |d, k| d.get(k))
+}
+
+/// Pending deliveries reach each adapter of the group in order, and are
+/// done once every adapter has them; one received later follows.
+#[tokio::test(flavor = "current_thread")]
+async fn pending_deliveries_reach_each_adapter_in_order() {
+    let (_dir, node, group, _timer) = opened();
+    for n in 0..3 {
+        receive(&node, &group, &format!("m-{n}"), "a2a.message", "{}");
+    }
+    let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    start(&node, &[&a, &b], &["a", "b"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0", "m-1", "m-2"]);
+    assert_eq!(a.msg_ids(), b.msg_ids(), "the same deliveries, in order");
+    receive(&node, &group, "m-3", "a2a.message", "{}");
+    settle().await;
+    assert_eq!(a.msg_ids().last().map(String::as_str), Some("m-3"));
+    for n in 0..4 {
+        assert_eq!(state(&node, &format!("m-{n}")), "done");
+    }
+}
+
+/// A delivery is framed with the sender's trust now, not when it arrived:
+/// a member the human verified since is `verified`, with its display name
+/// and the group's trust state; and, its only adapter answering, the
+/// message triggers it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delivery_is_framed_with_the_senders_trust_now() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, true);
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    let seen = a.seen();
+    let d = &seen[0];
+    assert_eq!(field(d, &["sender", "verified"]), Some(&Json::Bool(true)));
+    assert_eq!(
+        field(d, &["sender", "display_name"]),
+        Some(&Json::String("Peer".into()))
+    );
+    assert_eq!(
+        field(d, &["sender", "trust"]),
+        Some(&Json::String("verified".into()))
+    );
+    assert!(matches!(
+        field(d, &["trust_state", "verified_members"]),
+        Some(Json::Number(_))
+    ));
+    assert_eq!(field(d, &["addressed_to_me"]), Some(&Json::Bool(true)));
+    assert_eq!(field(d, &["tier"]), Some(&Json::Null), "not a tier group");
+}
+
+/// A restricted tier's group goes to its endpoint only, and says so on
+/// every delivery.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tier_groups_delivery_says_it_is_restricted() {
+    let (_dir, node, group, _timer) = opened();
+    write(
+        &node,
+        "UPDATE groups SET tier = 1 WHERE group_id = ?",
+        &[text(&group)],
+    );
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let (a, tier) = (
+        Recorder::new("a", Mode::Ack),
+        Recorder::new("tier", Mode::Restricted),
+    );
+    start(&node, &[&a, &tier], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "never a plain adapter");
+    let seen = tier.seen();
+    assert_eq!(
+        field(&seen[0], &["tier"]),
+        Some(&Json::String("restricted".into()))
+    );
+}
+
+/// SPEC §10.4 on the node: a group hidden from the agent holds its
+/// deliveries, and they go out once it is shown.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hidden_groups_deliveries_wait() {
+    let (_dir, node, group, _timer) = opened();
+    write(
+        &node,
+        "UPDATE groups SET hidden = 1 WHERE group_id = ?",
+        &[text(&group)],
+    );
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "held");
+    assert_eq!(state(&node, "m-0"), "pending");
+    write(
+        &node,
+        "UPDATE groups SET hidden = 0 WHERE group_id = ?",
+        &[text(&group)],
+    );
+    crate::settle::Settle::wake_delivery(&*node);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"]);
+}
+
+/// An active group whose policy the core can't read holds its deliveries:
+/// the gate fails closed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_the_core_cant_read_holds_its_deliveries() {
+    let (_dir, node, _group, _timer) = opened();
+    let unknown = "AAAAAAAAAAAAAAAAAAAAAA";
+    write(
+        &node,
+        "INSERT INTO groups (group_id, name, purpose, policy, adapter, status, created_at, \
+         last_own_commit_at) VALUES (?, 'g', '', '{}', 'none', 'active', 0, 0)",
+        &[text(unknown)],
+    );
+    receive(&node, unknown, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "held");
+    assert_eq!(state(&node, "m-0"), "pending");
+}
+
+/// A delivery from an instance whose connection is ending is dropped
+/// before any adapter gets it, and audited as such, nothing of its body
+/// kept.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ending_connections_delivery_is_dropped_and_audited() {
+    let (_dir, node, group, _timer) = opened();
+    node.tx(|tx| {
+        trust::add_auto(
+            tx,
+            &trust::AutoConnection {
+                group_id: group.clone(),
+                identity: PEER.into(),
+                rule: "rule-a".into(),
+                anchor: "a".into(),
+                via: "knock".into(),
+                request_id: "r-1".into(),
+                rule_hash: "h".into(),
+                ..trust::AutoConnection::default()
+            },
+        )?;
+        trust::set_ending(tx, &group, PEER, "revoked", None).map(drop)
+    })
+    .unwrap();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state(&node, "m-0"), "dropped");
+    let audit = query(
+        &node,
+        "SELECT direction, sender, msg_id, kind, decision, reason FROM audit \
+         WHERE msg_id = 'm-0'",
+    );
+    assert_eq!(
+        audit,
+        [[
+            "in",
+            PEER,
+            "m-0",
+            "a2a.message",
+            "drop",
+            "connection_ending"
+        ]
+        .map(text)]
+    );
+}
+
+/// A peer's Agent Card is kept once delivered, and the name in it becomes
+/// the member's display name.
+#[tokio::test(flavor = "current_thread")]
+async fn an_agent_card_is_kept_with_its_name() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    receive(
+        &node,
+        &group,
+        "m-0",
+        "a2a.agent_card",
+        r#"{"name": "Scout"}"#,
+    );
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"]);
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+        ),
+        [[text("Scout")]]
+    );
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT COUNT(*) FROM agent_cards WHERE identity = '{PEER}'"),
+        ),
+        [[SqlValue::Integer(1)]]
+    );
+}
+
+/// A group none of whose listed adapters runs holds its deliveries and
+/// tells the human once (`adapter_unavailable`, flagged in the store);
+/// listing one that runs sends them and tells the human it is available.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_without_a_running_adapter_is_flagged_and_told() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["gone"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+    let kinds = |node: &Native| {
+        query(
+            node,
+            "SELECT type FROM events WHERE type LIKE 'adapter_%' ORDER BY rowid",
+        )
+    };
+    assert_eq!(kinds(&node), [[text("adapter_unavailable")]]);
+    assert!(
+        matches!(&query(&node, "SELECT value FROM kv WHERE key = 'delivery/unavailable'")[..],
+            [row] if matches!(&row[0], SqlValue::Text(t) if t.contains(&group))),
+        "flagged"
+    );
+    write(
+        &node,
+        "UPDATE groups SET adapters = '[\"a\"]' WHERE group_id = ?",
+        &[text(&group)],
+    );
+    crate::settle::Settle::wake_delivery(&*node);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"]);
+    assert_eq!(
+        kinds(&node),
+        [[text("adapter_unavailable")], [text("adapter_available")]]
+    );
+}
+
+/// The node's stop closes the delivery workers: a hand-over under way gets
+/// the grace, then is cancelled, and the stop returns; the delivery stays
+/// pending for the next start.
+#[tokio::test(flavor = "current_thread")]
+async fn the_nodes_stop_closes_the_delivery_workers() {
+    let (_dir, node, group, timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let stuck = Recorder::new("stuck", Mode::Never);
+    start(&node, &[&stuck], &["stuck"]);
+    settle().await;
+    assert_eq!(stuck.calls.load(Ordering::SeqCst), 1);
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.close_adapters().await }
+    });
+    settle().await;
+    timer.advance(SETTINGS.timeout);
+    settle().await;
+    timer.advance(SETTINGS.cancel_grace);
+    settle().await;
+    assert!(stopping.await.unwrap(), "every handler stopped");
+    assert_eq!(state(&node, "m-0"), "pending");
+}
+
+/// The core's `require_verified` as Python's `_gated` reads it: its
+/// truthiness, and `None` (the gate holds) where Python's read raises.
+#[test]
+fn the_cores_require_verified_is_read_as_the_pythons() {
+    for (text, want) in [
+        (r#"{"require_verified": true}"#, Some(true)),
+        (r#"{"require_verified": false}"#, Some(false)),
+        (r#"{"require_verified": 0}"#, Some(false)),
+        (r#"{"require_verified": "yes"}"#, Some(true)),
+        (r#"{"require_verified": []}"#, Some(false)),
+        ("{}", None),
+        ("not json", None),
+    ] {
+        assert_eq!(super::required_of(text.as_bytes()), want, "{text}");
+    }
+}
+
+/// The node reads the group's policy from its core; a group the core
+/// doesn't hold, or a node that stopped, reads as `None`.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cores_policy_is_read_for_the_gate() {
+    let (_dir, node, group, _timer) = opened();
+    let host = Host::new(
+        Arc::downgrade(&node),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    assert!(host.core_required(&group).is_some(), "the fixture group's");
+    assert_eq!(host.core_required("AAAAAAAAAAAAAAAAAAAAAA"), None);
+    assert_eq!(host.core_required("not base64!"), None);
+    let gone = Host::<NativeTransport, ManualTimer>::new(
+        Weak::new(),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    assert_eq!(gone.core_required(&group), None, "stopped");
+}
+
+fn addressed(adapter: &Recorder) -> Vec<bool> {
+    adapter
+        .seen()
+        .iter()
+        .map(|d| field(d, &["addressed_to_me"]) == Some(&Json::Bool(true)))
+        .collect()
+}
+
+fn sent_via(node: &Native, group: &str, msg_id: &str, adapter: &str) {
+    write(
+        node,
+        "INSERT INTO sent_via (group_id, msg_id, adapter, at) VALUES (?, ?, ?, 0)",
+        &[text(group), text(msg_id), text(adapter)],
+    );
+}
+
+/// A message that triggers goes to one of the group's adapters: the one
+/// that sent the message it replies to, else the first that answers; the
+/// others get it as context. A reference to another group's message, or to
+/// one sent through an adapter the group doesn't go to, steers nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_triggers_the_adapter_that_sent_what_it_answers() {
+    let (_dir, node, group, _timer) = opened();
+    let other = "AAAAAAAAAAAAAAAAAAAAAA";
+    sent_via(&node, &group, "out-b", "b");
+    sent_via(&node, other, "out-elsewhere", "b");
+    sent_via(&node, &group, "out-unlisted", "c");
+    received(&node, &group, "m-0", "a2a.message", "{}", &["out-b"]);
+    received(&node, &group, "m-1", "a2a.message", "{}", &[]);
+    received(
+        &node,
+        &group,
+        "m-2",
+        "a2a.message",
+        "{}",
+        &["out-elsewhere"],
+    );
+    received(&node, &group, "m-3", "a2a.message", "{}", &["out-unlisted"]);
+    let (a, b, c) = (
+        Recorder::new("a", Mode::Ack),
+        Recorder::new("b", Mode::Ack),
+        Recorder::new("c", Mode::Ack),
+    );
+    start(&node, &[&a, &b, &c], &["a", "b"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0", "m-1", "m-2", "m-3"]);
+    assert_eq!(addressed(&a), [false, true, true, true]);
+    assert_eq!(addressed(&b), [true, false, false, false]);
+    assert_eq!(c.calls.load(Ordering::SeqCst), 0, "not the group's");
+}
+
+/// An adapter whose agent doesn't answer is never the one triggered by a
+/// message that replies to nothing: the first that answers is.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_that_doesnt_answer_gets_context_only() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let quiet = Arc::new(Recorder {
+        name: "quiet",
+        mode: Mode::Ack,
+        answers: false,
+        seen: Mutex::new(Vec::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let b = Recorder::new("b", Mode::Ack);
+    start(&node, &[&quiet, &b], &["quiet", "b"]);
+    settle().await;
+    assert_eq!(addressed(&quiet), [false]);
+    assert_eq!(addressed(&b), [true]);
+}
+
+/// A delivery no adapter can write out is reported (`message_failed`)
+/// through the node's one report window, shared with the receive path:
+/// once per group, sender and violation window, the failures in between
+/// counted toward the next report.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delivery_is_reported_once_per_window() {
+    use crate::deliver::Host as _;
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, group) = node_on(Arc::clone(&clock), timer);
+    let node = Arc::new(node);
+    let host = Host::new(
+        Arc::downgrade(&node),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    assert_eq!(host.failed_report(&group, PEER), Some(1), "the first");
+    host.failed_counted(&group, PEER, true);
+    assert_eq!(host.failed_report(&group, PEER), None, "within the window");
+    host.failed_counted(&group, PEER, false);
+    host.failed_counted(&group, PEER, false);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(
+        host.failed_report(&group, PEER),
+        Some(3),
+        "the two counted, and this one"
+    );
+    // The group's own window: an hour.
+    let hour = serde_json::json!({"violation_window_secs": 3600});
+    node.tx(|tx| crate::store::policy::set_safety_overrides(tx, &group, hour.as_object().unwrap()))
+        .unwrap();
+    host.failed_counted(&group, PEER, true);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(
+        host.failed_report(&group, PEER),
+        None,
+        "within the group's hour"
+    );
+    host.emit(&group, "message_failed", "cause-1", Json::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'message_failed'"
+        ),
+        [[SqlValue::Integer(1)]]
+    );
+    let gone = Host::<NativeTransport, ManualTimer>::new(
+        Weak::new(),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    assert_eq!(gone.failed_report(&group, PEER), None);
+    gone.failed_counted(&group, PEER, true);
+    assert!(
+        gone.emit(&group, "message_failed", "c", Json::Null)
+            .await
+            .is_err()
+    );
+}
+
+/// Set the fixture group's policy in its core to `require_verified`, by a
+/// policy commit of its own.
+fn require_verified(node: &Native, group: &str) {
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let raw = agentconnect_core::encoding::b64_decode(group, "group").unwrap();
+    let mut g = client.load_group(&raw).unwrap().unwrap();
+    let mut policy = g.policy().unwrap();
+    policy.require_verified = true;
+    let out = g.set_policy(&client, &policy).unwrap();
+    g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+}
+
+/// SPEC §10.4 on the node, read from the core: an active group whose core
+/// policy requires verification holds its deliveries while a member isn't
+/// verified, whatever the stored row says, and hands them over once the
+/// human verified it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cores_require_verified_holds_until_the_group_is_verified() {
+    let (_dir, node, group, _timer) = opened();
+    require_verified(&node, &group);
+    // The row's own policy says nothing: the core's is the one that counts.
+    write(
+        &node,
+        "UPDATE groups SET policy = '{}' WHERE group_id = ?",
+        &[text(&group)],
+    );
+    member(&node, &group, false);
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "held: not verified");
+    assert_eq!(state(&node, "m-0"), "pending");
+    write(
+        &node,
+        "UPDATE members SET verified = 1 WHERE group_id = ? AND identity = ?",
+        &[text(&group), text(PEER)],
+    );
+    crate::settle::Settle::wake_delivery(&*node);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"], "verified: handed over");
+}

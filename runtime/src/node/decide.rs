@@ -333,21 +333,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         identity: &str,
         instance: &str,
     ) -> Result<Option<Decision>, StorageError> {
-        let group_id = self.group_id_();
-        let Some(row) = trust::autos(tx, group_id)?.remove(identity) else {
-            return Ok(None);
-        };
-        if row.ending.is_none() {
-            return Ok(None);
-        }
-        let held = auto_instances(&row)?;
-        if held.as_ref().is_some_and(|held| !held.contains(instance)) {
-            return Ok(None);
-        }
-        let present = Self::member(tx, group_id, identity)?.is_some_and(|m| {
-            held.is_none() || m.instances.iter().any(|i| instance_id(i) == instance)
-        });
-        Ok((row.ended_at.is_none() || !present).then(|| Decision::drop("connection_ending")))
+        Ok(ending(tx, self.group_id_(), identity, instance)?
+            .then(|| Decision::drop("connection_ending")))
     }
 
     /// Whether an Agent Card differs from the one kept (`_card_changed`),
@@ -367,17 +354,112 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
             .and_then(|(_, card)| serde_json::from_str::<Value>(&pyjson::dumps(&card)).ok());
         Ok(kept != Some(Value::Object(shaped)))
     }
+}
 
-    /// The live connections the standing rules made in the group, by
-    /// identity (`_live_auto`).
-    fn live_auto(
-        tx: &dyn Tx,
-        group_id: &str,
-    ) -> Result<BTreeMap<String, trust::AutoConnection>, StorageError> {
-        let mut autos = trust::autos(tx, group_id)?;
-        autos.retain(|_, c| c.ended_at.is_none());
-        Ok(autos)
+/// The live connections the standing rules made in the group, by identity
+/// (`_live_auto`).
+fn live_auto(
+    tx: &dyn Tx,
+    group_id: &str,
+) -> Result<BTreeMap<String, trust::AutoConnection>, StorageError> {
+    let mut autos = trust::autos(tx, group_id)?;
+    autos.retain(|_, c| c.ended_at.is_none());
+    Ok(autos)
+}
+
+/// The group's trust state (SPEC §10.1, `_trust_state`, as
+/// [`crate::groups::trust_state`]) as instance `me` sees it: a member a rule
+/// connected counts as not verified. The one reading for the framing of a
+/// received message and the deliveries.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn trust_state(tx: &dyn Tx, group_id: &str, me: &str) -> Result<Json, StorageError> {
+    let all = members::of(tx, group_id)?;
+    let others: Vec<_> = all.iter().filter(|m| m.identity != me).collect();
+    let verified = others.iter().filter(|m| m.verified).count();
+    let auto = live_auto(tx, group_id)?;
+    let auto_members = others
+        .iter()
+        .filter(|m| !m.verified && auto.contains_key(&m.identity))
+        .count();
+    let me = if !others.is_empty() && verified == others.len() {
+        "verified"
+    } else {
+        "unverified"
+    };
+    Ok(Json::Object(vec![
+        ("self".into(), Json::String(me.into())),
+        ("verified_members".into(), Json::Number(verified.into())),
+        ("auto_members".into(), Json::Number(auto_members.into())),
+        ("members".into(), Json::Number(all.len().into())),
+    ]))
+}
+
+/// Whether a message from `identity`'s `instance` in the group comes
+/// over a connection that is ending (`_ending`; ADR-007 Decision 8):
+/// revoked, its rule disabled with its connections, or its lifetime over.
+/// Delivery stopped in the transaction that began ending it, and a message
+/// that arrives after the removal landed is held too, unless the human
+/// abandoned the removal or added the instance back. The hold is on the
+/// instances the connection brought in, when known: the identity's others,
+/// which the human approved, are heard. The one reading for a received
+/// message and the deliveries.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn ending(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    instance: &str,
+) -> Result<bool, StorageError> {
+    let Some(row) = trust::autos(tx, group_id)?.remove(identity) else {
+        return Ok(false);
+    };
+    if row.ending.is_none() {
+        return Ok(false);
     }
+    let held = auto_instances(&row)?;
+    if held.as_ref().is_some_and(|held| !held.contains(instance)) {
+        return Ok(false);
+    }
+    let present = members::of(tx, group_id)?
+        .into_iter()
+        .find(|m| m.identity == identity)
+        .is_some_and(|m| held.is_none() || m.instances.iter().any(|i| instance_id(i) == instance));
+    Ok(row.ended_at.is_none() || !present)
+}
+
+/// A member's trust in the group and the anchor of the rule that connected
+/// it, if one did (`GroupService.trust_of`; ADR-007 Decision 2): `verified`
+/// once a human's SAS run said so, else `auto` while a live rule connection
+/// holds it, else `unverified`. An open door's anchor is the human's to
+/// know, so it is left out. The one reading for the framing of a received
+/// message and the deliveries.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn trust_of(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    verified: bool,
+) -> Result<(String, Option<String>), StorageError> {
+    let row = live_auto(tx, group_id)?.remove(identity);
+    let anchor = row
+        .as_ref()
+        .map(|r| r.anchor.clone())
+        .filter(|a| a != "open");
+    let state = match (verified, &row) {
+        (true, _) => "verified",
+        (false, None) => "unverified",
+        (false, Some(_)) => "auto",
+    };
+    Ok((state.into(), anchor))
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, M> {
@@ -577,45 +659,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     /// anchor is the human's to know.
     fn trust_of(&self, identity: &str, verified: bool) -> (String, Option<String>) {
         self.or_strict(("unverified".into(), None), |tx| {
-            let row = Self::live_auto(tx, self.group_id_())?.remove(identity);
-            let anchor = row
-                .as_ref()
-                .map(|r| r.anchor.clone())
-                .filter(|a| a != "open");
-            let state = match (verified, &row) {
-                (true, _) => "verified",
-                (false, None) => "unverified",
-                (false, Some(_)) => "auto",
-            };
-            Ok((state.into(), anchor))
+            trust_of(tx, self.group_id_(), identity, verified)
         })
     }
 
     /// SPEC §10.1 (`trust_state`, as [`crate::groups::trust_state`]): a
     /// member a rule connected counts as not verified.
     fn trust_state(&self) -> Json {
-        let group_id = self.group_id_();
-        self.or_strict(Json::Null, |tx| {
-            let all = members::of(tx, group_id)?;
-            let others: Vec<_> = all.iter().filter(|m| m.identity != self.me).collect();
-            let verified = others.iter().filter(|m| m.verified).count();
-            let auto = Self::live_auto(tx, group_id)?;
-            let auto_members = others
-                .iter()
-                .filter(|m| !m.verified && auto.contains_key(&m.identity))
-                .count();
-            let me = if !others.is_empty() && verified == others.len() {
-                "verified"
-            } else {
-                "unverified"
-            };
-            Ok(Json::Object(vec![
-                ("self".into(), Json::String(me.into())),
-                ("verified_members".into(), Json::Number(verified.into())),
-                ("auto_members".into(), Json::Number(auto_members.into())),
-                ("members".into(), Json::Number(all.len().into())),
-            ]))
-        })
+        self.or_strict(Json::Null, |tx| trust_state(tx, self.group_id_(), &self.me))
     }
 
     /// The group's setting; unread, framed.
