@@ -651,7 +651,7 @@ mod tests {
 
     use super::*;
     use crate::node::listing::tests::{Listed, node, one};
-    use crate::platform::{SqlValue, Storage as _};
+    use crate::platform::{SqlValue, Storage as _, StorageError, Tx};
 
     fn write(node: &Listed, sql: &str, params: &[SqlValue]) {
         node.databases()
@@ -732,6 +732,101 @@ mod tests {
         assert_eq!(node.acks_sent(), acks + 1);
         assert_eq!(host.default_adapter(), cfg.default_adapter);
         node.stop().await;
+    }
+
+    /// The knocker host over a node that is gone answers that it stopped,
+    /// never a knock: none is made or forgotten, nothing is consumed, acked
+    /// or woken. A stopped node starts no knocker.
+    #[tokio::test]
+    async fn the_knocker_host_over_a_gone_node_answers_stopped() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocks();
+        let host = node.knocker_host(&cfg).unwrap();
+        host.wake_outbox();
+        host.wake();
+        let door = Door::generate(&Rng::for_test("node-knocker-gone-door"), 1 << 40).unwrap();
+        let now = u64::try_from(host.now()).unwrap();
+        let (_, knock) = host
+            .create_knock((door.id(), door.public_key()), "Me", None, now, None)
+            .unwrap();
+        node.stop().await;
+        node.start_knocker(&cfg);
+        assert!(
+            node.knocking.knocker.get().is_none(),
+            "a stopped node starts none"
+        );
+        let gone = Arc::downgrade(&node);
+        drop(node);
+        assert!(gone.upgrade().is_none(), "the host holds the node weakly");
+        assert!(
+            host.create_knock((door.id(), door.public_key()), "Me", None, now, None)
+                .is_err()
+        );
+        assert!(host.forget_knock(&knock).is_err());
+        assert!(host.journal_pending_knocks().is_err());
+        host.journal_consume("no/such-entry");
+        host.ack("m-1");
+        host.wake();
+    }
+
+    /// A sent knock's row the store can't read is refused, never read as
+    /// something else: a listing or a secret that isn't bytes is a corrupt
+    /// row, and a knock with no row has no secret.
+    #[tokio::test]
+    async fn a_sent_knocks_row_that_doesnt_read_is_refused() {
+        let (_dir, node, _group, _cfg, _both) = node();
+        write(
+            &node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, secret, msg_id, ts, gives_up_at, \
+             created_at, status) VALUES ('k-text', 'directory.example.org', 'alice', \
+             'ac:v0:x', 'door', 'not bytes', 'sha', 'none', 'Me', 'not bytes either', 'm', 0, \
+             0, 0, 'sent')",
+            &[],
+        );
+        let databases = node.databases().unwrap();
+        let read =
+            |f: &dyn Fn(&dyn Tx) -> bool| databases.store().transaction(|tx| Ok(f(&*tx))).unwrap();
+        assert!(read(&|tx| matches!(
+            crate::store::sent::in_states(tx, &[]),
+            Err(StorageError::Corrupt(_))
+        )));
+        assert!(read(&|tx| matches!(
+            crate::store::sent::secret(tx, "k-text"),
+            Err(StorageError::Corrupt(_))
+        )));
+        assert!(read(&|tx| matches!(
+            crate::store::sent::secret(tx, "no-such-knock"),
+            Ok(None)
+        )));
+        node.stop().await;
+    }
+
+    /// A knock's note is the knocker's own words: its request and its
+    /// options show every other field in `Debug`, never the note.
+    #[test]
+    fn a_knocks_note_never_shows_in_debug() {
+        let note = "meet me at the usual place";
+        let request = crate::knocks::routes::Knock {
+            listing: "directory.example.org/a/alice".into(),
+            listing_sha256: None,
+            display_name: Some("Me".into()),
+            note: Some(note.into()),
+            domain_check: None,
+            owner_domain: None,
+        };
+        let options = crate::knocks::knocker::KnockOptions {
+            display_name: Some("Me"),
+            note: Some(note),
+            ..Default::default()
+        };
+        for shown in [format!("{request:?}"), format!("{options:?}")] {
+            assert!(!shown.contains(note), "{shown}");
+            assert!(
+                shown.contains("[redacted]") && shown.contains("Me"),
+                "{shown}"
+            );
+        }
     }
 
     /// A knock frame row waits on a node whose knocker didn't start; once

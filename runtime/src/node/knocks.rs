@@ -1536,6 +1536,61 @@ mod tests {
         );
     }
 
+    /// The door owner's knock service starts once only; and a knock host
+    /// whose node is gone answers that it stopped, never a decision: no
+    /// retention, no rule's connection ended, nothing lapsed.
+    #[tokio::test]
+    async fn a_knock_host_over_a_gone_node_answers_stopped() {
+        let (_dir, node, _group) = node();
+        let node = Arc::new(node);
+        node.start_knocks();
+        let started = node.knocking.knocks.get().map(Arc::as_ptr);
+        node.start_knocks();
+        assert_eq!(
+            node.knocking.knocks.get().map(Arc::as_ptr),
+            started,
+            "once only"
+        );
+        let host = NodeKnockHost::shared(&node).unwrap();
+        let (_dir2, stopped, _) = self::node();
+        let stopped = Arc::new(stopped);
+        stopped.stop().await;
+        stopped.start_knocks();
+        assert!(
+            stopped.knocking.knocks.get().is_none(),
+            "a stopped node starts none"
+        );
+        let gone = Arc::downgrade(&node);
+        drop(node);
+        assert!(gone.upgrade().is_none(), "the host holds the node weakly");
+        assert_eq!(KnockOwnerHost::audit_retention_days(&host), None);
+        assert!(KnockOwnerHost::lapse_sent(&host).is_err());
+        assert!(KnockOwnerHost::end_due(&host).is_err());
+    }
+
+    /// A rule's live connection counts toward the owner domains whose files
+    /// are due: the knock host's fetch and the knock timer's next pass both
+    /// read it, and with no rule of an owner domain nothing is fetched.
+    #[tokio::test]
+    async fn a_live_rule_connection_is_read_for_the_owner_files_due() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, owner_domain) VALUES (?, 'ac:v0:peer', 'od', \
+             'owner_domain', 'knock', 'kn-9', 'h', 0, 'example.com')",
+            &[text(&group)],
+        );
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert_eq!(
+            host.fetch_due(host.now()).await.unwrap(),
+            Vec::<String>::new()
+        );
+        let owner = OwnerKnocks::new(NodeKnockHost::shared(&node).unwrap()).unwrap();
+        assert!(owner.next_due().is_ok());
+    }
+
     /// A rule at a cap is told to the human after the knock's commit, once
     /// per rule and cap per window; a node with no rule at a cap tells
     /// nothing.

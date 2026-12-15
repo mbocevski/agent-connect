@@ -595,7 +595,24 @@ mod tests {
         node.databases()
             .unwrap()
             .store()
-            .transaction(|tx| put(tx, &row))
+            .transaction(|tx| {
+                put(tx, &row)?;
+                // Its door, and another listing's, which isn't its.
+                for (door, name) in [("d-alice", "alice"), ("d-bob", "bob")] {
+                    tx.execute(
+                        "INSERT INTO doors (door_id, directory, name, secret, expires_at, \
+                         created_at, state) VALUES (?, 'directory.example.org', ?, NULL, ?, ?, \
+                         'published')",
+                        &[
+                            crate::platform::SqlValue::Text(door.into()),
+                            crate::platform::SqlValue::Text(name.into()),
+                            crate::platform::SqlValue::Integer(now + 3_600),
+                            crate::platform::SqlValue::Integer(now),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
             .unwrap();
         let shown = value(node.listing_status(&human));
         assert_eq!(shown["listing"]["name"], "alice");
