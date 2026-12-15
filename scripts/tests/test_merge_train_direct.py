@@ -1843,3 +1843,48 @@ def test_checks_listed_twice_that_agree_are_taken(train: Train) -> None:
         "merge 1",
         "merge 2",
     ]
+
+
+# -- the answer of all_passed ---------------------------------------------------------------
+
+
+def _all_passed(name: str, checks: str) -> str:
+    """The function of the script, run on its own: what it says of `name` among `checks`."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("all_passed() {")
+    function = text[start : text.index("\n}\n", start) + 3]
+    done = subprocess.run(
+        ["bash", "-c", f'{function}\nall_passed "$1" "$2"', "bash", name, checks],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.strip()
+
+
+@pytest.mark.parametrize(
+    ("checks", "answer"),
+    [
+        ('[{"name":"a","bucket":"pass"}]', "pass"),
+        ('[{"name":"a","bucket":"pass"},{"name":"a","bucket":"pass"}]', "pass"),
+        ('[{"name":"a","bucket":"fail"}]', "fail"),
+        ('[{"name":"a","bucket":"pass"},{"name":"a","bucket":"fail"}]', "fail"),
+        ('[{"name":"a","bucket":"fail"},{"name":"a","bucket":"pass"}]', "fail"),
+        ('[{"name":"a","bucket":"skipping"}]', "skipping"),
+        ('[{"name":"a","bucket":"cancel"},{"name":"a","bucket":"pass"}]', "cancel"),
+        ('[{"name":"a","bucket":""}]', ""),
+        ('[{"name":"b","bucket":"pass"}]', "missing"),
+        ("[]", "missing"),
+        ("not json", "missing"),
+        # A bucket gh never gives is not a pass, and doesn't hide the failure behind it.
+        ('[{"name":"a","bucket":null}]', "null"),
+        ('[{"name":"a"}]', "null"),
+        ('[{"name":"a","bucket":false}]', "false"),
+        ('[{"name":"a","bucket":"pass"},{"name":"a","bucket":null}]', "null"),
+        ('[{"name":"a","bucket":null},{"name":"a","bucket":"fail"}]', "null"),
+    ],
+)
+def test_a_name_counts_as_passed_only_when_every_check_of_it_passed(
+    checks: str, answer: str
+) -> None:
+    assert _all_passed("a", checks) == answer
