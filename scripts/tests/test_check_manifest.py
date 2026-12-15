@@ -45,6 +45,24 @@ def test_real_repository_is_consistent() -> None:
     assert check_manifest.check(REPO) == []
 
 
+def test_what_a_generator_writes_is_worked_out_once_per_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parsing every section module for each entry listed took most of the check's time
+    (over ten seconds on a loaded CI runner)."""
+    calls: list[str] = []
+    real = check_manifest._written
+
+    def counting(root: Path, script: str) -> set[str]:
+        calls.append(script)
+        return set(real(root, script))
+
+    monkeypatch.setattr(check_manifest, "_written", counting)
+    assert check_manifest.check(REPO) == []
+    assert calls
+    assert len(calls) == len(set(calls))
+
+
 def test_consistent_repo_passes(repo: Path) -> None:
     assert check_manifest.check(repo) == []
 
