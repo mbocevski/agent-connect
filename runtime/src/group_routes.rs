@@ -190,7 +190,7 @@ pub fn leave_plan(
 }
 
 /// What a create request asks for (`Engine.create_group`'s arguments).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CreateCall {
     /// The group's name.
     pub name: String,
@@ -199,6 +199,11 @@ pub struct CreateCall {
     /// The policy fields over the defaults (`policy_changes`), or none.
     pub policy: Option<Json>,
 }
+
+crate::redact::redacting_debug!(CreateCall {
+    shown: [name, purpose],
+    hidden: [policy],
+});
 
 /// `POST /v0/groups`'s request (`ApiServer._create_group`,
 /// `AgentApi.create_group`): `human` is the caller's scope. The human's

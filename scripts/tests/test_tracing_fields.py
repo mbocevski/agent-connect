@@ -320,11 +320,6 @@ EXEMPT = {
     ("platform/pinned.rs", "PinnedRequest", "request"): "an `HttpRequest`, which redacts itself",
     ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight",
     ("commit.rs", "Built", "routing"): "who a commit adds and removes: ids",
-    (
-        "group_routes.rs",
-        "CreateCall",
-        "policy",
-    ): "the policy fields a create asks for: numbers and names",
     ("config.rs", "Config", "policy_knobs"): "the configured defaults of the policy knobs",
     ("delivery.rs", "Capabilities", "agent_card"): "this agent's own card, public by design",
     ("expire.rs", "PendingJoin", "expires_at"): "a timestamp the Python wrote as it is",

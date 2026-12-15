@@ -9,6 +9,7 @@
 
 use agentconnect_core::listing::{ListingToken, TokenGrant};
 use agentconnect_runtime::config::DirectoryConfig;
+use agentconnect_runtime::group_routes::CreateCall;
 use agentconnect_runtime::held::{Approved, ToHold};
 use agentconnect_runtime::journal::Step;
 use agentconnect_runtime::listing::Draft;
@@ -402,4 +403,15 @@ fn a_partly_read_held_row_hides_the_columns_it_lists() {
     };
     redacted(&format!("{partial:?}"), "listed");
     redacted(&format!("{partial:#?}"), "listed");
+}
+
+#[test]
+fn a_create_request_hides_the_policy_the_human_sent() {
+    let call = CreateCall {
+        name: SHOWN.into(),
+        purpose: "p".into(),
+        policy: Some(body()),
+    };
+    redacted(&format!("{call:?}"), "policy");
+    redacted(&format!("{call:#?}"), "policy");
 }
