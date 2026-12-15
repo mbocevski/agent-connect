@@ -1562,7 +1562,7 @@ mod tests {
             let inner = host.inner("k", &Json::Null, &[], "agent", 0);
             let queued = host.transaction(&mut |tx| host.enqueue_app(tx, &group, &inner, "m-2"));
             assert!(queued.is_err());
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
         // The core refuses to sign an introduction with no lifetime; a store that
@@ -1580,7 +1580,7 @@ mod tests {
             assert!(corrupt.is_err());
             t.stored(|tx| tx.execute("DROP TABLE groups", &[]).map(drop))?;
             assert_eq!(host.refuse_if_ending(&group).unwrap_err().status, 500);
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
         // A message id the random source couldn't make: the id is empty, and
@@ -1592,7 +1592,7 @@ mod tests {
             assert_eq!(host.no_msg_id(), "");
             let queued = host.transaction(&mut |tx| host.enqueue_app(tx, &group, &inner, ""));
             assert!(queued.is_err());
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
     }
@@ -1606,14 +1606,14 @@ mod tests {
         let inner = inner_of("control.introduction", &json!({"introduced": "ac:v0:x"}));
         let event = event_of(&inner, false);
         for _ in 0..crate::introductions::INTRODUCTIONS_PER_MINUTE + 2 {
-            node.apply("receive", &env(&group, "m-intro"), |a| {
+            node.apply("receive", &env(&group, "m-intro"), false, |a| {
                 a.daemon_only(&event).unwrap();
-                Some(Err(not_ported("test: roll back")))
+                Some(Err(not_ported("test roll back")))
             })
             .unwrap_err();
         }
         assert_eq!(node.introductions().arrived("ac:v0:peer"), 0);
-        node.apply("receive", &env(&group, "m-intro"), |a| {
+        node.apply("receive", &env(&group, "m-intro"), false, |a| {
             Some(a.daemon_only(&event).map(|_| "done".to_owned()))
         })
         .unwrap();
