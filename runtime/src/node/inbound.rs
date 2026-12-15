@@ -53,6 +53,24 @@ pub(super) struct InboundState {
     reconnect_wake: Notify,
     /// The reconnects made, for the node's own checks.
     reconnects: AtomicU64,
+    /// The frames the link has queued (`_frames_in`).
+    frames_in: crate::relay::FramesIn,
+    /// The frames handled, however their handling ended (`_frames_done`).
+    frames_done: AtomicU64,
+    /// Wakes whoever waits on a frame handled (`_pulse`): an own commit's
+    /// wait for earlier frames, or for the commit that won its epoch.
+    pulse: Notify,
+}
+
+impl InboundState {
+    /// The state of an inbound worker whose link counts its frames in
+    /// `frames_in`.
+    pub(super) fn new(frames_in: crate::relay::FramesIn) -> Self {
+        Self {
+            frames_in,
+            ..Self::default()
+        }
+    }
 }
 
 /// The pacing of the reconnects the node asks the link for after a frame is
@@ -162,6 +180,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// what arrives now arrives when the relay sends it.
     pub(super) fn link_drained(&self) -> bool {
         self.link.connected() && self.drained() == self.link.connections()
+    }
+
+    /// A frame was handled: counted, and its waiters woken.
+    pub(super) fn frame_done(&self) {
+        self.inbound.frames_done.fetch_add(1, Ordering::SeqCst);
+        self.inbound.pulse.notify_waiters();
+    }
+
+    /// How many frames the link had queued, and how many were handled.
+    pub(super) fn frames_counted(&self) -> (u64, u64) {
+        (
+            self.inbound.frames_in.get(),
+            self.inbound.frames_done.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Resolves at the next frame handled; enable it before reading what
+    /// it waits for, so a frame handled in between isn't missed.
+    pub(super) fn pulsed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inbound.pulse.notified()
     }
 
     /// How many frames the node has given up for now.

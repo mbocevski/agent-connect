@@ -14,7 +14,8 @@ use std::sync::Mutex;
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
-    Built, CommitHost, CoreError, Discard, NotBuilt, Refusal, run_commit,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NO_WINNER_LIMIT, NotBuilt,
+    REBUILD_WAIT_SECS, Refusal, run_commit,
 };
 use agentconnect_runtime::outbox::{MAX_COMMIT_ATTEMPTS, Refused, Scheduler};
 use agentconnect_runtime::pyjson::{self, Json};
@@ -569,6 +570,31 @@ fn cases() -> Vec<Value> {
 fn ordered_cases() -> Vec<Json> {
     let (_, ordered) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
     ordered::items(ordered::at(&ordered, "cases")).to_vec()
+}
+
+/// The commit runner's limits are the Python's: its tries, the misses that
+/// mark a group out of sync, and how long it waits for a winning commit and
+/// for the frames before its own confirmation.
+#[test]
+fn the_limits_are_the_pythons() {
+    let (v, _) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let limits = &v["limits"];
+    assert_eq!(
+        limits["CONFIRM_WAIT_SECS"],
+        serde_json::json!(CONFIRM_WAIT_SECS)
+    );
+    assert_eq!(
+        limits["MAX_COMMIT_ATTEMPTS"],
+        serde_json::json!(MAX_COMMIT_ATTEMPTS)
+    );
+    assert_eq!(
+        limits["NO_WINNER_LIMIT"],
+        serde_json::json!(NO_WINNER_LIMIT)
+    );
+    assert_eq!(
+        limits["REBUILD_WAIT_SECS"],
+        serde_json::json!(REBUILD_WAIT_SECS)
+    );
 }
 
 #[test]

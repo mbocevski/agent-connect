@@ -62,6 +62,7 @@ pub mod api;
 mod apply;
 #[allow(dead_code, reason = "the knocker's join calls send_capabilities, next")]
 mod capabilities;
+mod commits;
 mod decide;
 mod deliveries;
 mod event;
@@ -491,6 +492,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )
         .expect("constant settings");
         let (frames_tx, frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
+        let frames_in = frames.frames_in();
         let link = RelayLink::new(
             url,
             config.relay_host.clone(),
@@ -531,7 +533,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             backoff_rng,
             stop: watch::Sender::new(false),
             running: watch::Sender::new(0),
-            inbound: inbound::InboundState::default(),
+            inbound: inbound::InboundState::new(frames_in),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             send: send::SendState::default(),
             outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),
@@ -767,6 +769,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let mut frames = frames.lock().await;
         while let Some(frame) = frames.recv().await {
             worker.take(frame).await;
+            // Counted however it ended, so an own commit's wait for the
+            // frames before its answer never waits for one no longer being
+            // handled.
+            self.frame_done();
         }
     }
 

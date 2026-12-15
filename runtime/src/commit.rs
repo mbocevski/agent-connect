@@ -47,6 +47,14 @@ pub const NO_WINNER_LIMIT: u32 = 3;
 /// The "not now" a build that may pass counts toward the row's tries as.
 const TRANSIENT_BUILD: &str = "transient";
 
+/// How long a commit refused as out of date waits for the commit that won
+/// its epoch before it is built again (`REBUILD_WAIT_SECS`).
+pub const REBUILD_WAIT_SECS: f64 = 60.0;
+
+/// How long an own commit's confirmation waits for the frames the relay
+/// delivered before its answer (`CONFIRM_WAIT_SECS`).
+pub const CONFIRM_WAIT_SECS: f64 = 30.0;
+
 /// The fail code of a row nobody needs to hear about.
 pub const BENIGN: &str = "benign";
 
