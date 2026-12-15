@@ -67,6 +67,11 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
         self.failed.set(Some(first));
     }
 
+    /// The id the random source gave, or none ([`IntroHost::no_msg_id`]).
+    pub(super) fn msg_id_of(&self, id: Option<String>) -> String {
+        id.unwrap_or_else(|| self.no_msg_id())
+    }
+
     /// The random source failed for a message id: noted, so the queueing
     /// fails and the empty id is never sent.
     pub(super) fn no_msg_id(&self) -> String {
@@ -260,10 +265,7 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
     /// A failure of the random source fails the queueing that follows
     /// ([`IntroHost::enqueue_app`]): nothing is queued under a fixed id.
     fn msg_id(&self) -> String {
-        self.t
-            .node
-            .try_new_msg_id()
-            .unwrap_or_else(|| self.no_msg_id())
+        self.msg_id_of(self.t.node.try_new_msg_id())
     }
 
     /// Queue the message (`Engine._enqueue("app", …)`) and wake the outbox

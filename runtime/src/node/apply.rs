@@ -500,9 +500,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
             let shared = self.t.node.introductions_state();
             crate::after_commit::on_rollback(Box::new(move || {
                 // Counts left poisoned aren't decided on again.
-                if let Ok(mut introductions) = shared.lock() {
-                    introductions.give_back(&taken);
-                }
+                let _ = shared.lock().map(|mut i| i.give_back(&taken));
             }));
         }
         // A seam the service hit rolls it back whatever it answered: a
@@ -1534,25 +1532,18 @@ mod tests {
         // The data directory's own rows stay; one more is the introduction.
         let rows = query(
             &node,
-            "SELECT kind, group_id, payload FROM outbox WHERE payload LIKE '%control.introduction%'",
-        );
-        let [row] = rows.as_slice() else {
-            panic!("{rows:?}")
-        };
-        assert_eq!(row[0], SqlValue::Text("app".into()));
-        assert_eq!(row[1], SqlValue::Text(group.clone()));
-        let SqlValue::Text(payload) = &row[2] else {
-            panic!("{row:?}")
-        };
-        let payload = crate::pyjson::loads(payload.as_bytes(), 64).unwrap();
-        let inner = payload.get("inner").unwrap();
-        assert_eq!(
-            inner.get("kind"),
-            Some(&Json::String("control.introduction".into()))
+            "SELECT kind, group_id, json_extract(payload, '$.inner.kind'), \
+             json_extract(payload, '$.inner.to') FROM outbox \
+             WHERE payload LIKE '%control.introduction%'",
         );
         assert_eq!(
-            inner.get("to"),
-            Some(&Json::Array(vec![Json::String(peer)]))
+            rows,
+            [vec![
+                SqlValue::Text("app".into()),
+                SqlValue::Text(group.clone()),
+                SqlValue::Text("control.introduction".into()),
+                SqlValue::Text(format!("[\"{peer}\"]")),
+            ]]
         );
         assert_eq!(node.outbox_wakes(), wakes + 1, "woken once it committed");
         // The seq can't be read: nothing is queued.
@@ -1590,6 +1581,7 @@ mod tests {
             assert_eq!(host.msg_id().len(), 22, "the random source works");
             let inner = host.inner("k", &Json::Null, &[], "agent", 0);
             assert_eq!(host.no_msg_id(), "");
+            assert_eq!(host.msg_id_of(None), "", "none from the random source");
             let queued = host.transaction(&mut |tx| host.enqueue_app(tx, &group, &inner, ""));
             assert!(queued.is_err());
             Err::<(), _>(not_ported("test roll back"))
@@ -1618,6 +1610,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(node.introductions().arrived("ac:v0:peer"), 1);
+        // Past the sender's minute, an introduction is dropped and commits;
+        // once its drop's audit row is stamped, the next one counts nothing,
+        // and there is nothing to give back.
+        let limit = crate::introductions::INTRODUCTIONS_PER_MINUTE;
+        for _ in 0..=limit {
+            node.apply("receive", &env(&group, "m-intro"), false, |a| {
+                Some(a.daemon_only(&event).map(|_| "done".to_owned()))
+            })
+            .unwrap();
+        }
+        assert_eq!(node.introductions().arrived("ac:v0:peer"), limit);
     }
 
     /// The fork watch's host over the lent transaction: its clock, this
