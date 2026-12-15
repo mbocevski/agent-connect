@@ -14,7 +14,7 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::api_server::head::{Head, end_of_head, parse};
 use agentconnect_runtime::api_server::router::{
-    BOUND, MAX_AGENT_REQUESTS, NOT_PORTED, Router, bindings_complete,
+    BOUND, MAX_AGENT_REQUESTS, MAX_RESTRICTED_REQUESTS, NOT_PORTED, Router, bindings_complete,
 };
 use agentconnect_runtime::api_server::routes;
 use agentconnect_runtime::api_server::{Answer, Conn, Routes};
@@ -41,6 +41,7 @@ fn testdata(name: &str) -> PathBuf {
 struct Tokens {
     human: String,
     agent: String,
+    restricted: String,
 }
 
 fn write_private(path: &Path, text: &str) {
@@ -59,6 +60,7 @@ fn node() -> (tempfile::TempDir, Arc<Native>, Tokens) {
     let tokens = Tokens {
         human: make("human"),
         agent: make("agent"),
+        restricted: make("restricted"),
     };
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
@@ -69,7 +71,7 @@ fn node() -> (tempfile::TempDir, Arc<Native>, Tokens) {
         &format!("{}\n", tokens.human),
     );
     write_private(&dir.path().join(API_TOKEN_FILE), &tokens.agent);
-    write_private(&dir.path().join(RESTRICTED_TOKEN_FILE), &make("restricted"));
+    write_private(&dir.path().join(RESTRICTED_TOKEN_FILE), &tokens.restricted);
     let keys = Arc::new(MemoryKeyStore::new());
     keys.put(
         DB_KEY,
@@ -304,4 +306,79 @@ async fn a_refused_human_token_is_logged_with_its_user_only() {
         vec![("uid".to_owned(), serde_json::Value::from(4242))]
     );
     assert!(!ours[0].line("t").contains(&tokens.human));
+}
+
+/// The restricted tier's token, on its own socket, reaches the routes its
+/// tier may call, under its own cap: past it, 503 busy, whatever the
+/// agent's scope holds.
+#[tokio::test]
+async fn the_restricted_tier_has_its_own_cap() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let tier = Conn {
+        restricted: true,
+        peer: Some(4243),
+        human_allowed: false,
+        restricted_allowed: true,
+    };
+    let route = routes::table()
+        .iter()
+        .find(|e| e.restricted && !e.human && !e.path.contains('{'))
+        .expect("a route the tier may call");
+    let request = head(&format!(
+        "{} {} HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        route.method, route.path, tokens.restricted
+    ));
+    let mut held = Vec::new();
+    for _ in 0..MAX_RESTRICTED_REQUESTS {
+        held.push(
+            router
+                .route(&request, &tier)
+                .map_err(|a| a.status)
+                .unwrap_or_else(|s| panic!("refused: {s}")),
+        );
+    }
+    assert_eq!(
+        refused(router.route(&request, &tier)),
+        (503, "too many restricted requests".into())
+    );
+}
+
+/// A human token refused where the socket can't say who the peer is: the
+/// refusal is logged all the same, without a uid.
+#[tokio::test]
+async fn a_refused_human_token_from_an_unknown_peer_is_logged_without_a_uid() {
+    use std::sync::Mutex;
+
+    use agentconnect_runtime::log::Collector;
+    use tracing::Level;
+
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let unknown = Conn {
+        restricted: false,
+        peer: None,
+        human_allowed: false,
+        restricted_allowed: false,
+    };
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let collector = Collector::new(Level::INFO, move |r| sink.lock().unwrap().push(r));
+    let answer = tracing::subscriber::with_default(collector, || {
+        refused(router.route(
+            &head(&format!(
+                "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.human
+            )),
+            &unknown,
+        ))
+    });
+    assert_eq!(answer.0, 403);
+    let records = std::mem::take(&mut *records.lock().unwrap());
+    let ours: Vec<_> = records
+        .iter()
+        .filter(|r| r.event == "api_human_refused")
+        .collect();
+    assert_eq!(ours.len(), 1);
+    assert!(ours[0].fields.is_empty(), "{:?}", ours[0].fields);
 }

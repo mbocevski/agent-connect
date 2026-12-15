@@ -958,15 +958,17 @@ mod tests {
         .unwrap();
         let mut s = UnixStream::connect(server.path()).await.unwrap();
         let mut answer = Vec::new();
-        tokio::select! {
+        let waiting = async {
+            while timer.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let answered_first = tokio::select! {
             biased;
-            read = s.read_to_end(&mut answer) => {
-                read.unwrap();
-            }
-            () = async { while timer.waiting() == 0 { tokio::task::yield_now().await; } } => {
-                panic!("it began to read a refused peer's request");
-            }
-        }
+            read = s.read_to_end(&mut answer) => read.is_ok(),
+            () = waiting => false,
+        };
+        assert!(answered_first, "it began to read a refused peer's request");
         assert!(
             String::from_utf8(answer)
                 .unwrap()
@@ -988,11 +990,10 @@ mod tests {
             let chunk = vec![b'a'; 1024];
             // The server stops reading once past its reach; the rest it
             // never takes, so the writes past the socket's buffers block.
-            for _ in 0..64 {
-                if write_half.write_all(&chunk).await.is_err() {
-                    break;
-                }
+            let mut left = 64;
+            while left > 0 && write_half.write_all(&chunk).await.is_ok() {
                 sent.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+                left -= 1;
             }
         };
         let mut answer = Vec::new();

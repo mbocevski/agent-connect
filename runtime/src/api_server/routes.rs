@@ -244,16 +244,11 @@ mod tests {
             .iter()
             .find(|e| e.segments.len() > 2 && matches!(e.segments[1], Segment::Param(_)))
             .expect("a route with a parameter");
-        let path = groups.path.replace(
-            &format!(
-                "{{{}}}",
-                match &groups.segments[1] {
-                    Segment::Param(n) => n.clone(),
-                    Segment::Literal(_) => unreachable!(),
-                }
-            ),
-            "a.B-c_9:z",
-        );
+        let open = groups.path.find('{').unwrap();
+        let close = groups.path.find('}').unwrap();
+        let path = groups
+            .path
+            .replacen(&groups.path[open..=close], "a.B-c_9:z", 1);
         let params = groups.matches(&path).expect("matches");
         assert_eq!(params[0].1, "a.B-c_9:z");
         for bad in ["a%2Fb", "a b", "", "a/b", "\u{e9}"] {
@@ -327,5 +322,40 @@ mod tests {
                 assert_eq!(both.len(), 1, "{} {path}: {both:?}", a.method);
             }
         }
+    }
+
+    /// A route's `Debug` shows where it is served and by what, never its
+    /// shapes.
+    #[test]
+    fn a_routes_debug_shows_no_shapes() {
+        let entry = table()
+            .iter()
+            .find(|e| e.request != Json::Null)
+            .expect("a route with a body");
+        let shown = format!("{entry:?}");
+        assert!(
+            shown.contains(&entry.path) && shown.contains(&entry.handler),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("request") && !shown.contains("response"),
+            "{shown}"
+        );
+    }
+
+    /// A path's parts as the table writes them, and what a path the table
+    /// never holds reads as: an unclosed `{` ends the parameters, and a
+    /// path may start with one.
+    #[test]
+    fn a_paths_parts_are_its_literals_and_parameters() {
+        assert_eq!(
+            segments("{a}/b"),
+            [Segment::Param("a".into()), Segment::Literal("/b".into())]
+        );
+        assert_eq!(segments("/x/{y"), [Segment::Literal("/x/{y".into())]);
+        assert_eq!(
+            text(&Json::Object(vec![("k".into(), Json::Bool(true))]), "k"),
+            ""
+        );
     }
 }
