@@ -436,6 +436,21 @@ pub fn in_states(tx: &dyn Tx, statuses: &[&str]) -> Result<Vec<KnockRequestRow>,
     rows.iter().map(|r| row_of(r)).collect()
 }
 
+/// How many requests are in `status` (`len(knock_requests(status))`), no
+/// row read.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], or a count that isn't an integer.
+pub fn count_in_state(tx: &dyn Tx, status: &str) -> Result<usize, StorageError> {
+    let rows = tx.query(
+        "SELECT COUNT(*) FROM knock_requests WHERE status = ?",
+        &[t(status)],
+    )?;
+    let n = int(&rows[0][0], "knock_requests count")?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 /// The verified knock of a request (its welcome secret and KeyPackage),
 /// while kept (`knock_request_secret`).
 ///
@@ -614,6 +629,20 @@ pub fn to_human(tx: &mut dyn Tx, request_id: &str) -> Result<bool, StorageError>
         &[t(request_id)],
     )?;
     Ok(done.changes == 1)
+}
+
+/// Forget this runtime's own knocks that ended before `before`
+/// (`purge_knocks`).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn purge_sent(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM knocks WHERE ended_at < ?",
+        &[SqlValue::Integer(before)],
+    )
+    .map(drop)
 }
 
 /// Forget requests decided before `before` (`purge_knock_requests`).

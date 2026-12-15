@@ -733,9 +733,10 @@ async fn the_group_timer_revokes_a_closed_invite_at_the_relay() {
     node.stop().await;
 }
 
-/// A delivery the node can't handle yet (its path not ported) waits: it is
-/// never acked, never recorded and never counted, however often it comes,
-/// so the relay redelivers it once the path lands and none is lost.
+/// A delivery the node can't handle yet (its path not ported, or the
+/// service that handles it not started) waits: it is never acked, never
+/// recorded and never counted, however often it comes, so the relay
+/// redelivers it once the node can and none is lost.
 #[tokio::test]
 async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     use agentconnect_runtime::backoff::Backoff;
@@ -762,8 +763,9 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
             .unwrap(),
     );
     let not_held = agentconnect_core::encoding::b64(b"a group not held");
-    // Well formed, each a kind whose port hasn't landed: a knock, a join
-    // request, a Welcome; and a message for a group this node doesn't hold,
+    // Well formed: a knock while the knock service hasn't started (this
+    // node isn't running), a join request and a Welcome, kinds the node
+    // can't handle yet; and a message for a group this node doesn't hold,
     // parked (left unacked, nothing kept) while a Welcome may still come.
     let envs = [
         json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "PeerMailbox-0000000000",

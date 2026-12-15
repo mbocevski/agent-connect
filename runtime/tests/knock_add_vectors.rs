@@ -477,6 +477,24 @@ impl KnockOwnerHost for Host {
         self.log(json!(["reveal", group_id]));
         Ok(Vec::new())
     }
+    async fn fetch_due(&self, _: i64) -> Result<Vec<String>, Failure> {
+        unreachable!("no pass runs here")
+    }
+    fn end_due(&self) -> Result<(), StorageError> {
+        unreachable!("no pass runs here")
+    }
+    fn next_end(&self) -> Result<Option<i64>, StorageError> {
+        unreachable!("no pass runs here")
+    }
+    async fn recheck_owner_domains(&self, _: &[String]) -> Result<(), Failure> {
+        unreachable!("no pass runs here")
+    }
+    fn audit_retention_days(&self) -> Option<i64> {
+        unreachable!("no pass runs here")
+    }
+    fn lapse_sent(&self) -> Result<(), Failure> {
+        unreachable!("no pass runs here")
+    }
 }
 
 fn cell(v: &SqlValue) -> Value {

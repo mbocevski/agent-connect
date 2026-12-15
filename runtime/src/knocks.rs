@@ -474,6 +474,24 @@ impl<H: KnockerHost> Lookups<H> {
         }))
     }
 
+    /// The listing inspected as `sha`, while it may still be knocked on as
+    /// inspected (`_cached`).
+    ///
+    /// # Panics
+    ///
+    /// When the cache's lock was poisoned.
+    fn cached(&self, sha: Option<&str>) -> Option<Checked> {
+        let sha = sha?;
+        let now = self.host.now();
+        self.inspected
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.sha256() == sha)
+            .filter(|c| now - c.at <= INSPECT_CACHE_SECS)
+            .cloned()
+    }
+
     /// A listing reference checked for a knock (`_check`), kept for the
     /// knock that names it.
     ///
@@ -829,5 +847,9 @@ pub fn search_result(raw: &Value) -> Option<Map<String, Value>> {
     Some(out)
 }
 
+/// The knocker's side: the knocks this runtime sends and their Welcomes.
+pub mod knocker;
 /// The door owner's side.
 pub mod owner;
+/// What the local API's knock routes take from a request.
+pub mod routes;

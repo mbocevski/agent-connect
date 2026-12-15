@@ -62,6 +62,11 @@ pub enum StorageError {
     /// retried.
     #[error("lock order: {0}")]
     LockOrder(String),
+    /// A step another port owns isn't on this runtime yet: the port it
+    /// names. Whatever reaches it waits for that port, as a path not ported
+    /// does, rather than counting as a failure of the store.
+    #[error("not ported: {0}")]
+    NotPorted(&'static str),
 }
 
 impl StorageError {

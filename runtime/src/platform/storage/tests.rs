@@ -503,3 +503,51 @@ fn a_transaction_inside_another_on_its_thread_refuses_at_once() {
     assert!(!in_transaction());
     store.transaction(|_| Ok(())).unwrap();
 }
+
+/// A step not ported is a kind of store error ([`StorageError::NotPorted`]),
+/// never its text: no runtime source builds a store error from text that
+/// names a seam, or reads one back by its text, so a reworded message can't
+/// turn a wait into a counted failure. Whitespace is dropped first, so a
+/// construction split over lines counts too.
+#[test]
+fn a_seam_is_a_store_errors_kind_never_its_text() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let seam = '"'.to_string() + "not_ported";
+    let built: Vec<String> = ["Backend(", "Aborted(", "Lost(", "Corrupt("]
+        .iter()
+        .flat_map(|v| [format!("{v}{seam}"), format!("{v}format!({seam}")])
+        .collect();
+    let read: Vec<String> = ["starts_with(", "contains(", "ends_with("]
+        .iter()
+        .map(|m| format!("to_string().{m}{seam}"))
+        .collect();
+    let mut files = Vec::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    assert!(files.len() > 50, "the runtime's sources");
+    let mut found = Vec::new();
+    for file in files {
+        let text: String = std::fs::read_to_string(&file)
+            .unwrap()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for needle in built.iter().chain(&read) {
+            if text.contains(needle.as_str()) {
+                found.push(format!("{}: {needle}", file.display()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "use StorageError::NotPorted: {found:#?}");
+}

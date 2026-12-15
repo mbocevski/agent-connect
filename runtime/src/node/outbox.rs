@@ -1001,6 +1001,25 @@ pub(super) mod tests {
         );
     }
 
+    /// The application host's rows over the node's store: one queued is
+    /// read back and woken for, updated in place, and a group's message
+    /// count is bumped.
+    #[tokio::test]
+    async fn the_app_hosts_rows_go_through_the_nodes_store() {
+        let (_dir, node, group, _peer) = connected().await;
+        let app = App::new(&node);
+        let wakes = node.outbox_wakes();
+        let payload = Json::Object(vec![("msg_id".into(), Json::String("m-row".into()))]);
+        let seq = app.enqueue("app", &group, &payload, 0).unwrap();
+        assert!(node.outbox_wakes() > wakes, "woken for it");
+        let row = app.outbox_row(seq).unwrap().unwrap();
+        assert_eq!((row.kind.as_str(), row.state.as_str()), ("app", "queued"));
+        app.update_outbox(seq, None, Some("done")).unwrap();
+        assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "done");
+        app.bump_messages(&group).unwrap();
+        node.stop().await;
+    }
+
     /// The host methods no row reaches before their ports land answer as
     /// those ports will: the store's and the core's reads; the floor's,
     /// the SAS host's and the groups' questions are seams, recorded or

@@ -21,7 +21,7 @@ use super::tx::InTx;
 use crate::errors::ApiError;
 use agentconnect_core::introduction::Origin;
 
-use crate::introductions::{IntroductionsHost, Member};
+use crate::introductions::{DecidingHost, IntroductionsHost, Member};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::policy::{AuditRow, audit_add};
@@ -50,7 +50,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
         if self.seam.get().is_none() {
             self.seam.set(Some(port));
         }
-        StorageError::Backend(format!("not_ported: {port}"))
+        StorageError::NotPorted(port)
     }
 
     fn refused(&self, port: &'static str) -> ApiError {
@@ -72,7 +72,7 @@ pub(super) fn instance_id(instance: &Value) -> String {
 /// `refuse_if_ending`, the groups' port, so they wait for it.
 const SENDING: &str = "introductions sending: groups: porter2";
 
-impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost<'_, '_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> DecidingHost for IntroHost<'_, '_, T, M> {
     fn now(&self) -> i64 {
         self.t.now_secs()
     }
@@ -102,6 +102,25 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         Ok(groups::get(tx, group_id)?.map(|g| g.status))
     }
 
+    /// Recorded in the transaction and handed on once it commits: nothing
+    /// is left for `notify_soon`.
+    fn told(
+        &self,
+        tx: &mut dyn Tx,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, StorageError> {
+        self.t
+            .emit_with(tx, None, kind, Some(cause), data)
+            .map_err(|f| StorageError::Backend(f.reason))?;
+        Ok(None)
+    }
+
+    fn notify_soon(&self, _: Vec<Json>) {}
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost<'_, '_, T, M> {
     /// The dropped introduction's audit row (`SafetyPolicy.audit`), with
     /// its trims, in the message's transaction.
     fn audit_drop(
@@ -124,23 +143,6 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         };
         audit_add(tx, &row, self.t.node.kept.audit)
     }
-
-    /// Recorded in the transaction and handed on once it commits: nothing
-    /// is left for `notify_soon`.
-    fn told(
-        &self,
-        tx: &mut dyn Tx,
-        kind: &str,
-        cause: &str,
-        data: &Json,
-    ) -> Result<Option<Json>, StorageError> {
-        self.t
-            .emit_with(tx, None, kind, Some(cause), data)
-            .map_err(|f| StorageError::Backend(f.reason))?;
-        Ok(None)
-    }
-
-    fn notify_soon(&self, _: Vec<Json>) {}
 
     /// `Engine._refuse_if_ending`: the groups' port (porter2).
     fn refuse_if_ending(&self, _: &str) -> Result<(), ApiError> {

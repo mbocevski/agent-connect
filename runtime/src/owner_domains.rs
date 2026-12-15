@@ -41,6 +41,9 @@ pub const CHECK_TTL_SECS: i64 = 300;
 pub const RECHECK_SECS: i64 = 6 * 3600;
 /// With no fetch vouching for this long, a connection counts as revoked.
 pub const FAILURE_GRACE_SECS: i64 = 7 * 86_400;
+/// How long a domain's history outlives its last activity
+/// (`HISTORY_RETENTION_SECS`).
+pub const HISTORY_RETENTION_SECS: i64 = FAILURE_GRACE_SECS + 86_400;
 /// Fetches in flight at once.
 pub const MAX_FETCHES: usize = 4;
 /// A domain's failed check is told to the human at most this often.

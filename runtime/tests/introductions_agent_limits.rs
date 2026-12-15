@@ -12,7 +12,7 @@ use agentconnect_core::rng::Rng;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::introductions::{
-    self, AGENT_ALLOWED_KEY, Asker, IntroductionError, IntroductionsHost, Member,
+    self, AGENT_ALLOWED_KEY, Asker, DecidingHost, IntroductionError, IntroductionsHost, Member,
 };
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError, Tx,
@@ -65,7 +65,7 @@ struct Racing {
     queued: Cell<usize>,
 }
 
-impl IntroductionsHost for Racing {
+impl DecidingHost for Racing {
     fn now(&self) -> i64 {
         NOW
     }
@@ -88,9 +88,6 @@ impl IntroductionsHost for Racing {
     fn group_status(&self, _: &dyn Tx, _: &str) -> Result<Option<String>, StorageError> {
         Ok(Some("active".to_owned()))
     }
-    fn audit_drop(&self, _: &mut dyn Tx, _: &str, _: &str, _: &str) -> Result<(), StorageError> {
-        unreachable!("introduce audits nothing")
-    }
     fn told(
         &self,
         _: &mut dyn Tx,
@@ -101,6 +98,12 @@ impl IntroductionsHost for Racing {
         unreachable!("introduce records no event")
     }
     fn notify_soon(&self, _: Vec<Json>) {}
+}
+
+impl IntroductionsHost for Racing {
+    fn audit_drop(&self, _: &mut dyn Tx, _: &str, _: &str, _: &str) -> Result<(), StorageError> {
+        unreachable!("introduce audits nothing")
+    }
     fn refuse_if_ending(&self, _: &str) -> Result<(), ApiError> {
         Ok(())
     }

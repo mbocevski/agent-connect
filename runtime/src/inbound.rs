@@ -108,14 +108,31 @@ impl Failure {
         self.kind == Kind::Fails && self.reason == CORRUPT_ROW
     }
 
+    /// A path the runtime doesn't run yet: nothing serves it
+    /// ([`Kind::NotServed`]), so the frame is tried once and waits, unacked,
+    /// for the port named by `owner`.
+    #[must_use]
+    pub fn not_ported(owner: &str) -> Self {
+        tracing::warn!(owner, "not_ported");
+        Self {
+            kind: Kind::NotServed,
+            group_id: None,
+            reason: format!("not_ported:{owner}"),
+        }
+    }
+
     /// A step that went through the store and failed there, by its type
     /// only: a row the store can't read fails the message alone (reading
     /// it again finds the same; logged by its table and column, never its
     /// value), and so does a store transaction asked for under the core's
-    /// client lock (a lock-order bug, logged as an error); any other
-    /// failure of the store's is retried.
+    /// client lock (a lock-order bug, logged as an error); a step another
+    /// port owns waits for it ([`Self::not_ported`]); any other failure of
+    /// the store's is retried.
     #[must_use]
     pub fn of_storage(e: &crate::platform::StorageError) -> Self {
+        if let crate::platform::StorageError::NotPorted(port) = e {
+            return Self::not_ported(port);
+        }
         if let crate::platform::StorageError::Corrupt(what) = e {
             tracing::warn!(what = %what, "store_row_unreadable");
             return Self {

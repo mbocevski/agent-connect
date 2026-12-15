@@ -18,6 +18,7 @@ pub mod groups;
 pub(super) mod hosts;
 mod invites;
 pub mod journal;
+pub mod knocks;
 mod listing;
 mod safety;
 mod send;
@@ -397,7 +398,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Err(Stop::Storage(e)) => Err(Failure {
                     kind: Kind::Transient,
                     group_id: None,
-                    reason: if e.to_string().starts_with("not_ported") {
+                    reason: if matches!(e, StorageError::NotPorted(_)) {
                         "not_ported".into()
                     } else {
                         "StorageError".into()

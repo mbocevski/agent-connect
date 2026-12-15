@@ -59,18 +59,10 @@ pub(crate) trait ListingPort: Send + Sync {
 
     /// Whether the key of the door `door_id` is kept
     /// ([`ListingManager::keeps`]); an error when that is unknown.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the knock service's node host calls it")
-    )]
     fn keeps(&self, door_id: &str) -> Result<bool, agentconnect_core::Error>;
 
     /// Open a sealed knock with the key of the door `door_id`; `None` when
     /// no key for it is kept ([`ListingManager::open_knock`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the knock service's node host calls it")
-    )]
     fn open_knock(
         &self,
         door_id: &str,
@@ -415,7 +407,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::Path;
@@ -440,9 +432,9 @@ mod tests {
     const START: i64 = 1_735_689_600;
 
     /// The relay's REST calls and a directory, both in memory.
-    struct Both {
-        rest: MemoryTransport,
-        pinned: MemoryPinnedTransport,
+    pub(in crate::node) struct Both {
+        pub(in crate::node) rest: MemoryTransport,
+        pub(in crate::node) pinned: MemoryPinnedTransport,
     }
 
     impl Transport for Both {
@@ -483,9 +475,9 @@ mod tests {
         }
     }
 
-    type Listed = Node<Both, TokioTimer>;
+    pub(in crate::node) type Listed = Node<Both, TokioTimer>;
 
-    fn answer(status: u16, body: &str) -> HttpResponse {
+    pub(in crate::node) fn answer(status: u16, body: &str) -> HttpResponse {
         HttpResponse {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
@@ -495,7 +487,21 @@ mod tests {
 
     /// A node over the fixture's data directory, its relay and directory
     /// in memory (a door opened and closed; the directory answering 503).
-    fn node() -> (tempfile::TempDir, Arc<Listed>, String, Config, Arc<Both>) {
+    pub(in crate::node) fn node() -> (tempfile::TempDir, Arc<Listed>, String, Config, Arc<Both>) {
+        let names = HashMap::from([(
+            format!("{DIRECTORY}."),
+            // Public, as the client asks of an address; the transport is in memory.
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
+        )]);
+        node_with(MemoryPinnedTransport::new(names, |_: &HttpRequest, _| {
+            Ok(answer(503, "{}"))
+        }))
+    }
+
+    /// [`node`] over `pinned`, for the hosts its names and answers.
+    pub(in crate::node) fn node_with(
+        pinned: MemoryPinnedTransport,
+    ) -> (tempfile::TempDir, Arc<Listed>, String, Config, Arc<Both>) {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
         let expected: Value =
             serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -529,12 +535,6 @@ mod tests {
             "POST" => Ok(answer(201, r#"{"door_id": "d"}"#)),
             _ => Ok(answer(200, "")),
         });
-        let names = HashMap::from([(
-            format!("{DIRECTORY}."),
-            // Public, as the client asks of an address; the transport is in memory.
-            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
-        )]);
-        let pinned = MemoryPinnedTransport::new(names, |_: &HttpRequest, _| Ok(answer(503, "{}")));
         let both = Arc::new(Both { rest, pinned });
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Duration::from_secs(
             u64::try_from(START).unwrap(),
@@ -563,7 +563,7 @@ mod tests {
             .unwrap();
     }
 
-    fn one(node: &Listed, sql: &str) -> SqlValue {
+    pub(in crate::node) fn one(node: &Listed, sql: &str) -> SqlValue {
         node.databases()
             .unwrap()
             .store()
@@ -863,6 +863,147 @@ mod tests {
         assert!(
             matches!(loaded, Err(ListingError::Core(ref e)) if *e == POISONED),
             "{loaded:?}"
+        );
+    }
+
+    /// A door's key, kept in the store as the manager writes it; its id.
+    fn kept_door(node: &Listed, expires_at: u64) -> String {
+        let door = Door::generate(node.event_rng(), expires_at).unwrap();
+        let id = agentconnect_core::encoding::b64(door.id());
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::doors::add(
+                    tx,
+                    &id,
+                    "directory.example.org",
+                    "alice",
+                    &door.to_secret_bytes(),
+                    i64::try_from(expires_at).unwrap(),
+                    0,
+                )
+            })
+            .unwrap();
+        id
+    }
+
+    /// A knock another agent sealed to one of this node's doors is opened
+    /// with the kept key, verified by the core and recorded for the human,
+    /// then acked; the same knock again is a replay, dropped.
+    #[tokio::test]
+    async fn a_knock_on_a_kept_door_reaches_the_human() {
+        use agentconnect_core::clock::FakeClock;
+        use agentconnect_core::{Client, Identity, MemoryStore};
+
+        let (_dir, node, _group, cfg, _both) = node();
+        let now = node.now_secs();
+        let id = kept_door(&node, u64::try_from(now + 86_400).unwrap());
+        let spawn = TokioSpawn::new(tokio::runtime::Handle::current());
+        node.start_listings(&cfg, &spawn).unwrap();
+        node.start_knocks();
+        let door = Door::from_secret_bytes(
+            &node
+                .databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| crate::store::doors::secrets(tx))
+                .unwrap()[0]
+                .secret,
+        )
+        .unwrap();
+        // The knocker: an identity of its own, on the node's time.
+        let rng = Rng::for_test("node-knocker");
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_secs(
+            u64::try_from(now).unwrap(),
+        )));
+        let knocker = Identity::generate(&rng).unwrap();
+        let instance = knocker.create_instance(&rng, &*clock).unwrap();
+        let client = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+        let (sealed, _) = client
+            .create_knock(door.id(), door.public_key(), "bob's agent", Some("hello"))
+            .unwrap();
+        let env = json!({
+            "t": "knock",
+            "sender": "mb-knocker",
+            "door_id": id,
+            "msg_id": "m-knock-1",
+            "ct": agentconnect_core::encoding::b64(&sealed),
+        });
+        let acks = node.acks_sent();
+        crate::receive::Handling::knock(&*node, &env).await.unwrap();
+        assert_eq!(
+            one(&node, "SELECT status FROM knock_requests"),
+            SqlValue::Text("pending".into())
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'knock_received'"
+            ),
+            SqlValue::Integer(1)
+        );
+        assert_eq!(node.acks_sent(), acks + 1);
+        let again = json!({
+            "t": "knock",
+            "sender": "mb-knocker",
+            "door_id": id,
+            "msg_id": "m-knock-2",
+            "ct": agentconnect_core::encoding::b64(&sealed),
+        });
+        crate::receive::Handling::knock(&*node, &again)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(&node, "SELECT COUNT(*) FROM knock_requests"),
+            SqlValue::Integer(1),
+            "a replay is dropped"
+        );
+        node.stop().await;
+        // Stopped: the knock service keeps no database of its own, so a
+        // knock now waits unacked.
+        assert!(
+            crate::receive::Handling::knock(&*node, &again)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Knocks on a node whose door keys' lock is poisoned wait: whether
+    /// their door's key is kept is unknown, so none is opened, dropped,
+    /// acked or counted against its sender, and the relay delivers them
+    /// again (after the restart that clears the lock).
+    #[tokio::test]
+    async fn knocks_wait_while_the_keys_lock_is_poisoned() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let (manager, id) = keeping_a_door(&node, &cfg);
+        manager.poison_keys();
+        assert!(node.listings.set(manager).is_ok());
+        node.start_knocks();
+        let acks = node.acks_sent();
+        for n in 0..4 {
+            let env = json!({
+                "t": "knock",
+                "sender": "mb-knocker",
+                "door_id": id,
+                "msg_id": format!("m-knock-{n}"),
+                "ct": agentconnect_core::encoding::b64(&node.event_rng().array::<64>().unwrap()),
+            });
+            assert!(crate::receive::Handling::knock(&*node, &env).await.is_err());
+        }
+        assert_eq!(node.acks_sent(), acks, "none acked");
+        assert_eq!(
+            one(&node, "SELECT COUNT(*) FROM audit WHERE kind = 'knock'"),
+            SqlValue::Integer(0),
+            "none dropped"
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT COUNT(*) FROM inbox WHERE msg_id LIKE 'm-knock-%'"
+            ),
+            SqlValue::Integer(0),
+            "none recorded"
         );
     }
 

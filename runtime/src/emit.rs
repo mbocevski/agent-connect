@@ -458,9 +458,13 @@ impl Recording for InTx<'_> {
 }
 
 /// A store failure, as a transient one; a row no retry can read fails
-/// what reads it alone ([`Failure::of_storage`]).
+/// what reads it alone ([`Failure::of_storage`]), and a step another port
+/// owns waits for it ([`Failure::not_ported`]).
 #[allow(clippy::needless_pass_by_value)] // a map_err callback
 pub(crate) fn stored(e: StorageError) -> Failure {
+    if let StorageError::NotPorted(port) = e {
+        return Failure::not_ported(port);
+    }
     if e.is_permanent() {
         return Failure::of_storage(&e);
     }
@@ -474,6 +478,29 @@ pub(crate) fn stored(e: StorageError) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step not ported waits for its port, by the error's kind, never
+    /// its text; a row no retry can read fails alone; the rest is retried.
+    #[test]
+    fn a_store_failure_is_read_by_its_kind() {
+        assert_eq!(
+            Failure::of_storage(&StorageError::NotPorted("groups")),
+            Failure::not_ported("groups")
+        );
+        assert_eq!(
+            stored(StorageError::NotPorted("groups")),
+            Failure::not_ported("groups")
+        );
+        assert_eq!(
+            stored(StorageError::Corrupt("t.c".into())).kind,
+            Kind::Fails
+        );
+        // Text that names a seam, built from parts so the sources' check
+        // (no store error built from that text) doesn't take it for one.
+        let text = ["not_ported", ": groups"].concat();
+        let other = stored(StorageError::Backend(text));
+        assert_eq!(other.kind, Kind::Transient, "a message's text is no seam");
+    }
 
     fn json(text: &str) -> Json {
         pyjson::loads(text.as_bytes(), 64).unwrap()

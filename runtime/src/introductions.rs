@@ -104,8 +104,9 @@ pub struct Leaf {
     pub instance_id_hex: String,
 }
 
-/// What the introductions ask of the rest of the runtime.
-pub trait IntroductionsHost {
+/// What the introductions ask of the rest of the runtime for a request's
+/// decision: reading a request's introductions and marking the one it used.
+pub trait DecidingHost {
     /// The runtime's clock, Unix seconds.
     fn now(&self) -> i64;
 
@@ -129,21 +130,6 @@ pub trait IntroductionsHost {
     /// The store's.
     fn group_status(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<String>, StorageError>;
 
-    /// The audit row of a dropped introduction (`SafetyPolicy.audit`):
-    /// group `group_id`, direction `in`, sender `sender`, no message id,
-    /// kind [`KIND`], size 0, decision `drop`, reason `reason`.
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn audit_drop(
-        &self,
-        tx: &mut dyn Tx,
-        group_id: &str,
-        sender: &str,
-        reason: &str,
-    ) -> Result<(), StorageError>;
-
     /// Record an event for the human (`Engine._record`, no group): what it
     /// recorded, or `None` for one recorded before.
     ///
@@ -161,6 +147,25 @@ pub trait IntroductionsHost {
     /// Hand recorded events to the events worker (`Engine._notify_soon`):
     /// after the outermost commit, dropped on a rollback.
     fn notify_soon(&self, events: Vec<Json>);
+}
+
+/// The rest of the introductions' host: sending, receiving and
+/// refusing introductions, over [`DecidingHost`].
+pub trait IntroductionsHost: DecidingHost {
+    /// The audit row of a dropped introduction (`SafetyPolicy.audit`):
+    /// group `group_id`, direction `in`, sender `sender`, no message id,
+    /// kind [`KIND`], size 0, decision `drop`, reason `reason`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn audit_drop(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        sender: &str,
+        reason: &str,
+    ) -> Result<(), StorageError>;
 
     /// Refuse a group that is ending, or that the agent can't send in now,
     /// as `Engine._refuse_if_ending(held=True)` does.
@@ -295,7 +300,7 @@ fn holds(fields: &Value, intro: &Introduced) -> bool {
 /// The group has exactly two identities: this one and `introducer`
 /// (`_two_of_us`).
 fn two_of_us(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &dyn Tx,
     group_id: &str,
     introducer: &str,
@@ -351,7 +356,7 @@ fn one_hop(tx: &dyn Tx, group_id: &str, introducer: &str) -> Result<bool, Storag
 /// an introduction doesn't outlive the instance that made it
 /// (`_signer_here`).
 fn signer_here(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &dyn Tx,
     group_id: &str,
     introducer: &str,
@@ -363,7 +368,7 @@ fn signer_here(
 }
 
 fn verified(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &dyn Tx,
     group_id: &str,
     identity: &str,
@@ -608,7 +613,7 @@ fn refusal(
 ///
 /// The store's.
 pub fn introduced(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &dyn Tx,
     row: &IntroductionRow,
 ) -> Result<Introduced, StorageError> {
@@ -635,7 +640,7 @@ pub fn introduced(
 ///
 /// The store's.
 pub fn candidates(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &dyn Tx,
     identity: &str,
     now: i64,
@@ -655,7 +660,7 @@ pub fn candidates(
 ///
 /// The store's.
 pub fn used_by(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &dyn Tx,
     intro_id: Option<&str>,
 ) -> Result<Vec<Introduced>, StorageError> {
@@ -708,7 +713,7 @@ pub struct Kept {
 ///
 /// The store's.
 pub fn use_introduction(
-    h: &dyn IntroductionsHost,
+    h: &dyn DecidingHost,
     tx: &mut dyn Tx,
     intro: &Introduced,
     request_id: &str,

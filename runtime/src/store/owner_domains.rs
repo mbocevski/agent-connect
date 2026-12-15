@@ -157,6 +157,36 @@ pub fn history(tx: &dyn Tx, key: Key<'_>) -> Result<Option<OwnerDomainHistory>, 
         .transpose()
 }
 
+/// Forget history rows whose last activity is older than `before`,
+/// except those an open connection or a knock still being decided rests on
+/// (`purge_owner_domain_history`). A knock evaluates its identity whether
+/// or not the domain vouches for it, and identities are free to make, so
+/// rows would otherwise only grow.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn purge_history(tx: &mut dyn Tx, before: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM owner_domain_history WHERE \
+         MAX(COALESCE(last_vouched_at, 0), COALESCE(last_negative_at, 0), \
+         COALESCE(latest_at, 0), COALESCE(revoked_told_at, 0)) < ? \
+         AND NOT EXISTS (SELECT 1 FROM auto_connections c WHERE c.ended_at IS NULL \
+         AND c.owner_domain = owner_domain_history.domain \
+         AND c.identity = owner_domain_history.identity \
+         AND c.directory = owner_domain_history.directory \
+         AND c.name = owner_domain_history.name) \
+         AND NOT EXISTS (SELECT 1 FROM knock_requests r \
+         WHERE r.status IN ('pending', 'auto', 'approving', 'checking') \
+         AND r.owner_domain = owner_domain_history.domain \
+         AND r.identity = owner_domain_history.identity \
+         AND r.directory = owner_domain_history.directory \
+         AND r.name = owner_domain_history.name)",
+        &[SqlValue::Integer(before)],
+    )
+    .map(drop)
+}
+
 /// Insert or replace the history of `key`, every column.
 ///
 /// # Errors

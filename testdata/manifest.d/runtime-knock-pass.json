@@ -1,0 +1,7 @@
+{
+  "description": "The knock timer's pass on the door owner's side in the Python KnockService (agentconnect.runtime.knocks: _settle, _owner_domain_pass, _purge, _next_due and step) on a copy of the data-directory fixture: a knock that waited for its owner domain's check settled (still waiting, approved by a rule with or without an introduction, dropped at a cap, or sent to the human), the pass over what was fetched, the purges, when the next pass is due, and whole passes. The owner-domain fetches and the rules' connections are scripted. Each step has its result or error, every call to the runtime around it in order, and the rows it reads as stored. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_pass_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

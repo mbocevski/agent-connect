@@ -1,0 +1,7 @@
+{
+  "description": "A knock's Welcome in the Python KnockService (agentconnect.runtime.knocks: on_welcome, _join_failed and finish_welcome) on a copy of the data-directory fixture, with the core's pending knock, its join, the group's meta and epoch, the journal, the group's refresh and the follow-ups after the join scripted: joined; no waiting knock, one past its deadline, a Welcome that opens under no knock's secret; the core's refusals (another group than the knock's, a group this daemon knows, consumed already, lapsed, not now); a journalled join finished again; and a knock whose listing was withdrawn since. Each step has its answer or error, every call to the runtime around it in order, and the knocks, groups, members, listed peers and inbox rows as stored. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_welcome_vectors.rs).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

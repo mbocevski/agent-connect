@@ -20,42 +20,36 @@
 //! sees. Showing a group to the agent (`reveal_to_agent`) isn't ported: it
 //! postpones the row ([`Stop::Transient`]).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::b64;
-use agentconnect_core::knock::VerifiedKnock;
+use agentconnect_core::knock::{OpenedKnock, VerifiedKnock};
 use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
-use super::{Databases, Node};
+use super::Node;
+use super::storage::NodeStorage;
 use crate::after_commit;
 use crate::commit::{Built, NotBuilt, Refusal};
 use crate::emit::{self, Event, Recording};
 use crate::evaluation;
 use crate::inbound::Failure;
-use crate::knocks::owner::{self, BuildError, KnockAudit, KnockOwnerHost, OwnerLimits};
+use crate::introductions::{self, DecidingHost, Member};
+use crate::knocks::owner::{
+    self, BuildError, KnockAudit, KnockOwnerHost, OwnerKnocks, OwnerLimits,
+};
 use crate::owner_domains::Rule;
-use crate::platform::{FailpointError, Storage, StorageError, Timer, Transport, Tx};
+use crate::platform::{FailpointError, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::rules::connections;
 use crate::send::{BoxFuture, Stop};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{GroupRow, Store, trust};
+use crate::store::{groups, members};
 use crate::trust::{Introduced, Request};
-
-/// The node's runtime database, as a [`Storage`] a host can own.
-pub(super) struct NodeStorage(Arc<Databases>);
-
-impl Storage for NodeStorage {
-    fn transaction<R>(
-        &self,
-        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
-    ) -> Result<R, StorageError> {
-        self.0.store().transaction(f)
-    }
-}
 
 /// What waits for the hook's transaction to commit.
 enum Pending {
@@ -66,26 +60,180 @@ enum Pending {
 }
 
 /// A seam's failure: the port it waits for.
-fn not_ported(port: &str) -> StorageError {
-    StorageError::Backend(format!("not_ported: {port}"))
+fn not_ported(port: &'static str) -> StorageError {
+    StorageError::NotPorted(port)
 }
 
-/// The knock service's host over the node, for one hook's call.
+/// The node a host works over: borrowed for one hook's call, or held
+/// weakly by the node's own knock service, so the service never keeps the
+/// node alive.
+pub(super) enum Handle<'n, T: Transport + 'static, M: Timer + 'static> {
+    Borrowed(&'n Node<T, M>),
+    Weak(Weak<Node<T, M>>),
+}
+
+/// The node for one call: never held across an await.
+pub(super) enum NodeRef<'a, T: Transport + 'static, M: Timer + 'static> {
+    Borrowed(&'a Node<T, M>),
+    Shared(Arc<Node<T, M>>),
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Deref for NodeRef<'_, T, M> {
+    type Target = Node<T, M>;
+
+    fn deref(&self) -> &Node<T, M> {
+        match self {
+            Self::Borrowed(node) => node,
+            Self::Shared(node) => node,
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Handle<'_, T, M> {
+    /// The node, `None` once it is gone.
+    pub(super) fn get(&self) -> Option<NodeRef<'_, T, M>> {
+        match self {
+            Self::Borrowed(node) => Some(NodeRef::Borrowed(node)),
+            Self::Weak(node) => node.upgrade().map(NodeRef::Shared),
+        }
+    }
+}
+
+/// A store failure for a node that is gone.
+fn gone() -> Failure {
+    super::inbound::storage("stopped")
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Recording for Handle<'_, T, M> {
+    fn now(&self) -> i64 {
+        self.get().map_or(0, |n| n.now_secs())
+    }
+    fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
+        self.get().ok_or_else(gone)?.hidden_from_agent(group_id)
+    }
+    fn visible_to_restricted(&self, group_id: &str) -> Result<bool, Failure> {
+        self.get().ok_or_else(gone)?.visible_to_restricted(group_id)
+    }
+    #[allow(clippy::too_many_arguments)] // the trait's
+    fn add_event(
+        &self,
+        group_id: Option<&str>,
+        kind: &str,
+        data: &Json,
+        now: i64,
+        event_id: &str,
+        agent: bool,
+        restricted: bool,
+    ) -> Result<bool, Failure> {
+        self.get()
+            .ok_or_else(gone)?
+            .add_event(group_id, kind, data, now, event_id, agent, restricted)
+    }
+    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
+        self.get().ok_or_else(gone)?.event_notified(event_id)
+    }
+    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
+        self.get().ok_or_else(gone)?.agent_visible(event_id)
+    }
+    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
+        self.get().ok_or_else(gone)?.mark_notified(event_id)
+    }
+    fn wake_events(&self) {
+        if let Some(node) = self.get() {
+            node.wake_events();
+        }
+    }
+    fn pulse(&self) {
+        if let Some(node) = self.get() {
+            node.pulse();
+        }
+    }
+}
+
+/// The knock service's host over the node: for one hook's call, or the
+/// node's own service ([`NodeKnockHost::shared`]).
 pub(super) struct NodeKnockHost<'n, T: Transport + 'static, M: Timer + 'static> {
-    node: &'n Node<T, M>,
+    node: Handle<'n, T, M>,
     store: Store<NodeStorage>,
-    /// What the hook's transactions left for after their commit, in order.
+    /// What the host's transactions left for after their commit, in order.
     pending: Arc<Mutex<Vec<Pending>>>,
+    /// Its one-off events' ids, from the node's randomness.
+    rng: Rng,
+    /// The relay link, for the Welcome.
+    link: Arc<crate::relay::RelayLink<T, M>>,
+    /// This runtime's identity, this instance's id (hex) and its mailbox.
+    me: String,
+    instance_id_hex: String,
+    mailbox: String,
 }
 
 impl<'n, T: Transport + 'static, M: Timer + 'static> NodeKnockHost<'n, T, M> {
     /// The host over `node`, `None` once it has stopped.
     pub(super) fn new(node: &'n Node<T, M>) -> Option<Self> {
+        Self::over(Handle::Borrowed(node), node)
+    }
+
+    /// The node's own service's host, holding it weakly; `None` once it
+    /// has stopped.
+    pub(super) fn shared(node: &Arc<Node<T, M>>) -> Option<NodeKnockHost<'static, T, M>> {
+        NodeKnockHost::over(Handle::Weak(Arc::downgrade(node)), node)
+    }
+
+    fn over(handle: Handle<'n, T, M>, node: &Node<T, M>) -> Option<Self> {
         Some(Self {
-            node,
-            store: Store::new(NodeStorage(node.databases()?)),
+            node: handle,
+            store: Store::new(NodeStorage::new(&node.databases()?)),
             pending: Arc::default(),
+            rng: super::child(node.event_rng()),
+            link: Arc::clone(node.link()),
+            me: node.me(),
+            instance_id_hex: format!("{:016x}", node.instance().instance_id()),
+            mailbox: node.mailbox(),
         })
+    }
+
+    /// Whether the node serves a restricted tier: the isolation check's.
+    fn serves_restricted(&self) -> bool {
+        self.node
+            .get()
+            .is_some_and(|n| n.isolation().serves_restricted)
+    }
+
+    /// Run `f` with a source of fresh keys (`secrets.token_hex(32)`); a
+    /// random source that failed fails it, never an empty key.
+    fn with_fresh<R>(
+        &self,
+        f: impl FnOnce(&mut dyn FnMut() -> String) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let mut failed = false;
+        let done = f(&mut || {
+            if let Ok(key) = self.rng.array::<32>() {
+                agentconnect_core::encoding::hex(&key)
+            } else {
+                failed = true;
+                String::new()
+            }
+        });
+        if failed {
+            return Err(StorageError::Backend("the random source failed".into()));
+        }
+        done
+    }
+
+    /// Run `f` over the node's routes' host, in a node transaction of its
+    /// own: a seam it reaches fails it, named.
+    fn with_rules<R>(
+        &self,
+        f: impl FnOnce(&super::api::hosts::ApiHost<'_, '_, T, M>) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        node.transact(None, |t| {
+            f(&super::api::hosts::ApiHost::new(t)).map_err(super::inbound::storage)
+        })
+        .map_err(|f| StorageError::Backend(f.reason))
     }
 
     /// Leave `action` for after the transaction under way commits.
@@ -108,7 +256,7 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeKnockHost<'n, T, M> {
                 Pending::Delete(group_id) => KnockOwnerHost::delete_group(self, &group_id),
                 Pending::Notify(events) => {
                     for event in &events {
-                        if emit::queue(self.node, event).is_err() {
+                        if emit::queue(&self.node, event).is_err() {
                             tracing::warn!("knock_notice_failed");
                         }
                     }
@@ -120,36 +268,68 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeKnockHost<'n, T, M> {
 
 impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHost<'_, T, M> {
     type Storage = NodeStorage;
-    type Opened = ();
+    type Opened = OpenedKnock;
     type Verified = VerifiedKnock;
 
     fn store(&self) -> &Store<NodeStorage> {
         &self.store
     }
     fn now(&self) -> i64 {
-        self.node.now_secs()
+        Recording::now(&self.node)
     }
     fn me(&self) -> String {
-        self.node.me()
+        self.me.clone()
     }
-    /// Receiving knocks isn't wired on the node: nothing is admitted.
+    fn instance_id_hex(&self) -> String {
+        self.instance_id_hex.clone()
+    }
+    /// The config's `[knock]` limits; a node gone admits nothing.
     fn limits(&self) -> OwnerLimits {
+        let limit = |key: &str| self.node.get().map_or(0, |n| n.knock_limit(key));
+        let size = |key: &str| usize::try_from(limit(key)).unwrap_or(0);
         OwnerLimits {
-            failures_per_hour: 0,
-            opened_per_minute: 0,
-            max_pending: 0,
-            ledger_capacity: 0,
+            failures_per_hour: size("failures_per_sender_per_hour"),
+            opened_per_minute: size("opened_per_door_per_minute"),
+            max_pending: u64::try_from(limit("max_pending_per_door")).unwrap_or(0),
+            ledger_capacity: size("ledger_capacity"),
         }
     }
-    /// The node keeps no door keys yet (the listing manager's): no door.
-    fn has_door(&self, _: &str) -> bool {
-        false
+    /// The listing manager's kept door keys (`listings.door`): none
+    /// before it started.
+    fn has_door(&self, door_id: &str) -> bool {
+        self.node
+            .get()
+            // A lock that can't say (poisoned) isn't "no door": the open
+            // that follows answers it as transient, and the knock waits.
+            .is_some_and(|n| {
+                n.listings()
+                    .is_some_and(|l| l.keeps(door_id).unwrap_or(true))
+            })
     }
-    fn open_knock(&self, _: &str, _: &[u8], _: i64) -> Option<Result<(), CoreError>> {
-        None
+    fn open_knock(
+        &self,
+        door_id: &str,
+        sealed: &[u8],
+        now: i64,
+    ) -> Option<Result<OpenedKnock, CoreError>> {
+        self.node
+            .get()?
+            .listings()?
+            .open_knock(door_id, sealed, now)
     }
-    fn verify_knock(&self, (): ()) -> Result<VerifiedKnock, CoreError> {
-        Err(CoreError::Malformed("no door on the node"))
+    /// The core client's checks, under its lock; a node gone is the
+    /// store's failure, so the knock waits unacked.
+    fn verify_knock(&self, opened: OpenedKnock) -> Result<VerifiedKnock, CoreError> {
+        let databases = self
+            .node
+            .get()
+            .and_then(|n| n.databases())
+            .ok_or_else(|| CoreError::Storage("the node has stopped".into()))?;
+        databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .verify_knock(opened)
     }
     fn audit_knock(&self, tx: &mut dyn Tx, a: &KnockAudit<'_>) -> Result<(), StorageError> {
         // `audit_knock`: one metadata-only row, no group yet.
@@ -166,7 +346,10 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
                 decision: a.decision,
                 reason: a.reason,
             },
-            self.node.audit_keep(),
+            self.node
+                .get()
+                .ok_or_else(|| StorageError::Backend("stopped".into()))?
+                .audit_keep(),
         )
     }
     /// The node arms no failpoints.
@@ -174,39 +357,96 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         Ok(())
     }
     fn events(&self) -> &dyn Recording {
-        self.node
+        &self.node
     }
     fn rng(&self) -> &Rng {
-        self.node.event_rng()
+        &self.rng
     }
     fn notify_soon(&self, events: Vec<Event>) {
         if !events.is_empty() {
             self.after_commit(Pending::Notify(events));
         }
     }
-    fn ack(&self, _: &str) -> impl Future<Output = ()> + Send {
+    /// Posted to the link at once: handling never waits on it.
+    fn ack(&self, msg_id: &str) -> impl Future<Output = ()> + Send {
+        if let Some(node) = self.node.get() {
+            node.send_ack(msg_id);
+        }
         std::future::ready(())
     }
-    fn wake(&self) {}
-    fn tell_capped(&self, _: &[(String, &'static str)]) -> impl Future<Output = ()> + Send {
+    /// The node's knock timer, for a pass now.
+    fn wake(&self) {
+        if let Some(node) = self.node.get()
+            && let Some(knocks) = node.owner_knocks()
+        {
+            knocks.wake();
+        }
+    }
+    /// `rules.tell_capped`, after the knock's commit, in a transaction of
+    /// its own. One that fails is logged: the knock is decided either way.
+    fn tell_capped(&self, capped: &[(String, &'static str)]) -> impl Future<Output = ()> + Send {
+        if !capped.is_empty()
+            && let Some(node) = self.node.get()
+        {
+            let capped: Vec<(String, String)> = capped
+                .iter()
+                .map(|(rule, cap)| (rule.clone(), (*cap).to_owned()))
+                .collect();
+            let told = node.transact(None, |t| {
+                crate::rules::revoke::tell_capped(&super::api::hosts::ApiHost::new(t), &capped)
+                    .map_err(super::inbound::storage)
+            });
+            if told.is_err() {
+                tracing::warn!("rule_cap_tell_failed");
+            }
+        }
         std::future::ready(())
     }
-    fn approve_soon(&self, _: &str) {}
-    /// Until the node holds the start-up isolation check's answer, the
-    /// standing rules count for nothing.
+    /// `_approve_soon`: the node's knock service carries out the rule's
+    /// approval now; one that fails is left to the knock timer.
+    fn approve_soon(&self, request_id: &str) {
+        if let Some(node) = self.node.get()
+            && let Some(knocks) = node.owner_knocks()
+        {
+            knocks.approve_soon(request_id);
+        }
+    }
+    /// Whether the standing rules count: the start-up isolation check's
+    /// answer ([`Node::set_isolation`](super::Node::set_isolation)), none
+    /// until it gave one.
     fn rules_active(&self) -> bool {
-        false
+        self.node.get().is_some_and(|n| n.isolation().rules_active)
     }
-    fn owner_domain_rules(&self, _: &dyn Tx) -> Result<Vec<Rule>, StorageError> {
-        Err(not_ported("knock worker"))
+    fn owner_domain_rules(&self, tx: &dyn Tx) -> Result<Vec<Rule>, StorageError> {
+        // `store.trust_rules()`, as the owner-domain checks read them.
+        Ok(trust::rules(tx)?
+            .into_iter()
+            .map(|r| {
+                let fields = Value::from(&r.fields);
+                let domains = fields["domains"].as_array().map_or_else(Vec::new, |d| {
+                    d.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                });
+                Rule {
+                    name: r.name,
+                    kind: r.kind,
+                    enabled: r.enabled,
+                    domains,
+                }
+            })
+            .collect())
     }
     fn decide(
         &self,
-        _: &mut dyn Tx,
-        _: &Request,
-        _: i64,
+        tx: &mut dyn Tx,
+        request: &Request,
+        now: i64,
     ) -> Result<evaluation::Decision, StorageError> {
-        Err(not_ported("knock worker"))
+        let restricted = self.serves_restricted();
+        self.with_fresh(|fresh| {
+            evaluation::decide(tx, request, self.rules_active(), now, restricted, fresh)
+        })
     }
     fn still_approves(
         &self,
@@ -215,57 +455,58 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         rule: &str,
         digest: &str,
     ) -> Result<bool, StorageError> {
-        evaluation::still_approves(tx, request, rule, digest, self.rules_active(), false)
+        evaluation::still_approves(
+            tx,
+            request,
+            rule,
+            digest,
+            self.rules_active(),
+            self.serves_restricted(),
+        )
     }
-    fn add_rule_use(&self, _: &mut dyn Tx, _: &str, _: i64) -> Result<(), StorageError> {
-        Err(not_ported("knock worker"))
+    fn add_rule_use(&self, tx: &mut dyn Tx, rule: &str, now: i64) -> Result<(), StorageError> {
+        trust::add_use(tx, rule, now)
     }
     fn add_open_identity(
         &self,
-        _: &mut dyn Tx,
-        _: &str,
-        _: &str,
-        _: i64,
+        tx: &mut dyn Tx,
+        rule: &str,
+        identity: &str,
+        now: i64,
     ) -> Result<(), StorageError> {
-        Err(not_ported("knock worker"))
+        self.with_fresh(|fresh| trust::add_open_identity(tx, rule, identity, now, fresh))
     }
     fn introductions(
         &self,
-        _: &dyn Tx,
-        _: &str,
-        _: i64,
-        _: i64,
+        tx: &dyn Tx,
+        identity: &str,
+        now: i64,
+        since: i64,
     ) -> Result<Vec<Introduced>, StorageError> {
-        Err(not_ported("knock worker"))
+        introductions::candidates(&KnockIntros(self), tx, identity, now, since)
     }
     fn pick_introduction(
         &self,
-        _: &dyn Tx,
-        _: &str,
-        _: &[Introduced],
+        tx: &dyn Tx,
+        rule: &str,
+        introductions: &[Introduced],
     ) -> Result<Option<Introduced>, StorageError> {
-        Err(not_ported("knock worker"))
+        introductions::pick(tx, rule, introductions)
     }
     fn use_introduction(
         &self,
-        _: &mut dyn Tx,
-        _: &Introduced,
-        _: &str,
+        tx: &mut dyn Tx,
+        intro: &Introduced,
+        request_id: &str,
     ) -> Result<String, StorageError> {
-        Err(not_ported("knock worker"))
+        Ok(introductions::use_introduction(&KnockIntros(self), tx, intro, request_id)?.intro_id)
     }
-    /// With the rules counting for nothing, no rule approves whatever the
-    /// introduction (`still_approves` answers no): it isn't read. Once they
-    /// count, it is the introductions' port.
     fn introductions_used_by(
         &self,
-        _: &dyn Tx,
-        _: Option<&str>,
+        tx: &dyn Tx,
+        intro_id: Option<&str>,
     ) -> Result<Vec<Introduced>, StorageError> {
-        if self.rules_active() {
-            return Err(not_ported("introductions"));
-        }
-        Ok(Vec::new())
+        introductions::used_by(&KnockIntros(self), tx, intro_id)
     }
     fn auto_connection_end(
         &self,
@@ -287,7 +528,7 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         ))
     }
     fn delete_group(&self, group_id: &[u8]) {
-        let Some(databases) = self.node.databases() else {
+        let Some(databases) = self.node.get().and_then(|n| n.databases()) else {
             return;
         };
         let client = databases
@@ -319,8 +560,7 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     fn new_msg_id(&self) -> String {
         // `new_msg_id`: 16 random bytes; an empty id (a random source that
         // failed) is refused by the relay as malformed, never sent twice.
-        self.node
-            .event_rng()
+        self.rng
             .array::<16>()
             .map_or_else(|_| String::new(), |id| b64(&id))
     }
@@ -334,7 +574,8 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     fn add_knock(&self, group_id: &[u8], secret: &[u8]) -> Result<Built, CoreError> {
         let databases = self
             .node
-            .databases()
+            .get()
+            .and_then(|n| n.databases())
             .ok_or(CoreError::Malformed("the node has stopped"))?;
         let client = databases
             .client()
@@ -346,18 +587,15 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             .ok_or(CoreError::Malformed("the knock's group"))?;
         Ok(Built::from(group.add_knocker(&client, &verified)?))
     }
-    fn instance_id_hex(&self) -> String {
-        format!("{:016x}", self.node.instance().instance_id())
-    }
     fn mailbox(&self) -> String {
-        self.node.mailbox()
+        self.mailbox.clone()
     }
     fn request<'a>(
         &'a self,
         frame: Json,
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
-        let link = Arc::clone(self.node.link());
+        let link = Arc::clone(&self.link);
         Box::pin(async move {
             relay_answer(
                 link.request(&Value::from(&frame), msg_id, || {}).await,
@@ -369,6 +607,425 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     /// the row waits for it.
     fn reveal_to_agent(&self, _: &mut dyn Tx, _: &str) -> Result<Vec<Event>, StorageError> {
         Err(not_ported("reveal to the agent"))
+    }
+    /// The owner files that are due, fetched over the node's pinned
+    /// transport and stored. A node without one ([`Node::start_knocker`]
+    /// didn't run) can't reach any: each due fetch fails as `unreachable`,
+    /// Python's failed check, so nothing is vouched by a check that didn't
+    /// run.
+    async fn fetch_due(&self, now: i64) -> Result<Vec<String>, Failure> {
+        let (rules, waiting, connected) = self
+            .store
+            .transaction(|tx| {
+                let rules = KnockOwnerHost::owner_domain_rules(self, tx)?;
+                let checking: Vec<Option<String>> =
+                    crate::store::knocks::in_states(tx, &["checking"])?
+                        .into_iter()
+                        .map(|r| r.owner_domain)
+                        .collect();
+                let autos: Vec<crate::owner_domains::OpenAuto> = trust::open_autos(tx)?
+                    .into_iter()
+                    .map(|c| crate::owner_domains::OpenAuto {
+                        rule: c.rule,
+                        owner_domain: c.owner_domain,
+                    })
+                    .collect();
+                let connected = crate::owner_domains::connected_domains(&rules, &autos);
+                Ok((
+                    rules,
+                    crate::owner_domains::waiting_domains(&checking),
+                    connected,
+                ))
+            })
+            .map_err(crate::emit::stored)?;
+        crate::owner_domains::fetch_due(
+            &OwnerFileHost(self),
+            self.rules_active(),
+            &rules,
+            &waiting,
+            &connected,
+            now,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::owner_domains::FetchError::Storage(e) => crate::emit::stored(e),
+            crate::owner_domains::FetchError::Event(f) => f,
+        })
+    }
+    /// The rules' connections due to end, through the node's routes' host.
+    /// The node starts only with none active while their port is missing
+    /// ([`Node::open`](super::Node::open)), so none is left active here.
+    fn end_due(&self) -> Result<(), StorageError> {
+        self.with_rules(|h| crate::rules::connections::end_due(h))
+    }
+    fn next_end(&self) -> Result<Option<i64>, StorageError> {
+        self.with_rules(|h| crate::rules::connections::next_end(h))
+    }
+    fn recheck_owner_domains(
+        &self,
+        fetched: &[String],
+    ) -> impl Future<Output = Result<(), Failure>> + Send {
+        let fetched: std::collections::BTreeSet<String> = fetched.iter().cloned().collect();
+        std::future::ready(
+            self.with_rules(|h| crate::rules::revoke::recheck_owner_domains(h, &fetched))
+                .map_err(crate::emit::stored),
+        )
+    }
+    /// The node's; none once it is gone (stopping).
+    fn audit_retention_days(&self) -> Option<i64> {
+        self.node.get().map(|n| n.audit_retention_days())
+    }
+    fn lapse_sent(&self) -> Result<(), Failure> {
+        self.node
+            .get()
+            .ok_or_else(|| super::inbound::storage("stopped"))?
+            .lapse_sent()
+    }
+}
+
+/// The introductions' host for a knock's decision (`Engine.introductions`
+/// as the knock service uses it): what it reads of groups, and the
+/// `introduction_used` event, written in the decision's transaction and
+/// told once it commits.
+struct KnockIntros<'h, 'n, T: Transport + 'static, M: Timer + 'static>(&'h NodeKnockHost<'n, T, M>);
+
+impl<T: Transport + 'static, M: Timer + 'static> DecidingHost for KnockIntros<'_, '_, T, M> {
+    fn now(&self) -> i64 {
+        KnockOwnerHost::now(self.0)
+    }
+    fn me(&self) -> String {
+        self.0.me.clone()
+    }
+    fn rules_active(&self) -> bool {
+        KnockOwnerHost::rules_active(self.0)
+    }
+    fn members(&self, tx: &dyn Tx, group_id: &str) -> Result<Vec<Member>, StorageError> {
+        Ok(members::of(tx, group_id)?
+            .into_iter()
+            .map(|m| Member {
+                identity: m.identity,
+                verified: m.verified,
+                instances: m
+                    .instances
+                    .iter()
+                    .map(super::introductions::instance_id)
+                    .collect(),
+            })
+            .collect())
+    }
+    fn group_status(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<String>, StorageError> {
+        Ok(groups::get(tx, group_id)?.map(|g| g.status))
+    }
+    fn told(
+        &self,
+        tx: &mut dyn Tx,
+        kind: &str,
+        cause: &str,
+        data: &Json,
+    ) -> Result<Option<Json>, StorageError> {
+        let mut batch = Vec::new();
+        let recording = emit::InTx {
+            tx: std::cell::RefCell::new(tx),
+            engine: &self.0.node,
+            now: KnockOwnerHost::now(self.0),
+        };
+        emit::emit(
+            &recording,
+            None,
+            kind,
+            Some(cause),
+            data,
+            &mut emit::Causes::default(),
+            &self.0.rng,
+            Some(&mut batch),
+        )
+        .map_err(|f| StorageError::Backend(f.reason))?;
+        self.0.notify_soon(batch);
+        Ok(None)
+    }
+    /// Told by [`Self::told`] once the transaction commits.
+    fn notify_soon(&self, _: Vec<Json>) {}
+}
+
+/// The owner files' host over the node: its pinned fetch, or, without
+/// one, a fetch that fails as `unreachable`.
+struct OwnerFileHost<'h, 'n, T: Transport + 'static, M: Timer + 'static>(
+    &'h NodeKnockHost<'n, T, M>,
+);
+
+impl<T: Transport + 'static, M: Timer + 'static> crate::owner_domains::DomainHost
+    for OwnerFileHost<'_, '_, T, M>
+{
+    type Storage = NodeStorage;
+
+    fn store(&self) -> &Store<NodeStorage> {
+        &self.0.store
+    }
+    fn now(&self) -> i64 {
+        KnockOwnerHost::now(self.0)
+    }
+    fn fetch(&self, domain: &str) -> impl Future<Output = crate::ownerfile::OwnerFetch> + Send {
+        let files = self
+            .0
+            .node
+            .get()
+            .and_then(|n| n.knocking.owner_files.get().cloned());
+        let domain = domain.to_owned();
+        async move {
+            match files {
+                Some(files) => files.fetch(&domain).await,
+                None => crate::ownerfile::OwnerFetch {
+                    data: None,
+                    failure: Some("unreachable"),
+                },
+            }
+        }
+    }
+    fn events(&self) -> &dyn Recording {
+        &self.0.node
+    }
+    fn rng(&self) -> &Rng {
+        &self.0.rng
+    }
+}
+
+/// The door owner's knock service on the node (`Engine.knocks`): one for
+/// the node's life, so its rate windows and replay ledger hold across
+/// knocks. Its host holds the node weakly.
+pub(super) struct NodeKnocks<T: Transport + 'static, M: Timer + 'static> {
+    owner: OwnerKnocks<NodeKnockHost<'static, T, M>>,
+    /// The knock timer's sleep.
+    timer: Arc<M>,
+    /// Its backoff's jitter.
+    backoff_rng: Rng,
+    /// A wake-up asked for since the last pass started (`_wake`, an
+    /// `asyncio.Event`: set until the next pass clears it).
+    woken: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> NodeKnocks<T, M> {
+    /// Until `due` or a wake-up (`_wait`). Waiters hear that a pass ended.
+    async fn wait(&self, due: Option<f64>) {
+        let woken = self.wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        self.owner.host().events().pulse();
+        if self.woken.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        match due {
+            None => woken.await,
+            Some(at) => {
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(at.max(0.0));
+                tokio::select! {
+                    () = woken => {}
+                    () = self.timer.sleep_until(at) => {}
+                }
+            }
+        }
+    }
+}
+
+/// The node's knock service, as the node keeps it.
+pub(super) trait KnockPort: Send + Sync {
+    /// A `knock` envelope on one of this node's doors (`on_knock`); what
+    /// its transactions left for after their commit runs once they did.
+    ///
+    /// # Errors
+    ///
+    /// A transient failure: the frame stays unacked.
+    fn on_knock<'a>(&'a self, env: &'a Value)
+    -> crate::inbound::BoxFuture<'a, Result<(), Failure>>;
+
+    /// Knocks dropped since the node started.
+    fn dropped(&self) -> u64;
+
+    /// The knock timer (`run`): a pass, then a wait until the next is due
+    /// or a wake-up; a pass that fails is logged by its reason and tried
+    /// again after a backoff, and one with work due at once can't spin.
+    fn run(&self) -> crate::inbound::BoxFuture<'_, ()>;
+
+    /// Wake the knock timer for a pass now (`wake`).
+    fn wake(&self);
+
+    /// Carry out a standing rule's decision on a knock now
+    /// (`_approve_soon`); one that fails is logged and left to the knock
+    /// timer.
+    fn approve_soon(&self, request_id: &str);
+
+    /// The knocks waiting for the human's decision (`approvals`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn approvals(&self, human: &crate::tokens::Human<'_>) -> Result<Vec<Json>, Failure>;
+
+    /// Reject a waiting knock (`reject`); what its transaction left for
+    /// after its commit runs once it did.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for no such waiting knock, or the store's.
+    fn reject(
+        &self,
+        human: &crate::tokens::Human<'_>,
+        request_id: &str,
+    ) -> Result<Value, crate::knocks::owner::OwnerError>;
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> {
+    fn on_knock<'a>(
+        &'a self,
+        env: &'a Value,
+    ) -> crate::inbound::BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            let done = self.owner.on_knock(env).await;
+            self.owner.host().flush();
+            done
+        })
+    }
+
+    fn dropped(&self) -> u64 {
+        self.owner.dropped()
+    }
+
+    fn approvals(&self, human: &crate::tokens::Human<'_>) -> Result<Vec<Json>, Failure> {
+        let out = self.owner.approvals(human);
+        self.owner.host().flush();
+        out
+    }
+
+    fn reject(
+        &self,
+        human: &crate::tokens::Human<'_>,
+        request_id: &str,
+    ) -> Result<Value, crate::knocks::owner::OwnerError> {
+        let out = self.owner.reject(human, request_id);
+        self.owner.host().flush();
+        out
+    }
+
+    fn run(&self) -> crate::inbound::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut backoff = crate::backoff::Backoff::new(
+                1.0,
+                300.0,
+                crate::backoff::Backoff::DEFAULT_FACTOR,
+                super::child(&self.backoff_rng),
+            )
+            .expect("constant settings");
+            let mut busy = 0;
+            loop {
+                self.woken.store(false, std::sync::atomic::Ordering::SeqCst);
+                let step = self.owner.step().await;
+                self.owner.host().flush();
+                if let Err(failure) = &step {
+                    tracing::warn!(error = %failure.reason, "knock_timer_failed");
+                }
+                let due = crate::listing::manager::after_pass(
+                    KnockOwnerHost::now(self.owner.host()),
+                    step.as_ref().ok().copied().flatten(),
+                    step.is_err(),
+                    &mut backoff,
+                    &mut busy,
+                );
+                self.wait(due).await;
+            }
+        })
+    }
+
+    fn wake(&self) {
+        self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    fn approve_soon(&self, request_id: &str) {
+        let done = self.owner.approve_auto(request_id);
+        self.owner.host().flush();
+        if let Err(failure) = done {
+            tracing::warn!(error = %failure.reason, "knock_auto_approve_retry");
+            self.owner.host().wake();
+        }
+    }
+}
+
+/// The node's knock services: the `[knock]` limits, and the door owner's
+/// knock service, the knocker's side and the owner files' fetch, each once
+/// started.
+pub(super) struct KnockState {
+    /// Each of the `[knock]` limits, by key (`Config::knock_limits`).
+    pub(super) limits: Vec<(&'static str, i64)>,
+    /// The door owner's knock service ([`Node::start_knocks`]).
+    pub(super) knocks: std::sync::OnceLock<Arc<dyn KnockPort>>,
+    /// The knocker's side ([`Node::start_knocker`]).
+    pub(super) knocker: std::sync::OnceLock<Arc<dyn super::knocker::KnockerPort>>,
+    /// The owner files' fetch, once the knocker started over the pinned
+    /// transport ([`Node::start_knocker`]).
+    pub(super) owner_files: std::sync::OnceLock<Arc<dyn super::knocker::OwnerFiles>>,
+}
+
+impl KnockState {
+    pub(super) fn of(config: &crate::config::Config) -> Self {
+        Self {
+            limits: config.knock_limits.clone(),
+            knocks: std::sync::OnceLock::new(),
+            knocker: std::sync::OnceLock::new(),
+            owner_files: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Start the door owner's knock service, its replay ledger loaded from
+    /// the database; once only. A ledger that can't be read leaves it
+    /// unstarted: every knock then waits unacked, and the relay delivers it
+    /// again.
+    pub(super) fn start_knocks(self: &Arc<Self>) {
+        if self.knocking.knocks.get().is_some() {
+            return;
+        }
+        let Some(host) = NodeKnockHost::shared(self) else {
+            return;
+        };
+        if let Ok(owner) = OwnerKnocks::new(host) {
+            let knocks = NodeKnocks {
+                owner,
+                timer: Arc::clone(&self.timer),
+                backoff_rng: super::child(&self.backoff_rng),
+                woken: std::sync::atomic::AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
+            };
+            let _ = self
+                .knocking
+                .knocks
+                .set(Arc::new(knocks) as Arc<dyn KnockPort>);
+        } else {
+            tracing::warn!("knock_ledger_unreadable");
+        }
+    }
+
+    /// The `[knock]` limit `key` (`config.knock_<key>`); one the config
+    /// doesn't have is 0, so nothing is admitted.
+    fn knock_limit(&self, key: &str) -> i64 {
+        let value = self
+            .knocking
+            .limits
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v);
+        debug_assert!(value.is_some(), "the config has every knock limit: {key}");
+        value.unwrap_or_default()
+    }
+
+    /// How many days the audit log keeps a row (`audit_retention_days`).
+    fn audit_retention_days(&self) -> i64 {
+        self.kept.audit_retention_days
+    }
+
+    /// The door owner's knock service, once started.
+    pub(super) fn owner_knocks(&self) -> Option<&Arc<dyn KnockPort>> {
+        self.knocking.knocks.get()
     }
 }
 
@@ -555,13 +1212,17 @@ mod tests {
 
     use super::*;
     use crate::node::test_support::{Native, node};
-    use crate::platform::SqlValue;
+    use crate::platform::{NativeTransport, SqlValue, Storage};
 
     fn text(s: &str) -> SqlValue {
         SqlValue::Text(s.to_owned())
     }
 
-    fn execute(node: &Native, sql: &str, params: &[SqlValue]) {
+    fn execute<M: Timer + 'static>(
+        node: &Node<NativeTransport, M>,
+        sql: &str,
+        params: &[SqlValue],
+    ) {
         node.databases()
             .unwrap()
             .store()
@@ -569,7 +1230,11 @@ mod tests {
             .unwrap();
     }
 
-    fn query(node: &Native, sql: &str, params: &[SqlValue]) -> Vec<Vec<SqlValue>> {
+    fn query<M: Timer + 'static>(
+        node: &Node<NativeTransport, M>,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Vec<Vec<SqlValue>> {
         node.databases()
             .unwrap()
             .store()
@@ -579,7 +1244,12 @@ mod tests {
 
     /// A knock on alice's listing in `status`, for `group_id`; `rule` the
     /// rule that decided it.
-    fn seed(node: &Native, status: &str, group_id: &str, rule: Option<&str>) {
+    fn seed<M: Timer + 'static>(
+        node: &Node<NativeTransport, M>,
+        status: &str,
+        group_id: &str,
+        rule: Option<&str>,
+    ) {
         let now = node.now_secs();
         let rule = rule.map_or(SqlValue::Null, text);
         execute(
@@ -601,7 +1271,7 @@ mod tests {
         );
     }
 
-    fn status(node: &Native) -> SqlValue {
+    fn status<M: Timer + 'static>(node: &Node<NativeTransport, M>) -> SqlValue {
         query(node, "SELECT status FROM knock_requests", &[])[0][0].clone()
     }
 
@@ -619,6 +1289,599 @@ mod tests {
 
     fn intent() -> Json {
         crate::pyjson::loads(br#"{"type": "knock_add", "request_id": "kn-1"}"#, 64).unwrap()
+    }
+
+    /// A `knock` envelope from `sender` on door `door_id`, its ciphertext
+    /// random bytes.
+    fn knock_env(node: &Native, sender: &str, door_id: &str) -> Value {
+        let ct = node.event_rng().array::<64>().unwrap();
+        serde_json::json!({
+            "t": "knock",
+            "sender": sender,
+            "door_id": door_id,
+            "msg_id": "m-knock-1",
+            "ct": b64(&ct),
+        })
+    }
+
+    /// The node's knock service takes a knock: one for a door it keeps no
+    /// key of is dropped as SPEC 6.6.3 says, audited and recorded in the
+    /// inbox with nothing else, and counted.
+    #[tokio::test]
+    async fn a_knock_on_an_unknown_door_is_dropped() {
+        let (_dir, node, _) = node();
+        let node = Arc::new(node);
+        node.start_knocks();
+        let door = b64(&node.event_rng().array::<16>().unwrap());
+        let env = knock_env(&node, "mb-knocker", &door);
+        let acks = node.acks_sent();
+        crate::receive::Handling::knock(&*node, &env).await.unwrap();
+        assert_eq!(node.acks_sent(), acks + 1, "acked");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT decision, reason FROM audit WHERE kind = 'knock'",
+                &[]
+            ),
+            [[text("drop"), text("knock_check:unknown_door")]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT state FROM inbox WHERE msg_id = 'm-knock-1'",
+                &[]
+            ),
+            [[text("dropped")]]
+        );
+        assert_eq!(node.owner_knocks().map(|k| k.dropped()), Some(1));
+    }
+
+    /// The host's standing rules read the start-up isolation check's
+    /// answer: none counts until it gave one. Then an open rule approves a
+    /// knock on its listing, its use and the knocker's identity are kept
+    /// (under a key made once).
+    #[test]
+    fn the_rules_count_once_the_isolation_check_says_so() {
+        let (_dir, node, _) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        execute(
+            &node,
+            "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, \
+             purpose, fields) VALUES ('open-alice', 'open', 1, 0, 0, '{\"new_per_hour\": 4, \"new_per_day\": 24, \"open_at_once\": 16}', 'restricted', NULL, \
+             '{\"directory\": \"directory.example.org\", \"name\": \"alice\"}')",
+            &[],
+        );
+        let request = Request {
+            via: "knock".into(),
+            identity: knocker.clone(),
+            directory: Some("directory.example.org".into()),
+            name: Some("alice".into()),
+            ..Request::default()
+        };
+        let now = host.now();
+        let decide = |host: &NodeKnockHost<'_, _, _>| {
+            host.store()
+                .transaction(|tx| host.decide(tx, &request, now))
+                .unwrap()
+        };
+        assert!(!host.rules_active());
+        assert_eq!(decide(&host).approval, None);
+        node.set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: true,
+        })
+        .unwrap();
+        let approval = decide(&host).approval.unwrap();
+        assert_eq!(
+            (approval.rule.as_str(), approval.anchor.as_str()),
+            ("open-alice", "open")
+        );
+        let rules = host
+            .store()
+            .transaction(|tx| host.owner_domain_rules(tx))
+            .unwrap();
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind.as_str(), r.enabled, r.domains.len()))
+            .collect();
+        assert_eq!(rules, [("open-alice", "open", true, 0)]);
+        host.store()
+            .transaction(|tx| {
+                host.add_rule_use(tx, "open-alice", now)?;
+                host.add_open_identity(tx, "open-alice", &knocker, now)
+            })
+            .unwrap();
+        assert_eq!(
+            query(&node, "SELECT rule, at FROM rule_uses", &[]),
+            [[text("open-alice"), SqlValue::Integer(now)]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT LENGTH(value) FROM kv WHERE key = 'open/identity_mac_key'",
+                &[]
+            ),
+            [[SqlValue::Integer(64)]]
+        );
+    }
+
+    /// An unused introduction of the knocker is shown to the decision and
+    /// used in its transaction, its event the human's; an open rule picks
+    /// none.
+    #[test]
+    fn a_knockers_introduction_is_used_by_the_decision() {
+        let (_dir, node, group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        let now = host.now();
+        let blob = |n| node.event_rng().array::<32>().unwrap()[..n].to_vec();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::introductions::add(
+                    tx,
+                    &crate::store::introductions::IntroductionRow {
+                        intro_id: "intro-1".into(),
+                        group_id: group.clone(),
+                        introducer: node.me(),
+                        instance_id: "00000000000000aa".into(),
+                        introduced: knocker.clone(),
+                        issued_at: now,
+                        expires_at: now + 3_600,
+                        origin: "human".into(),
+                        object: blob(32),
+                        sig_key: blob(32),
+                        received_at: now,
+                        status: "unused".into(),
+                        request_id: None,
+                    },
+                )
+            })
+            .unwrap();
+        let shown = host
+            .store()
+            .transaction(|tx| host.introductions(tx, &knocker, now, now))
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        let picked = host
+            .store()
+            .transaction(|tx| host.pick_introduction(tx, "open-alice", &shown))
+            .unwrap();
+        assert_eq!(picked, None, "an open rule picks no introduction");
+        let used = after_commit::transaction(|| {
+            host.store()
+                .transaction(|tx| host.use_introduction(tx, &shown[0], "kn-1"))
+        })
+        .unwrap();
+        assert_eq!(used, "intro-1");
+        // Recorded with the decision, the human's alone: marked told as it
+        // is written.
+        assert_eq!(
+            query(
+                &node,
+                "SELECT notified FROM events WHERE type = 'introduction_used'",
+                &[],
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+        let held = host
+            .store()
+            .transaction(|tx| host.introductions_used_by(tx, Some("intro-1")))
+            .unwrap();
+        assert_eq!(held.len(), 1);
+    }
+
+    /// A rule's decision is carried out through the node's knock service
+    /// (`_approve_soon`): with the rules no longer counting, the rule no
+    /// longer stands, and the knock goes to the human. One that fails is
+    /// left for the knock timer.
+    #[tokio::test]
+    async fn a_rules_knock_that_no_rule_stands_for_goes_to_the_human() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        node.start_knocks();
+        seed(&node, "auto", &group, Some("od"));
+        // An approval that fails (a row it can't read) is left to the timer.
+        NodeKnockHost::new(&node).unwrap().approve_soon("kn-1");
+        assert_eq!(status(&node), text("auto"));
+        let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        execute(
+            &node,
+            "UPDATE knock_requests SET identity = ?",
+            &[text(&knocker)],
+        );
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.approve_soon("kn-1");
+        assert_eq!(status(&node), text("pending"));
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'knock_received'",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+    }
+
+    /// The knock timer's housekeeping over the node: the audit's retention
+    /// is the node's, no rule's connection is due to end, and with no knock
+    /// of the node's own waiting there is nothing for the knocker to lapse.
+    #[tokio::test]
+    async fn the_knock_timers_housekeeping_reads_the_node() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert_eq!(
+            KnockOwnerHost::audit_retention_days(&host),
+            Some(node.audit_retention_days())
+        );
+        assert_eq!(KnockOwnerHost::next_end(&host), Ok(None));
+        assert_eq!(KnockOwnerHost::end_due(&host), Ok(()));
+        assert!(KnockOwnerHost::lapse_sent(&host).is_ok());
+    }
+
+    /// The introductions' host for a knock's decision reads the node: its
+    /// time, its identity and whether the rules count.
+    #[test]
+    fn a_knocks_introductions_host_reads_the_node() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let intros = KnockIntros(&host);
+        assert_eq!(DecidingHost::now(&intros), KnockOwnerHost::now(&host));
+        assert_eq!(DecidingHost::me(&intros), node.me());
+        assert!(
+            !DecidingHost::rules_active(&intros),
+            "none before the isolation check"
+        );
+    }
+
+    /// The door owner's knock service starts once only; and a knock host
+    /// whose node is gone answers that it stopped, never a decision: no
+    /// retention, no rule's connection ended, nothing lapsed.
+    #[tokio::test]
+    async fn a_knock_host_over_a_gone_node_answers_stopped() {
+        let (_dir, node, _group) = node();
+        let node = Arc::new(node);
+        node.start_knocks();
+        let started = node.knocking.knocks.get().map(Arc::as_ptr);
+        node.start_knocks();
+        assert_eq!(
+            node.knocking.knocks.get().map(Arc::as_ptr),
+            started,
+            "once only"
+        );
+        let host = NodeKnockHost::shared(&node).unwrap();
+        let (_dir2, stopped, _) = self::node();
+        let stopped = Arc::new(stopped);
+        stopped.stop().await;
+        stopped.start_knocks();
+        assert!(
+            stopped.knocking.knocks.get().is_none(),
+            "a stopped node starts none"
+        );
+        let gone = Arc::downgrade(&node);
+        drop(node);
+        assert!(gone.upgrade().is_none(), "the host holds the node weakly");
+        assert_eq!(KnockOwnerHost::audit_retention_days(&host), None);
+        assert!(KnockOwnerHost::lapse_sent(&host).is_err());
+        assert!(KnockOwnerHost::end_due(&host).is_err());
+    }
+
+    /// A rule's live connection counts toward the owner domains whose files
+    /// are due: the knock host's fetch and the knock timer's next pass both
+    /// read it, and with no rule of an owner domain nothing is fetched.
+    #[tokio::test]
+    async fn a_live_rule_connection_is_read_for_the_owner_files_due() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, owner_domain) VALUES (?, 'ac:v0:peer', 'od', \
+             'owner_domain', 'knock', 'kn-9', 'h', 0, 'example.com')",
+            &[text(&group)],
+        );
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert_eq!(
+            host.fetch_due(host.now()).await.unwrap(),
+            Vec::<String>::new()
+        );
+        let owner = OwnerKnocks::new(NodeKnockHost::shared(&node).unwrap()).unwrap();
+        assert!(owner.next_due().is_ok());
+    }
+
+    /// A rule at a cap is told to the human after the knock's commit, once
+    /// per rule and cap per window; a node with no rule at a cap tells
+    /// nothing.
+    #[tokio::test]
+    async fn a_rule_at_a_cap_is_told_to_the_human() {
+        let (_dir, node, _) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.tell_capped(&[]).await;
+        host.tell_capped(&[("open-alice".into(), "new_per_hour")])
+            .await;
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'rule_cap_reached'",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM kv WHERE key = 'rules/cap_told/open-alice/new_per_hour'",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+    }
+
+    /// The knock timer sleeps until what waits for the human lapses, then
+    /// lapses it; a wake-up runs a pass at once.
+    #[tokio::test]
+    async fn the_knock_timer_lapses_what_is_due() {
+        use crate::platform::{FakeClock, ManualTimer};
+
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
+        let node = Arc::new(node);
+        seed(&node, "pending", &group, None);
+        let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        execute(
+            &node,
+            "UPDATE knock_requests SET identity = ?",
+            &[text(&knocker)],
+        );
+        node.start_knocks();
+        let worker = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.owner_knocks().unwrap().run().await }
+        });
+        // Asleep until the knock lapses, an hour on.
+        for _ in 0..10_000 {
+            if timer.waiting() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(timer.waiting(), 1, "the timer never slept");
+        assert_eq!(status(&node), text("pending"));
+        timer.advance(std::time::Duration::from_secs(3_600));
+        for _ in 0..10_000 {
+            if status(&node) == text("expired") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(status(&node), text("expired"));
+        // Woken: a pass at once, whatever the timer says.
+        execute(
+            &node,
+            "UPDATE knock_requests SET status = 'pending', decided_at = NULL",
+            &[],
+        );
+        node.owner_knocks().unwrap().wake();
+        for _ in 0..10_000 {
+            if status(&node) == text("expired") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(status(&node), text("expired"), "woken");
+        worker.abort();
+    }
+
+    /// The node starts its knock timer with its other workers: a knock
+    /// already past its lapse when it starts lapses.
+    #[tokio::test]
+    async fn the_node_starts_its_knock_timer() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        seed(&node, "pending", &group, None);
+        let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        execute(
+            &node,
+            "UPDATE knock_requests SET identity = ?, lapses_at = ?",
+            &[text(&knocker), SqlValue::Integer(node.now_secs() - 1)],
+        );
+        node.start(&crate::platform::TokioSpawn::new(
+            tokio::runtime::Handle::current(),
+        ));
+        for _ in 0..10_000 {
+            if status(&node) == text("expired") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(status(&node), text("expired"));
+        node.stop().await;
+    }
+
+    /// A rule connection this runtime can't end yet is refused at the
+    /// door: a store with an active one doesn't open, one without opens.
+    #[tokio::test]
+    async fn a_store_with_an_active_rule_connection_isnt_opened() {
+        use crate::platform::FakeClock;
+
+        let (dir, node, group) = node();
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at) VALUES (?, 'ac:v0:someone', 'od', 'owner_domain', \
+             'knock', 'kn-1', 'h-od', 0)",
+            &[text(&group)],
+        );
+        drop(node);
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let refused = crate::node::test_support::open_at(
+            dir.path(),
+            Arc::clone(&clock),
+            Arc::new(crate::platform::TokioTimer),
+        );
+        assert!(matches!(
+            refused,
+            Err(crate::node::NodeError::RuleConnections)
+        ));
+        // Ended: nothing left to end, so it opens.
+        {
+            use crate::platform::KeyStore as _;
+            use sha2::Digest as _;
+
+            let keys = crate::platform::MemoryKeyStore::new();
+            keys.put(
+                crate::data_dir::DB_KEY,
+                &sha2::Sha256::digest(b"agentconnect/test/data-dir-db-key"),
+            )
+            .unwrap();
+            let data = crate::data_dir::DataDir::open(dir.path(), &keys).unwrap();
+            data.daemon
+                .transaction(|tx| tx.execute("UPDATE auto_connections SET ended_at = 1", &[]))
+                .unwrap();
+        }
+        assert!(
+            crate::node::test_support::open_at(
+                dir.path(),
+                clock,
+                Arc::new(crate::platform::TokioTimer)
+            )
+            .is_ok()
+        );
+    }
+
+    /// An owner file that is due fails as `unreachable` while its fetch
+    /// isn't on the node: the failure is stored, never a fetch that didn't
+    /// happen answered as nothing due.
+    #[tokio::test]
+    async fn an_owner_file_due_fails_unreachable() {
+        let (_dir, node, group) = node();
+        seed(&node, "checking", &group, None);
+        execute(
+            &node,
+            "UPDATE knock_requests SET owner_domain = 'example.com'",
+            &[],
+        );
+        execute(
+            &node,
+            "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, \
+             purpose, fields) VALUES ('od', 'owner_domain', 1, 0, 0, '{}', 'standard', NULL, \
+             '{\"domains\": [\"example.com\"]}')",
+            &[],
+        );
+        node.set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let fetched = host.fetch_due(host.now()).await.unwrap();
+        assert_eq!(fetched, ["example.com"]);
+        assert_eq!(
+            query(
+                &node,
+                "SELECT domain, failure FROM owner_domain_fetches",
+                &[]
+            ),
+            [[text("example.com"), text("unreachable")]]
+        );
+    }
+
+    /// The rules' connections are ended and rechecked by the ported
+    /// functions through the node's routes' host, never a hook that does
+    /// nothing: with none open, none ends and none is next.
+    #[tokio::test]
+    async fn the_rule_connections_run_through_the_ported_functions() {
+        let (_dir, node, _) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.end_due().unwrap();
+        assert_eq!(host.next_end().unwrap(), None);
+        host.recheck_owner_domains(&["example.com".into()])
+            .await
+            .unwrap();
+        // A store the functions can't read fails them, named.
+        execute(&node, "DROP TABLE auto_connections", &[]);
+        assert!(host.end_due().is_err());
+        assert!(host.next_end().is_err());
+    }
+
+    /// A pass on a node that is going away purges nothing: its audit
+    /// retention can't be read, and is never read as none, so an ended
+    /// connection the configured retention keeps stays listed.
+    #[tokio::test]
+    async fn a_pass_without_the_retention_purges_nothing() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, ended_at) VALUES (?, 'ac:v0:someone', 'od', \
+             'owner_domain', 'knock', 'kn-1', 'h-od', 0, 1)",
+            &[text(&group)],
+        );
+        // The databases outlive the node a moment, as a worker's do.
+        let databases = node.databases().unwrap();
+        let owner = OwnerKnocks::new(NodeKnockHost::shared(&node).unwrap()).unwrap();
+        drop(node);
+        assert_eq!(owner.host().audit_retention_days(), None);
+        owner.purge_knocks().unwrap();
+        let left = databases
+            .store()
+            .transaction(|tx| tx.query("SELECT COUNT(*) FROM auto_connections", &[]))
+            .unwrap();
+        assert_eq!(left, [[SqlValue::Integer(1)]]);
+    }
+
+    /// A rule's connection past its end whose knocker is a member ends
+    /// through the ported function: the removal of the instances it brought
+    /// in is queued and it is marked ending, to close once the removal
+    /// commits.
+    #[tokio::test]
+    async fn a_member_connection_past_its_end_is_removed() {
+        let (_dir, node, group) = node();
+        let member = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+        execute(
+            &node,
+            "INSERT INTO members (group_id, identity, display_name, role, verified, instances) \
+             VALUES (?, ?, 'Knocker', 'member', 0, \
+             '[{\"instance_id\": \"00000000000000bb\", \"mailbox_id\": \"mb-k\"}]')",
+            &[text(&group), text(&member)],
+        );
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, expires_at, mailbox_id) VALUES (?, ?, 'od', 'owner_domain', \
+             'knock', 'kn-1', 'h-od', 0, 1, 'mb-k')",
+            &[text(&group), text(&member)],
+        );
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.end_due().unwrap();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT ending IS NOT NULL, ended_at FROM auto_connections",
+                &[]
+            ),
+            [[SqlValue::Integer(1), SqlValue::Null]]
+        );
+        let queued = query(
+            &node,
+            "SELECT json_extract(payload, '$.intent.type'), \
+             json_extract(payload, '$.intent.identity'), json_extract(payload, '$.intent.instances') \
+             FROM outbox WHERE kind = 'commit' \
+             AND group_id = ? ORDER BY seq DESC LIMIT 1",
+            &[text(&group)],
+        );
+        assert_eq!(
+            queued,
+            [[
+                text("remove_instances"),
+                text(&member),
+                text("[\"00000000000000bb\"]")
+            ]]
+        );
     }
 
     /// A knock no longer waiting, or one whose stored knock the core can't
@@ -825,58 +2088,27 @@ mod tests {
     }
 
     fn not_ported_error(e: &StorageError) -> bool {
-        e.to_string().contains("not_ported")
+        matches!(e, StorageError::NotPorted(_))
     }
 
-    /// What isn't wired on the node fails closed over its host: no knock is
-    /// admitted (no door, no limits, nothing opened or verified), no rule
-    /// counts, and every part of the knock worker, the introductions and an
-    /// approval's group answers that it isn't ported, never a decision.
+    /// What isn't wired on the node fails closed over its host: an
+    /// approval's group can't be created or refreshed, and a rule's
+    /// approval isn't carried out, each answering that it isn't ported,
+    /// never a decision. The node arms no failpoints.
     #[tokio::test]
     async fn the_unwired_parts_of_the_knock_host_fail_closed() {
         let (_dir, node, _group) = node();
         let host = NodeKnockHost::new(&node).unwrap();
-        let limits = host.limits();
-        assert_eq!(
-            (
-                limits.failures_per_hour,
-                limits.opened_per_minute,
-                limits.max_pending,
-                limits.ledger_capacity
-            ),
-            (0, 0, 0, 0)
-        );
-        assert!(!host.has_door("door-a"));
-        assert!(host.open_knock("door-a", b"sealed", 0).is_none());
-        assert!(host.verify_knock(()).is_err());
-        assert!(!host.rules_active());
         assert!(host.failpoint("anything").is_ok());
         assert!(host.create_group("alice", "Plans").is_err());
         let databases = node.databases().unwrap();
-        let store = databases.store();
-        store
+        databases
+            .store()
             .transaction(|tx| {
-                assert!(not_ported_error(
-                    &host.owner_domain_rules(&*tx).unwrap_err()
-                ));
-                assert!(not_ported_error(
-                    &host.add_rule_use(tx, "r", 0).unwrap_err()
-                ));
-                assert!(not_ported_error(
-                    &host.add_open_identity(tx, "r", "ac:v0:x", 0).unwrap_err()
-                ));
-                assert!(not_ported_error(
-                    &host.introductions(&*tx, "ac:v0:x", 0, 0).unwrap_err()
-                ));
-                assert!(not_ported_error(
-                    &host.pick_introduction(&*tx, "ac:v0:x", &[]).unwrap_err()
-                ));
                 assert!(not_ported_error(&host.refresh(tx, "g").unwrap_err()));
                 assert!(not_ported_error(
                     &host.rule_approved(tx, "kn-1", "g").unwrap_err()
                 ));
-                // With no rule counting, no introduction is read.
-                assert_eq!(host.introductions_used_by(&*tx, None).unwrap(), Vec::new());
                 Ok(())
             })
             .unwrap();
@@ -1010,38 +2242,6 @@ mod tests {
         host.approve_soon("kn-1");
         host.ack("m-1").await;
         host.tell_capped(&[("r".into(), "hour")]).await;
-    }
-
-    /// With the rules counting for nothing no rule decides a knock or still
-    /// approves one, and no introduction is used.
-    #[test]
-    fn no_rule_decides_or_approves_on_the_node() {
-        let (_dir, node, _group) = node();
-        let host = NodeKnockHost::new(&node).unwrap();
-        let request = crate::trust::Request {
-            via: "knock".into(),
-            identity: "ac:v0:x".into(),
-            ..crate::trust::Request::default()
-        };
-        let introduced = crate::trust::Introduced {
-            intro_id: "i-1".into(),
-            introducer: "ac:v0:y".into(),
-            origin: "human".into(),
-            verified: true,
-            eligible: true,
-        };
-        let databases = node.databases().unwrap();
-        databases
-            .store()
-            .transaction(|tx| {
-                assert!(not_ported_error(&host.decide(tx, &request, 0).unwrap_err()));
-                assert!(!host.still_approves(&*tx, &request, "r", "h").unwrap());
-                assert!(not_ported_error(
-                    &host.use_introduction(tx, &introduced, "kn-1").unwrap_err()
-                ));
-                Ok(())
-            })
-            .unwrap();
     }
 
     /// A group deleted "soon" stays in the core until the host's work
@@ -1299,5 +2499,208 @@ mod tests {
             #[cfg(not(debug_assertions))]
             assert_eq!(bug.unwrap(), Err(Stop::Error(code.into())));
         }
+    }
+
+    /// The service's host holds its node weakly: once the node has gone,
+    /// what needs it answers that it stopped (a store failure, for another
+    /// try), an event can't be written, a knock can't be opened, and what
+    /// only tells the node does nothing. None of it panics.
+    #[tokio::test]
+    async fn the_services_host_answers_stopped_once_its_node_is_gone() {
+        let _ = logged("");
+        let (_dir, node, _group) = node();
+        let node = Arc::new(node);
+        let host = NodeKnockHost::shared(&node).unwrap();
+        node.stop().await;
+        drop(node);
+        assert!(host.node.get().is_none(), "the node is gone");
+        let events = host.events();
+        assert_eq!(events.now(), 0);
+        assert_eq!(
+            events.hidden_from_agent(None).unwrap_err().reason,
+            "StorageError"
+        );
+        assert!(events.visible_to_restricted("g").is_err());
+        assert!(
+            events
+                .add_event(None, "knock", &Json::Null, 0, "e-1", true, false)
+                .is_err()
+        );
+        assert!(events.event_notified("e-1").is_err());
+        assert!(events.agent_visible("e-1").is_err());
+        assert!(events.mark_notified("e-1").is_err());
+        events.wake_events();
+        events.pulse();
+        assert!(host.open_knock("d", &[], 0).is_none());
+        let audit = KnockAudit {
+            sender: "mailbox:m",
+            msg_id: "m-1",
+            size: 1,
+            decision: "drop",
+            reason: "unknown_door",
+        };
+        let audited = host.store().transaction(|tx| host.audit_knock(tx, &audit));
+        assert!(matches!(audited, Err(StorageError::Backend(ref why)) if why == "stopped"));
+        assert!(!host.rules_active());
+        host.ack("m-1").await;
+        host.wake();
+        host.approve_soon("r-1");
+        host.tell_capped(&[("rule".into(), "per_day")]).await;
+        // What committed is carried out all the same: a group's delete
+        // has no core to go to, and a notice that can't be told is logged.
+        host.pending.lock().unwrap().extend([
+            Pending::Delete(vec![1; 16]),
+            Pending::Notify(vec![Event {
+                kind: "knock_approved".into(),
+                group_id: None,
+                data: Json::Null,
+                event_id: "e-1".into(),
+            }]),
+        ]);
+        host.flush();
+        assert!(logged("knock_notice_failed"));
+    }
+
+    /// The WARN records named `event` the process logged so far.
+    fn warned(event: &str) -> Vec<crate::log::Record> {
+        let _ = logged("");
+        records_now()
+            .into_iter()
+            .filter(|r| r.event == event && r.level == tracing::Level::WARN)
+            .collect()
+    }
+
+    /// What the process logged at INFO and above, from the first call on:
+    /// one collector for the process, as each test runs in its own.
+    fn logged(event: &str) -> bool {
+        use std::sync::Mutex;
+        fn records() -> &'static Mutex<Vec<crate::log::Record>> {
+            RECORDS.get_or_init(|| {
+                let collector = crate::log::Collector::new(tracing::Level::INFO, |r| {
+                    records().lock().unwrap().push(r);
+                });
+                tracing::subscriber::set_global_default(collector).unwrap();
+                Mutex::new(Vec::new())
+            })
+        }
+        let _ = records();
+        records_now()
+            .iter()
+            .any(|r| r.event == event && r.level == tracing::Level::WARN)
+    }
+
+    static RECORDS: std::sync::OnceLock<std::sync::Mutex<Vec<crate::log::Record>>> =
+        std::sync::OnceLock::new();
+
+    /// The records collected so far.
+    fn records_now() -> Vec<crate::log::Record> {
+        RECORDS
+            .get()
+            .map_or_else(Vec::new, |r| r.lock().unwrap().clone())
+    }
+
+    /// A knock's Add the relay refused, on the node: the request ends
+    /// failed and the human is told (`knock_approval_failed`); a request
+    /// that is gone is nothing to do; a node that stopped answers for
+    /// another try.
+    #[tokio::test]
+    async fn a_refused_add_fails_the_knock_and_tells_the_human() {
+        let (_dir, node, group) = node();
+        seed(&node, "approving", &group, None);
+        assert_eq!(add_failed(&node, "kn-1", "relay_refused"), Ok(()));
+        assert_eq!(status(&node), text("failed"));
+        assert_eq!(
+            query(&node, "SELECT type FROM events", &[]),
+            vec![vec![text("knock_approval_failed")]]
+        );
+        assert_eq!(add_failed(&node, "kn-9", "relay_refused"), Ok(()));
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM events", &[])[0][0],
+            SqlValue::Integer(1)
+        );
+        node.stop().await;
+        assert_eq!(
+            add_failed(&node, "kn-1", "relay_refused"),
+            Err(Stop::Transient)
+        );
+    }
+
+    /// A pass of the knock timer that fails is logged with its reason and
+    /// tried again after a backoff, never at once: nothing runs before the
+    /// first wait is over, and the next pass runs once it is.
+    #[tokio::test]
+    async fn a_failed_knock_timer_pass_is_logged_and_backs_off() {
+        use crate::platform::ManualTimer;
+
+        let _ = logged("");
+        let clock = Arc::new(agentconnect_core::clock::FakeClock::new(
+            std::time::Duration::from_hours(482_136),
+        ));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, _group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
+        let node = Arc::new(node);
+        node.start_knocks();
+        execute(&node, "DROP TABLE knock_requests", &[]);
+        let knocks = Arc::clone(node.knocking.knocks.get().unwrap());
+        let pass = tokio::spawn(async move { knocks.run().await });
+        let failed = || warned("knock_timer_failed").len();
+        let hang = std::time::Duration::from_secs(30);
+        tokio::time::timeout(hang, async {
+            while failed() == 0 || timer.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("one failed pass, then a wait");
+        let first = &warned("knock_timer_failed")[0];
+        assert!(
+            first
+                .fields
+                .iter()
+                .any(|(k, v)| k == "error" && v.as_str().is_some_and(|e| !e.is_empty())),
+            "its reason: {:?}",
+            first.fields
+        );
+        timer.advance(std::time::Duration::from_millis(400));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(failed(), 1, "no pass before the backoff is over");
+        tokio::time::timeout(hang, async {
+            while failed() < 2 {
+                timer.advance(std::time::Duration::from_secs(1));
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the next pass after the backoff");
+        pass.abort();
+        node.stop().await;
+    }
+
+    /// A knock ledger that can't be read leaves the knock service
+    /// unstarted, logged: its knocks then wait for it, unacked.
+    #[tokio::test]
+    async fn an_unreadable_ledger_leaves_the_knock_service_unstarted() {
+        let (_dir, node, _group) = node();
+        let _ = logged("");
+        execute(&node, "DROP TABLE knock_ledger", &[]);
+        let node = Arc::new(node);
+        node.start_knocks();
+        assert!(node.knocking.knocks.get().is_none(), "unstarted");
+        assert!(logged("knock_ledger_unreadable"));
+        node.stop().await;
+    }
+
+    /// The rules' cap notice told after a knock's commit: one that can't
+    /// be written is logged, and the knock is decided either way.
+    #[tokio::test]
+    async fn a_cap_notice_that_cant_be_written_is_logged() {
+        let (_dir, node, _group) = node();
+        let _ = logged("");
+        execute(&node, "DROP TABLE kv", &[]);
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.tell_capped(&[("rule".into(), "per_day")]).await;
+        assert!(logged("rule_cap_tell_failed"));
     }
 }
