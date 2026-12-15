@@ -135,3 +135,21 @@ def test_a_checkout_cargo_cant_read_fails_rather_than_leaving_the_artifacts(
         ["bash", str(SCRIPT), str(empty)], env=env, capture_output=True, text=True, check=False
     )
     assert result.returncode != 0
+
+
+def test_cleaning_removes_the_record_of_the_checkout_that_built_in_the_directory(
+    tmp_path: Path,
+) -> None:
+    """The merge train shares a target directory on purpose and cleans before it
+    builds; the pre-push hook must not warn it about the checkout that built
+    there last."""
+    b, _main, env = _scene(tmp_path)
+    target = Path(env["CARGO_TARGET_DIR"])
+    record = target / "ac-built-from"
+    record.write_text("/home/someone/other-worktree\n", encoding="utf-8")
+    cleaned = subprocess.run(
+        ["bash", str(SCRIPT), str(b)], env=env, capture_output=True, text=True, check=False
+    )
+    assert cleaned.returncode == 0, cleaned.stderr
+    assert not record.exists()
+    assert target.is_dir()
