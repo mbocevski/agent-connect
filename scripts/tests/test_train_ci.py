@@ -19,7 +19,25 @@ TRAIN = "startsWith(github.ref, 'refs/heads/train/')"
 
 
 def test_ci_runs_on_a_push_to_a_train_branch() -> None:
-    assert '  push:\n    branches: [main, "train/**"]\n' in CI
+    assert '  push:\n    branches: [main, "train/**", "release/*"]\n' in CI
+
+
+def test_ci_runs_on_a_push_to_a_release_branch_with_every_job() -> None:
+    """The merge of the release PR is that push. Its run is the one the tag
+    needs: not a pull request's, so `changes` runs everything and the macOS
+    job is in it."""
+    assert '"release/*"' in CI
+    job = _job("changes")
+    assert 'if [ "$EVENT" != pull_request ]; then\n            everything\n' in job
+    assert "github.event_name != 'pull_request' ||" in _job("platforms")
+
+
+def test_a_release_branch_run_is_not_cancelled() -> None:
+    assert (
+        "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !"
+        + TRAIN
+        + " && !startsWith(github.ref, 'refs/heads/release/') }}\n"
+    ) in CI
 
 
 def test_no_other_workflow_runs_on_a_train_branch() -> None:
@@ -29,15 +47,14 @@ def test_no_other_workflow_runs_on_a_train_branch() -> None:
         if path.name == "ci.yml":
             continue
         assert '"train/' not in text, path.name
+        assert '"release/' not in text, path.name
         for match in re.finditer(r"^  push:\n((?:    .*\n)*)", text, flags=re.M):
             assert "branches: [main]" in match.group(1) or "tags:" in match.group(1), path.name
 
 
 def test_a_train_run_is_never_cancelled_by_another() -> None:
     assert "  group: ci-${{ github.ref }}\n" in CI
-    assert (
-        "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !" + TRAIN + " }}\n"
-    ) in CI
+    assert ("  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !" + TRAIN + " && ") in CI
 
 
 def test_the_run_has_read_only_permissions_unless_a_job_says_otherwise() -> None:
