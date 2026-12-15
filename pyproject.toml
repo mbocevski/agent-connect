@@ -20,7 +20,7 @@ dev = [
     "pytest-xdist>=3.9.0",
     "ruff>=0.17.7",
     # ty is pre-1.0: pin exactly and bump deliberately (Dependabot PRs).
-    "ty==0.0.112",
+    "ty==1.4.0",
 ]
 
 [tool.ruff]
