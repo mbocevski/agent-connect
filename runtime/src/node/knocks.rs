@@ -765,7 +765,11 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::owner_domains::DomainHos
         KnockOwnerHost::now(self.0)
     }
     fn fetch(&self, domain: &str) -> impl Future<Output = crate::ownerfile::OwnerFetch> + Send {
-        let files = self.0.node.get().and_then(|n| n.owner_files.get().cloned());
+        let files = self
+            .0
+            .node
+            .get()
+            .and_then(|n| n.knocking.owner_files.get().cloned());
         let domain = domain.to_owned();
         async move {
             match files {
@@ -946,13 +950,39 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> 
     }
 }
 
+/// The node's knock services: the `[knock]` limits, and the door owner's
+/// knock service, the knocker's side and the owner files' fetch, each once
+/// started.
+pub(super) struct KnockState {
+    /// Each of the `[knock]` limits, by key (`Config::knock_limits`).
+    pub(super) limits: Vec<(&'static str, i64)>,
+    /// The door owner's knock service ([`Node::start_knocks`]).
+    pub(super) knocks: std::sync::OnceLock<Arc<dyn KnockPort>>,
+    /// The knocker's side ([`Node::start_knocker`]).
+    pub(super) knocker: std::sync::OnceLock<Arc<dyn super::knocker::KnockerPort>>,
+    /// The owner files' fetch, once the knocker started over the pinned
+    /// transport ([`Node::start_knocker`]).
+    pub(super) owner_files: std::sync::OnceLock<Arc<dyn super::knocker::OwnerFiles>>,
+}
+
+impl KnockState {
+    pub(super) fn of(config: &crate::config::Config) -> Self {
+        Self {
+            limits: config.knock_limits.clone(),
+            knocks: std::sync::OnceLock::new(),
+            knocker: std::sync::OnceLock::new(),
+            owner_files: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Start the door owner's knock service, its replay ledger loaded from
     /// the database; once only. A ledger that can't be read leaves it
     /// unstarted: every knock then waits unacked, and the relay delivers it
     /// again.
     pub(super) fn start_knocks(self: &Arc<Self>) {
-        if self.knocks.get().is_some() {
+        if self.knocking.knocks.get().is_some() {
             return;
         }
         let Some(host) = NodeKnockHost::shared(self) else {
@@ -966,7 +996,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 woken: std::sync::atomic::AtomicBool::new(false),
                 wake: tokio::sync::Notify::new(),
             };
-            let _ = self.knocks.set(Arc::new(knocks) as Arc<dyn KnockPort>);
+            let _ = self
+                .knocking
+                .knocks
+                .set(Arc::new(knocks) as Arc<dyn KnockPort>);
         } else {
             tracing::warn!("knock_ledger_unreadable");
         }
@@ -976,7 +1009,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// doesn't have is 0, so nothing is admitted.
     fn knock_limit(&self, key: &str) -> i64 {
         let value = self
-            .knock_limits
+            .knocking
+            .limits
             .iter()
             .find(|(k, _)| *k == key)
             .map(|(_, v)| *v);
@@ -991,7 +1025,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// The door owner's knock service, once started.
     pub(super) fn owner_knocks(&self) -> Option<&Arc<dyn KnockPort>> {
-        self.knocks.get()
+        self.knocking.knocks.get()
     }
 }
 
@@ -2552,7 +2586,7 @@ mod tests {
         let node = Arc::new(node);
         node.start_knocks();
         execute(&node, "DROP TABLE knock_requests", &[]);
-        let knocks = Arc::clone(node.knocks.get().unwrap());
+        let knocks = Arc::clone(node.knocking.knocks.get().unwrap());
         let pass = tokio::spawn(async move { knocks.run().await });
         let failed = || warned("knock_timer_failed").len();
         let hang = std::time::Duration::from_secs(30);
@@ -2598,7 +2632,7 @@ mod tests {
         execute(&node, "DROP TABLE knock_ledger", &[]);
         let node = Arc::new(node);
         node.start_knocks();
-        assert!(node.knocks.get().is_none(), "unstarted");
+        assert!(node.knocking.knocks.get().is_none(), "unstarted");
         assert!(logged("knock_ledger_unreadable"));
         node.stop().await;
     }

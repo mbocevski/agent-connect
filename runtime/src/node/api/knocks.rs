@@ -58,7 +58,8 @@ fn who<'c, 'r>(caller: &'c Caller<'r>) -> Result<(Who, Option<&'c Human<'r>>), A
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     fn knocker_port(&self) -> Result<Arc<dyn KnockerPort>, ApiError> {
-        self.knocker
+        self.knocking
+            .knocker
             .get()
             .cloned()
             .ok_or_else(|| not_ported(KNOCKER))

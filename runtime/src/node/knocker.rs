@@ -545,12 +545,12 @@ where
             timer: Arc::clone(&self.timer),
             clock: Arc::clone(&self.clock),
         });
-        let _ = self.owner_files.set(files);
+        let _ = self.knocking.owner_files.set(files);
         let Some(host) = self.knocker_host(config) else {
             return;
         };
         let knocks: Arc<dyn KnockerPort> = Arc::new(Knocks::new(Lookups::new(host)));
-        let _ = self.knocker.set(knocks);
+        let _ = self.knocking.knocker.set(knocks);
     }
 
     /// The knocker's host, `None` once the node has stopped.
@@ -586,7 +586,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// A [`Stop`]: the row is tried again.
     pub async fn knock_send_frame(&self, payload: &Json) -> Result<Ran, Stop> {
-        match self.knocker.get() {
+        match self.knocking.knocker.get() {
             Some(knocker) => knocker.send_frame(payload).await,
             None => Err(Stop::Transient),
         }
@@ -605,7 +605,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         env: &Value,
         wrapped: &[u8],
     ) -> Result<Option<String>, Failure> {
-        match self.knocker.get() {
+        match self.knocking.knocker.get() {
             Some(knocker) => knocker.on_welcome(env, wrapped),
             None => Err(super::inbound::unstarted("knocker")),
         }
@@ -620,7 +620,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The knocker's, or that it isn't running while a knock waits.
     pub(super) fn lapse_sent(&self) -> Result<(), Failure> {
-        if let Some(knocker) = self.knocker.get() {
+        if let Some(knocker) = self.knocking.knocker.get() {
             return knocker.lapse_due();
         }
         let waiting = self.tx(|tx| crate::store::sent::in_states(tx, &["queued", "sent"]))?;
@@ -634,7 +634,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Whether one of this node's knocks waits; `None` before its knocker
     /// started.
     pub(super) fn knocks_waiting(&self) -> Option<bool> {
-        self.knocker.get().map(|k| k.waiting().unwrap_or(true))
+        self.knocking
+            .knocker
+            .get()
+            .map(|k| k.waiting().unwrap_or(true))
     }
 }
 

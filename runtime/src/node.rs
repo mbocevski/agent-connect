@@ -357,16 +357,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// Wakes the held-items timer ([`Node::held_worker`]): a new hold, or a
     /// decision, once its transaction commits.
     held_wake: Arc<tokio::sync::Notify>,
-    /// Each of the `[knock]` limits, by key (`Config::knock_limits`).
-    knock_limits: Vec<(&'static str, i64)>,
-    /// The door owner's knock service, once started
-    /// ([`Node::start_knocks`]).
-    knocks: std::sync::OnceLock<Arc<dyn knocks::KnockPort>>,
-    /// The knocker's side, once started ([`Node::start_knocker`]).
-    knocker: std::sync::OnceLock<Arc<dyn knocker::KnockerPort>>,
-    /// The owner files' fetch, once the knocker started over the pinned
-    /// transport ([`Node::start_knocker`]).
-    owner_files: std::sync::OnceLock<Arc<dyn knocker::OwnerFiles>>,
+    /// The knock services: the `[knock]` limits, and the owner's and the
+    /// knocker's sides once started.
+    knocking: knocks::KnockState,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -594,10 +587,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             adapters: adapters::State::default(),
             invites: invites::InviteState::of(config),
             held_wake: Arc::new(tokio::sync::Notify::new()),
-            knock_limits: config.knock_limits.clone(),
-            knocks: std::sync::OnceLock::new(),
-            knocker: std::sync::OnceLock::new(),
-            owner_files: std::sync::OnceLock::new(),
+            knocking: knocks::KnockState::of(config),
         })
     }
 
