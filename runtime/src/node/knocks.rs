@@ -1471,6 +1471,37 @@ mod tests {
         );
     }
 
+    /// The knock timer's housekeeping over the node: the audit's retention
+    /// is the node's, no rule's connection is due to end, and with no knock
+    /// of the node's own waiting there is nothing for the knocker to lapse.
+    #[tokio::test]
+    async fn the_knock_timers_housekeeping_reads_the_node() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert_eq!(
+            KnockOwnerHost::audit_retention_days(&host),
+            Some(node.audit_retention_days())
+        );
+        assert_eq!(KnockOwnerHost::next_end(&host), Ok(None));
+        assert_eq!(KnockOwnerHost::end_due(&host), Ok(()));
+        assert!(KnockOwnerHost::lapse_sent(&host).is_ok());
+    }
+
+    /// The introductions' host for a knock's decision reads the node: its
+    /// time, its identity and whether the rules count.
+    #[test]
+    fn a_knocks_introductions_host_reads_the_node() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let intros = KnockIntros(&host);
+        assert_eq!(DecidingHost::now(&intros), KnockOwnerHost::now(&host));
+        assert_eq!(DecidingHost::me(&intros), node.me());
+        assert!(
+            !DecidingHost::rules_active(&intros),
+            "none before the isolation check"
+        );
+    }
+
     /// A rule at a cap is told to the human after the knock's commit, once
     /// per rule and cap per window; a node with no rule at a cap tells
     /// nothing.

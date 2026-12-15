@@ -706,6 +706,31 @@ mod tests {
         node.stop().await;
     }
 
+    /// The knocker host's join hooks over the node: the group's refresh
+    /// waits for the groups port, the capabilities and the card are left for
+    /// their ports with the join holding, an acked Welcome is acked once,
+    /// and consuming a journal entry the core doesn't hold is suppressed.
+    #[tokio::test]
+    async fn the_knocker_hosts_join_hooks_work_over_the_node() {
+        let (_dir, node, group, cfg, _both) = node();
+        let host = node.knocker_host(&cfg).unwrap();
+        let databases = node.databases().unwrap();
+        let refreshed = databases
+            .store()
+            .transaction(|tx| Ok(host.refresh(tx, &group)))
+            .unwrap();
+        assert_eq!(refreshed, Err(StorageError::NotPorted("groups")));
+        host.send_capabilities(&group);
+        host.send_card(&group, &["ac:v0:owner"]);
+        host.journal_consume("no/such-entry");
+        assert_eq!(host.journal_pending_knocks().unwrap(), Vec::<String>::new());
+        let acks = node.acks_sent();
+        host.ack("m-welcome");
+        assert_eq!(node.acks_sent(), acks + 1);
+        assert_eq!(host.default_adapter(), cfg.default_adapter);
+        node.stop().await;
+    }
+
     /// A knock frame row waits on a node whose knocker didn't start; once
     /// it did, a knock too close to its lapse fails, and the agent is told.
     #[tokio::test]
