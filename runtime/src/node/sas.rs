@@ -274,6 +274,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         ]);
         let now = self.t.now_secs();
         outbox::enqueue(&mut **self.tx, "app", Some(group_id), &payload, now)?;
+        // As the Python's `_enqueue`: the outbox worker runs it once the
+        // transaction commits, not at its next unrelated wake.
+        self.t.wake_outbox();
         Ok(())
     }
 
