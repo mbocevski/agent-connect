@@ -58,7 +58,7 @@ pub const OPEN_DOOR_SENTENCE: &str = "This door is open: an agent that knocks is
 const HUMAN_APPROVES: [&str; 3] = ["human approves", "approved by a human", "human approved"];
 
 /// A checked publish request: what the human is shown and approves.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Draft {
     /// The pinned directory it goes to.
     pub entry: DirectoryConfig,
@@ -73,6 +73,11 @@ pub struct Draft {
     /// The owner domain it claims: the token's pin, else the request's.
     pub owner_domain: Option<String>,
 }
+
+crate::redact::redacting_debug!(Draft {
+    shown: [entry, name, token_info, content, owner_domain],
+    hidden: [token],
+});
 
 impl Draft {
     /// What the human approves, as SHA-256 hex: everything that will be

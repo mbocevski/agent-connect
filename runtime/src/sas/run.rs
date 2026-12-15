@@ -91,13 +91,18 @@ fn refused(code: &str, message: impl Into<String>) -> RunError {
 }
 
 /// A code, as the core renders it (SPEC §11.4).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Code {
     /// The decimal rendering.
     pub decimal: String,
     /// The emoji, as indices into the SAS emoji table.
     pub emoji_indices: Vec<u8>,
 }
+
+crate::redact::redacting_debug!(Code {
+    shown: [],
+    hidden: [decimal, emoji_indices],
+});
 
 /// What a run needs from the runtime around it.
 pub trait Host {
@@ -227,7 +232,6 @@ pub trait Host {
 
 /// One run of this instance with `peer` (SPEC §11.3): the Python's
 /// `Run` dataclass, field for field.
-#[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 struct Run {
     id: String,
@@ -262,6 +266,38 @@ struct Run {
     next: Option<String>,
     acknowledged: bool,
 }
+
+crate::redact::redacting_debug!(Run {
+    shown: [
+        id,
+        group_id,
+        peer,
+        started_at,
+        command,
+        restart,
+        want_instance,
+        epoch,
+        nonce,
+        commitment,
+        commit_accepted,
+        paired,
+        reveal_queued,
+        revealed,
+        code,
+        shown_at,
+        state,
+        reason,
+        warning,
+        committer,
+        peer_started,
+        unpaired_told,
+        same_closed,
+        answered,
+        next,
+        acknowledged
+    ],
+    hidden: [peer_nonce],
+});
 
 impl Run {
     fn under_way(&self) -> bool {
@@ -2082,5 +2118,24 @@ mod tests {
         assert_eq!(runs.budgets[&key()], VecDeque::from([1]));
         assert_eq!(runs.defer_since.get("g"), Some(&1));
         assert_eq!(runs.ended.len(), 1);
+    }
+
+    /// A run's code and the peer's nonce, which the comparison rests on, are
+    /// not printed (nor is its own nonce: `SasNonce` redacts itself).
+    #[test]
+    fn a_run_hides_its_code_and_the_peers_nonce() {
+        let mut r = run("shown-id", "p1");
+        r.code = Some(Code {
+            decimal: "493827".into(),
+            emoji_indices: vec![17, 42],
+        });
+        r.peer_nonce = Some([0x5a; 32]);
+        for output in [format!("{r:?}"), format!("{r:#?}")] {
+            assert!(output.contains("shown-id"), "{output}");
+            assert!(output.contains("peer_nonce: [redacted]"), "{output}");
+            assert!(output.contains("decimal: [redacted]"), "{output}");
+            assert!(!output.contains("493827"), "{output}");
+            assert!(!output.contains("90, 90"), "{output}");
+        }
     }
 }

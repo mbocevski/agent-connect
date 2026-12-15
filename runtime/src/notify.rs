@@ -33,7 +33,7 @@ use crate::platform::Timer;
 use crate::pyjson::Json;
 
 /// An event an adapter hasn't accepted (`store.unnotified_for`'s rows).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     /// Its stable id.
     pub event_id: String,
@@ -44,6 +44,11 @@ pub struct Row {
     /// Its data.
     pub data: Json,
 }
+
+crate::redact::redacting_debug!(Row {
+    shown: [event_id, kind, group_id],
+    hidden: [data],
+});
 
 /// What recording an accepted event reads and writes, in one transaction.
 pub trait Marks {

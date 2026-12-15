@@ -430,7 +430,8 @@ fn relay_answer(
             if cfg!(debug_assertions) {
                 panic!("a knock's Add met a REST request's failure: {code}");
             }
-            tracing::error!(msg_id, code, "knock_add_rest_failure");
+            let msg = crate::log::hid_str(Some(msg_id));
+            tracing::error!(msg_id = %msg, code, "knock_add_rest_failure");
             Err(Stop::Error(code.into()))
         }
     }

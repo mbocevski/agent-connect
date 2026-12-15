@@ -11,7 +11,7 @@ use super::{int, opt_int, opt_text, t, text};
 use crate::platform::{SqlValue, StorageError, Tx};
 
 /// A row of `listings`, every column (`agentconnect.store.LISTING_COLUMNS`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ListingRow {
     /// The directory's canonical host.
     pub directory: String,
@@ -67,6 +67,37 @@ pub struct ListingRow {
     /// When it last changed (unix seconds).
     pub updated_at: i64,
 }
+
+crate::redact::redacting_debug!(ListingRow {
+    shown: [
+        directory,
+        name,
+        state,
+        content,
+        token_expires_at,
+        owner_domain,
+        seq,
+        max_signed_seq,
+        published,
+        published_sha256,
+        published_at,
+        pending,
+        pending_door,
+        owner_state,
+        next_renewal_at,
+        retry_at,
+        attempts,
+        failing_since,
+        stale_since,
+        last_error,
+        token_warned,
+        restore_state,
+        restore_renewal_at,
+        created_at,
+        updated_at
+    ],
+    hidden: [token],
+});
 
 /// The columns, in the order [`ListingRow`] reads them.
 pub const COLUMNS: [&str; 26] = [

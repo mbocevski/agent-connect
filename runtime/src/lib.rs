@@ -109,6 +109,7 @@ pub mod platform;
 pub mod policy;
 pub mod pyjson;
 pub mod receive;
+pub(crate) mod redact;
 pub mod relay;
 pub mod retention;
 pub mod rules;

@@ -59,7 +59,7 @@ pub const OPEN_DOOR: [&str; 2] = ["current", "retiring"];
 
 /// An event a step raises: its kind, its cause (from which its id comes)
 /// and its data, in the Python runtime's key order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Event {
     /// `listing_published` and the rest.
     pub kind: &'static str,
@@ -68,6 +68,11 @@ pub struct Event {
     /// Its data.
     pub data: Json,
 }
+
+crate::redact::redacting_debug!(Event {
+    shown: [kind, cause],
+    hidden: [data],
+});
 
 /// What a step does to the listing: the columns of its row to set (none
 /// when it only raises events), the doors whose state changes, and the

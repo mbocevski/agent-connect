@@ -20,7 +20,7 @@ use crate::pyjson::{self, Json};
 const STORED_DEPTH: usize = super::outbox::STORED_DEPTH;
 
 /// A held item, every column.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct HeldRow {
     /// Its id.
     pub hold_id: String,
@@ -51,6 +51,14 @@ pub struct HeldRow {
     /// `pending`, or how it was decided.
     pub status: String,
 }
+
+crate::redact::redacting_debug!(HeldRow {
+    shown: [
+        hold_id, group_id, direction, sender, instance, msg_id, kind, size, task_id, inbox_seq,
+        created_at, expires_at, status
+    ],
+    hidden: [payload],
+});
 
 const COLUMNS: &str = "hold_id, group_id, direction, sender, instance, msg_id, kind, size, \
                        task_id, inbox_seq, payload, created_at, expires_at, status";
@@ -110,7 +118,7 @@ enum Read {
 /// What can be read of a held row's listed columns, in the listing's
 /// order: a row that can't be read whole, or one set aside. Its hold id
 /// always reads.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct HeldPartial {
     /// Its id.
     pub hold_id: String,
@@ -119,6 +127,11 @@ pub struct HeldPartial {
     /// Where an inbound message waits, if that reads (never listed).
     pub inbox_seq: Option<i64>,
 }
+
+crate::redact::redacting_debug!(HeldPartial {
+    shown: [hold_id, inbox_seq],
+    hidden: [listed],
+});
 
 impl HeldPartial {
     /// The listed column `key`, if it reads as text.
