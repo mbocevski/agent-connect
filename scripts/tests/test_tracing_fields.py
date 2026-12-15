@@ -34,7 +34,17 @@ RUNTIME = Path(__file__).resolve().parents[2] / "runtime" / "src"
 LOG_RS = RUNTIME / "log.rs"
 
 # Fields that carry an identifier: logged as a `hid` tag only.
-ID_FIELDS = {"group", "msg", "msg_id", "entry", "event_id", "identity", "mailbox", "sender"}
+ID_FIELDS = {
+    "group",
+    "hold",
+    "msg",
+    "msg_id",
+    "entry",
+    "event_id",
+    "identity",
+    "mailbox",
+    "sender",
+}
 
 # Fields that carry a code, a count, a static name or an error's kind. The
 # value's form is checked (below); that it is a code is the convention.
@@ -43,6 +53,10 @@ CODE_FIELDS = {
     "attempt",
     "code",
     "error",
+    "event",
+    "failure",
+    "has_card",
+    "intent",
     "keystore",
     "kind",
     "length",
@@ -50,10 +64,12 @@ CODE_FIELDS = {
     "owner",
     "path",
     "pid",
+    "pinned",
     "port",
     "problem",
     "r#type",
     "reason",
+    "restricted",
     "rules",
     "runs",
     "seam",
@@ -69,9 +85,19 @@ CODE_FIELDS = {
 ALLOWED = ID_FIELDS | CODE_FIELDS
 
 # The calls a value may make: an error's kind, a frame type the engine knows,
-# a length, an Option's default, and the code of an outbox stop (`stop_code`
-# answers one static string per variant and reads nothing from its payload).
-ALLOWED_CALLS = {"kind", "logged_type", "len", "unwrap_or_default", "stop_code"}
+# a length, an Option's default, the code of an outbox stop (`stop_code`
+# answers one static string per variant and reads nothing from its payload) and
+# an intent's type (`intent_kind` answers one of the runtime's own types, or
+# `other`) and whether an Option holds a value (`is_some`, a bool).
+ALLOWED_CALLS = {
+    "kind",
+    "logged_type",
+    "len",
+    "unwrap_or_default",
+    "stop_code",
+    "intent_kind",
+    "is_some",
+}
 HASHES = {"hid", "hid_str"}
 
 MACRO = re.compile(r"\b(?:tracing::)?(?:error|warn|info|debug|trace)!\(")
@@ -294,6 +320,11 @@ EXEMPT = {
     ("platform/pinned.rs", "PinnedRequest", "request"): "an `HttpRequest`, which redacts itself",
     ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight",
     ("commit.rs", "Built", "routing"): "who a commit adds and removes: ids",
+    (
+        "group_routes.rs",
+        "CreateCall",
+        "policy",
+    ): "the policy fields a create asks for: numbers and names",
     ("config.rs", "Config", "policy_knobs"): "the configured defaults of the policy knobs",
     ("delivery.rs", "Capabilities", "agent_card"): "this agent's own card, public by design",
     ("expire.rs", "PendingJoin", "expires_at"): "a timestamp the Python wrote as it is",

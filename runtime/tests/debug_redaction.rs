@@ -19,7 +19,7 @@ use agentconnect_runtime::policy::{Decision, HoldRequest, Inbound, Outbound, Set
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::send::Message;
 use agentconnect_runtime::store::events::Event as StoredEvent;
-use agentconnect_runtime::store::held::HeldRow;
+use agentconnect_runtime::store::held::{HeldPartial, HeldRow};
 use agentconnect_runtime::store::inbox::InboxRow;
 use agentconnect_runtime::store::invites::{Approval, NewApproval, PendingJoin};
 use agentconnect_runtime::store::knocks::KnockRequestRow;
@@ -391,4 +391,15 @@ fn what_an_approval_did_hides_the_events_it_hands_on() {
         events: vec![body()],
     };
     redacted(&format!("{approved:?}"), "events");
+}
+
+#[test]
+fn a_partly_read_held_row_hides_the_columns_it_lists() {
+    let partial = HeldPartial {
+        hold_id: SHOWN.into(),
+        listed: vec![("sender".into(), body())],
+        inbox_seq: Some(3),
+    };
+    redacted(&format!("{partial:?}"), "listed");
+    redacted(&format!("{partial:#?}"), "listed");
 }

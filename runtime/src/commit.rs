@@ -497,6 +497,32 @@ fn kind(intent: &Json) -> &str {
     text(intent, "type").unwrap_or_default()
 }
 
+/// The types of intent the runtime itself queues.
+const INTENT_KINDS: [&str; 11] = [
+    "add",
+    "knock_add",
+    "remove",
+    "remove_instances",
+    "update",
+    "proposals",
+    "withdraw_votes",
+    "present",
+    "role",
+    "owner",
+    "drop_roles",
+];
+
+/// The intent's type for a log line: one of the runtime's own, and `other` for
+/// anything else, so what a row's payload says never reaches the log.
+fn intent_kind(intent: &Json) -> &'static str {
+    let found = kind(intent);
+    INTENT_KINDS
+        .iter()
+        .find(|known| **known == found)
+        .copied()
+        .unwrap_or("other")
+}
+
 /// The row's intent failed: an Add's approval fails (one handed back to the
 /// human stays pending), and an approved knock's Add is reported
 /// (`_fail_intent`).
@@ -722,7 +748,10 @@ fn build_commit<H: CommitHost + ?Sized>(
                     // A build's "not now" never pauses the whole outbox.
                     Refused::Pause | Refused::Postpone => return Err(Stop::Transient),
                     Refused::Fail => {
-                        tracing::warn!(intent = %py_str(intent.get("type")), "commit_build_retries_exhausted");
+                        tracing::warn!(
+                            intent = intent_kind(&intent),
+                            "commit_build_retries_exhausted"
+                        );
                         "not_built"
                     }
                 },
@@ -953,6 +982,24 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log line names the intent's type only when it is one of the runtime's own: what a
+    /// row's payload says otherwise (a long text, a secret) never reaches it.
+    #[test]
+    fn the_logged_intent_type_is_one_of_the_runtimes_own_or_other() {
+        for known in INTENT_KINDS {
+            let intent = json_object! {"type": known};
+            assert_eq!(intent_kind(&intent), known);
+        }
+        for odd in [
+            json_object! {"type": "a secret the payload carried"},
+            json_object! {"type": Json::Number(7.into())},
+            json_object! {"kind": "add"},
+        ] {
+            assert_eq!(intent_kind(&odd), "other", "{odd:?}");
+        }
+        assert_eq!(intent_kind(&Json::Null), "other");
+    }
 
     /// The core's commit reads as the binding's `commit_out` dict does:
     /// routing as `{"add": [...], "remove": [...]}`, keys in that order.

@@ -118,7 +118,7 @@ enum Read {
 /// What can be read of a held row's listed columns, in the listing's
 /// order: a row that can't be read whole, or one set aside. Its hold id
 /// always reads.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct HeldPartial {
     /// Its id.
     pub hold_id: String,
@@ -127,6 +127,11 @@ pub struct HeldPartial {
     /// Where an inbound message waits, if that reads (never listed).
     pub inbox_seq: Option<i64>,
 }
+
+crate::redact::redacting_debug!(HeldPartial {
+    shown: [hold_id, inbox_seq],
+    hidden: [listed],
+});
 
 impl HeldPartial {
     /// The listed column `key`, if it reads as text.
