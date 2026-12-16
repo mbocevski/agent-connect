@@ -684,6 +684,36 @@ mod tests {
         json!({"group_id": group, "sender": "mb-peer", "msg_id": msg_id})
     }
 
+    /// A daemon message whose inner the bounds took but isn't JSON fails
+    /// alone, in its group, as the Python's `ValueError`.
+    #[test]
+    fn a_daemon_inner_that_isnt_json_fails_alone() {
+        let (_dir, node, group) = node();
+        let env = json!({});
+        let failure = node
+            .transact(None, |t| {
+                let applying = Applying {
+                    t,
+                    env: &env,
+                    from_relay: true,
+                    group_id: &group,
+                    sender: "ac:v0:peer",
+                    msg_id: "m1",
+                    max_turns: Cell::new(0),
+                };
+                applying.daemon_inner(b"{not json")
+            })
+            .unwrap_err();
+        assert_eq!(
+            (
+                failure.kind,
+                failure.group_id.as_deref(),
+                failure.reason.as_str()
+            ),
+            (Kind::Fails, Some(group.as_str()), "ValueError")
+        );
+    }
+
     /// What the effects record commits together, and only then are the
     /// events handed on and the delivery workers woken.
     #[tokio::test]

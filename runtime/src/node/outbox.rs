@@ -1001,6 +1001,49 @@ pub(super) mod tests {
         );
     }
 
+    /// A commit's row goes to the node's commit host: a policy change,
+    /// whose builder isn't on the node yet, waits, queued (a transient
+    /// stop, so the worker tries it again).
+    #[tokio::test]
+    async fn a_commit_row_goes_to_the_nodes_commit_host() {
+        let (_dir, node, group, _peer) = connected().await;
+        let payload =
+            crate::pyjson::loads(br#"{"intent": {"type": "policy", "changes": {}}}"#, 16).unwrap();
+        let seq = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| store::outbox::enqueue(tx, "commit", Some(&group), &payload, 0))
+            .unwrap();
+        let worker = Worker { node: &node };
+        let row = node
+            .outbox_stored(|tx| store::outbox::get(tx, seq))
+            .unwrap()
+            .unwrap();
+        let group_row = worker.group(&group).unwrap().unwrap();
+        assert_eq!(
+            worker.run_commit(&row, &group_row).await,
+            Err(Stop::Transient)
+        );
+        let kept = node
+            .outbox_stored(|tx| store::outbox::get(tx, seq))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.state, "queued", "it waits, queued");
+        node.stop().await;
+    }
+
+    /// The application host reads the node's clock, and a row already due
+    /// doesn't wait for a wake: the worker's idle ends at once.
+    #[tokio::test]
+    async fn the_app_host_reads_the_nodes_clock_and_a_due_row_ends_the_idle() {
+        let (_dir, node, _, _peer) = connected().await;
+        let worker = Worker { node: &node };
+        assert_eq!(App::new(&node).now(), node.now_secs());
+        worker.idle(Some(0.0)).await;
+        node.stop().await;
+    }
+
     /// The application host's rows over the node's store: one queued is
     /// read back and woken for, updated in place, and a group's message
     /// count is bumped.

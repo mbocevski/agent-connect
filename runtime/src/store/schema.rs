@@ -319,12 +319,22 @@ mod tests {
 
     struct CannedTx(Rows);
 
+    thread_local! {
+        /// The statements this thread's canned transactions ran.
+        static WRITES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn writes() -> Vec<String> {
+        WRITES.with(|w| w.borrow_mut().drain(..).collect())
+    }
+
     impl Tx for CannedTx {
         fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
             Ok(self.0.clone())
         }
 
-        fn execute(&mut self, _sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+        fn execute(&mut self, sql: &str, _params: &[SqlValue]) -> Result<Executed, StorageError> {
+            WRITES.with(|w| w.borrow_mut().push(sql.to_owned()));
             Ok(Executed {
                 changes: 0,
                 last_insert_rowid: 0,
@@ -352,6 +362,33 @@ mod tests {
         assert_eq!(version(&one(SqlValue::Integer(7))).unwrap(), 7);
         assert!(version(&Canned(vec![])).is_err());
         assert!(version(&one(SqlValue::Text("7".into()))).is_err());
+    }
+
+    /// A table gets only the columns it lacks, in the order asked.
+    #[test]
+    fn only_a_missing_column_is_added() {
+        writes();
+        let have = Canned(vec![vec![SqlValue::Text("id".into())]]);
+        add_columns(&have, "t", &[("id", "TEXT"), ("at", "INTEGER")]).unwrap();
+        assert_eq!(writes(), ["ALTER TABLE t ADD COLUMN at INTEGER"]);
+    }
+
+    /// The SAS reset runs once: a store already marked isn't reset again,
+    /// and one that isn't is reset and marked in one transaction (with no
+    /// notice when no member was verified).
+    #[test]
+    fn the_sas_reset_runs_once() {
+        writes();
+        reset_verified_once(&one(SqlValue::Text(SAS_RUN_MARKER.1.into()))).unwrap();
+        assert_eq!(writes(), Vec::<String>::new(), "already marked");
+        reset_verified_once(&Canned(vec![])).unwrap();
+        let ran = writes();
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        assert!(
+            ran[0].starts_with("UPDATE members SET verified = 0"),
+            "{ran:?}"
+        );
+        assert!(ran[1].starts_with("INSERT INTO kv"), "{ran:?}");
     }
 
     #[test]

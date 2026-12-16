@@ -853,6 +853,28 @@ mod tests {
         assert_eq!(field(&json!({"k": 5}), "k"), Some("5".into()));
     }
 
+    /// A held card goes once no connection in the group is ending; when
+    /// whether one is can't be read (a corrupt connection row), the step
+    /// fails as that row's, never as a passing store error.
+    #[tokio::test]
+    async fn a_held_card_over_a_row_that_cant_be_read_fails_as_that_row() {
+        let (_dir, node, group) = node();
+        within(&node, |host| {
+            let mut tx = host.t.lend();
+            tx.execute(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at, mailbox_id, ending) \
+                 VALUES (?, X'07', 'r', 'pin', 'knock', 'q', 'h', 0, 'mb', 'revoked')",
+                &[SqlValue::Text(group.clone())],
+            )
+            .unwrap();
+            assert!(matches!(
+                host.card_after_hold(&mut **tx, &group),
+                Err(StorageError::Corrupt(_))
+            ));
+        });
+    }
+
     /// The connections' host writes where the Python's does: an audit row
     /// of the route's time, the voided introductions; the knock service's
     /// part is a seam, and the first seam hit is the one named.

@@ -346,6 +346,23 @@ mod tests {
     use crate::pyjson::Json;
     use crate::tokens::HumanDigest;
 
+    /// A lookup's store failure answers `500 internal`, never the store's
+    /// text; its own refusal is the answer as it is.
+    #[test]
+    fn a_lookups_store_failure_is_internal() {
+        use crate::knocks::LookupError;
+        use crate::platform::StorageError;
+        let failed = super::looked_up(LookupError::Storage(StorageError::Backend(
+            "disk detail".into(),
+        )));
+        assert_eq!(
+            (failed.status, failed.code.as_str(), failed.message.as_str()),
+            (500, "internal", "internal error")
+        );
+        let refused = crate::errors::ApiError::new(404, "not_found", "no such listing");
+        assert_eq!(super::looked_up(LookupError::Api(refused.clone())), refused);
+    }
+
     fn execute(node: &Native, sql: &str, params: &[SqlValue]) {
         node.databases()
             .unwrap()

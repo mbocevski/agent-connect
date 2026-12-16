@@ -380,6 +380,17 @@ mod tests {
     use crate::node::test_support::{Native, node};
     use crate::platform::{SqlValue, Storage as _};
 
+    /// A store error inside a hold's savepoint is reported as the store's
+    /// failure: a row that can't be read fails alone, anything else may
+    /// pass.
+    #[test]
+    fn a_steps_store_error_is_the_stores_failure() {
+        let Step(corrupt) = StorageError::Corrupt("held.body".into()).into();
+        assert_eq!(corrupt.kind, Kind::Fails);
+        let Step(backend) = StorageError::Backend("busy".into()).into();
+        assert_eq!(backend.kind, Kind::Transient);
+    }
+
     fn count<M: Timer + 'static>(
         node: &Node<crate::platform::NativeTransport, M>,
         sql: &str,
