@@ -594,6 +594,21 @@ mod tests {
         }
     }
 
+    /// The events worker's test adapters keep nothing after their ack, as
+    /// the withdraw contract checks: nothing of a sender's is held back or
+    /// given, committed or not.
+    #[test]
+    fn the_test_adapters_keep_nothing() {
+        use crate::delivery::conformance::{Takeable, check_withdraw};
+        let nothing: Takeable = Arc::new(Vec::new);
+        for commit in [true, false] {
+            let plain = Recorder::new("hook", Mode::Ack);
+            check_withdraw(&*plain, &nothing, "g", "ac:v0:p", None, &[], commit);
+            let tier = Restricted(Recorder::new("tier", Mode::Ack));
+            check_withdraw(&tier, &nothing, "g", "ac:v0:p", None, &[], commit);
+        }
+    }
+
     /// Two adapters registered under one name are refused before anything
     /// starts, whatever each is: a hand-over finds an adapter by its name, so
     /// a restricted endpoint and a plain adapter sharing "hook" would cross

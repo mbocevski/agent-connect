@@ -1042,3 +1042,24 @@ fn an_adapters_capabilities_default_to_the_pythons() {
     assert!(own.agent_card.is_some());
     assert!(!own.answers);
 }
+
+/// What an adapter gives back shows in a debug line by the messages it gave
+/// and whether it has a forget, never the forget itself; one that keeps
+/// nothing gives nothing and has nothing to forget.
+#[test]
+fn a_withdrawal_shows_what_it_gave_never_its_forget() {
+    let none = Withdrawal::none();
+    assert!(none.gone.is_empty() && none.forget.is_none());
+    let given = Withdrawal {
+        gone: vec![Withdrawn {
+            msg_id: "m1".into(),
+            kind: "text".into(),
+            size: 2,
+        }],
+        forget: Some(Box::new(|| {})),
+    };
+    assert_eq!(
+        format!("{given:?}"),
+        r#"Withdrawal { gone: [Withdrawn { msg_id: "m1", kind: "text", size: 2 }], forget: true }"#
+    );
+}
