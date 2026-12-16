@@ -12,13 +12,15 @@
 //! after the backoff. What an adapter raises never reaches this side as
 //! text: its hand-over only answers that it should be tried again.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{ClockRef, Node, deliveries, lock, notify};
 use crate::deliver::Cursors;
-use crate::delivery::{Adapter, Capabilities, Deliveries, Gate, Handlers, Settings};
+use crate::delivery::{
+    Adapter, Capabilities, Deliveries, Gate, Handlers, Settings, WithdrawRefused, Withdrawn,
+};
 use crate::inbound::Failure;
 use crate::platform::{Spawn, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -233,6 +235,41 @@ pub(super) struct Running<T: Transport, M: Timer> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// What every registered adapter kept of `identity`'s messages in
+    /// `group` (only from its `instances`, when given), each one given back
+    /// ([`Adapter::withdraw`], `Engine.drop_pending_from`), in the order
+    /// they were registered; each adapter forgets them once the transaction
+    /// under way commits. Before the adapters start there are none.
+    ///
+    /// # Errors
+    ///
+    /// The first adapter's [`WithdrawRefused`]: what the step ends rolls
+    /// back.
+    pub(super) fn withdraw(
+        &self,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Withdrawn>, WithdrawRefused> {
+        let Some(running) = self.adapters.running.get() else {
+            return Ok(Vec::new());
+        };
+        // Every adapter is asked before any forgets: a refusal leaves all
+        // of them as they were.
+        let mut asked = Vec::new();
+        for handlers in &running.handlers {
+            asked.push(handlers.withdraw(group, identity, instances)?);
+        }
+        let mut withdrawn = Vec::new();
+        for withdrawal in asked {
+            withdrawn.extend(withdrawal.gone);
+            if let Some(forget) = withdrawal.forget {
+                crate::after_commit::after_commit(forget);
+            }
+        }
+        Ok(withdrawn)
+    }
+
     /// Register the host's `adapters`, in the order given, and start the
     /// events worker (`Engine._events`) and the delivery workers
     /// (`Engine._start_deliveries`) over them, with the handlers' timeout

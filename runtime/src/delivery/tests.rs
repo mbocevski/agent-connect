@@ -156,6 +156,16 @@ impl Adapter for Arc<FakeAdapter> {
         unreachable!("the delivery tests hand over no events")
     }
 
+    /// Keeps nothing after its ack: nothing to give back.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+        Ok(crate::delivery::Withdrawal::none())
+    }
+
     fn idle(&self) -> BoxFuture<()> {
         let (running, stopped) = (self.running.clone(), self.stopped.clone());
         Box::pin(async move {
@@ -645,6 +655,16 @@ async fn a_handover_prints_and_the_ignored_cancel_hook_is_optional() {
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
             self.deliver(&Json::Null, &Json::Null)
         }
+        /// Keeps nothing after its ack: nothing to give back.
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
+        }
+
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
@@ -963,6 +983,16 @@ fn an_adapters_capabilities_default_to_the_pythons() {
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
             unreachable!("not told")
         }
+        /// Keeps nothing after its ack: nothing to give back.
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
+        }
+
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
@@ -978,6 +1008,16 @@ fn an_adapters_capabilities_default_to_the_pythons() {
         fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
             unreachable!("not told")
         }
+        /// Keeps nothing after its ack: nothing to give back.
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+            Ok(crate::delivery::Withdrawal::none())
+        }
+
         fn idle(&self) -> BoxFuture<()> {
             Box::pin(async {})
         }
@@ -1001,4 +1041,25 @@ fn an_adapters_capabilities_default_to_the_pythons() {
     assert_eq!(own.accepts, ["text"]);
     assert!(own.agent_card.is_some());
     assert!(!own.answers);
+}
+
+/// What an adapter gives back shows in a debug line by the messages it gave
+/// and whether it has a forget, never the forget itself; one that keeps
+/// nothing gives nothing and has nothing to forget.
+#[test]
+fn a_withdrawal_shows_what_it_gave_never_its_forget() {
+    let none = Withdrawal::none();
+    assert!(none.gone.is_empty() && none.forget.is_none());
+    let given = Withdrawal {
+        gone: vec![Withdrawn {
+            msg_id: "m1".into(),
+            kind: "text".into(),
+            size: 2,
+        }],
+        forget: Some(Box::new(|| {})),
+    };
+    assert_eq!(
+        format!("{given:?}"),
+        r#"Withdrawal { gone: [Withdrawn { msg_id: "m1", kind: "text", size: 2 }], forget: true }"#
+    );
 }

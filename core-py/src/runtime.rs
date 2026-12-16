@@ -39,6 +39,7 @@ use agentconnect_core::rng::Rng;
 use agentconnect_runtime::delivery::memory::{Inbox, MemoryHost, parts};
 use agentconnect_runtime::delivery::{
     Adapter, BoxFuture, Deliveries, Gate, Handlers, Handover, Outcome, Settings, View,
+    WithdrawRefused, Withdrawal,
 };
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::platform::{TokioSpawn, TokioTimer};
@@ -392,6 +393,24 @@ impl Adapter for PyAdapter {
             outcome: Box::pin(async { Outcome::Retry }),
             stopped: Box::pin(async {}),
         }
+    }
+
+    /// A Python adapter withdraws only through [`Runtime::end_connection`],
+    /// on the event loop thread (rule 3), never inside a store transaction
+    /// (rule 2): the node's call inside the step that ends a connection is
+    /// refused, so that step rolls back rather than keep what the adapter
+    /// holds. Nothing registers one on a node, so it is never asked: a debug
+    /// build stops.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        debug_assert!(false, "a Python adapter is never on a node");
+        Err(WithdrawRefused(
+            "python adapter withdraws through end_connection on the loop thread",
+        ))
     }
 
     fn idle(&self) -> BoxFuture<()> {

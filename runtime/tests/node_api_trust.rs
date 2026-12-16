@@ -20,14 +20,19 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use agentconnect_runtime::delivery::conformance::{Takeable, check_withdraw};
+use agentconnect_runtime::delivery::{
+    Adapter, BoxFuture, Handover, Outcome, Settings, View, WithdrawRefused, Withdrawal, Withdrawn,
+};
+use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::Seeded;
 use agentconnect_runtime::introductions::{self, Asker};
 use agentconnect_runtime::node::api::{Access, Caller, Isolation, IsolationSet, Peer};
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
-    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, Storage as _,
-    TokioTimer, Tx,
+    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, Spawn, SqlValue, Storage as _,
+    TokioSpawn, TokioTimer, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::rules::DisableOptions;
@@ -631,26 +636,419 @@ async fn a_knock_to_fail(status: &str) {
     node.stop().await;
 }
 
-/// Revoking ends a connection whose group has a delivery waiting for an
-/// adapter: dropping the sender's is the delivery path's.
-#[tokio::test]
-async fn a_delivery_waiting_rolls_the_revoke_back() {
-    let (_dir, node, token, group) = opened_with_rules();
+/// The instance the test connection brought into the group.
+const BROUGHT: &str = "5e1f0c2a9d3b7e64";
+const OTHER: &str = "ac:v0:another-sender";
+
+/// A pending delivery from `sender`'s `instance`, as the receive path
+/// records it (`Delivery.to_json`).
+fn pending(
+    group: &str,
+    msg_id: &str,
+    sender: &str,
+    instance: &str,
+) -> (&'static str, Vec<SqlValue>) {
+    let delivery = format!(
+        r#"{{"group_id": "{group}", "msg_id": "{msg_id}", "kind": "text", "body": {{"text": "hé"}},
+        "sender": {{"identity": "{sender}", "instance_id": "{instance}", "verified": false}},
+        "to": [], "addressed_to_me": true, "scope": "s", "trust_state": {{}}, "origin": "o",
+        "hop": 0, "inner": {{"kind": "text", "body": {{"text": "hé"}}}}}}"#
+    );
+    (
+        "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+         VALUES (?, ?, ?, ?, 'pending', ?)",
+        vec![
+            txt(sender),
+            txt(msg_id),
+            txt(group),
+            txt(&delivery),
+            SqlValue::Integer(START),
+        ],
+    )
+}
+
+type Kept = Arc<std::sync::Mutex<Vec<(String, String, String, String)>>>;
+
+/// An adapter that keeps what it took (a queue a tool call takes from), or
+/// one that can't withdraw.
+struct Keeper {
+    name: &'static str,
+    kept: Kept,
+    /// Held back from the agent from the withdraw until the forget.
+    withheld: Arc<std::sync::Mutex<Vec<String>>>,
+    refuses: bool,
+}
+
+impl Keeper {
+    fn new(name: &'static str, refuses: bool) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            kept: Kept::default(),
+            withheld: Arc::default(),
+            refuses,
+        })
+    }
+
+    fn keep(&self, group: &str, sender: &str, instance: &str, msg_id: &str) {
+        self.kept.lock().unwrap().push((
+            group.into(),
+            sender.into(),
+            instance.into(),
+            msg_id.into(),
+        ));
+    }
+
+    fn kept(&self) -> Vec<String> {
+        self.kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|k| k.3.clone())
+            .collect()
+    }
+
+    /// What its agent could take now: what it keeps and doesn't hold back.
+    fn takeable(&self) -> Vec<String> {
+        let withheld = self.withheld.lock().unwrap().clone();
+        self.kept()
+            .into_iter()
+            .filter(|id| !withheld.contains(id))
+            .collect()
+    }
+}
+
+impl Adapter for Keeper {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn deliver(&self, _: &View, _: &Json) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Retry }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Retry }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn idle(&self) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+    fn withdraw(
+        &self,
+        group: &str,
+        identity: &str,
+        instances: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        if self.refuses {
+            return Err(WithdrawRefused("cannot withdraw here"));
+        }
+        let from = |g: &str, s: &str, i: &str| {
+            g == group && s == identity && instances.is_none_or(|only| only.contains(i))
+        };
+        let gone: Vec<Withdrawn> = self
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(g, s, i, _)| from(g, s, i))
+            .map(|(_, _, _, msg_id)| Withdrawn {
+                msg_id: msg_id.clone(),
+                kind: "text".into(),
+                size: 2,
+            })
+            .collect();
+        let ids: Vec<String> = gone.iter().map(|w| w.msg_id.clone()).collect();
+        // Held back from the agent at once, and released if the step rolls
+        // back (the withdraw contract).
+        self.withheld.lock().unwrap().extend(ids.iter().cloned());
+        let (withheld, back) = (Arc::clone(&self.withheld), ids.clone());
+        agentconnect_runtime::after_commit::on_rollback(Box::new(move || {
+            withheld.lock().unwrap().retain(|id| !back.contains(id));
+        }));
+        let (kept, withheld) = (Arc::clone(&self.kept), Arc::clone(&self.withheld));
+        Ok(Withdrawal {
+            gone,
+            forget: Some(Box::new(move || {
+                kept.lock().unwrap().retain(|k| !ids.contains(&k.3));
+                withheld.lock().unwrap().retain(|id| !ids.contains(id));
+            })),
+        })
+    }
+}
+
+/// The keeper meets the withdraw contract: nothing of the sender's can be
+/// taken between the commit and its forget, and a rolled-back step leaves it
+/// all takeable.
+#[test]
+fn the_keeper_meets_the_withdraw_contract() {
+    for commit in [true, false] {
+        let keeper = Keeper::new("keeper", false);
+        keeper.keep("g", PEER, BROUGHT, "k1");
+        keeper.keep("g", PEER, "0000000000000001", "k2");
+        keeper.keep("g", OTHER, BROUGHT, "k3");
+        keeper.keep("h", PEER, BROUGHT, "k4");
+        let held = Arc::clone(&keeper);
+        let takeable: Takeable = Arc::new(move || held.takeable());
+        check_withdraw(&*keeper, &takeable, "g", PEER, None, &["k1", "k2"], commit);
+    }
+    // Only the instance a rule connection brought: the sender's other
+    // instance keeps its message.
+    for commit in [true, false] {
+        let keeper = Keeper::new("keeper", false);
+        keeper.keep("g", PEER, BROUGHT, "k1");
+        keeper.keep("g", PEER, "0000000000000001", "k2");
+        let held = Arc::clone(&keeper);
+        let takeable: Takeable = Arc::new(move || held.takeable());
+        let brought = std::collections::BTreeSet::from([BROUGHT.to_owned()]);
+        check_withdraw(
+            &*keeper,
+            &takeable,
+            "g",
+            PEER,
+            Some(&brought),
+            &["k1"],
+            commit,
+        );
+    }
+    // No instances: nothing is the sender's to give back, and nothing is held.
+    for commit in [true, false] {
+        let keeper = Keeper::new("keeper", false);
+        keeper.keep("g", PEER, BROUGHT, "k1");
+        let held = Arc::clone(&keeper);
+        let takeable: Takeable = Arc::new(move || held.takeable());
+        let none = std::collections::BTreeSet::new();
+        check_withdraw(&*keeper, &takeable, "g", PEER, Some(&none), &[], commit);
+    }
+}
+
+/// The node, with `adapters` registered for no group (so none is handed
+/// anything) and a peer's connection by the pinned rule in its group.
+async fn revoking(
+    adapters: Vec<Arc<dyn Adapter>>,
+) -> (tempfile::TempDir, Arc<Native>, String, String) {
+    let (dir, node, token, group) = opened_with_rules();
+    let node = Arc::new(node);
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    let settings = Settings {
+        timeout: Duration::from_secs(10),
+        retry_base: Duration::from_secs(1),
+        retry_cap: Duration::from_secs(4),
+        cancel_grace: Duration::from_secs(5),
+    };
+    node.start_adapters(adapters, settings, vec!["gone".into()], &spawn)
+        .unwrap();
     let mut setup = vec![rule_row("pinned", "pinned", &pins())];
     setup.extend(connection(&group, None));
-    setup.push((
-        "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
-         VALUES (?, 'm1', ?, '{}', 'pending', ?)",
-        vec![txt(PEER), txt(&group), SqlValue::Integer(START)],
-    ));
+    setup.push(pending(&group, "m-brought", PEER, BROUGHT));
+    setup.push(pending(&group, "m-own", PEER, "0000000000000001"));
+    setup.push(pending(&group, "m-other", OTHER, BROUGHT));
     run_sql(&node, &setup);
+    (dir, node, token, group)
+}
+
+fn inbox_states(node: &Native) -> Vec<(String, String)> {
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT msg_id, state FROM inbox ORDER BY msg_id", &[]))
+        .unwrap();
+    rows.iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (SqlValue::Text(m), SqlValue::Text(s)) => (m.clone(), s.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn ending_audit(node: &Native) -> Vec<(String, String, i64)> {
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT sender, msg_id, size FROM audit WHERE reason = 'connection_ending' \
+                 ORDER BY msg_id",
+                &[],
+            )
+        })
+        .unwrap();
+    rows.iter()
+        .map(|r| match (&r[0], &r[1], &r[2]) {
+            (SqlValue::Text(s), SqlValue::Text(m), SqlValue::Integer(n)) => {
+                (s.clone(), m.clone(), *n)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// Revoking a connection drops, in the same step, what its instances sent
+/// that still waits for an adapter, and what an adapter kept of theirs:
+/// nothing of that sender's is left for any adapter. The same sender's
+/// other instance and another sender keep theirs. Each drop is audited as
+/// `connection_ending`.
+#[tokio::test]
+async fn a_revoke_leaves_nothing_of_the_sender_for_any_adapter() {
+    let keeper = Keeper::new("keeper", false);
+    let (_dir, node, token, group) = revoking(vec![Arc::clone(&keeper) as Arc<dyn Adapter>]).await;
+    keeper.keep(&group, PEER, BROUGHT, "k-brought");
+    keeper.keep(&group, OTHER, BROUGHT, "k-other");
     let (presented, access, peer) = human!(node, token);
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
     };
-    rolls_back(&node, "deliveries", || {
-        node.trust_revoke(&human, &group, None, false, false)
-    });
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    assert_eq!(
+        inbox_states(&node),
+        [
+            ("m-brought".into(), "dropped".into()),
+            ("m-other".into(), "pending".into()),
+            ("m-own".into(), "pending".into()),
+        ]
+    );
+    assert_eq!(
+        keeper.kept(),
+        ["k-other"],
+        "forgotten once the revoke committed"
+    );
+    // The inbox row's size is its inner message's JSON in characters, as
+    // the Python's `json.dumps` writes it: non-ASCII escaped.
+    // `{"kind": "text", "body": {"text": "h` + the 6 characters of `é` escaped + `"}}`.
+    let inner: usize = 45;
+    assert_eq!(
+        ending_audit(&node),
+        [
+            (PEER.into(), "k-brought".into(), 2),
+            (
+                PEER.into(),
+                "m-brought".into(),
+                i64::try_from(inner).unwrap()
+            ),
+        ]
+    );
+    node.stop().await;
+}
+
+/// An adapter that can't withdraw in the revoke's step rolls the whole
+/// revoke back: the connection, its rule and the inbox stay as they were,
+/// the route answers 500, and an adapter asked before it still holds what
+/// it kept of that sender's.
+#[tokio::test]
+async fn an_adapter_that_cant_withdraw_rolls_the_revoke_back() {
+    let keeper = Keeper::new("keeper", false);
+    let refuser = Keeper::new("refuser", true);
+    let (_dir, node, token, group) = revoking(vec![
+        Arc::clone(&keeper) as Arc<dyn Adapter>,
+        refuser as Arc<dyn Adapter>,
+    ])
+    .await;
+    keeper.keep(&group, PEER, BROUGHT, "k-brought");
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("refused");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(store_tables(&node), before, "nothing kept");
+    assert_eq!(
+        inbox_states(&node)[0],
+        ("m-brought".into(), "pending".into())
+    );
+    assert_eq!(
+        keeper.kept(),
+        ["k-brought"],
+        "the first adapter forgot nothing"
+    );
+    node.stop().await;
+}
+
+/// A pending row whose stored delivery can't be read, from anyone, can't
+/// keep the human from cutting a sender off: the revoke goes through, and
+/// that row is dropped with the sender's, audited as `unreadable_delivery`
+/// with nothing of what it held. (The Python raises, and its revoke keeps
+/// nothing.)
+#[tokio::test]
+async fn an_unreadable_row_doesnt_block_the_revoke() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    run_sql(
+        &node,
+        &[(
+            "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+             VALUES (?, 'm-bad', ?, '{\"sender\": {}}', 'pending', ?)",
+            vec![txt(OTHER), txt(&group), SqlValue::Integer(START)],
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    let states = inbox_states(&node);
+    assert!(
+        states.contains(&("m-bad".into(), "dropped".into())),
+        "{states:?}"
+    );
+    assert!(states.contains(&("m-brought".into(), "dropped".into())));
+    let unreadable = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT sender, msg_id, kind, size FROM audit WHERE reason = 'unreadable_delivery'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        unreadable,
+        [vec![txt(""), txt("m-bad"), txt(""), SqlValue::Integer(0)]]
+    );
+    node.stop().await;
+}
+
+/// A revoke that fails after every adapter answered (here, the audit of
+/// what the adapter gave back) rolls back whole, and the adapter still
+/// holds what it kept: it forgets only once the revoke commits, so a failed
+/// revoke, whose connection stays live, loses nothing.
+#[tokio::test]
+async fn a_revoke_that_fails_after_the_withdraw_leaves_the_adapters_as_they_were() {
+    let keeper = Keeper::new("keeper", false);
+    let (_dir, node, token, group) = revoking(vec![Arc::clone(&keeper) as Arc<dyn Adapter>]).await;
+    keeper.keep(&group, PEER, BROUGHT, "k-brought");
+    run_sql(
+        &node,
+        &[(
+            "CREATE TRIGGER fail_withdrawn_audit BEFORE INSERT ON audit \
+             WHEN NEW.msg_id = 'k-brought' BEGIN SELECT RAISE(ABORT, 'audit refused'); END",
+            Vec::new(),
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("the audit failed");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(store_tables(&node), before, "nothing kept");
+    assert_eq!(
+        inbox_states(&node)[0],
+        ("m-brought".into(), "pending".into())
+    );
+    assert_eq!(keeper.kept(), ["k-brought"], "forgot nothing");
     node.stop().await;
 }
 

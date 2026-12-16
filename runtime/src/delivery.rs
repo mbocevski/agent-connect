@@ -42,7 +42,7 @@
 //! core-py. It is behind the `stand-in` feature, which only core-py
 //! enables, so no engine picks it up by accident.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -61,6 +61,8 @@ use crate::platform::{Spawn, Timer};
 use crate::pyjson::Json;
 use crate::runner::{self, Jobs, Table};
 
+#[cfg(any(test, feature = "testing"))]
+pub mod conformance;
 #[cfg(any(test, feature = "stand-in"))]
 pub mod memory;
 
@@ -145,7 +147,81 @@ pub trait Adapter: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
     }
+
+    /// What it would give back of what `identity` (only its `instances`,
+    /// when given) sent in `group` that the agent may still get, each one
+    /// for the audit log, and how to forget them (`Withdraws.withdraw`). The
+    /// node asks inside the transaction that ends the sender's connection,
+    /// after that sender's pending deliveries are dropped, so nothing it kept
+    /// reaches the agent after the connection ends. It forgets nothing here:
+    /// the node asks every adapter first, so one that refuses leaves all of
+    /// them as they were, and runs each [`Withdrawal::forget`] once the step
+    /// commits, never if it rolls back. An adapter whose agent could take one
+    /// of them before that holds them back here, and registers their release
+    /// with [`crate::after_commit::on_rollback`], so a rolled-back step leaves
+    /// it holding what it held. It has no default: an adapter that keeps a
+    /// message after acknowledging it (a queue a tool call takes from, a feed
+    /// consumers resume from, context for a later message) can't forget to
+    /// give it back, and one that keeps nothing says so.
+    ///
+    /// # Errors
+    ///
+    /// [`WithdrawRefused`]: it can't withdraw there; the step that ends the
+    /// connection rolls back, and nothing is dropped or forgotten.
+    fn withdraw(
+        &self,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused>;
 }
+
+/// What an adapter gives back of a sender's messages when its connection
+/// ends ([`Adapter::withdraw`]).
+pub struct Withdrawal {
+    /// Each message, for the audit log.
+    pub gone: Vec<Withdrawn>,
+    /// Forgets them: run once the step that ends the connection commits,
+    /// never if it rolls back. `None`: nothing to forget.
+    pub forget: Option<crate::after_commit::Action>,
+}
+
+impl Withdrawal {
+    /// Nothing kept, nothing to forget.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            gone: Vec::new(),
+            forget: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for Withdrawal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Withdrawal")
+            .field("gone", &self.gone)
+            .field("forget", &self.forget.is_some())
+            .finish()
+    }
+}
+
+/// A message an adapter gave back when its sender's connection ended: what
+/// the audit log records of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// The message's id.
+    pub msg_id: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its size, in characters of its JSON (as the Python's `len`).
+    pub size: usize,
+}
+
+/// An adapter that can't withdraw inside the step that ends a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct WithdrawRefused(pub &'static str);
 
 /// What an adapter accepts and the Agent Card it speaks for its groups with
 /// (`agentconnect.adapter.Capabilities`, the fields the node sends).
@@ -427,6 +503,20 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     #[must_use]
     pub fn name(&self) -> &str {
         self.adapter.name()
+    }
+
+    /// Its adapter's [`Adapter::withdraw`].
+    ///
+    /// # Errors
+    ///
+    /// The adapter's [`WithdrawRefused`].
+    pub fn withdraw(
+        &self,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        self.adapter.withdraw(group, identity, instances)
     }
 
     /// Hand `delivery` of `group` over: [`Handed::Ack`] or
