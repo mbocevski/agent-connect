@@ -1053,32 +1053,33 @@ def test_a_version_above_every_release_is_taken(tmp_path: Path, older: str) -> N
 
 
 @needs_tools
-def test_a_release_cut_from_before_the_last_one_is_refused(cut: Cut) -> None:
+@pytest.mark.parametrize(("at", "taken"), [(1, False), (0, False), (2, True), (3, True)])
+def test_a_release_cut_from_before_the_last_one_is_refused(cut: Cut, at: int, taken: bool) -> None:
     """main: c0 - c1 - c2 - c3, and 0.9.5 was cut from c2. A branch for 1.0.0 made
-    at c1 would ship less than 0.9.5 did, under a higher version."""
+    at c1 would ship less than 0.9.5 did, under a higher version. One case a test:
+    each runs a dozen git commands, which a loaded macOS runner took more than the
+    suite's 10 s to run for all four."""
     repo = cut.repo
     repo.git("switch", "-qc", "release/0.9.5", cut.commits[2])
     last = repo.commit("chore: release 0.9.5 (#3)")
     repo.git("tag", "v0.9.5", last)
-    for at, taken in ((1, False), (0, False), (2, True), (3, True)):
-        repo.git("switch", "-q", "--detach", cut.commits[at])
-        repo.git("branch", "-qf", "release/1.0.0", cut.commits[at])
-        repo.git("switch", "-q", "release/1.0.0")
-        repo.release_edits()
-        repo.head = repo.commit("chore: release 1.0.0 (#12)")
-        repo.base = cut.commits[at]
-        repo.git("push", "-qf", "origin", "release/1.0.0")
-        repo.git("fetch", "-q", "origin")
-        out = repo.release_check(repo.head)
-        assert (out.returncode == 0) == taken, (at, out.stderr)
-        if not taken:
-            assert (
-                f"the release's base, {cut.commits[at][:8]}, doesn't include the commit the "
-                f"newest release (0.9.5) was cut from, {cut.commits[2][:8]}"
-            ) in out.stderr
-            assert repo.tag().returncode == 1
-            assert "v1.0.0" not in repo.git("tag", "--list")
-        repo.git("switch", "-q", "main")
+    repo.git("switch", "-q", "--detach", cut.commits[at])
+    repo.git("branch", "-qf", "release/1.0.0", cut.commits[at])
+    repo.git("switch", "-q", "release/1.0.0")
+    repo.release_edits()
+    repo.head = repo.commit("chore: release 1.0.0 (#12)")
+    repo.base = cut.commits[at]
+    repo.git("push", "-qf", "origin", "release/1.0.0")
+    repo.git("fetch", "-q", "origin")
+    out = repo.release_check(repo.head)
+    assert (out.returncode == 0) == taken, (at, out.stderr)
+    if not taken:
+        assert (
+            f"the release's base, {cut.commits[at][:8]}, doesn't include the commit the "
+            f"newest release (0.9.5) was cut from, {cut.commits[2][:8]}"
+        ) in out.stderr
+        assert repo.tag().returncode == 1
+        assert "v1.0.0" not in repo.git("tag", "--list")
 
 
 @needs_tools
