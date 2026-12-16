@@ -1162,8 +1162,11 @@ fn largest_application_message_fits_the_relay_frame() {
 #[test]
 fn sqlite_store_persists_across_reopen() {
     let clock = clock();
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("core-sqlite-{}.db", std::process::id()));
+    // The system's temporary directory (`TMPDIR`: in memory for a test run under
+    // `scripts/ram-tmp.sh`), not the cargo target directory: the store syncs every
+    // commit to disk (`synchronous = FULL`), and on a disk other runs are writing to
+    // one sync took seconds, which made this test take 30 s instead of 0.6 s.
+    let path = std::env::temp_dir().join(format!("core-sqlite-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let a = peer(1, &clock);
     let db_key =
