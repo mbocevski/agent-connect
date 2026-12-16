@@ -280,6 +280,16 @@ mod tests {
         answers: Answers,
     }
 
+    /// The invites' host speaks for this instance: its identity, instance
+    /// and mailbox are the node's own.
+    #[test]
+    fn the_host_is_this_instances() {
+        let w = world();
+        let host = w.node.invites_host();
+        assert_eq!(host.me(), w.node.me());
+        assert_eq!(host.mailbox(), w.node.mailbox());
+    }
+
     fn world() -> World {
         let answers: Answers = Arc::new(Mutex::new(Vec::new()));
         let next = Arc::clone(&answers);

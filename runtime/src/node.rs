@@ -945,6 +945,20 @@ mod tests {
     use super::*;
     use crate::platform::ManualTimer;
 
+    /// The core's client, locked, is the node's one client, reachable
+    /// mutably through its guard while the lock is held.
+    #[test]
+    fn the_client_guard_lends_the_one_client() {
+        let (_dir, node, _group) = crate::node::test_support::node();
+        let databases = node.databases().unwrap();
+        let mut guard = databases.client().lock().unwrap();
+        let client: &mut Client<SqliteStore> = &mut guard;
+        assert_eq!(
+            client.instance().cert().instance_id_hex(),
+            node.instance().cert().instance_id_hex()
+        );
+    }
+
     /// The node keeps the keystore it opened with.
     #[tokio::test(flavor = "current_thread")]
     async fn the_node_reads_the_keystore_it_opened_with() {

@@ -447,6 +447,29 @@ mod tests {
         .unwrap();
     }
 
+    /// A service's error keeps its kind as the route's stop: a row that
+    /// can't be read stays the store's corrupt row (so the route fails
+    /// rather than retries), a store failure stays the store's.
+    #[test]
+    fn a_services_error_keeps_its_kind_as_the_routes_stop() {
+        use crate::floor::register::{Error, GrantError};
+        use crate::freshness::WarningError;
+        use crate::groups::GroupError;
+        let corrupt = |what: &str| StorageError::Corrupt(what.into());
+        assert!(matches!(
+            Stop::from(GroupError::Corrupt("groups.policy".into())),
+            Stop::Storage(StorageError::Corrupt(what)) if what == "groups.policy"
+        ));
+        assert!(matches!(
+            Stop::from(WarningError::Storage(corrupt("kv"))),
+            Stop::Storage(StorageError::Corrupt(what)) if what == "kv"
+        ));
+        assert!(matches!(
+            Stop::from(GrantError::Failed(Error::Storage(corrupt("floor")))),
+            Stop::Storage(StorageError::Corrupt(what)) if what == "floor"
+        ));
+    }
+
     fn inert(node: &Native) -> Vec<Vec<SqlValue>> {
         query(
             node,

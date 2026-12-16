@@ -610,6 +610,13 @@ mod tests {
         assert!(!agent_visible(&Canned(vec![vec![SqlValue::Integer(0)]]), "e").unwrap());
     }
 
+    /// Settling an older store's unseen events counts what the store says
+    /// it changed: none here.
+    #[test]
+    fn settling_unseen_events_counts_what_changed() {
+        assert_eq!(settle_unseen(&mut Canned(vec![])).unwrap(), 0);
+    }
+
     #[test]
     fn a_visibility_that_is_not_an_integer_is_refused() {
         let rows = vec![vec![SqlValue::Text("yes".into())]];
