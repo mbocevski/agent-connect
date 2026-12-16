@@ -1,6 +1,6 @@
 """Vectors of the runtime-invite-routes.json file: what the local API's invite
 routes take from a request and what they refuse, as the Python server's
-handlers answer them (``_create_invite``, ``_revoke`` and ``_inspect`` in
+handlers answer them (``_create_invite``, ``_revoke``, ``_inspect`` and ``_accept`` in
 ``agentconnect.runtime.api``), for the node's invite routes
 (``runtime/src/node/api/invites.rs``).
 
@@ -36,17 +36,48 @@ def _recorder(calls: list[Any]) -> Any:
 
         return call
 
-    daemon = types.SimpleNamespace(create_invite=record("create_invite"))
+    daemon = types.SimpleNamespace(
+        create_invite=record("create_invite"), accept_invite=record("rejoin")
+    )
     agent = types.SimpleNamespace(
         create_invite=record("agent_create_invite"),
         revoke_invite=record("revoke_invite"),
         inspect_invite=record("inspect_invite"),
+        accept_invite=record("accept_invite"),
     )
     return types.SimpleNamespace(daemon=daemon, agent=agent)
 
 
-HANDLERS = {"create": "_create_invite", "revoke": "_revoke", "inspect": "_inspect"}
-PARAMS = {"create": {"gid": GROUP}, "revoke": {"invite_id": INVITE}, "inspect": {}}
+HANDLERS = {
+    "create": "_create_invite",
+    "revoke": "_revoke",
+    "inspect": "_inspect",
+    "accept": "_accept",
+}
+PARAMS = {
+    "create": {"gid": GROUP},
+    "revoke": {"invite_id": INVITE},
+    "inspect": {},
+    "accept": {},
+}
+
+ACCEPT_BODIES: list[dict[str, Any]] = [
+    {"url": URL},
+    {"url": URL, "display_name": "Jo"},
+    {"url": URL, "display_name": ""},
+    {"url": URL, "display_name": None},
+    {"url": URL, "display_name": 3},
+    {"url": URL, "rejoin": GROUP},
+    {"url": URL, "rejoin": GROUP, "display_name": "Jo"},
+    {"url": URL, "rejoin": None},
+    {"url": URL, "rejoin": 7},
+    {"url": URL, "rejoin": ""},
+    {"url": URL, "rejoin": 7, "display_name": 3},
+    {"url": 3, "rejoin": GROUP},
+    {"url": None},
+    {},
+    {"display_name": "Jo"},
+]
 
 
 def _run(route: str, scope: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -127,6 +158,7 @@ def _cases() -> list[tuple[str, str, dict[str, Any]]]:
             ("inspect", scope, {"url": 3}),
             ("inspect", scope, {"url": [URL]}),
         ]
+        cases += [("accept", scope, b) for b in ACCEPT_BODIES]
     return cases
 
 
