@@ -1,5 +1,5 @@
 //! A processed group message's effects on the node, in one transaction
-//! (MAR-389, N3b; `Engine._apply`, `_effects`, ADR-004): the host of
+//! (`Engine._apply`, `_effects`, ADR-004): the host of
 //! [`effects::effects`] over that transaction.
 //!
 //! The effects are recorded in one transaction of the runtime database

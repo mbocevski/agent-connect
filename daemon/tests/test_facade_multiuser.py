@@ -1,5 +1,5 @@
-"""The A2A facade on a Unix socket admits only the users it lists (MAR-270
-design, SR-10 class), with a real second user.
+"""The A2A facade on a Unix socket admits only the users it lists (SR-10
+class), with a real second user.
 
 Integration tier: needs root, to run the client as another user, and
 ``AC_RUN_MULTIUSER=1``::

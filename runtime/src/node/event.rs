@@ -1,5 +1,5 @@
 //! The core's event for a processed group message in the shape the
-//! runtime's effects read it (MAR-389, N3b): the dict core-py's `event()`
+//! runtime's effects read it: the dict core-py's `event()`
 //! hands the Python engine, plus `replayed` (whether the journal gave it
 //! back rather than the core processing it now).
 //!

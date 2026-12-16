@@ -1,5 +1,5 @@
 //! One transaction of the node's database for a piece of work that writes
-//! more than one row (MAR-389, N3b): a message's effects, a local API
+//! more than one row: a message's effects, a local API
 //! route. [`Node::transact`] runs it inside an after-commit scope
 //! ([`after_commit::transaction`]), so what any host defers runs only once
 //! it commits and is dropped if it rolls back; [`InTx`] is what its hosts

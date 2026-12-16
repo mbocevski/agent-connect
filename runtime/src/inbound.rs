@@ -33,7 +33,7 @@
 //!
 //! **Seam:** [`Frames::processed`] is called once a frame and its followups
 //! are done. The per-connection watermark that confirms an own commit only
-//! after every frame delivered before the relay accepted it (MAR-305's
+//! after every frame delivered before the relay accepted it (its
 //! ordering rule) is recorded there, ported from the Python runtime's once
 //! that lands, so both runtimes keep the same rule.
 

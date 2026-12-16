@@ -21,6 +21,7 @@ VENDOR = "anthro" + "pic"
 PLAN = "back" + "log"
 DOCS = "cont" + "ext7"
 GEN = "Gener" + "ated"
+KEY = "MA" + "R"
 
 
 @pytest.mark.parametrize(
@@ -36,6 +37,10 @@ GEN = "Gener" + "ated"
         f"see {VENDOR} docs",
         f"checked via {DOCS}",
         f"{GEN} by an AI assistant",
+        f"fix(relay): the cap ({KEY}-123)",
+        f"// {KEY}-9: a proxy that writes ip:port",
+        f"P-{KEY}-2 holds it",
+        f"see {KEY.lower()}-715 for it",
     ],
 )
 def test_rejects(text: str) -> None:
@@ -57,6 +62,11 @@ def test_rejects(text: str) -> None:
         "Co-authored-by: Jane Doe <jane@example.com>",
         "fix(relay): handle epoch conflicts",
         "Session: started",
+        # Only the issue-key form: other names with a dash and digits are not keys.
+        "the MLS_128_MLKEM768X25519 suite uses ML-KEM-768 and SHA-256",
+        "ADR-011 phase 4 and SR-30 class",
+        f"a longer word, SUM{KEY}-12, is not a key",
+        f"the month {KEY}ch 2026 and {KEY}-ker",
     ],
 )
 def test_allows(text: str) -> None:
