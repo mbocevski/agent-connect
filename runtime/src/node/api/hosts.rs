@@ -32,10 +32,10 @@ use crate::trust::Introduced;
 
 /// The knock service's (`Knocks.add_failed`): ending a knock's approval
 /// before its Add builds its group's deletion and tells the human.
-pub(super) const KNOCKS: &str = "knocks: porter";
+pub(super) const KNOCKS: &str = "knocks";
 /// The delivery path's (`Engine._drop_if_ending` and the adapters' kept
 /// deliveries).
-pub(super) const DELIVERIES: &str = "deliveries: porter2";
+pub(super) const DELIVERIES: &str = "deliveries";
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
@@ -451,7 +451,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
 
     /// A hint to look again, not state: no knock worker runs on the node
     /// yet, and the one the knocks port brings scans when it starts
-    /// ("knocks: porter").
+    /// ("knocks").
     fn wake_knocks(&mut self) {}
 }
 
@@ -624,7 +624,7 @@ fn route_seam<T: Transport + 'static, M: Timer + 'static>(
 }
 
 /// The groups' port (`Engine._refuse_if_ending`, `Freshness`).
-pub(super) const GROUPS: &str = "groups: porter2";
+pub(super) const GROUPS: &str = "groups";
 
 /// The succession routes' host over a route's transaction.
 pub(super) struct SuccessionNode<'h, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -721,7 +721,7 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
     }
 
     /// A hint to look again, not state: the group timer is the groups'
-    /// port's (porter2), and it checks every group when it starts.
+    /// port's, and it checks every group when it starts.
     fn wake_groups(&self) {}
 
     fn enqueue_commit(
@@ -818,7 +818,7 @@ mod tests {
     fn within(node: &Native, f: impl FnOnce(&ApiHost<'_, '_, NativeHost, NativeTimer>)) {
         let _ = node.transact(None, |t| {
             f(&ApiHost::new(t));
-            Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+            Err::<(), _>(crate::node::inbound::not_ported("test roll back"))
         });
     }
 

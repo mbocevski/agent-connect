@@ -581,9 +581,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
-    /// The journal replay finishes each entry's message (MAR-389 N3a-3).
+    /// The journal replay finishes each entry's message.
     fn replay_journal(&self) -> BoxFuture<'_, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("MAR-389 N3a-3")) })
+        Box::pin(async { Err(not_ported("journal replay")) })
     }
 
     /// The adapters' events (MAR-389 N4).

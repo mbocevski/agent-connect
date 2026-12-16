@@ -749,7 +749,7 @@ mod tests {
             assert_eq!(h.connection_ended(&group, PEER, "removed").unwrap(), vec![]);
             assert_eq!(events(t), 1);
             assert_eq!(h.seam(), None);
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
     }
 
@@ -766,7 +766,7 @@ mod tests {
             assert!(!ended(t));
             assert_eq!(events(t), 0);
             assert_eq!(h.seam(), None);
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
     }
 
@@ -782,7 +782,7 @@ mod tests {
                 h.instances_gone(&group, &[leaf]),
                 Err(GroupError::Corrupt(_))
             ));
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
     }
 
@@ -798,7 +798,7 @@ mod tests {
             assert!(h.connection_ended(&group, PEER, "removed").is_err());
             assert!(!ended(t), "the step rolled back");
             assert_eq!(h.seam(), None, "the store's failure, not a seam");
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
     }
 
@@ -924,7 +924,7 @@ mod tests {
                 (failure.kind, failure.reason.as_str()),
                 (Kind::Fails, "CorruptRow")
             );
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
         // A store failure that may pass is tried again; a refusal fails.
@@ -1070,7 +1070,7 @@ mod tests {
             let e = h.sas_on_epoch_changed(&group, "ac:v0:peer").unwrap_err();
             assert_eq!(h.seam(), None);
             assert_eq!(h.failure(&group, e).kind, Kind::Transient);
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
     }
@@ -1107,7 +1107,7 @@ mod tests {
         let (_dir, node, group) = node();
         node.transact(None, |t| {
             GroupsHost::new(t).forget_group_later(&group);
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
         assert!(core_group(&node, &group), "rolled back: kept");

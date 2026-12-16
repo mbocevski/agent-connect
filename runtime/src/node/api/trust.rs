@@ -111,7 +111,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
 /// The listing's withdrawal after a disable (`ListingManager.withdraw`):
 /// the node doesn't hold the listing manager yet.
-const LISTING: &str = "listing on the node: designer";
+const LISTING: &str = "listing on the node";
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `POST /v0/trust/rules/preview` (`RuleService.preview`).
@@ -735,7 +735,7 @@ mod tests {
             assert_eq!(mismatch_waits(Ok(same.clone()), &host).ok(), Some(same));
             let refused = mismatch_waits(Err(bad_request("no")), &host);
             assert!(matches!(refused, Err(Stop::Refused(_))));
-            Err::<(), _>(crate::node::inbound::not_ported("test: roll back"))
+            Err::<(), _>(crate::node::inbound::not_ported("test roll back"))
         });
     }
 

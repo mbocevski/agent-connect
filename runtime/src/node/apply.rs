@@ -232,7 +232,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// The loop guard's trip pauses the group with a `control.pause` it
     /// queues: the send path's queue on the node.
     fn loop_guard<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("loop guard: porter2")))
+        ready(Err(not_ported("loop guard")))
     }
 
     /// A beacon: freshness's host, F1's node methods.
@@ -242,7 +242,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         _: u64,
         _: &'a Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("freshness: node host")))
+        ready(Err(not_ported("freshness node host")))
     }
 
     /// The grant the message carries, if it is a `control.floor` within
@@ -1014,7 +1014,7 @@ mod tests {
                 Some(if commit {
                     handled.map(|_| String::new())
                 } else {
-                    Err(not_ported("test: roll back"))
+                    Err(not_ported("test roll back"))
                 })
             });
             assert_eq!(got.is_ok(), commit);
@@ -1053,7 +1053,7 @@ mod tests {
             let mut answer = None;
             let _ = node.apply("receive", &env(&group, "m"), false, |a| {
                 answer = Some(a.daemon_only(&event));
-                Some(Err(not_ported("test: roll back")))
+                Some(Err(not_ported("test roll back")))
             });
             answer.unwrap()
         };
@@ -1248,7 +1248,7 @@ mod tests {
                     from_relay.then(|| Json::from(&env(&group, "m"))),
                     "{from_relay}"
                 );
-                Some(Err(not_ported("test: roll back")))
+                Some(Err(not_ported("test roll back")))
             })
             .unwrap_err();
         }
