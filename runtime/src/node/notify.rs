@@ -202,6 +202,8 @@ mod tests {
         mode: Mode,
         seen: Mutex<Vec<String>>,
         calls: AtomicUsize,
+        /// How many times its forget ran.
+        forgot: Arc<AtomicUsize>,
     }
 
     impl Recorder {
@@ -211,6 +213,7 @@ mod tests {
                 mode,
                 seen: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
+                forgot: Arc::default(),
             })
         }
 
@@ -251,7 +254,14 @@ mod tests {
             _: &str,
             _: Option<&std::collections::BTreeSet<String>>,
         ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
-            Ok(crate::delivery::Withdrawal::none())
+            // Nothing to give back; its forget counts that it ran.
+            let forgot = Arc::clone(&self.forgot);
+            Ok(crate::delivery::Withdrawal {
+                gone: Vec::new(),
+                forget: Some(Box::new(move || {
+                    forgot.fetch_add(1, Ordering::SeqCst);
+                })),
+            })
         }
 
         fn idle(&self) -> crate::delivery::BoxFuture<()> {
@@ -592,6 +602,33 @@ mod tests {
         fn idle(&self) -> crate::delivery::BoxFuture<()> {
             self.0.idle()
         }
+    }
+
+    /// A connection's end asks every registered adapter what it kept, and
+    /// each one's forget runs once the step commits, never if it rolls back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_adapters_forget_runs_only_once_the_step_commits() {
+        let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+        let (_dir, node, group, _timer) = started(&[&a, &b], &["a", "b"]);
+        let forgot = || {
+            (
+                a.forgot.load(Ordering::SeqCst),
+                b.forgot.load(Ordering::SeqCst),
+            )
+        };
+        let rolled = node.transact(None, |_| {
+            node.withdraw(&group, "ac:v0:p", None).unwrap();
+            Err::<(), _>(crate::node::inbound::not_ported("roll back"))
+        });
+        assert!(rolled.is_err());
+        assert_eq!(forgot(), (0, 0), "a rolled-back step forgets nothing");
+        node.transact(None, |_| {
+            assert_eq!(node.withdraw(&group, "ac:v0:p", None).unwrap(), Vec::new());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(forgot(), (1, 1), "each forgets once, after the commit");
+        node.stop().await;
     }
 
     /// The events worker's test adapters keep nothing after their ack, as
