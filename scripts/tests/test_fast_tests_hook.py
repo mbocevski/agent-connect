@@ -662,6 +662,70 @@ def test_a_push_of_something_other_than_what_is_checked_out_runs_it(pushed: Push
     _ran(pushed, pushed.hook(new=new), "what is pushed is not what is checked out")
 
 
+# -- a release tag --------------------------------------------------------------------
+
+
+def _tag_hook(pushed: Pushed, commit: str, **env: str) -> subprocess.CompletedProcess[str]:
+    """The hook for a push of an annotated tag on `commit` to `refs/tags/v1`."""
+    pushed.git("tag", "-a", "-m", "v1", "v1", commit)
+    return pushed.hook(
+        new=pushed.git("rev-parse", "v1"), PRE_COMMIT_REMOTE_BRANCH="refs/tags/v1", **env
+    )
+
+
+def test_a_tag_on_the_tip_of_the_remotes_main_skips_the_fast_tier_and_says_so(
+    pushed: Pushed,
+) -> None:
+    result = _tag_hook(pushed, pushed.git("rev-parse", "origin/main"))
+    assert result.returncode == 0, result.stderr
+    assert not pushed.tested()
+    assert "skipped the fast tier: refs/tags/v1 is on" in result.stdout
+    assert "the tip of origin/main" in result.stdout
+    assert "skipped=tag-on-main" in (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8")
+
+
+def test_a_tag_on_another_commit_runs_the_fast_tier(pushed: Pushed) -> None:
+    result = _tag_hook(pushed, pushed.git("rev-parse", "origin/main~1"))
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_a_tag_on_a_branch_that_is_not_main_runs_the_fast_tier(pushed: Pushed) -> None:
+    result = _tag_hook(pushed, pushed.old)
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_a_tag_on_the_tip_main_had_when_it_was_fetched_but_not_now_runs_the_fast_tier(
+    pushed: Pushed,
+) -> None:
+    fetched = pushed.git("rev-parse", "origin/main")
+    other = pushed.tmp / "other"
+    pushed.git("clone", "-q", str(pushed.tmp / "origin.git"), str(other))
+    for key, value in {
+        "user.name": "T",
+        "user.email": "t@example.test",
+        "commit.gpgsign": "false",
+    }.items():
+        subprocess.run(["git", "-C", str(other), "config", key, value], check=True)
+    (other / "later.txt").write_text("later\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(other), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(other), "commit", "-qm", "feat: later"], check=True)
+    subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+    assert pushed.git("rev-parse", "origin/main") == fetched  # this checkout hasn't fetched it
+    result = _tag_hook(pushed, fetched)
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
+def test_a_tag_when_the_remote_cannot_be_asked_runs_the_fast_tier(pushed: Pushed) -> None:
+    pushed.git("remote", "rename", "origin", "elsewhere")
+    pushed.git("remote", "add", "origin", str(pushed.tmp / "nowhere.git"))
+    result = _tag_hook(pushed, pushed.git("rev-parse", "elsewhere/main"))
+    assert pushed.tested(), result.stdout
+    assert "skipped" not in result.stdout
+
+
 # -- running it -----------------------------------------------------------------------
 
 
@@ -737,9 +801,10 @@ def test_the_tests_run_under_the_suite_lock(pushed: Pushed) -> None:
     assert pushed.tested()
     text = HOOK.read_text(encoding="utf-8")
     assert '"$root/scripts/suite-lock.sh" just test' in text
-    # Once in the header, once run, and once as the name each of the two skips
-    # (a branch only rebased, a commit tested before the push) is noted under.
-    assert text.count("just test") == 4
+    # Once in the header, once run, and once as the name each of the three skips
+    # (a branch only rebased, a commit tested before the push, a tag on main's
+    # tip) is noted under.
+    assert text.count("just test") == 5
     assert text.count('suite-lock.sh" just test') == 1
 
 
@@ -762,12 +827,13 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
         "PRE_COMMIT_REMOTE_NAME",
         "PRE_COMMIT_TO_REF",
     ]
-    # Two ways out without the tests, each noted in the lock's log: the
+    # Three ways out without the tests, each noted in the lock's log: the
     # rebase-only one, last, after every check that can send the push to the
-    # tests, and the one for a commit tested before the push (TESTED, below).
-    assert code.count("exit 0") == 2
+    # tests, the one for a commit tested before the push (TESTED, below), and
+    # the one for a tag on the tip of the remote's main.
+    assert code.count("exit 0") == 3
     notings = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
-    assert len(notings) == 2
+    assert len(notings) == 3
     assert all(n.rstrip().endswith('>>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"') for n in notings)
     assert code.rindex("AC_SUITE_LOCK") > code.rindex("run_tests ")
 

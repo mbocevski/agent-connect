@@ -2,7 +2,7 @@
 # pre-push: the fast tier (`just test`), one run at a time on the machine
 # (scripts/suite-lock.sh).
 #
-# One kind of push doesn't run it: a branch that was only rebased onto main.
+# One kind of push doesn't run it (two others below): a branch that was only rebased onto main.
 # The fast tier ran when the commits now on the remote were pushed, CI runs on
 # the rebased head, and a batch tests it again before it merges; running it
 # here a second time is most of what keeps pushes waiting for each other. The
@@ -27,6 +27,10 @@
 # tested before the push (scripts/test-before-push.sh, which writes the commit's id
 # to <git dir>/ac-tested-push), as long as it is the commit pushed, what is checked
 # out, and the tree has no change or new file: the tests passed on exactly that.
+# The third is a tag whose commit is the tip of the remote's main as the remote
+# says right now (`git ls-remote`): that commit passed CI when it landed, and the
+# release script checks the run before it tags. A tag anywhere else, or a remote
+# that doesn't answer, runs the tests.
 # Any other commit, a changed tree, or a marker that isn't one id runs the tests.
 # It says what it did either way, and notes a skip in the suite lock's log.
 # The tests' own output is shown when they fail.
@@ -118,6 +122,23 @@ remote="${PRE_COMMIT_REMOTE_NAME:-}"
 sha='^[0-9a-f]{40}$'
 
 [[ "$new" =~ $sha ]] || run_tests "what is pushed isn't known"
+# A release tag on the tip of the remote's main, as the remote has it right now: that commit
+# passed CI when it landed, and `scripts/release-tag.sh` checks the run before it tags, so
+# there is no new code here to test. (Waiting for the suite lock with the connection open is
+# also how a push is lost.) The tip is asked of the remote, not read from what was fetched
+# earlier, and a tag anywhere else, or a remote that doesn't answer, runs the tests.
+if [[ "$target" == refs/tags/* && "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    tagged="$(git rev-parse --quiet --verify "$new^{commit}" 2>/dev/null)" || tagged=""
+    tip="$(git ls-remote "$remote" refs/heads/main 2>/dev/null | cut -f1)" || tip=""
+    if [[ "$tagged" =~ $sha && "$tagged" == "$tip" ]]; then
+        {
+            printf '%s\tskipped=tag-on-main\tcwd=%s\tcommand=just test\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PWD" >>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"
+        } 2>/dev/null || true
+        echo "fast-tests: skipped the fast tier: $target is on ${tagged:0:12}, the tip of $remote/main, which CI has run."
+        exit 0
+    fi
+fi
 [[ "$target" == refs/heads/* && "$target" != refs/heads/main ]] || run_tests "not a push to a branch"
 [[ "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || run_tests "the remote isn't known"
 main="refs/remotes/$remote/main"
