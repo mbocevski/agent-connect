@@ -114,6 +114,135 @@ class Holder:
         return out, err
 
 
+# -- the queue: runs take the lock in the order they asked for it -----------------------
+
+
+def _queued(tmp_path: Path, name: str, log: Path, **extra: str) -> subprocess.Popen[str]:
+    """A run of a command that notes its name in `log`, started once the first line it says
+    on stderr (that it waits, which it says when its ticket is made) is read."""
+    process = subprocess.Popen(
+        ["bash", str(SCRIPT), "bash", "-c", f'echo {name} >>"{log}"'],
+        env=_env(tmp_path, AC_SUITE_LOCK_POLL="0.05", **extra),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    LIVE.append(process)
+    assert process.stderr is not None
+    assert process.stderr.readline().startswith("suite-lock: another test run has the lock")
+    return process
+
+
+def _ticket(tmp_path: Path, name: str) -> subprocess.Popen[str]:
+    """A ticket of a run that is waiting, as a test can fake one: the file is locked by a
+    process that lives until it is killed."""
+    queue = tmp_path / "suite.lock.q"
+    queue.mkdir(exist_ok=True)
+    path = queue / name
+    path.write_text("", encoding="utf-8")
+    holder = subprocess.Popen(
+        ["flock", str(path), "sleep", "30"],
+        start_new_session=True,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    LIVE.append(holder)
+    # It holds the ticket's lock once a second try of the lock fails.
+    while subprocess.run(["flock", "-n", str(path), "true"], check=False).returncode == 0:
+        pass
+    return holder
+
+
+def test_runs_that_wait_take_the_lock_in_the_order_they_asked_for_it(tmp_path: Path) -> None:
+    holder = Holder(tmp_path)
+    log = tmp_path / "order.log"
+    waiting = [_queued(tmp_path, name, log) for name in ("a", "b", "c", "d")]
+    holder.release()
+    for process in waiting:
+        _, err = process.communicate(timeout=8)
+        assert process.returncode == 0, err
+    assert log.read_text(encoding="utf-8").split() == ["a", "b", "c", "d"]
+    assert _free(tmp_path)
+    assert not list((tmp_path / "suite.lock.q").iterdir())
+
+
+def test_a_run_arriving_while_the_lock_is_free_waits_behind_those_in_line(
+    tmp_path: Path,
+) -> None:
+    """The lock is free for a moment between two runs: it isn't there for the taking."""
+    ahead = _ticket(tmp_path, "00000000000000000001-1")
+    log = tmp_path / "order.log"
+    late = _queued(tmp_path, "late", log)
+    assert not log.exists()
+    # The run ahead goes: its ticket is free, and the run behind goes on.
+    os.killpg(ahead.pid, signal.SIGKILL)
+    ahead.wait()
+    _, err = late.communicate(timeout=8)
+    assert late.returncode == 0, err
+    assert log.read_text(encoding="utf-8") == "late\n"
+
+
+def test_a_run_that_died_in_line_doesnt_hold_up_the_ones_behind_it(tmp_path: Path) -> None:
+    dead = _ticket(tmp_path, "00000000000000000001-1")
+    os.killpg(dead.pid, signal.SIGKILL)
+    dead.wait()
+    result = _run(tmp_path, "echo", "ran", AC_SUITE_LOCK_POLL="0.05")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "ran\n"
+    assert not list((tmp_path / "suite.lock.q").iterdir())
+
+
+def test_a_run_killed_while_it_waits_leaves_nothing_in_the_way(tmp_path: Path) -> None:
+    holder = Holder(tmp_path)
+    log = tmp_path / "order.log"
+    killed = _queued(tmp_path, "killed", log)
+    behind = _queued(tmp_path, "behind", log)
+    os.killpg(killed.pid, signal.SIGKILL)
+    killed.wait()
+    holder.release()
+    _, err = behind.communicate(timeout=8)
+    assert behind.returncode == 0, err
+    assert log.read_text(encoding="utf-8") == "behind\n"
+
+
+def test_a_run_inside_a_run_doesnt_wait_for_those_in_line(tmp_path: Path) -> None:
+    inner = f'bash "{SCRIPT}" echo nested'
+    gate = tmp_path / "gate"
+    os.mkfifo(gate)
+    inside = tmp_path / "inside"
+    os.mkfifo(inside)
+    outer = _start(tmp_path, "bash", "-c", f'echo in >"{inside}"; read -r _ <"{gate}"; {inner}')
+    with inside.open(encoding="utf-8") as said:
+        assert said.readline() == "in\n"
+    waiting = _ticket(tmp_path, "00000000000000000001-1")  # someone is in line
+    with gate.open("w", encoding="utf-8") as opened:
+        opened.write("go\n")
+    out, err = outer.communicate(timeout=8)
+    assert outer.returncode == 0, err
+    assert out == "nested\n"
+    os.killpg(waiting.pid, signal.SIGKILL)
+
+
+def test_with_only_one_descriptor_free_it_waits_as_before(tmp_path: Path) -> None:
+    holder = Holder(tmp_path)
+    opened = " ".join(f"{n}</dev/null" for n in range(3, 9))
+    second = subprocess.Popen(
+        ["bash", "-c", f'exec {opened}; exec bash "$0" echo ran', str(SCRIPT)],
+        env=_env(tmp_path),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    LIVE.append(second)
+    assert second.stderr is not None
+    assert second.stderr.readline().startswith("suite-lock: another test run has the lock")
+    holder.release()
+    out, _ = second.communicate(timeout=8)
+    assert out == "ran\n"
+
+
 def test_it_runs_the_command_and_gives_back_its_status_and_output(tmp_path: Path) -> None:
     result = _run(tmp_path, "bash", "-c", 'echo "$1|$2"; echo warn >&2; exit 7', "x", "a b", "c")
     assert result.returncode == 7
@@ -301,7 +430,7 @@ def test_with_no_descriptor_free_below_ten_it_refuses_and_says_so(tmp_path: Path
 
 def test_its_own_descriptor_is_never_ten_or_more() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
-    assert 'elif [[ "$n" -le 9 ]]; then\n        own="$n"' in text
+    assert 'elif [[ "$n" -le 9 ]]; then\n        second="$own"\n        own="$n"' in text
 
 
 def _fake_flock(tmp_path: Path, body: str) -> dict[str, str]:
