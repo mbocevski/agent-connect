@@ -1768,14 +1768,17 @@ note = "A drop failing with a store error that may pass leaves its item pending,
 ["test_held_set_aside.py::test_approving_a_task_leaves_its_update_past_its_window_held"]
 area = "held_set_aside"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/api/held.rs::an_update_past_its_window_isnt_released_with_its_task",
+    "runtime/src/node/api/held.rs::a_set_aside_update_isnt_released_with_its_task",
+]
 candidates = [
     "testdata/runtime-held.json",
     "testdata/runtime-held-queue.json",
     "testdata/runtime-held-routes.json",
 ]
-note = "a test of the human's approval routes on the node must show that approving a task's update leaves another of its held updates past its window held (status pending, inbox row held), with expiry failing; the node has no held routes on this branch"
+note = "With expiry failing, approving a task's update leaves its other held update that is past its window held (status pending, inbox row held), and one set aside stays failed and unreleased."
 
 ["test_held_set_aside.py::test_the_agents_approvals_answer_when_expiry_fails"]
 area = "held_set_aside"
@@ -1792,14 +1795,14 @@ note = "a node test of the agent's approvals route must show that it still lists
 ["test_held_set_aside.py::test_the_held_routes_answer_when_expiry_fails"]
 area = "held_set_aside"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/api/held.rs::an_item_that_cant_expire_doesnt_lock_the_human_out"]
 candidates = [
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
     "runtime/tests/held_queue_vectors.rs::the_held_queue_answers_what_the_python_does_step_by_step",
 ]
-note = "a node test of the human's held routes must show that each still answers when the expiry pass before it fails, the failure logged as held_expiry_failed; the node has no held routes on this branch"
+note = "The node's held routes still answer when the expiry pass before them fails: the failure is logged as held_expiry_failed by its kind, the others are listed, read and decided."
 
 ["test_held_set_aside.py::test_the_held_routes_answer_with_a_corrupt_row"]
 area = "held_set_aside"
