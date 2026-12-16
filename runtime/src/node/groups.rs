@@ -26,7 +26,6 @@ use crate::forkwatch;
 use crate::freshness;
 use crate::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost,
-    RevokeFailure, Revoked,
 };
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport};
@@ -40,9 +39,6 @@ use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
 const HOLDS: &str = "holds";
 /// A succession after a commit (`Succession.after_commit`).
 const SUCCESSION: &str = "succession";
-/// Closing an invite: its secret, its join requests and its revocation at
-/// the relay.
-const INVITES: &str = "invites";
 /// What a core error that would repeat on every try reads as: the message
 /// fails alone (Python's `_transient`).
 const CORE_REFUSED: &str = "core refused: ";
@@ -369,27 +365,6 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteHost for GroupsHost<'_, '
 
     fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
         PolicyHost::group(self, group_id)
-    }
-
-    fn forget_secret(&self, _: &str) -> Result<(), GroupError> {
-        Err(self.hit(INVITES))
-    }
-
-    fn forget_invite_requests(&self, _: &str) -> Result<(), GroupError> {
-        Err(self.hit(INVITES))
-    }
-
-    fn forget_ended_invite(&self, invite_id: &str) -> Result<(), GroupError> {
-        self.stored(|tx| membership::forget_ended_invite(tx, invite_id))
-    }
-
-    fn connected(&self) -> bool {
-        self.t.node.link_connected()
-    }
-
-    fn revoke_invite<'r>(&'r self, _: &'r str) -> Revoked<'r> {
-        let _ = self.hit(INVITES);
-        Box::pin(async { Err(RevokeFailure::Other(format!("not_ported: {INVITES}"))) })
     }
 
     /// The group timer, once this transaction commits.
@@ -966,17 +941,10 @@ mod tests {
                 run(h.succession_after_commit(&group, &Json::Null))
             });
             check(HOLDS, &|h| run(h.drop_group_holds(&group)));
-            check(INVITES, &|h| h.forget_secret("s").is_err());
-            check(INVITES, &|h| h.forget_invite_requests("i").is_err());
-            check(INVITES, &|h| {
-                crate::node::apply::run_to_end(h.revoke_invite("i"))
-                    .unwrap()
-                    .is_err()
-            });
             // The first seam hit is the one named.
             let h = GroupsHost::new(t);
             let _ = h.hit_for_tests();
-            let _ = h.forget_secret("s");
+            let _ = crate::node::apply::run_to_end(h.drop_group_holds(&group));
             assert_eq!(h.seam(), Some("tests"));
             // An empty notice is nothing to tell.
             let h = GroupsHost::new(t);
@@ -1163,7 +1131,6 @@ mod tests {
             assert_eq!(PolicyHost::me(&h), node.me());
             assert_eq!(h.mailbox(), node.mailbox());
             assert_eq!(InviteHost::now(&h), t.now_secs());
-            assert!(!h.connected(), "the test node never connects");
             assert!(h.cleanup_departed_roles(), "the config's default");
             assert!(InviteHost::group(&h, &group).unwrap().is_some());
             t.stored(|tx| {
@@ -1229,8 +1196,6 @@ mod tests {
             assert_eq!(row.get("ended_at"), Some(&Json::Null));
             assert_eq!(row.get("ending"), Some(&Json::String("revoked".into())));
             h.void_introductions(&group, "ac:v0:jo").unwrap();
-            h.forget_ended_invite("inv1").unwrap();
-            assert_eq!(h.invites("closed").unwrap().len(), 0);
             h.delete_group_data(&group).unwrap();
             // The core checks a policy change against the group's state.
             let policy = h.with_group(&group, |g, _| g.policy()?.to_json()).unwrap();

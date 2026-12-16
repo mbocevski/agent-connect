@@ -12,7 +12,7 @@ use agentconnect_core::InviteLink;
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::invite::{Invite, InviteSecret};
 use agentconnect_runtime::errors::ApiError;
-use agentconnect_runtime::groups::{GroupError, InviteHost, Revoked};
+use agentconnect_runtime::groups::{GroupError, InviteHost, InviteRevokeHost, Revoked};
 use agentconnect_runtime::invites::{
     AgentInvite, CreateInvite, InviteApiHost, abandon_unregistered_invites, accept_invite,
     create_invite, create_invite_as_human, inspect_invite, rejoin_by_invite, revoke_invite,
@@ -180,6 +180,12 @@ impl InviteHost for Host<'_> {
         }))
     }
 
+    fn wake(&self) {
+        unreachable!("not on these paths")
+    }
+}
+
+impl InviteRevokeHost for Host<'_> {
     fn forget_secret(&self, name: &str) -> Result<(), GroupError> {
         self.step()?;
         self.call(format!("forget_secret:{name}"));
@@ -201,10 +207,6 @@ impl InviteHost for Host<'_> {
     }
 
     fn revoke_invite<'a>(&'a self, _invite_id: &'a str) -> Revoked<'a> {
-        unreachable!("not on these paths")
-    }
-
-    fn wake(&self) {
         unreachable!("not on these paths")
     }
 }

@@ -963,7 +963,7 @@ impl Delay for crate::backoff::Backoff {
     }
 }
 
-/// What closing and revoking invites ask of the rest of the runtime.
+/// What closing invites asks of the rest of the runtime ([`close_invites`]).
 pub trait InviteHost {
     /// The clock, in unix seconds.
     fn now(&self) -> i64;
@@ -989,6 +989,17 @@ pub trait InviteHost {
     /// The store's.
     fn group(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, GroupError>;
 
+    /// Wake the invite timer once the caller's transaction commits.
+    fn wake(&self);
+}
+
+/// What revoking closed invites asks besides ([`revoke_closed_invites`]):
+/// deleting their secrets, forgetting their join requests and revoking them
+/// at the relay. Only the invite timer has it, outside any transaction:
+/// a host that runs inside a commit's transaction has [`InviteHost`] only,
+/// so nothing on a commit's path can revoke at the relay or delete a
+/// secret.
+pub trait InviteRevokeHost: InviteHost {
     /// Delete a secret whose invite ended, or keep its name to delete
     /// later (`_forget_secret`).
     ///
@@ -1017,9 +1028,6 @@ pub trait InviteHost {
 
     /// Revoke an invite at the relay.
     fn revoke_invite<'a>(&'a self, invite_id: &'a str) -> Revoked<'a>;
-
-    /// Wake the invite timer once the caller's transaction commits.
-    fn wake(&self);
 }
 
 /// Close this instance's open invites for the group, because it may no
@@ -1063,7 +1071,7 @@ pub fn close_invites<H: InviteHost + ?Sized>(
 /// # Errors
 ///
 /// The store's, or a revocation that failed other than with a relay code.
-pub async fn revoke_closed_invites<H: InviteHost + ?Sized>(
+pub async fn revoke_closed_invites<H: InviteRevokeHost + ?Sized>(
     host: &H,
     delay: &mut (dyn Delay + Send),
 ) -> Result<Option<f64>, GroupError> {
