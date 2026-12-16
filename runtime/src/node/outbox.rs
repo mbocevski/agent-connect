@@ -391,7 +391,7 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         _: &'a OutboxRow,
         _: &'a GroupRow,
     ) -> BoxFuture<'a, Result<Ran, Stop>> {
-        ready(Err(seam("leave proposals: groups")))
+        ready(Err(seam("leave proposals")))
     }
 
     /// The row's state; a floor grant's write taken back is the floor's
@@ -403,7 +403,7 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         unsent: Option<(&str, &str)>,
     ) -> Result<Option<Json>, Stop> {
         if unsent.is_some() {
-            return Err(seam("the floor's unsent grant"));
+            return Err(seam("floor unsent grant"));
         }
         self.node
             .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
@@ -420,7 +420,7 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
 
     /// Only the floor's events come here (its unsent grant): its port.
     fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
-        ready(Err(seam("the floor's events")))
+        ready(Err(seam("floor events")))
     }
 
     /// The SAS runs hear of it (`Sas.on_send_failed`), in a transaction
@@ -594,7 +594,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
     }
 
     fn floor_confirmed(&self, _: &str, _: &str) -> Result<(), Stop> {
-        Err(seam("the floor's confirmation"))
+        Err(seam("floor confirmation"))
     }
 
     /// The seal steps in one transaction; rolled back whole if a seam was
@@ -629,7 +629,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
 
     /// Only the floor's events come here: its port.
     fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
-        ready(Err(seam("the floor's events")))
+        ready(Err(seam("floor events")))
     }
 
     /// Sent outside any transaction. Nothing goes once a seam was reached.
@@ -660,7 +660,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
 
     /// What a group's refusal does to it: groups.
     fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
-        ready(Err(seam("a group's refusal: groups")))
+        ready(Err(seam("group refusal")))
     }
 
     fn bump_messages(&self, group_id: &str) -> Result<(), Stop> {
@@ -723,7 +723,7 @@ struct Seal<'s, 'n, T: Transport + 'static, M: Timer + 'static> {
 impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, T, M> {
     /// The floor's: a grant waits for it.
     fn floor_seal(&mut self, _: &str, _: &mut Json, _: u64) -> Result<Option<Json>, Stop> {
-        self.app.hit("the floor's seal");
+        self.app.hit("floor seal");
         Err(Stop::Transient)
     }
 

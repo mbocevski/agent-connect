@@ -1456,10 +1456,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .unwrap();
     assert_eq!(counted, [vec![SqlValue::Integer(0)]]);
     assert!(records().lock().unwrap().iter().any(|r| {
-        r.event == "not_ported"
-            && r.fields
-                .iter()
-                .any(|(k, v)| k == "owner" && v == "floor: porter3")
+        r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == "floor")
     }));
 
     // The checks before the core would mark the group out of sync after

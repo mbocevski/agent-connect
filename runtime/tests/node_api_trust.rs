@@ -627,9 +627,7 @@ async fn a_knock_to_fail(status: &str) {
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
     };
-    rolls_back(&node, "knocks: porter", || {
-        node.trust_rule_remove(&human, "pinned")
-    });
+    rolls_back(&node, "knocks", || node.trust_rule_remove(&human, "pinned"));
     node.stop().await;
 }
 
@@ -650,7 +648,7 @@ async fn a_delivery_waiting_rolls_the_revoke_back() {
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
     };
-    rolls_back(&node, "deliveries: porter2", || {
+    rolls_back(&node, "deliveries", || {
         node.trust_revoke(&human, &group, None, false, false)
     });
     node.stop().await;

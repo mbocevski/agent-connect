@@ -26,7 +26,7 @@ use crate::store::policy::{AuditRow, audit_add};
 use crate::succession::{KIND, Sender, SuccessionHost};
 
 /// The port of what the succession sends: its routes' votes and commits.
-const SENDING: &str = "send: the send path";
+const SENDING: &str = "send path";
 
 /// The succession's host over a message's transaction.
 pub(super) struct SuccessionNode<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -435,7 +435,7 @@ mod tests {
             assert_eq!(h.group_or_raise(&group).unwrap_err().code, "not_ported");
             assert!(h.sign_vote(&[], &[], "o", 0, 1).is_err());
             assert_eq!(h.seam(), Some(SENDING), "the first stays");
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
         assert_eq!(
             count(
@@ -466,7 +466,7 @@ mod tests {
         };
         let _ = node.transact(None, |t| {
             SuccessionNode::new(t).wake_groups();
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
         assert!(!woken(&node), "rolled back: not woken");
         node.transact(None, |t| {
@@ -495,7 +495,7 @@ mod tests {
                 matches!(emitted, Err(StorageError::Backend(_))),
                 "{emitted:?}"
             );
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("test roll back"))
         });
         assert_eq!(
             core_policy(None, &[0; 16]),
@@ -518,7 +518,7 @@ mod tests {
         for _ in 0..=VOTES_PER_MINUTE {
             let _ = node.transact(None, |t| {
                 on_vote(t, &group, PEER, &malformed)?;
-                Err::<(), _>(not_ported("test: roll back"))
+                Err::<(), _>(not_ported("test roll back"))
             });
         }
         receive(&node, &group, "v-1", PEER, &json!({})).await;
@@ -577,7 +577,7 @@ mod tests {
         let inner = vote_of(PEER, &json!({}));
         let rolled_back = node.transact(None, |t| {
             on_vote(t, &group, PEER, &Json::from(&inner))?;
-            Err::<(), _>(not_ported("test: a transient failure"))
+            Err::<(), _>(not_ported("test a transient failure"))
         });
         assert!(rolled_back.is_err());
         assert_eq!(audited(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");

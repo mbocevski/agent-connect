@@ -250,7 +250,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         };
         if floor == "moderated" {
             // Its effective moderator and holder are the floor register's.
-            return Err(not_ported("floor: porter3"));
+            return Err(not_ported("floor"));
         }
         let mut addressed = addressed_to_me(
             floor,
@@ -589,7 +589,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
 
     /// Judging a grant on its epoch's facts is the floor register's.
     fn floor_ignores(&self, _: u64, _: &str, _: &str, _: &Map<String, Value>) -> bool {
-        self.seam("floor: porter3");
+        self.seam("floor");
         true
     }
 
@@ -1288,7 +1288,7 @@ mod tests {
             .apply_for_test(&group, "v-2", |a| {
                 let alert = a.violation(PEER, "malformed").unwrap();
                 assert!(alert.is_some(), "the threshold was reached");
-                Some(Err(not_ported("test: a seam after the count")))
+                Some(Err(not_ported("test a seam after the count")))
             })
             .unwrap_err();
         assert!(failed.reason.starts_with("not_ported"));
@@ -1838,7 +1838,7 @@ mod tests {
             };
             let failed = deciding.finish(Ok(made)).unwrap_err();
             assert_eq!(failed.kind, Kind::NotServed);
-            assert_eq!(failed.reason, "not_ported:floor: porter3");
+            assert_eq!(failed.reason, "not_ported:floor");
             Ok::<_, Failure>(())
         })
         .unwrap();
