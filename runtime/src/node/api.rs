@@ -645,6 +645,37 @@ mod tests {
         assert_eq!((refused.status, refused.code.as_str()), (500, "internal"));
     }
 
+    /// A pending held row the store can't read doesn't fail the status: it
+    /// is left out of the count, as the held timer sets it aside. A row
+    /// whose hold id itself can't be read is a corrupt store, as anywhere
+    /// else: the status answers 500.
+    #[tokio::test]
+    async fn a_held_row_that_cant_be_read_is_left_out_of_the_status() {
+        let (_dir, node, group) = node();
+        let until = node.now_secs() + 3600;
+        let hold = |hold_id: &str, payload: &str| {
+            format!(
+                "INSERT INTO held (hold_id, group_id, direction, sender, msg_id, kind, size, \
+                 payload, created_at, expires_at) VALUES ({hold_id}, '{group}', 'in', \
+                 'ac:v0:peer', {hold_id}, 'a2a.message', 2, {payload}, 0, {until})"
+            )
+        };
+        node.tx(|tx| {
+            tx.execute(&hold("'h-good'", "'{}'"), &[])?;
+            tx.execute(&hold("'h-bad'", "'{'"), &[]).map(drop)
+        })
+        .unwrap();
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let got = serde_json::Value::from(&node.status(&Caller::Human(human)).unwrap());
+        assert_eq!(got["held_messages"], 1, "{got}");
+        node.tx(|tx| tx.execute(&hold("X'00'", "'{}'"), &[]).map(drop))
+            .unwrap();
+        let human = proof.admit("human token").unwrap();
+        let refused = node.status(&Caller::Human(human)).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (500, "internal"));
+    }
+
     /// A stored `last_online` that isn't a number is a corrupt store, as
     /// Python's `int()` of it fails: the status answers 500.
     #[tokio::test]
