@@ -715,6 +715,20 @@ pub(super) mod tests {
         node.transact(None, |t| t.step(|| t.step(|| start(t))))
             .unwrap();
         assert_eq!(runs(), 1, "the run kept");
+        // A transaction that touched the runs before a step that fails keeps
+        // its own mark: only the step's is given back.
+        node.transact(None, |t| {
+            node.with_runs(t, Some(&group), |_, _| Ok(()))?;
+            let failed: Result<(), Failure> = t.step(|| Err(failed()));
+            assert!(failed.is_err());
+            assert!(
+                t.sas_mark.borrow().is_some(),
+                "the transaction's mark stays"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(runs(), 1);
     }
 
     /// A start in a node transaction: its run, once it commits; none, its

@@ -911,24 +911,24 @@ mod step_tests {
     fn a_failed_steps_after_commit_actions_never_run() {
         let (_dir, node, _group) = node();
         let (ran, undone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // One action for both steps: what only the failed step queued never
+        // runs, and what the kept one queued does.
+        let count = |counter: &Arc<AtomicUsize>, by: usize| -> after_commit::Action {
+            let counter = Arc::clone(counter);
+            Box::new(move || {
+                counter.fetch_add(by, Ordering::SeqCst);
+            })
+        };
         node.transact(None, |t| {
             let out: Result<(), Failure> = t.step(|| {
-                let (ran, undone) = (Arc::clone(&ran), Arc::clone(&undone));
-                after_commit::after_commit(Box::new(move || {
-                    ran.fetch_add(1, Ordering::SeqCst);
-                }));
-                after_commit::on_rollback(Box::new(move || {
-                    undone.fetch_add(1, Ordering::SeqCst);
-                }));
+                after_commit::after_commit(count(&ran, 1));
+                after_commit::on_rollback(count(&undone, 1));
                 Err(failed())
             });
             assert!(out.is_err());
             assert_eq!(undone.load(Ordering::SeqCst), 1, "undone with the step");
             t.step(|| {
-                let ran = Arc::clone(&ran);
-                after_commit::after_commit(Box::new(move || {
-                    ran.fetch_add(10, Ordering::SeqCst);
-                }));
+                after_commit::after_commit(count(&ran, 10));
                 Ok(())
             })?;
             assert_eq!(
@@ -945,5 +945,13 @@ mod step_tests {
             "only the kept step's action ran"
         );
         assert_eq!(undone.load(Ordering::SeqCst), 1);
+    }
+
+    /// A savepoint that can't be opened or closed fails the step as the
+    /// store's failure, retried as any other.
+    #[test]
+    fn a_savepoint_failure_is_the_stores() {
+        let Stepped(failure) = Stepped::from(StorageError::Backend("closed".into()));
+        assert_eq!(failure, storage(StorageError::Backend("closed".into())));
     }
 }

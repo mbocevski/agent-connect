@@ -1106,6 +1106,7 @@ mod tests {
     /// paused.
     #[test]
     fn a_trip_that_fails_leaves_nothing_and_the_message_fails_alone() {
+        let records = crate::node::test_support::log_records();
         let (_dir, node, group) = node();
         node.databases()
             .unwrap()
@@ -1127,6 +1128,12 @@ mod tests {
             ),
             vec![vec![SqlValue::Integer(0)]]
         );
+        // Logged by the group's tag only (`_guard_failed`).
+        let tag = crate::log::hid_str(Some(&group));
+        assert!(records.lock().unwrap().iter().any(|r| {
+            r.event == "loop_guard_failed"
+                && r.fields.iter().any(|(k, v)| k == "group" && *v == tag)
+        }));
     }
 
     /// A commit the core merged, or one this member is behind on, that
