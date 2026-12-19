@@ -1312,6 +1312,160 @@ pub(super) mod tests {
         assert_eq!(view["sas"]["emoji_indices"], json!(direct.emoji_indices()));
     }
 
+    /// A peer joined into the node's group through an invite of the
+    /// node's, in the core: its identity and instance id.
+    fn joined_member(node: &Native, gid: &[u8]) -> (String, u64) {
+        use std::sync::Arc;
+
+        use agentconnect_core::clock::FakeClock;
+        use agentconnect_core::group::Client;
+        use agentconnect_core::rng::Rng;
+        use agentconnect_core::{Identity, Invite, MemoryStore};
+
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node/sas route member");
+        let id = Identity::generate(&rng).unwrap();
+        let inst = id.create_instance(&rng, client.clock()).unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node/sas route member client"),
+            inst,
+            clock,
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(gid).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        (
+            joiner.instance().identity().to_owned(),
+            joiner.instance().instance_id(),
+        )
+    }
+
+    /// A whole comparison driven through the local API's router, as the
+    /// human's client drives it: the run started by the route (its id the
+    /// one the answer gives), the peer's start said, the exchange done, the
+    /// code read by the route, and the member marked verified by the route
+    /// with that run. The recorded route cases can't start a run (its id is
+    /// drawn at random), so this is where marking verified is pinned end to
+    /// end.
+    #[tokio::test]
+    async fn a_member_is_verified_through_the_routes() {
+        use std::sync::Arc;
+
+        use agentconnect_core::rng::Rng;
+
+        use crate::api_server::head::{end_of_head, parse};
+        use crate::api_server::router::Router;
+        use crate::api_server::{Conn, Routes};
+        use crate::tokens::HUMAN_TOKEN_FILE;
+
+        let (dir, node, group) = node();
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let (them, instance_id) = joined_member(&node, &gid);
+        let instance = format!("{instance_id:016x}");
+        with_member(&node, &group, &them, &instance);
+        let token = std::fs::read_to_string(dir.path().join(HUMAN_TOKEN_FILE))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let node = Arc::new(node);
+        let router = Router::new(Arc::clone(&node));
+        let conn = Conn {
+            restricted: false,
+            peer: None,
+            human_allowed: true,
+            restricted_allowed: false,
+        };
+        let call = async |method: &str, target: String, body: Value| {
+            let body = body.to_string();
+            let text = format!(
+                "{method} {target} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let n = end_of_head(text.as_bytes()).unwrap().unwrap();
+            let head = parse(&text.as_bytes()[..n]).unwrap();
+            let Ok(found) = router.route(&head, &conn) else {
+                panic!("{target}: refused")
+            };
+            let answer = router.run(found, body.into_bytes()).await;
+            let payload = Value::from(&answer.payload);
+            assert_eq!(answer.status, 200, "{target}: {payload}");
+            payload
+        };
+        let g = format!("/v0/groups/{group}");
+        // The peer's commitment first, so the run pairs at once.
+        let theirs = Rng::for_test("node/sas route member nonce")
+            .array::<32>()
+            .unwrap();
+        let commitment = core_sas::commitment(&gid, 1, &them, instance_id, &node.me(), &theirs);
+        let from = (them.as_str(), instance.as_str(), 1);
+        receive_from(
+            &node,
+            &group,
+            from,
+            "control.sas_commit",
+            &json!({"commitment": b64(&commitment), "epoch": 1, "peer": node.me()}),
+        );
+        let started = call("POST", format!("{g}/members/{them}/sas"), json!({})).await;
+        let run = started["run"].as_str().unwrap().to_owned();
+        let said = call(
+            "POST",
+            format!("{g}/sas/runs/{run}/peer-started"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(said["peer_started"], true, "{said}");
+        // The relay takes this instance's commitment, its reveal is sealed,
+        // and the peer's reveal completes the exchange.
+        let (meta, body) = queued(&node, "control.sas_commit");
+        node.transact(None, |t| node.sas_sent(t, &meta)).unwrap();
+        let (reveal, _) = queued(&node, "control.sas_reveal");
+        node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
+            .unwrap();
+        receive_from(
+            &node,
+            &group,
+            from,
+            "control.sas_reveal",
+            &json!({"answers": body["commitment"], "epoch": 1, "nonce": b64(&theirs)}),
+        );
+        let shown = call("GET", format!("{g}/sas/runs/{run}"), json!({})).await;
+        assert_eq!(shown["state"], "done", "{shown}");
+        let marked = call(
+            "POST",
+            format!("{g}/members/{them}/verify"),
+            json!({"run": run}),
+        )
+        .await;
+        assert_eq!(marked, json!({"verified": true}));
+        let member = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| members::of(tx, &group))
+            .unwrap()
+            .into_iter()
+            .find(|m| m.identity == them)
+            .unwrap();
+        assert!(member.verified);
+        assert_eq!(member.verified_epoch, Some(1));
+    }
+
     /// A store that fails under the runs: recovery fails as the store's,
     /// and an event the host can't record fails the call that raised it,
     /// the first failure kept.
