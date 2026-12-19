@@ -628,3 +628,156 @@ mod tests {
         .unwrap();
     }
 }
+
+/// What a failed step ([`InTx::step`]) keeps and gives back.
+#[cfg(test)]
+mod step_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::node::test_support::{Native, node, query};
+    use crate::platform::{NativeTransport, SqlValue, TokioTimer};
+
+    fn raise(
+        t: &InTx<'_, NativeTransport, TokioTimer>,
+        group: &str,
+        n: i64,
+    ) -> Result<(), Failure> {
+        t.emit(
+            Some(group),
+            "step_probe",
+            Some(&format!("probe/{n}")),
+            &Json::Object(vec![("n".into(), Json::Number(n.into()))]),
+        )
+    }
+
+    /// The probe events recorded, by their `n`, in order.
+    fn recorded(node: &Native) -> Vec<SqlValue> {
+        query(
+            node,
+            "SELECT json_extract(data, '$.n') FROM events WHERE type = 'step_probe' ORDER BY seq",
+        )
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    }
+
+    fn told(t: &InTx<'_, NativeTransport, TokioTimer>) -> Vec<String> {
+        t.batch
+            .borrow()
+            .iter()
+            .map(|e| e.event_id.clone())
+            .collect()
+    }
+
+    fn failed() -> Failure {
+        storage("the step fails")
+    }
+
+    /// A step that fails keeps none of the events raised in it, while those
+    /// raised before it, and after it, are recorded and told once the
+    /// transaction commits.
+    #[test]
+    fn a_failed_step_drops_its_events_and_keeps_the_ones_around_it() {
+        let (_dir, node, group) = node();
+        node.transact(Some("probe"), |t| {
+            raise(t, &group, 1)?;
+            let before = told(t);
+            let out: Result<(), Failure> = t.step(|| {
+                raise(t, &group, 2)?;
+                Err(failed())
+            });
+            assert!(out.is_err());
+            assert_eq!(told(t), before, "only what came before is told");
+            raise(t, &group, 3)?;
+            assert_eq!(told(t).len(), 2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            recorded(&node),
+            [SqlValue::Integer(1), SqlValue::Integer(3)]
+        );
+    }
+
+    /// Nested steps: an inner step that fails drops only its own events,
+    /// the outer one keeping its own; an outer step that fails drops all of
+    /// them, the inner step's that succeeded included.
+    #[test]
+    fn nested_steps_drop_only_what_failed() {
+        let (_dir, node, group) = node();
+        node.transact(Some("probe"), |t| {
+            t.step(|| {
+                raise(t, &group, 1)?;
+                let inner: Result<(), Failure> = t.step(|| {
+                    raise(t, &group, 2)?;
+                    Err(failed())
+                });
+                assert!(inner.is_err());
+                raise(t, &group, 3)
+            })?;
+            assert_eq!(told(t).len(), 2);
+            let outer: Result<(), Failure> = t.step(|| {
+                raise(t, &group, 4)?;
+                t.step(|| raise(t, &group, 5))?;
+                Err(failed())
+            });
+            assert!(outer.is_err());
+            assert_eq!(
+                told(t).len(),
+                2,
+                "the outer step's events go, its inner one's too"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            recorded(&node),
+            [SqlValue::Integer(1), SqlValue::Integer(3)]
+        );
+    }
+
+    /// What a failed step defers never runs, and what it asked undone on a
+    /// rollback runs at once; what a step that succeeded defers runs once
+    /// the transaction commits.
+    #[test]
+    fn a_failed_steps_after_commit_actions_never_run() {
+        let (_dir, node, _group) = node();
+        let (ran, undone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        node.transact(None, |t| {
+            let out: Result<(), Failure> = t.step(|| {
+                let (ran, undone) = (Arc::clone(&ran), Arc::clone(&undone));
+                after_commit::after_commit(Box::new(move || {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                }));
+                after_commit::on_rollback(Box::new(move || {
+                    undone.fetch_add(1, Ordering::SeqCst);
+                }));
+                Err(failed())
+            });
+            assert!(out.is_err());
+            assert_eq!(undone.load(Ordering::SeqCst), 1, "undone with the step");
+            t.step(|| {
+                let ran = Arc::clone(&ran);
+                after_commit::after_commit(Box::new(move || {
+                    ran.fetch_add(10, Ordering::SeqCst);
+                }));
+                Ok(())
+            })?;
+            assert_eq!(
+                ran.load(Ordering::SeqCst),
+                0,
+                "nothing runs before the commit"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            10,
+            "only the kept step's action ran"
+        );
+        assert_eq!(undone.load(Ordering::SeqCst), 1);
+    }
+}
