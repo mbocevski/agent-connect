@@ -45,6 +45,10 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     forget: RefCell<Vec<String>>,
     /// Whether to wake the outbox once it commits.
     outbox: Cell<bool>,
+    /// For each open step ([`InTx::step`]), innermost last, where the SAS
+    /// runs were when it first changed them ([`Node::with_runs`]): `None`
+    /// until it does.
+    pub(super) step_runs: RefCell<Vec<Option<crate::sas::run::Mark>>>,
 }
 
 impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
@@ -133,6 +137,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
             outbox: Cell::new(false),
             sas_mark: RefCell::new(None),
             forget: RefCell::new(Vec::new()),
+            step_runs: RefCell::new(Vec::new()),
         }
     }
 
@@ -174,19 +179,26 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     }
 
     /// Run `f` as one step of the transaction (a savepoint): if it fails,
-    /// none of its writes are kept and none of the events it raised are
-    /// told, even if the caller goes on and commits.
+    /// nothing of it is kept, even if the caller goes on and commits. Its
+    /// writes roll back, and so does all it deferred to the commit
+    /// ([`Deferred`]): the events it raised aren't told, the groups it
+    /// asked to forget aren't forgotten, the wakes it asked for aren't
+    /// rung, and the SAS runs it changed are put back. What it queued with
+    /// [`after_commit::after_commit`] never runs, and what it queued with
+    /// [`after_commit::on_rollback`] runs at once. Steps nest.
     ///
     /// # Errors
     ///
     /// `f`'s failure, or the savepoint's.
     pub(super) fn step<R>(&self, f: impl FnOnce() -> Result<R, Failure>) -> Result<R, Failure> {
-        let raised = self.batch.borrow().len();
+        let at = Deferred::of(self);
+        self.step_runs.borrow_mut().push(None);
         let out =
             crate::store::borrowed_savepoint(|op| op(&mut **self.lend()), || f().map_err(Stepped))
                 .map_err(|Stepped(f)| f);
+        let runs = self.step_runs.borrow_mut().pop().flatten();
         if out.is_err() {
-            self.batch.borrow_mut().truncate(raised);
+            at.give_back(self, runs);
         }
         out
     }
@@ -209,6 +221,61 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         let mut batch = self.batch.borrow_mut();
         self.node
             .emit_batched(&recorder, group_id, kind, cause, data, &mut batch)
+    }
+}
+
+/// Where each thing a transaction defers to its commit stood when a step
+/// began ([`InTx::step`]), to give back what the step added if it fails.
+struct Deferred {
+    raised: usize,
+    wake: bool,
+    outbox: bool,
+    forget: usize,
+    sas_marked: bool,
+}
+
+impl Deferred {
+    fn of<T: Transport + 'static, M: Timer + 'static>(t: &InTx<'_, T, M>) -> Self {
+        // Every field is named, so one added to `InTx` doesn't compile here
+        // until it says whether a failed step gives it back.
+        let InTx {
+            node: _,
+            databases: _,
+            tx: _,
+            now: _,
+            batch,
+            wake,
+            sas_mark,
+            forget,
+            outbox,
+            step_runs: _, // the step's own slot: given back by `give_back`
+        } = t;
+        Self {
+            raised: batch.borrow().len(),
+            wake: wake.get(),
+            outbox: outbox.get(),
+            forget: forget.borrow().len(),
+            sas_marked: sas_mark.borrow().is_some(),
+        }
+    }
+
+    /// Give back what a failed step added; `runs`: where the SAS runs were
+    /// when it first changed them, if it did.
+    fn give_back<T: Transport + 'static, M: Timer + 'static>(
+        self,
+        t: &InTx<'_, T, M>,
+        runs: Option<crate::sas::run::Mark>,
+    ) {
+        t.batch.borrow_mut().truncate(self.raised);
+        t.wake.set(self.wake);
+        t.outbox.set(self.outbox);
+        t.forget.borrow_mut().truncate(self.forget);
+        if let Some(mark) = runs {
+            t.node.sas_back_to(mark);
+        }
+        if !self.sas_marked {
+            *t.sas_mark.borrow_mut() = None;
+        }
     }
 }
 
@@ -403,6 +470,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     sas_mark: RefCell::new(None),
                     forget: RefCell::new(Vec::new()),
                     outbox: Cell::new(false),
+                    step_runs: RefCell::new(Vec::new()),
                 };
                 // The SAS runs go back with a body that fails or panics, while
                 // the store is still this transaction's: no other one sees them
@@ -729,6 +797,74 @@ mod step_tests {
         node.transact(Some("probe-kept"), |t| raise(t, &group, 2))
             .unwrap();
         assert_eq!(recorded(&node), [SqlValue::Integer(2)]);
+    }
+
+    /// A group a failed step asked to forget isn't forgotten once the
+    /// transaction commits: the core keeps it, as the store does (the
+    /// security review's probe). One asked outside a step is.
+    #[test]
+    fn a_failed_steps_forget_group_is_dropped() {
+        let (_dir, node, group) = node();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        let in_core = |node: &Native| {
+            node.databases()
+                .unwrap()
+                .client()
+                .lock()
+                .unwrap()
+                .load_group(&gid)
+                .unwrap()
+                .is_some()
+        };
+        assert!(in_core(&node), "the fixture's group is in the core");
+        node.transact(None, |t| {
+            let out: Result<(), Failure> = t.step(|| {
+                t.forget_group_later(&group);
+                Err(failed())
+            });
+            assert!(out.is_err());
+            assert!(t.raised_nothing());
+            Ok(())
+        })
+        .unwrap();
+        assert!(in_core(&node), "a rolled-back step's forget doesn't run");
+        node.transact(None, |t| {
+            t.forget_group_later(&group);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!in_core(&node), "one outside a step does");
+    }
+
+    /// The wakes a failed step asked for aren't rung once the transaction
+    /// commits: neither the delivery workers' nor the outbox's. Those asked
+    /// before it stay asked.
+    #[test]
+    fn a_failed_steps_wakes_are_not_rung() {
+        let (_dir, node, _group) = node();
+        let (delivery, outbox) = (node.delivery_wakes(), node.outbox_wakes());
+        node.transact(None, |t| {
+            let out: Result<(), Failure> = t.step(|| {
+                t.wake_delivery();
+                t.wake_outbox();
+                Err(failed())
+            });
+            assert!(out.is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(node.delivery_wakes(), delivery, "no delivery wake");
+        assert_eq!(node.outbox_wakes(), outbox, "no outbox wake");
+        node.transact(None, |t| {
+            t.wake_delivery();
+            t.wake_outbox();
+            let out: Result<(), Failure> = t.step(|| Err(failed()));
+            assert!(out.is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert!(node.delivery_wakes() > delivery, "asked before the step");
+        assert!(node.outbox_wakes() > outbox, "asked before the step");
     }
 
     /// Nested steps: an inner step that fails drops only its own events,

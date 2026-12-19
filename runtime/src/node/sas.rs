@@ -388,6 +388,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 *pending = Some(runs.mark());
             }
         }
+        // And for each open step that hadn't changed them yet, so a step
+        // that fails puts them back ([`InTx::step`]).
+        for slot in t.step_runs.borrow_mut().iter_mut().filter(|s| s.is_none()) {
+            *slot = Some(runs.mark());
+        }
         let mut host = SasHost::new(t);
         let out = f(&mut host, &mut runs).map_err(|e| failure(group_id, &e));
         let out = match (out, host.take_failed()) {
@@ -587,8 +592,10 @@ pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::inbound::Kind;
     use crate::node::test_support::{Native, node};
-    use crate::platform::{SqlValue, Storage as _};
+    use crate::node::tx::InTx;
+    use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
     use crate::sas::run::RunError;
     use crate::tokens::HumanDigest;
 
@@ -641,6 +648,73 @@ pub(super) mod tests {
             panic!("a count")
         };
         n
+    }
+
+    /// A run started in a step that then fails is put back with the step
+    /// ([`InTx::step`]), even though the transaction around it commits; the
+    /// transaction is left as if it never touched the runs. Nested: an inner
+    /// step that started one and failed gives it back while the outer step
+    /// commits; an outer step that fails gives back what an inner step that
+    /// succeeded started.
+    #[tokio::test]
+    async fn a_failed_step_puts_the_runs_back() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let failed = || Failure {
+            kind: Kind::Fails,
+            group_id: None,
+            reason: "test".into(),
+        };
+        let start = |t: &InTx<'_, NativeTransport, TokioTimer>| {
+            node.with_runs(t, Some(&group), |h, runs| {
+                Ok(run::start(&human, h, runs, &group, &peer(), None, false).unwrap())
+            })
+            .map(drop)
+        };
+        let runs = || node.sas_runs().lock().unwrap().len();
+        // One step that fails.
+        node.transact(None, |t| {
+            let out = t.step(|| {
+                start(t)?;
+                Err::<(), _>(failed())
+            });
+            assert!(out.is_err());
+            assert!(t.sas_mark.borrow().is_none(), "as if never touched");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(runs(), 0, "the failed step's run is gone");
+        // An inner step fails, the outer one commits.
+        node.transact(None, |t| {
+            t.step(|| {
+                let inner = t.step(|| {
+                    start(t)?;
+                    Err::<(), _>(failed())
+                });
+                assert!(inner.is_err());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(runs(), 0, "the inner step's run is gone");
+        // An inner step succeeds, the outer one fails.
+        node.transact(None, |t| {
+            let outer = t.step(|| {
+                t.step(|| start(t))?;
+                Err::<(), _>(failed())
+            });
+            assert!(outer.is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(runs(), 0, "the outer step takes the inner one's run");
+        // Both succeed: the run is kept.
+        node.transact(None, |t| t.step(|| t.step(|| start(t))))
+            .unwrap();
+        assert_eq!(runs(), 1, "the run kept");
     }
 
     /// A start in a node transaction: its run, once it commits; none, its
