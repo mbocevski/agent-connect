@@ -658,9 +658,12 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         lock(&self.node.outbox.sched).forget(seq);
     }
 
-    /// What a group's refusal does to it: groups.
-    fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
-        ready(Err(seam("group refusal")))
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        ready(self.node.on_group_refused(group_id, code).map_err(stop_of))
     }
 
     fn bump_messages(&self, group_id: &str) -> Result<(), Stop> {
@@ -921,14 +924,21 @@ pub(super) mod tests {
     /// The relay's answers to a sent message: "not now" keeps it queued (a
     /// paused budget pauses the whole outbox, anything else postpones its
     /// lane); an epoch conflict seals it again in the epoch the group is at
-    /// and sends it; a refusal for good waits for what the group does about
-    /// it (groups' port), queued.
+    /// and sends it; a refusal for good fails it, and goes through the
+    /// group's refusal: `unknown_group` leaves the group out of sync.
     #[tokio::test]
     async fn the_relays_answers_keep_the_row_or_send_it_again() {
-        for (code, state, paused) in [
-            ("rate_limited", "queued", true),
-            ("over_budget", "queued", false),
-            ("forbidden", "queued", false),
+        for (code, state, paused, postponed, out_of_sync) in [
+            ("rate_limited", "queued", true, false, None),
+            ("over_budget", "queued", false, true, None),
+            ("forbidden", "failed", false, false, None),
+            (
+                "unknown_group",
+                "failed",
+                false,
+                false,
+                Some("unknown_group"),
+            ),
         ] {
             let (_dir, node, group, mut peer) = connected().await;
             let msg_id = queue(&node, &group);
@@ -953,9 +963,17 @@ pub(super) mod tests {
                 "{code}: the outbox paused"
             );
             assert_eq!(
-                held.postponed.is_empty(),
-                paused,
+                !held.postponed.is_empty(),
+                postponed,
                 "{code}: its lane postponed"
+            );
+            let reason = query(&node, "SELECT out_of_sync_reason FROM groups");
+            assert_eq!(
+                reason,
+                [vec![
+                    out_of_sync.map_or(SqlValue::Null, |r| SqlValue::Text(r.into()))
+                ]],
+                "{code}: the group"
             );
         }
         let (_dir, node, group, mut peer) = connected().await;
@@ -1117,10 +1135,7 @@ pub(super) mod tests {
         assert!(app.outbox_row(1).unwrap().is_none());
         assert_eq!(app.floor_confirmed(&group, "m"), Err(Stop::Transient));
         assert_eq!(app.notify(Json::Null).await, Err(Stop::Transient));
-        assert_eq!(
-            app.on_group_refused(&group, "x").await,
-            Err(Stop::Transient)
-        );
+        assert_eq!(app.on_group_refused(&group, "x").await, Ok(()));
         app.forget_refusals(1);
         let _ = app.refused(1, "internal");
         app.sas_on_sealed(None);

@@ -446,9 +446,12 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.node.outbox_refused(seq, code)
     }
 
-    /// What a group's refusal does to it: groups.
-    fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("group refusal")) })
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move { self.node.on_group_refused(group_id, code).map_err(stop_of) })
     }
 
     fn emit<'a>(
@@ -460,14 +463,19 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         Box::pin(async move { self.node.outbox_emit(group_id, kind, None, &data) })
     }
 
-    /// Marking a group out of sync: groups.
     fn mark_out_of_sync<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a str,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("group out of sync")) })
+        Box::pin(async move {
+            self.node
+                .transact(Some(group_id), |t| {
+                    Node::mark_out_of_sync(t, group_id, reason, Some(cause), Vec::new())
+                })
+                .map_err(stop_of)
+        })
     }
 
     /// Until the group moved past `built_epoch` (gone, no longer active,
@@ -728,6 +736,77 @@ mod tests {
         assert_eq!(again, Err(Stop::Transient));
         assert!(resent.is_empty(), "never sent twice: {resent:?}");
         assert_eq!(epoch(&node, &group), before + 1);
+    }
+
+    /// A commit the relay refuses for good, end to end through the commit
+    /// host: the row fails, the pending commit is discarded, and the
+    /// group's refusal follows: `unknown_group` leaves the group out of
+    /// sync, `not_member` reports the relay once, any other code leaves the
+    /// group as it is.
+    #[tokio::test]
+    async fn a_commit_refused_for_good_goes_through_the_groups_refusal() {
+        for (code, reason) in [
+            ("unknown_group", Some("unknown_group")),
+            ("forbidden", None),
+            ("not_member", None),
+        ] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let before = epoch(&node, &group);
+            let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused(code)).await;
+            assert_eq!(sent.len(), 1, "{code}");
+            assert_eq!(ran, Ok(Ran::Failed(code.into())), "{code}");
+            assert_eq!(epoch(&node, &group), before, "{code}");
+            assert_eq!(
+                Committer::new(&node).has_pending_commit(&group),
+                Ok(false),
+                "{code}"
+            );
+            assert_eq!(
+                query(&node, "SELECT out_of_sync_reason FROM groups"),
+                [vec![
+                    reason.map_or(SqlValue::Null, |r| SqlValue::Text(r.into()))
+                ]],
+                "{code}"
+            );
+            assert_eq!(
+                query(
+                    &node,
+                    "SELECT COUNT(*) FROM events WHERE type = 'relay_misbehaviour'"
+                ),
+                [vec![SqlValue::Integer(i64::from(code == "not_member"))]],
+                "{code}"
+            );
+        }
+    }
+
+    /// The relay accepts an own commit that can no longer merge (its pending
+    /// commit discarded meanwhile): the commit is lost, and the commit host
+    /// marks the group out of sync from inside the commit's run, once.
+    #[tokio::test]
+    async fn an_own_commit_lost_marks_the_group_from_inside_the_run() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let lose = |frame: &Value| {
+            Committer::new(&node).discard_pending_commit(&group);
+            accepted(frame)
+        };
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, lose).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(ran, Ok(Ran::Failed("out_of_sync".into())));
+        assert_eq!(
+            query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            [vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("own_commit_lost".into())
+            ]]
+        );
+        assert_eq!(
+            query(&node, "SELECT data FROM events WHERE type = 'out_of_sync'"),
+            [vec![SqlValue::Text(
+                r#"{"reason": "own_commit_lost"}"#.into()
+            )]]
+        );
     }
 
     /// The relay's "not now" keeps the same commit, resent under the same
@@ -1170,11 +1249,6 @@ mod tests {
             c.welcome_failed(seq, &row_group, &intent, &approval),
             Err(Stop::Transient)
         );
-        assert_eq!(c.on_group_refused(&group, "x").await, Err(Stop::Transient));
-        assert_eq!(
-            c.mark_out_of_sync(&group, "r", "c").await,
-            Err(Stop::Transient)
-        );
         // Nothing pending: nothing to discard, and nothing merged.
         assert_eq!(
             c.discard_pending_unless_merged(&group, b"x"),
@@ -1189,6 +1263,61 @@ mod tests {
         c.emit(&group, "commit_test", Json::Object(Vec::new()))
             .await
             .unwrap();
+    }
+
+    /// The group's out-of-sync reason and its `out_of_sync` events' data.
+    fn out_of_sync(node: &Memory, group: &str) -> (SqlValue, Vec<Vec<SqlValue>>) {
+        let reason = query(
+            node,
+            &format!("SELECT out_of_sync_reason FROM groups WHERE group_id = '{group}'"),
+        )
+        .remove(0)
+        .remove(0);
+        let events = query(
+            node,
+            "SELECT data FROM events WHERE type = 'out_of_sync' ORDER BY seq",
+        );
+        (reason, events)
+    }
+
+    /// The commit host marks a group out of sync, and acts on a group's
+    /// refusal, as the outbox's other hosts do: a refused send with
+    /// `unknown_group` leaves the group out of sync, and any other code
+    /// leaves it as it is.
+    #[tokio::test]
+    async fn a_lost_commit_or_a_refused_group_marks_the_group() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        assert_eq!(c.on_group_refused(&group, "forbidden").await, Ok(()));
+        assert_eq!(out_of_sync(&node, &group), (SqlValue::Null, Vec::new()));
+        assert_eq!(c.on_group_refused(&group, "unknown_group").await, Ok(()));
+        assert_eq!(
+            out_of_sync(&node, &group),
+            (
+                SqlValue::Text("unknown_group".into()),
+                vec![vec![SqlValue::Text(
+                    r#"{"reason": "unknown_group"}"#.into()
+                )]]
+            )
+        );
+
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let cause = format!("out_of_sync/{group}/own_commit_lost/1");
+        assert_eq!(
+            c.mark_out_of_sync(&group, "own_commit_lost", &cause).await,
+            Ok(())
+        );
+        assert_eq!(
+            out_of_sync(&node, &group),
+            (
+                SqlValue::Text("own_commit_lost".into()),
+                vec![vec![SqlValue::Text(
+                    r#"{"reason": "own_commit_lost"}"#.into()
+                )]]
+            )
+        );
+        assert!(store_group(&node, &group).out_of_sync);
     }
 
     fn store_group(node: &Memory, group: &str) -> GroupRow {

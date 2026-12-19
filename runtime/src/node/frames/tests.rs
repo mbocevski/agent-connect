@@ -302,27 +302,63 @@ async fn not_now_keeps_the_frame_queued() {
     }
 }
 
-/// What other ports do waits for them, queued: a group's registration the
-/// relay refused (groups: the group goes out of sync), a refused send to a
-/// group (groups) and a knock (the knocker's side).
+/// A group's registration the relay refused fails its row and leaves the
+/// group out of sync (`not_created`, with the code), as the Python's
+/// `on_group_create_refused` does.
 #[tokio::test]
-async fn a_refused_registration_and_a_knock_wait_for_their_ports() {
+async fn a_refused_registration_leaves_the_group_out_of_sync() {
     let (_dir, node, group, mut peer) = connected().await;
     let create = json!({"t": "group.create", "group_id": group, "epoch": 0, "msg_id": "m-create"});
     let seq = frame_row(&node, &create, "m-create");
     let relay = answer(&mut peer, refusal("quota_exceeded"));
     tokio::join!(step(&node), relay);
-    assert_eq!(state(&node, seq), "queued");
-    write(&node, "DELETE FROM outbox");
-    // A group-bound send queued as a frame (a leave proposal) the relay
-    // refused: what that does to the group is groups'.
+    assert_eq!(state(&node, seq), "failed");
+    assert_eq!(
+        text(
+            &node,
+            "SELECT out_of_sync_reason FROM groups WHERE out_of_sync = 1"
+        )
+        .as_deref(),
+        Some("not_created")
+    );
+    let event = text(&node, "SELECT data FROM events WHERE type = 'out_of_sync'").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&event).unwrap(),
+        json!({"reason": "not_created", "code": "quota_exceeded"})
+    );
+}
+
+/// A group-bound send queued as a frame (a leave proposal) that the relay
+/// refused for good fails its row and goes through the group's refusal: a
+/// relay that says this member isn't one is reported, and the group stays
+/// in sync, as the Python's `on_group_refused` does.
+#[tokio::test]
+async fn a_refused_group_send_goes_through_the_groups_refusal() {
+    let (_dir, node, group, mut peer) = connected().await;
     let leave =
         json!({"t": "send", "env": {"kind": "proposal", "group_id": group, "msg_id": "m-leave"}});
     let seq = frame_row(&node, &leave, "m-leave");
     let relay = answer(&mut peer, refusal("not_member"));
     tokio::join!(step(&node), relay);
-    assert_eq!(state(&node, seq), "queued");
-    write(&node, "DELETE FROM outbox");
+    assert_eq!(state(&node, seq), "failed");
+    assert_eq!(
+        text(
+            &node,
+            "SELECT type FROM events WHERE type = 'relay_misbehaviour'"
+        )
+        .as_deref(),
+        Some("relay_misbehaviour")
+    );
+    assert_eq!(
+        text(&node, "SELECT group_id FROM groups WHERE out_of_sync = 1"),
+        None
+    );
+}
+
+/// A knock waits for the knocker's side, queued.
+#[tokio::test]
+async fn a_knock_waits_for_its_port() {
+    let (_dir, node, _group, _peer) = connected().await;
     let knock = json!({"t": "knock", "door_id": "d", "env": {}});
     let seq = frame_row(&node, &knock, "m-knock");
     step(&node).await;

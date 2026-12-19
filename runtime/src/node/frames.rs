@@ -58,18 +58,24 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameHost for Frames<'_, T, M> 
         self.node.outbox_refused(seq, code)
     }
 
-    /// A group the relay wouldn't register goes out of sync: groups.
     fn on_group_create_refused<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
+        group_id: &'a str,
+        code: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        ready(Err(seam("group refusal")))
+        ready(
+            self.node
+                .on_group_create_refused(group_id, code)
+                .map_err(stop_of),
+        )
     }
 
-    /// What a group's refusal does to it: groups.
-    fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
-        ready(Err(seam("group refusal")))
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        ready(self.node.on_group_refused(group_id, code).map_err(stop_of))
     }
 
     fn finish_join(&self, invite_id: &str, status: &str) -> Result<(), Stop> {

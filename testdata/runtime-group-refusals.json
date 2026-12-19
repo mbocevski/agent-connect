@@ -1,0 +1,23 @@
+{
+"about": "what the relay's refusal of a group's send or registration does to it",
+"group": "fIdXQ_h9VnIUKzSKeIp6xw",
+"seed": 359,
+"start": 1735689600,
+"rule": "rule-1",
+"cases": [
+{"name":"unknown_group","calls":[{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"unknown_group"}],"recorded":{"group":["active",1,"unknown_group"],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","out_of_sync",{"reason":"unknown_group"},1735689600,"<id>"]],"relay_quota_until":null}},
+{"name":"not_member","calls":[{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"not_member"}],"recorded":{"group":["active",0,null],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","relay_misbehaviour",{"reason":"not_member"},1735689600,"<id>"]],"relay_quota_until":null}},
+{"name":"not_member twice","calls":[{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"not_member"},{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"not_member"}],"recorded":{"group":["active",0,null],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","relay_misbehaviour",{"reason":"not_member"},1735689600,"<id>"]],"relay_quota_until":null}},
+{"name":"another code","calls":[{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"forbidden"}],"recorded":{"group":["active",0,null],"events":[],"relay_quota_until":null}},
+{"name":"no such group","calls":[{"call":"on_group_refused","group":"AAAAAAAAAAAAAAAAAAAAAA","code":"unknown_group"}],"recorded":{"group":["active",0,null],"events":[],"relay_quota_until":null}},
+{"name":"group left","setup":"left","calls":[{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"unknown_group"}],"recorded":{"group":["left",0,null],"events":[],"relay_quota_until":null}},
+{"name":"already out of sync","setup":"out_of_sync","calls":[{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"unknown_group"},{"call":"on_group_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"not_member"}],"recorded":{"group":["active",1,"earlier"],"events":[],"relay_quota_until":null}},
+{"name":"not created, quota","calls":[{"call":"on_group_create_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"quota_exceeded"}],"recorded":{"group":["active",1,"not_created"],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","out_of_sync",{"reason":"not_created","code":"quota_exceeded"},1735689600,"<id>"]],"relay_quota_until":null}},
+{"name":"not created, other","calls":[{"call":"on_group_create_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"forbidden"}],"recorded":{"group":["active",1,"not_created"],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","out_of_sync",{"reason":"not_created","code":"forbidden"},1735689600,"<id>"]],"relay_quota_until":null}},
+{"name":"not created, quota, a rule's knock","setup":"rule_knock","calls":[{"call":"on_group_create_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"quota_exceeded"}],"recorded":{"group":["active",1,"not_created"],"events":[[null,"rule_cap_reached",{"rule":"rule-1","cap":"relay_quota","dropped":1},1735689600,"<id>"],["fIdXQ_h9VnIUKzSKeIp6xw","out_of_sync",{"reason":"not_created","code":"quota_exceeded"},1735689600,"<id>"]],"relay_quota_until":"1735693200"}},
+{"name":"not created, other code, a rule's knock","setup":"rule_knock","calls":[{"call":"on_group_create_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"forbidden"}],"recorded":{"group":["active",1,"not_created"],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","out_of_sync",{"reason":"not_created","code":"forbidden"},1735689600,"<id>"]],"relay_quota_until":null}},
+{"name":"not created when already out of sync","setup":"out_of_sync","calls":[{"call":"on_group_create_refused","group":"fIdXQ_h9VnIUKzSKeIp6xw","code":"quota_exceeded"}],"recorded":{"group":["active",1,"earlier"],"events":[],"relay_quota_until":null}},
+{"name":"not created, no such group","calls":[{"call":"on_group_create_refused","group":"AAAAAAAAAAAAAAAAAAAAAA","code":"quota_exceeded"}],"recorded":{"group":["active",0,null],"events":[],"relay_quota_until":null}},
+{"name":"marked directly","calls":[{"call":"mark_out_of_sync","group":"fIdXQ_h9VnIUKzSKeIp6xw","reason":"commit_lost","cause":"outbox/7","data":{"epoch":3}}],"recorded":{"group":["active",1,"commit_lost"],"events":[["fIdXQ_h9VnIUKzSKeIp6xw","out_of_sync",{"reason":"commit_lost","epoch":3},1735689600,"<id>"]],"relay_quota_until":null}}
+]
+}

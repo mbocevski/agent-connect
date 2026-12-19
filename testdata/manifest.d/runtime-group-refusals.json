@@ -1,0 +1,5 @@
+{
+  "description": "What the relay's refusal of a group's send or registration does to the group (Engine.on_group_refused, on_group_create_refused, mark_out_of_sync), recorded by a real Python engine on copies of testdata/data-dir: the group row's status and out-of-sync mark, the events written and the rules' relay-quota mark. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_refusals.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust node replays it (runtime/src/node/refusals/tests.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
