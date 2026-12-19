@@ -7,12 +7,14 @@ nothing talks to GitHub and no real key signs anything."""
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -599,10 +601,21 @@ class Checkout:
     is checked out, is that base plus the release commit of 1.0.0, made as a
     release PR makes it (the real set_version.py)."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, template: bool = False) -> None:
         self.tmp = tmp_path
         self.work = tmp_path / "work"
         self.origin = tmp_path / "origin.git"
+        if not template:
+            # Every test gets its own copy of one checkout, built once per
+            # process: building it takes about thirty git commands and a run
+            # of set_version.py, which on macOS was most of these tests' time.
+            made = _checkout_template()
+            shutil.copytree(made.tmp, tmp_path, symlinks=True, dirs_exist_ok=True)
+            self.base, self.head = made.base, made.head
+            # The two absolute paths the copy still names are its own now.
+            self.git("config", "gpg.program", str(tmp_path / "signer"))
+            self.git("remote", "set-url", "origin", str(self.origin))
+            return
         scripts = self.work / "scripts"
         scripts.mkdir(parents=True)
         for script in (
@@ -770,6 +783,20 @@ class Checkout:
 
     def tags(self) -> tuple[str, str]:
         return self.git("tag", "--list"), self.git("ls-remote", "--tags", "origin")
+
+
+_TEMPLATE: list[Checkout] = []
+
+
+def _checkout_template() -> Checkout:
+    """The checkout every `Checkout` is a copy of, built the first time one is
+    asked for in this process (each xdist worker builds its own) and removed
+    when the process ends. Nothing runs in it: a test works on its copy."""
+    if not _TEMPLATE:
+        root = Path(tempfile.mkdtemp(prefix="ac-release-template-"))
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+        _TEMPLATE.append(Checkout(root, template=True))
+    return _TEMPLATE[0]
 
 
 @needs_tools
