@@ -9,6 +9,9 @@ inputs:
   manylinux:
     description: manylinux tag for Linux builds, or "off" for macOS.
     required: true
+  binaries:
+    description: '"true" also builds the relay and directory binaries (Linux only).'
+    required: true
 runs:
   using: composite
   steps:
@@ -20,7 +23,8 @@ runs:
     # maturin-action ran it (the workspace mounted at its own path, the build
     # from core-py/), with build-in-container.sh as the script. The container
     # does not see the host's env, so SOURCE_DATE_EPOCH and the workflow's
-    # git-fetch settings (CARGO_NET_*) are passed on with `-e`. HOME, and with
+    # git-fetch settings (CARGO_NET_*) are passed on with `-e`, and so is the
+    # revision the binaries report (AGENTCONNECT_REVISION). HOME, and with
     # it Cargo and rustup, moves under the workspace so a single prefix remap
     # in RUSTFLAGS covers every path.
     #
@@ -36,6 +40,7 @@ runs:
       shell: bash
       env:
         MANYLINUX: ${{ inputs.manylinux }}
+        BINARIES: ${{ inputs.binaries }}
         OUT_DIR: ${{ inputs.out-dir }}
       run: |
         # The image by its digest (scripts/wheel-build-pins.txt), never by a
@@ -57,6 +62,8 @@ runs:
           -e CARGO_NET_GIT_FETCH_WITH_CLI \
           -e CARGO_NET_RETRY \
           -e MANYLINUX \
+          -e BINARIES \
+          -e AGENTCONNECT_REVISION \
           -e OUT_DIR \
           -e "HOME=$home" \
           --tmpfs "${home}:exec" \

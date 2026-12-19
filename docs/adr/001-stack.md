@@ -289,8 +289,12 @@ locks and Unix sockets).
   one. The reproducible-build check catches nondeterminism, not a compromised
   upstream toolchain: Rust itself comes over TLS (rustup checks the component
   hashes against a manifest it fetched over TLS), and the macOS builds use the
-  runner image's rustup. The daemon and CLI (`agentconnect-cli`)
-  and the SDK (`agentconnect-sdk`) are pure Python and ship once.
+  runner image's rustup. The relay and directory binaries are built in that
+  same pinned container, in the same step, so the runner image's compiler,
+  linker and libc (which GitHub updates under a fixed image name, and which
+  two runners of one run can differ in) don't reach them. The daemon and CLI
+  (`agentconnect-cli`) and the SDK (`agentconnect-sdk`) are pure Python and
+  ship once.
 - **PyPI.** Tags publish the three packages through trusted publishing
   (OIDC, one environment per package: `pypi-core`, `pypi-cli`,
   `pypi-sdk`), never with a stored token. The daemon's
