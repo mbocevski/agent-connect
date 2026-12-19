@@ -507,9 +507,9 @@ stderr.
 `approve` and `reject` need the human token, like approving a join, and so
 do the listing (`agentconnect approvals`) and `agentconnect events`. The
 agent token sees none of the peers' held messages and no join requests: `GET
-/v0/approvals` returns only its own held sends, `GET /v0/status` counts only
-those, and it can't read any held content or decide on it (`403
-human_only`). What is held of a peer's messages is the human's to know; an
+/v0/approvals` returns only its own held sends, in the groups it sees (never
+a restricted tier's or a hidden group's), `GET /v0/status` counts only those,
+and it can't read any held content or decide on it (`403 human_only`). What is held of a peer's messages is the human's to know; an
 agent that knew could tell the peer.
 
 An approved inbound message reaches the adapter as if it had arrived then,

@@ -783,6 +783,7 @@
 "test_restricted_tier.py::test_each_token_streams_its_own_feed" = "uses SseStream from agentconnect.runtime.api"
 "test_restricted_tier.py::test_outside_the_mode_the_restricted_token_is_refused" = "uses Connection from agentconnect.runtime.api"
 "test_restricted_tier.py::test_stopping_doesnt_wait_out_an_idle_restricted_connection" = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
+"test_restricted_tier.py::test_the_main_agents_approvals_list_no_held_send_of_a_group_it_doesnt_see" = "uses ApiServer from agentconnect.runtime.api"
 "test_restricted_tier.py::test_the_main_agents_status_counts_no_held_send_of_a_tier_group" = "uses ApiServer from agentconnect.runtime.api"
 "test_restricted_tier.py::test_the_restricted_socket_is_served_and_published" = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
 "test_restricted_tier.py::test_the_restricted_token_has_its_own_request_cap" = "uses ApiServer from agentconnect.runtime.api"

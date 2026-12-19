@@ -10159,6 +10159,18 @@ candidates = [
 ]
 note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
 
+["test_restricted_tier.py::test_the_main_agents_approvals_list_no_held_send_of_a_group_it_doesnt_see"]
+area = "restricted_tier"
+reaches = "uses ApiServer from agentconnect.runtime.api"
+status = "gap"
+covered_by = []
+candidates = [
+    "harness/tests/test_headless.py::test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams",
+    "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
+    "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
+]
+note = "The agent's approvals list holds no held send of a tier or hidden group. The approvals route isn't on the node yet (the node API routes); pin it there with a tier group's and a hidden group's held sends in the agent's list."
+
 ["test_restricted_tier.py::test_the_main_agents_status_counts_no_held_send_of_a_tier_group"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
