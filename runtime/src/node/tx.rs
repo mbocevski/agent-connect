@@ -14,6 +14,7 @@
 //! is given back ([`after_commit::on_rollback`]).
 
 use std::cell::{Cell, RefCell, RefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::Node;
 use super::events::{flags, hidden, restricted};
@@ -187,18 +188,34 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// [`after_commit::after_commit`] never runs, and what it queued with
     /// [`after_commit::on_rollback`] runs at once. Steps nest.
     ///
+    /// A step that panics keeps nothing either: it is given back as one
+    /// that failed, then the panic goes on, so a caller that catches it
+    /// inside the transaction and commits keeps nothing of the step.
+    ///
     /// # Errors
     ///
     /// `f`'s failure, or the savepoint's.
     pub(super) fn step<R>(&self, f: impl FnOnce() -> Result<R, Failure>) -> Result<R, Failure> {
         let at = Deferred::of(self);
         self.step_runs.borrow_mut().push(None);
-        let out =
-            crate::store::borrowed_savepoint(|op| op(&mut **self.lend()), || f().map_err(Stepped))
-                .map_err(|Stepped(f)| f);
+        let mut panicked = None;
+        let out = crate::store::borrowed_savepoint(
+            |op| op(&mut **self.lend()),
+            || match catch_unwind(AssertUnwindSafe(f)) {
+                Ok(out) => out.map_err(Stepped),
+                Err(panic) => {
+                    panicked = Some(panic);
+                    Err(Stepped(storage("panicked")))
+                }
+            },
+        )
+        .map_err(|Stepped(f)| f);
         let runs = self.step_runs.borrow_mut().pop().flatten();
         if out.is_err() {
             at.give_back(self, runs);
+        }
+        if let Some(panic) = panicked {
+            resume_unwind(panic);
         }
         out
     }
@@ -865,6 +882,68 @@ mod step_tests {
         .unwrap();
         assert!(node.delivery_wakes() > delivery, "asked before the step");
         assert!(node.outbox_wakes() > outbox, "asked before the step");
+    }
+
+    /// A step that panics, caught by its caller inside the transaction,
+    /// keeps nothing, as one that fails: its writes roll back, its events
+    /// aren't told, the group it asked to forget isn't forgotten, its wakes
+    /// aren't rung, its after-commit action never runs and its rollback undo
+    /// runs; its slot for the SAS runs goes, so an enclosing step never
+    /// takes it for its own. The panic goes on to the caller.
+    #[test]
+    fn a_step_that_panics_keeps_nothing_and_the_panic_goes_on() {
+        let (_dir, node, group) = node();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        let in_core = |node: &Native| {
+            node.databases()
+                .unwrap()
+                .client()
+                .lock()
+                .unwrap()
+                .load_group(&gid)
+                .unwrap()
+                .is_some()
+        };
+        let (ran, undone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (delivery, outbox, pulses) =
+            (node.delivery_wakes(), node.outbox_wakes(), node.pulses());
+        node.transact(Some("probe"), |t| {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = t.step(|| -> Result<(), Failure> {
+                    t.stored(|tx| crate::store::kv::set(tx, "step_probe", "kept?"))?;
+                    raise(t, &group, 1)?;
+                    t.forget_group_later(&group);
+                    t.wake_delivery();
+                    t.wake_outbox();
+                    let (ran, undone) = (Arc::clone(&ran), Arc::clone(&undone));
+                    after_commit::after_commit(Box::new(move || {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    }));
+                    after_commit::on_rollback(Box::new(move || {
+                        undone.fetch_add(1, Ordering::SeqCst);
+                    }));
+                    panic!("the step panics");
+                });
+            }));
+            assert!(caught.is_err(), "the panic goes on");
+            assert!(t.raised_nothing(), "nothing of the step is told");
+            assert!(!t.outbox_woken());
+            assert!(t.step_runs.borrow().is_empty(), "its slot goes");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM kv WHERE key = 'step_probe'"),
+            [[SqlValue::Integer(0)]],
+            "its writes roll back"
+        );
+        assert_eq!(recorded(&node), Vec::<SqlValue>::new());
+        assert!(in_core(&node), "the group isn't forgotten");
+        assert_eq!(node.delivery_wakes(), delivery);
+        assert_eq!(node.outbox_wakes(), outbox);
+        assert_eq!(node.pulses(), pulses);
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "its action never runs");
+        assert_eq!(undone.load(Ordering::SeqCst), 1, "its undo runs");
     }
 
     /// Nested steps: an inner step that fails drops only its own events,

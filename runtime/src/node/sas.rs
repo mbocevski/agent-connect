@@ -655,7 +655,7 @@ pub(super) mod tests {
     /// transaction is left as if it never touched the runs. Nested: an inner
     /// step that started one and failed gives it back while the outer step
     /// commits; an outer step that fails gives back what an inner step that
-    /// succeeded started.
+    /// succeeded started. A step that panics gives its run back too.
     #[tokio::test]
     async fn a_failed_step_puts_the_runs_back() {
         let (_dir, node, group) = node();
@@ -711,6 +711,21 @@ pub(super) mod tests {
         })
         .unwrap();
         assert_eq!(runs(), 0, "the outer step takes the inner one's run");
+        // A step that panics after starting one, the panic caught inside
+        // the transaction: the run is put back, the transaction commits.
+        node.transact(None, |t| {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = t.step(|| -> Result<(), Failure> {
+                    start(t)?;
+                    panic!("the step panics")
+                });
+            }));
+            assert!(caught.is_err());
+            assert!(t.sas_mark.borrow().is_none(), "as if never touched");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(runs(), 0, "the panicking step's run is gone");
         // Both succeed: the run is kept.
         node.transact(None, |t| t.step(|| t.step(|| start(t))))
             .unwrap();
