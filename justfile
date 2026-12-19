@@ -74,7 +74,7 @@ test-rust:
 # Temporary files go to RAM where there is some (scripts/ram-tmp.sh).
 # The harness (harness/) runs the real relay and directory binaries; build them first.
 test-py: build-relay-dev
-    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15
+    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations="${AC_PYTEST_DURATIONS:-15}"
 
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
 vectors:

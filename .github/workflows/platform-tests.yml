@@ -68,7 +68,17 @@ jobs:
           sudo chown root:wheel /Volumes/ac-tests
           echo "TMPDIR=/Volumes/ac-tests/tmp" >> "$GITHUB_ENV"
           ls -ld /Volumes /Volumes/ac-tests /Volumes/ac-tests/tmp
+      # Where the Python suite's time goes (a macOS run takes about twice a
+      # Linux one): the CPU counts that decide how many workers `-n auto`
+      # starts, and every phase (set-up, call, teardown) of every test that
+      # takes a second or more, instead of the slowest 15.
+      - name: CPUs
+        run: |
+          uv run --all-packages python -c "import importlib.util, os; print('cpu_count', os.cpu_count(), 'process_cpu_count', os.process_cpu_count(), 'psutil', importlib.util.find_spec('psutil') is not None)"
       - run: just test
+        env:
+          AC_PYTEST_DURATIONS: "0"
+          PYTEST_ADDOPTS: "--durations-min=1"
       - name: Space used on the RAM disk (macOS)
         if: always() && runner.os == 'macOS'
         run: df -h /Volumes/ac-tests
