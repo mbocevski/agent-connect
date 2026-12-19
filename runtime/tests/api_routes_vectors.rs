@@ -248,50 +248,152 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
     }
 }
 
-/// The admission cases each bound route must have.
-const MATRIX: [(&str, &str, bool, bool); 9] = [
-    ("none", "main", true, true),
-    ("other", "main", true, true),
+/// The admission cases each bound route must have: a token kind, the socket
+/// it comes on, and the gate's verdicts on the human and restricted tokens.
+type Tuple = (&'static str, &'static str, bool, bool);
+
+/// The cases a caller is let in by, for a route that lets it in.
+const ADMITTED: [Tuple; 3] = [
     ("agent", "main", true, true),
     ("human", "main", true, true),
-    ("human", "main", false, true),
     ("restricted", "restricted", true, true),
+];
+
+/// The cases every route refuses.
+const REFUSED: [Tuple; 6] = [
+    ("none", "main", true, true),
+    ("other", "main", true, true),
+    ("human", "main", false, true),
     ("restricted", "restricted", true, false),
     ("restricted", "main", true, true),
     ("agent", "restricted", true, true),
 ];
 
-/// Every bound route has each admission case in some file, the restricted
-/// tier's among them: a route can't be bound without its refusals pinned.
+/// Each of `bound`'s admission cases that no case of `cases` pins, as a
+/// line naming the route and the case. A case pins its tuple when the node
+/// must answer it as the Python does (`same`); a refused tuple may also be
+/// pinned by a deliberate difference (`rust_differs`). A `not_ported` case
+/// pins nothing: it only says the node doesn't serve it yet.
+fn missing_admission_cases(cases: &[Value], bound: &[&str]) -> Vec<String> {
+    let mut seen: BTreeMap<String, BTreeSet<(String, String, bool, bool)>> = BTreeMap::new();
+    for case in cases {
+        let Found::Route(entry, _, _) = routes::find(
+            case["method"].as_str().unwrap(),
+            case["target"].as_str().unwrap(),
+        ) else {
+            continue;
+        };
+        let tuple = (
+            case["who"].as_str().unwrap().to_owned(),
+            case["socket"].as_str().unwrap().to_owned(),
+            case["human_allowed"].as_bool().unwrap(),
+            case["restricted_allowed"].as_bool().unwrap(),
+        );
+        let refused = REFUSED.iter().any(|(w, s, h, r)| {
+            (*w, *s, *h, *r) == (tuple.0.as_str(), tuple.1.as_str(), tuple.2, tuple.3)
+        });
+        let pins = match case["kind"].as_str().unwrap() {
+            "same" => true,
+            "rust_differs" => refused,
+            _ => false,
+        };
+        if pins {
+            seen.entry(entry.handler.clone()).or_default().insert(tuple);
+        }
+    }
+    let mut missing = Vec::new();
+    for handler in bound {
+        let pinned = seen.get(*handler).cloned().unwrap_or_default();
+        for (who, socket, human, restricted) in ADMITTED.iter().chain(&REFUSED) {
+            if !pinned.contains(&((*who).into(), (*socket).into(), *human, *restricted)) {
+                missing.push(format!(
+                    "{handler}: no case of the {who} token on the {socket} socket \
+                     (human allowed {human}, restricted allowed {restricted})"
+                ));
+            }
+        }
+    }
+    missing
+}
+
+fn all_cases() -> Vec<Value> {
+    FILES
+        .iter()
+        .flat_map(|name| load(name)["cases"].as_array().unwrap().clone())
+        .collect()
+}
+
+/// Every bound route has each admission case pinned in some file, the
+/// restricted tier's among them: a route can't be bound without its
+/// refusals, and the answers of the callers it lets in, pinned.
 #[test]
 fn every_bound_route_has_its_admission_cases() {
-    let mut seen: BTreeMap<String, BTreeSet<(String, String, bool, bool)>> = BTreeMap::new();
-    for name in FILES {
-        for case in load(name)["cases"].as_array().unwrap() {
-            let Found::Route(entry, _, _) = routes::find(
-                case["method"].as_str().unwrap(),
-                case["target"].as_str().unwrap(),
-            ) else {
-                continue;
-            };
-            seen.entry(entry.handler.clone()).or_default().insert((
-                case["who"].as_str().unwrap().to_owned(),
-                case["socket"].as_str().unwrap().to_owned(),
-                case["human_allowed"].as_bool().unwrap(),
-                case["restricted_allowed"].as_bool().unwrap(),
-            ));
-        }
-    }
-    for handler in BOUND {
-        let cases = seen.get(*handler).cloned().unwrap_or_default();
-        for (token, socket, human, restricted) in MATRIX {
+    assert_eq!(
+        missing_admission_cases(&all_cases(), BOUND),
+        Vec::<String>::new()
+    );
+}
+
+/// The check fails a route whose admitted callers' cases are there only as
+/// cases the node isn't held to: not ported, or a deliberate difference.
+#[test]
+fn admission_cases_the_node_isnt_held_to_pin_nothing() {
+    let route = |handler: &str| -> Vec<Value> {
+        all_cases()
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    routes::find(c["method"].as_str().unwrap(), c["target"].as_str().unwrap()),
+                    Found::Route(e, _, _) if e.handler == handler
+                )
+            })
+            .collect()
+    };
+    let events = route("_events");
+    assert!(missing_admission_cases(&events, &["_events"]).is_empty());
+    for kind in ["not_ported", "rust_differs"] {
+        // The admitted callers' answers, there only as `kind`.
+        let weakened: Vec<Value> = events
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                if c["kind"] == "same" {
+                    c["kind"] = kind.into();
+                }
+                c
+            })
+            .collect();
+        let missing = missing_admission_cases(&weakened, &["_events"]);
+        for (who, socket, human, restricted) in ADMITTED {
+            let line = format!(
+                "the {who} token on the {socket} socket (human allowed {human}, restricted \
+                 allowed {restricted})"
+            );
             assert!(
-                cases.contains(&(token.into(), socket.into(), human, restricted)),
-                "{handler}: no case of the {token} token on the {socket} socket \
-                 (human allowed {human}, restricted allowed {restricted})"
+                missing.iter().any(|m| m.contains(&line)),
+                "{kind}: {who} on {socket} counted: {missing:?}"
             );
         }
+        // A refusal recorded as a deliberate difference still pins it.
+        let refused_missing = missing.iter().filter(|m| {
+            REFUSED.iter().any(|(w, s, h, r)| {
+                m.contains(&format!(
+                    "the {w} token on the {s} socket (human allowed {h}, restricted allowed {r})"
+                ))
+            })
+        });
+        assert_eq!(
+            refused_missing.count() == 0,
+            kind == "rust_differs",
+            "{kind}: {missing:?}"
+        );
     }
+    // Dropping the admitted callers' cases altogether is caught too.
+    let dropped: Vec<Value> = events
+        .into_iter()
+        .filter(|c| !(c["who"] == "agent" && c["socket"] == "main"))
+        .collect();
+    assert!(!missing_admission_cases(&dropped, &["_events"]).is_empty());
 }
 
 fn error_json(e: &ApiError) -> Value {
