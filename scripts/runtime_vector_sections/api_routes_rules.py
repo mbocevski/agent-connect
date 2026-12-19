@@ -95,9 +95,6 @@ def _cases(shown: str) -> list[dict[str, Any]]:
         cases.append(
             c(f"rule_preview/{label}", "POST", "/v0/trust/rules/preview", "human", body=_body(body))
         )
-    # The rule service on the node answers a preview, a commit and a disable
-    # from maps that sort their keys: the same JSON, in another order.
-    unordered = routes.SAME_UNORDERED
     cases.append(
         c(
             "rule_preview/good",
@@ -105,7 +102,6 @@ def _cases(shown: str) -> list[dict[str, Any]]:
             "/v0/trust/rules/preview",
             "human",
             body=_body(rule),
-            kind=unordered,
         )
     )
     for label, body in (
@@ -114,7 +110,6 @@ def _cases(shown: str) -> list[dict[str, Any]]:
         ("good", {**rule, "hash": shown}),
         ("again", {**rule, "hash": shown}),
     ):
-        kind = unordered if label == "good" else routes.SAME
         cases.append(
             c(
                 f"rule_commit/{label}",
@@ -122,7 +117,6 @@ def _cases(shown: str) -> list[dict[str, Any]]:
                 "/v0/trust/rules",
                 "human",
                 body=_body(body),
-                kind=kind,
             )
         )
     cases.append(c("rules/after_commit", "GET", "/v0/trust/rules", "human"))
@@ -148,9 +142,8 @@ def _cases(shown: str) -> list[dict[str, Any]]:
             "/v0/trust/rules/pinned/disable",
             "human",
             body=_body({"end_connections": True, "withdraw": True}),
-            kind=unordered,
         ),
-        c("rule_disable/again", "POST", "/v0/trust/rules/pinned/disable", "human", kind=unordered),
+        c("rule_disable/again", "POST", "/v0/trust/rules/pinned/disable", "human"),
         c("rule/after_disable", "GET", "/v0/trust/rules/pinned", "human"),
         c("rule_remove/pinned", "DELETE", "/v0/trust/rules/pinned", "human"),
         c("rule_remove/again", "DELETE", "/v0/trust/rules/pinned", "human"),

@@ -177,6 +177,44 @@ pub fn rule_value(r: &RuleRow) -> Value {
     })
 }
 
+/// A rule as the Python store hands it out, its keys in its order
+/// (`Store._rule`): what the routes answer.
+#[must_use]
+pub fn rule_json(r: &RuleRow) -> Json {
+    Json::Object(vec![
+        ("name".into(), Json::String(r.name.clone())),
+        ("kind".into(), Json::String(r.kind.clone())),
+        ("enabled".into(), Json::Bool(r.enabled)),
+        ("created_at".into(), Json::Number(r.created_at.into())),
+        ("changed_at".into(), Json::Number(r.changed_at.into())),
+        ("caps".into(), r.caps.clone()),
+        ("profile".into(), Json::String(r.profile.clone())),
+        (
+            "purpose".into(),
+            r.purpose.clone().map_or(Json::Null, Json::String),
+        ),
+        ("fields".into(), r.fields.clone()),
+    ])
+}
+
+/// The rule named `name`, as the routes answer it ([`rule_json`]).
+fn existing_json(tx: &dyn Tx, name: &str) -> Result<Json, Error> {
+    store::trust::rule(tx, name)?
+        .map(|r| rule_json(&r))
+        .ok_or_else(|| Error::Refused(ApiError::new(404, "not_found", "no such rule")))
+}
+
+/// Set `key` in `object` as a Python dict does: in its place if it is
+/// there, else last.
+fn put(object: &mut Json, key: &str, value: Json) {
+    if let Json::Object(members) = object {
+        match members.iter_mut().find(|(k, _)| k == key) {
+            Some((_, v)) => *v = value,
+            None => members.push((key.to_owned(), value)),
+        }
+    }
+}
+
 fn existing(tx: &dyn Tx, name: &str) -> Result<Value, Error> {
     store::trust::rule(tx, name)?
         .map(|r| rule_value(&r))
@@ -221,6 +259,21 @@ pub struct Plan {
     /// Other rules' connections the change moves to the `pinned` rule
     /// (ADR-007 Decision 4).
     pub moves: Vec<Value>,
+    /// What the human is shown: `before`, `after` and `moves` with their
+    /// keys in the Python's order (a new rule's caps in the order the body
+    /// gave them). The hash reads the plan's content, never these bytes.
+    pub shown: Shown,
+}
+
+/// A plan's rules and moves in the Python's key order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    /// The rule as it is.
+    pub before: Option<Json>,
+    /// The rule as it would be.
+    pub after: Json,
+    /// The moves.
+    pub moves: Vec<Json>,
 }
 
 impl Plan {
@@ -250,7 +303,8 @@ fn spec(rule: &Value) -> Result<&'static KindSpec, Error> {
     Ok(trust::spec_of(&rule["kind"])?)
 }
 
-fn plan(h: &mut dyn RulesHost, body: &Value) -> Result<Plan, Error> {
+fn plan(h: &mut dyn RulesHost, shown_body: &Json) -> Result<Plan, Error> {
+    let body = &Value::from(shown_body);
     let Some(name) = body
         .get("name")
         .and_then(Value::as_str)
@@ -272,8 +326,8 @@ fn plan(h: &mut dyn RulesHost, body: &Value) -> Result<Plan, Error> {
         return Err(bad(format!("unknown field(s): {}", unknown.join(", "))));
     }
     let mut plan = match body.get("action").and_then(Value::as_str) {
-        Some("create") => plan_create(h.tx(), name, body)?,
-        Some("change") => plan_change(h.tx(), name, body)?,
+        Some("create") => plan_create(h.tx(), name, body, shown_body)?,
+        Some("change") => plan_change(h.tx(), name, body, shown_body)?,
         Some("enable") => plan_enable(h.tx(), name, &keys)?,
         _ => return Err(bad("action must be create, change or enable")),
     };
@@ -285,7 +339,8 @@ fn plan(h: &mut dyn RulesHost, body: &Value) -> Result<Plan, Error> {
         // Moves belong to a change that widens (a pin, an enable), which
         // needs the separate-OS-user mode anyway; a narrowing change moves
         // nothing and works in any mode.
-        plan.moves = moves(h, &plan.after)?;
+        plan.shown.moves = moves(h, &plan.after)?;
+        plan.moves = plan.shown.moves.iter().map(Value::from).collect();
     }
     let after = &plan.after;
     if after["caps"].get("restricted").is_some() && after["profile"] != "restricted" {
@@ -434,7 +489,7 @@ fn settled(h: &mut dyn RulesHost, c: &AutoConnection) -> Result<bool, Error> {
 
 /// Another rule's live, settled connections whose identity `pinned`
 /// covers, each with when it ends now and the lifetime it gets instead.
-fn moves(h: &mut dyn RulesHost, pinned: &Value) -> Result<Vec<Value>, Error> {
+fn moves(h: &mut dyn RulesHost, pinned: &Value) -> Result<Vec<Json>, Error> {
     let mut moves = Vec::new();
     for c in store::trust::open_autos(h.tx())? {
         if c.rule == PINNED.name || c.ending.is_some() || !settled(h, &c)? {
@@ -450,22 +505,33 @@ fn moves(h: &mut dyn RulesHost, pinned: &Value) -> Result<Vec<Value>, Error> {
             continue;
         }
         let tier = groups::get(h.tx(), &c.group_id)?.is_some_and(|g| g.tier);
-        moves.push(json!({
-            "group_id": c.group_id,
-            "identity": c.identity,
-            "rule": c.rule,
-            "ends_before": h.ends_at(&c)?,
-            "lifetime_after_secs": pinned["caps"]["lifetime_secs"],
+        let ends_before = Json::from(&json!(h.ends_at(&c)?));
+        moves.push(Json::Object(vec![
+            ("group_id".into(), Json::String(c.group_id.clone())),
+            ("identity".into(), Json::String(c.identity.clone())),
+            ("rule".into(), Json::String(c.rule.clone())),
+            ("ends_before".into(), ends_before),
+            (
+                "lifetime_after_secs".into(),
+                Json::from(&pinned["caps"]["lifetime_secs"]),
+            ),
             // Pinning is the only way out of the restricted tier (ADR-007
             // Decision 6); a pinned rule with the restricted profile keeps
             // it there.
-            "reveals_group": tier && pinned["profile"] != "restricted",
-        }));
+            (
+                "reveals_group".into(),
+                Json::Bool(tier && pinned["profile"] != "restricted"),
+            ),
+        ]));
     }
-    moves.sort_by(|a, b| {
-        (a["group_id"].as_str(), a["identity"].as_str())
-            .cmp(&(b["group_id"].as_str(), b["identity"].as_str()))
-    });
+    let key = |m: &Json| {
+        let text = |k: &str| match m.get(k) {
+            Some(Json::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        (text("group_id"), text("identity"))
+    };
+    moves.sort_by_key(key);
     Ok(moves)
 }
 
@@ -473,7 +539,7 @@ fn or<'a>(body: &'a Value, key: &str, default: &'a Value) -> &'a Value {
     body.get(key).unwrap_or(default)
 }
 
-fn plan_create(tx: &dyn Tx, name: &str, body: &Value) -> Result<Plan, Error> {
+fn plan_create(tx: &dyn Tx, name: &str, body: &Value, shown: &Json) -> Result<Plan, Error> {
     let spec = spec(body)?;
     if SINGLETON_KINDS.contains(&spec.name) && name != spec.name {
         return Err(bad(format!(
@@ -485,83 +551,114 @@ fn plan_create(tx: &dyn Tx, name: &str, body: &Value) -> Result<Plan, Error> {
         return Err(conflict("rule_exists", "a rule with this name exists"));
     }
     let d = spec.default_caps;
-    let default_caps = json!({
-        "new_per_hour": d.new_per_hour,
-        "new_per_day": d.new_per_day,
-        "open_at_once": d.open_at_once,
-        "lifetime_secs": d.lifetime_secs,
-    });
-    let caps = trust::caps(&Json::from(or(body, "caps", &default_caps)), spec)?;
+    // The kind's defaults in their order (`asdict(spec.default_caps)`); a
+    // body's caps in the order it gave them.
+    let default_caps = Json::Object(vec![
+        ("new_per_hour".into(), Json::from(&json!(d.new_per_hour))),
+        ("new_per_day".into(), Json::from(&json!(d.new_per_day))),
+        ("open_at_once".into(), Json::from(&json!(d.open_at_once))),
+        ("lifetime_secs".into(), Json::from(&json!(d.lifetime_secs))),
+    ]);
+    let caps = trust::caps(shown.get("caps").unwrap_or(&default_caps), spec)?;
     let purpose = trust::purpose(or(body, "purpose", &Value::Null))?;
     let fields = trust::fields(&Json::from(or(body, "fields", &json!({}))), spec)?;
-    let mut after = json!({
-        "name": name,
-        "kind": spec.name,
-        "enabled": true,
-        "caps": Value::from(&caps),
-        "purpose": purpose,
-        "fields": Value::from(&fields),
-    });
-    let restricted = spec.name == OPEN.name || trust::accepts_agents(&after);
+    let mut after = Json::Object(vec![
+        ("name".into(), Json::String(name.to_owned())),
+        ("kind".into(), Json::String(spec.name.to_owned())),
+        ("enabled".into(), Json::Bool(true)),
+        ("caps".into(), caps),
+        ("purpose".into(), Json::from(&json!(purpose))),
+        ("fields".into(), fields),
+    ]);
+    let restricted = spec.name == OPEN.name || trust::accepts_agents(&Value::from(&after));
     let default_profile = json!(if restricted { "restricted" } else { "standard" });
-    after["profile"] = json!(trust::profile(or(body, "profile", &default_profile), spec)?);
+    let profile = trust::profile(or(body, "profile", &default_profile), spec)?;
+    put(&mut after, "profile", Json::from(&json!(profile)));
     Ok(Plan {
         action: "create",
         name: name.to_owned(),
         before: None,
-        after,
+        after: Value::from(&after),
         widening: true,
         moves: Vec::new(),
+        shown: Shown {
+            before: None,
+            after,
+            moves: Vec::new(),
+        },
     })
 }
 
-fn plan_change(tx: &dyn Tx, name: &str, body: &Value) -> Result<Plan, Error> {
-    let before = existing(tx, name)?;
+fn plan_change(tx: &dyn Tx, name: &str, body: &Value, shown: &Json) -> Result<Plan, Error> {
+    let before = existing_json(tx, name)?;
     if body.get("kind").is_some() {
         return Err(bad("a rule's kind can't change"));
     }
-    let spec = spec(&before)?;
+    let spec = spec(&Value::from(&before))?;
     let mut after = before.clone();
-    if let Some(caps) = body.get("caps") {
-        after["caps"] = Value::from(&trust::caps(&Json::from(caps), spec)?);
+    if let Some(caps) = shown.get("caps") {
+        put(&mut after, "caps", trust::caps(caps, spec)?);
     }
     if let Some(profile) = body.get("profile") {
-        after["profile"] = json!(trust::profile(profile, spec)?);
+        put(
+            &mut after,
+            "profile",
+            Json::from(&json!(trust::profile(profile, spec)?)),
+        );
     }
     if let Some(purpose) = body.get("purpose") {
-        after["purpose"] = json!(trust::purpose(purpose)?);
+        put(
+            &mut after,
+            "purpose",
+            Json::from(&json!(trust::purpose(purpose)?)),
+        );
     }
     if let Some(fields) = body.get("fields") {
-        after["fields"] = Value::from(&trust::fields(&Json::from(fields), spec)?);
+        put(
+            &mut after,
+            "fields",
+            trust::fields(&Json::from(fields), spec)?,
+        );
     }
+    let (before_value, after_value) = (Value::from(&before), Value::from(&after));
     // A disabled rule lets in nothing whatever it says, but enabling it later
     // must not be the only check on what it says now.
-    let widening = trust::widens(&before, &after, spec);
+    let widening = trust::widens(&before_value, &after_value, spec);
     Ok(Plan {
         action: "change",
         name: name.to_owned(),
-        before: Some(before),
-        after,
+        before: Some(before_value),
+        after: after_value,
         widening,
         moves: Vec::new(),
+        shown: Shown {
+            before: Some(before),
+            after,
+            moves: Vec::new(),
+        },
     })
 }
 
 fn plan_enable(tx: &dyn Tx, name: &str, keys: &BTreeSet<&str>) -> Result<Plan, Error> {
-    let before = existing(tx, name)?;
+    let before = existing_json(tx, name)?;
     if keys.iter().any(|k| !["action", "name", "hash"].contains(k)) {
         return Err(bad("enable takes only the rule's name"));
     }
-    spec(&before)?;
+    spec(&Value::from(&before))?;
     let mut after = before.clone();
-    after["enabled"] = Value::Bool(true);
+    put(&mut after, "enabled", Json::Bool(true));
     Ok(Plan {
         action: "enable",
         name: name.to_owned(),
-        before: Some(before),
-        after,
+        before: Some(Value::from(&before)),
+        after: Value::from(&after),
         widening: true,
         moves: Vec::new(),
+        shown: Shown {
+            before: Some(before),
+            after,
+            moves: Vec::new(),
+        },
     })
 }
 
@@ -571,19 +668,27 @@ fn plan_enable(tx: &dyn Tx, name: &str, keys: &BTreeSet<&str>) -> Result<Plan, E
 /// # Errors
 ///
 /// [`Error::Refused`] for a change the human can't make.
-pub fn preview(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Value) -> Result<Value, Error> {
+pub fn preview(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Json) -> Result<Json, Error> {
     let plan = plan(h, body)?;
-    let notes = trust::notes(&plan.after);
-    Ok(json!({
-        "action": plan.action,
-        "name": plan.name,
-        "before": plan.before,
-        "after": plan.after,
-        "widens": plan.widening,
-        "moves": plan.moves,
-        "hash": plan.hash(),
-        "notes": notes,
-    }))
+    let notes = Json::from(&json!(trust::notes(&plan.after)));
+    let hash = plan.hash();
+    let Plan {
+        action,
+        name,
+        widening,
+        shown,
+        ..
+    } = plan;
+    Ok(Json::Object(vec![
+        ("action".into(), Json::String(action.to_owned())),
+        ("name".into(), Json::String(name)),
+        ("before".into(), shown.before.unwrap_or(Json::Null)),
+        ("after".into(), shown.after),
+        ("widens".into(), Json::Bool(widening)),
+        ("moves".into(), Json::Array(shown.moves)),
+        ("hash".into(), Json::String(hash)),
+        ("notes".into(), notes),
+    ]))
 }
 
 /// Make the change the human previewed (`commit`): the plan is made again,
@@ -594,12 +699,12 @@ pub fn preview(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Value) -> Resul
 /// [`Error::Refused`]: as [`preview`], `bad_request` without a hash, and
 /// `stale_preview` when the rule or the change differs from what was
 /// previewed. Nothing is written then.
-pub fn commit(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Value) -> Result<Value, Error> {
+pub fn commit(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Json) -> Result<Json, Error> {
     let plan = plan(h, body)?;
-    let Some(shown) = body.get("hash").and_then(Value::as_str) else {
+    let Some(Json::String(shown)) = body.get("hash") else {
         return Err(bad("hash is required: preview the change first"));
     };
-    if shown != plan.hash() {
+    if *shown != plan.hash() {
         return Err(conflict(
             "stale_preview",
             "the rule or the change differs: preview again",
@@ -615,15 +720,15 @@ pub fn commit(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Value) -> Result
         moves: &plan.moves,
     };
     record(h, &change)?;
-    existing(h.tx(), &plan.name)
+    existing_json(h.tx(), &plan.name)
 }
 
 /// What [`disable`] did, and the listing the node withdraws next, if the
 /// human asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Disabled {
-    /// The rule as it is now.
-    pub rule: Value,
+    /// The rule as it is now, as the routes answer it.
+    pub rule: Json,
     /// An open rule's listing (directory, name) to withdraw, once the
     /// transaction commits, if it is this daemon's withdrawable listing.
     pub withdraw_listing: Option<(String, String)>,
@@ -681,7 +786,7 @@ pub fn disable(
         (text("directory"), text("name"))
     });
     Ok(Disabled {
-        rule: existing(h.tx(), name)?,
+        rule: existing_json(h.tx(), name)?,
         withdraw_listing,
     })
 }

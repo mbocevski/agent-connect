@@ -1,8 +1,6 @@
 //! The standing rules' routes (ADR-007), as `ApiServer` serves them from
 //! `RuleService`: the human's only.
 
-use serde_json::Value;
-
 use crate::errors::ApiError;
 use crate::introductions::{self, Asker};
 use crate::listing::manager::ListingError;
@@ -12,7 +10,7 @@ use crate::pyjson::Json;
 use crate::rules::{self, DisableOptions, connections, revoke};
 use crate::sas::run as sas;
 use crate::store::listings;
-use crate::store::trust::{self as store, RuleRow};
+use crate::store::trust as store;
 use crate::tokens::Human;
 
 use super::super::Node;
@@ -25,22 +23,6 @@ use crate::emit::Recording as _;
 use crate::floor::register as floor;
 use crate::platform::StorageError;
 use crate::succession;
-
-/// A rule as the routes show it (`Store._rule`): its columns, its caps and
-/// fields as JSON.
-fn rule_json(r: RuleRow) -> Json {
-    Json::Object(vec![
-        ("name".into(), Json::String(r.name)),
-        ("kind".into(), Json::String(r.kind)),
-        ("enabled".into(), Json::Bool(r.enabled)),
-        ("created_at".into(), Json::Number(r.created_at.into())),
-        ("changed_at".into(), Json::Number(r.changed_at.into())),
-        ("caps".into(), r.caps),
-        ("profile".into(), Json::String(r.profile)),
-        ("purpose".into(), r.purpose.map_or(Json::Null, Json::String)),
-        ("fields".into(), r.fields),
-    ])
-}
 
 /// A withdrawal after a disable that didn't finish: the manager's refusal
 /// is the answer, as the Python's; anything else leaves the rule off and
@@ -81,7 +63,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let rules = self.api_tx(|tx| store::rules(tx))?;
         Ok(Json::Object(vec![(
             "rules".into(),
-            Json::Array(rules.into_iter().map(rule_json).collect()),
+            Json::Array(rules.into_iter().map(|r| rules::rule_json(&r)).collect()),
         )]))
     }
 
@@ -104,7 +86,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// ```
     pub fn trust_rule(&self, _human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
         self.api_tx(|tx| store::rule(tx, name))?
-            .map(rule_json)
+            .map(|r| rules::rule_json(&r))
             .ok_or_else(|| ApiError::new(404, "not_found", "no such rule"))
     }
 }
@@ -120,7 +102,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The rule service's refusal, `501 not_ported`, or `500 internal`.
     pub fn trust_rule_preview(&self, human: &Human<'_>, body: &Json) -> Result<Json, ApiError> {
-        self.rules_route(|r| rules::preview(r, human, &Value::from(body)))
+        self.rules_route(|r| rules::preview(r, human, body))
     }
 
     /// `POST /v0/trust/rules` (`RuleService.commit`).
@@ -129,7 +111,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The rule service's refusal, `501 not_ported`, or `500 internal`.
     pub fn trust_rule_commit(&self, human: &Human<'_>, body: &Json) -> Result<Json, ApiError> {
-        self.rules_route(|r| rules::commit(r, human, &Value::from(body)))
+        self.rules_route(|r| rules::commit(r, human, body))
     }
 
     /// `DELETE /v0/trust/rules/{name}` (`RuleService.remove`).
@@ -138,7 +120,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The rule service's refusal, `501 not_ported`, or `500 internal`.
     pub fn trust_rule_remove(&self, human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
-        self.rules_route(|r| rules::remove(r, human, name))
+        self.rules_route(|r| rules::remove(r, human, name).map(|v| Json::from(&v)))
     }
 
     /// `POST /v0/trust/rules/{name}/disable` (`RuleService.disable`): the
@@ -169,7 +151,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })?;
         let mut rule = disabled.rule;
         let Some((directory, name)) = disabled.withdraw_listing else {
-            return Ok(Json::from(&rule));
+            return Ok(rule);
         };
         // `_withdraw`: this daemon's withdrawable listing, if it is the open
         // rule's, is withdrawn; anything else is no withdrawal (`None`).
@@ -188,8 +170,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let ours = withdrawable(&listings)
             .is_some_and(|row| row.directory == directory && row.name == name);
         if !ours {
-            rule["withdrawal"] = Value::Null;
-            return Ok(Json::from(&rule));
+            put(&mut rule, "withdrawal", Json::Null);
+            return Ok(rule);
         }
         // Withdrawn by the node's listing manager, once the rule's
         // transaction has committed, never inside it.
@@ -206,8 +188,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .withdraw(false, true)
             .await
             .map_err(withdrawal_failed)?;
-        rule["withdrawal"] = Value::from(&super::super::listing::withdrawn_json(&withdrawn));
-        Ok(Json::from(&rule))
+        put(
+            &mut rule,
+            "withdrawal",
+            super::super::listing::withdrawn_json(&withdrawn),
+        );
+        Ok(rule)
     }
 
     /// `GET /v0/trust/connections`: the live connections the standing
@@ -330,13 +316,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// A rule route's body, over the route's transaction lent whole.
     fn rules_route(
         &self,
-        f: impl FnOnce(&mut RulesNode<'_, '_, '_, T, M>) -> Result<Value, rules::Error>,
+        f: impl FnOnce(&mut RulesNode<'_, '_, '_, T, M>) -> Result<Json, rules::Error>,
     ) -> Result<Json, ApiError> {
         self.route(|t| {
             let host = ApiHost::new(t);
             let answer = {
                 let mut r = RulesNode::new(&host);
-                f(&mut r).map(|v| Json::from(&v)).map_err(Stop::from)
+                f(&mut r).map_err(Stop::from)
             };
             (answer, host.seam())
         })
@@ -677,9 +663,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
+/// Set `key` in `object` as a Python dict does: in its place if it is
+/// there, else last.
+fn put(object: &mut Json, key: &str, value: Json) {
+    if let Json::Object(members) = object {
+        match members.iter_mut().find(|(k, _)| k == key) {
+            Some((_, v)) => *v = value,
+            None => members.push((key.to_owned(), value)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::node::test_support::{Native, node};
@@ -1036,6 +1033,63 @@ mod tests {
             let payload = queued_payload(&node, msg_id.as_str().unwrap()).unwrap();
             assert_eq!(payload["inner"]["origin"], want);
         }
+    }
+
+    /// A rule's preview shows its caps in the order the body gave them, as
+    /// the Python's does, and the commit's answer is the stored rule in the
+    /// store's order; the hash reads the plan's content, so the order the
+    /// caps came in never changes it.
+    #[tokio::test]
+    async fn a_preview_shows_the_caps_in_the_bodys_order_and_hashes_its_content() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let (_dir, node, _group) = node();
+        node.set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+        let body = |caps: &str| {
+            let text = format!(
+                r#"{{"action": "create", "name": "pinned", "kind": "pinned", "caps": {caps},
+                "fields": {{"entries": [{{"fingerprint": "{}", "label": "bot"}}]}}}}"#,
+                "ab".repeat(16)
+            );
+            crate::pyjson::loads(text.as_bytes(), 16).unwrap()
+        };
+        let one = body(
+            r#"{"open_at_once": 5, "lifetime_secs": null, "new_per_hour": 2, "new_per_day": 4}"#,
+        );
+        let other = body(
+            r#"{"new_per_day": 4, "new_per_hour": 2, "lifetime_secs": null, "open_at_once": 5}"#,
+        );
+        let shown = node.trust_rule_preview(&human, &one).unwrap();
+        let text = crate::pyjson::dumps(&shown);
+        assert!(
+            text.contains(
+                r#""caps": {"open_at_once": 5, "lifetime_secs": null, "new_per_hour": 2, "new_per_day": 4}"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.starts_with(r#"{"action": "create", "name": "pinned", "before": null, "after": {"name": "pinned", "kind": "pinned", "enabled": true, "caps": "#),
+            "{text}"
+        );
+        let hash = |j: &Json| Value::from(j)["hash"].clone();
+        let again = node.trust_rule_preview(&human, &other).unwrap();
+        assert_eq!(hash(&shown), hash(&again));
+        let mut commit = Value::from(&other);
+        commit["hash"] = hash(&shown);
+        let committed = node
+            .trust_rule_commit(&human, &Json::from(&commit))
+            .unwrap();
+        assert!(
+            crate::pyjson::dumps(&committed).starts_with(
+                r#"{"name": "pinned", "kind": "pinned", "enabled": true, "created_at": "#
+            ),
+            "{}",
+            crate::pyjson::dumps(&committed)
+        );
     }
 
     /// The grant route (`POST /v0/groups/{gid}/floor`): a grant that passes

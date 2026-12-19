@@ -325,24 +325,6 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
                         "{label}"
                     );
                 }
-                "same_unordered" => {
-                    // A known difference, key order only: the same status and
-                    // the same JSON, its objects' keys in another order.
-                    let want = &case["answer"];
-                    let got_json: Value = serde_json::from_str(&body).unwrap();
-                    let want_json: Value =
-                        serde_json::from_str(want["body"].as_str().unwrap()).unwrap();
-                    assert_eq!(
-                        (u64::from(got.status), got_json),
-                        (want["status"].as_u64().unwrap(), want_json),
-                        "{label}"
-                    );
-                    assert_ne!(
-                        body.as_str(),
-                        want["body"].as_str().unwrap(),
-                        "{label}: answered alike now, so record it as same"
-                    );
-                }
                 "not_ported" => {
                     assert_eq!(
                         (got.status, got.payload.get("code")),
@@ -401,7 +383,7 @@ fn missing_admission_cases(cases: &[Value], bound: &[&str]) -> Vec<String> {
             (*w, *s, *h, *r) == (tuple.0.as_str(), tuple.1.as_str(), tuple.2, tuple.3)
         });
         let pins = match case["kind"].as_str().unwrap() {
-            "same" | "same_unordered" => true,
+            "same" => true,
             "rust_differs" => refused,
             _ => false,
         };

@@ -19,9 +19,6 @@ A case's ``kind``:
 - ``rust_differs``: a deliberate difference, the Rust answer in ``rust``
   (an integer past an ``i64``, which the Python takes and its store can't
   bind: a 500 there, a 400 on the node).
-- ``same_unordered``: a known difference in key order only: the same status
-  and the same JSON, an object's keys in another order on the node (a
-  service of the node's that answers from a map that sorts its keys).
 - ``not_ported``: the Python serves it, the node doesn't yet (a seam, or
   the event stream): it answers ``501 not_ported``, and the case turns
   ``same`` with the port that serves it.
@@ -68,7 +65,6 @@ RELAY_HOST = "127.0.0.1:1"
 SAME = "same"
 RUST_DIFFERS = "rust_differs"
 NOT_PORTED = "not_ported"
-SAME_UNORDERED = "same_unordered"
 
 
 def case(  # noqa: PLR0913 - a request's every part, named
