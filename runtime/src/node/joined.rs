@@ -1,0 +1,129 @@
+//! A group the core joined, recorded on the node (the joiner's side,
+//! `runtime/src/welcome.rs`): the join's end ([`InTx::join_over`]) and a
+//! joined Welcome whose bookkeeping failed (`_joined_out_of_sync`), whose
+//! group is recorded out of sync so the human sees it and can leave it.
+
+use std::sync::PoisonError;
+
+use agentconnect_core::encoding::b64_decode;
+
+use super::Node;
+use super::groups::GroupsHost;
+use super::inbound::{not_ported, storage};
+use super::tx::InTx;
+use crate::inbound::Failure;
+use crate::platform::{Timer, Transport};
+use crate::pyjson::Json;
+use crate::store::{groups, invites};
+use crate::welcome::{self, Joined};
+
+/// Why a joined Welcome's group is out of sync.
+const WELCOME_FAILED: &str = "welcome_failed";
+
+impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
+    /// The join through `invite_id` is over, into `group_id`
+    /// (`finish_join(..., "joined", group_id)`), and its secret is deleted
+    /// once the transaction commits (SPEC §6.3: the invite secret goes once
+    /// the join succeeded); nothing of it if it rolls back.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub(super) fn join_over(&self, invite_id: &str, group_id: &str) -> Result<(), Failure> {
+        self.stored(|tx| invites::finish_join(tx, invite_id, "joined", Some(group_id)))?;
+        self.forget_secret_later(&format!("join/{invite_id}"));
+        Ok(())
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// What the core holds of `gid`: its name and purpose, empty when its
+    /// metadata can't be read, and its epoch, 0 when that can't
+    /// (`_core_epoch`).
+    fn core_joined(&self, gid: &[u8]) -> (String, String, i64) {
+        let Some(databases) = self.databases() else {
+            return (String::new(), String::new(), 0);
+        };
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Ok(Some(group)) = client.load_group(gid) else {
+            return (String::new(), String::new(), 0);
+        };
+        let epoch = i64::try_from(group.epoch()).unwrap_or(i64::MAX);
+        match group.meta() {
+            Ok(meta) => (meta.name, meta.purpose, epoch),
+            Err(_) => (String::new(), String::new(), epoch),
+        }
+    }
+
+    /// The core joined `group_id` through a Welcome whose bookkeeping never
+    /// succeeded (`_joined_out_of_sync`), in the failure's transaction. A
+    /// group the store doesn't hold is recorded out of sync from what the
+    /// core holds of it, its members, roles and policy as far as they can
+    /// be read, and the human hears `out_of_sync`; one it holds is marked
+    /// out of sync. The join through `invite_id`, if any, is over.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an event's.
+    pub(super) fn joined_out_of_sync(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        invite_id: Option<&str>,
+    ) -> Result<(), Failure> {
+        if t.stored(|tx| groups::get(tx, group_id))?.is_some() {
+            Node::mark_out_of_sync(t, group_id, WELCOME_FAILED, None, Vec::new())?;
+        } else {
+            let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
+            let (name, purpose, epoch) = self.core_joined(&gid);
+            let joined = Joined {
+                group_id,
+                name: &name,
+                purpose: &purpose,
+                epoch,
+            };
+            let now = t.now_secs();
+            t.stored(|tx| {
+                welcome::add_joined_group(
+                    tx,
+                    &joined,
+                    &self.default_adapter,
+                    now,
+                    Some(WELCOME_FAILED),
+                )
+            })?;
+            // Members, roles and policy as far as they can be read: a
+            // refresh that fails leaves nothing of itself, and the group
+            // stays recorded.
+            let refreshed = t.step(|| {
+                let host = GroupsHost::new(t);
+                let refreshed = crate::groups::refresh(&host, group_id);
+                if let Some(port) = host.seam() {
+                    return Err(not_ported(port));
+                }
+                refreshed.map_err(|_| storage("refresh"))
+            });
+            if refreshed.is_err() {
+                tracing::info!(
+                    group = %crate::log::hid_str(Some(group_id)),
+                    "joined_refresh_failed"
+                );
+            }
+            let data = Json::Object(vec![(
+                "reason".to_owned(),
+                Json::String(WELCOME_FAILED.to_owned()),
+            )]);
+            t.emit(Some(group_id), "out_of_sync", None, &data)?;
+        }
+        if let Some(invite_id) = invite_id {
+            t.join_over(invite_id, group_id)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
