@@ -631,14 +631,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         Box::pin(async move { emitted })
     }
 
-    /// Marking a group out of sync (2c groups).
+    /// `data`'s fields go into the event after the reason; anything but an
+    /// object adds none.
     fn out_of_sync<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: Json,
+        group_id: &'a str,
+        reason: &'a str,
+        data: Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("2c groups")) })
+        let fields = match data {
+            Json::Object(fields) => fields,
+            _ => Vec::new(),
+        };
+        let marked = Node::out_of_sync(self, group_id, reason, None, fields);
+        Box::pin(async move { marked })
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
@@ -741,6 +747,50 @@ mod tests {
         timer.advance(Duration::from_secs(1));
         assert!(poll(worker.as_mut()).is_pending());
         assert_eq!(node.reconnects(), before + 1);
+    }
+
+    /// The relay's queue overflowed for a held group with more than
+    /// application messages lost: the group goes out of sync
+    /// (`queue_overflow`, the frame's id and epoch with it), the frame is
+    /// acked, and the mark is kept.
+    #[tokio::test]
+    async fn a_queue_overflow_marks_its_group_and_is_acked() {
+        use crate::node::test_support::{node, query};
+        use crate::platform::SqlValue;
+
+        let (_dir, node, group) = node();
+        let frame = json!({"t": "queue_overflow", "group_id": group, "msg_id": "m-o",
+            "epoch": 0, "lost": "handshake"});
+        assert_eq!(crate::receive::dispatch_frame(&node, &frame).await, Ok(()));
+        assert_eq!(node.acks_sent(), 1);
+        assert_eq!(
+            query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            [vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("queue_overflow".into())
+            ]]
+        );
+        assert_eq!(
+            query(&node, "SELECT data FROM events WHERE type = 'out_of_sync'"),
+            [vec![SqlValue::Text(
+                r#"{"reason": "queue_overflow", "msg_id": "m-o", "epoch": 0}"#.into()
+            )]]
+        );
+        // More overflows, whatever the relay puts in them, are acked and
+        // mark nothing more: a group out of sync is told once.
+        for i in 0..4 {
+            let again = json!({"t": "queue_overflow", "group_id": group,
+                "msg_id": format!("m-{i}"), "epoch": {"big": [1, 2, 3]}, "lost": "handshake"});
+            assert_eq!(crate::receive::dispatch_frame(&node, &again).await, Ok(()));
+        }
+        assert_eq!(node.acks_sent(), 5);
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'out_of_sync'"
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
     }
 
     /// A frame that waits on something the node doesn't serve (a path not

@@ -113,13 +113,13 @@ pub enum BeforeCore {
         /// A `commit` envelope at this instance's epoch whose content is
         /// no commit (`kind_mismatch`): the relay accepted it as one and
         /// moved on, and no member can merge it, so the group is also marked
-        /// out of sync (`kind_mismatch`, [`kind_mismatch_cause`]). One
-        /// for an earlier epoch is only the alert.
+        /// out of sync (`kind_mismatch`, [`kind_mismatch_cause`]), before the
+        /// ack. One for an earlier epoch is only the alert.
         out_of_sync: bool,
     },
     /// A message other than a commit, sealed in an epoch after the one this
-    /// instance holds: acked with no inbox row, and the group marked out of
-    /// sync (`epoch_ahead`, [`epoch_ahead_cause`]).
+    /// instance holds: the group marked out of sync (`epoch_ahead`,
+    /// [`epoch_ahead_cause`]), then acked with no inbox row.
     EpochAhead,
     /// A proposal whose epoch isn't the group's: acked with no inbox row,
     /// acked, and `relay_misbehaviour` (`epoch_mismatch`). `flagged`: its
@@ -484,17 +484,26 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
             reason,
             out_of_sync,
         } => {
-            dropped(reason, header_cause(group_id, reason, group_epoch)).await?;
-            if out_of_sync {
-                let cause = kind_mismatch_cause(group_id, group_epoch);
-                g.out_of_sync(group_id, "kind_mismatch", &cause).await?;
+            let header = header_cause(group_id, reason, group_epoch);
+            if !out_of_sync {
+                return dropped(reason, header).await;
             }
+            // The alert and the mark come before the ack, where the Python
+            // acks first: a mark that can't be written leaves the message
+            // unacked, so its next delivery marks the group, never acked
+            // with the mark lost.
+            g.misbehaving(group_id, reason, &header).await?;
+            let cause = kind_mismatch_cause(group_id, group_epoch);
+            g.out_of_sync(group_id, "kind_mismatch", &cause).await?;
+            g.ack(msg_id).await;
             Ok(())
         }
         BeforeCore::EpochAhead => {
-            g.ack(msg_id).await;
+            // The mark before the ack, as for a `kind_mismatch` above.
             let cause = epoch_ahead_cause(group_id, group_epoch);
-            g.out_of_sync(group_id, "epoch_ahead", &cause).await
+            g.out_of_sync(group_id, "epoch_ahead", &cause).await?;
+            g.ack(msg_id).await;
+            Ok(())
         }
         BeforeCore::OutOfEpoch { flagged } => {
             flag(flagged).await?;
