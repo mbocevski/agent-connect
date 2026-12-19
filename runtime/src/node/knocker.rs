@@ -307,11 +307,14 @@ where
     fn default_adapter(&self) -> String {
         self.default_adapter.clone()
     }
-    /// The groups' refresh isn't on the node yet (the groups port): the
-    /// join's transaction rolls back and its journal entry stays pending,
-    /// to be finished once it is.
-    fn refresh(&self, _: &mut dyn Tx, _: &str) -> Result<(), StorageError> {
-        Err(StorageError::NotPorted("groups"))
+    /// The joined group's members, policy and epoch, read from the core
+    /// into the join's transaction (`refresh_in`).
+    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        super::tx::refresh_in(&node, tx, group_id)
     }
     /// The groups port: the join holds, and the capabilities go once it is
     /// on the node.
@@ -710,7 +713,7 @@ mod tests {
     }
 
     /// The knocker host's join hooks over the node: the group's refresh
-    /// waits for the groups port, the capabilities and the card are left for
+    /// reads the core, the capabilities and the card are left for
     /// their ports with the join holding, an acked Welcome is acked once,
     /// and consuming a journal entry the core doesn't hold is suppressed.
     #[tokio::test]
@@ -722,7 +725,7 @@ mod tests {
             .store()
             .transaction(|tx| Ok(host.refresh(tx, &group)))
             .unwrap();
-        assert_eq!(refreshed, Err(StorageError::NotPorted("groups")));
+        assert_eq!(refreshed, Ok(()));
         host.send_capabilities(&group);
         host.send_card(&group, &["ac:v0:owner"]);
         host.journal_consume("no/such-entry");
@@ -735,8 +738,8 @@ mod tests {
     }
 
     /// The knocker host over a node that is gone answers that it stopped,
-    /// never a knock: none is made or forgotten, nothing is consumed, acked
-    /// or woken. A stopped node starts no knocker.
+    /// never a knock: none is made or forgotten, no group refreshed, nothing
+    /// is consumed, acked or woken. A stopped node starts no knocker.
     #[tokio::test]
     async fn the_knocker_host_over_a_gone_node_answers_stopped() {
         let (_dir, node, _group, cfg, _both) = node();
@@ -764,6 +767,15 @@ mod tests {
         );
         assert!(host.forget_knock(&knock).is_err());
         assert!(host.journal_pending_knocks().is_err());
+        // A transaction of a live node's store: this one's stopped with it.
+        let (_dir2, live, _, _, _) = self::node();
+        let refreshed = live
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| Ok(host.refresh(tx, "g")))
+            .unwrap();
+        assert!(matches!(refreshed, Err(StorageError::Backend(ref why)) if why == "stopped"));
         host.journal_consume("no/such-entry");
         host.ack("m-1");
         host.wake();
@@ -1115,8 +1127,14 @@ mod tests {
         );
     }
 
-    /// A listing owner's core client, on its own clock at `now`.
-    fn owner_client(now: u64) -> agentconnect_core::Client<agentconnect_core::MemoryStore> {
+    /// A listing owner: its identity, and its core client on its own
+    /// clock at `now`.
+    fn owner_at(
+        now: u64,
+    ) -> (
+        agentconnect_core::identity::Identity,
+        agentconnect_core::Client<agentconnect_core::MemoryStore>,
+    ) {
         let clock = Arc::new(agentconnect_core::clock::FakeClock::new(
             std::time::Duration::from_secs(now),
         ));
@@ -1126,27 +1144,92 @@ mod tests {
         let instance = owner_id
             .create_instance(&Rng::for_test("node-knock-owner"), clock.as_ref())
             .unwrap();
-        agentconnect_core::Client::new(
+        let client = agentconnect_core::Client::new(
             agentconnect_core::MemoryStore::new(),
             Rng::for_test("node-knock-owner-client"),
             instance,
             clock,
         )
-        .unwrap()
+        .unwrap();
+        (owner_id, client)
     }
 
-    /// A knock `knock_id` sent on `identity`'s listing "planner" at
-    /// `created_at`, waiting an hour, its secret `secret`.
-    fn sent_knock(node: &Listed, knock_id: &str, identity: &str, created_at: i64, secret: Vec<u8>) {
+    /// `owner`'s listing "planner", signed, its token from a directory key
+    /// of the test's own: what a sent knock keeps of what it knocked on.
+    fn owner_listing(owner: &agentconnect_core::identity::Identity, now: u64) -> Vec<u8> {
+        use agentconnect_core::listing::{DirectoryKey, E2eParams, ListingCard, TokenGrant};
+
+        let rng = Rng::for_test("node-knock-listing");
+        let token = DirectoryKey::generate(&rng)
+            .unwrap()
+            .issue_token(
+                &rng,
+                &TokenGrant {
+                    directory: "directory.example.org".into(),
+                    name: "planner".into(),
+                    identity: owner.id(),
+                    owner_domain: None,
+                    issued_at: now,
+                    expires_at: now + 30 * 24 * 3600,
+                },
+            )
+            .unwrap();
+        ListingCard {
+            name: "Release planner".into(),
+            description: "Plans release trains.".into(),
+            version: "1.0.0".into(),
+            provider: None,
+            streaming: false,
+            push_notifications: false,
+            default_input_modes: vec!["text/plain".into()],
+            default_output_modes: vec!["text/plain".into()],
+            skills: vec![agentconnect_core::listing::ListingSkill {
+                id: "planning".into(),
+                name: "Planning".into(),
+                description: "Plans releases.".into(),
+                tags: vec!["planning".into()],
+                examples: vec![],
+                input_modes: vec![],
+                output_modes: vec![],
+            }],
+            extension_description: None,
+            params: E2eParams {
+                identity: owner.id(),
+                name: "planner".into(),
+                directory: "directory.example.org".into(),
+                relay: "relay.example.org".into(),
+                seq: 1,
+                issued_at: now,
+                door: None,
+                owner_domain: None,
+                token,
+            },
+        }
+        .sign(owner)
+        .unwrap()
+        .bytes()
+        .to_vec()
+    }
+
+    /// A knock `knock_id` sent on `identity`'s listing "planner" (`listing`,
+    /// as kept) at `created_at`, waiting an hour, its secret `secret`.
+    fn sent_knock(
+        node: &Listed,
+        knock_id: &str,
+        (identity, listing): (&str, Vec<u8>),
+        created_at: i64,
+        secret: Vec<u8>,
+    ) {
         write(
             node,
             "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
              listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
-             status, secret) VALUES (?, 'directory.example.org', 'planner', ?, 'd', x'00', \
+             status, secret) VALUES (?, 'directory.example.org', 'planner', ?, 'd', ?, \
              'sha', 'unclaimed', 'Me', ?, ?, ?, ?, 'sent', ?)",
             &[
                 SqlValue::Text(knock_id.to_owned()),
                 SqlValue::Text(identity.to_owned()),
+                SqlValue::Blob(listing),
                 SqlValue::Text(format!("m-{knock_id}")),
                 SqlValue::Integer(created_at),
                 SqlValue::Integer(created_at + 3600),
@@ -1156,30 +1239,58 @@ mod tests {
         );
     }
 
-    /// A knock the owner approved is joined from its Welcome in the node's
-    /// own core: the owner's group, with the listed identity and name, and
-    /// this node as its other member, journalled. The store's half needs
-    /// the groups port, so it rolls back and the Welcome waits unacked for
-    /// it, the same on a second delivery, never failed alone; the journal
-    /// entry finishes the join once the port is on the node, so the knock
-    /// isn't lapsed past its deadline meanwhile.
+    /// The knocker's core holds the group `gid`, named "planner", with the
+    /// owner and this node as its members, and no journal entry pending.
+    fn joined_in_core(node: &Listed, gid: &[u8], owner_identity: &str) {
+        let databases = node.databases().unwrap();
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let joined = client.load_group(gid).unwrap().expect("joined");
+        assert_eq!(joined.meta().unwrap().name, "planner");
+        let mut members: Vec<String> = joined
+            .members()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.identity)
+            .collect();
+        members.sort();
+        let mut expected = vec![owner_identity.to_owned(), node.me()];
+        expected.sort();
+        assert_eq!(members, expected);
+        assert!(client.journal_pending().unwrap().is_empty(), "consumed");
+    }
+
+    /// A knock the owner approved is joined from its Welcome on the node:
+    /// in its core, the owner's group with the listed identity and name and
+    /// this node as its other member; in its store, the group's row with
+    /// its members, the knock joined, the Welcome recorded and acked, and
+    /// the journal entry consumed. Another waiting knock whose kept secret
+    /// doesn't read is passed over; past its deadline it lapses, and the
+    /// joined one doesn't.
     #[tokio::test]
-    async fn an_approved_knocks_welcome_is_joined_in_the_core_and_waits_for_the_groups_port() {
+    async fn an_approved_knocks_welcome_is_joined_on_the_node() {
         let (_dir, node, _group, cfg, _both) = node();
         node.start_knocker(&cfg);
         let host = node.knocker_host(&cfg).unwrap();
         let now = u64::try_from(host.now()).unwrap();
-        let owner = owner_client(now);
+        let (owner_id, owner) = owner_at(now);
         let owner_identity = owner.instance().identity().to_owned();
         let door = Door::generate(&Rng::for_test("node-knock-door"), now + 7 * 24 * 3600).unwrap();
         let (sealed, knock) = host
             .create_knock((door.id(), door.public_key()), "Me", Some("hi"), now, None)
             .unwrap();
         let t = host.now();
-        sent_knock(&node, "k-1", &owner_identity, t, knock.to_json().to_vec());
-        // Another waiting knock, whose kept secret doesn't read: passed
-        // over when a Welcome is tried, and left as it was.
-        sent_knock(&node, "k-0", "ac:v0:x", t - 1, vec![0]);
+        let listing = owner_listing(&owner_id, now);
+        sent_knock(
+            &node,
+            "k-1",
+            (&owner_identity, listing.clone()),
+            t,
+            knock.to_json().to_vec(),
+        );
+        sent_knock(&node, "k-0", ("ac:v0:x", listing), t - 1, vec![0]);
         // The owner opens the knock and adds the knocker to a fresh group.
         let opened = door.open_knock(door.id(), &sealed, now).unwrap();
         let verified = owner.verify_knock(opened).unwrap();
@@ -1194,62 +1305,59 @@ mod tests {
             "ct": agentconnect_core::encoding::b64(&out.welcome.unwrap()),
         });
         let acks = node.acks_sent();
-        let databases = node.databases().unwrap();
-        for _ in 0..2 {
-            let waits = crate::receive::Handling::welcome(&*node, &env)
-                .await
-                .unwrap_err();
-            assert_eq!(waits, super::super::inbound::not_ported("groups"));
-            let client = databases
-                .client()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let joined = client
-                .load_group(group.group_id())
+        crate::receive::Handling::welcome(&*node, &env)
+            .await
+            .unwrap();
+        assert_eq!(node.acks_sent(), acks + 1, "acked");
+        joined_in_core(&node, group.group_id(), &owner_identity);
+        let gid = agentconnect_core::encoding::b64(group.group_id());
+        let row = |sql: &str| {
+            node.databases()
                 .unwrap()
-                .expect("joined");
-            assert_eq!(joined.meta().unwrap().name, "planner");
-            let mut members: Vec<String> = joined
-                .members()
+                .store()
+                .transaction(|tx| tx.query(sql, &[SqlValue::Text(gid.clone())]))
                 .unwrap()
-                .into_iter()
-                .map(|m| m.identity)
-                .collect();
-            members.sort();
-            let mut expected = vec![owner_identity.clone(), node.me().clone()];
-            expected.sort();
-            assert_eq!(members, expected);
-            assert_eq!(client.journal_pending().unwrap().len(), 1, "journalled");
-        }
-        assert_eq!(node.acks_sent(), acks, "unacked");
+        };
+        // Active, and its agent's to see: the agent knocked on it.
         assert_eq!(
-            one(&node, "SELECT group_concat(status) FROM knocks"),
-            SqlValue::Text("sent,sent".into())
+            row("SELECT status, epoch, hidden, tier FROM groups WHERE group_id = ?"),
+            vec![vec![
+                SqlValue::Text("active".into()),
+                SqlValue::Integer(1),
+                SqlValue::Integer(0),
+                SqlValue::Integer(0),
+            ]]
         );
         assert_eq!(
-            one(&node, "SELECT COUNT(*) FROM inbox"),
-            SqlValue::Integer(0)
+            row("SELECT COUNT(*) FROM members WHERE group_id = ?")[0][0],
+            SqlValue::Integer(2),
+            "both members, read from the core"
         );
         assert_eq!(
-            one(&node, "SELECT COUNT(*) FROM events"),
-            SqlValue::Integer(0)
+            row("SELECT state FROM inbox WHERE group_id = ?"),
+            vec![vec![SqlValue::Text("done".into())]]
         );
-        // Past their deadline, a knock whose join the core journalled isn't
-        // lapsed (the journal's replay finishes it); the other one is.
-        write(&node, "UPDATE knocks SET gives_up_at = 0", &[]);
-        node.lapse_sent().unwrap();
+        assert_eq!(
+            row("SELECT type FROM events WHERE group_id = ?"),
+            vec![vec![SqlValue::Text("joined".into())]]
+        );
+        assert_eq!(
+            row("SELECT agent_seq IS NOT NULL FROM events WHERE group_id = ?")[0][0],
+            SqlValue::Integer(1),
+            "the agent sees it joined"
+        );
         let status = |id: &str| {
             one(
                 &node,
                 &format!("SELECT status FROM knocks WHERE knock_id = '{id}'"),
             )
         };
-        assert_eq!(status("k-1"), SqlValue::Text("sent".into()));
-        assert_eq!(
-            status("k-0"),
-            SqlValue::Text("lapsed".into()),
-            "one not journalled"
-        );
+        assert_eq!(status("k-1"), SqlValue::Text("joined".into()));
+        assert_eq!(status("k-0"), SqlValue::Text("sent".into()), "passed over");
+        write(&node, "UPDATE knocks SET gives_up_at = 0", &[]);
+        node.lapse_sent().unwrap();
+        assert_eq!(status("k-1"), SqlValue::Text("joined".into()));
+        assert_eq!(status("k-0"), SqlValue::Text("lapsed".into()));
         node.stop().await;
     }
 

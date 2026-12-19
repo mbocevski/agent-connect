@@ -30,10 +30,6 @@ const KNOCKER: &str = "knocker";
 /// knock service isn't started.
 const OWNER_KNOCKS: &str = "knocks";
 
-/// The port an approved knock waits for on the node: its group's creation
-/// and refresh.
-const APPROVALS: &str = "knock approvals";
-
 fn looked_up(e: LookupError) -> ApiError {
     match e {
         LookupError::Api(e) => e,
@@ -270,9 +266,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// The knock half of `POST /v0/approvals/{rid}/approve`
     /// (`Engine.approve`'s knock branch): `None` when `request_id` is no
-    /// knock request, so the route takes the join's. Approving a knock
-    /// isn't on the node yet: it answers `501 not_ported`, and nothing is
-    /// written. The human's alone:
+    /// knock request, so the route takes the join's. The knock's new group
+    /// is created in the core and the store, its frame and the knocker's
+    /// Add queued for the outbox, the request `approving`. The human's
+    /// alone:
     ///
     /// ```compile_fail,E0061
     /// use agentconnect_runtime::node::Node;
@@ -285,18 +282,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// `501 not_ported` for a knock request; `500 internal` for the
-    /// store's failure.
+    /// The approval's refusals (`404 not_found` for no such waiting knock,
+    /// `409 expired` for a lapsed one, `400 bad_request` for a purpose that
+    /// isn't one line or a group the core refused); `501 not_ported`
+    /// before the knock service started; `500 internal` for the store's
+    /// failure.
     pub fn knock_approve(
         &self,
-        _human: &Human<'_>,
+        human: &Human<'_>,
         request_id: &str,
-        _purpose: Option<&str>,
+        purpose: Option<&str>,
     ) -> Result<Option<Json>, ApiError> {
         if !self.is_knock_request(request_id)? {
             return Ok(None);
         }
-        Err(not_ported(APPROVALS))
+        match self.owner_knock_port()?.approve(human, request_id, purpose) {
+            Ok(done) => Ok(Some(done)),
+            Err(crate::knocks::owner::OwnerError::Api(e)) => Err(e),
+            Err(crate::knocks::owner::OwnerError::Failed(f)) => Err(internal(&f.reason)),
+        }
     }
 
     /// The knock half of `POST /v0/approvals/{rid}/reject`
@@ -418,10 +422,9 @@ mod tests {
     }
 
     /// The waiting knock is listed; rejecting it answers once, then it is
-    /// no longer waiting (404). Approving one isn't on the node yet: 501,
-    /// and it still waits.
+    /// no longer waiting (404).
     #[test]
-    fn a_waiting_knock_is_listed_rejected_or_left_for_the_approval_port() {
+    fn a_waiting_knock_is_listed_and_rejected() {
         let (_dir, node) = waiting();
         let digest = HumanDigest::for_tests("t");
         let human = digest.admit("t").unwrap();
@@ -429,11 +432,6 @@ mod tests {
         assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed[0]["request_id"], "kn-1");
         assert_eq!(listed[0]["kind"], "knock");
-        let approve = node
-            .knock_approve(&human, "kn-1", Some("Plans"))
-            .unwrap_err();
-        assert_eq!((approve.status, approve.code.as_str()), (501, "not_ported"));
-        assert_eq!(status(&node), SqlValue::Text("pending".into()));
         let rejected = node.knock_reject(&human, "kn-1").unwrap().unwrap();
         assert_eq!(
             serde_json::Value::from(&rejected),
@@ -444,6 +442,112 @@ mod tests {
         assert_eq!((again.status, again.code.as_str()), (404, "not_found"));
         let listed = node.knock_approvals(&human).unwrap();
         assert_eq!(listed, Json::Array(Vec::new()));
+    }
+
+    /// Approving a waiting knock on the node: its new group in the core and
+    /// the store, hidden from the agent until the knocker is in, this
+    /// instance its owner as the core shows it; its frame and the knocker's
+    /// Add queued for the outbox; the request `approving` and the human
+    /// told. It is no longer waiting: approving or rejecting it again is
+    /// 404.
+    #[test]
+    fn a_waiting_knock_is_approved_into_a_new_group() {
+        let (_dir, node) = waiting();
+        // The fixture's seeded core draws the fixture group's id first: a
+        // group id is drawn once, never reused.
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            assert!(
+                client.create_group("spent", "").is_err(),
+                "the fixture's id"
+            );
+        }
+        let digest = HumanDigest::for_tests("t");
+        let human = digest.admit("t").unwrap();
+        let answer = node
+            .knock_approve(&human, "kn-1", Some("Plans"))
+            .unwrap()
+            .unwrap();
+        let answer = serde_json::Value::from(&answer);
+        assert_eq!(answer["status"], "approving");
+        let gid = answer["group_id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&node), SqlValue::Text("approving".into()));
+        let read = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.query(sql, &[SqlValue::Text(gid.clone())]))
+                .unwrap()
+        };
+        assert_eq!(
+            read("SELECT name, purpose, hidden, status, epoch FROM groups WHERE group_id = ?"),
+            vec![vec![
+                SqlValue::Text("alice".into()),
+                SqlValue::Text("Plans".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text("active".into()),
+                SqlValue::Integer(0),
+            ]]
+        );
+        assert_eq!(
+            read("SELECT identity, role FROM members WHERE group_id = ?"),
+            vec![vec![
+                SqlValue::Text(node.me()),
+                SqlValue::Text("owner".into())
+            ]]
+        );
+        let commit = read("SELECT payload FROM outbox WHERE kind = 'commit' AND group_id = ?");
+        let SqlValue::Text(payload) = &commit[0][0] else {
+            panic!("{commit:?}");
+        };
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(
+            payload["intent"],
+            serde_json::json!({"type": "knock_add", "request_id": "kn-1"})
+        );
+        let frames = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query("SELECT payload FROM outbox WHERE kind = 'frame'", &[]))
+            .unwrap();
+        assert!(
+            frames.iter().any(|f| matches!(&f[0], SqlValue::Text(p) if p.contains("group.create") && p.contains(&gid))),
+            "the group's frame: {frames:?}"
+        );
+        assert_eq!(
+            read("SELECT type FROM events WHERE type = 'knock_approved' AND data LIKE '%' || ? || '%'").len(),
+            1
+        );
+        // Hidden from the agent until the knocker is in: neither it nor the
+        // restricted tier's sees the group or any event about the knock.
+        assert_eq!(
+            read(
+                "SELECT COUNT(*) FROM events WHERE (group_id = ? OR type LIKE 'knock%') \
+                 AND (agent_seq IS NOT NULL OR restricted_seq IS NOT NULL)"
+            )[0][0],
+            SqlValue::Integer(0),
+            "no event the agent sees"
+        );
+        let gid_bytes = agentconnect_core::encoding::b64_decode(&gid, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        assert!(
+            databases
+                .client()
+                .lock()
+                .unwrap()
+                .load_group(&gid_bytes)
+                .unwrap()
+                .is_some()
+        );
+        let again = node.knock_approve(&human, "kn-1", None).unwrap_err();
+        assert_eq!((again.status, again.code.as_str()), (404, "not_found"));
+        let rejected = node.knock_reject(&human, "kn-1").unwrap_err();
+        assert_eq!(
+            (rejected.status, rejected.code.as_str()),
+            (404, "not_found")
+        );
     }
 
     /// Searching the directories and inspecting a listing on the node: the

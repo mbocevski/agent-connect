@@ -111,27 +111,44 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     }
 
     /// A transaction under way that a host was lent (`tx`), on the node's
-    /// own databases, for one of the node's services that runs only over a
-    /// transaction (the routes' host's held card). What it raises isn't
-    /// told after a commit, as this transaction never sees one: the caller
-    /// checks [`InTx::raised_nothing`].
-    /// The outbox wake it asks for is the caller's to carry over
-    /// ([`InTx::outbox_woken`]).
-    pub(super) fn over<'b>(&self, tx: &'b mut dyn Tx) -> InTx<'b, T, M>
-    where
-        'a: 'b,
-    {
+    /// own `databases`, seen as an `InTx` of its own at `now`: for one of
+    /// the node's services that runs only over a transaction (the routes'
+    /// host's held card, a knock's refresh). What it raises isn't told after
+    /// a commit, as this transaction never sees one: the caller checks
+    /// [`InTx::raised_nothing`], and carries over the outbox wake it asks
+    /// for ([`InTx::outbox_woken`]) or refuses it.
+    pub(super) fn lent_to<'b>(
+        node: &'b Node<T, M>,
+        databases: &'b super::Databases,
+        now: i64,
+        tx: &'b mut dyn Tx,
+    ) -> InTx<'b, T, M> {
         InTx {
-            node: self.node,
-            databases: self.databases,
+            node,
+            databases,
             tx: RefCell::new(tx),
-            now: self.now,
+            now,
             batch: RefCell::new(Vec::new()),
             wake: Cell::new(false),
             outbox: Cell::new(false),
             sas_mark: RefCell::new(None),
             forget: RefCell::new(Vec::new()),
         }
+    }
+
+    /// The transaction this one lent out (`tx`), as an `InTx` of its own
+    /// ([`InTx::lent_to`]) at this one's time.
+    pub(super) fn over<'b>(&self, tx: &'b mut dyn Tx) -> InTx<'b, T, M>
+    where
+        'a: 'b,
+    {
+        InTx::lent_to(self.node, self.databases, self.now, tx)
+    }
+
+    /// The events it recorded, taken: for a caller that tells them after
+    /// its own commit, as this transaction never sees one.
+    pub(super) fn take_events(&self) -> Vec<emit::Event> {
+        std::mem::take(&mut *self.batch.borrow_mut())
     }
 
     /// Whether it asked to wake the outbox once it commits.
@@ -414,5 +431,172 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.wake_outbox();
         }
         Ok(done)
+    }
+}
+
+/// Re-read `group_id`'s members, policy and epoch from the core into the
+/// store (`groups::refresh`), in `tx`, a transaction a knock host was lent:
+/// the groups' host over it ([`super::groups::GroupsHost`]). A seam it
+/// reaches is that port's wait (`StorageError::NotPorted`). A refusal, by
+/// the core or the groups, fails alone (`StorageError::Corrupt`, which no
+/// retry passes); only a failure that may pass is retried. A refresh that
+/// raised an event, woke something, forgot a group or marked a SAS run
+/// fails alone too, rather than lose what only a node transaction tells
+/// after its commit: a knock's new group raises none.
+///
+/// # Errors
+///
+/// The store's or the core's, as the store's; a seam's wait.
+pub(super) fn refresh_in<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    tx: &mut dyn Tx,
+    group_id: &str,
+) -> Result<(), StorageError> {
+    let databases = node
+        .databases()
+        .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+    let t = InTx::lent_to(node, &databases, node.now_secs(), tx);
+    let host = super::groups::GroupsHost::new(&t);
+    let refreshed = crate::groups::refresh(&host, group_id);
+    if let Some(port) = host.seam() {
+        return Err(StorageError::NotPorted(port));
+    }
+    refresh_answer(&t, group_id, refreshed)
+}
+
+/// What a knock's refresh over a lent transaction (`t`) answers: its
+/// refusal fails alone, a failure that may pass is retried, and a refresh
+/// that raised anything only a node transaction tells after its commit
+/// (an event, a delivery or outbox wake, a group to forget, a SAS mark)
+/// fails alone rather than lose it, as nobody carries it over.
+fn refresh_answer<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    refreshed: Result<(), crate::groups::GroupError>,
+) -> Result<(), StorageError> {
+    match refreshed {
+        Ok(()) if t.raised_nothing() && !t.outbox_woken() => Ok(()),
+        // It would raise the same on every try: never retried.
+        Ok(()) => Err(StorageError::Corrupt(
+            "a knock's refresh raised what only a node transaction tells".into(),
+        )),
+        // The groups' own reading: a refusal (the core's, or the groups')
+        // or a row that doesn't read fails alone, as a store row no retry
+        // can read does; anything else may pass, and is retried.
+        Err(e) => {
+            let failure = super::groups::group_failure(None, group_id, e);
+            if failure.kind == crate::inbound::Kind::Fails {
+                Err(StorageError::Corrupt(format!(
+                    "refresh refused: {}",
+                    failure.reason
+                )))
+            } else {
+                Err(StorageError::Backend(failure.reason))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{InTx, refresh_answer, refresh_in};
+    use crate::node::test_support::node;
+    use crate::platform::{SqlValue, Storage as _, StorageError};
+
+    /// A knock's refresh in a transaction it was lent: the group's members
+    /// read from the core into the store; a group the core doesn't hold is
+    /// a refusal, which fails alone and is never retried; an epoch the store
+    /// saw differently from the core's is read from the core again; a store
+    /// failure on the way may pass, and is retried; a node that stopped
+    /// answers for another try.
+    #[tokio::test]
+    async fn a_lent_refresh_reads_the_core_or_waits_for_its_port() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        let store = node.databases().unwrap();
+        let refreshed = store
+            .store()
+            .transaction(|tx| refresh_in(&node, tx, &group));
+        assert_eq!(refreshed, Ok(()));
+        let unknown = agentconnect_core::encoding::b64(&[7; 16]);
+        let gone = store
+            .store()
+            .transaction(|tx| refresh_in(&node, tx, &unknown));
+        assert!(
+            matches!(gone, Err(StorageError::Corrupt(ref why)) if why.starts_with("refresh refused")),
+            "a group the core doesn't hold fails alone: {gone:?}"
+        );
+        store
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET epoch = 5 WHERE group_id = ?",
+                    &[SqlValue::Text(group.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let reread = store
+            .store()
+            .transaction(|tx| refresh_in(&node, tx, &group));
+        assert_eq!(reread, Ok(()));
+        assert_ne!(
+            crate::node::test_support::query(
+                &node,
+                &format!("SELECT epoch FROM groups WHERE group_id = '{group}'")
+            ),
+            [[SqlValue::Integer(5)]],
+            "the core's epoch, read again"
+        );
+        // A store failure may pass: retried, never failed alone.
+        let failing = store.store().transaction(|tx| {
+            tx.execute(
+                "UPDATE groups SET epoch = 0 WHERE group_id = ?",
+                &[SqlValue::Text(group.clone())],
+            )?;
+            tx.execute("DROP TABLE members", &[])?;
+            Ok(refresh_in(&node, tx, &group))
+        });
+        assert!(
+            matches!(failing, Ok(Err(StorageError::Backend(_)))),
+            "retried: {failing:?}"
+        );
+        node.stop().await;
+        let stopped = store
+            .store()
+            .transaction(|tx| refresh_in(&node, tx, &group));
+        assert!(matches!(stopped, Err(StorageError::Backend(ref why)) if why == "stopped"));
+    }
+
+    /// A knock's refresh over a lent transaction answers Ok only while that
+    /// transaction raised nothing: a delivery wake, or an outbox wake nobody
+    /// carries over, fails it alone rather than be lost.
+    #[tokio::test]
+    async fn a_lent_refresh_that_raised_anything_fails_alone() {
+        let (_dir, node, group) = node();
+        let databases = node.databases().unwrap();
+        node.tx(|tx| {
+            let quiet = InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            assert_eq!(refresh_answer(&quiet, &group, Ok(())), Ok(()));
+            quiet.wake_delivery();
+            assert!(matches!(
+                refresh_answer(&quiet, &group, Ok(())),
+                Err(StorageError::Corrupt(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
+        node.tx(|tx| {
+            let queued = InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            queued.wake_outbox();
+            assert!(matches!(
+                refresh_answer(&queued, &group, Ok(())),
+                Err(StorageError::Corrupt(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
     }
 }

@@ -548,6 +548,32 @@ pub trait KnockOwnerHost: Send + Sync {
     fn lapse_sent(&self) -> Result<(), Failure>;
 }
 
+/// The group is the agent's from now on (`Engine.reveal_to_agent`), in
+/// `tx`: it is no longer hidden, and its events so far that the agent may
+/// see (every type but the human's) get the next numbers of the agent's
+/// sequence, the restricted tier's for a tier's group, in order. Returns
+/// them, to tell once `tx` commits; waking delivery for the messages that
+/// waited in the inbox is the caller's, after the commit.
+///
+/// # Errors
+///
+/// The store's.
+pub fn reveal(tx: &mut dyn Tx, group_id: &str) -> Result<Vec<Event>, StorageError> {
+    crate::store::membership::update(tx, group_id, &[("hidden", Json::Bool(false))])?;
+    let tier = crate::store::groups::get(tx, group_id)?.is_some_and(|g| g.tier);
+    let released = crate::store::events::release(tx, group_id, &emit::HUMAN_EVENTS, tier)?;
+    Ok(released
+        .into_iter()
+        .map(|e| Event {
+            kind: e.kind,
+            group_id: e.group_id,
+            data: e.data,
+            // Python's `str()` of the id: an event recorded without one.
+            event_id: e.event_id.unwrap_or_else(|| "None".into()),
+        })
+        .collect())
+}
+
 /// What became of a received knock (`_record`'s outcome).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
