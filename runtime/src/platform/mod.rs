@@ -5,7 +5,7 @@
 //! | Seam | Test | Native |
 //! | --- | --- | --- |
 //! | [`Storage`] | [`MemoryStorage`] | [`SqlCipherStorage`] |
-//! | [`KeyStore`] | [`MemoryKeyStore`] | [`FileKeyStore`]; the OS keyring |
+//! | [`KeyStore`] | [`MemoryKeyStore`] | [`FileKeyStore`], [`KeyringKeyStore`] |
 //! | [`Transport`] | [`MemoryTransport`] | [`NativeTransport`] |
 //! | [`PinnedTransport`] (not every host has it) | [`MemoryPinnedTransport`] | [`NativeTransport`] |
 //! | [`Clock`] and [`Timer`] | [`FakeClock`] and [`ManualTimer`] | [`SystemClock`] and [`TokioTimer`] |
@@ -15,6 +15,8 @@
 mod failpoints;
 #[cfg(all(feature = "native", unix))]
 mod file_keystore;
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+mod keyring_keystore;
 mod keystore;
 #[cfg(feature = "native")]
 mod native;
@@ -32,6 +34,8 @@ pub use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
 pub use failpoints::{Action, ArmedFailpoints, FailpointError, Failpoints, NoFailpoints};
 #[cfg(all(feature = "native", unix))]
 pub use file_keystore::FileKeyStore;
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub use keyring_keystore::{KeyringKeyStore, keyring_usable};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
 #[cfg(feature = "native")]
 pub use native::{NativeConnection, NativeTransport};
