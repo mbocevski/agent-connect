@@ -89,5 +89,9 @@ rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
+# The Keychain prompt switch, for the cross-runtime keyring test on macOS.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+security-framework = "3.7"
+
 [lints]
 workspace = true

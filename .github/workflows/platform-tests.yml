@@ -112,7 +112,7 @@ jobs:
         continue-on-error: true
         env:
           AC_KEYRING_TEST: "1"
-        run: cargo nextest run -p agentconnect-runtime --locked -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)'
+        run: cargo nextest run -p agentconnect-runtime --locked -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)' --no-capture
 
   # The same round trip through a Secret Service on Linux: gnome-keyring,
   # unlocked with a password made for the run, on a session bus both runtimes

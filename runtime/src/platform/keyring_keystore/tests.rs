@@ -161,6 +161,12 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
         keyring_usable(),
         "AC_KEYRING_TEST is set but no keyring is usable"
     );
+    // DIAGNOSTIC: no Keychain prompt in this process, so a call
+    // that would wait for one fails at once; each step says where it is.
+    #[cfg(target_os = "macos")]
+    let _no_prompt =
+        security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().unwrap();
+    let step = |what: &str| eprintln!("DIAG step: {what}");
     let dir = tempfile::tempdir().unwrap();
     let store = KeyringKeyStore::open(dir.path()).unwrap();
     // The entries this run writes go whatever happens, a failed assertion
@@ -169,13 +175,28 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     let secret = agentconnect_core::rng::Rng::for_test("keyring-cross")
         .array::<32>()
         .unwrap();
+    // DIAGNOSTIC: a Python child that waits on a prompt is ended after 20 s
+    // and named, rather than hold the test until nextest ends it.
     let python = |code: &str| {
-        let out = std::process::Command::new("uv")
+        let mut child = std::process::Command::new("uv")
             .args(["run", "--quiet", "--all-packages", "python", "-c", code])
             .arg(dir.path())
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        for _ in 0..200 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            panic!("DIAG the Python child hung: {code}");
+        }
+        let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -186,18 +207,26 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     let open = "import sys, pathlib; from agentconnect.keystore import open_keystore; \
                 k = open_keystore('keyring', pathlib.Path(sys.argv[1]));";
     // The Rust writes, the Python reads.
-    store.put("identity", &secret).unwrap();
+    step("rust put identity");
+    let put = store.put("identity", &secret);
+    eprintln!("DIAG rust put identity: {put:?}");
+    put.unwrap();
+    step("python get identity");
     let read = python(&format!("{open} print(k.get('identity').hex())"));
     assert_eq!(read.trim(), agentconnect_core::encoding::hex(&secret));
     // The Python writes, the Rust reads; the Rust deletes.
+    step("python put instance");
     python(&format!(
         "{open} k.put('instance', bytes.fromhex('{}'))",
         agentconnect_core::encoding::hex(&secret)
     ));
-    assert_eq!(
-        store.get("instance").unwrap().as_deref(),
-        Some(&secret.to_vec())
+    step("rust get instance");
+    let got = store.get("instance");
+    eprintln!(
+        "DIAG rust get instance: {:?}",
+        got.as_ref().map(Option::is_some)
     );
+    assert_eq!(got.unwrap().as_deref(), Some(&secret.to_vec()));
     assert!(store.delete("instance").unwrap());
     assert!(store.delete("identity").unwrap());
     let gone = python(&format!("{open} print(k.get('instance'))"));
