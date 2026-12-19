@@ -114,11 +114,13 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameHost for Frames<'_, T, M> 
             .outbox_stored(|tx| invites::set_invite_status(tx, invite_id, status))
     }
 
-    /// The node keeps no join ledger in memory yet: the store's rows are
-    /// all there is to forget.
+    /// The store's rows, then the ledger in memory, which is read again.
     fn forget_invite_requests(&self, invite_id: &str) -> Result<(), Stop> {
-        self.node
-            .outbox_stored(|tx| invites::join_ledger_forget(tx, invite_id).map(drop))
+        let forgotten = self
+            .node
+            .outbox_stored(|tx| invites::join_ledger_forget(tx, invite_id).map(drop));
+        self.node.joins.reload();
+        forgotten
     }
 }
 

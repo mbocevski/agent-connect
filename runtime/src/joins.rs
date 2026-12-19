@@ -1,8 +1,10 @@
 //! The inviter's side of a join request (SPEC §6.2): receiving and
 //! verifying one ([`receive`]) and recording it ([`record`]), and building
-//! the Add of an approved one ([`add`]). Approving one is `crate::approvals`'.
+//! the Add of an approved one ([`add`]), and telling the human of a
+//! malformed one ([`malformed`]). Approving one is `crate::approvals`'.
 
 pub mod add;
+pub mod malformed;
 pub mod receive;
 pub mod record;
 

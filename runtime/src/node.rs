@@ -77,6 +77,7 @@ mod holds;
 mod inbound;
 mod introductions;
 mod invites;
+mod join_requests;
 #[cfg_attr(
     not(test),
     expect(
@@ -279,13 +280,6 @@ pub struct Node<T: Transport, M: Timer> {
     /// Signed REST calls to the relay (`Engine.rest`).
     rest: Arc<RelayRest<T, M>>,
     /// The relay's host name (`relay_host`), as an invite names it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the groups' build hook calls it for an add intent"
-        )
-    )]
     relay_host: String,
     instance: Arc<Instance>,
     databases: Mutex<Option<Arc<Databases>>>,
@@ -363,6 +357,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// The knock services: the `[knock]` limits, and the owner's and the
     /// knocker's sides once started.
     knocking: knocks::KnockState,
+    /// The join requests' replay ledger, their failures counted and the
+    /// policy's limits on them.
+    joins: join_requests::JoinState,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -591,6 +588,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             invites: invites::InviteState::of(config),
             held_wake: Arc::new(tokio::sync::Notify::new()),
             knocking: knocks::KnockState::of(config),
+            joins: join_requests::JoinState::of(config),
         })
     }
 
@@ -623,13 +621,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The relay's host name, as an invite names it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the groups' build hook calls it for an add intent"
-        )
-    )]
     pub(crate) fn relay_host(&self) -> &str {
         &self.relay_host
     }

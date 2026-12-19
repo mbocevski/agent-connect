@@ -1,0 +1,5 @@
+{
+  "description": "What the human is told of a malformed join request or Welcome, as the Python engine tells it (Engine._malformed_join, _malformed_invite, _lenient_b64): the ct read leniently, the invite named only when it is this instance's (a join request's invite it created, or a pending join whose secret opens the Welcome), and the one relay_misbehaviour event with no group, its cause once per kind, invite and hour. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/malformed_join.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/malformed_join_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

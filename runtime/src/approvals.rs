@@ -205,8 +205,8 @@ pub fn reject(tx: &mut dyn Tx, request_id: &str, _human: &Human<'_>) -> Result<J
 /// `not_found`, `expired`, `invite_not_open`, `removal_pending` or
 /// `group_full`, or a failure.
 #[cfg_attr(
-    not(any(test, feature = "testing")),
-    expect(dead_code, reason = "a join request's receipt calls it (joins)")
+    not(feature = "native"),
+    allow(dead_code, reason = "only the native node takes join requests yet")
 )]
 pub(crate) fn approve_join(
     h: &dyn ApproveHost,
