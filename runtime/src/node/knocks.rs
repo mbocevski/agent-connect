@@ -623,11 +623,11 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         if let Some(port) = host.seam() {
             return Err(StorageError::NotPorted(port));
         }
-        // `approved` records through the host, which tells nothing itself.
-        debug_assert!(told.as_ref().is_ok_and(Vec::is_empty));
-        told?;
+        // `approved` records through the host, which tells nothing itself:
+        // an event it handed back would be lost, so it fails instead.
+        let handed_back = !told?.is_empty();
         let events = t.take_events();
-        if t.raised_nothing() && !t.outbox_woken() {
+        if !handed_back && t.raised_nothing() && !t.outbox_woken() {
             Ok(events)
         } else {
             Err(StorageError::Corrupt(
@@ -1884,6 +1884,80 @@ mod tests {
             ),
             [[SqlValue::Integer(1)]]
         );
+    }
+
+    /// A rule withdrawn or changed between a knock's decision and its
+    /// approval approves nothing: disabled, deleted, narrowed to another
+    /// name, its profile changed or its caps at zero, the knock goes to the
+    /// human, with no group made, no connection recorded and no
+    /// `auto_approved` told.
+    #[tokio::test]
+    async fn a_rule_changed_after_the_decision_approves_nothing() {
+        let changes = [
+            ("disabled", "UPDATE trust_rules SET enabled = 0"),
+            ("deleted", "DELETE FROM trust_rules"),
+            (
+                "narrowed",
+                "UPDATE trust_rules SET fields = '{\"directory\": \"directory.example.org\", \"name\": \"bob\"}'",
+            ),
+            ("profile", "UPDATE trust_rules SET profile = 'full'"),
+            (
+                "caps",
+                "UPDATE trust_rules SET caps = '{\"new_per_hour\": 0, \"new_per_day\": 0, \"open_at_once\": 0}'",
+            ),
+        ];
+        for (name, change) in changes {
+            let (_dir, node) = with_open_alice(Some(Isolation {
+                rules_active: true,
+                serves_restricted: true,
+            }));
+            let node = Arc::new(node);
+            node.start_knocks();
+            seed(&node, "auto", "", Some("open-alice"));
+            let knocker = format!("ac:v0:{}", b64(&node.event_rng().array::<32>().unwrap()));
+            let request = Request {
+                via: "knock".into(),
+                identity: knocker.clone(),
+                directory: Some("directory.example.org".into()),
+                name: Some("alice".into()),
+                ..Request::default()
+            };
+            let host = NodeKnockHost::new(&node).unwrap();
+            let now = host.now();
+            let approval = host
+                .store()
+                .transaction(|tx| host.decide(tx, &request, now))
+                .unwrap()
+                .approval
+                .unwrap();
+            execute(
+                &node,
+                "UPDATE knock_requests SET identity = ?, group_id = NULL, anchor = ?, rule_hash = ?",
+                &[text(&knocker), text(&approval.anchor), text(&approval.hash)],
+            );
+            // The fixture group's id is the core's first draw: spent here.
+            assert!(KnockOwnerHost::create_group(&host, "alice", "").is_err());
+            execute(&node, change, &[]);
+            host.approve_soon("kn-1");
+            assert_eq!(status(&node), text("pending"), "{name}");
+            for (what, sql) in [
+                (
+                    "hidden groups",
+                    "SELECT COUNT(*) FROM groups WHERE hidden = 1",
+                ),
+                ("connections", "SELECT COUNT(*) FROM auto_connections"),
+                (
+                    "told",
+                    "SELECT COUNT(*) FROM events WHERE type = 'auto_approved'",
+                ),
+            ] {
+                assert_eq!(
+                    query(&node, sql, &[]),
+                    [[SqlValue::Integer(0)]],
+                    "{name}: {what}"
+                );
+            }
+        }
     }
 
     /// A rule at a cap is told to the human after the knock's commit, once
