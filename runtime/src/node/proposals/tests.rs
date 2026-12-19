@@ -1,0 +1,143 @@
+use serde_json::{Value, json};
+
+use super::*;
+use crate::groups::proposal::run_proposal;
+use crate::node::outbox::tests::{Memory, connected, next, query, say, write};
+use crate::platform::{Peer, SqlValue, Storage as _};
+use crate::pyjson;
+use crate::send::Ran;
+use crate::store::{self, GroupRow};
+
+/// Queue a proposal row with `payload`; its seq.
+fn queue(node: &Memory, group: &str, payload: &Value) -> i64 {
+    let payload = pyjson::loads(payload.to_string().as_bytes(), 16).unwrap();
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| outbox::enqueue(tx, "proposal", Some(group), &payload, 0))
+        .unwrap()
+}
+
+fn group_row(node: &Memory, group: &str) -> GroupRow {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| store::groups::get(tx, group))
+        .unwrap()
+        .unwrap()
+}
+
+fn row(node: &Memory, seq: i64) -> outbox::OutboxRow {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| outbox::get(tx, seq))
+        .unwrap()
+        .unwrap()
+}
+
+fn epoch(node: &Memory, group: &str) -> i64 {
+    Proposer::new(node).epoch(group).unwrap()
+}
+
+/// Run row `seq` once, the relay answering each send with `answer`; the
+/// frames sent.
+async fn run_once(
+    node: &Memory,
+    peer: &mut Peer,
+    seq: i64,
+    group: &str,
+    answer: impl Fn(&Value) -> Value,
+) -> (Result<Ran, Stop>, Vec<Value>) {
+    let (row, g) = (row(node, seq), group_row(node, group));
+    let host = Proposer::new(node);
+    let run = run_proposal(&host, &row, &g);
+    tokio::pin!(run);
+    let mut sent = Vec::new();
+    loop {
+        tokio::select! {
+            ran = &mut run => {
+                let after = std::iter::from_fn(|| peer.from_runtime.try_recv().ok());
+                sent.extend(after.map(|f| serde_json::from_str::<Value>(&f).unwrap()));
+                return (ran, sent);
+            }
+            frame = next(peer) => {
+                say(peer, &answer(&frame));
+                sent.push(frame);
+            }
+        }
+    }
+}
+
+fn accepted(frame: &Value) -> Value {
+    json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]})
+}
+
+fn refused(code: &'static str) -> impl Fn(&Value) -> Value {
+    move |frame| json!({"t": "error", "msg_id": frame["env"]["msg_id"], "code": code, "detail": ""})
+}
+
+/// A proposal built in this epoch goes out as it was stored, under its
+/// own id, and the row is done. One the relay refuses goes through the
+/// group's refusal: `unknown_group` leaves the group out of sync, and the
+/// row fails.
+#[tokio::test]
+async fn a_proposal_built_in_this_epoch_goes_out_as_stored() {
+    let (_dir, node, group, mut peer) = connected().await;
+    let env = json!({"v": 0, "kind": "proposal", "group_id": group,
+        "epoch": epoch(&node, &group), "msg_id": "m-p", "sender": node.mailbox(), "ct": "Y3Q"});
+    let seq = queue(&node, &group, &json!({"env": env}));
+    let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+    assert_eq!(ran, Ok(Ran::Done));
+    assert_eq!(sent, [json!({"t": "send", "env": env})]);
+
+    let seq = queue(&node, &group, &json!({"env": env}));
+    let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused("unknown_group")).await;
+    assert_eq!(ran, Ok(Ran::Failed("failed".into())));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        query(&node, "SELECT out_of_sync_reason FROM groups"),
+        [vec![SqlValue::Text("unknown_group".into())]]
+    );
+}
+
+/// A proposal built in an epoch that ended is dropped, and nothing is
+/// sent unless a leave is under way: with none, the row fails. The owner's
+/// last instance doesn't propose; the human is told once that the leave
+/// waits for ownership to be handed over.
+#[tokio::test]
+async fn a_stale_proposal_is_built_again_only_while_the_leave_may_go_on() {
+    let (_dir, node, group, mut peer) = connected().await;
+    let stale = json!({"v": 0, "kind": "proposal", "group_id": group,
+        "epoch": epoch(&node, &group) + 5, "msg_id": "m-old", "sender": node.mailbox(), "ct": "Y3Q"});
+    let seq = queue(&node, &group, &json!({"env": stale}));
+    let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+    assert_eq!(ran, Ok(Ran::Failed("failed".into())), "no leave under way");
+    assert_eq!(sent, Vec::<Value>::new());
+
+    write(
+        &node,
+        &format!("INSERT INTO kv (key, value) VALUES ('leaving/{group}', '1')"),
+    );
+    write(
+        &node,
+        &format!("INSERT INTO kv (key, value) VALUES ('leaving_since/{group}', '9')"),
+    );
+    let blocked = || {
+        query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'leave_blocked'",
+        )
+    };
+    for _ in 0..2 {
+        let seq = queue(&node, &group, &json!({}));
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(
+            ran,
+            Ok(Ran::Failed("failed".into())),
+            "the owner's last instance"
+        );
+        assert_eq!(sent, Vec::<Value>::new());
+        assert_eq!(blocked(), [vec![SqlValue::Integer(1)]], "told once");
+    }
+}

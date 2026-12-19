@@ -14,6 +14,7 @@ use crate::pyjson::Json;
 use crate::tokens::Human;
 
 mod cadence;
+pub mod proposal;
 pub mod rejoin;
 pub use cadence::{UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold};
 
@@ -2212,7 +2213,10 @@ fn proposal_queued<H: FollowupHost + ?Sized>(host: &H, group_id: &str) -> Result
     }))
 }
 
-async fn blocked<H: FollowupHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+pub(crate) async fn blocked<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<(), GroupError> {
     let key = format!("leave_blocked/{group_id}");
     let state = host.kv(&key)?.unwrap_or_default();
     if state == "blocked" || state == "timeout" {

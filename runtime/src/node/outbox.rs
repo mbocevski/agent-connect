@@ -25,10 +25,9 @@
 //! transaction, then sent. So do commits, through the node's commit host
 //! (`commits`), as far as the ports that follow a merged commit allow.
 //! Frames go too ([`super::frames`]), but for a knock's (the knocker's
-//! port) and what a refused registration does to its group (groups). A
-//! floor grant goes too: the register takes it as it is sealed, confirms it
-//! once the relay takes it, and takes it back if its row fails. What still
-//! waits for its port: leave proposals (groups).
+//! port). A floor grant goes too: the register takes it as it is sealed,
+//! confirms it once the relay takes it, and takes it back if its row fails.
+//! So does this instance's leave proposal ([`super::proposals`]).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
@@ -386,13 +385,15 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         Box::pin(async move { Committer::new(self.node).run(row, group).await })
     }
 
-    /// Leave proposals: groups.
     fn run_proposal<'a>(
         &'a self,
-        _: &'a OutboxRow,
-        _: &'a GroupRow,
+        row: &'a OutboxRow,
+        group: &'a GroupRow,
     ) -> BoxFuture<'a, Result<Ran, Stop>> {
-        ready(Err(seam("leave proposals")))
+        Box::pin(async move {
+            let host = super::proposals::Proposer::new(self.node);
+            crate::groups::proposal::run_proposal(&host, row, group).await
+        })
     }
 
     /// The row's state, and a failed floor grant's write taken back in the
@@ -1487,6 +1488,26 @@ pub(super) mod tests {
         );
     }
 
+    /// A leave proposal's row runs on the node (`run_proposal`): with no
+    /// leave under way it fails at once, and nothing reaches the relay.
+    #[tokio::test]
+    async fn a_leave_proposals_row_runs_and_fails_with_no_leave_under_way() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let msg_id = queue(&node, &group);
+        write(
+            &node,
+            &format!(
+                "UPDATE outbox SET kind = 'proposal' WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+        );
+        step(&node).await;
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
+        assert!(matches!(
+            peer.from_runtime.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+    }
+
     /// Every row whose port hasn't landed waits, queued, postponed after its
     /// backoff: nothing is stored for it and nothing reaches the relay.
     #[tokio::test]
@@ -1513,16 +1534,13 @@ pub(super) mod tests {
                 );
             })
         };
-        let cases: Vec<(&str, Change)> = vec![
-            ("a leave proposal", kind("proposal")),
-            (
-                "a knock",
-                Box::new(move |node, group, msg_id| {
-                    kind("frame")(node, group, msg_id);
-                    set("frame", r#"{"t": "knock"}"#)(node, group, msg_id);
-                }),
-            ),
-        ];
+        let cases: Vec<(&str, Change)> = vec![(
+            "a knock",
+            Box::new(move |node, group, msg_id| {
+                kind("frame")(node, group, msg_id);
+                set("frame", r#"{"t": "knock"}"#)(node, group, msg_id);
+            }),
+        )];
         for (name, setup) in cases {
             let (_dir, node, group, mut peer) = connected().await;
             let msg_id = queue(&node, &group);
