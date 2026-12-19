@@ -780,6 +780,35 @@ mod tests {
         }
     }
 
+    /// The relay accepts an own commit that can no longer merge (its pending
+    /// commit discarded meanwhile): the commit is lost, and the commit host
+    /// marks the group out of sync from inside the commit's run, once.
+    #[tokio::test]
+    async fn an_own_commit_lost_marks_the_group_from_inside_the_run() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let lose = |frame: &Value| {
+            Committer::new(&node).discard_pending_commit(&group);
+            accepted(frame)
+        };
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, lose).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(ran, Ok(Ran::Failed("out_of_sync".into())));
+        assert_eq!(
+            query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            [vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("own_commit_lost".into())
+            ]]
+        );
+        assert_eq!(
+            query(&node, "SELECT data FROM events WHERE type = 'out_of_sync'"),
+            [vec![SqlValue::Text(
+                r#"{"reason": "own_commit_lost"}"#.into()
+            )]]
+        );
+    }
+
     /// The relay's "not now" keeps the same commit, resent under the same
     /// id; the row's eighth such answer (`MAX_COMMIT_ATTEMPTS`) ends it as
     /// the Python's does: the pending commit discarded and the row failed,
