@@ -163,7 +163,20 @@ async def _answer(server: ApiServer, c: dict[str, Any], tokens: dict[str, str]) 
         server._agent_requests = server._human_requests = server._restricted_requests = 0
 
 
-async def _run(root: Path, setup: list[list[Any]], cases: list[dict[str, Any]]) -> None:
+class _Adapter:
+    """An adapter of the runtime's, by its name only: no route here hands it
+    anything."""
+
+    def __init__(self, name: str, restricted: bool) -> None:
+        self.name, self.restricted = name, restricted
+
+
+async def _run(
+    root: Path,
+    setup: list[list[Any]],
+    cases: list[dict[str, Any]],
+    adapters: list[tuple[str, bool]],
+) -> list[str]:
     seed = json.loads((root / "testdata" / "data-dir.json").read_text())["seed"]
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "data"
@@ -179,6 +192,7 @@ async def _run(root: Path, setup: list[list[Any]], cases: list[dict[str, Any]]) 
         )
         rt = Runtime(
             config,
+            adapters=[_Adapter(n, r) for n, r in adapters],  # ty: ignore[invalid-argument-type]
             clock=FakeClock(datetime.fromtimestamp(START, UTC)),
             keystore=keystore,
             options=Options(testing=Seeded(seed)),
@@ -202,22 +216,31 @@ async def _run(root: Path, setup: list[list[Any]], cases: list[dict[str, Any]]) 
             status, payload = await _answer(server, c, tokens)
             c["answer"] = {"status": status, "body": json.dumps(payload)}
         await rt.stop(flush=0)
+        return list(config.adapter_names)
 
 
 def record(
-    root: Path, about: str, setup: list[list[Any]], cases: list[dict[str, Any]]
+    root: Path,
+    about: str,
+    setup: list[list[Any]],
+    cases: list[dict[str, Any]],
+    adapters: list[tuple[str, bool]] | None = None,
 ) -> dict[str, Any]:
-    """The file: the setup's rows, then each case with what the Python
-    answered."""
+    """The file: the runtime's adapters (each name, and whether it is a
+    restricted tier's endpoint) and the config's, the setup's rows, then
+    each case with what the Python answered."""
     names = [c["name"] for c in cases]
     if len(set(names)) != len(names):
         raise RuntimeError("two cases share a name")
-    asyncio.run(_run(root, setup, cases))
+    adapters = adapters or []
+    config_adapters = asyncio.run(_run(root, setup, cases, adapters))
     return {
         "about": about,
         "start": START,
         "relay_url": RELAY_URL,
         "relay_host": RELAY_HOST,
+        "adapters": [{"name": n, "restricted": r} for n, r in adapters],
+        "config_adapters": config_adapters,
         "setup": setup,
         "cases": cases,
     }
