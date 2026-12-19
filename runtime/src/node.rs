@@ -75,6 +75,7 @@ mod group_timer;
 mod groups;
 mod guard;
 mod holds;
+mod housekeeping;
 mod inbound;
 mod introductions;
 mod invites;
@@ -362,6 +363,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// The join requests' replay ledger, their failures counted and the
     /// policy's limits on them.
     joins: join_requests::JoinState,
+    /// What the housekeeping passes keep between them.
+    housekeeping: housekeeping::HousekeepingState,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -477,6 +480,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )?)
     }
 
+    #[allow(clippy::too_many_lines)] // one field for each of the node's services
     fn open_locked(
         config: &Config,
         keys: Arc<dyn KeyStore>,
@@ -591,6 +595,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             held_wake: Arc::new(tokio::sync::Notify::new()),
             knocking: knocks::KnockState::of(config),
             joins: join_requests::JoinState::of(config),
+            housekeeping: housekeeping::HousekeepingState::of(config),
         })
     }
 
