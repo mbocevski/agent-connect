@@ -100,15 +100,17 @@ def case(  # noqa: PLR0913 - a request's every part, named
     return out
 
 
-def matrix(name: str, method: str, target: str) -> list[dict[str, Any]]:
-    """The admission cases every bound route has."""
+def matrix(name: str, method: str, target: str, body: str = "") -> list[dict[str, Any]]:
+    """The admission cases every bound route has, each with ``body``: one a
+    route refuses past admission keeps a route that would reach for the
+    relay from doing so."""
     return [
-        case(f"{name}/no_token", method, target, "none"),
-        case(f"{name}/other_token", method, target, "other"),
-        case(f"{name}/agent", method, target, "agent"),
-        case(f"{name}/human", method, target, "human"),
-        case(f"{name}/human_refused", method, target, "human", human_allowed=False),
-        case(f"{name}/restricted", method, target, "restricted", socket="restricted"),
+        case(f"{name}/no_token", method, target, "none", body=body),
+        case(f"{name}/other_token", method, target, "other", body=body),
+        case(f"{name}/agent", method, target, "agent", body=body),
+        case(f"{name}/human", method, target, "human", body=body),
+        case(f"{name}/human_refused", method, target, "human", human_allowed=False, body=body),
+        case(f"{name}/restricted", method, target, "restricted", socket="restricted", body=body),
         case(
             f"{name}/restricted_refused",
             method,
@@ -116,9 +118,12 @@ def matrix(name: str, method: str, target: str) -> list[dict[str, Any]]:
             "restricted",
             socket="restricted",
             restricted_allowed=False,
+            body=body,
         ),
-        case(f"{name}/restricted_on_main", method, target, "restricted"),
-        case(f"{name}/agent_on_restricted", method, target, "agent", socket="restricted"),
+        case(f"{name}/restricted_on_main", method, target, "restricted", body=body),
+        case(
+            f"{name}/agent_on_restricted", method, target, "agent", socket="restricted", body=body
+        ),
     ]
 
 

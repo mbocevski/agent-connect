@@ -49,6 +49,7 @@ type Native = Node<NativeTransport, TokioTimer>;
 const FILES: &[&str] = &[
     "runtime-api-routes-reads.json",
     "runtime-api-routes-safety.json",
+    "runtime-api-routes-invites.json",
 ];
 
 fn testdata(name: &str) -> PathBuf {
