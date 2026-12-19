@@ -161,3 +161,41 @@ async fn a_core_panic_fails_the_row_rather_than_wait_for_ever() {
     // The core is still there after the panic: its lock wasn't left poisoned.
     assert_eq!(host.epoch(&group), Ok(epoch(&node, &group)));
 }
+
+/// The proposal host answers from the core and the store: the group's
+/// leaves (this instance's among them) and pending leaves, the core's
+/// answer to a proposal, a fresh message id, the row's payload stored, the
+/// leave's state and the owner's hand-over; a group the core doesn't hold, or
+/// an id that doesn't decode, is no epoch.
+#[tokio::test]
+async fn the_proposal_host_answers_from_the_core_and_the_store() {
+    let (_dir, node, group, _peer) = connected().await;
+    let host = Proposer::new(&node);
+    let leaves = host.members(&group).unwrap();
+    assert!(
+        leaves
+            .iter()
+            .any(|m| m.get("mailbox_id") == Some(&Json::String(node.mailbox()))),
+        "{leaves:?}"
+    );
+    assert_eq!(host.pending_leaves(&group), Ok(Vec::new()));
+    // The group's only member: the core answers, whichever way, and never
+    // stops the row as a failure that may pass.
+    assert!(host.propose_leave(&group).is_ok());
+    assert_eq!(host.new_msg_id().unwrap().len(), 22, "16 bytes, base64url");
+    let seq = queue(&node, &group, &json!({}));
+    let payload = pyjson::loads(br#"{"env": {"msg_id": "m-s"}}"#, 8).unwrap();
+    host.update_outbox(seq, &payload).unwrap();
+    assert_eq!(row(&node, seq).payload, payload);
+    assert_eq!(host.leaving(&group), Ok(false));
+    assert_eq!(host.owner_must_transfer(&group), Ok(true), "the sole owner");
+    assert!(matches!(
+        host.epoch("AAAAAAAAAAAAAAAAAAAAAA"),
+        Err(Stop::Error(_))
+    ));
+    assert_eq!(
+        host.epoch("not base64!"),
+        Err(Stop::Error("group_id".into()))
+    );
+    assert_eq!(host.mailbox(), node.mailbox());
+}
