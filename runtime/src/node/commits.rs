@@ -446,9 +446,12 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.node.outbox_refused(seq, code)
     }
 
-    /// What a group's refusal does to it: groups.
-    fn on_group_refused<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("group refusal")) })
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move { self.node.on_group_refused(group_id, code).map_err(stop_of) })
     }
 
     fn emit<'a>(
@@ -460,14 +463,19 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         Box::pin(async move { self.node.outbox_emit(group_id, kind, None, &data) })
     }
 
-    /// Marking a group out of sync: groups.
     fn mark_out_of_sync<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a str,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("group out of sync")) })
+        Box::pin(async move {
+            self.node
+                .transact(Some(group_id), |t| {
+                    Node::mark_out_of_sync(t, group_id, reason, Some(cause), Vec::new())
+                })
+                .map_err(stop_of)
+        })
     }
 
     /// Until the group moved past `built_epoch` (gone, no longer active,
@@ -1170,11 +1178,6 @@ mod tests {
             c.welcome_failed(seq, &row_group, &intent, &approval),
             Err(Stop::Transient)
         );
-        assert_eq!(c.on_group_refused(&group, "x").await, Err(Stop::Transient));
-        assert_eq!(
-            c.mark_out_of_sync(&group, "r", "c").await,
-            Err(Stop::Transient)
-        );
         // Nothing pending: nothing to discard, and nothing merged.
         assert_eq!(
             c.discard_pending_unless_merged(&group, b"x"),
@@ -1189,6 +1192,61 @@ mod tests {
         c.emit(&group, "commit_test", Json::Object(Vec::new()))
             .await
             .unwrap();
+    }
+
+    /// The group's out-of-sync reason and its `out_of_sync` events' data.
+    fn out_of_sync(node: &Memory, group: &str) -> (SqlValue, Vec<Vec<SqlValue>>) {
+        let reason = query(
+            node,
+            &format!("SELECT out_of_sync_reason FROM groups WHERE group_id = '{group}'"),
+        )
+        .remove(0)
+        .remove(0);
+        let events = query(
+            node,
+            "SELECT data FROM events WHERE type = 'out_of_sync' ORDER BY seq",
+        );
+        (reason, events)
+    }
+
+    /// The commit host marks a group out of sync, and acts on a group's
+    /// refusal, as the outbox's other hosts do: a refused send with
+    /// `unknown_group` leaves the group out of sync, and any other code
+    /// leaves it as it is.
+    #[tokio::test]
+    async fn a_lost_commit_or_a_refused_group_marks_the_group() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        assert_eq!(c.on_group_refused(&group, "forbidden").await, Ok(()));
+        assert_eq!(out_of_sync(&node, &group), (SqlValue::Null, Vec::new()));
+        assert_eq!(c.on_group_refused(&group, "unknown_group").await, Ok(()));
+        assert_eq!(
+            out_of_sync(&node, &group),
+            (
+                SqlValue::Text("unknown_group".into()),
+                vec![vec![SqlValue::Text(
+                    r#"{"reason": "unknown_group"}"#.into()
+                )]]
+            )
+        );
+
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let cause = format!("out_of_sync/{group}/own_commit_lost/1");
+        assert_eq!(
+            c.mark_out_of_sync(&group, "own_commit_lost", &cause).await,
+            Ok(())
+        );
+        assert_eq!(
+            out_of_sync(&node, &group),
+            (
+                SqlValue::Text("own_commit_lost".into()),
+                vec![vec![SqlValue::Text(
+                    r#"{"reason": "own_commit_lost"}"#.into()
+                )]]
+            )
+        );
+        assert!(store_group(&node, &group).out_of_sync);
     }
 
     fn store_group(node: &Memory, group: &str) -> GroupRow {
