@@ -7,9 +7,11 @@ message's ``GET /v0/approvals/messages/{hid}``, ``.../approve`` and
 
 The cases run on one runtime, in order (``_api_routes``), with no relay.
 The setup holds an outbound and an inbound message, one past its window,
-one set aside and one decided; a join request waiting and one past its
-hour; a knock waiting; and a connection a rule made, live, and one ended.
-The human's list shows them all; the agent's only its own held sends. An
+one set aside and one decided, and outbound ones in a restricted tier's
+group and a hidden group; a join request waiting and one past its hour; a
+knock waiting; and a connection a rule made, live, and one ended. The
+human's list shows them all; the agent's only its own held sends in the
+groups it sees, never the tier's or the hidden group's. An
 approved outbound send is queued by the node's send path, which serves it
 once the outbound holds land (``not_ported`` until then).
 """
@@ -28,6 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _api_routes as routes
 
 FILE = "runtime-api-routes-held.json"
+
+TIER = "TTTTTTTTTTTTTTTTTTTTTA"
+HIDDEN = "HHHHHHHHHHHHHHHHHHHHHA"
 
 
 def _who(label: str) -> str:
@@ -64,7 +69,16 @@ def _setup(start: int, group: str, me: str) -> list[list[Any]]:
     }
     out = json.dumps({"inner": inner})
     window = start + 86_400
+    group_row = (
+        "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+        "last_own_commit_at, hidden, tier) VALUES (?, ?, 'p', 'a', 'active', ?, ?, ?, ?)"
+    )
     return [
+        [group_row, [TIER, "tier", start, start, 0, 1]],
+        [group_row, [HIDDEN, "hidden", start, start, 1, 0]],
+        # Held sends in groups the main agent doesn't see: never its to list.
+        [_HELD, ["h-tier", TIER, "out", me, "m-tier", 42, None, out, start, window, "pending"]],
+        [_HELD, ["h-hidden", HIDDEN, "out", me, "m-hid", 42, None, out, start, window, "pending"]],
         [_HELD, ["h-out", group, "out", me, "m-out", 40, None, out, start, window, "pending"]],
         [_HELD, ["h-in", group, "in", PEER, "m-in", 30, "task-1", None, start, window, "pending"]],
         [

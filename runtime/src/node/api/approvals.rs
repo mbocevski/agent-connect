@@ -12,7 +12,9 @@
 //!
 //! The agent's (`AgentApi.approvals`) holds no join request and no peer's
 //! held message: their sender, msg id and task would tell the agent what the
-//! policy did (SPEC 10.2). Only its own held sends are listed.
+//! policy did (SPEC 10.2). Only its own held sends are listed, in the groups
+//! it sees: never a restricted tier's group, which is the restricted agent's
+//! alone (ADR-007 Decision 6), nor a hidden one.
 
 use super::super::Node;
 use super::super::holds::NodeHolds;
@@ -77,7 +79,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         match caller {
             Caller::Human(human) => self.humans_approvals(human),
             Caller::Agent => {
-                let messages = self.held_list(|h| held::own_held_sends(h))?;
+                // The groups the agent sees (`AgentApi._shown`): its held
+                // sends in any other aren't its to list.
+                let seen: std::collections::BTreeSet<String> = self
+                    .api_tx(|tx| crate::store::groups::all(tx))?
+                    .into_iter()
+                    .filter(|g| !crate::store::groups::hidden(Some((g.hidden, g.tier))))
+                    .map(|g| g.group_id)
+                    .collect();
+                let messages = self.held_list(|h| held::own_held_sends(h, |g| seen.contains(g)))?;
                 Ok(Json::Object(vec![
                     ("approvals".into(), Json::Array(Vec::new())),
                     ("messages".into(), Json::Array(messages)),
