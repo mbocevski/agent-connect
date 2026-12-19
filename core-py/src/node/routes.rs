@@ -358,7 +358,8 @@ fn sas_labels(n: &Native, c: &Caller<'_>, p: &Params, b: &Json) -> Answer {
             "self and peer are the labels the other human reads",
         ));
     };
-    n.sas_labels(human(c)?, param(p, "gid")?, param(p, "run")?, (mine, yours))
+    let (gid, run) = (param(p, "gid")?, param(p, "run")?);
+    rt().block_on(n.sas_labels(human(c)?, gid, run, (mine, yours)))
 }
 
 fn sas_mismatch(n: &Native, c: &Caller<'_>, p: &Params, b: &Json) -> Answer {
@@ -368,7 +369,7 @@ fn sas_mismatch(n: &Native, c: &Caller<'_>, p: &Params, b: &Json) -> Answer {
         Some(Json::String(s)) => Some(s.as_str()),
         _ => None,
     };
-    n.sas_mismatch(human(c)?, param(p, "gid")?, run)
+    rt().block_on(n.sas_mismatch(human(c)?, param(p, "gid")?, run))
 }
 
 fn verify(n: &Native, c: &Caller<'_>, p: &Params, b: &Json) -> Answer {

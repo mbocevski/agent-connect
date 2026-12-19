@@ -342,6 +342,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             "sas_peer_started" => node.sas_peer_started(&human, s("group_id"), s("run")),
             "sas_labels" => {
                 node.sas_labels(&human, s("group_id"), s("run"), (s("self"), s("peer")))
+                    .await
             }
             "sas_cancel" => node.sas_cancel(&human, s("group_id"), s("run")),
             "verify" => node.verify_member(
@@ -352,13 +353,8 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                 a["run"].as_str(),
             ),
             "sas_mismatch" => {
-                // The groups' port's action: refused before anything.
-                let e = node
-                    .sas_mismatch(&human, s("group_id"), a["run"].as_str())
-                    .expect_err("the mismatch waits for the groups' port");
-                assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "step {i}");
-                assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
-                continue;
+                node.sas_mismatch(&human, s("group_id"), a["run"].as_str())
+                    .await
             }
             "succession" => node.succession_status(&human, s("group_id")),
             op @ ("succession_vote" | "succession_withdraw" | "succession_present") => {
