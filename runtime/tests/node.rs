@@ -2240,6 +2240,13 @@ struct Peer {
 
 impl Peer {
     fn join(node: &Native, clock: &Arc<FakeClock>) -> Self {
+        Self::join_with(node, clock, None)
+    }
+
+    /// [`Peer::join`]; with `welcome`, the node's core journals its join
+    /// under that Welcome's msg id, as a Welcome whose bookkeeping never
+    /// finished leaves it.
+    fn join_with(node: &Native, clock: &Arc<FakeClock>, welcome: Option<&str>) -> Self {
         use agentconnect_core::encoding::b64;
         use agentconnect_core::{
             Client, Identity, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Rng,
@@ -2276,9 +2283,28 @@ impl Peer {
             let out = group.add_member(&client, &verified, &invite, true).unwrap();
             group.confirm_pending_commit(&client, &out.msg_id).unwrap();
             let meta = InviteMeta::expected(invite.secret().id(), "Trip", "Plan");
-            let joined = core
-                .join_from_wrapped_welcome(link.secret(), &meta, out.welcome.as_ref().unwrap())
-                .unwrap();
+            let wrapped = out.welcome.as_ref().unwrap();
+            let joined = match welcome {
+                None => core
+                    .join_from_wrapped_welcome(link.secret(), &meta, wrapped)
+                    .unwrap(),
+                Some(msg_id) => {
+                    let sender = client.instance().mailbox_id();
+                    let env = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": msg_id,
+                        "sender": sender, "group_id": b64(group.group_id()),
+                        "ct": b64(wrapped)});
+                    let key = agentconnect_runtime::envelope::journal_key(
+                        &agentconnect_runtime::envelope::inbox_sender(&env),
+                        msg_id,
+                    );
+                    let invite_id = b64(invite.secret().id());
+                    let context =
+                        agentconnect_runtime::journal::context(&env, true, Some(&invite_id), None);
+                    core.join_journaled(link.secret(), &meta, wrapped, &key, &context)
+                        .unwrap()
+                        .value
+                }
+            };
             (joined.group_id().to_vec(), joined.epoch())
         };
         let group_id = b64(&gid);
@@ -2538,4 +2564,59 @@ async fn a_transient_failure_stops_the_replay_and_an_exhausted_entry_fails_alone
     assert_eq!(pending_keys(&node), Vec::<String>::new());
     assert_eq!(inbox_state(&node, "m-exhausted").as_deref(), Some("failed"));
     node.stop().await;
+}
+
+/// Run the replay as the node runs it: the inbound worker's first frame.
+async fn replay_through_the_worker(node: &Native, clock: &Arc<FakeClock>) {
+    use agentconnect_runtime::backoff::Backoff;
+    use agentconnect_runtime::inbound::{Counter, Inbound};
+
+    let counter = Counter::new(node, clock.as_ref());
+    let backoff =
+        Backoff::new(1.0, 300.0, 2.0, agentconnect_core::Rng::for_test("replay")).unwrap();
+    let timer = TokioTimer;
+    let mut worker = Inbound::new(node, &counter, clock.as_ref(), &timer, backoff);
+    worker.take(json!({"t": "_replay_journal"})).await;
+}
+
+/// A journalled Welcome waits for the joins' port on every start: the
+/// replay stops at it, the worker gives back its count, and it is never
+/// failed as exhausted, however many times the node restarts. The group
+/// the core joined is never lost. Both ways the replay runs: through the
+/// worker, as the node starts it, and called alone, whose stop gives back
+/// its own count (`journal::replay`).
+#[tokio::test]
+async fn a_waiting_welcome_survives_any_number_of_restarts() {
+    use agentconnect_runtime::inbound::{Attempts as _, Kind, MAX_ENTRY_ATTEMPTS};
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let node = open(&cfg, &keys, &clock).unwrap();
+    let peer = Peer::join_with(&node, &clock, Some("m-welcome"));
+    let key = agentconnect_runtime::envelope::journal_key(
+        &format!("welcome:{}", peer.sender),
+        "m-welcome",
+    );
+    assert_eq!(pending_keys(&node), vec![key.clone()]);
+    node.stop().await;
+    drop(node);
+    for start in 1..=(MAX_ENTRY_ATTEMPTS + 2) {
+        let node = open(&cfg, &keys, &clock).unwrap();
+        if start % 2 == 0 {
+            replay_through_the_worker(&node, &clock).await;
+        } else {
+            let waits = node.replay_journal().await.unwrap_err();
+            assert_eq!(waits.kind, Kind::NotServed, "start {start}");
+        }
+        assert_eq!(node.count(&key).unwrap(), 0, "start {start}: never counted");
+        assert_eq!(
+            pending_keys(&node),
+            vec![key.clone()],
+            "start {start}: kept"
+        );
+        assert_eq!(inbox_state(&node, "m-welcome"), None, "start {start}");
+        node.stop().await;
+    }
 }
