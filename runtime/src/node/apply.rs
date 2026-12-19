@@ -15,12 +15,12 @@
 //! The delivery and its decision ([`super::decide`]), the audit row, the
 //! violation counters and the transcript are written in the transaction,
 //! and so is what a commit, a removal or a leave proposal does to the
-//! groups ([`super::groups`]).
+//! groups ([`super::groups`]), a beacon's credit ([`super::fresh`]) and
+//! the loop guard's trip ([`super::guard`]).
 //! What the node doesn't run yet fails closed, each naming its port, so the
 //! transaction rolls back and the message waits unacked: the floor, a
-//! hold (the holds), a beacon (freshness's node host), the loop guard's
-//! trip (the send path's queue), and the services the groups' follow-up
-//! reaches that other ports own ([`super::groups`] names each).
+//! hold (the holds), and the services the groups' follow-up reaches that
+//! other ports own ([`super::groups`] names each).
 
 use std::cell::{Cell, RefMut};
 use std::future::Future;
@@ -38,6 +38,7 @@ use crate::commit::own_confirmed_key;
 use crate::effects::{self, Effects};
 use crate::envelope;
 use crate::forkwatch::{self, ForkHost};
+use crate::freshness;
 use crate::groups::{self, GroupError};
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::introductions::Sender;
@@ -51,7 +52,7 @@ use crate::pyjson;
 use crate::pyjson::Json;
 use crate::sas::SAS_KINDS;
 use crate::store::policy::{AuditRow, TranscriptKeep, TranscriptRow, audit_add, transcript_add};
-use crate::store::{MemberRow, inbox, kv, members, membership};
+use crate::store::{MemberRow, groups as groups_store, inbox, kv, members, membership};
 use crate::violations::VIOLATIONS;
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -285,20 +286,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         self.max_turns.get()
     }
 
-    /// The loop guard's trip pauses the group with a `control.pause` it
-    /// queues: the send path's queue on the node.
-    fn loop_guard<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("loop guard")))
+    /// The loop guard's trip pauses the group once, with a `control.pause`
+    /// the node's send path queues in the message's transaction
+    /// ([`super::guard`]).
+    fn loop_guard<'a>(&'a self, identity: &'a str, hop: u64) -> BoxFuture<'a, Result<(), Failure>> {
+        ready(
+            self.t
+                .trip_loop_guard(self.group_id, self.msg_id, identity, hop, self.max_turns()),
+        )
     }
 
-    /// A beacon: freshness's host, F1's node methods.
+    /// A beacon goes to freshness (`freshness.on_beacon`), over the
+    /// message's transaction ([`super::fresh::FreshTx`]), with the group as
+    /// the transaction holds it.
     fn on_beacon<'a>(
         &'a self,
-        _: &'a str,
-        _: u64,
-        _: &'a Json,
+        identity: &'a str,
+        epoch: u64,
+        body: &'a Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(Err(not_ported("freshness node host")))
+        let heard = (|| {
+            let Some(group) = self.t.stored(|tx| groups_store::get(tx, self.group_id))? else {
+                return Ok(());
+            };
+            let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+            let host = super::fresh::FreshTx::new(self.t);
+            run_to_end(freshness::on_beacon(&host, &group, identity, epoch, body))
+                .unwrap_or_else(|| Err(storage("suspended")))
+        })();
+        ready(heard)
     }
 
     /// The grant the message carries, if it is a `control.floor` within
@@ -1138,30 +1154,12 @@ mod tests {
         assert!(!daemon_only(json!("not an object"), false).unwrap());
     }
 
-    /// Every effect not ported yet is a seam: a body that records the
-    /// message and then reaches one rolls back whole, the record with it,
-    /// and the message waits. The effects a seam's port will decide on in
-    /// the meantime answer the least trusting value.
+    /// The effects a port decides on answer the least trusting value until
+    /// the decision is made: before it, the loop guard would trip on any
+    /// hop, and no grant moves the floor register.
     #[tokio::test]
-    async fn each_unported_effect_rolls_the_message_back() {
+    async fn the_effects_answer_the_least_trusting_value_before_the_decision() {
         let (_dir, node, group) = node();
-        let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
-        let before = inbox(&node);
-        macro_rules! seam {
-            ($name:literal, |$a:ident| $call:expr) => {{
-                let failed = node
-                    .apply("receive", &env(&group, $name), false, |$a| {
-                        $a.record("done", None, None).unwrap();
-                        Some($call.map(|_| "done".to_owned()))
-                    })
-                    .unwrap_err();
-                assert_eq!(failed.kind, Kind::NotServed, $name);
-                assert!(failed.reason.starts_with("not_ported"), $name);
-                assert_eq!(inbox(&node), before, $name);
-            }};
-        }
-        seam!("loop_guard", |a| run_to_end(a.loop_guard("ac:v0:p", 9))
-            .unwrap());
         node.apply("receive", &env(&group, "values"), false, |a| {
             assert_eq!(a.max_turns(), 0, "the loop guard would trip on any hop");
             assert_eq!(a.floor_grant(&json!({})), None);
@@ -1173,6 +1171,128 @@ mod tests {
             Some(Err(not_ported("test")))
         })
         .unwrap_err();
+    }
+
+    fn data_of(node: &Native, kind: &str) -> Vec<Value> {
+        query(
+            node,
+            &format!("SELECT data FROM events WHERE type = '{kind}' ORDER BY seq"),
+        )
+        .iter()
+        .map(|row| match &row[0] {
+            SqlValue::Text(t) => serde_json::from_str(t).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+    }
+
+    /// The loop guard trips in the message's transaction, for the message
+    /// and at the limit its decision read (`_loop_guard`): the `loop_guard`
+    /// event and the group's `control.pause`, replying to it, commit with
+    /// the message's record; a body that fails after the trip keeps none
+    /// of it, and the guard isn't paused.
+    #[tokio::test]
+    async fn the_loop_guard_trips_with_the_message_or_not_at_all() {
+        let (_dir, node, group) = node();
+        let pauses = |node: &Native| {
+            query(
+                node,
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.inner.kind') = 'control.pause'",
+            )
+        };
+        node.apply("receive", &env(&group, "m-back"), false, |a| {
+            a.record("done", None, None).unwrap();
+            run_to_end(a.loop_guard("ac:v0:peer", 9)).unwrap().unwrap();
+            Some(Err(not_ported("test")))
+        })
+        .unwrap_err();
+        assert_eq!(data_of(&node, "loop_guard"), Vec::<Value>::new());
+        assert_eq!(pauses(&node), Vec::<Vec<SqlValue>>::new());
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM kv WHERE key LIKE 'loop_paused/%'"
+            ),
+            vec![vec![SqlValue::Integer(0)]]
+        );
+        let state = node
+            .apply("receive", &env(&group, "m-loop"), false, |a| {
+                a.record("done", None, None).unwrap();
+                Some(
+                    run_to_end(a.loop_guard("ac:v0:peer", 9))
+                        .unwrap()
+                        .map(|()| "done".to_owned()),
+                )
+            })
+            .unwrap();
+        assert_eq!(state, "done");
+        assert_eq!(
+            data_of(&node, "loop_guard"),
+            vec![json!({"msg_id": "m-loop", "sender": "ac:v0:peer", "hop": 9,
+                "max_agent_turns": 0})]
+        );
+        assert_eq!(
+            pauses(&node),
+            vec![vec![SqlValue::Text(r#"["m-loop"]"#.into())]]
+        );
+    }
+
+    /// A beacon goes to freshness over the message's transaction
+    /// (`freshness.on_beacon`): one dated ahead of this clock by more than
+    /// half the interval is told to the human once, with the message.
+    #[tokio::test]
+    async fn a_beacon_goes_to_freshness_in_the_messages_transaction() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET policy = json_set(policy, '$.freshness', \
+                     json('{\"interval\": 60, \"identities\": 1}')) WHERE group_id = ?",
+                    &[SqlValue::Text(group.clone())],
+                )
+            })
+            .unwrap();
+        let epoch = query(
+            &node,
+            &format!("SELECT epoch FROM groups WHERE group_id = '{group}'"),
+        )[0][0]
+            .clone();
+        let SqlValue::Integer(epoch) = epoch else {
+            panic!("{epoch:?}")
+        };
+        let epoch = u64::try_from(epoch).unwrap();
+        let ahead = node.now_secs() + 3_600;
+        let body = pyjson::loads(
+            json!({"epoch": epoch, "at": ahead}).to_string().as_bytes(),
+            MAX_PAYLOAD_DEPTH,
+        )
+        .unwrap();
+        for msg_id in ["m-b1", "m-b2"] {
+            node.apply("receive", &env(&group, msg_id), false, |a| {
+                Some(
+                    run_to_end(a.on_beacon("ac:v0:peer", epoch, &body))
+                        .unwrap()
+                        .map(|()| "done".to_owned()),
+                )
+            })
+            .unwrap();
+        }
+        let told = data_of(&node, "beacon_clock_ahead");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["identity"], "ac:v0:peer");
+        // A group the transaction doesn't hold earns nothing, and fails
+        // nothing.
+        node.apply("receive", &env("no-such-group", "m-b3"), false, |a| {
+            Some(
+                run_to_end(a.on_beacon("ac:v0:peer", epoch, &body))
+                    .unwrap()
+                    .map(|()| "done".to_owned()),
+            )
+        })
+        .unwrap();
     }
 
     fn peer() -> Value {

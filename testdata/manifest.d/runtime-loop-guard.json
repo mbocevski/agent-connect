@@ -1,0 +1,5 @@
+{
+  "description": "The SPEC 10.3 loop guard's trip as the Python engine runs it (Engine._loop_guard, _guard_failed with _received_hop, _reset_loop_guard), over a copy of testdata/data-dir/daemon.sqlite3 seeded with the group's loop_guard policy, a restricted tier, an ending connection (the pause refused), the guard's keys and the hops the group knows: for each step the loop_guard event, the control.pause queued and the guard's keys. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/loop_guard.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust node replays it (runtime/src/node/guard/tests.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

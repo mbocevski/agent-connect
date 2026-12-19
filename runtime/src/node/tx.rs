@@ -173,6 +173,24 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.tx.borrow_mut()
     }
 
+    /// Run `f` as one step of the transaction (a savepoint): if it fails,
+    /// none of its writes are kept and none of the events it raised are
+    /// told, even if the caller goes on and commits.
+    ///
+    /// # Errors
+    ///
+    /// `f`'s failure, or the savepoint's.
+    pub(super) fn step<R>(&self, f: impl FnOnce() -> Result<R, Failure>) -> Result<R, Failure> {
+        let raised = self.batch.borrow().len();
+        let out =
+            crate::store::borrowed_savepoint(|op| op(&mut **self.lend()), || f().map_err(Stepped))
+                .map_err(|Stepped(f)| f);
+        if out.is_err() {
+            self.batch.borrow_mut().truncate(raised);
+        }
+        out
+    }
+
     /// [`InTx::emit`] through `tx`, the transaction [`InTx::lend`] lent.
     ///
     /// # Errors
@@ -191,6 +209,16 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         let mut batch = self.batch.borrow_mut();
         self.node
             .emit_batched(&recorder, group_id, kind, cause, data, &mut batch)
+    }
+}
+
+/// A step's failure ([`InTx::step`]), so its savepoint can report its own
+/// as the store's.
+struct Stepped(Failure);
+
+impl From<StorageError> for Stepped {
+    fn from(e: StorageError) -> Self {
+        Self(storage(e))
     }
 }
 
