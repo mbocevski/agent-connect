@@ -2,7 +2,7 @@ use agentconnect_core::{ApplicationMessage, Event, MemberInfo};
 use serde_json::json;
 
 use super::*;
-use crate::inbound::FrameFailing;
+use crate::inbound::{Cause, FrameFailing};
 use crate::node::test_support::node;
 
 fn application(group_id: &[u8]) -> JournalEntry {
@@ -92,4 +92,81 @@ async fn a_welcomes_entry_waits_for_its_port() {
         assert_eq!(waits.kind, Kind::NotServed, "{port}");
         assert_eq!(waits.reason, format!("not_ported:{port}"));
     }
+}
+
+/// A Welcome's entry fails alone without its message's event, and its join
+/// secrets are forgotten (`_fail_entry`); while the joins' port isn't on
+/// the node, its group can't be recorded nor its secrets forgotten, so the
+/// failure doesn't go: it is logged by its kind and the entry's tag, and
+/// the entry stays for the replay to finish.
+#[tokio::test]
+async fn a_welcomes_entry_that_fails_stays_until_the_joins_port() {
+    let (_dir, node, group) = node();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    // With an envelope that names its message: its failure is recorded
+    // for the group the core joined, which waits for the groups' port.
+    let named = JournalEntry {
+        welcome: true,
+        event: None,
+        context: json!({"env": {"v": 0, "kind": "welcome_wrapped", "msg_id": "m-w",
+            "sender": "InviterMailbox-000000", "group_id": group, "ct": ""},
+            "invite_id": "inv-1"})
+        .to_string()
+        .into_bytes(),
+        ..application(&gid)
+    };
+    assert!(!Node::fail_entry(&node, &named, &failure));
+    // With none: nothing to record, but forgetting its join secrets waits
+    // for the joins' port.
+    let unnamed = JournalEntry {
+        context: json!({"env": {}}).to_string().into_bytes(),
+        ..named.clone()
+    };
+    assert!(!Node::fail_entry(&node, &unnamed, &failure));
+}
+
+/// The replay's own way to fail an entry alone and to settle it bare are
+/// the inbound worker's: a cause of its own is the failure it carries, an
+/// exhausted one fails as `exhausted`, and a bare settle consumes the entry
+/// with its message marked failed.
+#[tokio::test]
+async fn the_replays_failures_are_the_workers() {
+    let (_dir, node, group) = node();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-f",
+        "sender": "PeerMailbox-0000000000", "group_id": group, "epoch": 0, "ct": ""});
+    let entry = JournalEntry {
+        key: crate::envelope::journal_key("PeerMailbox-0000000000", "m-f"),
+        context: json!({"env": env, "from_relay": true})
+            .to_string()
+            .into_bytes(),
+        event: None,
+        ..application(&gid)
+    };
+    let failed = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    assert!(Journal::fail_entry(&node, &entry, Cause::Failed(failed)).await);
+    let state =
+        crate::node::test_support::query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-f'");
+    assert_eq!(state, [[crate::platform::SqlValue::Text("failed".into())]]);
+    let other = JournalEntry {
+        key: crate::envelope::journal_key("PeerMailbox-0000000000", "m-g"),
+        context: json!({"env": {"msg_id": "m-g", "sender": "PeerMailbox-0000000000",
+            "group_id": group}, "from_relay": true})
+        .to_string()
+        .into_bytes(),
+        ..entry.clone()
+    };
+    assert!(Journal::fail_entry_bare(&node, &other).await);
+    let state =
+        crate::node::test_support::query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-g'");
+    assert_eq!(state, [[crate::platform::SqlValue::Text("failed".into())]]);
 }
