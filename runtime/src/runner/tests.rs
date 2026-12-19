@@ -437,6 +437,13 @@ async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_store_failure_ends_every_worker_and_the_runner_starts_again() {
+    // What the supervisor logs, on this test's one thread.
+    let seen: Arc<Mutex<Vec<crate::log::Record>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let _logs = tracing::subscriber::set_default(crate::log::Collector::new(
+        tracing::Level::TRACE,
+        move |r| sink.lock().unwrap().push(r),
+    ));
     let store = Store::new();
     store.answer("a", "e1", &[Answer::Hang, Answer::Accept]);
     store.add("e1");
@@ -450,6 +457,27 @@ async fn a_store_failure_ends_every_worker_and_the_runner_starts_again() {
     // b's worker read again for e2 and failed: a's hand-over ended the
     // timeout's way (its handler stopped once cancelled), then every worker.
     assert_eq!(store.running("a"), 0);
+    // Logged once, by the worker's name and the failure's kind only.
+    let died: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.event == "worker_died")
+        .map(|r| {
+            r.fields
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(died.len(), 1, "{died:?}");
+    assert!(
+        died[0]
+            .iter()
+            .any(|(k, v)| k == "worker" && v.contains("events")),
+        "{died:?}"
+    );
+    assert!(died[0].iter().any(|(k, _)| k == "reason"), "{died:?}");
     let before = store.handed().len();
     advance(&store, 1).await;
     assert!(

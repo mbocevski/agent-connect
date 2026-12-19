@@ -461,6 +461,76 @@ async fn concurrent_requests_never_leave_a_lower_ts_stored() {
     again.stop().await;
 }
 
+/// What the core keeps is encrypted on disk: a group the node's client
+/// makes leaves its name in none of the MLS store's files, and the store
+/// isn't plain SQLite. (A wrong key is refused: `data_dir.rs`.)
+#[tokio::test]
+async fn the_mls_store_holds_no_plaintext() {
+    let (dir, keys) = fixture();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let node = Native::open(
+        &cfg,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        clock() as Arc<dyn Clock>,
+        Arc::new(TokioTimer),
+        Arc::new(NativeTransport::new().unwrap()),
+        // Randomness of its own: the fixture's seed would draw the id of the
+        // group it already holds.
+        Options {
+            testing: Some(Seeded::new(expected()["seed"].as_u64().unwrap() + 1)),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let name = "a group named in confidence";
+    let made = {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        client.create_group(name, "p").unwrap().group_id().to_vec()
+    };
+    node.stop().await;
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mls.sqlite3")
+        })
+        .collect();
+    assert!(!files.is_empty());
+    for path in &files {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            !bytes.windows(name.len()).any(|w| w == name.as_bytes()),
+            "{}",
+            path.display()
+        );
+    }
+    let store = std::fs::read(dir.path().join("mls.sqlite3")).unwrap();
+    assert!(!store.starts_with(b"SQLite format 3"));
+    // And the group is there, under the key.
+    let again = Native::open(
+        &cfg,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        clock() as Arc<dyn Clock>,
+        Arc::new(TokioTimer),
+        Arc::new(NativeTransport::new().unwrap()),
+        options(),
+    )
+    .unwrap();
+    {
+        let databases = again.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        assert!(
+            client.load_group(&made).unwrap().is_some(),
+            "the group was kept"
+        );
+    }
+    again.stop().await;
+}
+
 /// The client is the core's over the MLS store, a node's randomness may
 /// come from the caller, and neither shows a secret in its debug output.
 #[tokio::test]
