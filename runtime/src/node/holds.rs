@@ -13,8 +13,7 @@
 //!
 //! The human's routes ([`super::api::held`]) decide a held item in one of
 //! these transactions too: an approved message goes back to the adapters'
-//! queue. What isn't on the node yet is a seam: an approved send's
-//! queueing, the send path's outbox, which fails with its port.
+//! queue, and an approved send to the outbox.
 
 use std::future::ready;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::Node;
-use super::inbound::{Stored, not_ported};
+use super::inbound::{Stored, storage};
 use super::tx::InTx;
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
@@ -31,37 +30,17 @@ use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
 use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::policy::{AuditRow, audit_add};
-use crate::store::{self, groups, inbox, tasks};
-
-/// An approved send's queueing: the send path's outbox on the node.
-const SEND: &str = "send path";
+use crate::store::{self, groups, inbox, outbox, tasks};
 
 /// The held messages' host over one of the node's transactions.
 pub(super) struct NodeHolds<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
-    seam: std::cell::Cell<Option<&'static str>>,
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M> {
     /// Over `t`.
     pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
-        Self {
-            t,
-            seam: std::cell::Cell::new(None),
-        }
-    }
-
-    /// The port a seam hit, if one did: the first one.
-    pub(super) fn seam(&self) -> Option<&'static str> {
-        self.seam.get()
-    }
-
-    /// A seam: its port, recorded, and the failure that rolls back.
-    fn hit(&self, port: &'static str) -> Failure {
-        if self.seam.get().is_none() {
-            self.seam.set(Some(port));
-        }
-        not_ported(port)
+        Self { t }
     }
 
     fn stored<R>(
@@ -258,9 +237,25 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
         )
     }
 
-    /// The approved send's queueing: the send path's port.
-    fn enqueue_send(&self, _: &str, _: &Json) -> Result<(), Failure> {
-        Err(self.hit(SEND))
+    /// The approved send back in the outbox (`_enqueue("app")`), with its
+    /// transcript row, in the approval's transaction; the outbox wakes once
+    /// it commits.
+    fn enqueue_send(&self, group_id: &str, payload: &Json) -> Result<(), Failure> {
+        let now = self.t.now_secs();
+        let text = |k: &str| match payload.get(k) {
+            Some(Json::String(v)) => v.clone(),
+            _ => String::new(),
+        };
+        let inner = payload.get("inner").cloned().unwrap_or(Json::Null);
+        let mut tx = self.t.lend();
+        outbox::enqueue(&mut **tx, "app", Some(group_id), payload, now).map_err(storage)?;
+        super::send::transcribe_out(self.t, &mut **tx, group_id, &text("msg_id"), &inner)
+            // Its settings or its row: the store's, as the approval's other
+            // steps fail.
+            .map_err(|_| storage(StorageError::Backend("transcript".into())))?;
+        drop(tx);
+        self.t.wake_outbox();
+        Ok(())
     }
 
     fn approve_task(&self, group_id: &str, sender: &str, task_id: &str) -> Result<(), Failure> {
@@ -522,11 +517,8 @@ mod tests {
             host.checkpoint();
             // Its inbox row was dropped above: nothing to release.
             host.release_inbound(&row)?;
-            let failed = host.enqueue_send(&group, &Json::Null).unwrap_err();
-            assert_eq!(
-                (failed.kind, failed.reason.as_str()),
-                (Kind::NotServed, "not_ported:send path")
-            );
+            host.enqueue_send(&group, &Json::Null)?;
+            assert!(t.outbox_woken(), "the outbox wakes once it commits");
             Ok(())
         })
         .unwrap();

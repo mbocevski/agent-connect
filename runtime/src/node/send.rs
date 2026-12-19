@@ -16,7 +16,8 @@
 //!
 //! What isn't ported yet is a seam, naming its port and failing the whole
 //! of it: a hold, when the group requires the human's approval (the holds
-//! port), and the floor register a `moderated` floor's request asks. A
+//! port). A `moderated` floor's request asks whom the floor register reads
+//! as its moderator and holder, on the same transaction. A
 //! question that can't fail and meets a store failure records it and
 //! answers the strict value; the message then fails on it.
 
@@ -185,10 +186,29 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
         Stop::Error(format!("not_ported: {port}"))
     }
 
+    /// Whom a `moderated` floor triggers (`FloorService.triggers`): the
+    /// effective moderator and the floor holder, as the floor register
+    /// reads them on the message's transaction; both `None` in any other
+    /// floor mode. The register raises nothing to tell after a commit; if
+    /// it did, the message fails rather than lose it.
+    fn floor_triggers(
+        &mut self,
+        group: &GroupRow,
+    ) -> Result<(Option<String>, Option<String>), Stop> {
+        let t = self.t.over(&mut *self.tx);
+        let triggers = super::floor::triggers(&t, &group.group_id, &group.policy);
+        if !t.raised_nothing() || t.outbox_woken() {
+            return Err(Stop::Error(
+                "the floor register raised what only a node transaction tells".into(),
+            ));
+        }
+        triggers.map_err(|f| Stop::Error(f.reason))
+    }
+
     /// Whom a request this instance sends asks, and its instance hint
     /// (`_request_asks`, SPEC §9.3).
     fn request_asks(
-        &self,
+        &mut self,
         group: &GroupRow,
         kind: &str,
         inner: &Map<String, Value>,
@@ -205,10 +225,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let floor = floor_of(group);
-        if floor == "moderated" {
-            // Its effective moderator and holder are the floor register's.
-            return Err(self.hit("floor"));
-        }
+        let (moderator, holder) = self.floor_triggers(group)?;
         let asked: Vec<String> = members::of(&*self.tx, &group.group_id)
             .map_err(stopped)?
             .into_iter()
@@ -220,8 +237,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
                         inner,
                         identity,
                         hint.as_deref().unwrap_or_default(),
-                        None,
-                        None,
+                        moderator.as_deref(),
+                        holder.as_deref(),
                         None,
                     )
             })
@@ -340,35 +357,51 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
         Ok(())
     }
 
-    /// The full message, if the group keeps a transcript
-    /// (`SafetyPolicy.transcribe`), with its trims.
     fn transcribe(&mut self, group_id: &str, msg_id: &str, inner: &Json) -> Result<(), Stop> {
-        let settings = self.t.node.safety.settings(&*self.tx, group_id)?;
-        if settings.get("transcript").and_then(Value::as_bool) != Some(true) {
-            return Ok(());
-        }
-        let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
-        let kind = match inner.get("kind") {
-            Some(Json::String(kind)) => kind.as_str(),
-            _ => "None",
-        };
-        let row = TranscriptRow {
-            group_id,
-            at: self.t.now_secs(),
-            direction: "out",
-            sender: &self.me,
-            msg_id,
-            kind,
-            inner,
-        };
-        let keep = TranscriptKeep {
-            rows: knob("transcript_max_rows"),
-            sender_rows: knob("transcript_max_rows_per_sender"),
-            group_bytes: knob("transcript_max_group_bytes"),
-            total_bytes: self.t.node.kept.transcript_bytes,
-        };
-        transcript_add(self.tx, &row, keep).map_err(stopped)
+        transcribe_out(self.t, self.tx, group_id, msg_id, inner)
     }
+}
+
+/// This instance's message `msg_id` in full, if the group keeps a
+/// transcript (`SafetyPolicy.transcribe`), with its trims, on `tx`: a sent
+/// message, and an approved held send.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn transcribe_out<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+    inner: &Json,
+) -> Result<(), Stop> {
+    let settings = t.node.safety.settings(&*tx, group_id)?;
+    if settings.get("transcript").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
+    let kind = match inner.get("kind") {
+        Some(Json::String(kind)) => kind.as_str(),
+        _ => "None",
+    };
+    let me = t.node.me();
+    let row = TranscriptRow {
+        group_id,
+        at: t.now_secs(),
+        direction: "out",
+        sender: &me,
+        msg_id,
+        kind,
+        inner,
+    };
+    let keep = TranscriptKeep {
+        rows: knob("transcript_max_rows"),
+        sender_rows: knob("transcript_max_rows_per_sender"),
+        group_bytes: knob("transcript_max_group_bytes"),
+        total_bytes: t.node.kept.transcript_bytes,
+    };
+    transcript_add(tx, &row, keep).map_err(stopped)
 }
 
 /// What queueing a message on the node answers: queued (its msg id, and
@@ -961,36 +994,20 @@ mod tests {
         );
     }
 
-    /// Every seam fails the whole of it: a hold and a moderated floor's
-    /// request each roll the caller's transaction back, nothing written, no
-    /// seq taken, no wake.
+    /// A seam fails the whole of it: a hold rolls the caller's transaction
+    /// back, nothing written, no seq taken, no wake.
     #[tokio::test]
-    async fn every_seam_rolls_the_queue_back() {
-        type Setup = fn(&Native, &str);
-        let held: Setup = |node, group| {
-            overrides(node, group, &json!({"require_approval": "outbound"}));
-        };
-        let moderated: Setup = |node, _| {
-            write(
-                node,
-                "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
-            );
-        };
-        for (name, setup, port) in [
-            ("a hold", held, "holds"),
-            ("a moderated floor", moderated, "floor"),
-        ] {
-            let (_dir, node, group) = node();
-            setup(&node, &group);
-            let (before, wakes) = (written(&node), node.outbox_wakes());
-            let failed = node
-                .queue_message(&agents(&group, "a2a.message", &text()))
-                .expect_err(name);
-            assert_eq!(failed.kind, Kind::NotServed, "{name}");
-            assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
-            assert_eq!(written(&node), before, "{name}");
-            assert_eq!(node.outbox_wakes(), wakes, "{name}");
-        }
+    async fn a_seam_rolls_the_queue_back() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"require_approval": "outbound"}));
+        let (before, wakes) = (written(&node), node.outbox_wakes());
+        let failed = node
+            .queue_message(&agents(&group, "a2a.message", &text()))
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::NotServed);
+        assert!(failed.reason.contains("holds"), "{}", failed.reason);
+        assert_eq!(written(&node), before);
+        assert_eq!(node.outbox_wakes(), wakes);
     }
 
     /// The message's own writes are one step of the caller's transaction: a
@@ -1111,6 +1128,35 @@ mod tests {
 
     fn queued(node: &Native, m: &Message) -> String {
         done(node.queue_message(m).unwrap()).0
+    }
+
+    /// In a `moderated` group a request asks only the members the floor
+    /// register reads as its moderator or holder (SPEC §9.3): this instance
+    /// moderates and nobody holds the floor, so the peer isn't asked, as it
+    /// is in a free floor.
+    #[tokio::test]
+    async fn a_moderated_floors_request_asks_only_its_moderator_and_holder() {
+        let (_dir, node, group) = node();
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, instances) \
+                 VALUES ('{group}', '{PEER}', '[{{\"instance_id\": \"000000000000000a\"}}]')"
+            ),
+        );
+        let text = |s: &str| SqlValue::Text(s.into());
+        let message = agents(&group, "a2a.message", &json!({"parts": [{"text": "hi"}]}));
+        let m = queued(&node, &message);
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text(r#"["ac:v0:peer"]"#), SqlValue::Null]]
+        );
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
+        );
+        let m = queued(&node, &message);
+        assert_eq!(asked(&node, &m), [vec![text("[]"), SqlValue::Null]]);
     }
 
     /// Whom a request asks (`_request_asks`): the other members it
