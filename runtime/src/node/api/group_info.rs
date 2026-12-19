@@ -1,0 +1,484 @@
+//! `GET /v0/groups/{gid}` (`Engine.group_info`, and the agent's
+//! `AgentApi.group_info`): one group as this instance holds it, its policy
+//! and what it says, how this instance's delivery and leave stand, its
+//! floor, its members and what each peer said of itself.
+//!
+//! The human sees every group this instance has a row for, active or not.
+//! The agent sees the ones not hidden from it, and the restricted tier's
+//! agent its tier's (ADR-007 Decision 6); any other is "no such active
+//! group", the words a group that isn't there gets, so the two can't be
+//! told apart.
+//!
+//! What it reads is the Python's, in its order: the stored policy, origin,
+//! instances and cards keep the order of their stored JSON. A peer's agent
+//! card is marked untrusted, and a member's name is never taken as verified
+//! (SPEC 10.1).
+
+use super::super::Node;
+use super::super::decide::{trust_of, trust_state};
+use super::super::floor::FloorHost;
+use super::super::groups::GroupsHost;
+use super::super::tx::InTx;
+use super::{ApiError, Caller, Stop};
+use crate::floor::register;
+use crate::freshness;
+use crate::groups::FollowupHost as _;
+use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
+use crate::pyjson::{self, Json};
+use crate::store::{groups, kv, members, membership};
+use crate::trust::identity_fingerprint;
+
+/// How deep a stored policy, origin or instance list may nest.
+const STORED_DEPTH: usize = 64;
+
+fn missing() -> Stop {
+    Stop::Refused(ApiError::new(404, "not_found", "no such active group"))
+}
+
+fn stored(e: StorageError) -> Stop {
+    Stop::Storage(e)
+}
+
+fn corrupt(what: &str) -> Stop {
+    Stop::Storage(StorageError::Corrupt(what.to_owned()))
+}
+
+/// `text` as JSON, its objects' keys in its order.
+fn loads(text: &str, what: &str) -> Result<Json, Stop> {
+    pyjson::loads(text.as_bytes(), STORED_DEPTH).map_err(|_| corrupt(what))
+}
+
+fn text(v: Option<&str>) -> Json {
+    v.map_or(Json::Null, |s| Json::String(s.to_owned()))
+}
+
+/// Set `key` in `object` as a Python dict does: in its place if it is
+/// there, else last.
+fn put(object: &mut Vec<(String, Json)>, key: &str, value: Json) {
+    match object.iter_mut().find(|(k, _)| k == key) {
+        Some((_, v)) => *v = value,
+        None => object.push((key.to_owned(), value)),
+    }
+}
+
+/// The policy's field `key`, `null` if it has none (`policy.get(key)`).
+fn field(policy: &Json, key: &str) -> Json {
+    policy.get(key).cloned().unwrap_or(Json::Null)
+}
+
+/// An instance's `joined_epoch`, as `int(i.get("joined_epoch", 0))` reads
+/// it.
+fn joined_epoch(instance: &Json) -> Result<i64, Stop> {
+    match instance.get("joined_epoch") {
+        None => Ok(0),
+        Some(Json::Number(n)) => n.as_i64().ok_or_else(|| corrupt("members.instances")),
+        Some(Json::String(s)) => s.trim().parse().map_err(|_| corrupt("members.instances")),
+        Some(Json::Bool(b)) => Ok(i64::from(*b)),
+        Some(_) => Err(corrupt("members.instances")),
+    }
+}
+
+/// The stored instances of each member of the group, by identity, as JSON
+/// in their stored order.
+fn stored_instances(tx: &dyn Tx, group_id: &str) -> Result<Vec<(String, Json)>, Stop> {
+    let rows = tx
+        .query(
+            "SELECT identity, instances FROM members WHERE group_id = ?",
+            &[SqlValue::Text(group_id.to_owned())],
+        )
+        .map_err(stored)?;
+    rows.into_iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (SqlValue::Text(identity), SqlValue::Text(raw)) => {
+                Ok((identity.clone(), loads(raw, "members.instances")?))
+            }
+            _ => Err(corrupt("members.instances")),
+        })
+        .collect()
+}
+
+/// The stored policy and origin of the group, as JSON in their stored
+/// order.
+fn stored_policy_and_origin(tx: &dyn Tx, group_id: &str) -> Result<(Json, Option<Json>), Stop> {
+    let rows = tx
+        .query(
+            "SELECT policy, origin FROM groups WHERE group_id = ?",
+            &[SqlValue::Text(group_id.to_owned())],
+        )
+        .map_err(stored)?;
+    let row = rows.first().ok_or_else(missing)?;
+    let policy = match &row[0] {
+        SqlValue::Text(raw) => loads(raw, "groups.policy")?,
+        _ => return Err(corrupt("groups.policy")),
+    };
+    let origin = match &row[1] {
+        SqlValue::Null => None,
+        SqlValue::Text(raw) => Some(loads(raw, "groups.origin")?),
+        _ => return Err(corrupt("groups.origin")),
+    };
+    Ok((policy, origin))
+}
+
+/// The peer a listing named, where the group started from a knock
+/// (`Store.listed_peer`): its identity, directory, name, owner domain and
+/// that domain's state.
+struct ListedPeer {
+    identity: String,
+    directory: String,
+    name: String,
+    owner_domain: Json,
+    owner_state: Json,
+}
+
+fn listed_peer(tx: &dyn Tx, group_id: &str) -> Result<Option<ListedPeer>, Stop> {
+    let rows = tx
+        .query(
+            "SELECT identity, directory, name, owner_domain, owner_state FROM listed_peers \
+             WHERE group_id = ?",
+            &[SqlValue::Text(group_id.to_owned())],
+        )
+        .map_err(stored)?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let need = |v: &SqlValue| match v {
+        SqlValue::Text(s) => Ok(s.clone()),
+        _ => Err(corrupt("listed_peers")),
+    };
+    let opt = |v: &SqlValue| match v {
+        SqlValue::Null => Ok(Json::Null),
+        SqlValue::Text(s) => Ok(Json::String(s.clone())),
+        SqlValue::Integer(n) => Ok(Json::Number((*n).into())),
+        _ => Err(corrupt("listed_peers")),
+    };
+    Ok(Some(ListedPeer {
+        identity: need(&r[0])?,
+        directory: need(&r[1])?,
+        name: need(&r[2])?,
+        owner_domain: opt(&r[3])?,
+        owner_state: opt(&r[4])?,
+    }))
+}
+
+/// The member's instances that joined after the human verified it
+/// (`_since_verified`): none for a member not verified, and `null` for one
+/// verified by a daemon that didn't record the epoch.
+fn since_verified(member: &crate::store::MemberRow, instances: &[Json]) -> Result<Json, Stop> {
+    if !member.verified {
+        return Ok(Json::Array(Vec::new()));
+    }
+    let Some(epoch) = member.verified_epoch else {
+        return Ok(Json::Null);
+    };
+    let mut newer = Vec::new();
+    for i in instances {
+        if joined_epoch(i)? > epoch {
+            newer.push(match i.get("instance_id") {
+                Some(Json::String(s)) => s.clone(),
+                Some(other) => pyjson::dumps(other),
+                None => return Err(corrupt("members.instances")),
+            });
+        }
+    }
+    newer.sort();
+    Ok(Json::Array(newer.into_iter().map(Json::String).collect()))
+}
+
+/// `{since, blocked}` while this instance is leaving the group
+/// (`leave_state`), else `null`.
+fn leave_state(tx: &dyn Tx, group_id: &str) -> Result<Json, Stop> {
+    let kv = |key: String| kv::get(tx, &key).map_err(stored);
+    if kv(format!("leaving/{group_id}"))?.as_deref() != Some("1") {
+        return Ok(Json::Null);
+    }
+    let since = kv(format!("leaving_since/{group_id}"))?.unwrap_or_default();
+    let since: i64 = if since.is_empty() {
+        0
+    } else {
+        since
+            .trim()
+            .parse()
+            .map_err(|_| corrupt("kv.leaving_since"))?
+    };
+    let blocked = kv(format!("leave_blocked/{group_id}"))?.unwrap_or_default();
+    Ok(Json::Object(vec![
+        ("since".into(), Json::Number(since.into())),
+        ("blocked".into(), Json::Bool(!blocked.is_empty())),
+    ]))
+}
+
+/// What the policy says, in short (`policy_summary`).
+fn policy_summary(policy: &Json) -> Json {
+    let turns = match policy.get("loop_guard") {
+        Some(guard @ Json::Object(_)) => field(guard, "max_agent_turns"),
+        _ => Json::Null,
+    };
+    Json::Object(vec![
+        ("invite".into(), field(policy, "invite")),
+        ("remove".into(), field(policy, "remove")),
+        ("max_members".into(), field(policy, "max_members")),
+        ("max_agent_turns".into(), turns),
+        ("freshness".into(), field(policy, "freshness")),
+    ])
+}
+
+/// Each member as the view shows it: its fingerprint, name (never taken as
+/// verified), role, trust and the anchor of the rule that connected it, its
+/// instances (this instance's marked), those that joined since the human
+/// verified it, and whether it is this identity.
+fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<Vec<Json>, Stop> {
+    let rows = members::of(tx, group_id).map_err(stored)?;
+    let mut instances = stored_instances(tx, group_id)?;
+    let mut listed = Vec::new();
+    for m in &rows {
+        let (trust_now, anchor) =
+            trust_of(tx, group_id, &m.identity, m.verified).map_err(stored)?;
+        let own = match instances.iter().position(|(id, _)| *id == m.identity) {
+            Some(at) => instances.swap_remove(at).1,
+            None => Json::Array(Vec::new()),
+        };
+        let Json::Array(own) = own else {
+            return Err(corrupt("members.instances"));
+        };
+        let mut shown = Vec::with_capacity(own.len());
+        for i in &own {
+            let Json::Object(mut object) = i.clone() else {
+                return Err(corrupt("members.instances"));
+            };
+            put(
+                &mut object,
+                "joined_epoch",
+                Json::Number(joined_epoch(i)?.into()),
+            );
+            let here = i.get("mailbox_id") == Some(&Json::String(mailbox.to_owned()));
+            put(&mut object, "self", Json::Bool(here));
+            shown.push(Json::Object(object));
+        }
+        let fingerprint =
+            identity_fingerprint(&m.identity).map_err(|_| corrupt("members.identity"))?;
+        listed.push(Json::Object(vec![
+            ("identity".into(), Json::String(m.identity.clone())),
+            ("fingerprint".into(), Json::String(fingerprint)),
+            ("display_name".into(), text(m.display_name.as_deref())),
+            ("display_name_verified".into(), Json::Bool(false)),
+            ("role".into(), Json::String(m.role.clone())),
+            ("verified".into(), Json::Bool(m.verified)),
+            ("trust".into(), Json::String(trust_now)),
+            ("anchor".into(), text(anchor.as_deref())),
+            ("instances".into(), Json::Array(shown)),
+            ("instances_since_verified".into(), since_verified(m, &own)?),
+            ("self".into(), Json::Bool(m.identity == me)),
+        ]));
+    }
+    Ok(listed)
+}
+
+/// What each peer said of itself, marked untrusted (SPEC 10.1).
+fn card_views(cards: Vec<(String, Json)>) -> Json {
+    Json::Object(
+        cards
+            .into_iter()
+            .map(|(identity, card)| {
+                let shown = Json::Object(vec![
+                    ("untrusted".into(), Json::Bool(true)),
+                    ("card".into(), card),
+                ]);
+                (identity, shown)
+            })
+            .collect(),
+    )
+}
+
+/// `_knock_origin`: a group that started from a knock says so, and the
+/// member the listing named is marked as listed (its listing, not a
+/// verification: SPEC 6.6.5, 11); otherwise the group's stored origin, if
+/// any.
+fn with_origin(info: &mut Vec<(String, Json)>, peer: Option<ListedPeer>, origin: Option<Json>) {
+    let Some(peer) = peer else {
+        if let Some(origin) = origin {
+            info.push(("origin".into(), origin));
+        }
+        return;
+    };
+    if let Some((_, Json::Array(members))) = info.iter_mut().find(|(k, _)| k == "members") {
+        for m in members.iter_mut() {
+            if let Json::Object(object) = m
+                && object
+                    .iter()
+                    .any(|(k, v)| k == "identity" && *v == Json::String(peer.identity.clone()))
+            {
+                put(
+                    object,
+                    "listed_as",
+                    Json::Object(vec![
+                        ("directory".into(), Json::String(peer.directory.clone())),
+                        ("name".into(), Json::String(peer.name.clone())),
+                        ("owner_domain".into(), peer.owner_domain.clone()),
+                        ("owner_state".into(), peer.owner_state.clone()),
+                    ]),
+                );
+            }
+        }
+    }
+    info.push((
+        "origin".into(),
+        Json::Object(vec![
+            ("kind".into(), Json::String("knock".into())),
+            ("directory".into(), Json::String(peer.directory)),
+            ("name".into(), Json::String(peer.name)),
+        ]),
+    ));
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `GET /v0/groups/{gid}`: the group's view, for the human, or for the
+    /// agent or the restricted tier's agent where it sees the group. It
+    /// writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for a group this instance has no row for, or that
+    /// the caller doesn't see; `500 internal` for the store's or the
+    /// core's failure, also before the host started its adapters.
+    pub fn group_info(&self, caller: &Caller<'_>, group_id: &str) -> Result<Json, ApiError> {
+        let Some(registry) = self.adapters.registry().cloned() else {
+            return Err(super::internal("adapters_not_started"));
+        };
+        self.route(|t| (self.group_info_on(t, &registry, caller, group_id), None))
+    }
+
+    fn group_info_on(
+        &self,
+        t: &InTx<'_, T, M>,
+        registry: &std::sync::Arc<super::super::adapters::Adapters<M>>,
+        caller: &Caller<'_>,
+        group_id: &str,
+    ) -> Result<Json, Stop> {
+        let tx = t.lend();
+        let group = groups::get(&**tx, group_id)
+            .map_err(stored)?
+            .ok_or_else(missing)?;
+        let flags = Some((group.hidden, group.tier));
+        let shown = match caller {
+            Caller::Human(_) => true,
+            Caller::Agent => !groups::hidden(flags),
+            Caller::Restricted => groups::restricted(flags),
+        };
+        if !shown {
+            return Err(missing());
+        }
+        let active = group.status == "active";
+        let (policy, origin) = stored_policy_and_origin(&**tx, group_id)?;
+        let stale = freshness::is_stale(&self.fresh_view(&**tx), &group)
+            .map_err(|e| corrupt(&e.to_string()))?;
+        let delivers_to = registry
+            .adapter_names(&**tx, Some(group_id))
+            .map_err(stored)?;
+        let held = registry
+            .unavailable(&**tx, Some(group_id))
+            .map_err(stored)?
+            .is_some();
+        let me = self.me();
+        let trust = trust_state(&**tx, group_id, &me).map_err(stored)?;
+        let leaving = leave_state(&**tx, group_id)?;
+        let summary = policy_summary(&policy);
+        let listed = member_views(&**tx, group_id, &me, &self.mailbox())?;
+        let cards = membership::cards(&**tx, group_id).map_err(stored)?;
+        let peer = listed_peer(&**tx, group_id)?;
+        drop(tx);
+        let pending = if active {
+            GroupsHost::new(t)
+                .pending_leaves(group_id)
+                .map_err(|e| corrupt(&format!("{e:?}")))?
+                .iter()
+                .map(|l| {
+                    Json::Object(vec![
+                        ("identity".into(), field(l, "identity")),
+                        ("instance_id".into(), field(l, "instance_id_hex")),
+                    ])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let floor = {
+            let mut host = FloorHost::new(t);
+            register::view(&mut host, group_id, &policy, active)
+                .map_err(|e| corrupt(&format!("{e:?}")))?
+        };
+        let mut info = vec![
+            ("group_id".into(), Json::String(group.group_id.clone())),
+            ("name".into(), Json::String(group.name.clone())),
+            ("purpose".into(), Json::String(group.purpose.clone())),
+            ("status".into(), Json::String(group.status.clone())),
+            ("epoch".into(), Json::Number(group.epoch.into())),
+            ("policy".into(), policy.clone()),
+            ("out_of_sync".into(), Json::Bool(group.out_of_sync)),
+            (
+                "out_of_sync_reason".into(),
+                text(group.out_of_sync_reason.as_deref()),
+            ),
+            ("stale".into(), Json::Bool(stale)),
+            (
+                "adapters".into(),
+                group.adapters.as_ref().map_or(Json::Null, |names| {
+                    Json::Array(names.iter().cloned().map(Json::String).collect())
+                }),
+            ),
+            (
+                "delivers_to".into(),
+                Json::Array(delivers_to.into_iter().map(Json::String).collect()),
+            ),
+            ("delivery_held".into(), Json::Bool(held)),
+            ("trust_state".into(), trust),
+            ("leaving".into(), leaving),
+            ("policy_summary".into(), summary),
+            ("floor".into(), floor),
+            ("pending_leaves".into(), Json::Array(pending)),
+            ("members".into(), Json::Array(listed)),
+            ("agent_cards".into(), card_views(cards)),
+        ];
+        with_origin(&mut info, peer, origin);
+        Ok(Json::Object(info))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::test_support::node;
+
+    /// Before the host started its adapters the view can't say where the
+    /// group delivers: a failure, never a view that leaves it out.
+    #[tokio::test]
+    async fn the_view_waits_for_the_adapters() {
+        let (_dir, node, group) = node();
+        let e = node.group_info(&Caller::Agent, &group).unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"));
+    }
+
+    /// An instance's `joined_epoch` reads as `int()` reads what the
+    /// Python store kept: missing is 0, a number or a numeric string is
+    /// itself, and anything else is an unreadable row.
+    #[test]
+    fn a_joined_epoch_reads_as_the_python_reads_it() {
+        let read = |text: &str| joined_epoch(&pyjson::loads(text.as_bytes(), 8).unwrap()).ok();
+        assert_eq!(read("{}"), Some(0));
+        assert_eq!(read(r#"{"joined_epoch": 4}"#), Some(4));
+        assert_eq!(read(r#"{"joined_epoch": " 7 "}"#), Some(7));
+        assert_eq!(read(r#"{"joined_epoch": true}"#), Some(1));
+        assert_eq!(read(r#"{"joined_epoch": "x"}"#), None);
+        assert_eq!(read(r#"{"joined_epoch": [1]}"#), None);
+    }
+
+    /// A key set as a Python dict sets it: in its place, else last.
+    #[test]
+    fn a_key_is_set_in_its_place() {
+        let mut object = vec![("a".to_owned(), Json::Null), ("b".to_owned(), Json::Null)];
+        put(&mut object, "a", Json::Bool(true));
+        put(&mut object, "c", Json::Bool(false));
+        let keys: Vec<&str> = object.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["a", "b", "c"]);
+        assert_eq!(object[0].1, Json::Bool(true));
+    }
+}
