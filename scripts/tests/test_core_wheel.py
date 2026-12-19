@@ -49,7 +49,9 @@ def test_there_is_a_pause_before_each_further_attempt() -> None:
 def test_every_attempt_builds_the_same_thing() -> None:
     inputs = {s.split("      with:\n", 1)[1] for s in _attempts()}
     assert inputs == {
-        "        out-dir: ${{ inputs.out-dir }}\n        manylinux: ${{ inputs.manylinux }}\n"
+        "        out-dir: ${{ inputs.out-dir }}\n"
+        "        manylinux: ${{ inputs.manylinux }}\n"
+        "        binaries: ${{ inputs.binaries }}\n"
     }
 
 

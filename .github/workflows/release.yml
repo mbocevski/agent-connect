@@ -152,21 +152,25 @@ jobs:
             # The source revision /metrics reports (build_info).
             echo "AGENTCONNECT_REVISION=${GITHUB_SHA::12}"
           } >> "$GITHUB_ENV"
-      - name: Relay and directory binaries
+      # The binaries are built in the same pinned container as the wheel
+      # (core-wheel, binaries: true), so the runner image's compiler and libc
+      # don't reach them; dist/ then holds them, and they are named for their
+      # target here. Signing, attestation and the checksums below cover them
+      # as they do every file in dist/.
+      - name: Core wheel and the relay and directory binaries
+        uses: ./.github/actions/core-wheel
+        with:
+          manylinux: ${{ matrix.manylinux }}
+          binaries: ${{ matrix.relay }}
+      - name: Name the binaries for their target
         if: matrix.relay
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --locked -p agentconnect-relay -p agentconnect-directory
-          mkdir -p dist
-          cp target/release/agentconnect-relay "dist/agentconnect-relay-$TARGET"
-          cp target/release/agentconnect-directory "dist/agentconnect-directory-$TARGET"
+          mv dist/agentconnect-relay "dist/agentconnect-relay-$TARGET"
+          mv dist/agentconnect-directory "dist/agentconnect-directory-$TARGET"
           # The licence texts of the C code built into the binaries (aws-lc).
           cp third-party-licences/aws-lc-LICENSE "dist/third-party-licences-aws-lc-$TARGET.txt"
-      - name: Core wheel
-        uses: ./.github/actions/core-wheel
-        with:
-          manylinux: ${{ matrix.manylinux }}
       - name: No test-only hooks in the core wheel
         run: uv run --no-project python scripts/check_wheel_hooks.py dist/agentconnect_core-*.whl
       - name: Python packages and sdists

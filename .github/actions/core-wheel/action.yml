@@ -11,6 +11,12 @@ inputs:
   manylinux:
     description: manylinux tag for Linux builds, or "off" for macOS.
     default: "2_28"
+  binaries:
+    description: >-
+      "true" builds the relay and directory binaries in the same container
+      first and leaves them in out-dir as agentconnect-relay and
+      agentconnect-directory (Linux only).
+    default: "false"
 runs:
   using: composite
   steps:
@@ -26,6 +32,7 @@ runs:
       with:
         out-dir: ${{ inputs.out-dir }}
         manylinux: ${{ inputs.manylinux }}
+        binaries: ${{ inputs.binaries }}
     - if: steps.first.outcome == 'failure'
       shell: bash
       run: |
@@ -38,6 +45,7 @@ runs:
       with:
         out-dir: ${{ inputs.out-dir }}
         manylinux: ${{ inputs.manylinux }}
+        binaries: ${{ inputs.binaries }}
     - if: steps.second.outcome == 'failure'
       shell: bash
       run: |
@@ -49,3 +57,4 @@ runs:
       with:
         out-dir: ${{ inputs.out-dir }}
         manylinux: ${{ inputs.manylinux }}
+        binaries: ${{ inputs.binaries }}

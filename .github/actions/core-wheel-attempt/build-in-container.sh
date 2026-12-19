@@ -3,10 +3,13 @@
 # runs it as root, from core-py/, with the workspace mounted at its own path):
 # the build tools, Rust as rust-toolchain.toml pins it (rustup-init checked against
 # its pinned sha256, scripts/install-rustup.sh), maturin checked against its
-# pinned sha256 (scripts/install-maturin.sh), then the wheel into OUT_DIR.
+# pinned sha256 (scripts/install-maturin.sh), then the wheel into OUT_DIR. With
+# BINARIES=true the relay and directory binaries are built first, with the same
+# toolchain and into the same OUT_DIR, so no runner's own compiler, linker or
+# libc reaches them.
 set -euo pipefail
 
-: "${MANYLINUX:?}" "${OUT_DIR:?}"
+: "${MANYLINUX:?}" "${OUT_DIR:?}" "${BINARIES:?}"
 root=$(cd .. && pwd)
 
 # Vendored OpenSSL's Configure needs IPC::Cmd and Time::Piece, which
@@ -47,6 +50,14 @@ echo "::endgroup::"
 echo "::group::Install maturin"
 "$root/scripts/install-maturin.sh" /usr/local/bin
 echo "::endgroup::"
+
+if [ "$BINARIES" = true ]; then
+	echo "::group::Relay and directory binaries"
+	(cd "$root" && cargo build --release --locked -p agentconnect-relay -p agentconnect-directory)
+	mkdir -p "$root/$OUT_DIR"
+	cp "$root/target/release/agentconnect-relay" "$root/target/release/agentconnect-directory" "$root/$OUT_DIR/"
+	echo "::endgroup::"
+fi
 
 # The image's Pythons, as maturin-action listed them: maturin finds an
 # interpreter for the abi3 wheel here.

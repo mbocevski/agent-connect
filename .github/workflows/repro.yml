@@ -80,13 +80,13 @@ jobs:
             # The source revision /metrics reports (build_info).
             echo "AGENTCONNECT_REVISION=${GITHUB_SHA::12}"
           } >> "$GITHUB_ENV"
-      - name: Relay and directory binaries
-        run: |
-          cargo build --release --locked -p agentconnect-relay -p agentconnect-directory
-          mkdir -p dist
-          cp target/release/agentconnect-relay target/release/agentconnect-directory dist/
-      - name: Core wheel
+      # The binaries and the wheel are built in the same digest-pinned
+      # container, so the runner image's own compiler and libc can't differ
+      # between the two builds. Both are left in dist/ and checksummed.
+      - name: Core wheel and the relay and directory binaries
         uses: ./.github/actions/core-wheel
+        with:
+          binaries: "true"
       - name: No test-only hooks in the core wheel
         run: uv run --no-project python scripts/check_wheel_hooks.py dist/agentconnect_core-*.whl
       - name: Python packages and sdists
@@ -109,7 +109,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}-${{ matrix.attempt }}
-          path: dist/agentconnect_core-*.whl
+          path: |
+            dist/agentconnect_core-*.whl
+            dist/agentconnect-relay
+            dist/agentconnect-directory
           retention-days: 7
 
   compare:
