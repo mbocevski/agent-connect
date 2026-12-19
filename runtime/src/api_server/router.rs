@@ -3,16 +3,23 @@
 //! scope's cap taken, its body read as JSON, and its handler run
 //! (`ApiServer._route`, `_authorize`, `_run`).
 //!
-//! A route's handler is named in the table; [`BOUND`] binds each name to
-//! what serves it on the node, and [`NOT_PORTED`] lists the names whose
-//! routes aren't on the node yet, which answer 501 `not_ported`. Every name
-//! in the table is in exactly one of the two, and every name in either is
-//! in the table, checked at start in a debug build and by a test.
+//! A route's handler is named in the table; [`BOUND`] lists the names
+//! served on the node, each by its handler there (`handlers`), and
+//! [`NOT_PORTED`] the names whose routes aren't on the node yet, which
+//! answer 501 `not_ported`. Every name in the table is in exactly one of the
+//! two, and every name in either is in the table, checked at start in a
+//! debug build and by a test.
+//!
+//! A bound route is run with the caller admitted again from the token kept
+//! with the request: the human's proof borrows the token, so it ends with
+//! the request.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::handlers::{self, Request};
 use super::head::Head;
+use super::params::Params;
 use super::routes::{self, Entry, Found};
 use super::{Answer, Conn, Routes};
 use crate::errors::ApiError;
@@ -38,9 +45,15 @@ const HUMAN_REFUSED: &str = "the human token is not accepted from this user";
 /// How deep a request's body may nest.
 const BODY_DEPTH: usize = 64;
 
-/// The handlers the node serves, by the table's name. None yet: each
-/// route's group binds its names as it lands.
-pub const BOUND: &[&str] = &[];
+/// The handlers the node serves, by the table's name: each route's group
+/// binds its names as it lands.
+pub const BOUND: &[&str] = &[
+    "_audit",
+    "_events",
+    "_list_groups",
+    "_status",
+    "_transcript",
+];
 
 /// The table's handler names not served on the node yet: their routes
 /// answer 501 `not_ported`.
@@ -49,7 +62,6 @@ pub const NOT_PORTED: &[&str] = &[
     "_agent_introductions",
     "_approve",
     "_approve_message",
-    "_audit",
     "_claim_domain",
     "_claimed_domain",
     "_create_group",
@@ -57,7 +69,6 @@ pub const NOT_PORTED: &[&str] = &[
     "_deliveries",
     "_deliveries_ack",
     "_deliveries_release",
-    "_events",
     "_floor",
     "_group_info",
     "_held_message",
@@ -68,7 +79,6 @@ pub const NOT_PORTED: &[&str] = &[
     "_knocks",
     "_leave",
     "_list_approvals",
-    "_list_groups",
     "_listing_preview",
     "_listing_publish",
     "_listing_status",
@@ -97,13 +107,11 @@ pub const NOT_PORTED: &[&str] = &[
     "_send",
     "_set_adapters",
     "_set_safety",
-    "_status",
     "_stay",
     "_succession",
     "_succession_present",
     "_succession_vote",
     "_succession_withdraw",
-    "_transcript",
     "_trust_connections",
     "_trust_revoke",
     "_trust_revoke_introduced",
@@ -304,13 +312,36 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
                 Ok(body) => body,
                 Err(answer) => return answer,
             };
-            let _ = body;
-            // Not on the node yet: each route's group binds its names.
-            Answer::error(
-                501,
-                "not_ported",
-                &format!("{} isn't served by the node yet", routed.entry.handler),
-            )
+            // Admitted again from the token kept with the request: the
+            // proof borrows it, so it lives no longer than this request.
+            let caller = match self
+                .node
+                .admit(Some(&routed.token), routed.access, routed.peer)
+            {
+                Ok(caller) => caller,
+                Err(e) => return e.into(),
+            };
+            let request = Request {
+                caller,
+                params: Params::new(&routed.params, &routed.query),
+                body,
+                accept: &routed.accept,
+            };
+            match handlers::serve(&*self.node, &routed.entry.handler, &request) {
+                Some(served) => match served.await {
+                    Ok(payload) => Answer {
+                        status: 200,
+                        payload,
+                    },
+                    Err(e) => e.into(),
+                },
+                // Not on the node yet: each route's group binds its names.
+                None => Answer::error(
+                    501,
+                    "not_ported",
+                    &format!("{} isn't served by the node yet", routed.entry.handler),
+                ),
+            }
         })
     }
 }

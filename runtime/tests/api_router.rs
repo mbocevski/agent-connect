@@ -182,7 +182,7 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     );
     let human_only = routes::table()
         .iter()
-        .find(|e| e.human && !e.path.contains('{'))
+        .find(|e| e.human && !e.path.contains('{') && NOT_PORTED.contains(&e.handler.as_str()))
         .unwrap();
     let agent = format!("Authorization: bEaReR {}\r\n", tokens.agent);
     assert_eq!(
