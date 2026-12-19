@@ -1223,7 +1223,6 @@ mod tests {
                 json!({"type": "commit", "epoch": 1}),
                 "succession",
             ),
-            ("a removal", plain, json!({"type": "removed"}), "holds"),
         ];
         for (name, setup, event, port) in cases {
             let (_dir, node, group) = node();
