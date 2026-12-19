@@ -418,13 +418,6 @@ pub(super) fn judged<T: Transport + 'static, M: Timer + 'static>(
 /// # Errors
 ///
 /// [`Stop::Transient`] or [`Stop::Error`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the node's outbox worker calls it once the relay took a row"
-    )
-)]
 pub(super) fn floor_confirmed<T: Transport + 'static, M: Timer + 'static>(
     node: &Node<T, M>,
     group_id: &str,
@@ -435,10 +428,67 @@ pub(super) fn floor_confirmed<T: Transport + 'static, M: Timer + 'static>(
         let done = register::confirmed(&mut host, group_id, msg_id);
         host.settled(group_id, done)
     })
-    .map_err(|f| match f.kind {
+    .map_err(stop_of)
+}
+
+/// The outbox's answer to the register's failure on a row: a stored state
+/// it can't read fails the row; anything else postpones it.
+pub(super) fn stop_of(f: Failure) -> Stop {
+    match f.kind {
         Kind::Fails => Stop::Error(f.reason),
         _ => Stop::Transient,
-    })
+    }
+}
+
+/// This instance's own `control.floor` as it is sealed in `epoch`
+/// (`FloorService.seal`), in the seal's transaction: a grant gets the
+/// epoch's next counter in its body, and its write is taken now, pending
+/// until the relay takes it. A copy takes nothing. `floor_changed` is
+/// recorded in the transaction and told once it commits.
+///
+/// # Errors
+///
+/// The register's failure, as [`accept`]'s; a row without its `inner` or
+/// `msg_id` fails alone.
+pub(super) fn seal<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    payload: &mut Json,
+    epoch: u64,
+) -> Result<(), Failure> {
+    let unreadable = || failure(group_id, &Error::State("a floor row's payload"));
+    let msg_id = match payload.get("msg_id") {
+        Some(Json::String(msg_id)) => msg_id.clone(),
+        _ => return Err(unreadable()),
+    };
+    let Json::Object(members) = payload else {
+        return Err(unreadable());
+    };
+    let inner = members
+        .iter_mut()
+        .find(|(k, _)| k == "inner")
+        .map(|(_, v)| v)
+        .ok_or_else(unreadable)?;
+    let mut host = FloorHost::new(t);
+    let sealed = register::seal(&mut host, group_id, inner, &msg_id, epoch);
+    host.settled(group_id, sealed).map(drop)
+}
+
+/// A sealed grant of this instance that will never go out
+/// (`FloorService.unsent`), in the transaction that fails its row: its
+/// write is taken back, and `floor_changed` recorded there.
+///
+/// # Errors
+///
+/// The register's failure, as [`accept`]'s.
+pub(super) fn unsent<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    msg_id: &str,
+) -> Result<(), Failure> {
+    let mut host = FloorHost::new(t);
+    let taken = register::unsent(&mut host, group_id, msg_id);
+    host.settled(group_id, taken).map(drop)
 }
 
 /// The register's failure as the node reports it, against the group: the
