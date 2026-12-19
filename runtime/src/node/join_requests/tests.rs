@@ -767,3 +767,29 @@ async fn the_hosts_calls_read_and_write_the_node() {
     );
     w.node.stop().await;
 }
+
+/// A rule's approval wakes the knock timer once the request commits, as
+/// the Python's `_join_recorded` does: it ends the rule's connections, and
+/// looks again now that one exists.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rules_approval_wakes_the_knock_timer() {
+    let w = world("wake-knocks", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    let World {
+        _dir: dir, node, ..
+    } = w;
+    let node = Arc::new(node);
+    node.start_knocks();
+    assert!(node.owner_knocks().is_some(), "the knock timer runs");
+    node.route_env(&env).await.unwrap();
+    assert_eq!(
+        query(&node, "SELECT COUNT(*) FROM auto_connections"),
+        [[SqlValue::Integer(1)]]
+    );
+    node.stop().await;
+    drop(dir);
+}

@@ -666,4 +666,29 @@ mod tests {
             })
         );
     }
+
+    /// A group message the core processed that fails alone is recorded as
+    /// failed through the node's `fail_message` (`_fail_message`): its
+    /// inbox row marked failed, so a redelivery is only acked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_message_failing_alone_is_recorded_failed() {
+        let (_dir, node, group) = node();
+        let sender = mailbox();
+        let env = json!({"v": 0, "kind": "application", "msg_id": "m-alone",
+            "sender": sender, "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let event = json!({"type": "application", "sender": {"identity": "ac:v0:peer"}});
+        let failure = Failure {
+            kind: Kind::Fails,
+            group_id: Some(group.clone()),
+            reason: "ValueError".into(),
+        };
+        Finishing::fail_message(&node, &env, &event, failure)
+            .await
+            .unwrap();
+        assert_eq!(
+            query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-alone'"),
+            [[text("failed")]]
+        );
+        node.stop().await;
+    }
 }
