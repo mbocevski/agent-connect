@@ -487,7 +487,7 @@ mod tests {
 
     use super::*;
     use crate::node::test_support::{Native, node, query};
-    use crate::platform::SqlValue;
+    use crate::platform::{SqlValue, Storage as _};
     use crate::receive::Dispatching as _;
 
     /// The group's out-of-sync reason, and its `out_of_sync` events' data.
@@ -532,6 +532,24 @@ mod tests {
         };
         let env = json!({"v": 0, "kind": "commit", "msg_id": "m-km", "sender": mailbox(),
             "group_id": group, "epoch": 0, "ct": agentconnect_core::encoding::b64(&ct)});
+        let sql = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        // The mark comes before the ack (stricter than the Python, which
+        // acks first): a mark that can't be written leaves the message
+        // unacked, and the relay's next delivery marks it.
+        sql(
+            "CREATE TRIGGER no_mark BEFORE UPDATE OF out_of_sync ON groups \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        );
+        assert!(node.handle_env(&env).await.is_err());
+        assert_eq!(node.acks_sent(), 0, "unacked while the mark fails");
+        assert_eq!(marked(&node).1, Vec::<Vec<SqlValue>>::new());
+        sql("DROP TRIGGER no_mark");
         assert_eq!(node.handle_env(&env).await, Ok(()));
         assert_eq!(node.acks_sent(), 1);
         assert_eq!(
@@ -540,6 +558,14 @@ mod tests {
                 vec![vec![SqlValue::Integer(1), text("kind_mismatch")]],
                 vec![vec![text(r#"{"reason": "kind_mismatch"}"#)]]
             )
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'relay_misbehaviour'"
+            ),
+            [vec![SqlValue::Integer(1)]],
+            "reported once"
         );
         assert_eq!(
             query(&node, "SELECT COUNT(*) FROM inbox"),
