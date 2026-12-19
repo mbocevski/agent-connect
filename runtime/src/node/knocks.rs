@@ -623,17 +623,7 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         if let Some(port) = host.seam() {
             return Err(StorageError::NotPorted(port));
         }
-        // `approved` records through the host, which tells nothing itself:
-        // an event it handed back would be lost, so it fails instead.
-        let handed_back = !told?.is_empty();
-        let events = t.take_events();
-        if !handed_back && t.raised_nothing() && !t.outbox_woken() {
-            Ok(events)
-        } else {
-            Err(StorageError::Corrupt(
-                "a rule's approval raised what only a node transaction tells".into(),
-            ))
-        }
+        rule_answer(&t, &told?)
     }
     fn add_knock(&self, group_id: &[u8], secret: &[u8]) -> Result<Built, CoreError> {
         let databases = self
@@ -1297,6 +1287,26 @@ pub(super) fn after_add<'a, T: Transport + 'static, M: Timer + 'static>(
     })
 }
 
+/// A rule's approval over a lent transaction (`t`), given the events
+/// `connections::approved` handed back (`told`): the events `t` recorded,
+/// for the knock service to tell after its commit. `approved` records
+/// through the host, which tells nothing itself, so an event it handed back
+/// would be lost; that, or anything else `t` raised that only a node
+/// transaction tells, fails the approval alone, in every build.
+fn rule_answer<T: Transport + 'static, M: Timer + 'static>(
+    t: &super::tx::InTx<'_, T, M>,
+    told: &[Json],
+) -> Result<Vec<Event>, StorageError> {
+    let events = t.take_events();
+    if told.is_empty() && t.raised_nothing() && !t.outbox_woken() {
+        Ok(events)
+    } else {
+        Err(StorageError::Corrupt(
+            "a rule's approval raised what only a node transaction tells".into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The hooks over the node, on a copy of the Python runtime's data
@@ -1884,6 +1894,39 @@ mod tests {
             ),
             [[SqlValue::Integer(1)]]
         );
+    }
+
+    /// A rule's approval answers with the events its transaction recorded,
+    /// for the knock service to tell after the commit; an event
+    /// `connections::approved` handed back itself, or a wake nobody carries
+    /// over, fails it alone rather than be lost, in every build.
+    #[test]
+    fn a_rules_approval_that_handed_back_anything_fails_alone() {
+        let (_dir, node, group) = node();
+        let databases = node.databases().unwrap();
+        node.tx(|tx| {
+            let t = super::super::tx::InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            t.emit(
+                Some(&group),
+                "auto_approved",
+                None,
+                &Json::Object(Vec::new()),
+            )
+            .unwrap();
+            let recorded = rule_answer(&t, &[]).unwrap();
+            assert_eq!(recorded.len(), 1, "recorded, to be told after the commit");
+            assert!(matches!(
+                rule_answer(&t, &[Json::Null]),
+                Err(StorageError::Corrupt(_))
+            ));
+            t.wake_outbox();
+            assert!(matches!(
+                rule_answer(&t, &[]),
+                Err(StorageError::Corrupt(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A rule withdrawn or changed between a knock's decision and its
