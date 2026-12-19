@@ -14,6 +14,11 @@
 //! lost to a reset. Every answer is [`reply`]'s: JSON, then the connection
 //! closes.
 //!
+//! A route that waits (a long poll, `DeliveryPoll`) is given a [`Watch`]: it
+//! is told when its client leaves, and then answers nothing, and when the
+//! server stops, and then answers at once. Its client is watched only once
+//! it asks, so a route that doesn't ask never reads past its body.
+//!
 //! Nothing of a request or an answer is logged: only that a connection was
 //! evicted, or that a route failed by its kind.
 
@@ -125,8 +130,66 @@ pub trait Routes: Send + Sync + 'static {
     /// The refusal's answer.
     fn route(&self, head: &Head, conn: &Conn) -> Result<Self::Route, Answer>;
 
-    /// Run `route` with its body (`_run`).
-    fn run(&self, route: Self::Route, body: Vec<u8>) -> BoxFuture<'_, Answer>;
+    /// Run `route` with its body (`_run`): its answer, or `None` for
+    /// none, its client having left ([`Watch::departed`]).
+    fn run(&self, route: Self::Route, body: Vec<u8>, watch: Watch)
+    -> BoxFuture<'_, Option<Answer>>;
+}
+
+/// What a running route may wait on besides its own work: its client
+/// leaving, and the server stopping (`DeliveryPoll`'s `reader.read(1)` and
+/// `stopping`).
+pub struct Watch {
+    /// Asks the server to watch the client, once.
+    ask: Mutex<Option<oneshot::Sender<()>>>,
+    gone: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Watch")
+    }
+}
+
+impl Watch {
+    /// Resolves once the client has left: its connection reached its end,
+    /// failed, or sent a byte past its request (as the Python's
+    /// `reader.read(1)` takes any of them for the client going). A client
+    /// still there keeps it pending. The client is watched from the first
+    /// call on.
+    pub async fn departed(&self) {
+        if let Some(ask) = lock(&self.ask).take() {
+            let _ = ask.send(());
+        }
+        let mut gone = self.gone.clone();
+        if gone.wait_for(|g| *g).await.is_err() {
+            // The server no longer watches: never resolves.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Resolves once the server is stopping: a waiting route answers then,
+    /// rather than wait out the stop's grace.
+    pub async fn stopping(&self) {
+        let mut stop = self.stop.clone();
+        if stop.wait_for(|s| *s).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// A watch whose client never leaves and whose server never stops: for
+    /// a route run without a connection.
+    #[must_use]
+    pub fn detached() -> Self {
+        let (_, gone) = watch::channel(false);
+        let (_, stop) = watch::channel(false);
+        Self {
+            ask: Mutex::new(None),
+            gone,
+            stop,
+        }
+    }
 }
 
 /// An unfinished connection: the policy's view, and how to make it give
@@ -501,11 +564,35 @@ async fn request<R: Routes, M: Timer, S: AsyncRead + Unpin>(
         let want = parsed.length - body.len();
         read_more(shared, stream, &mut body, want, all_by, evicted).await?;
     }
+    // Bytes past the request already read count, once its route asks, as
+    // the client going, as the Python's buffered `reader.read(1)` sees them.
+    let past = body.len() > parsed.length;
     body.truncate(parsed.length.min(MAX_BODY));
     drop(slot);
-    match routed {
-        Err(answer) => Err(Cut::Answer(answer)),
-        Ok(route) => Ok(shared.routes.run(route, body).await),
+    let route = routed.map_err(Cut::Answer)?;
+    let (ask, asked) = oneshot::channel();
+    let (left, gone) = watch::channel(false);
+    let watch = Watch {
+        ask: Mutex::new(Some(ask)),
+        gone,
+        stop: shared.stop.clone(),
+    };
+    let run = shared.routes.run(route, body, watch);
+    // The client is read only once its route asks: a byte, its end or a
+    // failure all mean it left. Never finishes of itself.
+    let watching = async {
+        if asked.await.is_ok() {
+            if !past {
+                let mut one = [0u8; 1];
+                let _ = stream.read(&mut one).await;
+            }
+            let _ = left.send(true);
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        answer = run => answer.ok_or(Cut::Closed),
+        () = watching => Err(Cut::Closed),
     }
 }
 
@@ -529,16 +616,21 @@ mod tests {
             Ok((head.method.clone(), head.target.clone()))
         }
 
-        fn run(&self, (method, target): Self::Route, body: Vec<u8>) -> BoxFuture<'_, Answer> {
+        fn run(
+            &self,
+            (method, target): Self::Route,
+            body: Vec<u8>,
+            _: Watch,
+        ) -> BoxFuture<'_, Option<Answer>> {
             Box::pin(async move {
-                Answer {
+                Some(Answer {
                     status: 200,
                     payload: Json::Array(vec![
                         Json::String(method),
                         Json::String(target),
                         Json::String(String::from_utf8_lossy(&body).into_owned()),
                     ]),
-                }
+                })
             })
         }
     }
@@ -849,16 +941,16 @@ mod tests {
             Ok(*conn)
         }
 
-        fn run(&self, conn: Conn, _: Vec<u8>) -> BoxFuture<'_, Answer> {
+        fn run(&self, conn: Conn, _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
             Box::pin(async move {
-                Answer {
+                Some(Answer {
                     status: 200,
                     payload: Json::Array(vec![
                         Json::Bool(conn.restricted),
                         Json::Bool(conn.human_allowed),
                         Json::Bool(conn.restricted_allowed),
                     ]),
-                }
+                })
             })
         }
     }
@@ -960,8 +1052,165 @@ mod tests {
             Ok(())
         }
 
-        fn run(&self, (): (), _: Vec<u8>) -> BoxFuture<'_, Answer> {
+        fn run(&self, (): (), _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
             Box::pin(std::future::pending())
+        }
+    }
+
+    /// Waits as a long poll does: until its client leaves (no answer) or
+    /// the server stops (answered at once), saying which it saw.
+    struct Waits {
+        saw: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Routes for Waits {
+        type Route = ();
+
+        fn route(&self, _: &Head, _: &Conn) -> Result<(), Answer> {
+            Ok(())
+        }
+
+        fn run(&self, (): (), _: Vec<u8>, watch: Watch) -> BoxFuture<'_, Option<Answer>> {
+            Box::pin(async move {
+                lock(&self.saw).push("waiting");
+                tokio::select! {
+                    () = watch.departed() => {
+                        lock(&self.saw).push("departed");
+                        None
+                    }
+                    () = watch.stopping() => {
+                        lock(&self.saw).push("stopping");
+                        Some(Answer::error(200, "stopped", "answered at once"))
+                    }
+                }
+            })
+        }
+    }
+
+    struct WaitsUp {
+        _dir: tempfile::TempDir,
+        server: Server,
+        timer: Arc<ManualTimer>,
+        saw: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    fn waits_up() -> WaitsUp {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let saw = Arc::new(Mutex::new(Vec::new()));
+        let server = Server::start(
+            &dir.path().join("s.sock"),
+            Waits {
+                saw: Arc::clone(&saw),
+            },
+            Arc::new(gate::OpenGate),
+            Arc::clone(&timer),
+        )
+        .unwrap();
+        WaitsUp {
+            _dir: dir,
+            server,
+            timer,
+            saw,
+        }
+    }
+
+    /// Its route runs once it has said so: no sleep, the tasks run until it
+    /// has.
+    async fn until_waiting(saw: &Mutex<Vec<&'static str>>) {
+        while !lock(saw).contains(&"waiting") {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A waiting route is told when its client leaves, at its connection's
+    /// end or at a byte past its request, as the Python's `reader.read(1)`
+    /// takes either; it answers nothing then.
+    #[tokio::test]
+    async fn a_waiting_route_is_told_its_client_left_and_answers_nothing() {
+        for after in [None, Some(&b"x"[..])] {
+            let w = waits_up();
+            let mut s = UnixStream::connect(w.server.path()).await.unwrap();
+            s.write_all(b"GET /v0/deliveries HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            until_waiting(&w.saw).await;
+            match after {
+                None => s.shutdown().await.unwrap(),
+                Some(byte) => s.write_all(byte).await.unwrap(),
+            }
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "nothing is written to a client that left");
+            assert_eq!(*lock(&w.saw), ["waiting", "departed"]);
+            assert_eq!(w.timer.waiting(), 0, "no deadline was needed");
+            w.server.stop().await;
+        }
+    }
+
+    /// Bytes past the request that came with it count as the client going
+    /// as soon as its route asks, its connection still open: the Python's
+    /// buffered `reader.read(1)` returns them at once.
+    #[tokio::test]
+    async fn bytes_sent_past_the_request_count_as_the_client_going() {
+        let w = waits_up();
+        let mut s = UnixStream::connect(w.server.path()).await.unwrap();
+        s.write_all(b"POST /v0/deliveries HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}x")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "nothing is written to a client that left");
+        assert_eq!(*lock(&w.saw), ["waiting", "departed"]);
+        w.server.stop().await;
+    }
+
+    /// A waiting route is told when the server stops and answers at once:
+    /// the stop doesn't wait out its grace for it.
+    #[tokio::test]
+    async fn a_waiting_route_answers_at_once_when_the_server_stops() {
+        let w = waits_up();
+        let mut s = UnixStream::connect(w.server.path()).await.unwrap();
+        s.write_all(b"GET /v0/deliveries HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        until_waiting(&w.saw).await;
+        // The grace's sleeper is never advanced: the stop finishes anyway.
+        w.server.stop().await;
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.contains("\"stopped\""), "{answer}");
+        assert_eq!(*lock(&w.saw), ["waiting", "stopping"]);
+    }
+
+    /// A route that doesn't wait never reads past its body: a client that
+    /// half-closes once it has sent its request is answered as before.
+    #[tokio::test]
+    async fn a_route_that_doesnt_wait_answers_a_client_that_half_closed() {
+        let up = up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        s.write_all(b"POST /v0/x HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(json_of(&answer), "[\"POST\", \"/v0/x\", \"hi\"]");
+        up.server.stop().await;
+    }
+
+    /// A watch without a connection never sees its client leave nor its
+    /// server stop.
+    #[tokio::test]
+    async fn a_detached_watch_never_resolves() {
+        let watch = Watch::detached();
+        tokio::select! {
+            biased;
+            () = watch.departed() => panic!("departed"),
+            () = watch.stopping() => panic!("stopping"),
+            () = tokio::task::yield_now() => {}
         }
     }
 

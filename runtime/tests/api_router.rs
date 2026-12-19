@@ -14,13 +14,15 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::api_server::head::{Head, end_of_head, parse};
 use agentconnect_runtime::api_server::router::{
-    MAX_AGENT_REQUESTS, MAX_RESTRICTED_REQUESTS, Router, bindings_complete, bound, not_ported,
+    MAX_AGENT_REQUESTS, MAX_POLLS, MAX_RESTRICTED_REQUESTS, Polls, Router, bindings_complete,
+    bound, not_ported,
 };
 use agentconnect_runtime::api_server::routes;
-use agentconnect_runtime::api_server::{Answer, Conn, Routes};
+use agentconnect_runtime::api_server::{Answer, Conn, Routes, Watch};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
 use agentconnect_runtime::identity::Seeded;
+use agentconnect_runtime::node::api::Caller;
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
     Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, TokioTimer,
@@ -225,7 +227,10 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     let mut nobodys = routed.entry.clone();
     nobodys.handler = "_nobodys".into();
     routed.entry = Box::leak(Box::new(nobodys));
-    let answer = router.run(routed, b"{}".to_vec()).await;
+    let answer = router
+        .run(routed, b"{}".to_vec(), Watch::detached())
+        .await
+        .expect("answered");
     assert_eq!(
         (answer.status, answer.payload.get("code").cloned()),
         (501, Some("not_ported".into()))
@@ -252,7 +257,10 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
             )
             .map_err(|a| a.status)
             .unwrap_or_else(|status| panic!("{}: refused {status}", entry.handler));
-        let answer = router.run(routed, b"{}".to_vec()).await;
+        let answer = router
+            .run(routed, b"{}".to_vec(), Watch::detached())
+            .await
+            .expect("answered");
         assert_eq!(answer.status, 501, "{}", entry.handler);
     }
     let routed = router
@@ -263,7 +271,10 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
         .map_err(|a| a.status)
         .unwrap_or_else(|status| panic!("refused: {status}"));
     assert_eq!(routed.query, [("x".to_owned(), "1".to_owned())]);
-    let answer = router.run(routed, b"[]".to_vec()).await;
+    let answer = router
+        .run(routed, b"[]".to_vec(), Watch::detached())
+        .await
+        .expect("answered");
     assert_eq!(
         (answer.status, answer.payload.get("message").cloned()),
         (400, Some("body must be a JSON object".into()))
@@ -277,7 +288,10 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
         .map_err(|a| a.status)
         .unwrap_or_else(|status| panic!("refused: {status}"));
     routed.token = Presented::new("no longer a token".to_owned());
-    let answer = router.run(routed, Vec::new()).await;
+    let answer = router
+        .run(routed, Vec::new(), Watch::detached())
+        .await
+        .expect("answered");
     assert_eq!(
         (answer.status, answer.payload.get("code").cloned()),
         (401, Some("auth_failed".into()))
@@ -441,4 +455,61 @@ async fn a_refused_human_token_from_an_unknown_peer_is_logged_without_a_uid() {
         .collect();
     assert_eq!(ours.len(), 1);
     assert!(ours[0].fields.is_empty(), "{:?}", ours[0].fields);
+}
+
+/// A token's long polls wait at most `MAX_POLLS` at once: the next is
+/// answered 429 `busy` as the Python answers it, another token's scope is
+/// counted apart, and a poll that ends, however it ends, frees its place.
+#[test]
+fn a_tokens_long_polls_wait_at_most_max_polls_at_once() {
+    let polls = Arc::new(Polls::default());
+    let mut held: Vec<_> = (0..MAX_POLLS)
+        .map(|_| polls.wait(&Caller::Agent).unwrap())
+        .collect();
+    let busy = polls.wait(&Caller::Agent).unwrap_err();
+    assert_eq!(
+        (busy.status, busy.code.as_str(), busy.message.as_str()),
+        (429, "busy", "4 polls of this token wait already")
+    );
+    let other = polls.wait(&Caller::Restricted).unwrap();
+    held.pop();
+    let again = polls.wait(&Caller::Agent).unwrap();
+    assert!(polls.wait(&Caller::Agent).is_err());
+    drop((held, again, other));
+    let refilled: Vec<_> = (0..MAX_POLLS)
+        .map(|_| {
+            polls
+                .wait(&Caller::Agent)
+                .expect("every agent place was freed")
+        })
+        .collect();
+    assert!(polls.wait(&Caller::Agent).is_err());
+    drop(refilled);
+}
+
+/// A long poll's place is held in its route's future: a poll cancelled
+/// while it waits (its client gone, the server's stop grace over) frees it.
+#[tokio::test]
+async fn a_cancelled_long_poll_frees_its_place() {
+    let polls = Arc::new(Polls::default());
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_POLLS {
+        let slot = polls.wait(&Caller::Agent).unwrap();
+        waiting.push(tokio::spawn(async move {
+            let _slot = slot;
+            std::future::pending::<()>().await;
+        }));
+    }
+    assert!(polls.wait(&Caller::Agent).is_err());
+    let cancelled = waiting.pop().unwrap();
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    let again = polls
+        .wait(&Caller::Agent)
+        .expect("the cancelled poll's place");
+    assert!(polls.wait(&Caller::Agent).is_err());
+    drop(again);
+    for poll in waiting {
+        poll.abort();
+    }
 }

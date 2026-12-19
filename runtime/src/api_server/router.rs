@@ -20,7 +20,7 @@ use super::handlers::{self, Request};
 use super::head::Head;
 use super::params::Params;
 use super::routes::{self, Entry, Found};
-use super::{Answer, Conn, Routes};
+use super::{Answer, Conn, Routes, Watch};
 use crate::errors::ApiError;
 use crate::node::Node;
 use crate::node::api::{Access, Caller, Peer};
@@ -78,7 +78,7 @@ pub fn bindings_complete() -> bool {
 }
 
 /// A scope's requests in flight, counted against its cap.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Caps {
     agent: AtomicUsize,
     human: AtomicUsize,
@@ -96,6 +96,16 @@ enum Scope {
     Agent,
     Human,
     Restricted,
+}
+
+impl Scope {
+    fn of(caller: &Caller<'_>) -> Self {
+        match caller {
+            Caller::Human(_) => Self::Human,
+            Caller::Agent => Self::Agent,
+            Caller::Restricted => Self::Restricted,
+        }
+    }
 }
 
 impl Caps {
@@ -133,6 +143,59 @@ fn take(caps: &Arc<Caps>, scope: Scope) -> Result<Held, Answer> {
         count: Arc::clone(caps),
         scope,
     })
+}
+
+/// The long polls of one token that may wait at once (`MAX_POLLS`).
+pub const MAX_POLLS: usize = 4;
+
+/// The long polls waiting, per token scope (`ApiServer._polls`): a route
+/// that waits takes a [`WaitSlot`] before it waits, so one token can't hold
+/// every request it may have in flight waiting.
+#[derive(Debug, Default)]
+pub struct Polls(Caps);
+
+/// One long poll counted against its token's [`MAX_POLLS`], until it is
+/// dropped, however its route ends.
+#[derive(Debug)]
+pub struct WaitSlot {
+    polls: Arc<Polls>,
+    scope: Scope,
+}
+
+impl Polls {
+    /// A place for one more long poll of `caller`'s token, or 429 `busy`
+    /// if [`MAX_POLLS`] of them wait already.
+    ///
+    /// # Errors
+    ///
+    /// 429 `busy`, as the Python answers it.
+    pub fn wait(self: &Arc<Self>, caller: &Caller<'_>) -> Result<WaitSlot, ApiError> {
+        let scope = Scope::of(caller);
+        if self
+            .0
+            .of(scope)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_POLLS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(ApiError::new(
+                429,
+                "busy",
+                format!("{MAX_POLLS} polls of this token wait already"),
+            ));
+        }
+        Ok(WaitSlot {
+            polls: Arc::clone(self),
+            scope,
+        })
+    }
+}
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        self.polls.0.of(self.scope).fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A request's bearer token as the Python reads it: `Bearer` in any case,
@@ -249,43 +312,48 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
         })
     }
 
-    fn run(&self, routed: Routed, body: Vec<u8>) -> BoxFuture<'_, Answer> {
-        Box::pin(async move {
-            let body = match read_body(&body) {
-                Ok(body) => body,
-                Err(answer) => return answer,
-            };
-            // Admitted again from the token kept with the request: the
-            // proof borrows it, so it lives no longer than this request.
-            let caller = match self
-                .node
-                .admit(Some(&routed.token), routed.access, routed.peer)
-            {
-                Ok(caller) => caller,
-                Err(e) => return e.into(),
-            };
-            let request = Request {
-                caller,
-                params: Params::new(&routed.params, &routed.query),
-                body,
-                accept: &routed.accept,
-            };
-            match handlers::serve(&*self.node, &routed.entry.handler, &request) {
-                Some(served) => match served.await {
-                    Ok(payload) => Answer {
-                        status: 200,
-                        payload,
-                    },
-                    Err(e) => e.into(),
+    fn run(&self, routed: Routed, body: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
+        Box::pin(async move { Some(self.answer(routed, body).await) })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
+    /// The answer to `routed`, its body read.
+    async fn answer(&self, routed: Routed, body: Vec<u8>) -> Answer {
+        let body = match read_body(&body) {
+            Ok(body) => body,
+            Err(answer) => return answer,
+        };
+        // Admitted again from the token kept with the request: the
+        // proof borrows it, so it lives no longer than this request.
+        let caller = match self
+            .node
+            .admit(Some(&routed.token), routed.access, routed.peer)
+        {
+            Ok(caller) => caller,
+            Err(e) => return e.into(),
+        };
+        let request = Request {
+            caller,
+            params: Params::new(&routed.params, &routed.query),
+            body,
+            accept: &routed.accept,
+        };
+        match handlers::serve(&*self.node, &routed.entry.handler, &request) {
+            Some(served) => match served.await {
+                Ok(payload) => Answer {
+                    status: 200,
+                    payload,
                 },
-                // Not on the node yet: each route's group binds its names.
-                None => Answer::error(
-                    501,
-                    "not_ported",
-                    &format!("{} isn't served by the node yet", routed.entry.handler),
-                ),
-            }
-        })
+                Err(e) => e.into(),
+            },
+            // Not on the node yet: each route's group binds its names.
+            None => Answer::error(
+                501,
+                "not_ported",
+                &format!("{} isn't served by the node yet", routed.entry.handler),
+            ),
+        }
     }
 }
 
