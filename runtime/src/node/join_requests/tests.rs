@@ -57,6 +57,11 @@ fn joiner(clock: &Arc<FakeClock>, label: &str) -> Client<MemoryStore> {
 
 /// An open invite of the group with `max_uses`, its secret in the keystore.
 fn invite(w: &World, max_uses: i64) -> InviteSecret {
+    invite_pinned(w, max_uses, false)
+}
+
+/// [`invite`], `--pinned-only` if `pinned_only`.
+fn invite_pinned(w: &World, max_uses: i64, pinned_only: bool) -> InviteSecret {
     let secret = InviteSecret::generate(&w.rng).unwrap();
     w.node
         .keys()
@@ -75,7 +80,7 @@ fn invite(w: &World, max_uses: i64) -> InviteSecret {
                     status: "open",
                     replica: false,
                     instance: None,
-                    pinned_only: false,
+                    pinned_only,
                     no_fallback: false,
                     or_introduced: false,
                 },
@@ -494,5 +499,271 @@ async fn a_ledger_let_go_mid_request_fails_it_as_one_that_may_pass() {
         .await
         .unwrap();
     assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+    w.node.stop().await;
+}
+
+/// The pinned rule, pinning `identity`, while the standing rules count.
+fn pin(w: &World, identity: &str) {
+    w.node
+        .set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+    let fields = json!({"entries": [{"identity": identity}]}).to_string();
+    let caps = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50}).to_string();
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules VALUES ('pinned', 'pinned', 1, 0, 0, ?, 'standard', \
+                 NULL, ?)",
+                &[text(&caps), text(&fields)],
+            )
+            .map(drop)
+        })
+        .unwrap();
+}
+
+/// A standing rule decides a join on a `--pinned-only` invite: the pinned
+/// identity's request is approved in its transaction, its connection kept
+/// and the human told, as the Python's `_rule_approves` does.
+#[tokio::test(flavor = "current_thread")]
+async fn the_pinned_rule_approves_a_pinned_join() {
+    let w = world("pinned", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    let wakes = w.node.outbox_wakes();
+    w.node.route_env(&env).await.unwrap();
+    let request_id = env["msg_id"].as_str().unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("approving")]]
+    );
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT identity, rule, anchor, via, request_id FROM auto_connections"
+        ),
+        [[
+            text(&identity),
+            text("pinned"),
+            text("pinned"),
+            text("join"),
+            text(request_id)
+        ]]
+    );
+    assert_eq!(
+        count(&w, "SELECT COUNT(*) FROM rule_uses WHERE rule = 'pinned'"),
+        1
+    );
+    assert_eq!(events(&w, "auto_approved").len(), 1);
+    assert_eq!(w.node.outbox_wakes(), wakes + 1, "its Add is queued");
+    w.node.stop().await;
+}
+
+/// A rule at its cap approves nothing: the request waits for the human,
+/// who is told of the cap once the request commits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rule_at_its_cap_leaves_the_join_to_the_human() {
+    let w = world("capped", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let now = w.node.now_secs();
+    w.node
+        .tx(|tx| {
+            for _ in 0..100 {
+                crate::store::trust::add_use(tx, "pinned", now)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("pending")]]
+    );
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
+    let capped = query(
+        &w.node,
+        "SELECT COUNT(*) FROM events WHERE type LIKE 'rule%cap%'",
+    );
+    assert_ne!(
+        capped,
+        [[SqlValue::Integer(0)]],
+        "the human hears of the cap"
+    );
+    w.node.stop().await;
+}
+
+/// The failures a request's steps answer, as its frame's: a refusal or a
+/// row the store wouldn't write fails it alone, anything else may pass; an
+/// event's data names its cause only when it is text.
+#[test]
+fn a_requests_failures_are_its_frames() {
+    use crate::groups::GroupError;
+    use crate::inbound::Kind;
+    use crate::pyjson::Json;
+
+    let refused = super::join_failure(GroupError::Refused(crate::errors::ApiError::new(
+        409,
+        "group_full",
+        "full",
+    )));
+    assert_eq!(
+        (refused.kind, refused.reason.as_str()),
+        (Kind::Fails, "group_full")
+    );
+    assert_eq!(
+        super::join_failure(GroupError::Corrupt("invites.x".into())).kind,
+        Kind::Fails
+    );
+    assert_eq!(
+        super::join_failure(GroupError::Failed("busy".into())).kind,
+        Kind::Transient
+    );
+    assert_eq!(
+        super::split_cause(Json::Null),
+        (None, Json::Null),
+        "no object, no cause"
+    );
+    let (cause, rest) = super::split_cause(Json::Object(vec![
+        ("cause".into(), Json::Number(1.into())),
+        ("a".into(), Json::Bool(true)),
+    ]));
+    assert_eq!(cause, None, "a cause that isn't text is no cause");
+    assert_eq!(
+        rest,
+        Json::Object(vec![
+            ("cause".into(), Json::Number(1.into())),
+            ("a".into(), Json::Bool(true)),
+        ])
+    );
+    let failed = super::group_error(crate::inbound::Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "x".into(),
+    });
+    assert_eq!(failed, GroupError::Corrupt("x".into()));
+}
+
+/// A join ledger row the core refuses (a key package ref that isn't
+/// base64url) fails the request alone: the frame isn't retried forever on
+/// a row no retry mends, and nothing is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn a_ledger_row_the_core_refuses_fails_the_request_alone() {
+    let w = world("corrupt-ledger", |_| {});
+    let secret = invite(&w, 1);
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO join_ledger (request_id, invite_id, kp_ref, forget_after) \
+                 VALUES ('r-bad', ?, '!!', ?)",
+                &[
+                    text(&secret.id_b64()),
+                    SqlValue::Integer(w.node.now_secs() + 60),
+                ],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let failed = w
+        .node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.kind, crate::inbound::Kind::Fails, "{failed:?}");
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 0);
+    w.node.stop().await;
+}
+
+/// The hosts' calls the request's way through doesn't reach in these
+/// tests, each over the node: a dropped request's audit row, outside any
+/// transaction, is metadata only; the introductions' and connections'
+/// calls read and write the request's transaction; an approval row that
+/// isn't the shape the transaction writes is refused as corrupt; fresh
+/// keys come from the node's randomness.
+#[tokio::test(flavor = "current_thread")]
+async fn the_hosts_calls_read_and_write_the_node() {
+    use crate::approvals::ApproveHost as _;
+    use crate::groups::GroupError;
+    use crate::joins::receive::ReceiveHost as _;
+    use crate::joins::record::RecordHost as _;
+    use crate::pyjson::Json;
+
+    let w = world("calls", |_| {});
+    let outside = super::NodeJoins::new(&w.node);
+    outside
+        .audit_dropped(&w.group, "mailbox:mb", "m-1", 7, "join_check:sig")
+        .unwrap();
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT group_id, sender, msg_id, kind, size, decision, reason FROM audit \
+             WHERE msg_id = 'm-1'"
+        ),
+        [[
+            text(&w.group),
+            text("mailbox:mb"),
+            text("m-1"),
+            text("join_request"),
+            SqlValue::Integer(7),
+            text("drop"),
+            text("join_check:sig")
+        ]]
+    );
+    let group = w.group.clone();
+    w.node
+        .transact(None, |t| {
+            let host = super::TxJoins::new(t);
+            let mut tx = t.lend();
+            assert_eq!(host.used_by(&**tx, None).unwrap(), Vec::new());
+            host.withdraw_join(&mut **tx, &group, "ac:v0:nobody", "r-none")
+                .unwrap();
+            assert_eq!(host.pick_introduction(&**tx, "pinned", &[]).unwrap(), None);
+            let unknown = crate::trust::Introduced {
+                intro_id: "i-none".into(),
+                introducer: "ac:v0:nobody".into(),
+                origin: "human".into(),
+                verified: true,
+                eligible: true,
+            };
+            let _ = host.use_introduction(&mut **tx, &unknown, "r-none");
+            for bad in [
+                Json::Object(vec![]),
+                Json::Object(vec![("received_at".into(), Json::String("x".into()))]),
+                Json::Object(vec![("received_at".into(), Json::Number(1.into()))]),
+            ] {
+                assert!(
+                    matches!(
+                        host.add_approval(&mut **tx, &bad),
+                        Err(GroupError::Corrupt(_))
+                    ),
+                    "{bad:?}"
+                );
+            }
+            let keys = host.with_fresh(|fresh| Ok((fresh(), fresh()))).unwrap();
+            assert_eq!(keys.0.len(), 64);
+            assert_ne!(keys.0, keys.1, "fresh each time");
+            assert_eq!(host.seam.get(), None, "no seam reached");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        super::group_error(crate::inbound::Failure {
+            kind: crate::inbound::Kind::Transient,
+            group_id: None,
+            reason: "busy".into(),
+        }),
+        GroupError::Failed("busy".into())
+    );
     w.node.stop().await;
 }
