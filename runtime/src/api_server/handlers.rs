@@ -97,7 +97,7 @@ route_groups! {
 
     invites,
 
-    // knocks
+    knocks,
 
     // listings
 

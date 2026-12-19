@@ -192,14 +192,21 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     );
     let human_only = routes::table()
         .iter()
-        .find(|e| e.human && !e.path.contains('{') && not_ported().contains(&e.handler.as_str()))
+        .find(|e| e.human && not_ported().contains(&e.handler.as_str()))
         .unwrap();
+    // Its path, each parameter given a value.
+    let target: String = human_only
+        .path
+        .split('/')
+        .map(|part| if part.starts_with('{') { "x" } else { part })
+        .collect::<Vec<_>>()
+        .join("/");
     let agent = format!("Authorization: bEaReR {}\r\n", tokens.agent);
     assert_eq!(
         refused(router.route(
             &head(&format!(
-                "{} {} HTTP/1.1\r\n{agent}\r\n",
-                human_only.method, human_only.path
+                "{} {target} HTTP/1.1\r\n{agent}\r\n",
+                human_only.method
             )),
             &MAIN
         )),
@@ -209,8 +216,8 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     let routed = router
         .route(
             &head(&format!(
-                "{} {} HTTP/1.1\r\n{human}\r\n",
-                human_only.method, human_only.path
+                "{} {target} HTTP/1.1\r\n{human}\r\n",
+                human_only.method
             )),
             &MAIN,
         )
