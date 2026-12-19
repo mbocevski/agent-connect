@@ -947,8 +947,6 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
 
     // Nothing pending in the journal: the replay has nothing to finish.
     node.replay_journal().await.unwrap();
-    // Paths not ported yet fail closed: nothing is written.
-    let not_ported = |r: Result<(), Failure>| matches!(r, Err(f) if f.kind == Kind::NotServed);
     // An envelope that isn't one is dropped as malformed; with no msg_id,
     // there is nothing to ack.
     node.handle_env(&json!({})).await.unwrap();
