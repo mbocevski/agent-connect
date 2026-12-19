@@ -1719,7 +1719,8 @@ mod tests {
 
     /// The door owner's knock service starts once only; and a knock host
     /// whose node is gone answers that it stopped, never a decision: no
-    /// retention, no rule's connection ended, nothing lapsed.
+    /// retention, no rule's connection ended, nothing lapsed, no group made
+    /// or refreshed and no rule's approval recorded.
     #[tokio::test]
     async fn a_knock_host_over_a_gone_node_answers_stopped() {
         let (_dir, node, _group) = node();
@@ -1747,6 +1748,30 @@ mod tests {
         assert_eq!(KnockOwnerHost::audit_retention_days(&host), None);
         assert!(KnockOwnerHost::lapse_sent(&host).is_err());
         assert!(KnockOwnerHost::end_due(&host).is_err());
+        assert!(KnockOwnerHost::create_group(&host, "alice", "").is_err());
+        let stopped = |answer: Result<(), StorageError>| {
+            assert!(
+                matches!(answer, Err(StorageError::Backend(ref why)) if why == "stopped"),
+                "{answer:?}"
+            );
+        };
+        // A transaction of a live node's store: this one's stopped with it.
+        let (_dir3, live, _) = self::node();
+        let store = live.databases().unwrap();
+        stopped(
+            store
+                .store()
+                .transaction(|tx| Ok(KnockOwnerHost::refresh(&host, tx, "g")))
+                .unwrap(),
+        );
+        stopped(
+            store
+                .store()
+                .transaction(|tx| {
+                    Ok(KnockOwnerHost::rule_approved(&host, tx, "g", "kn-1").map(drop))
+                })
+                .unwrap(),
+        );
     }
 
     /// A rule's live connection counts toward the owner domains whose files

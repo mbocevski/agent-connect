@@ -738,8 +738,8 @@ mod tests {
     }
 
     /// The knocker host over a node that is gone answers that it stopped,
-    /// never a knock: none is made or forgotten, nothing is consumed, acked
-    /// or woken. A stopped node starts no knocker.
+    /// never a knock: none is made or forgotten, no group refreshed, nothing
+    /// is consumed, acked or woken. A stopped node starts no knocker.
     #[tokio::test]
     async fn the_knocker_host_over_a_gone_node_answers_stopped() {
         let (_dir, node, _group, cfg, _both) = node();
@@ -767,6 +767,15 @@ mod tests {
         );
         assert!(host.forget_knock(&knock).is_err());
         assert!(host.journal_pending_knocks().is_err());
+        // A transaction of a live node's store: this one's stopped with it.
+        let (_dir2, live, _, _, _) = self::node();
+        let refreshed = live
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| Ok(host.refresh(tx, "g")))
+            .unwrap();
+        assert!(matches!(refreshed, Err(StorageError::Backend(ref why)) if why == "stopped"));
         host.journal_consume("no/such-entry");
         host.ack("m-1");
         host.wake();
