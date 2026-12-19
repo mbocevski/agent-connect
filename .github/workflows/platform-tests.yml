@@ -147,4 +147,4 @@ jobs:
           # The keyring's password is made here and lives in this step only.
           KEYRING_PW="$(openssl rand -hex 16)"
           export KEYRING_PW
-          dbus-run-session -- sh -c 'printf %s "$KEYRING_PW" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && AC_KEYRING_TEST=1 cargo nextest run -p agentconnect-runtime --locked -E "test(the_os_keyring_shares_entries_with_the_python_runtime)"'
+          dbus-run-session -- scripts/keyring-roundtrip.sh
