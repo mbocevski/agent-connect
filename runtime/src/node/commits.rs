@@ -738,6 +738,48 @@ mod tests {
         assert_eq!(epoch(&node, &group), before + 1);
     }
 
+    /// A commit the relay refuses for good, end to end through the commit
+    /// host: the row fails, the pending commit is discarded, and the
+    /// group's refusal follows: `unknown_group` leaves the group out of
+    /// sync, `not_member` reports the relay once, any other code leaves the
+    /// group as it is.
+    #[tokio::test]
+    async fn a_commit_refused_for_good_goes_through_the_groups_refusal() {
+        for (code, reason) in [
+            ("unknown_group", Some("unknown_group")),
+            ("forbidden", None),
+            ("not_member", None),
+        ] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let before = epoch(&node, &group);
+            let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused(code)).await;
+            assert_eq!(sent.len(), 1, "{code}");
+            assert_eq!(ran, Ok(Ran::Failed(code.into())), "{code}");
+            assert_eq!(epoch(&node, &group), before, "{code}");
+            assert_eq!(
+                Committer::new(&node).has_pending_commit(&group),
+                Ok(false),
+                "{code}"
+            );
+            assert_eq!(
+                query(&node, "SELECT out_of_sync_reason FROM groups"),
+                [vec![
+                    reason.map_or(SqlValue::Null, |r| SqlValue::Text(r.into()))
+                ]],
+                "{code}"
+            );
+            assert_eq!(
+                query(
+                    &node,
+                    "SELECT COUNT(*) FROM events WHERE type = 'relay_misbehaviour'"
+                ),
+                [vec![SqlValue::Integer(i64::from(code == "not_member"))]],
+                "{code}"
+            );
+        }
+    }
+
     /// The relay's "not now" keeps the same commit, resent under the same
     /// id; the row's eighth such answer (`MAX_COMMIT_ATTEMPTS`) ends it as
     /// the Python's does: the pending commit discarded and the row failed,
