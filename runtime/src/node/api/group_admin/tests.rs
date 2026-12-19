@@ -407,20 +407,20 @@ fn outbox_kinds(node: &crate::node::test_support::Native) -> Vec<String> {
         .collect()
 }
 
-/// A sole member's leave deletes the group, which drops its held messages
-/// first: that port isn't on the node yet, so the leave answers
-/// `not_ported` and changes nothing.
+/// A sole member's leave ends the group on the node, its held messages
+/// dropped with it, and queues the relay's `group.delete` (SPEC §8.3).
 #[tokio::test]
-async fn a_sole_members_leave_rolls_back_at_a_seam() {
+async fn a_sole_members_leave_ends_the_group() {
     let (_dir, node, group) = node();
     let proof = HumanDigest::for_tests(TOKEN);
     let human = Caller::Human(proof.admit(TOKEN).unwrap());
-    let before = outbox_kinds(&node);
-    let refused = node.leave(&human, &group).unwrap_err();
-    assert_eq!((refused.status, refused.code.as_str()), (501, "not_ported"));
+    let mut before = outbox_kinds(&node);
+    let left = node.leave(&human, &group).unwrap();
+    assert_eq!(Value::from(&left), json!({"status": "left"}));
     let status = query(&node, "SELECT status FROM groups");
-    assert_eq!(status, [[SqlValue::Text("active".into())]]);
-    assert_eq!(outbox_kinds(&node), before, "nothing queued");
+    assert_eq!(status, [[SqlValue::Text("left".into())]]);
+    before.push("frame".into());
+    assert_eq!(outbox_kinds(&node), before, "group.delete queued");
 }
 
 /// While the owner's close waits for the human, the agent may not leave

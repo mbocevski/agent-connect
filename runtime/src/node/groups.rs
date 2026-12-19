@@ -35,8 +35,6 @@ use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
 use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
 
-/// The held messages of a group that is gone (`_drop_group_holds`).
-const HOLDS: &str = "holds";
 /// A succession after a commit (`Succession.after_commit`).
 const SUCCESSION: &str = "succession";
 /// What a core error that would repeat on every try reads as: the message
@@ -242,7 +240,7 @@ fn fork_error(e: forkwatch::Error) -> GroupError {
     }
 }
 
-/// A freshness hook's failure as the groups take it, its kind kept: one
+/// A freshness or held-queue hook's failure as the groups take it, its kind kept: one
 /// that fails alone (a stored state this runtime wouldn't write, a lock
 /// order broken) fails the message alone, anything else is retried.
 fn fresh_error(f: Failure) -> GroupError {
@@ -568,8 +566,16 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
             .map_err(sas_failure)
     }
 
-    fn drop_group_holds<'r>(&'r self, _: &'r str) -> Followup<'r> {
-        ready(Err(self.hit(HOLDS)))
+    /// The group's held items dropped in the message's transaction
+    /// ([`crate::held::drop_group_holds`]): their rows, events and audit go
+    /// with it, and the held-items timer wakes once it commits.
+    fn drop_group_holds<'r>(&'r self, group_id: &'r str) -> Followup<'r> {
+        let host = super::holds::NodeHolds::new(self.t);
+        ready(
+            crate::held::drop_group_holds(&host, group_id)
+                .map(drop)
+                .map_err(fresh_error),
+        )
     }
 
     fn delete_group_data(&self, group_id: &str) -> Result<(), GroupError> {
@@ -940,11 +946,10 @@ mod tests {
             check(SUCCESSION, &|h| {
                 run(h.succession_after_commit(&group, &Json::Null))
             });
-            check(HOLDS, &|h| run(h.drop_group_holds(&group)));
             // The first seam hit is the one named.
             let h = GroupsHost::new(t);
             let _ = h.hit_for_tests();
-            let _ = crate::node::apply::run_to_end(h.drop_group_holds(&group));
+            let _ = crate::node::apply::run_to_end(h.succession_after_commit(&group, &Json::Null));
             assert_eq!(h.seam(), Some("tests"));
             // An empty notice is nothing to tell.
             let h = GroupsHost::new(t);
@@ -1036,6 +1041,22 @@ mod tests {
                 .map_err(storage)?;
             let h = GroupsHost::new(t);
             let e = h.sas_on_epoch_changed(&group, "ac:v0:peer").unwrap_err();
+            assert_eq!(h.seam(), None);
+            assert_eq!(h.failure(&group, e).kind, Kind::Transient);
+            Err::<(), _>(not_ported("test roll back"))
+        })
+        .unwrap_err();
+    }
+
+    /// The store failing while a group that is gone drops its held items
+    /// fails the message for another try, never alone and never as a seam.
+    #[tokio::test]
+    async fn a_store_failure_dropping_the_held_items_is_tried_again() {
+        let (_dir, node, group) = node();
+        node.transact(None, |t| {
+            t.lend().execute("DROP TABLE held", &[]).map_err(storage)?;
+            let h = GroupsHost::new(t);
+            let e = run_to_end(h.drop_group_holds(&group)).unwrap().unwrap_err();
             assert_eq!(h.seam(), None);
             assert_eq!(h.failure(&group, e).kind, Kind::Transient);
             Err::<(), _>(not_ported("test roll back"))

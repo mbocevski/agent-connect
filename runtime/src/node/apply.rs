@@ -1184,13 +1184,12 @@ mod tests {
         })
     }
 
-    /// What the groups do with a commit, a removal or a leave proposal, on
-    /// the node's transaction: the follow-up rolls back whole at the first
-    /// service another port owns, and the message waits for that port.
-    /// A commit passes the rule connections (`instances_gone`) and waits
-    /// at the succession.
+    /// What the groups do with a commit, on the node's transaction: the
+    /// follow-up rolls back whole at the first service another port owns,
+    /// and the message waits for that port. A commit passes the rule
+    /// connections (`instances_gone`) and waits at the succession.
     #[tokio::test]
-    async fn a_commit_and_a_removal_wait_for_the_first_port_they_reach() {
+    async fn a_commit_waits_for_the_first_port_it_reaches() {
         let (_dir, node, group) = node();
         let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
         let before = inbox(&node);
@@ -1198,20 +1197,14 @@ mod tests {
             "type": "commit", "epoch": 1, "committer": peer(), "added": [], "removed": [],
             "left": [], "routing": {"add": [], "remove": []}, "policy_changed": false,
         });
-        let removal = json!({"type": "removed", "committer": peer(), "left": []});
         for (name, from_relay, port) in [
             ("commit", false, "succession"),
             ("relayed", true, "succession"),
-            ("removed", false, "holds"),
         ] {
             let failed = node
                 .apply("receive", &env(&group, name), from_relay, |a| {
                     a.record("done", None, None).unwrap();
-                    let applied = if name == "removed" {
-                        run_to_end(a.removed(&removal))
-                    } else {
-                        run_to_end(a.after_commit(&commit, false))
-                    };
+                    let applied = run_to_end(a.after_commit(&commit, false));
                     Some(applied.unwrap().map(|()| "done".to_owned()))
                 })
                 .unwrap_err();
@@ -1248,6 +1241,97 @@ mod tests {
             );
             assert_eq!(inbox(&node), before, "{name}");
         }
+    }
+
+    /// A removal ends the group on the node (`gone`), and its held items
+    /// go in the removal's transaction (`_drop_group_holds`): each is
+    /// audited `dropped`, and the agent's own held send fails with
+    /// `group_gone`. Another group's held items stay held. A removal that
+    /// rolls back drops none of them.
+    #[tokio::test]
+    async fn a_removal_drops_the_groups_held_items_in_its_transaction() {
+        const OTHER: &str = "b3RoZXIgZ3JvdXAgaWQ";
+        let (_dir, node, group) = node();
+        let delivery = Json::from(&json!({
+            "msg_id": "m-in",
+            "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000aa"},
+            "inner": {"kind": "a2a.message", "body": {"parts": [{"text": "hi"}]}},
+        }));
+        node.transact(None, |t| {
+            let now = t.now_secs();
+            t.stored(|tx| {
+                crate::store::inbox::record(
+                    tx,
+                    "mb-peer",
+                    "m-in",
+                    Some(&group),
+                    "held",
+                    now,
+                    Some(&delivery),
+                    None,
+                )
+            })?;
+            crate::node::holds::hold_inbound(t, &group, ("mb-peer", "m-in"), &delivery, 10)?;
+            let inner = Json::from(&json!({"kind": "a2a.message", "body": {}}));
+            let payload = Json::from(&json!({}));
+            for (group_id, msg_id) in [(group.as_str(), "m-out"), (OTHER, "m-elsewhere")] {
+                let out = crate::held::ToHold {
+                    group_id,
+                    direction: "out",
+                    inner: &inner,
+                    sender: "ac:v0:me",
+                    instance: "",
+                    msg_id,
+                    size: 10,
+                    inbox_seq: None,
+                    payload: Some(&payload),
+                };
+                crate::held::hold(&crate::node::holds::NodeHolds::new(t), &out)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let text = |s: &str| SqlValue::Text(s.into());
+        let dropped = |node: &Native| {
+            query(
+                node,
+                "SELECT msg_id FROM audit WHERE decision = 'dropped' ORDER BY msg_id",
+            )
+        };
+        let gone = |node: &Native| {
+            query(
+                node,
+                "SELECT json_extract(data, '$.msg_id'), json_extract(data, '$.code') \
+                 FROM events WHERE type = 'send_failed'",
+            )
+        };
+        let removal = json!({"type": "removed", "committer": peer(), "left": []});
+        let remove = |msg_id: &str, roll_back: bool| {
+            node.apply("receive", &env(&group, msg_id), false, |a| {
+                a.record("done", None, None).unwrap();
+                let removed = run_to_end(a.removed(&removal)).unwrap();
+                Some(if roll_back {
+                    Err(crate::node::inbound::not_ported("test roll back"))
+                } else {
+                    removed.map(|()| "done".to_owned())
+                })
+            })
+        };
+        remove("m-1", true).unwrap_err();
+        assert_eq!(dropped(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
+        assert_eq!(gone(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
+        remove("m-2", false).unwrap();
+        assert_eq!(dropped(&node), [[text("m-in")], [text("m-out")]]);
+        assert_eq!(gone(&node), [[text("m-out"), text("group_gone")]]);
+        assert_eq!(
+            query(&node, "SELECT status FROM groups"),
+            [[text("removed")]]
+        );
+        assert_eq!(
+            query(&node, "SELECT group_id, msg_id, status FROM held"),
+            [[text(OTHER), text("m-elsewhere"), text("pending")]],
+            "another group's hold stays held"
+        );
     }
 
     /// A follow-up that answers as if it went through after a service it
