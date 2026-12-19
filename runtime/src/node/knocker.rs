@@ -713,7 +713,7 @@ mod tests {
     }
 
     /// The knocker host's join hooks over the node: the group's refresh
-    /// waits for the groups port, the capabilities and the card are left for
+    /// reads the core, the capabilities and the card are left for
     /// their ports with the join holding, an acked Welcome is acked once,
     /// and consuming a journal entry the core doesn't hold is suppressed.
     #[tokio::test]
@@ -725,7 +725,7 @@ mod tests {
             .store()
             .transaction(|tx| Ok(host.refresh(tx, &group)))
             .unwrap();
-        assert_eq!(refreshed, Err(StorageError::NotPorted("groups")));
+        assert_eq!(refreshed, Ok(()));
         host.send_capabilities(&group);
         host.send_card(&group, &["ac:v0:owner"]);
         host.journal_consume("no/such-entry");

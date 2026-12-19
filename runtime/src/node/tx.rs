@@ -507,10 +507,10 @@ mod tests {
 
     /// A knock's refresh in a transaction it was lent: the group's members
     /// read from the core into the store; a group the core doesn't hold is
-    /// a refusal, which fails alone and is never retried; an epoch the store saw differently from the
-    /// core's reaches the freshness port, a seam's wait; a store failure on
-    /// the way may pass, and is retried; a node that stopped answers for
-    /// another try.
+    /// a refusal, which fails alone and is never retried; an epoch the store
+    /// saw differently from the core's is read from the core again; a store
+    /// failure on the way may pass, and is retried; a node that stopped
+    /// answers for another try.
     #[tokio::test]
     async fn a_lent_refresh_reads_the_core_or_waits_for_its_port() {
         let (_dir, node, group) = node();
@@ -538,10 +538,18 @@ mod tests {
                 .map(drop)
             })
             .unwrap();
-        let seam = store
+        let reread = store
             .store()
             .transaction(|tx| refresh_in(&node, tx, &group));
-        assert_eq!(seam, Err(StorageError::NotPorted("freshness")));
+        assert_eq!(reread, Ok(()));
+        assert_ne!(
+            crate::node::test_support::query(
+                &node,
+                &format!("SELECT epoch FROM groups WHERE group_id = '{group}'")
+            ),
+            [[SqlValue::Integer(5)]],
+            "the core's epoch, read again"
+        );
         // A store failure may pass: retried, never failed alone.
         let failing = store.store().transaction(|tx| {
             tx.execute(
