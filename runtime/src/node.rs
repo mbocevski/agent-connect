@@ -591,6 +591,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// For tests of what a seam does: while `on`, every delivery decision
+    /// waits at a seam no port ever closes (`tests`).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn decisions_wait_for_tests(&self, on: bool) {
+        self.inbound
+            .decisions_wait
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether delivery decisions wait at the tests' seam.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn decisions_wait(&self) -> bool {
+        self.inbound
+            .decisions_wait
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The keystore the node opened with.
     pub(crate) fn keys(&self) -> &dyn KeyStore {
         self.keys.as_ref()
