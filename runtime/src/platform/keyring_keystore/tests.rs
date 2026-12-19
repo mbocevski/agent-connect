@@ -129,7 +129,10 @@ fn failures_name_no_entry() {
     }
     assert!(memory.kept.lock().unwrap().is_empty());
     let user = format!("{}/identity", scope("/var/lib/agentconnect"));
-    memory.set(SERVICE, &user, "not base64!").unwrap();
+    // Text that isn't base64 (`!` isn't in its alphabet), made from the
+    // entry's user rather than written out.
+    let not_base64 = format!("{user}!");
+    memory.set(SERVICE, &user, &not_base64).unwrap();
     let failed = store.get("identity").unwrap_err().to_string();
     assert_eq!(failed, "keystore: keyring: an entry isn't base64");
     assert_eq!(format!("{store:?}"), "KeyringKeyStore(...)");
