@@ -27,11 +27,16 @@ use agentconnect_runtime::api_server::routes::{self, Found};
 use agentconnect_runtime::api_server::{Answer, Conn, Routes};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use agentconnect_runtime::delivery::{
+    Adapter, BoxFuture, Handover, Outcome, Settings, View, WithdrawRefused, Withdrawal,
+};
+use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::Seeded;
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
-    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, Storage, TokioTimer,
+    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, Spawn, SqlValue, Storage,
+    TokioSpawn, TokioTimer,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE};
@@ -41,7 +46,10 @@ use sha2::{Digest, Sha256};
 type Native = Node<NativeTransport, TokioTimer>;
 
 /// The route groups' files.
-const FILES: &[&str] = &["runtime-api-routes-reads.json"];
+const FILES: &[&str] = &[
+    "runtime-api-routes-reads.json",
+    "runtime-api-routes-safety.json",
+];
 
 fn testdata(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -68,9 +76,48 @@ fn sql_value(v: &Value) -> SqlValue {
     }
 }
 
+/// An adapter of the node's, by its name only: it takes what it is handed
+/// and keeps nothing.
+struct Named {
+    name: String,
+    restricted: bool,
+}
+
+impl Adapter for Named {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn restricted(&self) -> bool {
+        self.restricted
+    }
+    fn deliver(&self, _: &View, _: &Json) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Ack }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Ack }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn idle(&self) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        Ok(Withdrawal::none())
+    }
+}
+
 /// A node over a copy of the data-directory fixture, as the file's
-/// Python runtime was opened, its setup rows written; and its tokens by
-/// kind, drawn here.
+/// Python runtime was opened, with its adapters, its setup rows written;
+/// and its tokens by kind, drawn here.
 fn node(
     file: &Value,
 ) -> (
@@ -148,7 +195,36 @@ fn node(
             Ok(())
         })
         .unwrap();
-    (dir, Arc::new(node), tokens)
+    let node = Arc::new(node);
+    let adapters: Vec<Arc<dyn Adapter>> = file["adapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            Arc::new(Named {
+                name: a["name"].as_str().unwrap().to_owned(),
+                restricted: a["restricted"].as_bool().unwrap(),
+            }) as Arc<dyn Adapter>
+        })
+        .collect();
+    if !adapters.is_empty() {
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let settings = Settings {
+            timeout: Duration::from_secs(10),
+            retry_base: Duration::from_secs(1),
+            retry_cap: Duration::from_secs(4),
+            cancel_grace: Duration::from_secs(5),
+        };
+        let config: Vec<String> = file["config_adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .collect();
+        node.start_adapters(adapters, settings, config, &spawn)
+            .unwrap();
+    }
+    (dir, node, tokens)
 }
 
 /// The request's head, as a client sends it.

@@ -9,6 +9,7 @@
 //! `501 not_ported`.
 
 mod reads;
+mod safety;
 
 use crate::errors::ApiError;
 use crate::node::Node;
@@ -26,7 +27,6 @@ pub(super) struct Request<'r> {
     /// Its path's and query's parameters.
     pub params: Params<'r>,
     /// Its body, a JSON object.
-    #[expect(dead_code, reason = "no bound route takes a body yet")]
     pub body: Json,
     /// Its `Accept` header.
     pub accept: &'r str,
@@ -48,6 +48,9 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_audit" => reads::audit(node, req),
         "_transcript" => reads::transcript(node, req),
         "_events" => reads::events(node, req),
+        "_safety" => safety::safety(node, req),
+        "_set_safety" => safety::set_safety(node, req),
+        "_set_adapters" => safety::set_adapters(node, req),
         _ => return None,
     })
 }
@@ -60,11 +63,20 @@ pub(super) const SERVED: &[&str] = &[
     "_audit",
     "_transcript",
     "_events",
+    "_safety",
+    "_set_safety",
+    "_set_adapters",
 ];
 
 /// A refusal of `status`, `code` and `message`.
 fn refuse(status: u16, code: &str, message: &str) -> ApiError {
     ApiError::new(status, code, message)
+}
+
+/// A human-only route reached without the human's proof: the router's
+/// admission refuses that first, so this answers as it would.
+fn human_only() -> ApiError {
+    refuse(403, "human_only", "this operation needs the human token")
 }
 
 /// An answer that is ready.

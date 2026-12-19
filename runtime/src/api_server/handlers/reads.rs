@@ -5,7 +5,7 @@
 //! The event stream (`Accept: text/event-stream`) isn't served by the node
 //! yet: such a request answers `501 not_ported`.
 
-use super::{Request, Served, ready, refuse};
+use super::{Request, Served, human_only, ready, refuse};
 use crate::api_server::params::query_int;
 use crate::node::Node;
 use crate::node::api::Caller;
@@ -72,10 +72,4 @@ pub(super) fn events<'a, T: Transport + 'static, M: Timer + 'static>(
         req.params.get("after"),
         req.params.non_empty("group"),
     ))
-}
-
-/// A human-only route reached without the human's proof: the router's
-/// admission refuses that first, so this answers as it would.
-fn human_only() -> crate::errors::ApiError {
-    refuse(403, "human_only", "this operation needs the human token")
 }
