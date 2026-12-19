@@ -99,7 +99,7 @@ route_groups! {
 
     // knocks
 
-    // listings
+    listings,
 
     // messages
 
