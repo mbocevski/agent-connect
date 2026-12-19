@@ -174,18 +174,20 @@ async fn a_valid_request_waits_for_the_human() {
 }
 
 /// With `auto_approve`, the request is approved in its transaction: its
-/// Add is queued.
+/// Add is queued, and the outbox woken once it commits.
 #[tokio::test(flavor = "current_thread")]
 async fn auto_approve_queues_the_add() {
     let w = world("auto", |c| c.auto_approve = true);
     let secret = invite(&w, 1);
     let (raw, mailbox) = request(&w.joiner, &secret);
     let env = envelope(&w, &mailbox, &raw);
+    let wakes = w.node.outbox_wakes();
     w.node.route_env(&env).await.unwrap();
     assert_eq!(
         query(&w.node, "SELECT status FROM approvals"),
         [[text("approving")]]
     );
+    assert_eq!(w.node.outbox_wakes(), wakes + 1, "the outbox builds it");
     assert_eq!(
         count(&w, "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'"),
         1

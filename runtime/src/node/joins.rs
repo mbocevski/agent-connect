@@ -250,8 +250,10 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_,
         Err(StorageError::Backend(self.hit(CONNECTIONS)))
     }
 
+    /// An approval queued its Add as a commit row: the outbox builds it
+    /// once the transaction commits.
     fn wake_outbox(&self) {
-        self.t.wake_delivery();
+        self.t.wake_outbox();
     }
 }
 
@@ -733,25 +735,31 @@ mod tests {
         w.node.stop().await;
     }
 
-    /// A row the approvals queued wakes the delivery workers once the
-    /// transaction commits (`_outbox_wake`), never on a rollback.
+    /// A row the approvals queued wakes the outbox, which builds it, once
+    /// the transaction commits (`_enqueue`'s `_outbox_wake`), never on a
+    /// rollback; the delivery workers have nothing to do with it.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_queued_row_wakes_delivery_once_it_commits() {
+    async fn a_queued_row_wakes_the_outbox_once_it_commits() {
         let w = world("wake");
-        let before = w.node.delivery_wakes();
+        let (outbox, delivery) = (w.node.outbox_wakes(), w.node.delivery_wakes());
         let rolled = w.node.transact(None, |t| {
             JoinAddHost::new(t).wake_outbox();
             Err::<(), _>(storage("rolled back"))
         });
         assert!(rolled.is_err());
-        assert_eq!(w.node.delivery_wakes(), before, "rolled back: none");
+        assert_eq!(w.node.outbox_wakes(), outbox, "rolled back: none");
         w.node
             .transact(None, |t| {
                 JoinAddHost::new(t).wake_outbox();
                 Ok(())
             })
             .unwrap();
-        assert_eq!(w.node.delivery_wakes(), before + 1, "committed");
+        assert_eq!(w.node.outbox_wakes(), outbox + 1, "committed");
+        assert_eq!(
+            w.node.delivery_wakes(),
+            delivery,
+            "not the delivery workers"
+        );
         w.node.stop().await;
     }
 
