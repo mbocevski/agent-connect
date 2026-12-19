@@ -90,10 +90,11 @@ fn identities<H: PolicyHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<St
 /// core next, in the caller's refresh), and so do cards, rule connections,
 /// the floor, tasks, SAS state, safety overrides and holds, a leave under
 /// way, open invites (closed), and anything queued to send to the old
-/// membership, which fails with code `rejoined`. The group's adapters, a
-/// loop-guard pause and the inbox stay: the first two are the human's, and
-/// what arrived while it was a member was its own. What the group was
-/// before, for [`tell_rejoined`].
+/// membership, which fails with code `rejoined`; a loop-guard pause goes
+/// with the group's keys too. The group's adapters and the inbox stay: the
+/// first is the human's, and what arrived while it was a member was its
+/// own. The group's creator is kept: it is what a later rejoin is checked
+/// against. What the group was before, for [`tell_rejoined`].
 ///
 /// # Errors
 ///
