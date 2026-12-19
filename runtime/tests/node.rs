@@ -834,14 +834,12 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     );
     let not_held = agentconnect_core::encoding::b64(b"a group not held");
     // Well formed: a knock while the knock service hasn't started (this
-    // node isn't running), a join request and a Welcome, kinds the node
-    // can't handle yet; and a message for a group this node doesn't hold,
-    // parked (left unacked, nothing kept) while a Welcome may still come.
+    // node isn't running) and a Welcome, which the node can't handle yet;
+    // and a message for a group this node doesn't hold, parked (left
+    // unacked, nothing kept) while a Welcome may still come.
     let envs = [
         json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "PeerMailbox-0000000000",
             "door_id": door, "ct": "Y3Q"}),
-        json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": "PeerMailbox-0000000000",
-            "ct": "Y3Q"}),
         json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
             "sender": "PeerMailbox-0000000000", "group_id": group, "ct": "Y3Q"}),
         json!({"v": 0, "kind": "application", "msg_id": "m-parked", "sender": "PeerMailbox-0000000000",
@@ -870,6 +868,24 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
         rows[0][0],
         agentconnect_runtime::platform::SqlValue::Integer(0),
         "nothing recorded"
+    );
+    // A join request is the node's now: one that names no invite of its is
+    // marked handled and acked, once.
+    let join = json!({"t": "deliver", "env": {"v": 0, "kind": "join_request",
+        "msg_id": "m-join", "sender": "PeerMailbox-0000000000", "ct": "Y3Q"}});
+    worker.process(&join).await;
+    assert_eq!(node.acks_sent(), 1, "the join request acked");
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT state FROM inbox WHERE msg_id = 'm-join'", &[]))
+        .unwrap();
+    assert_eq!(
+        rows,
+        [[agentconnect_runtime::platform::SqlValue::Text(
+            "done".into()
+        )]]
     );
     node.stop().await;
 }
@@ -1978,32 +1994,19 @@ async fn a_corrupt_row_fails_its_message_alone() {
     node.stop().await;
 }
 
-/// Every path the node doesn't run yet fails closed: the message waits,
-/// unacked, retried without being counted, and the log names the port that
-/// fills it: a malformed join request waits for the joins' port.
+/// A malformed join request is the node's: told to the human with no
+/// group and acked, never left to wait for a port (`_malformed_join`).
 #[tokio::test]
-async fn each_unported_path_waits_unacked_and_names_its_port() {
-    use agentconnect_runtime::inbound::{Failure, Kind};
+async fn a_malformed_join_request_is_told_and_acked() {
     use agentconnect_runtime::receive::Dispatching;
 
-    let _ = records();
     let (dir, keys) = fixture();
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
-    let waits = |result: Result<(), Failure>, owner: &str| {
-        let failure = result.unwrap_err();
-        assert_eq!(failure.kind, Kind::NotServed, "{owner}");
-        assert_eq!(failure.reason, format!("not_ported:{owner}"));
-        let named = records().lock().unwrap().iter().any(|r| {
-            r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == owner)
-        });
-        assert!(named, "the log names {owner}");
-    };
-
     let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "PeerMailbox-0000000000",
         "ct": "Y3Q", "to": "not a list"});
-    waits(node.handle_env(&join).await, "2c joins");
-    assert_eq!(node.acks_sent(), 0, "none acked");
+    node.handle_env(&join).await.unwrap();
+    assert_eq!(node.acks_sent(), 1, "the malformed join request acked");
     node.stop().await;
 }
 

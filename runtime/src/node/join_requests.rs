@@ -199,6 +199,10 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeJoins<'n, T, M> {
     /// Python's `_apply` says so too): every host call answers at once, and
     /// a body that would wait rolls back.
     fn record(&self, r: &Req<'_, VerifiedJoinRequest>) -> Result<(), GroupError> {
+        let mut ledger = ReloadUnlessKept {
+            joins: &self.node.joins,
+            kept: false,
+        };
         let failed = RefCell::new(None);
         let after = RefCell::new(After::default());
         let done = self.node.transact(None, |t| {
@@ -220,17 +224,14 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeJoins<'n, T, M> {
         });
         if let Err(f) = done {
             // Rolled back, the COMMIT included: the ledger rows it wrote are
-            // gone, and so must the ledger's entries be.
-            self.node.joins.reload();
+            // gone, and so must the ledger's entries be (the guard).
             return Err(failed.take().unwrap_or_else(|| group_error(f)));
         }
         // Committed: the human hears of rules at a cap, and the timer that
         // ends a rule's connections looks again if one approved it.
         let after = after.take();
-        if let Err(e) = self.tell_capped(&after.capped) {
-            self.node.joins.reload();
-            return Err(e);
-        }
+        self.tell_capped(&after.capped)?;
+        ledger.kept = true;
         if after.wake_knocks
             && let Some(knocks) = self.node.owner_knocks()
         {
@@ -419,6 +420,24 @@ fn dropped<'a>(
     }
 }
 
+/// Reads the join ledger again from the store when dropped, unless the
+/// request ended well: a transaction that failed, a COMMIT that failed, a
+/// failure after it (as `recorded` does), and a panic that unwinds through
+/// it (the inbound worker outlives one) leave no entry in memory that the
+/// store doesn't hold, so the joiner's retry isn't dropped as a replay.
+struct ReloadUnlessKept<'s> {
+    joins: &'s JoinState,
+    kept: bool,
+}
+
+impl Drop for ReloadUnlessKept<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.joins.reload();
+        }
+    }
+}
+
 /// What follows the request's commit, noted in its transaction.
 #[derive(Default)]
 struct After {
@@ -546,7 +565,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RecordHost for TxJoins<'_, '_, 
     }
 
     /// Read from the ledger the transaction loaded as it began
-    /// ([`RecordHost::transact`]).
+    /// ([`RecordHost::transact`]). If it was let go since (an invite's
+    /// requests forgotten meanwhile), the request fails as one that may
+    /// pass: it rolls back, and its retry reads the ledger again.
     fn ledger_seen(&self, key: &[u8], kp_ref: &[u8]) -> Result<bool, GroupError> {
         let held = self
             .t

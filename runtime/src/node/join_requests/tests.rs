@@ -436,3 +436,63 @@ async fn a_malformed_welcome_names_the_pending_join_it_opens() {
     );
     w.node.stop().await;
 }
+
+/// A request's transaction that a panic unwinds through reads the ledger
+/// again, as one that failed does: the inbound worker outlives the panic,
+/// and the joiner's retry must not meet an entry the store never kept. A
+/// request that ended well keeps the ledger.
+#[test]
+fn a_panic_through_a_request_reads_the_ledger_again() {
+    let state = super::JoinState {
+        ledger: std::sync::Mutex::new(Some(agentconnect_core::ledger::MemoryLedger::default())),
+        failures: std::sync::Mutex::default(),
+        max_failed: 1,
+        max_pending: 1,
+        per_invite: 1,
+        auto_approve: false,
+    };
+    let held = || state.ledger.lock().unwrap().is_some();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = super::ReloadUnlessKept {
+            joins: &state,
+            kept: false,
+        };
+        panic!("in the request's transaction");
+    }));
+    assert!(unwound.is_err());
+    assert!(!held(), "read again");
+    *state.ledger.lock().unwrap() = Some(agentconnect_core::ledger::MemoryLedger::default());
+    drop(super::ReloadUnlessKept {
+        joins: &state,
+        kept: true,
+    });
+    assert!(held(), "kept");
+}
+
+/// A ledger let go while a request's transaction runs (an invite's
+/// requests forgotten meanwhile) fails the request as one that may pass:
+/// it rolls back and waits unacked, and its retry reads the ledger again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_ledger_let_go_mid_request_fails_it_as_one_that_may_pass() {
+    use crate::joins::record::RecordHost as _;
+
+    let w = world("let-go", |_| {});
+    w.node.joins.reload();
+    let seen = w
+        .node
+        .transact(None, |t| {
+            Ok(super::TxJoins::new(t).ledger_seen(b"id", b"kp"))
+        })
+        .unwrap();
+    let failure = super::join_failure(seen.unwrap_err());
+    assert_eq!(failure.kind, crate::inbound::Kind::Transient, "{failure:?}");
+    // The next request reads it again and passes.
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+    w.node.stop().await;
+}
