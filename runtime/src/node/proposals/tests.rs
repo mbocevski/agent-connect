@@ -141,3 +141,23 @@ async fn a_stale_proposal_is_built_again_only_while_the_leave_may_go_on() {
         assert_eq!(blocked(), [vec![SqlValue::Integer(1)]], "told once");
     }
 }
+
+/// A core call that panics fails the proposal's row for good (`core_panic`,
+/// which the outbox worker records as `failed`, never tried again): a
+/// panic would repeat on every try. A failure of the core that may pass
+/// still postpones it.
+#[tokio::test]
+async fn a_core_panic_fails_the_row_rather_than_wait_for_ever() {
+    let (_dir, node, group, _peer) = connected().await;
+    let host = Proposer::new(&node);
+    let panicked = host.core(&group, |_, _| -> agentconnect_core::Result<()> {
+        panic!("in the core")
+    });
+    assert_eq!(panicked, Err(Stop::Error("core_panic".into())));
+    let transient = host.core(&group, |_, _| -> agentconnect_core::Result<()> {
+        Err(agentconnect_core::Error::Rng)
+    });
+    assert_eq!(transient, Err(Stop::Transient));
+    // The core is still there after the panic: its lock wasn't left poisoned.
+    assert_eq!(host.epoch(&group), Ok(epoch(&node, &group)));
+}
