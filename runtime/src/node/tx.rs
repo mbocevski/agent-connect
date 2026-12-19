@@ -701,6 +701,36 @@ mod step_tests {
         );
     }
 
+    /// Regression: an event raised in a savepoint that rolled back was
+    /// still handed on once the transaction around it committed (the
+    /// events worker pulsed for an event no row records). A failed step
+    /// hands nothing on; an event raised outside it is kept as ever.
+    #[test]
+    fn an_event_raised_in_a_failed_step_is_not_handed_on_after_the_commit() {
+        let (_dir, node, group) = node();
+        // Recording an event wakes the events worker in the transaction;
+        // handing it on after the commit marks it notified and pulses.
+        let before = node.pulses();
+        node.transact(Some("probe"), |t| {
+            let out: Result<(), Failure> = t.step(|| {
+                raise(t, &group, 1)?;
+                Err(failed())
+            });
+            assert!(out.is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(recorded(&node), Vec::<SqlValue>::new());
+        assert_eq!(
+            node.pulses(),
+            before,
+            "nothing handed on for a rolled-back event"
+        );
+        node.transact(Some("probe-kept"), |t| raise(t, &group, 2))
+            .unwrap();
+        assert_eq!(recorded(&node), [SqlValue::Integer(2)]);
+    }
+
     /// Nested steps: an inner step that fails drops only its own events,
     /// the outer one keeping its own; an outer step that fails drops all of
     /// them, the inner step's that succeeded included.
