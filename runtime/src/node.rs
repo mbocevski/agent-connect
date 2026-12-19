@@ -89,6 +89,7 @@ mod knocker;
 #[allow(dead_code, reason = "the node's commit worker calls the knock hooks")]
 mod knocks;
 mod listing;
+mod mismatch;
 mod notify;
 mod outbox;
 mod refusals;
@@ -327,8 +328,9 @@ pub struct Node<T: Transport, M: Timer> {
     sas: Mutex<crate::sas::run::Runs>,
     /// The source of the runs' and their messages' ids.
     sas_ids: Rng,
-    /// Wakes the SAS timer ([`Node::sas_worker`]).
-    sas_wake: tokio::sync::Notify,
+    /// Wakes the SAS timer ([`Node::sas_worker`]), and the groups whose
+    /// mismatch action is under way.
+    sas_state: sas::SasState,
     /// The daemon's one safety policy (`SafetyPolicy`).
     safety: crate::send::Safety,
     /// What the policy keeps besides: the audit log's and the transcript's
@@ -576,7 +578,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
-            sas_wake: tokio::sync::Notify::new(),
+            sas_state: sas::SasState::default(),
             safety: policy,
             kept: safety::Kept::of(config),
             failed: Arc::new(Mutex::new(crate::failed::Reports::default())),

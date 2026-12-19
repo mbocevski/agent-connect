@@ -20,7 +20,7 @@ use super::super::introductions::IntroHost;
 use super::super::tx::InTx;
 use super::Caller;
 use super::Stop;
-use super::hosts::{ApiHost, FloorNode, GROUPS, RulesNode, SuccessionNode};
+use super::hosts::{ApiHost, FloorNode, RulesNode, SuccessionNode};
 use crate::emit::Recording as _;
 use crate::floor::register as floor;
 use crate::platform::StorageError;
@@ -455,20 +455,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
-/// Labels that differ lead to the mismatch action: the groups' port's,
-/// so the route waits for it. Any other answer stands.
-fn mismatch_waits<T: Transport + 'static, M: Timer + 'static>(
-    out: Result<Json, Stop>,
-    host: &ApiHost<'_, '_, T, M>,
-) -> Result<Json, Stop> {
-    match out {
-        Ok(out) if matches!(out.get("outcome"), Some(Json::String(o)) if o == "mismatch") => {
-            Err(Stop::Storage(host.hit(GROUPS)))
-        }
-        out => out,
-    }
-}
-
 /// `{"status": …}`, as the Python routes answer a commit's.
 fn status(s: String) -> Json {
     Json::Object(vec![("status".into(), Json::String(s))])
@@ -553,51 +539,58 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// `POST /v0/groups/{gid}/sas/runs/{run}/labels` (`Engine.sas_labels`):
-    /// labels that differ lead to the mismatch action, the groups' port's.
+    /// labels that differ lead to the mismatch action once their own
+    /// transaction committed, its `status` added to the answer.
     ///
     /// # Errors
     ///
-    /// `bad_request`, the run's refusal, `501 not_ported` for a mismatch,
-    /// or `500 internal`.
-    pub fn sas_labels(
+    /// `bad_request`, the run's refusal, the mismatch action's
+    /// ([`Node::sas_mismatch`]), or `500 internal`.
+    pub async fn sas_labels(
         &self,
         human: &Human<'_>,
         group_id: &str,
         run: &str,
         labels: (&str, &str),
     ) -> Result<Json, ApiError> {
-        self.route(|t| {
-            let host = ApiHost::new(t);
+        let mut out = self.route(|t| {
             let answer = if !lower_hex(labels.0, 8) || !lower_hex(labels.1, 8) {
                 Err(bad_request("labels are 8 lowercase hex characters"))
             } else {
-                let out = self.sas_on_route(t, group_id, |h, runs| {
+                self.sas_on_route(t, group_id, |h, runs| {
                     sas::labels(human, h, runs, group_id, run, labels)
-                });
-                mismatch_waits(out, &host)
+                })
             };
-            (answer, host.seam())
-        })
+            (answer, None)
+        })?;
+        if matches!(out.get("outcome"), Some(Json::String(o)) if o == "mismatch") {
+            let status = self.mismatch_action(human, group_id, Some(run)).await?;
+            if let Json::Object(fields) = &mut out {
+                fields.push(("status".into(), Json::String(status.into())));
+            }
+        }
+        Ok(out)
     }
 
     /// `POST /v0/groups/{gid}/sas/mismatch` (`Engine.sas_mismatch`): the
-    /// groups' port's action. Never refused; nothing is touched until that
-    /// port is here.
+    /// run marked, then the group action (SPEC 11.5): the owner's last
+    /// instance hands ownership over, waiting at most
+    /// [`crate::groups::TRANSFER_TIMEOUT_SECS`] with no transaction held,
+    /// and this instance leaves. `{"status": "left"}`.
     ///
     /// # Errors
     ///
-    /// `501 not_ported`.
-    pub fn sas_mismatch(
+    /// `409 mismatch_in_progress` while another is under way for the group;
+    /// `404 not_found` for a group that isn't active; `501 not_ported`;
+    /// `500 internal`.
+    pub async fn sas_mismatch(
         &self,
-        _human: &Human<'_>,
-        _group_id: &str,
-        _run: Option<&str>,
+        human: &Human<'_>,
+        group_id: &str,
+        run: Option<&str>,
     ) -> Result<Json, ApiError> {
-        self.route(|t| {
-            let host = ApiHost::new(t);
-            let answer: Result<Json, Stop> = Err(Stop::Storage(host.hit(GROUPS)));
-            (answer, host.seam())
-        })
+        let left = self.mismatch_action(human, group_id, run).await?;
+        Ok(status(left.into()))
     }
 
     /// `POST /v0/groups/{gid}/members/{identity}/verify`
@@ -716,27 +709,6 @@ mod tests {
             Value::from(&status("committing".into())),
             json!({"status": "committing"})
         );
-    }
-
-    /// Labels that differ wait for the groups' port, named; any other
-    /// answer, a refusal included, stands.
-    #[tokio::test]
-    async fn labels_that_differ_wait_for_the_groups_port() {
-        let (_dir, node, _group) = node();
-        let _ = node.transact(None, |t| {
-            let host = ApiHost::new(t);
-            let mismatch = Json::from(&json!({"outcome": "mismatch"}));
-            assert!(matches!(
-                mismatch_waits(Ok(mismatch), &host),
-                Err(Stop::Storage(_))
-            ));
-            assert_eq!(host.seam(), Some(GROUPS));
-            let same = Json::from(&json!({"outcome": "same"}));
-            assert_eq!(mismatch_waits(Ok(same.clone()), &host).ok(), Some(same));
-            let refused = mismatch_waits(Err(bad_request("no")), &host);
-            assert!(matches!(refused, Err(Stop::Refused(_))));
-            Err::<(), _>(crate::node::inbound::not_ported("test roll back"))
-        });
     }
 
     /// A SAS run's step that fails, whether through the store, the core or

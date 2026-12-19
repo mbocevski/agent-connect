@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::errors::{ApiError, status_for};
 use crate::pyjson::Json;
+use crate::tokens::Human;
 
 mod cadence;
 pub use cadence::{UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold};
@@ -2553,6 +2554,432 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
     }
     host.wake();
     Ok(())
+}
+
+// -- the SAS mismatch's group action (GroupService) -------------------------------
+
+/// How long the owner's last instance waits for the relay to take its
+/// ownership hand-over before it leaves (`TRANSFER_TIMEOUT_SECS`).
+pub const TRANSFER_TIMEOUT_SECS: f64 = 10.0;
+
+/// An ownership hand-over's commit, as the core built it
+/// (`client.set_policy`).
+#[derive(Clone, PartialEq)]
+pub struct PolicyCommit {
+    /// The epoch the commit is sent in.
+    pub epoch: i64,
+    /// Its message id.
+    pub msg_id: String,
+    /// The relay's routing hint.
+    pub routing: Json,
+    /// The commit.
+    pub commit: Vec<u8>,
+}
+
+crate::redact::redacting_debug!(PolicyCommit {
+    shown: [epoch, msg_id],
+    hidden: [routing, commit],
+});
+
+/// What the SAS mismatch's group action asks beyond [`FollowupHost`]: the
+/// core's commits and proposals, in the caller's transaction.
+pub trait MismatchHost: FollowupHost {
+    /// Build the commit of `policy`, the group's policy JCS
+    /// (`client.set_policy`).
+    ///
+    /// # Errors
+    ///
+    /// The core's refusal: no hand-over is sent.
+    fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal>;
+
+    /// This instance's leave proposal (`client.propose_leave`).
+    ///
+    /// # Errors
+    ///
+    /// The core's refusal: SPEC 9.2 allows none now.
+    fn propose_leave(&self, group_id: &str) -> Result<Vec<u8>, CoreRefusal>;
+}
+
+/// What an ownership hand-over's bounded wait asks ([`settle_hand_over`]):
+/// the relay and the core's pending commit, with no transaction held.
+pub trait HandOverHost {
+    /// Send `env` to the relay (`t: send`) and wait at most `secs` for it:
+    /// whether the relay took it. One still waiting is given up.
+    fn send_within<'a>(
+        &'a self,
+        env: &'a Json,
+        msg_id: &'a str,
+        secs: f64,
+    ) -> crate::send::BoxFuture<'a, bool>;
+
+    /// Merge the pending commit the relay took (`confirm_pending_commit`);
+    /// a failure leaves it pending.
+    fn confirm_pending_commit(&self, group_id: &str, msg_id: &str);
+
+    /// Drop the pending commit (`discard_pending_commit`); a failure is
+    /// ignored.
+    fn discard_pending_commit(&self, group_id: &str);
+
+    /// The group's policy as the core holds it now (`client.policy`).
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn core_policy(&self, group_id: &str) -> Result<Json, GroupError>;
+}
+
+/// The members of `value` as Python iterates them: a list's items, an
+/// object's keys, a string's characters; `None` for what isn't iterable.
+fn iterated(value: &Json) -> Option<Vec<Json>> {
+    match value {
+        Json::Array(items) => Some(items.clone()),
+        Json::Object(members) => Some(
+            members
+                .iter()
+                .map(|(k, _)| Json::String(k.clone()))
+                .collect(),
+        ),
+        Json::String(s) => Some(s.chars().map(|c| Json::String(c.to_string())).collect()),
+        _ => None,
+    }
+}
+
+/// A policy's field Python can't iterate: a corrupt policy, which fails
+/// alone as the Python's `TypeError` does.
+fn not_iterable(what: &str) -> GroupError {
+    GroupError::Corrupt(format!("{what} isn't iterable"))
+}
+
+/// Whether this instance is the owner's only instance in the core's view
+/// (`_is_last_owner_instance`), the owner as stored.
+fn is_last_owner_instance<H: MismatchHost + ?Sized>(
+    host: &H,
+    group: &crate::store::GroupRow,
+) -> Result<bool, GroupError> {
+    if group
+        .policy
+        .get("owner")
+        .and_then(serde_json::Value::as_str)
+        != Some(host.me())
+    {
+        return Ok(false);
+    }
+    let me = Json::String(host.me().to_owned());
+    let mine = host
+        .leaves(&group.group_id)?
+        .iter()
+        .filter(|m| m.get("identity") == Some(&me))
+        .count();
+    Ok(mine == 1)
+}
+
+/// Who the owner hands over to (`_next_owner`): the lowest-index admin, as
+/// stored, else the lowest-index other member.
+fn next_owner<H: MismatchHost + ?Sized>(
+    host: &H,
+    group: &crate::store::GroupRow,
+) -> Result<Option<String>, GroupError> {
+    let me = Json::String(host.me().to_owned());
+    let mut members: Vec<Json> = host
+        .leaves(&group.group_id)?
+        .into_iter()
+        .filter(|m| m.get("identity") != Some(&me))
+        .collect();
+    let mut keyed = Vec::with_capacity(members.len());
+    for m in members.drain(..) {
+        let leaf = m
+            .get("leaf_index")
+            .and_then(py_int)
+            .ok_or_else(|| GroupError::Corrupt("a leaf without its index".into()))?;
+        keyed.push((leaf, m));
+    }
+    // Python's sorted: stable.
+    keyed.sort_by_key(|(leaf, _)| *leaf);
+    let admins = match group.policy.get("admins") {
+        None => Vec::new(),
+        Some(a) => iterated(&Json::from(a)).ok_or_else(|| not_iterable("the admins"))?,
+    };
+    let identity = |m: &Json| py_str(m.get("identity").unwrap_or(&Json::Null));
+    if let Some((_, m)) = keyed
+        .iter()
+        .find(|(_, m)| m.get("identity").is_some_and(|i| admins.contains(i)))
+    {
+        return Ok(Some(identity(m)));
+    }
+    Ok(keyed.first().map(|(_, m)| identity(m)))
+}
+
+/// An ownership hand-over and whether the relay took it (`transfer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    /// Who the owner handed over to.
+    pub new_owner: String,
+    /// Whether the policy now names them.
+    pub confirmed: bool,
+}
+
+/// An ownership hand-over to send: whom it names, and the commit the core
+/// built for it with its message id, if the core built one.
+#[derive(Clone, PartialEq)]
+pub struct HandOver {
+    /// Who the owner hands over to.
+    pub new_owner: String,
+    /// The commit's envelope and message id; `None` when the core refused
+    /// to build it (nothing is sent, and it didn't land).
+    pub built: Option<(Json, String)>,
+}
+
+crate::redact::redacting_debug!(HandOver {
+    shown: [new_owner],
+    hidden: [built],
+});
+
+/// Commit `owner = the next owner` (`transfer_ownership` up to its send):
+/// `None` for a sole member. The commit is the core's pending one until
+/// [`settle_hand_over`] confirms or discards it.
+///
+/// # Errors
+///
+/// The core's, reading the policy before the hand-over.
+fn build_hand_over<H: MismatchHost + ?Sized>(
+    host: &H,
+    group: &crate::store::GroupRow,
+) -> Result<Option<HandOver>, GroupError> {
+    let Some(new_owner) = next_owner(host, group)? else {
+        return Ok(None);
+    };
+    let group_id = group.group_id.as_str();
+    let mut policy = host.policy(group_id)?;
+    set(&mut policy, "owner", Json::String(new_owner.clone()));
+    let admins = match policy.get("admins") {
+        None => Vec::new(),
+        Some(a) => iterated(a).ok_or_else(|| not_iterable("the admins"))?,
+    };
+    let kept: Vec<Json> = admins
+        .into_iter()
+        .filter(|a| *a != Json::String(new_owner.clone()))
+        .collect();
+    set(&mut policy, "admins", Json::Array(kept));
+    let Ok(out) = host.set_policy(group_id, &crate::send::canonical(&policy)) else {
+        return Ok(Some(HandOver {
+            new_owner,
+            built: None,
+        }));
+    };
+    let env = object(vec![
+        ("v", Json::Number(0.into())),
+        ("kind", Json::String("commit".into())),
+        ("group_id", Json::String(group_id.into())),
+        ("epoch", Json::Number(out.epoch.into())),
+        ("msg_id", Json::String(out.msg_id.clone())),
+        ("sender", Json::String(host.mailbox().into())),
+        ("routing", out.routing.clone()),
+        (
+            "ct",
+            Json::String(agentconnect_core::encoding::b64(&out.commit)),
+        ),
+    ]);
+    Ok(Some(HandOver {
+        new_owner,
+        built: Some((env, out.msg_id)),
+    }))
+}
+
+/// Send a hand-over and wait, bounded, for the relay (`transfer_ownership`
+/// from its send): whether it landed. One the relay took is merged; one the
+/// policy then doesn't show is discarded. Nothing here needs a transaction:
+/// the caller holds none across the wait.
+pub async fn settle_hand_over<H: HandOverHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    hand_over: &HandOver,
+) -> Transfer {
+    let mut transfer = Transfer {
+        new_owner: hand_over.new_owner.clone(),
+        confirmed: false,
+    };
+    let Some((env, msg_id)) = &hand_over.built else {
+        return transfer;
+    };
+    if host.send_within(env, msg_id, TRANSFER_TIMEOUT_SECS).await {
+        // Accepted; the fan-out echo may already have merged it.
+        host.confirm_pending_commit(group_id, msg_id);
+    }
+    transfer.confirmed = host
+        .core_policy(group_id)
+        .is_ok_and(|p| p.get("owner") == Some(&Json::String(transfer.new_owner.clone())));
+    if !transfer.confirmed {
+        host.discard_pending_commit(group_id);
+    }
+    transfer
+}
+
+/// Queue this instance's leave proposal when SPEC 9.2 allows one
+/// (`_propose_own_leave`).
+///
+/// # Errors
+///
+/// The store's.
+fn propose_own_leave<H: MismatchHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+    let Ok(proposal) = host.propose_leave(group_id) else {
+        return Ok(());
+    };
+    let msg_id = host.new_msg_id();
+    let env = object(vec![
+        ("v", Json::Number(0.into())),
+        ("kind", Json::String("proposal".into())),
+        ("group_id", Json::String(group_id.into())),
+        ("epoch", Json::Number(core_epoch(host, group_id).into())),
+        ("msg_id", Json::String(msg_id.clone())),
+        ("sender", Json::String(host.mailbox().into())),
+        (
+            "ct",
+            Json::String(agentconnect_core::encoding::b64(&proposal)),
+        ),
+    ]);
+    let frame = object(vec![("t", Json::String("send".into())), ("env", env)]);
+    host.enqueue(
+        "frame",
+        None,
+        &object(vec![("frame", frame), ("msg_id", Json::String(msg_id))]),
+    )
+}
+
+/// The core's epoch, 0 if it can't be read (`_core_epoch`).
+fn core_epoch<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> i64 {
+    host.epoch(group_id).unwrap_or(0)
+}
+
+/// What the SAS mismatch's group action does after its checks, before any
+/// wait: the group, its epoch, and the owner's last instance's hand-over.
+/// Only [`prepare_mismatch`], which takes the human's proof, makes one, so
+/// [`finish_mismatch`] leaves only a group the human acted on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MismatchPlan {
+    /// The group.
+    pub(crate) group_id: String,
+    /// The core's epoch when the human acted.
+    pub(crate) epoch: i64,
+    /// The hand-over to send first, if this is the owner's last instance
+    /// and anyone else is in the group.
+    pub(crate) hand_over: Option<HandOver>,
+}
+
+/// The SAS mismatch's checks and its hand-over's build ([`sas_mismatch`]
+/// up to the wait), in the caller's transaction.
+///
+/// # Errors
+///
+/// `not_found` for a group that isn't active; the store's or the core's.
+pub fn prepare_mismatch<H: MismatchHost + ?Sized>(
+    _human: &Human<'_>,
+    host: &H,
+    group_id: &str,
+) -> Result<MismatchPlan, GroupError> {
+    let group = PolicyHost::group(host, group_id)?
+        .filter(|g| g.status == "active")
+        .ok_or_else(|| GroupError::Refused(refused("not_found", "no such active group")))?;
+    let epoch = core_epoch(host, group_id);
+    let hand_over = if is_last_owner_instance(host, &group)? {
+        build_hand_over(host, &group)?
+    } else {
+        None
+    };
+    Ok(MismatchPlan {
+        group_id: group_id.to_owned(),
+        epoch,
+        hand_over,
+    })
+}
+
+/// The SAS mismatch's leave ([`sas_mismatch`] after the wait), in the
+/// caller's transaction: this instance proposes its own leave unless a
+/// hand-over didn't land, leaves at once, the group out of sync, and
+/// `sas_mismatch` is told. `"left"`.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn finish_mismatch<H: MismatchHost + ?Sized>(
+    host: &H,
+    plan: &MismatchPlan,
+    transfer: Option<&Transfer>,
+    run: Option<&str>,
+) -> Result<&'static str, GroupError> {
+    let group_id = plan.group_id.as_str();
+    if transfer.is_none_or(|t| t.confirmed) {
+        propose_own_leave(host, group_id)?;
+    }
+    gone(
+        host,
+        group_id,
+        "left",
+        None,
+        object(vec![("confirmed", Json::Bool(false))]),
+    )
+    .await?;
+    host.update_group(
+        group_id,
+        &[
+            ("out_of_sync", Json::Bool(true)),
+            ("out_of_sync_reason", Json::String("sas_mismatch".into())),
+        ],
+    )?;
+    let mut data = vec![("epoch", Json::Number(plan.epoch.into()))];
+    if let Some(run) = run {
+        data.push(("run", Json::String(run.into())));
+    }
+    if let Some(t) = transfer {
+        data.push((
+            "transfer",
+            object(vec![
+                ("new_owner", Json::String(t.new_owner.clone())),
+                ("confirmed", Json::Bool(t.confirmed)),
+            ]),
+        ));
+    }
+    host.emit(group_id, "sas_mismatch", None, object(data))
+        .await?;
+    Ok("left")
+}
+
+/// **Human-only**: the codes of a SAS run differ, or the human took the
+/// mismatch action (`sas_mismatch`, SPEC 11.5): the group view may be
+/// forked. Always accepted for an active group: the owner's last instance
+/// first hands ownership over (bounded); this instance proposes its own
+/// leave unless a hand-over didn't land; then it leaves at once, the group
+/// out of sync, and `sas_mismatch` is told. `"left"`.
+///
+/// It is [`prepare_mismatch`], [`settle_hand_over`] and
+/// [`finish_mismatch`] in turn, over one host; a host whose writes are a
+/// transaction runs the three apart, with none held across the wait.
+///
+/// It leaves the group and drops its state, so it takes the human's proof
+/// ([`Human`], which only the human's token gives): an agent's request or a
+/// peer's message can't make it.
+///
+/// ```compile_fail,E0061
+/// # use agentconnect_runtime::groups::{self, MismatchHost};
+/// async fn unproven(h: &dyn MismatchHost) {
+///     let _ = groups::sas_mismatch(h, "group", None).await;
+/// }
+/// ```
+///
+/// # Errors
+///
+/// `not_found` for a group that isn't active; the store's or the core's.
+pub async fn sas_mismatch<H: MismatchHost + HandOverHost + ?Sized>(
+    human: &Human<'_>,
+    host: &H,
+    group_id: &str,
+    run: Option<&str>,
+) -> Result<&'static str, GroupError> {
+    let plan = prepare_mismatch(human, host, group_id)?;
+    let transfer = match &plan.hand_over {
+        Some(hand_over) => Some(settle_hand_over(host, group_id, hand_over).await),
+        None => None,
+    };
+    finish_mismatch(host, &plan, transfer.as_ref(), run).await
 }
 
 #[cfg(test)]

@@ -25,7 +25,8 @@ use super::tx::InTx;
 use crate::forkwatch;
 use crate::freshness;
 use crate::groups::{
-    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, PolicyHost,
+    CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, MismatchHost,
+    PolicyCommit, PolicyHost,
 };
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport};
@@ -206,6 +207,16 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         group_id: &str,
         f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
     ) -> agentconnect_core::Result<R> {
+        self.in_core_mut(group_id, |g, c| f(g, c))
+    }
+
+    /// [`GroupsHost::in_core`] on the group to change: a commit or a
+    /// proposal the core builds.
+    fn in_core_mut<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&mut Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
+    ) -> agentconnect_core::Result<R> {
         let gid = b64_decode(group_id, "group_id")?;
         let databases = self
             .t
@@ -216,10 +227,10 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             .client()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let group = client
+        let mut group = client
             .load_group(&gid)?
             .ok_or(agentconnect_core::Error::Malformed("unknown group id"))?;
-        f(&group, &client)
+        f(&mut group, &client)
     }
 
     fn forks<R>(
@@ -462,6 +473,43 @@ fn sas_failure(f: Failure) -> GroupError {
 
 fn ready<'r>(r: Result<(), GroupError>) -> Followup<'r> {
     Box::pin(async move { r })
+}
+
+/// The core's refusal of a commit or proposal it won't build: its kind and
+/// message, as core-py raises it.
+fn refusal(e: &agentconnect_core::Error) -> CoreRefusal {
+    CoreRefusal {
+        kind: e.kind().as_str().into(),
+        message: e.to_string(),
+    }
+}
+
+/// The SAS mismatch's commit and proposal, built in the core under the
+/// client lock, in the route's transaction.
+impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_, '_, T, M> {
+    fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
+        let out = self
+            .in_core_mut(group_id, |g, c| {
+                let policy = agentconnect_core::GroupPolicy::from_json(policy)?;
+                g.set_policy(c, &policy)
+            })
+            .map_err(|e| refusal(&e))?;
+        let names = |v: &[String]| Json::Array(v.iter().cloned().map(Json::String).collect());
+        Ok(PolicyCommit {
+            epoch: i64::try_from(out.epoch).unwrap_or(i64::MAX),
+            msg_id: out.msg_id,
+            routing: Json::Object(vec![
+                ("add".into(), names(&out.routing.add)),
+                ("remove".into(), names(&out.routing.remove)),
+            ]),
+            commit: out.commit,
+        })
+    }
+
+    fn propose_leave(&self, group_id: &str) -> Result<Vec<u8>, CoreRefusal> {
+        self.in_core_mut(group_id, agentconnect_core::Group::propose_leave)
+            .map_err(|e| refusal(&e))
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {

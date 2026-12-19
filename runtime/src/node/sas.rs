@@ -40,6 +40,16 @@ use crate::pyjson::Json;
 use crate::sas::run::{self, Code, Error, Host, Mark, Runs};
 use crate::store::{self, MemberRow, groups, kv, members, outbox};
 
+/// The node's SAS state beside its runs: what wakes the SAS timer, and the
+/// groups whose mismatch action is under way.
+#[derive(Default)]
+pub(super) struct SasState {
+    /// Wakes the SAS timer ([`Node::sas_worker`]).
+    pub(super) wake: tokio::sync::Notify,
+    /// The groups whose mismatch action is under way.
+    pub(super) mismatches: super::mismatch::Mismatches,
+}
+
 /// The SAS runs' host over one of the node's transactions.
 pub(super) struct SasHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
@@ -290,7 +300,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
     }
 
     fn wake(&mut self) {
-        self.t.node.sas_wake.notify_one();
+        self.t.node.sas_state.wake.notify_one();
     }
 
     fn drop_queued_sas(&mut self) -> Result<(), Error> {
@@ -557,7 +567,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Ok(due) => due,
                 Err(_) => Some(self.now_secs() + 1),
             };
-            let wake = self.sas_wake.notified();
+            let wake = self.sas_state.wake.notified();
             match due {
                 Some(at) => {
                     let at = UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap_or(0));
