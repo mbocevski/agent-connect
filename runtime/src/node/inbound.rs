@@ -55,6 +55,10 @@ pub(super) struct InboundState {
     reconnects: AtomicU64,
     /// The frames the link has queued (`_frames_in`).
     frames_in: crate::relay::FramesIn,
+    /// For tests of what a seam does: every delivery decision waits at a
+    /// seam no port ever closes (`tests`), as one whose port hasn't landed.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) decisions_wait: std::sync::atomic::AtomicBool,
     /// The frames handled, however their handling ended (`_frames_done`).
     frames_done: AtomicU64,
     /// Wakes whoever waits on a frame handled (`_pulse`): an own commit's

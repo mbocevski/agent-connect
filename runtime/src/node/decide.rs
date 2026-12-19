@@ -15,11 +15,11 @@
 //! A question [`Making`] asks without a way to fail (a check, a reading for
 //! the delivery) that fails on the store records the failure and answers
 //! the strict value: ending, not admitted, dropped, changed, not verified,
-//! not trusted, framed. So does a seam, a piece whose port hasn't landed:
-//! the floor register (a `moderated` floor's triggers, a floor grant's
-//! judgement). Whatever the decision then was, a recorded failure is the
-//! message's ([`Deciding::finish`]): the transaction rolls back, and a
-//! seam's message waits unacked for its port.
+//! not trusted, framed; so does the floor register judging a grant (it is
+//! ignored). Whatever the decision then was, a recorded failure is the
+//! message's ([`Deciding::finish`]): the transaction rolls back. A
+//! `moderated` floor's triggers are the floor register's, read in the
+//! same transaction.
 //!
 //! An Agent Card can't be checked yet (its parsing and its pinned keys'
 //! signatures): its problem is `card_unchecked`, so it is dropped.
@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::inbound::{not_ported, storage};
+use super::inbound::storage;
 use super::introductions::instance_id;
 use super::tier::tier_profile;
 use super::tx::InTx;
@@ -222,11 +222,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         }
     }
 
-    /// A seam: the port named waits.
-    fn seam(&self, port: &str) {
-        self.fail(not_ported(port));
-    }
-
     /// `f`'s answer over the transaction, or, recording its failure,
     /// `strict`.
     fn or_strict<R>(&self, strict: R, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> R {
@@ -260,9 +255,9 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
     fn facts(
         &self,
         tx: &mut dyn Tx,
-        identity: &str,
-        instance: &str,
+        (identity, instance): (&str, &str),
         inner: &Map<String, Value>,
+        (moderator, holder): (Option<&str>, Option<&str>),
     ) -> Result<TaskFacts, Failure> {
         let group_id = self.group_id_();
         let hop = self.received_hop(tx, inner).map_err(storage)?;
@@ -272,17 +267,13 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
             // `str()` of anything else is no floor mode.
             Some(_) => "",
         };
-        if floor == "moderated" {
-            // Its effective moderator and holder are the floor register's.
-            return Err(not_ported("floor"));
-        }
         let mut addressed = addressed_to_me(
             floor,
             inner,
             &self.me,
             &self.my_instance,
-            None,
-            None,
+            moderator,
+            holder,
             Some(identity),
         );
         let kind = inner
@@ -538,8 +529,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         instance: &str,
         inner: &Map<String, Value>,
     ) -> Result<TaskFacts, Failure> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.t.node.decisions_wait() {
+            return Err(super::inbound::not_ported("tests"));
+        }
+        // The floor register lends itself the transaction: it is read
+        // before the facts borrow it.
+        let (moderator, holder) =
+            super::floor::triggers(self.t, self.group_id_(), &self.group.policy)?;
         let mut tx = self.t.lend();
-        self.facts(&mut **tx, identity, instance, inner)
+        self.facts(
+            &mut **tx,
+            (identity, instance),
+            inner,
+            (moderator.as_deref(), holder.as_deref()),
+        )
     }
 
     /// A store failure reading the connection is the strict answer: ending.
@@ -611,10 +615,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         card_problem(self.t.node.card_keys(), plaintext).into()
     }
 
-    /// Judging a grant on its epoch's facts is the floor register's.
-    fn floor_ignores(&self, _: u64, _: &str, _: &str, _: &Map<String, Value>) -> bool {
-        self.seam("floor");
-        true
+    /// A grant its epoch's facts don't allow (`FloorService.judge`); a
+    /// failure judging it is recorded, and the grant ignored meanwhile.
+    fn floor_ignores(
+        &self,
+        epoch: u64,
+        identity: &str,
+        instance: &str,
+        inner: &Map<String, Value>,
+    ) -> bool {
+        super::floor::judged(self.t, self.group_id_(), (epoch, identity, instance), inner)
+            .map_or_else(
+                |failure| {
+                    self.fail(failure);
+                    true
+                },
+                |valid| !valid,
+            )
     }
 
     fn record_hop(&self, msg_id: &str, hop: u64) -> Result<(), Failure> {
@@ -732,6 +749,7 @@ mod tests {
 
     use super::*;
     use crate::inbound::Kind;
+    use crate::node::inbound::not_ported;
     use crate::node::test_support::{Native, node, query};
     use crate::platform::{SqlValue, Storage as _};
     use crate::receive;
@@ -1069,9 +1087,8 @@ mod tests {
         assert_eq!(node.delivery_wakes(), wakes, "never delivered");
     }
 
-    /// A message the node can't finish yet (a moderated floor's triggers: a
-    /// seam) is redelivered by the relay, unacked, and decided again each
-    /// time. Each
+    /// A message the node can't finish yet (it waits at a seam) is
+    /// redelivered by the relay, unacked, and decided again each time. Each
     /// attempt's rate count is given back with its rolled-back transaction,
     /// so the message is never dropped as rate-limited for its own
     /// redeliveries, and keeps waiting for its port; the sender's rate is
@@ -1080,20 +1097,14 @@ mod tests {
     async fn a_message_waiting_on_a_seam_spends_none_of_its_senders_rate() {
         let (_dir, node, group) = node();
         overrides(&node, &group, &json!({"sender_per_minute": 3}));
-        let floor = |mode: &str| {
-            write(
-                &node,
-                &format!("UPDATE groups SET policy = json_set(policy, '$.floor', '{mode}')"),
-            );
-        };
-        floor("moderated");
+        node.decisions_wait_for_tests(true);
         let (before, acks) = (written(&node), node.acks_sent());
         for attempt in 1..=6 {
             let failed = receive(&node, &group, "m-1", &event_of(&message(), false), true)
                 .await
                 .unwrap_err();
             assert!(
-                failed.reason.starts_with("not_ported:") && failed.reason.contains("floor"),
+                failed.reason.starts_with("not_ported:") && failed.reason.contains("tests"),
                 "attempt {attempt}: {}",
                 failed.reason
             );
@@ -1104,7 +1115,7 @@ mod tests {
             "nothing kept or acked"
         );
         // The whole rate is left: three messages pass, a fourth doesn't.
-        floor("free");
+        node.decisions_wait_for_tests(false);
         for msg_id in ["m-2", "m-3", "m-4", "m-5"] {
             receive(&node, &group, msg_id, &event_of(&message(), false), true)
                 .await
@@ -1176,38 +1187,15 @@ mod tests {
 
     /// Every path whose port hasn't landed is a seam: the message's
     /// transaction rolls back whole (nothing it wrote is kept, a tier budget
-    /// it took included) and it waits, unacked. A seam whose question still
-    /// answered (the floor's judgement of a grant: ignored) and let the
-    /// decision carry on to an answer fails the message all the same.
+    /// it took included) and it waits, unacked.
     #[tokio::test]
     async fn every_seam_rolls_the_message_back_and_leaves_it_unacked() {
         type Setup = fn(&Native, &str);
         let plain: Setup = |_, _| {};
-        let moderated: Setup = |node, _| {
-            write(
-                node,
-                "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
-            );
-        };
         let mut far = message();
         far["hop"] = json!(25);
         let application = |inner: &Value| event_of(inner, false);
         let cases: Vec<(&str, Setup, Value, &str)> = vec![
-            (
-                "a floor grant, judged then answered",
-                plain,
-                application(&inner_of(
-                    "control.floor",
-                    &json!({"holder": null, "counter": 1}),
-                )),
-                "floor",
-            ),
-            (
-                "a moderated floor's triggers",
-                moderated,
-                application(&message()),
-                "floor",
-            ),
             ("the loop guard", plain, application(&far), "loop guard"),
             (
                 "a beacon",
@@ -1483,6 +1471,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(addressed("m-none"), false);
+    }
+
+    /// In a `moderated` group a message to everyone is addressed to this
+    /// instance only while it is the effective moderator or holds the floor
+    /// (SPEC §9.3), as the floor register reads them: the owner, by
+    /// default. A grant its epoch's facts don't allow is ignored.
+    #[tokio::test]
+    async fn a_moderated_floor_addresses_its_moderator_as_the_register_reads_it() {
+        let (_dir, node, group) = node();
+        let addressed = |msg_id: &str| {
+            let row = one(
+                &node,
+                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
+            );
+            let SqlValue::Text(delivery) = &row[0] else {
+                panic!("no delivery")
+            };
+            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
+        };
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
+        );
+        receive(&node, &group, "m-mine", &event_of(&message(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(addressed("m-mine"), true, "this instance moderates");
+        // A grant from the peer, who neither moderates nor holds the floor,
+        // is judged on its epoch's facts and ignored.
+        let grant = inner_of("control.floor", &json!({"holder": PEER, "counter": 1}));
+        receive(&node, &group, "g-1", &event_of(&grant, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(
+                &node,
+                "SELECT decision, reason FROM audit WHERE msg_id = 'g-1'"
+            ),
+            ["drop", "floor_ignored"].map(|s| SqlValue::Text(s.into()))
+        );
     }
 
     /// A task update answering a request of this instance that asked the
@@ -1835,13 +1863,14 @@ mod tests {
         .unwrap();
     }
 
-    /// A seam that answers (the floor's judgement: ignored) and lets the
-    /// decision carry on to a value still fails the decision: what it was
-    /// decided is never the message's.
+    /// A failure judging a grant (the floor register's store) answers
+    /// `ignored` and lets the decision carry on to a value, which still
+    /// fails the decision: what it was decided is never the message's.
     #[tokio::test]
-    async fn a_seam_that_answered_still_fails_the_decision() {
+    async fn a_failed_floor_judgement_still_fails_the_decision() {
         let (_dir, node, group) = node();
         node.transact(None, |t| {
+            t.stored(|tx| tx.execute("DROP TABLE floor_state", &[]).map(drop))?;
             let deciding = Deciding::new(t, &group, "k".into()).unwrap();
             assert!(deciding.floor_ignores(0, PEER, "00", &Map::new()));
             let made = Made {
@@ -1851,11 +1880,13 @@ mod tests {
                 hop: Some(0),
             };
             let failed = deciding.finish(Ok(made)).unwrap_err();
-            assert_eq!(failed.kind, Kind::NotServed);
-            assert_eq!(failed.reason, "not_ported:floor");
-            Ok::<_, Failure>(())
+            assert_eq!(
+                (failed.kind, failed.reason.as_str()),
+                (Kind::Transient, "StorageError")
+            );
+            Err::<(), _>(not_ported("test roll back"))
         })
-        .unwrap();
+        .unwrap_err();
     }
 
     /// The decision's own questions answer the strict value when the store

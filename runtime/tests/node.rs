@@ -1388,6 +1388,9 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let databases = node.databases().unwrap();
+    // Every delivery decision waits at the tests' seam (a port no one
+    // closes), so the effects stop there and wait, until it is lifted below.
+    node.decisions_wait_for_tests(true);
 
     // A peer, in memory, starts a group and the node's core joins it.
     let rng = Rng::for_test("node-peer");
@@ -1430,11 +1433,9 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.execute(
-                // A moderated floor: whom it triggers is the floor register's
-                // (its port), so the effects stop there and wait.
                 "INSERT INTO groups (group_id, name, purpose, policy, adapter, epoch, \
                  created_at, last_own_commit_at) \
-                 VALUES (?, 'Trip', 'Plan', '{\"floor\": \"moderated\"}', 'a2a', ?, 0, 0)",
+                 VALUES (?, 'Trip', 'Plan', '{}', 'a2a', ?, 0, 0)",
                 &[
                     SqlValue::Text(group_id.clone()),
                     SqlValue::Integer(i64::try_from(epoch).unwrap()),
@@ -1513,7 +1514,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     assert_eq!(inbox(), SqlValue::Integer(0));
     // Its effects went past the fork watch and the messages the daemon
     // keeps to itself (an agent message isn't one), stopped in the delivery
-    // decision at the floor register (its port), and rolled back whole: the
+    // decision at the tests' seam (a port), and rolled back whole: the
     // message counted toward the key update was not kept.
     let counted = databases
         .store()
@@ -1526,7 +1527,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .unwrap();
     assert_eq!(counted, [vec![SqlValue::Integer(0)]]);
     assert!(records().lock().unwrap().iter().any(|r| {
-        r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == "floor")
+        r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == "tests")
     }));
 
     // The checks before the core would mark the group out of sync after
@@ -1702,7 +1703,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .handle_env(&env("m-reuse", &sender, &first))
         .await
         .unwrap_err();
-    assert_eq!(waits.kind, Kind::NotServed, "the floor's port");
+    assert_eq!(waits.kind, Kind::NotServed, "the tests' seam");
     let acks = node.acks_sent();
     node.handle_env(&env("m-reuse", &sender, &second))
         .await
@@ -1714,7 +1715,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     );
     let reused = agentconnect_runtime::envelope::journal_key(&sender, "m-reuse");
     assert_eq!(pending().iter().filter(|e| e.key == reused).count(), 1);
-    sql("UPDATE groups SET policy = json_set(policy, '$.floor', 'free')");
+    node.decisions_wait_for_tests(false);
     node.handle_env(&env("m-reuse", &sender, &first))
         .await
         .unwrap();

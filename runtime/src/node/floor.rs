@@ -372,6 +372,41 @@ pub(super) fn accept<T: Transport + 'static, M: Timer + 'static>(
     host.settled(group_id, accepted)
 }
 
+/// Whom a received message triggers in a `moderated` group
+/// (`FloorService.triggers`), in its transaction: the effective moderator
+/// and the floor holder, both `None` in any other floor mode.
+///
+/// # Errors
+///
+/// The register's failure, as [`accept`]'s.
+pub(super) fn triggers<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    policy: &Value,
+) -> Result<(Option<String>, Option<String>), Failure> {
+    let mut host = FloorHost::new(t);
+    let triggers = register::triggers(&mut host, group_id, &Json::from(policy));
+    host.settled(group_id, triggers)
+}
+
+/// Whether a received `control.floor` is valid on the facts of the epoch
+/// it was sent in (`FloorService.judge` answering a write), in its
+/// message's transaction: one that isn't is ignored (SPEC §9.3).
+///
+/// # Errors
+///
+/// The register's failure, as [`accept`]'s.
+pub(super) fn judged<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    (epoch, sender, instance): (u64, &str, &str),
+    inner: &Map<String, Value>,
+) -> Result<bool, Failure> {
+    let mut host = FloorHost::new(t);
+    let judged = register::judge(&mut host, group_id, epoch, sender, instance, inner);
+    host.settled(group_id, judged.map(|write| write.is_some()))
+}
+
 /// The relay took this instance's `control.floor` `msg_id`
 /// (`FloorService.confirmed`), in a transaction of its own: for the outbox
 /// worker once the relay accepted the row. The write is final, and the
