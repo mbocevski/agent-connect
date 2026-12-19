@@ -704,6 +704,31 @@ mod tests {
         assert_eq!(format!("{rsa:?}"), "Rsa");
     }
 
+    /// The algorithm `PyJWK` infers when a key names none: from its `kty`,
+    /// and for EC and OKP its `crv`; none for what `PyJWK` can't name.
+    #[test]
+    fn a_keys_algorithm_is_inferred_as_pyjwk_infers_it() {
+        let of = |key: Value| inferred(key.as_object().unwrap());
+        assert_eq!(of(json!({"kty": "RSA"})), Some("RS256"));
+        assert_eq!(of(json!({"kty": "oct"})), Some("HS256"));
+        assert_eq!(of(json!({"kty": "EC"})), Some("ES256"), "no curve");
+        assert_eq!(of(json!({"kty": "EC", "crv": ""})), Some("ES256"));
+        for (crv, alg) in [
+            ("P-256", "ES256"),
+            ("P-384", "ES384"),
+            ("P-521", "ES512"),
+            ("secp256k1", "ES256K"),
+        ] {
+            assert_eq!(of(json!({"kty": "EC", "crv": crv})), Some(alg), "{crv}");
+        }
+        assert_eq!(of(json!({"kty": "EC", "crv": "P-999"})), None);
+        assert_eq!(of(json!({"kty": "EC", "crv": 7})), None);
+        assert_eq!(of(json!({"kty": "OKP", "crv": "Ed25519"})), Some("EdDSA"));
+        assert_eq!(of(json!({"kty": "OKP", "crv": "Ed448"})), None);
+        assert_eq!(of(json!({"kty": "XYZ"})), None);
+        assert_eq!(of(json!({})), None);
+    }
+
     /// `PyJWT`'s lenient base64url: characters outside the alphabet skipped,
     /// the quad's leftover bits kept, a lone leftover character refused.
     #[test]
