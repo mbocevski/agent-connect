@@ -677,13 +677,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`gone`'s `forget`): its rate windows and violation counters, then
     /// the core's state of it, whose failure leaves nothing to undo.
     pub(crate) fn forget_group(&self, group_id: &str) {
-        self.safety.forget_group(group_id);
-        lock(self.violations()).forget_group(group_id);
+        self.forget_safety(group_id);
         if let Ok(gid) = agentconnect_core::encoding::b64_decode(group_id, "group_id")
             && let Err(why) = crate::settle::Settle::delete_group(self, &gid)
         {
             tracing::warn!(%why, "group_delete_failed");
         }
+    }
+
+    /// Forget a group's rate windows and violation counters
+    /// (`Safety.forget_group`): it ended, or it was joined again.
+    pub(crate) fn forget_safety(&self, group_id: &str) {
+        self.safety.forget_group(group_id);
+        lock(self.violations()).forget_group(group_id);
     }
 
     /// A new random message id (`new_msg_id`), or `None` if the random

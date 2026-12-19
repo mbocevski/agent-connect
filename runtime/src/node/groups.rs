@@ -27,7 +27,7 @@ use crate::forkwatch;
 use crate::freshness;
 use crate::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, InviteHost, MemberHost, MismatchHost,
-    PolicyCommit, PolicyHost,
+    PolicyCommit, PolicyHost, rejoin::RejoinHost,
 };
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport};
@@ -708,6 +708,81 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
             .stored(|tx| invites::approvals(tx, "pending"))?
             .iter()
             .any(|a| a.group_id == group_id))
+    }
+}
+
+/// Telling whoever waits for a row of the old membership that failed, in
+/// the rejoin's transaction ([`crate::worker::row_failed`]).
+impl<T: Transport + 'static, M: Timer + 'static> crate::worker::RowFailedHost
+    for GroupsHost<'_, '_, T, M>
+{
+    type Error = GroupError;
+
+    /// A ceremony row's run hears of it; a failure to tell it is logged by
+    /// its kind, as the outbox worker logs it.
+    fn sas_send_failed(&self, sas: &Json, code: &str) {
+        let meta = serde_json::Value::from(sas);
+        if let Err(failure) = self.t.node.sas_send_failed(self.t, &meta, code) {
+            tracing::warn!(kind = ?failure.kind, "sas_send_failed_unheard");
+        }
+    }
+
+    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), GroupError> {
+        let host = ApiHost::new(self.t);
+        let told = {
+            let mut tx = self.t.lend();
+            crate::rules::connections::removal_failed(&host, &mut **tx, group_id, identity, code)
+        };
+        if let Some(port) = host.seam() {
+            return Err(self.hit(port));
+        }
+        told.map_err(GroupError::from)
+    }
+
+    fn emit<'r>(
+        &'r self,
+        group_id: &'r str,
+        kind: &'r str,
+        cause: Option<&'r str>,
+        data: Json,
+    ) -> Followup<'r> {
+        FollowupHost::emit(self, group_id, kind, cause, data)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '_, T, M> {
+    fn row_failed<'r>(
+        &'r self,
+        row: &'r OutboxRow,
+        code: &'r str,
+    ) -> crate::send::BoxFuture<'r, Result<(), GroupError>> {
+        // Every step here is ready at once: run to its end, so the future
+        // holds nothing of the host across an await.
+        let failed = self
+            .stored(|tx| outbox::update(tx, row.seq, None, Some("failed")))
+            .and_then(|()| {
+                run_to_end(crate::worker::row_failed(self, row, code))
+                    .unwrap_or_else(|| Err(GroupError::Failed("row_failed: pending".into())))
+            });
+        ready(failed)
+    }
+
+    fn sas_state_ended(&self, group_id: &str) -> Result<(), GroupError> {
+        self.t
+            .node
+            .with_runs(self.t, Some(group_id), |h, runs| {
+                crate::sas::run::on_epoch_changed(h, runs, group_id, None)
+            })
+            .map_err(sas_failure)
+    }
+
+    fn forget_safety_later(&self, group_id: &str) {
+        self.t.forget_safety_later(group_id);
+    }
+
+    fn welcome_sender(&self, group_id: &str) -> Result<Option<String>, GroupError> {
+        let gid = b64_decode(group_id, "group_id").map_err(|e| Self::core(&e))?;
+        self.with_group(group_id, |_, client| client.welcome_sender(&gid))
     }
 }
 
@@ -1609,3 +1684,6 @@ mod tests {
         assert_eq!(refreshed.3, [vec![SqlValue::Text(creator)]], "the creator");
     }
 }
+
+#[cfg(test)]
+mod rejoin_tests;
