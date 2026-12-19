@@ -174,13 +174,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
     /// (`_forget_invite_requests`).
     fn forget_invite_requests(&self, invite_ids: &[String]) -> Result<(), Failure> {
         let mut forgotten = 0;
+        let mut failed = None;
         for invite_id in invite_ids {
-            forgotten += self.tx(|tx| invites::join_ledger_forget(tx, invite_id))?;
+            match self.tx(|tx| invites::join_ledger_forget(tx, invite_id)) {
+                Ok(n) => forgotten += n,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
+        // Even after a failure: what went before it is gone from the store.
         if forgotten > 0 {
             self.0.joins.reload();
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure> {
@@ -236,12 +244,33 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
     fn purge_safety(&self) -> Result<(), Failure> {
         let now = self.0.now_secs();
         let days = self.0.kept.audit_retention_days;
-        let mut counters = self
-            .0
-            .violations()
+        // The counters' lock is never held across a store transaction: a
+        // message's transaction takes it inside its own (store, then lock).
+        // The groups' windows are read between the two holds; a group
+        // counted meanwhile is pruned by the default window, which keeps
+        // what it just counted.
+        let counters = self.0.violations();
+        let groups = {
+            let mut held = counters.lock().unwrap_or_else(PoisonError::into_inner);
+            if !held.purge_due(now) {
+                return Ok(());
+            }
+            held.groups()
+        };
+        let windows: std::collections::BTreeMap<String, i64> = groups
+            .into_iter()
+            .map(|g| {
+                let window = self.window(&g);
+                (g, window)
+            })
+            .collect();
+        counters
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        violations::purge(&mut counters, now, days, self).map(drop)
+            .unwrap_or_else(PoisonError::into_inner)
+            .prune(now, &|group| {
+                windows.get(group).copied().unwrap_or(DEFAULT_WINDOW)
+            });
+        violations::purge_stored(now, days, self)
     }
 
     /// At most once a minute (`_trim_tables`).

@@ -324,6 +324,38 @@ async fn the_join_ledger_in_memory_is_purged_with_the_store() {
     w.node.stop().await;
 }
 
+/// The safety policy's retention prunes each group's violation counters by
+/// that group's own window, read from its settings: a violation an hour's
+/// window still holds stays past the default window, and goes past its
+/// own.
+#[tokio::test(flavor = "current_thread")]
+async fn violations_are_pruned_by_their_groups_window() {
+    let w = world();
+    let now = w.node.now_secs();
+    let mut hour = serde_json::Map::new();
+    hour.insert("violation_window_secs".into(), Value::from(3600));
+    let group = w.group.clone();
+    w.node
+        .tx(|tx| crate::store::policy::set_safety_overrides(tx, &group, &hour))
+        .unwrap();
+    w.node.violations().lock().unwrap().counted(
+        &w.group,
+        "ac:v0:peer",
+        "rate_limited",
+        now,
+        10,
+        3600,
+    );
+    let held = || w.node.violations().lock().unwrap().snapshot().len();
+    w.at(now + 700);
+    w.node.housekeep().await;
+    assert_eq!(held(), 1, "past the default window, inside the group's");
+    w.at(now + 3600);
+    w.node.housekeep().await;
+    assert_eq!(held(), 0, "past the group's window");
+    w.node.stop().await;
+}
+
 /// A step that fails holds up no other: with the kept secrets' list
 /// unreadable, an expired invite still expires, and the pass ends without
 /// a failure for its caller to meet.
