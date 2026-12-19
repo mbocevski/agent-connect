@@ -9,15 +9,17 @@
 //! under the client's lock. A panic in the core is a transient failure, as
 //! `CoreError` is in the Python.
 //!
+//! A message whose checks before the core mark its group out of sync (an
+//! epoch ahead, a commit labelled as another kind, a malformed commit) is
+//! acked and the group marked, in a transaction of its own
+//! ([`Node::out_of_sync`]).
+//!
 //! What the node doesn't run yet fails closed, each naming the port that
-//! fills it ([`not_ported`]): a knock (the knocks' port), a join request,
-//! a Welcome and marking a group out of sync (the joins' and groups' port),
-//! and a message's effects and its failing alone (N3b). Their frames wait
-//! unacked. So does a message whose checks before the core would mark its
-//! group out of sync after acking it (an epoch ahead, a commit labelled as
-//! another kind): it waits for the groups' port, never acked with its mark
-//! lost. Until the knocks' port says whether a knock waits, a Welcome may
-//! always still come, so a message for a group this node doesn't hold is
+//! fills it ([`not_ported`]): a knock (the knocks' port), a join request
+//! and a Welcome (the joins' port), and a message's effects and its
+//! failing alone (N3b). Their frames wait unacked. Until the knocks' port
+//! says whether a knock waits, a Welcome may always still come, so a
+//! message for a group this node doesn't hold is
 //! parked; parking keeps nothing until the joins' port releases it, so the
 //! message is left unacked and the relay delivers it again. A pending
 //! message's copy stays at the relay (unacked) while its group's pending
@@ -40,7 +42,7 @@ use crate::journal;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::receive::{
-    self, BeforeCore, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
+    self, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
 };
 use crate::settle;
 use crate::store::{groups, inbox, invites};
@@ -63,28 +65,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let handled = receive::handle_env(self, env).await;
         self.leave_scope(saved);
         handled
-    }
-
-    /// Whether the checks before the core would mark the group out of
-    /// sync for `env` (`BeforeCore::EpochAhead`, or a drop with
-    /// `out_of_sync`).
-    fn marks_out_of_sync(&self, group_id: &str, epoch: u64, env: &Value) -> bool {
-        let gid = b64_decode(group_id, "group_id").unwrap_or_default();
-        let checked = receive::before_core(
-            env,
-            &gid,
-            epoch,
-            |ct| Grouping::peek(self, ct).ok_or(()),
-            || Grouping::core_epoch(self, &gid),
-        );
-        matches!(
-            checked,
-            BeforeCore::EpochAhead
-                | BeforeCore::Dropped {
-                    out_of_sync: true,
-                    ..
-                }
-        )
     }
 
     fn group_row(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, Failure> {
@@ -220,13 +200,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
                 .group_row(group_id)?
                 .and_then(|g| u64::try_from(g.epoch).ok())
                 .ok_or_else(|| storage("the group's row is gone"))?;
-            // The checks before the core may mark the group out of sync
-            // after acking the message (an epoch ahead, a commit labelled
-            // as another kind): the groups' port (2c). Until then such a
-            // message waits unacked, its mark never lost.
-            if self.marks_out_of_sync(group_id, epoch, env) {
-                return Err(not_ported("2c groups"));
-            }
             receive::on_group_message(self, group_id, epoch, env).await
         })
     }
@@ -250,14 +223,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Malforming for Node<T, M> {
         Box::pin(async move { emitted })
     }
 
-    /// Marking a group out of sync: the groups' port (2c).
     fn out_of_sync<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a str,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("2c groups")) })
+        let marked = Node::out_of_sync(self, group_id, reason, Some(cause), Vec::new());
+        Box::pin(async move { marked })
     }
 
     /// A malformed join request or Welcome: the joins' port (2c).
@@ -339,14 +312,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
         Box::pin(async move { emitted })
     }
 
-    /// Marking a group out of sync: the groups' port (2c).
     fn out_of_sync<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a str,
+        group_id: &'a str,
+        reason: &'a str,
+        cause: &'a str,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("2c groups")) })
+        let marked = Node::out_of_sync(self, group_id, reason, Some(cause), Vec::new());
+        Box::pin(async move { marked })
     }
 
     fn peek(&self, ct: &[u8]) -> Option<MessageHeader> {
@@ -510,7 +483,122 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::node::test_support::{Native, node, query};
+    use crate::platform::SqlValue;
+    use crate::receive::Dispatching as _;
+
+    /// The group's out-of-sync reason, and its `out_of_sync` events' data.
+    fn marked(node: &Native) -> (Vec<Vec<SqlValue>>, Vec<Vec<SqlValue>>) {
+        (
+            query(node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            query(
+                node,
+                "SELECT data FROM events WHERE type = 'out_of_sync' ORDER BY seq",
+            ),
+        )
+    }
+
+    fn text(v: &str) -> SqlValue {
+        SqlValue::Text(v.into())
+    }
+
+    /// A peer's mailbox id (SPEC §2), from the run's seed.
+    fn mailbox() -> String {
+        agentconnect_core::encoding::b64(
+            &agentconnect_core::Rng::for_test("route-peer-mailbox")
+                .array::<16>()
+                .unwrap(),
+        )
+    }
+
+    /// A `commit` envelope at this instance's epoch whose content is an
+    /// application message (`kind_mismatch`): every member drops it, and its
+    /// group goes out of sync. It is acked, and the mark is kept.
+    #[tokio::test]
+    async fn a_commit_that_isnt_one_is_acked_and_marks_its_group() {
+        let (_dir, node, group) = node();
+        let gid = b64_decode(&group, "group").unwrap();
+        // An application message of this instance's, at the group's epoch.
+        let inner = json!({"v": 0, "sender": node.me(),
+            "instance_id": node.instance().cert().instance_id_hex()});
+        let ct = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            g.seal(&client, inner.to_string().as_bytes()).unwrap()
+        };
+        let env = json!({"v": 0, "kind": "commit", "msg_id": "m-km", "sender": mailbox(),
+            "group_id": group, "epoch": 0, "ct": agentconnect_core::encoding::b64(&ct)});
+        assert_eq!(node.handle_env(&env).await, Ok(()));
+        assert_eq!(node.acks_sent(), 1);
+        assert_eq!(
+            marked(&node),
+            (
+                vec![vec![SqlValue::Integer(1), text("kind_mismatch")]],
+                vec![vec![text(r#"{"reason": "kind_mismatch"}"#)]]
+            )
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox"),
+            [vec![SqlValue::Integer(0)]],
+            "dropped, no inbox row"
+        );
+    }
+
+    /// A malformed commit of a held group: the relay is reported, the group
+    /// goes out of sync (`commit_dropped`), and the envelope is acked.
+    #[tokio::test]
+    async fn a_malformed_commit_is_acked_and_marks_its_group() {
+        let (_dir, node, group) = node();
+        let env = json!({"v": 0, "kind": "commit", "msg_id": "m-mc", "sender": mailbox(),
+            "group_id": group, "epoch": "not a number", "ct": "Y3Q"});
+        assert_eq!(node.handle_env(&env).await, Ok(()));
+        assert_eq!(node.acks_sent(), 1);
+        assert_eq!(
+            marked(&node),
+            (
+                vec![vec![SqlValue::Integer(1), text("commit_dropped")]],
+                vec![vec![text(r#"{"reason": "commit_dropped"}"#)]]
+            )
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'relay_misbehaviour'"
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
+    }
+
+    /// The receive path's mark (`Grouping::out_of_sync`): the group's row
+    /// and its event with the mark's cause.
+    #[tokio::test]
+    async fn the_receive_paths_mark_keeps_its_reason_and_cause() {
+        let (_dir, node, group) = node();
+        let cause = format!("out_of_sync/{group}/epoch_ahead/0");
+        assert_eq!(
+            Grouping::out_of_sync(&node, &group, "epoch_ahead", &cause).await,
+            Ok(())
+        );
+        assert_eq!(
+            marked(&node),
+            (
+                vec![vec![SqlValue::Integer(1), text("epoch_ahead")]],
+                vec![vec![text(r#"{"reason": "epoch_ahead"}"#)]]
+            )
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE event_id IS NOT NULL"
+            ),
+            [vec![SqlValue::Integer(1)]],
+            "the event is named by its cause"
+        );
+    }
 
     /// A panic in the core is a transient failure, retried; a refusal keeps
     /// its kind.

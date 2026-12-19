@@ -471,9 +471,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     ) -> BoxFuture<'a, Result<(), Stop>> {
         Box::pin(async move {
             self.node
-                .transact(Some(group_id), |t| {
-                    Node::mark_out_of_sync(t, group_id, reason, Some(cause), Vec::new())
-                })
+                .out_of_sync(group_id, reason, Some(cause), Vec::new())
                 .map_err(stop_of)
         })
     }

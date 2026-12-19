@@ -310,7 +310,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// A failure in an active group: a commit whose bookkeeping never ran
     /// (`unapplied`: merged by the core, or this member behind) marks the
-    /// group out of sync (the groups' port), a merged commit ends the
+    /// group out of sync and closes its invites, a merged commit ends the
     /// earlier epoch's SAS runs, and the loop guard decides on the
     /// message's hop.
     fn follow_failed(
@@ -324,8 +324,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let etype = event.and_then(|e| e.get("type")).and_then(Value::as_str);
         let merged = matches!(etype, Some("commit" | "own_commit_confirmed" | "removed"));
         if unapplied && !group.out_of_sync {
-            // The group out of sync and its invites closed.
-            return Err(not_ported("groups"));
+            // Merged, the bookkeeping that follows a commit was skipped; not
+            // merged, this member is behind the group. Either way its view
+            // can't be trusted, nor can its commits land, so its invites
+            // close.
+            let group_id = &group.group_id;
+            Self::mark_out_of_sync(t, group_id, "commit_unapplied", None, Vec::new())?;
+            let host = super::groups::GroupsHost::new(t);
+            crate::groups::close_invites(&host, group_id, false)
+                .map_err(|e| host.failure(group_id, e))?;
         }
         if merged && etype != Some("removed") {
             // SPEC 11.3: the earlier epoch's SAS runs end with it.
@@ -1045,21 +1052,99 @@ mod tests {
         assert_eq!(passed, Ok(()));
     }
 
+    /// A commit the core merged, or one this member is behind on, that
+    /// fails alone (`commit_unapplied`): its group is marked out of sync
+    /// and its open invites close (`revoking`, the replica ones too), with
+    /// the failure's record, in one transaction. A group already out of
+    /// sync is neither marked again nor its invites closed.
+    #[test]
+    fn a_commit_left_unapplied_marks_its_group_and_closes_its_invites() {
+        let (_dir, node, group) = node();
+        let add = |invite_id: &str, group_id: &str, replica: bool| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| {
+                    store::invites::add_invite(
+                        tx,
+                        &store::invites::NewInvite {
+                            invite_id,
+                            group_id,
+                            expires_at: 1_900_000_000,
+                            max_uses: 1,
+                            status: "open",
+                            replica,
+                            instance: None,
+                            pinned_only: false,
+                            no_fallback: false,
+                            or_introduced: false,
+                        },
+                        0,
+                    )
+                })
+                .unwrap();
+        };
+        add("inv-a", &group, false);
+        add("inv-r", &group, true);
+        add("inv-other", "b3RoZXItZ3JvdXAtaWQtaGVyZQ", false);
+        let statuses = || {
+            query(
+                &node,
+                "SELECT invite_id, status FROM invites ORDER BY invite_id",
+            )
+        };
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let merged = json!({"type": "commit", "committer": {"identity": "ac:v0:peer"}});
+        assert_eq!(
+            node.fail_message(&commit, &failure(), Some(&merged), None, true),
+            Ok("failed".into())
+        );
+        assert_eq!(
+            query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            [vec![SqlValue::Integer(1), text("commit_unapplied")]]
+        );
+        assert_eq!(
+            events(&node, "out_of_sync"),
+            [json!({"reason": "commit_unapplied"})]
+        );
+        assert_eq!(
+            statuses(),
+            [
+                vec![text("inv-a"), text("revoking")],
+                vec![text("inv-other"), text("open")],
+                vec![text("inv-r"), text("revoking")],
+            ]
+        );
+        assert_eq!(
+            query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-c'"),
+            [vec![text("failed")]]
+        );
+
+        // Out of sync already: the next one is only recorded.
+        add("inv-b", &group, false);
+        let again = json!({"v": 0, "kind": "commit", "msg_id": "m-c2", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&again, &failure(), Some(&merged), None, true),
+            Ok("failed".into())
+        );
+        assert_eq!(events(&node, "out_of_sync").len(), 1);
+        assert_eq!(statuses()[1], [text("inv-b"), text("open")]);
+    }
+
     /// What the node doesn't run yet keeps the message waiting, nothing
-    /// written: a commit the core merged (its group marked out of sync), a
-    /// Welcome the core joined (its group recorded), and a message whose
-    /// hop trips the loop guard (its pause).
+    /// written: a Welcome the core joined (its group recorded), and a
+    /// message whose hop trips the loop guard (its pause).
     #[test]
     fn a_failure_whose_port_is_missing_waits_and_writes_nothing() {
         let (_dir, node, group) = node();
         let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
             "group_id": group, "epoch": 0, "ct": "Y3Q"});
-        let merged = json!({"type": "commit", "committer": {"identity": "ac:v0:peer"}});
         let joined = (group.clone(), None);
         let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
         let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
         for (env, event, joined, port) in [
-            (&commit, Some(&merged), None, "groups"),
             (&commit, None, Some(&joined), "groups"),
             (&looping, Some(&looped), None, "loop guard"),
         ] {

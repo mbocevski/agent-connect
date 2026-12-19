@@ -57,6 +57,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         t.emit(Some(group_id), "out_of_sync", cause, &Json::Object(fields))
     }
 
+    /// [`Self::mark_out_of_sync`] in a transaction of its own, for the hosts
+    /// that mark a group outside one (the receive path's, the frames' and
+    /// the commits').
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub(super) fn out_of_sync(
+        &self,
+        group_id: &str,
+        reason: &str,
+        cause: Option<&str>,
+        data: Vec<(String, Json)>,
+    ) -> Result<(), Failure> {
+        self.transact(Some(group_id), |t| {
+            Self::mark_out_of_sync(t, group_id, reason, cause, data)
+        })
+    }
+
     /// The relay refused a send to `group_id` with `code`
     /// (`on_group_refused`; the module's docs).
     ///

@@ -951,10 +951,6 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // An envelope that isn't one is dropped as malformed; with no msg_id,
     // there is nothing to ack.
     node.handle_env(&json!({})).await.unwrap();
-    assert!(not_ported(
-        Dispatching::out_of_sync(&node, &group, "r", agentconnect_runtime::pyjson::Json::Null)
-            .await
-    ));
     assert!(node.forget_join_secrets().is_err());
     let joined = Write::JoinedOutOfSync {
         group_id: group.clone(),
@@ -1529,10 +1525,36 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         r.event == "not_ported" && r.fields.iter().any(|(k, v)| k == "owner" && v == "floor")
     }));
 
-    // The checks before the core would mark the group out of sync after
-    // acking: from an epoch ahead of the one the store holds, and an
-    // application message labelled a commit. Until the groups' port marks
-    // it, each waits unacked, and never reaches the core.
+    // The checks before the core mark the group out of sync, after acking:
+    // from an epoch ahead of the one the store holds, and an application
+    // message labelled a commit. Neither reaches the core, and each mark is
+    // kept.
+    let marked = || {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT out_of_sync_reason FROM groups WHERE group_id = ?",
+                    &[SqlValue::Text(group_id.clone())],
+                )
+            })
+            .unwrap()
+            .remove(0)
+            .remove(0)
+    };
+    let in_sync = || {
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET out_of_sync = 0, out_of_sync_reason = NULL \
+                     WHERE group_id = ?",
+                    &[SqlValue::Text(group_id.clone())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    };
     let set_epoch = |e: u64| {
         databases
             .store()
@@ -1550,24 +1572,26 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     };
     let ahead = group.seal(&peer, &inner).unwrap();
     set_epoch(epoch - 1);
-    let waits = node
-        .handle_env(&env("m-ahead", &sender, &ahead))
+    node.handle_env(&env("m-ahead", &sender, &ahead))
         .await
-        .unwrap_err();
-    assert_eq!(waits.kind, Kind::NotServed);
+        .unwrap();
+    assert_eq!(node.acks_sent(), 2, "acked");
+    assert_eq!(marked(), SqlValue::Text("epoch_ahead".into()));
     set_epoch(epoch);
+    in_sync();
     let mut labelled = env("m-labelled", &sender, &ahead);
     labelled["kind"] = json!("commit");
-    let waits = node.handle_env(&labelled).await.unwrap_err();
-    assert_eq!(waits.kind, Kind::NotServed);
-    assert_eq!(node.acks_sent(), 1, "neither acked");
+    node.handle_env(&labelled).await.unwrap();
+    assert_eq!(node.acks_sent(), 3, "acked");
+    assert_eq!(marked(), SqlValue::Text("kind_mismatch".into()));
+    in_sync();
     assert_eq!(pending().len(), 1, "neither at the core");
 
     // Not an MLS message: acked and dropped, its sender unchecked.
     node.handle_env(&env("m-2", &sender, b"not mls"))
         .await
         .unwrap();
-    assert_eq!(node.acks_sent(), 2);
+    assert_eq!(node.acks_sent(), 4);
     assert_eq!(inbox(), SqlValue::Integer(0));
 
     // What the core's refusals mean: a transient failure is retried,
@@ -1581,11 +1605,11 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .unwrap_err();
     assert_eq!(retried.kind, Kind::Transient);
     assert_eq!(retried.group_id.as_deref(), Some(group_id.as_str()));
-    assert_eq!(node.acks_sent(), 2);
+    assert_eq!(node.acks_sent(), 4);
     Grouping::rejected(&node, &group_id, &real, &refusal("duplicate"))
         .await
         .unwrap();
-    assert_eq!(node.acks_sent(), 3);
+    assert_eq!(node.acks_sent(), 5);
     // The node's own message, echoed back by the relay: the core knows it
     // as its own, and its effects record it done; its journal entry is
     // consumed and the relay's copy acked.
@@ -1601,7 +1625,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         own_group.seal(&client, &mine).unwrap()
     };
     node.handle_env(&env("m-own", &own, &echo)).await.unwrap();
-    assert_eq!(node.acks_sent(), 4);
+    assert_eq!(node.acks_sent(), 6);
     let own_row = databases
         .store()
         .transaction(|tx| {
@@ -1955,20 +1979,16 @@ async fn a_corrupt_row_fails_its_message_alone() {
 
 /// Every path the node doesn't run yet fails closed: the message waits,
 /// unacked, retried without being counted, and the log names the port that
-/// fills it. A malformed commit of a held group is reported, then waits for
-/// marking its group out of sync (the groups' port); a malformed join
-/// request waits for the joins' port; a merged commit failing alone waits
-/// for the groups' port to mark its group out of sync.
+/// fills it: a malformed join request waits for the joins' port.
 #[tokio::test]
 async fn each_unported_path_waits_unacked_and_names_its_port() {
     use agentconnect_runtime::inbound::{Failure, Kind};
-    use agentconnect_runtime::receive::{Dispatching, Finishing, Grouping};
+    use agentconnect_runtime::receive::Dispatching;
 
     let _ = records();
     let (dir, keys) = fixture();
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
-    let group = expected()["group_id"].as_str().unwrap().to_owned();
     let waits = |result: Result<(), Failure>, owner: &str| {
         let failure = result.unwrap_err();
         assert_eq!(failure.kind, Kind::NotServed, "{owner}");
@@ -1979,29 +1999,9 @@ async fn each_unported_path_waits_unacked_and_names_its_port() {
         assert!(named, "the log names {owner}");
     };
 
-    let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "PeerMailbox-0000000000",
-        "group_id": group, "epoch": "not a number", "ct": "Y3Q"});
-    waits(node.handle_env(&commit).await, "2c groups");
     let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "PeerMailbox-0000000000",
         "ct": "Y3Q", "to": "not a list"});
     waits(node.handle_env(&join).await, "2c joins");
-    waits(
-        Grouping::out_of_sync(&node, &group, "epoch_ahead", "c").await,
-        "2c groups",
-    );
-    // A commit the core merged that fails alone waits to mark its group out
-    // of sync and close its invites (the groups' port).
-    let failure = Failure {
-        kind: Kind::Fails,
-        group_id: None,
-        reason: "ValueError".into(),
-    };
-    waits(
-        Finishing::fail_message(&node, &commit, &json!({"type": "commit"}), failure)
-            .await
-            .map(drop),
-        "groups",
-    );
     assert_eq!(node.acks_sent(), 0, "none acked");
     node.stop().await;
 }
