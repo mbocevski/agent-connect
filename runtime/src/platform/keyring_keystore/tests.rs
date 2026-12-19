@@ -206,6 +206,19 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     };
     let open = "import sys, pathlib; from agentconnect.keystore import open_keystore; \
                 k = open_keystore('keyring', pathlib.Path(sys.argv[1]));";
+    // DIAGNOSTIC, second run: the other direction first. The Python writes,
+    // the Rust reads with no prompt allowed: what does the read answer?
+    step("python put first");
+    python(&format!(
+        "{open} k.put('instance', bytes.fromhex('{}'))",
+        agentconnect_core::encoding::hex(&secret)
+    ));
+    step("rust get first");
+    let first = store.get("instance");
+    eprintln!(
+        "DIAG rust get of the Python's entry: {:?}",
+        first.as_ref().map(Option::is_some)
+    );
     // The Rust writes, the Python reads.
     step("rust put identity");
     let put = store.put("identity", &secret);
