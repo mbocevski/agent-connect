@@ -772,6 +772,21 @@ mod tests {
                 r#"{"reason": "queue_overflow", "msg_id": "m-o", "epoch": 0}"#.into()
             )]]
         );
+        // More overflows, whatever the relay puts in them, are acked and
+        // mark nothing more: a group out of sync is told once.
+        for i in 0..4 {
+            let again = json!({"t": "queue_overflow", "group_id": group,
+                "msg_id": format!("m-{i}"), "epoch": {"big": [1, 2, 3]}, "lost": "handshake"});
+            assert_eq!(crate::receive::dispatch_frame(&node, &again).await, Ok(()));
+        }
+        assert_eq!(node.acks_sent(), 5);
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'out_of_sync'"
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
     }
 
     /// A frame that waits on something the node doesn't serve (a path not
