@@ -35,7 +35,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// dropped is logged and the route goes on: one bad item locks the
     /// human out of no other, and an item past its window still can't be
     /// approved (`expired`).
-    fn held_route<R>(
+    pub(super) fn held_route<R>(
         &self,
         held_route: impl FnOnce(&NodeHolds<'_, '_, T, M>) -> Result<R, RouteError>,
     ) -> Result<R, ApiError> {

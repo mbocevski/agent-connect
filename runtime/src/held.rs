@@ -803,6 +803,24 @@ pub fn held_messages<H: HeldRoutes + ?Sized>(
     Ok(out)
 }
 
+/// The agent's own held sends, metadata only (`AgentApi.approvals`'
+/// `held_messages(direction="out")`): never a peer's message, whose
+/// sender, msg id and task would tell the agent what the policy did (SPEC
+/// 10.2), nor an item set aside. An item past its window is not listed.
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn own_held_sends<H: HeldRoutes + ?Sized>(host: &H) -> Result<Vec<Json>, RouteError> {
+    let now = host.now();
+    Ok(host
+        .held_rows()?
+        .iter()
+        .filter(|r| held_shown(r, now, Some("out")))
+        .map(|r| Json::Object(listed(r)))
+        .collect())
+}
+
 /// The refusal for an item set aside: it can't be read, approved or
 /// rejected.
 fn set_aside_refusal() -> RouteError {

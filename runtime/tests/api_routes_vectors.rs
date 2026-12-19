@@ -224,9 +224,10 @@ fn node(
         .unwrap();
     }
     let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
-    // The listing manager and the knocker's side, as the Python runtime
-    // always has them.
+    // The listing manager, the knocker's side and the door owner's knock
+    // service, as the Python runtime always has them.
     node.start_knocker(&cfg);
+    node.start_knocks();
     node.start_listings(&cfg, &*spawn).unwrap();
     if !adapters.is_empty() {
         let settings = Settings {

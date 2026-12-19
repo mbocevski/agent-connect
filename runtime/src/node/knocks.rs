@@ -1112,7 +1112,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the database; once only. A ledger that can't be read leaves it
     /// unstarted: every knock then waits unacked, and the relay delivers it
     /// again.
-    pub(super) fn start_knocks(self: &Arc<Self>) {
+    pub fn start_knocks(self: &Arc<Self>) {
         if self.knocking.knocks.get().is_some() {
             return;
         }

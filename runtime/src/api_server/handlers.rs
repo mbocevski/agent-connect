@@ -93,7 +93,7 @@ route_groups! {
 
     groups,
 
-    // held
+    held,
 
     invites,
 
