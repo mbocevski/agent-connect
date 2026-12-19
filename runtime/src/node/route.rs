@@ -567,6 +567,26 @@ mod tests {
             [vec![SqlValue::Integer(1)]],
             "reported once"
         );
+        // Delivered again (an ack lost) and under fresh ids: acked, and
+        // neither the alert nor the mark is repeated.
+        let mut again = vec![env.clone(), env.clone()];
+        for msg_id in ["m-km2", "m-km3"] {
+            let mut fresh = env.clone();
+            fresh["msg_id"] = json!(msg_id);
+            again.push(fresh);
+        }
+        for env in &again {
+            assert_eq!(node.handle_env(env).await, Ok(()));
+        }
+        assert_eq!(node.acks_sent(), 5);
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events \
+                 WHERE type IN ('relay_misbehaviour', 'out_of_sync')"
+            ),
+            [vec![SqlValue::Integer(2)]]
+        );
         assert_eq!(
             query(&node, "SELECT COUNT(*) FROM inbox"),
             [vec![SqlValue::Integer(0)]],
