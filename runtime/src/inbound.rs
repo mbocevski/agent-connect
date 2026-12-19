@@ -40,7 +40,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agentconnect_core::clock::Clock;
 use serde_json::Value;
@@ -415,8 +415,11 @@ pub async fn fail_frame<F: FrameFailing + ?Sized>(
 pub struct Counter<'a, A, C> {
     attempts: &'a A,
     clock: &'a C,
-    counted: Mutex<HashSet<String>>,
+    counted: Arc<Mutex<HashSet<String>>>,
 }
+
+/// What a frame has counted so far ([`Counter`]), for counters that share it.
+pub type Counted = Arc<Mutex<HashSet<String>>>;
 
 impl<A, C> std::fmt::Debug for Counter<'_, A, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -427,10 +430,18 @@ impl<A, C> std::fmt::Debug for Counter<'_, A, C> {
 impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
     /// Counting in `attempts`, stamped by `clock`.
     pub fn new(attempts: &'a A, clock: &'a C) -> Self {
+        Self::sharing(attempts, clock, Counted::default())
+    }
+
+    /// Counting in `attempts`, stamped by `clock`, with what the frame has
+    /// counted in `counted`: a counter made apart from the worker's (the
+    /// journal replay's, which the worker's frames reach only through the
+    /// runtime) counts a handling once with it.
+    pub fn sharing(attempts: &'a A, clock: &'a C, counted: Counted) -> Self {
         Self {
             attempts,
             clock,
-            counted: Mutex::new(HashSet::new()),
+            counted,
         }
     }
 
