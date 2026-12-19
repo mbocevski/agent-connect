@@ -17,7 +17,9 @@
 //! evicted, or that a route failed by its kind.
 
 pub mod gate;
+mod handlers;
 pub mod head;
+pub mod params;
 pub mod pending;
 pub mod reply;
 pub mod router;
