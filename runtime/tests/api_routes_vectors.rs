@@ -33,6 +33,7 @@ use agentconnect_runtime::delivery::{
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::Seeded;
+use agentconnect_runtime::node::api::Isolation;
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
     Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, Spawn, SqlValue, Storage,
@@ -53,6 +54,7 @@ const FILES: &[&str] = &[
     "runtime-api-routes-groups.json",
     "runtime-api-routes-group-info.json",
     "runtime-api-routes-group-info-tier.json",
+    "runtime-api-routes-rules.json",
 ];
 
 fn testdata(name: &str) -> PathBuf {
@@ -211,6 +213,14 @@ fn node(
             }) as Arc<dyn Adapter>
         })
         .collect();
+    if file["rules_active"].as_bool().unwrap() {
+        // As the separate-OS-user mode's start-up check sets it.
+        node.set_isolation(Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+    }
     if !adapters.is_empty() {
         let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
         let settings = Settings {
@@ -315,6 +325,24 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
                         "{label}"
                     );
                 }
+                "same_unordered" => {
+                    // A known difference, key order only: the same status and
+                    // the same JSON, its objects' keys in another order.
+                    let want = &case["answer"];
+                    let got_json: Value = serde_json::from_str(&body).unwrap();
+                    let want_json: Value =
+                        serde_json::from_str(want["body"].as_str().unwrap()).unwrap();
+                    assert_eq!(
+                        (u64::from(got.status), got_json),
+                        (want["status"].as_u64().unwrap(), want_json),
+                        "{label}"
+                    );
+                    assert_ne!(
+                        body.as_str(),
+                        want["body"].as_str().unwrap(),
+                        "{label}: answered alike now, so record it as same"
+                    );
+                }
                 "not_ported" => {
                     assert_eq!(
                         (got.status, got.payload.get("code")),
@@ -373,7 +401,7 @@ fn missing_admission_cases(cases: &[Value], bound: &[&str]) -> Vec<String> {
             (*w, *s, *h, *r) == (tuple.0.as_str(), tuple.1.as_str(), tuple.2, tuple.3)
         });
         let pins = match case["kind"].as_str().unwrap() {
-            "same" => true,
+            "same" | "same_unordered" => true,
             "rust_differs" => refused,
             _ => false,
         };

@@ -1,0 +1,5 @@
+{
+  "description": "What the Python's local API answers the human's standing-rule routes (GET /v0/trust/rules, GET and DELETE /v0/trust/rules/{name}, POST /v0/trust/rules/preview, POST /v0/trust/rules, POST /v0/trust/rules/{name}/disable), routed, admitted and run by agentconnect.runtime.api.ApiServer on a copy of testdata/data-dir with standing rules counting, after the file's setup rows (an owner-domain rule), one case after another: the daemon's pinned rule previewed, committed with the preview's hash, disabled and removed, each read back. Each case's token by kind only, its socket, the separate-OS-user gate's verdicts and its body, and the status and JSON answered; the Rust node answers each alike. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_routes_rules.py, with _api_routes.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its router (runtime/tests/api_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

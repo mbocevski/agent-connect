@@ -19,6 +19,9 @@ A case's ``kind``:
 - ``rust_differs``: a deliberate difference, the Rust answer in ``rust``
   (an integer past an ``i64``, which the Python takes and its store can't
   bind: a 500 there, a 400 on the node).
+- ``same_unordered``: a known difference in key order only: the same status
+  and the same JSON, an object's keys in another order on the node (a
+  service of the node's that answers from a map that sorts its keys).
 - ``not_ported``: the Python serves it, the node doesn't yet (a seam, or
   the event stream): it answers ``501 not_ported``, and the case turns
   ``same`` with the port that serves it.
@@ -45,6 +48,7 @@ from typing import Any
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.identity import Seeded
+from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer, Connection
@@ -64,6 +68,7 @@ RELAY_HOST = "127.0.0.1:1"
 SAME = "same"
 RUST_DIFFERS = "rust_differs"
 NOT_PORTED = "not_ported"
+SAME_UNORDERED = "same_unordered"
 
 
 def case(  # noqa: PLR0913 - a request's every part, named
@@ -181,6 +186,7 @@ async def _run(
     setup: list[list[Any]],
     cases: list[dict[str, Any]],
     adapters: list[tuple[str, bool]],
+    rules_active: bool,
 ) -> list[str]:
     seed = json.loads((root / "testdata" / "data-dir.json").read_text())["seed"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -204,6 +210,10 @@ async def _run(
             serve_api=False,
         )
         engine = rt._engine
+        if rules_active:
+            # Standing rules count, as the separate-OS-user mode's start-up
+            # check finds them with a config file root owns.
+            engine.rules.gate = PeerGate(enabled=True, config_locked=True)
         with engine.store.tx():
             for q, params in setup:
                 engine.store._db.execute(q, params)
@@ -224,21 +234,24 @@ async def _run(
         return list(config.adapter_names)
 
 
-def record(
+def record(  # noqa: PLR0913 - the file's every setting, named
     root: Path,
     about: str,
     setup: list[list[Any]],
     cases: list[dict[str, Any]],
     adapters: list[tuple[str, bool]] | None = None,
+    *,
+    rules_active: bool = False,
 ) -> dict[str, Any]:
     """The file: the runtime's adapters (each name, and whether it is a
-    restricted tier's endpoint) and the config's, the setup's rows, then
-    each case with what the Python answered."""
+    restricted tier's endpoint) and the config's, whether standing rules
+    count, the setup's rows, then each case with what the Python
+    answered."""
     names = [c["name"] for c in cases]
     if len(set(names)) != len(names):
         raise RuntimeError("two cases share a name")
     adapters = adapters or []
-    config_adapters = asyncio.run(_run(root, setup, cases, adapters))
+    config_adapters = asyncio.run(_run(root, setup, cases, adapters, rules_active))
     return {
         "about": about,
         "start": START,
@@ -246,6 +259,7 @@ def record(
         "relay_host": RELAY_HOST,
         "adapters": [{"name": n, "restricted": r} for n, r in adapters],
         "config_adapters": config_adapters,
+        "rules_active": rules_active,
         "setup": setup,
         "cases": cases,
     }
