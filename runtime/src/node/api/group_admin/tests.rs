@@ -541,3 +541,51 @@ async fn a_restricted_leave_is_judged_by_the_tiers_view() {
         "leaving"
     );
 }
+
+/// The human's answer to the owner's close (`Engine.stay`): the close no
+/// longer waits, so the agent may leave on its own again; the answer is
+/// `staying`. A group that isn't active is `404 not_found`, and nothing is
+/// written.
+#[tokio::test]
+async fn the_human_stays_and_the_agent_may_leave_again() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    node.tx(|tx| crate::store::kv::set(tx, &format!("close_pending/{group}"), "1"))
+        .unwrap();
+    let answer = node.stay(&human, &group).unwrap();
+    assert_eq!(Value::from(&answer), json!({"status": "staying"}));
+    assert_eq!(
+        kv_of(&node, &format!("close_pending/{group}")).as_deref(),
+        Some("")
+    );
+    assert_ne!(
+        node.leave(&Caller::Agent, &group).map_err(|e| e.code),
+        Err("human_decides".to_owned())
+    );
+    node.tx(|tx| {
+        tx.execute(
+            "UPDATE groups SET status = 'left' WHERE group_id = ?",
+            &[SqlValue::Text(group.clone())],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    node.tx(|tx| crate::store::kv::set(tx, &format!("close_pending/{group}"), "1"))
+        .unwrap();
+    for gid in [group.as_str(), "nowhere"] {
+        let refused = node.stay(&human, gid).unwrap_err();
+        assert_eq!(
+            (
+                refused.status,
+                refused.code.as_str(),
+                refused.message.as_str()
+            ),
+            (404, "not_found", "no such active group")
+        );
+    }
+    assert_eq!(
+        kv_of(&node, &format!("close_pending/{group}")).as_deref(),
+        Some("1")
+    );
+}

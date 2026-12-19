@@ -8,6 +8,7 @@
 //! it. A name it doesn't know is not on the node yet, and its route answers
 //! `501 not_ported`.
 
+mod groups;
 mod invites;
 mod reads;
 mod safety;
@@ -56,6 +57,13 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_revoke" => invites::revoke(node, req),
         "_inspect" => invites::inspect(node, req),
         "_accept" => invites::accept(node, req),
+        "_create_group" => groups::create(node, req),
+        "_policy" => groups::policy(node, req),
+        "_role" => groups::role(node, req),
+        "_owner" => groups::owner(node, req),
+        "_remove" => groups::remove(node, req),
+        "_leave" => groups::leave(node, req),
+        "_stay" => groups::stay(node, req),
         _ => return None,
     })
 }
@@ -75,6 +83,13 @@ pub(super) const SERVED: &[&str] = &[
     "_revoke",
     "_inspect",
     "_accept",
+    "_create_group",
+    "_policy",
+    "_role",
+    "_owner",
+    "_remove",
+    "_leave",
+    "_stay",
 ];
 
 /// A refusal of `status`, `code` and `message`.

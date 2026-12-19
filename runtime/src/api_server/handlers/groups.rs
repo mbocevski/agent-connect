@@ -1,0 +1,89 @@
+//! The routes that make and change a group: `POST /v0/groups`, and a
+//! group's `policy`, a member's `role`, its `owner`, a member's `remove`,
+//! `leave` and `stay` (`ApiServer._create_group`, `_policy`, `_role`,
+//! `_owner`, `_remove`, `_leave`, `_stay`). The node's methods read their
+//! bodies and keep the human's changes the human's, as the Python's
+//! handlers do.
+
+use super::{Request, Served, human_only, ready};
+use crate::node::Node;
+use crate::node::api::Caller;
+use crate::platform::{Timer, Transport};
+
+/// `POST /v0/groups`.
+pub(super) fn create<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    ready(node.create_group(&req.caller, &req.body))
+}
+
+/// `POST /v0/groups/{gid}/policy`.
+pub(super) fn policy<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    ready(node.change_policy(&req.caller, req.params.path("gid"), &req.body))
+}
+
+/// `POST /v0/groups/{gid}/members/{identity}/role`.
+pub(super) fn role<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.set_role(
+        human,
+        req.params.path("gid"),
+        req.params.path("identity"),
+        &req.body,
+    ))
+}
+
+/// `POST /v0/groups/{gid}/owner`.
+pub(super) fn owner<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.transfer_ownership(human, req.params.path("gid"), &req.body))
+}
+
+/// `POST /v0/groups/{gid}/members/{identity}/remove`.
+pub(super) fn remove<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.remove_member(
+        human,
+        req.params.path("gid"),
+        req.params.path("identity"),
+        &req.body,
+    ))
+}
+
+/// `POST /v0/groups/{gid}/leave`.
+pub(super) fn leave<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    ready(node.leave(&req.caller, req.params.path("gid")))
+}
+
+/// `POST /v0/groups/{gid}/stay`.
+pub(super) fn stay<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.stay(human, req.params.path("gid")))
+}
