@@ -446,8 +446,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         Node::apply_effects(self, path, env, event, from_relay)
     }
 
-    /// The node keeps no view of a group apart from the core and the store.
-    fn refresh(&self, _: &str) {}
+    /// The store's view of the group follows the core again, in a
+    /// transaction of its own (`Engine._refresh`); a failure is logged and
+    /// changes nothing.
+    fn refresh(&self, group_id: &str) {
+        self.refresh_view(group_id);
+    }
 
     /// A message failing alone, its sender checked by the core
     /// (`_fail_message`).

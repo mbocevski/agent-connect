@@ -389,6 +389,21 @@ pub(super) fn triggers<T: Transport + 'static, M: Timer + 'static>(
     host.settled(group_id, triggers)
 }
 
+/// Give `group_id` a floor row with nobody holding the floor if it has
+/// none (`FloorService.ensure`), in `t`.
+///
+/// # Errors
+///
+/// The register's failure, as [`accept`]'s.
+pub(super) fn ensure<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let mut host = FloorHost::new(t);
+    let ensured = register::ensure(&mut host, group_id);
+    host.settled(group_id, ensured)
+}
+
 /// Whether a received `control.floor` is valid on the facts of the epoch
 /// it was sent in (`FloorService.judge` answering a write), in its
 /// message's transaction: one that isn't is ignored (SPEC §9.3).
