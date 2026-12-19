@@ -53,7 +53,8 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> Proposer<'a, T, M> {
     }
 
     /// `f` over the group in the core, under the client lock alone; a
-    /// failure of the core that may pass is retried, a stopped node too.
+    /// failure of the core that may pass is retried, a stopped node too, and
+    /// a panic fails the row.
     fn core<R>(
         &self,
         group_id: &str,
@@ -74,7 +75,9 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> Proposer<'a, T, M> {
                 None => Err(agentconnect_core::Error::Malformed("unknown group id")),
             }
         }))
-        .map_err(|_| Stop::Transient)?;
+        // A panic would repeat on every try: the row fails rather than wait
+        // for ever.
+        .map_err(|_| Stop::Error("core_panic".into()))?;
         match answer {
             Err(e) if e.kind() == ErrorKind::Transient => Err(Stop::Transient),
             answer => Ok(answer),
