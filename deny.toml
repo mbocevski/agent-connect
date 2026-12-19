@@ -10,6 +10,9 @@ yanked = "deny"
 # providers depend on the fixed releases. Don't ignore them again.
 ignore = [
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained; build-time only, via libcrux's hax-lib-macros" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained, not vulnerable; via keyring's Linux Secret Service store (zbus), the store Python's keyring uses, so entries stay shared at the cut-over" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained, not vulnerable; via keyring's Linux Secret Service store (zbus), the store Python's keyring uses, so entries stay shared at the cut-over" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained, not vulnerable; build-time proc-macro via keyring's Linux Secret Service store (zbus), the store Python's keyring uses, so entries stay shared at the cut-over" },
     # TEMPORARY, approved 2026-12-04 (replacing RUSTSEC-2026-0459, the same
     # kind of issue in rusqlite 0.37's SQLite). Remove it once refinery
     # supports rusqlite 0.43 and an openmls_sqlite_storage release depends on
