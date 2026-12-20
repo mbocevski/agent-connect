@@ -340,13 +340,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 let this = agentconnect_core::InviteLink::parse(&url)
                     .ok()
                     .map(|link| link.secret().id_b64());
-                let others = self
+                let pending = self
                     .tx(|tx| crate::store::invites::pending_joins(tx))
-                    .map_err(|f| internal(&f.reason))?
-                    .iter()
-                    .filter(|j| Some(&j.invite_id) != this.as_ref())
-                    .count();
-                if others >= invites::MAX_AGENT_PENDING_JOINS {
+                    .map_err(|f| internal(&f.reason))?;
+                // Accepting a pending join again replaces it: never bounded.
+                let replaced = pending.iter().any(|j| Some(&j.invite_id) == this.as_ref());
+                if !replaced && pending.len() >= invites::MAX_AGENT_PENDING_JOINS {
                     return Err(invites::too_many_joins());
                 }
                 invites::accept_invite(&self.agent_invites_host(), &url, name).await
