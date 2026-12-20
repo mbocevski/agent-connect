@@ -1629,7 +1629,8 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     (
         409,
         "bad_invite",
-        "The relay's metadata for the invite isn't valid: its expiry isn't a time.",
+        "The relay's metadata for the invite gives no expiry an invite can have: none, "
+        "one that isn't a time, or one later than 7 days ahead.",
     ),
     (
         409,
