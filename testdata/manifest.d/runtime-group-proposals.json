@@ -1,0 +1,5 @@
+{
+  "description": "How a leave proposal's outbox row runs (GroupService.run_proposal), recorded over scripted stand-ins: the calls made to the core, the store and the relay, in order, and the answer (done, failed, or the error raised). Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_proposals.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/group_proposal_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

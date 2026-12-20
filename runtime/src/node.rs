@@ -95,6 +95,7 @@ mod listing;
 mod mismatch;
 mod notify;
 mod outbox;
+mod proposals;
 mod refusals;
 mod replay;
 mod route;
