@@ -155,6 +155,55 @@ fn a_keyring_failure_is_told_by_its_kind() {
     assert_eq!(no_prompt(|| Ok(7)), Ok(7));
 }
 
+/// What the keyring answers, as the keystore takes it: a password read is
+/// the password, nothing for no entry, or a failure by its kind; a deletion
+/// says whether there was an entry.
+#[test]
+fn the_keyrings_answers_are_taken_by_kind() {
+    let password = "cGFzc3dvcmQ=".to_owned();
+    assert_eq!(
+        got(Ok(password.clone())).unwrap().as_deref(),
+        Some(&password)
+    );
+    assert_eq!(got(Err(keyring::Error::NoEntry)), Ok(None));
+    assert_eq!(
+        got(Err(keyring::Error::NoDefaultStore)),
+        Err(KeyStoreError::Backend("keyring: no usable keyring".into()))
+    );
+    assert_eq!(deleted(Ok(())), Ok(true));
+    assert_eq!(deleted(Err(keyring::Error::NoEntry)), Ok(false));
+    assert_eq!(
+        deleted(Err(keyring::Error::NoDefaultStore)),
+        Err(KeyStoreError::Backend("keyring: no usable keyring".into()))
+    );
+}
+
+/// Opening the keyring's keystore touches no entry: it takes the data
+/// directory's scope, and a directory that can't be resolved, or whose path
+/// isn't text, has none.
+#[test]
+fn opening_takes_the_scope_and_touches_no_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = KeyringKeyStore::open(dir.path()).unwrap();
+    assert_eq!(store.scope, scope_of(dir.path()).unwrap());
+    assert_eq!(
+        KeyringKeyStore::open(&dir.path().join("gone")).unwrap_err(),
+        KeyStoreError::Backend("the data directory can't be resolved".into())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"not-\xff-text"));
+        std::fs::create_dir(&odd).unwrap();
+        assert_eq!(
+            scope_of(&odd).unwrap_err(),
+            KeyStoreError::Backend("the data directory's path isn't text".into())
+        );
+    }
+}
+
 /// A refused name touches no entry; an entry that isn't base64 is refused
 /// by its kind; nothing names a user, a password or a secret.
 #[test]

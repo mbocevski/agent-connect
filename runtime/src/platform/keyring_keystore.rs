@@ -225,17 +225,30 @@ fn failed(e: keyring::Error) -> KeyStoreError {
     KeyStoreError::Backend(format!("keyring: {kind}"))
 }
 
+/// A password read, as the keystore takes it: none for no entry, a
+/// failure by its kind.
+fn got(read: keyring::Result<String>) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+    match read {
+        Ok(password) => Ok(Some(Zeroizing::new(password))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// A deletion, as the keystore takes it: whether there was an entry, a
+/// failure by its kind.
+fn deleted(deletion: keyring::Result<()>) -> Result<bool, KeyStoreError> {
+    match deletion {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(failed(e)),
+    }
+}
+
 /// Each call runs with no Keychain prompt ([`no_prompt`]).
 impl Credentials for Native {
     fn get(&self, service: &str, user: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
-        no_prompt(|| {
-            let entry = keyring::Entry::new(service, user).map_err(failed)?;
-            match entry.get_password() {
-                Ok(password) => Ok(Some(Zeroizing::new(password))),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(failed(e)),
-            }
-        })
+        no_prompt(|| got(keyring::Entry::new(service, user).and_then(|e| e.get_password())))
     }
 
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), KeyStoreError> {
@@ -248,12 +261,7 @@ impl Credentials for Native {
 
     fn delete(&self, service: &str, user: &str) -> Result<bool, KeyStoreError> {
         no_prompt(|| {
-            let entry = keyring::Entry::new(service, user).map_err(failed)?;
-            match entry.delete_credential() {
-                Ok(()) => Ok(true),
-                Err(keyring::Error::NoEntry) => Ok(false),
-                Err(e) => Err(failed(e)),
-            }
+            deleted(keyring::Entry::new(service, user).and_then(|e| e.delete_credential()))
         })
     }
 }
