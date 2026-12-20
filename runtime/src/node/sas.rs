@@ -460,10 +460,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// The run's failure: the transaction rolls back.
-    #[allow(
-        dead_code,
-        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
-    )]
     pub(super) fn sas_sealed(
         &self,
         t: &InTx<'_, T, M>,
@@ -477,10 +473,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// The run's failure: the transaction rolls back.
-    #[allow(
-        dead_code,
-        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
-    )]
     pub(super) fn sas_sent(&self, t: &InTx<'_, T, M>, meta: &Value) -> Result<(), Failure> {
         self.with_runs(t, None, |h, runs| run::on_sent(h, runs, meta))
     }
@@ -490,10 +482,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// The run's failure: the transaction rolls back.
-    #[allow(
-        dead_code,
-        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
-    )]
     pub(super) fn sas_send_failed(
         &self,
         t: &InTx<'_, T, M>,
@@ -509,10 +497,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// The run's failure: the transaction rolls back.
-    #[allow(
-        dead_code,
-        reason = "called by the outbox worker and the groups' commit path, which aren't on the node yet"
-    )]
     pub(super) fn sas_defer(&self, t: &InTx<'_, T, M>, group_id: &str) -> Result<bool, Failure> {
         self.with_runs(t, Some(group_id), |h, runs| {
             Ok(run::defer(h, runs, group_id))
