@@ -238,19 +238,20 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
     }
 
     /// The join, in one transaction with the agent's bound counted again
-    /// (other accepts may have added theirs since the route counted): past
-    /// it nothing is added, the secret the accept kept is deleted, and the
-    /// accept is refused.
+    /// (other accepts may have added theirs since the route counted): a new
+    /// join past it isn't added, the secret the accept kept is deleted, and
+    /// the accept is refused. A join already pending is replaced.
     fn add_join(&self, invite_id: &str, meta: &Json, display_name: &str) -> Result<(), GroupError> {
         let now = self.node.now_secs();
         let cap = self.agent_cap;
         let added = self.node.stored(|tx| {
             if cap {
-                let others = invites::pending_joins(tx)?
-                    .iter()
-                    .filter(|j| j.invite_id != invite_id)
-                    .count();
-                if others >= crate::invites::MAX_AGENT_PENDING_JOINS {
+                // A join already pending is replaced, the set no larger: only
+                // a new one is bounded, so a refusal deletes only the secret
+                // this accept just kept, which no pending join holds.
+                let pending = invites::pending_joins(tx)?;
+                let replaced = pending.iter().any(|j| j.invite_id == invite_id);
+                if !replaced && pending.len() >= crate::invites::MAX_AGENT_PENDING_JOINS {
                     return Ok(false);
                 }
             }
@@ -916,6 +917,30 @@ mod tests {
             .add_join("human", &meta, "Me")
             .unwrap();
         assert_eq!(pending(), bound + 1);
+        // Past the bound now by the human's, the agent's accept of the
+        // pending "first" again (its secret put again, as `accept` does
+        // before adding) is a replace: taken, and the secret kept, so the
+        // join still matches its Welcome.
+        w.keys.put("join/first", b"url again").unwrap();
+        agent.add_join("first", &meta, "Me").unwrap();
+        assert_eq!(pending(), bound + 1);
+        let first = w
+            .node
+            .tx(|tx| crate::store::invites::pending_joins(tx))
+            .unwrap();
+        assert!(
+            first.iter().any(|j| j.invite_id == "first"),
+            "still pending"
+        );
+        assert_eq!(
+            w.keys
+                .get("join/first")
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(&b"url again"[..]),
+            "its secret kept"
+        );
     }
 
     /// The routes aren't the restricted tier's; a `ttl_secs` outside the
