@@ -22,7 +22,7 @@ use agentconnect_runtime::api_server::head::{end_of_head, parse};
 use agentconnect_runtime::api_server::params::{
     self, Params, int_field, opt_bool, opt_str, str_field,
 };
-use agentconnect_runtime::api_server::router::{BOUND, Router};
+use agentconnect_runtime::api_server::router::{self, Router};
 use agentconnect_runtime::api_server::routes::{self, Found};
 use agentconnect_runtime::api_server::{Answer, Conn, Routes};
 use agentconnect_runtime::config::Config;
@@ -46,17 +46,18 @@ use sha2::{Digest, Sha256};
 
 type Native = Node<NativeTransport, TokioTimer>;
 
-/// The route groups' files.
-const FILES: &[&str] = &[
-    "runtime-api-routes-reads.json",
-    "runtime-api-routes-safety.json",
-    "runtime-api-routes-invites.json",
-    "runtime-api-routes-groups.json",
-    "runtime-api-routes-group-info.json",
-    "runtime-api-routes-group-info-tier.json",
-    "runtime-api-routes-rules.json",
-    "runtime-api-routes-connections.json",
-];
+/// The route groups' files: every `runtime-api-routes-*.json` in
+/// testdata, sorted, so a group's file is replayed as it lands.
+fn files() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(testdata(""))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("runtime-api-routes-") && n.ends_with(".json"))
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "no route group's file");
+    names
+}
 
 fn testdata(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -289,7 +290,8 @@ async fn answer(router: &Router<NativeTransport, TokioTimer>, case: &Value, text
 /// Every case of every file, against the node.
 #[tokio::test]
 async fn the_node_answers_each_bound_route_as_the_python_does() {
-    for name in FILES {
+    for name in files() {
+        let name = name.as_str();
         let file = load(name);
         let (_dir, node, tokens) = node(&file);
         let router = Router::new(node);
@@ -408,7 +410,7 @@ fn missing_admission_cases(cases: &[Value], bound: &[&str]) -> Vec<String> {
 }
 
 fn all_cases() -> Vec<Value> {
-    FILES
+    files()
         .iter()
         .flat_map(|name| load(name)["cases"].as_array().unwrap().clone())
         .collect()
@@ -420,7 +422,7 @@ fn all_cases() -> Vec<Value> {
 #[test]
 fn every_bound_route_has_its_admission_cases() {
     assert_eq!(
-        missing_admission_cases(&all_cases(), BOUND),
+        missing_admission_cases(&all_cases(), &router::bound()),
         Vec::<String>::new()
     );
 }

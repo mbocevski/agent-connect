@@ -13,6 +13,41 @@ use crate::pyjson::Json;
 use crate::rules::DisableOptions;
 use crate::tokens::Human;
 
+/// The handler names this group serves.
+pub(super) const NAMES: &[&str] = &[
+    "_rules",
+    "_rule",
+    "_rule_preview",
+    "_rule_commit",
+    "_rule_disable",
+    "_rule_remove",
+];
+
+/// The files in testdata that record the Python's answers for this group's
+/// routes.
+#[cfg(test)]
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-rules.json",
+];
+
+/// This group's route `handler` on `node` for `req`; `None` for a name it
+/// doesn't serve.
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    handler: &str,
+    req: &'a Request<'a>,
+) -> Option<Served<'a>> {
+    Some(match handler {
+        "_rules" => list(node, req),
+        "_rule" => get(node, req),
+        "_rule_preview" => preview(node, req),
+        "_rule_commit" => commit(node, req),
+        "_rule_disable" => disable(node, req),
+        "_rule_remove" => remove(node, req),
+        _ => return None,
+    })
+}
+
 /// The human's proof, or the refusal the router's admission gives first.
 fn human<'a>(req: &'a Request<'a>) -> Option<&'a Human<'a>> {
     match &req.caller {

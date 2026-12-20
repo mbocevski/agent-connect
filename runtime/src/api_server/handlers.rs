@@ -8,13 +8,6 @@
 //! it. A name it doesn't know is not on the node yet, and its route answers
 //! `501 not_ported`.
 
-mod connections;
-mod groups;
-mod invites;
-mod reads;
-mod rules;
-mod safety;
-
 use crate::errors::ApiError;
 use crate::node::Node;
 use crate::node::api::Caller;
@@ -39,84 +32,74 @@ pub(super) struct Request<'r> {
 /// What a route answers: its JSON, or a refusal.
 pub(super) type Served<'a> = BoxFuture<'a, Result<Json, ApiError>>;
 
-/// The bound route `handler`, run on `node` for `req`; `None` for a name
-/// that isn't bound.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
-    node: &'a Node<T, M>,
-    handler: &str,
-    req: &'a Request<'a>,
-) -> Option<Served<'a>> {
-    Some(match handler {
-        "_status" => reads::status(node, req),
-        "_list_groups" => reads::list_groups(node, req),
-        "_audit" => reads::audit(node, req),
-        "_transcript" => reads::transcript(node, req),
-        "_events" => reads::events(node, req),
-        "_safety" => safety::safety(node, req),
-        "_set_safety" => safety::set_safety(node, req),
-        "_set_adapters" => safety::set_adapters(node, req),
-        "_create_invite" => invites::create(node, req),
-        "_revoke" => invites::revoke(node, req),
-        "_inspect" => invites::inspect(node, req),
-        "_accept" => invites::accept(node, req),
-        "_create_group" => groups::create(node, req),
-        "_group_info" => groups::info(node, req),
-        "_policy" => groups::policy(node, req),
-        "_role" => groups::role(node, req),
-        "_owner" => groups::owner(node, req),
-        "_remove" => groups::remove(node, req),
-        "_leave" => groups::leave(node, req),
-        "_stay" => groups::stay(node, req),
-        "_rules" => rules::list(node, req),
-        "_rule" => rules::get(node, req),
-        "_rule_preview" => rules::preview(node, req),
-        "_rule_commit" => rules::commit(node, req),
-        "_rule_disable" => rules::disable(node, req),
-        "_rule_remove" => rules::remove(node, req),
-        "_trust_connections" => connections::list(node, req),
-        "_trust_revoke" => connections::revoke(node, req),
-        "_trust_revoke_introduced" => connections::revoke_introduced(node, req),
-        "_agent_introductions" => connections::agent_introductions(node, req),
-        "_introduce" => connections::introduce(node, req),
-        _ => return None,
-    })
+/// Each group of routes: its module, which exports its handler `NAMES`
+/// and its `serve`, and in a test build the `VECTORS` files in testdata
+/// that record the Python's answers for its routes. A group lands as one
+/// line here, one per line and sorted, so groups landing together don't
+/// touch the same lines.
+/// [`serve`] tries each in turn; a name no group serves isn't on the node
+/// yet, and its route answers `501 not_ported`.
+macro_rules! route_groups {
+    ($($group:ident),* $(,)?) => {
+        $(mod $group;)*
+
+        /// The bound route `handler`, run on `node` for `req`; `None` for
+        /// a name that isn't bound.
+        pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+            node: &'a Node<T, M>,
+            handler: &str,
+            req: &'a Request<'a>,
+        ) -> Option<Served<'a>> {
+            $(
+                if let Some(served) = $group::serve(node, handler, req) {
+                    return Some(served);
+                }
+            )*
+            None
+        }
+
+        /// Each group's handler names, by its module.
+        pub(super) const GROUPS: &[(&str, &[&str])] = &[$((stringify!($group), $group::NAMES)),*];
+
+        /// Which groups serve `handler` when asked, by name: exactly the
+        /// one that lists it, for a bound name, else none.
+        #[cfg(test)]
+        fn servers<'a, T: Transport + 'static, M: Timer + 'static>(
+            node: &'a Node<T, M>,
+            handler: &str,
+            req: &'a Request<'a>,
+        ) -> Vec<&'static str> {
+            let mut by = Vec::new();
+            $(
+                if $group::serve(node, handler, req).is_some() {
+                    by.push(stringify!($group));
+                }
+            )*
+            by
+        }
+
+        /// Each group's recorded cases in testdata, by its module.
+        #[cfg(test)]
+        const VECTORS: &[(&str, &[&str])] = &[$((stringify!($group), $group::VECTORS)),*];
+    };
 }
 
-/// The handler names [`serve`] knows.
-#[cfg(test)]
-pub(super) const SERVED: &[&str] = &[
-    "_status",
-    "_list_groups",
-    "_audit",
-    "_transcript",
-    "_events",
-    "_safety",
-    "_set_safety",
-    "_set_adapters",
-    "_create_invite",
-    "_revoke",
-    "_inspect",
-    "_accept",
-    "_create_group",
-    "_group_info",
-    "_policy",
-    "_role",
-    "_owner",
-    "_remove",
-    "_leave",
-    "_stay",
-    "_rules",
-    "_rule",
-    "_rule_preview",
-    "_rule_commit",
-    "_rule_disable",
-    "_rule_remove",
-    "_trust_connections",
-    "_trust_revoke",
-    "_trust_revoke_introduced",
-    "_agent_introductions",
-    "_introduce",
-];
+route_groups! {
+    connections,
+    groups,
+    invites,
+    reads,
+    rules,
+    safety,
+}
+
+/// Every handler name the groups serve, sorted.
+#[must_use]
+pub(super) fn served() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = GROUPS.iter().flat_map(|(_, n)| n.iter().copied()).collect();
+    names.sort_unstable();
+    names
+}
 
 /// A refusal of `status`, `code` and `message`.
 fn refuse(status: u16, code: &str, message: &str) -> ApiError {
@@ -138,14 +121,92 @@ fn ready<'a>(answer: Result<Json, ApiError>) -> Served<'a> {
 mod tests {
     use super::*;
 
-    /// What the router lists as bound is exactly what is served here.
+    /// No handler name is listed by two groups, and every name a group
+    /// lists is one of the table's: a name listed twice would have one
+    /// group's route shadow the other's.
     #[test]
-    fn the_bound_names_are_the_served_ones() {
-        let mut served = SERVED.to_vec();
-        served.sort_unstable();
-        let mut bound = super::super::router::BOUND.to_vec();
-        bound.sort_unstable();
-        assert_eq!(served, bound);
+    fn each_name_is_one_groups_and_the_tables() {
+        let table: std::collections::BTreeSet<&str> = super::super::routes::table()
+            .iter()
+            .map(|e| e.handler.as_str())
+            .collect();
+        let mut seen = std::collections::BTreeMap::new();
+        for (group, names) in GROUPS {
+            for name in *names {
+                assert!(
+                    table.contains(name),
+                    "{group} lists {name}, which the table hasn't"
+                );
+                if let Some(other) = seen.insert(*name, *group) {
+                    panic!("{name} is listed by {other} and {group}");
+                }
+            }
+        }
+    }
+
+    /// Every name of the table is served by exactly the group that lists
+    /// it, and a name no group lists by none: no group serves a route it
+    /// doesn't list, which [`serve`] trying each in turn would hide.
+    #[tokio::test]
+    async fn each_name_is_served_by_the_group_that_lists_it() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let lister = |name: &str| {
+            GROUPS
+                .iter()
+                .find(|(_, n)| n.contains(&name))
+                .map(|(g, _)| *g)
+        };
+        for entry in super::super::routes::table() {
+            let request = Request {
+                caller: Caller::Agent,
+                params: Params::new(&[], &[]),
+                body: Json::Object(Vec::new()),
+                accept: "",
+            };
+            let by = servers(&node, &entry.handler, &request);
+            let want: Vec<&str> = lister(&entry.handler).into_iter().collect();
+            assert_eq!(by, want, "{}", entry.handler);
+        }
+    }
+
+    /// Each group's recorded cases reach every name it lists, by the
+    /// table, and the route groups' files in testdata are exactly the ones
+    /// the groups name: the router's replay of them reads every
+    /// `runtime-api-routes-*.json` there.
+    #[test]
+    fn each_groups_cases_reach_its_names() {
+        use super::super::routes::{Found, find};
+
+        let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+        let mut listed = std::collections::BTreeSet::new();
+        for (group, files) in VECTORS {
+            let mut reached = std::collections::BTreeSet::new();
+            for file in *files {
+                assert!(listed.insert((*file).to_owned()), "{file} is named twice");
+                let text = std::fs::read_to_string(testdata.join(file)).unwrap();
+                let recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
+                for case in recorded["cases"].as_array().unwrap() {
+                    let method = case["method"].as_str().unwrap();
+                    if let Found::Route(entry, _, _) =
+                        find(method, case["target"].as_str().unwrap())
+                    {
+                        reached.insert(entry.handler.as_str());
+                    }
+                }
+            }
+            let (_, served) = GROUPS.iter().find(|(g, _)| g == group).unwrap();
+            for name in *served {
+                assert!(reached.contains(name), "{group}'s cases don't reach {name}");
+            }
+        }
+        let on_disk: std::collections::BTreeSet<String> = std::fs::read_dir(&testdata)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+            .filter(|n| n.starts_with("runtime-api-routes-"))
+            .collect();
+        assert_eq!(on_disk, listed);
     }
 
     /// A human-only route reached by the agent or the restricted tier's
@@ -156,7 +217,7 @@ mod tests {
         let (_dir, node, _) = crate::node::test_support::node();
         let human_only: Vec<_> = super::super::routes::table()
             .iter()
-            .filter(|e| e.human && SERVED.contains(&e.handler.as_str()))
+            .filter(|e| e.human && served().contains(&e.handler.as_str()))
             .collect();
         assert_ne!(human_only.len(), 0, "a human-only route is served");
         for entry in human_only {

@@ -8,6 +8,37 @@ use super::{Request, Served};
 use crate::node::Node;
 use crate::platform::{Timer, Transport};
 
+/// The handler names this group serves.
+pub(super) const NAMES: &[&str] = &[
+    "_create_invite",
+    "_revoke",
+    "_inspect",
+    "_accept",
+];
+
+/// The files in testdata that record the Python's answers for this group's
+/// routes.
+#[cfg(test)]
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-invites.json",
+];
+
+/// This group's route `handler` on `node` for `req`; `None` for a name it
+/// doesn't serve.
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    handler: &str,
+    req: &'a Request<'a>,
+) -> Option<Served<'a>> {
+    Some(match handler {
+        "_create_invite" => create(node, req),
+        "_revoke" => revoke(node, req),
+        "_inspect" => inspect(node, req),
+        "_accept" => accept(node, req),
+        _ => return None,
+    })
+}
+
 /// `POST /v0/groups/{gid}/invites`.
 pub(super) fn create<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,

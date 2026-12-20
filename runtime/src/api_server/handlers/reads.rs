@@ -11,6 +11,39 @@ use crate::node::Node;
 use crate::node::api::Caller;
 use crate::platform::{Timer, Transport};
 
+/// The handler names this group serves.
+pub(super) const NAMES: &[&str] = &[
+    "_status",
+    "_list_groups",
+    "_audit",
+    "_transcript",
+    "_events",
+];
+
+/// The files in testdata that record the Python's answers for this group's
+/// routes.
+#[cfg(test)]
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-reads.json",
+];
+
+/// This group's route `handler` on `node` for `req`; `None` for a name it
+/// doesn't serve.
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    handler: &str,
+    req: &'a Request<'a>,
+) -> Option<Served<'a>> {
+    Some(match handler {
+        "_status" => status(node, req),
+        "_list_groups" => list_groups(node, req),
+        "_audit" => audit(node, req),
+        "_transcript" => transcript(node, req),
+        "_events" => events(node, req),
+        _ => return None,
+    })
+}
+
 /// `GET /v0/status`.
 pub(super) fn status<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,
