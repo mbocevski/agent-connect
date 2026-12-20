@@ -190,12 +190,68 @@ async fn run_row<H: WorkerHost + ?Sized>(host: &H, row: &OutboxRow) -> Result<Ra
     }
 }
 
-/// Tell whoever waits for a row that failed for good (`_row_failed`).
-async fn row_failed<H: WorkerHost + ?Sized>(
+/// What telling whoever waits for a row that failed asks of the runtime
+/// ([`row_failed`]): the outbox worker's, and a rejoin's for the rows of
+/// the old membership, each with its own error.
+pub trait RowFailedHost {
+    /// What the host fails with.
+    type Error;
+
+    /// A ceremony message failed for good (`Sas.on_send_failed`).
+    fn sas_send_failed(&self, sas: &Json, code: &str);
+
+    /// The removal that ends a rule's connection failed
+    /// (`Rules.removal_failed`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn removal_failed(&self, group_id: &str, identity: &str, code: &str)
+    -> Result<(), Self::Error>;
+
+    /// Emit an event about the group, named by `cause` if any.
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: Option<&'a str>,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Self::Error>>;
+}
+
+impl<H: WorkerHost + ?Sized> RowFailedHost for H {
+    type Error = Stop;
+
+    fn sas_send_failed(&self, sas: &Json, code: &str) {
+        WorkerHost::sas_send_failed(self, sas, code);
+    }
+
+    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
+        WorkerHost::removal_failed(self, group_id, identity, code)
+    }
+
+    fn emit<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: &'a str,
+        cause: Option<&'a str>,
+        data: Json,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        WorkerHost::emit(self, group_id, kind, cause, data)
+    }
+}
+
+/// Tell whoever waits for a row that failed for good with `code`
+/// (`_row_failed`).
+///
+/// # Errors
+///
+/// The host's.
+pub async fn row_failed<H: RowFailedHost + ?Sized>(
     host: &H,
     row: &OutboxRow,
     code: &str,
-) -> Result<(), Stop> {
+) -> Result<(), H::Error> {
     if row.kind == "app" && truthy(row.payload.get("sas")) {
         // A ceremony message: the run's, never the agent's to hear.
         host.sas_send_failed(row.payload.get("sas").unwrap_or(&Json::Null), code);

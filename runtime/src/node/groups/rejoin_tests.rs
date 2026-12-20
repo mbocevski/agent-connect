@@ -1,0 +1,281 @@
+//! A rejoin on the node: the daemon's record of the old membership goes as
+//! the Python engine lets it go, on the same fixture, seed and clock
+//! (`testdata/runtime-group-rejoin.json`), and every member is unverified
+//! again.
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::groups::rejoin::{Before, rejoined, tell_rejoined};
+use crate::node::test_support::{Native, node};
+use crate::platform::{SqlValue, Storage as _};
+
+fn vectors() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-group-rejoin.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn value(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => json!(n),
+        SqlValue::Text(s) => json!(s),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn param(v: &Value) -> SqlValue {
+    match v {
+        Value::Null => SqlValue::Null,
+        Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+        Value::String(s) => SqlValue::Text(s.clone()),
+        other => panic!("{other}"),
+    }
+}
+
+fn rows(node: &Native, sql: &str, params: &[SqlValue]) -> Vec<Value> {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query(sql, params))
+        .unwrap()
+        .iter()
+        .map(|r| Value::Array(r.iter().map(value).collect()))
+        .collect()
+}
+
+/// Run each of the case's setup statements, as the Python ran them.
+fn set_up(node: &Native, setup: &Value) {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            for step in setup.as_array().unwrap() {
+                let params: Vec<SqlValue> = step[1].as_array().unwrap().iter().map(param).collect();
+                tx.execute(step[0].as_str().unwrap(), &params)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// `rejoined`, the refresh, then `tell_rejoined`, in one transaction, as
+/// the join's finishing runs them.
+fn rejoin(node: &Native, group: &str, name: &str, purpose: &str, inviter_name: &str) -> Before {
+    node.transact(Some(group), |t| {
+        let host = GroupsHost::new(t);
+        let fail = |e| host.failure(group, e);
+        let before = run_to_end(rejoined(&host, group, name, purpose))
+            .unwrap()
+            .map_err(fail)?;
+        crate::groups::refresh(&host, group).map_err(fail)?;
+        let mut floor = super::super::floor::FloorHost::new(t);
+        crate::floor::register::ensure(&mut floor, group).expect("a floor row");
+        drop(floor);
+        run_to_end(tell_rejoined(&host, group, &before, inviter_name))
+            .unwrap()
+            .map_err(fail)?;
+        Ok(before)
+    })
+    .unwrap()
+}
+
+/// The security core of a rejoin (SPEC 9.1, "Rejoining"): a member of the
+/// group could have given another group its id, its creator and its
+/// members, so nobody verified before is taken as verified after. Every
+/// member is unverified again, and the human hears so.
+#[test]
+fn a_rejoin_leaves_every_member_unverified() {
+    let (_dir, node, group) = node();
+    set_up(
+        &node,
+        &json!([
+            [
+                "UPDATE members SET verified = 1, verified_epoch = 0 WHERE group_id = ?",
+                [group]
+            ],
+            [
+                "INSERT INTO members (group_id, identity, role, verified, instances, verified_epoch) \
+                 VALUES (?, 'ac:v0:peer-before', 'member', 1, '[]', 0)",
+                [group]
+            ]
+        ]),
+    );
+    let verified = || {
+        rows(
+            &node,
+            "SELECT COUNT(*) FROM members WHERE group_id = ? AND verified = 1",
+            &[SqlValue::Text(group.clone())],
+        )
+    };
+    assert_eq!(verified(), [json!([2])]);
+    rejoin(&node, &group, "Again", "", "");
+    assert_eq!(verified(), [json!([0])], "nobody verified");
+    let told = rows(
+        &node,
+        "SELECT json_extract(data, '$.verification') FROM events WHERE type = 'group_rejoined'",
+        &[],
+    );
+    assert_eq!(told, [json!(["reset"])]);
+    // Only the safety state is forgotten after the commit: the core's state
+    // is the new membership's, and stays.
+    let gid = b64_decode(&group, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    assert!(
+        client.load_group(&gid).unwrap().is_some(),
+        "the core keeps the group"
+    );
+}
+
+/// Each case does to the group's record what the Python engine recorded.
+#[test]
+fn a_rejoin_does_what_the_python_records() {
+    let v = vectors();
+    let group = v["group"].as_str().unwrap();
+    let other = v["other"].as_str().unwrap();
+    for case in v["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let (_dir, node, fixture_group) = node();
+        assert_eq!(fixture_group, group);
+        assert_eq!(node.now_secs(), v["start"].as_i64().unwrap());
+        set_up(&node, &case["setup"]);
+        let before_seq = match &rows(&node, "SELECT COALESCE(MAX(seq), 0) FROM events", &[])[0][0] {
+            Value::Number(n) => n.as_i64().unwrap(),
+            other => panic!("{other}"),
+        };
+        let meta = &case["meta"];
+        let before = rejoin(
+            &node,
+            group,
+            meta["name"].as_str().unwrap(),
+            meta["purpose"].as_str().unwrap(),
+            case["inviter_name"].as_str().unwrap(),
+        );
+        let recorded = &case["recorded"];
+        assert_eq!(
+            json!({"owner": before.owner, "members": before.members}),
+            recorded["before"],
+            "{name}"
+        );
+        let g = SqlValue::Text(group.into());
+        let all = |sql: &str| rows(&node, sql, std::slice::from_ref(&g));
+        assert_eq!(
+            Value::Array(all(
+                "SELECT name, purpose, policy, status, out_of_sync, out_of_sync_reason, epoch, \
+                 last_own_commit_at, msgs_since_commit, hidden FROM groups WHERE group_id = ?"
+            )),
+            recorded["group"],
+            "{name}: the group's row"
+        );
+        assert_eq!(
+            Value::Array(all(
+                "SELECT identity, role, verified, verified_epoch FROM members WHERE group_id = ? \
+                 ORDER BY identity"
+            )),
+            recorded["members"],
+            "{name}: members"
+        );
+        for table in ["agent_cards", "floor_writes"] {
+            assert_eq!(
+                all(&format!("SELECT COUNT(*) FROM {table} WHERE group_id = ?"))[0][0],
+                recorded["left"][table],
+                "{name}: {table}"
+            );
+        }
+        assert_eq!(
+            Value::Array(all("SELECT holder FROM floor_state WHERE group_id = ?")),
+            recorded["floor"],
+            "{name}: floor"
+        );
+        let unbound = |sql: &str| Value::Array(rows(&node, sql, &[]));
+        assert_eq!(
+            unbound("SELECT invite_id, group_id, status FROM invites ORDER BY invite_id"),
+            recorded["invites"],
+            "{name}: invites"
+        );
+        assert_eq!(
+            unbound("SELECT seq, kind, group_id, state FROM outbox ORDER BY seq"),
+            recorded["outbox"],
+            "{name}: outbox"
+        );
+        assert_eq!(
+            Value::Array(rows(
+                &node,
+                "SELECT key, value FROM kv WHERE key LIKE ? OR key LIKE ? ORDER BY key",
+                &[
+                    SqlValue::Text(format!("%/{group}")),
+                    SqlValue::Text(format!("%/{other}")),
+                ],
+            )),
+            recorded["kv"],
+            "{name}: keys"
+        );
+        assert_eq!(
+            unbound("SELECT msg_id, state FROM inbox ORDER BY msg_id"),
+            recorded["inbox"],
+            "{name}: inbox"
+        );
+        assert_eq!(
+            events_since(&node, before_seq),
+            recorded["events"],
+            "{name}: events"
+        );
+    }
+}
+
+/// The events written after `seq`, as the vector records them: an event's
+/// id only as whether it has one.
+fn events_since(node: &Native, seq: i64) -> Value {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT group_id, type, data, at, event_id FROM events WHERE seq > ? ORDER BY seq",
+                &[SqlValue::Integer(seq)],
+            )
+        })
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let data: Value = match &r[2] {
+                SqlValue::Text(s) => serde_json::from_str(s).unwrap(),
+                other => panic!("{other:?}"),
+            };
+            let id = match &r[4] {
+                SqlValue::Null => Value::Null,
+                _ => json!("<id>"),
+            };
+            json!([value(&r[0]), value(&r[1]), data, value(&r[3]), id])
+        })
+        .collect()
+}
+
+/// A roster kept as something other than a list of names fails the rejoin
+/// alone, as a row no reader can use: nothing of the old membership is
+/// forgotten on a guess.
+#[test]
+fn a_roster_that_isnt_a_list_fails_the_rejoin() {
+    let (_dir, node, group) = node();
+    set_up(
+        &node,
+        &json!([
+            ["DELETE FROM members WHERE group_id = ?", [group]],
+            [
+                "INSERT INTO kv (key, value) VALUES (?, 'not a list')",
+                [format!("group_roster/{group}")]
+            ]
+        ]),
+    );
+    let failed = node.transact(Some(&group), |t| {
+        let host = GroupsHost::new(t);
+        run_to_end(rejoined(&host, &group, "Again", ""))
+            .unwrap()
+            .map_err(|e| host.failure(&group, e))
+    });
+    assert_eq!(failed.unwrap_err().kind, crate::inbound::Kind::Fails);
+}

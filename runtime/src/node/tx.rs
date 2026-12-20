@@ -26,6 +26,16 @@ use crate::pyjson::Json;
 use crate::settle;
 use crate::store::events;
 
+/// What of a group to forget once a transaction commits.
+#[derive(Clone, Copy, Debug)]
+enum Forget {
+    /// The whole group: it is gone ([`Node::forget_group`]).
+    Group,
+    /// Its safety state alone: it was joined again, and the core's state
+    /// is the new membership's ([`Node::forget_safety`]).
+    Safety,
+}
+
 /// The transaction under way, for its hosts.
 pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     /// The node it is the transaction of.
@@ -41,8 +51,9 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     /// Where the SAS runs were when this transaction first changed them
     /// ([`Node::sas_settling`]): its own, never another transaction's.
     pub(super) sas_mark: RefCell<Option<crate::sas::run::Mark>>,
-    /// The groups to forget once it commits ([`Node::forget_group`]).
-    forget: RefCell<Vec<String>>,
+    /// The groups to forget once it commits: wholly, gone ([`Node::forget_group`]),
+    /// or their safety state alone, rejoined ([`Node::forget_safety`]).
+    forget: RefCell<Vec<(String, Forget)>>,
     /// Whether to wake the outbox once it commits.
     outbox: Cell<bool>,
     /// For each open step ([`InTx::step`]), innermost last, where the SAS
@@ -106,7 +117,17 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     /// Forget `group_id`, which is gone, once it commits
     /// ([`Node::forget_group`]); nothing if it rolls back.
     pub(super) fn forget_group_later(&self, group_id: &str) {
-        self.forget.borrow_mut().push(group_id.to_owned());
+        self.forget
+            .borrow_mut()
+            .push((group_id.to_owned(), Forget::Group));
+    }
+
+    /// Forget `group_id`'s safety state once it commits
+    /// ([`Node::forget_safety`]), its core state kept: it was joined again.
+    pub(super) fn forget_safety_later(&self, group_id: &str) {
+        self.forget
+            .borrow_mut()
+            .push((group_id.to_owned(), Forget::Safety));
     }
 
     /// Wake the outbox once it commits: a row was queued.
@@ -508,8 +529,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // recorded (a send queued twice). An event not handed on stays
         // recorded and unnotified, for the events worker, which recording it
         // already woke.
-        for group_id in forget.take() {
-            self.forget_group(&group_id);
+        for (group_id, what) in forget.take() {
+            match what {
+                Forget::Group => self.forget_group(&group_id),
+                Forget::Safety => self.forget_safety(&group_id),
+            }
         }
         for event in batch.take() {
             if let Err(failure) = emit::queue(self, &event) {

@@ -1,0 +1,186 @@
+//! Joining again a group this instance has a row for (SPEC 9.1, "Rejoining";
+//! `GroupService.rejoined` and `tell_rejoined`): it was removed or left and
+//! is added again, or it was out of sync and rejoined with a new invite.
+//! The core replaced the old MLS state; [`rejoined`] forgets the daemon's
+//! record of the old membership, so none of it carries over, and
+//! [`tell_rejoined`] tells the human what changed and that every member is
+//! unverified again: a member of the group could have given another group
+//! its id, its creator and its members, and only the humans' comparison of
+//! short codes tells them apart.
+
+use super::{FollowupHost, GroupError, PolicyHost, close_invites, object};
+use crate::pyjson::Json;
+use crate::send::BoxFuture;
+use crate::store::outbox::OutboxRow;
+
+/// What the group was before a rejoin, for [`tell_rejoined`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Before {
+    /// The old policy's owner, if the old row named one.
+    pub owner: Option<String>,
+    /// The old members' identities, sorted; the roster kept when the
+    /// group ended, when no member row is left.
+    pub members: Vec<String>,
+}
+
+/// What a rejoin asks beyond the groups' follow-up host.
+pub trait RejoinHost: FollowupHost {
+    /// Row `row` of the old membership failed for good with `code`: it is
+    /// marked failed, and whoever waits for it is told (`_row_failed`).
+    fn row_failed<'a>(
+        &'a self,
+        row: &'a OutboxRow,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), GroupError>>;
+
+    /// The SAS runs and records of the old state end
+    /// (`Sas.on_epoch_changed` with no committer).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn sas_state_ended(&self, group_id: &str) -> Result<(), GroupError>;
+
+    /// The group's safety state is forgotten once the transaction commits
+    /// (`Safety.forget_group`); never the core's MLS state, which is the new
+    /// membership's.
+    fn forget_safety_later(&self, group_id: &str);
+
+    /// The identity that sent the Welcome this instance joined through
+    /// (`Client.welcome_sender`), if the core knows it.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn welcome_sender(&self, group_id: &str) -> Result<Option<String>, GroupError>;
+}
+
+/// The per-group keys a rejoin forgets beside the leave's.
+const REJOIN_KEYS: [&str; 5] = [
+    "close_pending",
+    "card_held",
+    "trigger_from",
+    "trigger_hop",
+    "trigger_msg",
+];
+
+/// The keys of a leave under way (`_end_leave`).
+const LEAVE_KEYS: [&str; 4] = ["leaving", "leaving_since", "leave_blocked", "leave_seen"];
+
+fn owner_of(policy: &serde_json::Value) -> Option<String> {
+    policy
+        .get("owner")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn identities<H: PolicyHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<String>, GroupError> {
+    let mut members: Vec<String> = PolicyHost::members(host, group_id)?
+        .into_iter()
+        .map(|m| m.identity)
+        .collect();
+    members.sort();
+    Ok(members)
+}
+
+/// This instance joined again `group_id`, a group it had a row for
+/// (`GroupService.rejoined`), named `name` with `purpose` by the core's
+/// metadata: the daemon's record of the old membership goes. Members,
+/// roles and verification go (the new policy and members come from the
+/// core next, in the caller's refresh), and so do cards, rule connections,
+/// the floor, tasks, SAS state, safety overrides and holds, a leave under
+/// way, open invites (closed), and anything queued to send to the old
+/// membership, which fails with code `rejoined`; a loop-guard pause goes
+/// with the group's keys too. The group's adapters and the inbox stay: the
+/// first is the human's, and what arrived while it was a member was its
+/// own. The group's creator is kept: it is what a later rejoin is checked
+/// against. What the group was before, for [`tell_rejoined`].
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn rejoined<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    name: &str,
+    purpose: &str,
+) -> Result<Before, GroupError> {
+    let owner = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
+    let mut members = identities(host, group_id)?;
+    let roster_key = format!("group_roster/{group_id}");
+    if members.is_empty() {
+        let roster = host.kv(&roster_key)?.unwrap_or_default();
+        members =
+            serde_json::from_str::<Vec<String>>(if roster.is_empty() { "[]" } else { &roster })
+                .map_err(|_| GroupError::Corrupt(format!("kv: {roster_key}")))?;
+    }
+    host.drop_group_holds(group_id).await?;
+    host.delete_group_data(group_id)?;
+    host.kv_delete(&roster_key)?;
+    for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
+        host.kv_delete(&format!("{key}/{group_id}"))?;
+    }
+    close_invites(host, group_id, false)?;
+    let epoch = host.epoch(group_id)?;
+    host.update_group(
+        group_id,
+        &[
+            ("name", Json::String(name.into())),
+            ("purpose", Json::String(purpose.into())),
+            ("policy", Json::Object(Vec::new())),
+            ("status", Json::String("active".into())),
+            ("out_of_sync", Json::Bool(false)),
+            ("out_of_sync_reason", Json::Null),
+            ("epoch", Json::Number(epoch.into())),
+            ("last_own_commit_at", Json::Number(host.now().into())),
+            ("msgs_since_commit", Json::Number(0.into())),
+            ("hidden", Json::Bool(false)),
+        ],
+    )?;
+    for row in host.outbox()? {
+        if row.group_id.as_deref() == Some(group_id) {
+            host.row_failed(&row, "rejoined").await?;
+        }
+    }
+    host.sas_state_ended(group_id)?;
+    host.forget_safety_later(group_id);
+    Ok(Before { owner, members })
+}
+
+/// After a rejoin, once the group is read again from the core
+/// (`GroupService.tell_rejoined`): the human hears what changed
+/// (`group_rejoined`: who invited, by the identity that sent the Welcome
+/// and the name it claimed, the owner before and after, who joined or went
+/// meanwhile) and that every member is unverified again, so the short codes
+/// are compared anew; the agent gets `rejoined`, as what it knew of the
+/// group may not hold any more.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn tell_rejoined<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    before: &Before,
+    inviter_name: &str,
+) -> Result<(), GroupError> {
+    let owner_after = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
+    let now = identities(host, group_id)?;
+    let names =
+        |list: Vec<&String>| Json::Array(list.into_iter().cloned().map(Json::String).collect());
+    let added = names(now.iter().filter(|m| !before.members.contains(m)).collect());
+    let gone = names(before.members.iter().filter(|m| !now.contains(m)).collect());
+    let or_null = |v: Option<String>| v.map_or(Json::Null, Json::String);
+    let data = object(vec![
+        ("inviter", or_null(host.welcome_sender(group_id)?)),
+        ("inviter_name", Json::String(inviter_name.into())),
+        ("owner_before", or_null(before.owner.clone())),
+        ("owner_after", or_null(owner_after)),
+        ("members_added", added),
+        ("members_gone", gone),
+        ("verification", Json::String("reset".into())),
+    ]);
+    host.emit(group_id, "group_rejoined", None, data).await?;
+    host.emit(group_id, "rejoined", None, Json::Object(Vec::new()))
+        .await
+}
