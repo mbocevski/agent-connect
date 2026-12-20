@@ -1229,32 +1229,13 @@ mod tests {
     fn a_failed_commit_whose_epoch_cant_be_read_is_retried() {
         use std::sync::Arc;
 
-        use crate::platform::{FakeClock, KeyStore as _, MemoryKeyStore, TokioTimer};
+        use crate::platform::{FakeClock, MemoryKeyStore, TokioTimer};
 
         let keys = Arc::new(MemoryKeyStore::new());
         let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
         let (dir, node, group) =
             crate::node::test_support::node_on_keys(clock, Arc::new(TokioTimer), keys.clone());
-        let key = keys.get(crate::identity::DB_KEY).unwrap().unwrap();
-        let key = agentconnect_core::DbKey::from_bytes(&key).unwrap();
-        let mls = agentconnect_core::provider::open_keyed(
-            &dir.path().join(crate::data_dir::MLS_DB),
-            &key,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .unwrap();
-        let tables: Vec<String> = mls
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'openmls%'")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_ne!(tables, Vec::<String>::new());
-        for table in tables {
-            mls.execute_batch(&format!("DROP TABLE \"{table}\""))
-                .unwrap();
-        }
+        crate::node::test_support::fail_core_store(dir.path(), keys.as_ref());
         let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
             "group_id": group, "epoch": 0, "ct": "Y3Q"});
         let retried = node

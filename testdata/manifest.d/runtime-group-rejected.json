@@ -1,0 +1,5 @@
+{
+  "description": "What a group message the core refused does (Engine._rejected), recorded by a real Python engine on copies of testdata/data-dir: whether the call raised a failure that may pass, the acks sent, the inbox rows, the group row's status and out-of-sync mark, and the events written. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_rejected.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust node replays it (runtime/src/node/route.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

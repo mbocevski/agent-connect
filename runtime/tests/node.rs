@@ -1612,6 +1612,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     // acked.
     let refusal = |kind: &str| CoreRefusal {
         kind: Some(kind.into()),
+        detail: None,
     };
     let retried = Grouping::rejected(&node, &group_id, &real, &refusal("transient"))
         .await
@@ -2117,7 +2118,8 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     assert_eq!(
         refused,
         CoreRefusal {
-            kind: Some("malformed".into())
+            kind: Some("malformed".into()),
+            detail: None,
         }
     );
     // Nothing journalled under the key: consuming it is a no-op.
@@ -2151,7 +2153,8 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     assert_eq!(
         Grouping::process(&node, &gid, b"ct", &env("m-y", &group), "s").unwrap_err(),
         CoreRefusal {
-            kind: Some("transient".into())
+            kind: Some("transient".into()),
+            detail: None,
         }
     );
     // Nor its epoch: retried, never judged against epoch 0.

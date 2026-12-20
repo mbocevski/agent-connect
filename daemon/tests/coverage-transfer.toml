@@ -11635,14 +11635,14 @@ note = "The mismatch vectors' epoch_fails cases: no proposal is queued."
 ["test_strict_epoch.py::test_a_refused_commit_retries_rather_than_mark_the_group"]
 area = "strict_epoch"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/route.rs::a_refused_message_does_what_the_python_records"]
 candidates = [
     "runtime/src/node/commits.rs::a_lost_commit_or_a_refused_group_marks_the_group",
     "harness/tests/test_core_errors.py::test_a_commit_that_fails_marks_the_group_out_of_sync",
     "runtime/src/node/route.rs::a_commit_that_isnt_one_is_acked_and_marks_its_group",
 ]
-note = "The node's rejected message doesn't yet judge a refused commit against the core's epoch (commit_rejected); when it does, it reads the epoch strictly and before the ack: a transient read retries the message, unacked, and leaves the group in sync."
+note = "The node's rejected message replays the Python's _rejected vectors: a refused commit at or past the core's epoch marks the group, and a transient epoch read retries it before the ack, acked never and the group in sync."
 
 ["test_strict_epoch.py::test_the_strict_read_raises_what_may_pass_and_reads_a_refusal_as_0"]
 area = "strict_epoch"
