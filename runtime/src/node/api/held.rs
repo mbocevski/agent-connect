@@ -46,7 +46,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.route(|t| {
             let host = NodeHolds::new(t);
             let answer = held_route(&host).map_err(stopped);
-            (answer, host.seam())
+            (answer, None)
         })
     }
 
@@ -388,11 +388,13 @@ mod tests {
         );
     }
 
-    /// An approved send needs the send path's outbox, which isn't on the
-    /// node yet: `501 not_ported`, and the approval rolls back, so the send
-    /// stays held. A store that fails answers `500 internal`.
+    /// An approved send goes back to the outbox in the approval's
+    /// transaction (`approve_message`): one `app` row with the held payload,
+    /// `send_approved` for the agent's adapter, and the outbox woken once
+    /// it commits. Approved again, it is no longer pending (`not_found`)
+    /// and queues nothing more. A store that fails answers `500 internal`.
     #[tokio::test]
-    async fn an_unported_release_and_a_failing_store_are_answered() {
+    async fn an_approved_send_is_queued_once_and_a_failing_store_is_answered() {
         let (_dir, node, group, _) = fixture();
         let digest = HumanDigest::for_tests(TOKEN);
         let human = digest.admit(TOKEN).unwrap();
@@ -418,19 +420,57 @@ mod tests {
             t.stored(|tx| table::add_held(tx, &row))
         })
         .unwrap();
-        let unported = node.approve_message(&human, "h-out").unwrap_err();
+        let wakes = node.outbox_wakes();
+        let approved = node.approve_message(&human, "h-out").unwrap();
         assert_eq!(
-            (
-                unported.status,
-                unported.code.as_str(),
-                unported.message.as_str()
-            ),
-            (501, "not_ported", "send path")
+            Value::from(&approved),
+            json!({"hold_id": "h-out", "group_id": group, "status": "approved"})
         );
         assert_eq!(
             one(&node, "SELECT status FROM held"),
-            SqlValue::Text("pending".into())
+            SqlValue::Text("approved".into())
         );
+        let queued = || {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| {
+                    tx.query(
+                        "SELECT kind, group_id, payload FROM outbox \
+                         WHERE json_extract(payload, '$.msg_id') = 'o-1'",
+                        &[],
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            query(
+                &node,
+                "SELECT json_extract(payload, '$.inner.kind') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = 'o-1'"
+            ),
+            [vec![SqlValue::Text("a2a.message".into())]],
+            "the held payload, as it was"
+        );
+        assert_eq!(queued().len(), 1);
+        assert_eq!(
+            (&queued()[0][0], &queued()[0][1]),
+            (
+                &SqlValue::Text("app".into()),
+                &SqlValue::Text(group.clone())
+            )
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT json_extract(data, '$.msg_id') FROM events WHERE type = 'send_approved'"
+            ),
+            SqlValue::Text("o-1".into())
+        );
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once it committed");
+        let again = node.approve_message(&human, "h-out").unwrap_err();
+        assert_eq!((again.status, again.code.as_str()), (404, "not_found"));
+        assert_eq!(queued().len(), 1, "queued once");
         node.databases()
             .unwrap()
             .store()

@@ -16,7 +16,8 @@
 //!
 //! What isn't ported yet is a seam, naming its port and failing the whole
 //! of it: a hold, when the group requires the human's approval (the holds
-//! port), and the floor register a `moderated` floor's request asks. A
+//! port). A `moderated` floor's request asks whom the floor register reads
+//! as its moderator and holder, on the same transaction. A
 //! question that can't fail and meets a store failure records it and
 //! answers the strict value; the message then fails on it.
 
@@ -157,32 +158,23 @@ fn own_trigger_in(
 /// transaction lent whole.
 pub(super) struct Steps<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
-    tx: &'b mut dyn Tx,
     me: String,
-    /// The port a seam hit, if one did: the first one.
-    seam: Cell<Option<&'static str>>,
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
-    pub(super) fn new(t: &'b InTx<'a, T, M>, tx: &'b mut dyn Tx) -> Self {
-        Self {
-            t,
-            tx,
-            me: t.node.me(),
-            seam: Cell::new(None),
-        }
+    /// Over `t`, whose transaction each step lends for itself alone, so the
+    /// floor register and the held queue can lend it too.
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
+        Self { t, me: t.node.me() }
     }
 
-    /// The port a seam hit, if one did.
-    pub(super) fn seam(&self) -> Option<&'static str> {
-        self.seam.get()
-    }
-
-    fn hit(&self, port: &'static str) -> Stop {
-        if self.seam.get().is_none() {
-            self.seam.set(Some(port));
-        }
-        Stop::Error(format!("not_ported: {port}"))
+    /// Whom a `moderated` floor triggers (`FloorService.triggers`): the
+    /// effective moderator and the floor holder, as the floor register
+    /// reads them on the message's transaction; both `None` in any other
+    /// floor mode.
+    fn floor_triggers(&self, group: &GroupRow) -> Result<(Option<String>, Option<String>), Stop> {
+        super::floor::triggers(self.t, &group.group_id, &group.policy)
+            .map_err(|f| Stop::Error(f.reason))
     }
 
     /// Whom a request this instance sends asks, and its instance hint
@@ -205,12 +197,9 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let floor = floor_of(group);
-        if floor == "moderated" {
-            // Its effective moderator and holder are the floor register's.
-            return Err(self.hit("floor"));
-        }
-        let asked: Vec<String> = members::of(&*self.tx, &group.group_id)
-            .map_err(stopped)?
+        let (moderator, holder) = self.floor_triggers(group)?;
+        let members = members::of(&**self.t.lend(), &group.group_id).map_err(stopped)?;
+        let asked: Vec<String> = members
             .into_iter()
             .map(|m| m.identity)
             .filter(|identity| {
@@ -220,8 +209,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
                         inner,
                         identity,
                         hint.as_deref().unwrap_or_default(),
-                        None,
-                        None,
+                        moderator.as_deref(),
+                        holder.as_deref(),
                         None,
                     )
             })
@@ -229,7 +218,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
         let Some(task) = request_task(kind, body) else {
             return Ok((asked, hint));
         };
-        match tasks::task_owner(&*self.tx, &group.group_id, task).map_err(stopped)? {
+        let owner = tasks::task_owner(&**self.t.lend(), &group.group_id, task).map_err(stopped)?;
+        match owner {
             None => {
                 let named = named(inner);
                 Ok((
@@ -250,7 +240,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Steps<'b, 'a, T, M> {
 
 impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M> {
     fn record_hop(&mut self, group_id: &str, msg_id: &str, hop: i64, now: i64) -> Result<(), Stop> {
-        inbox::record_hop(self.tx, group_id, msg_id, hop, now).map_err(stopped)
+        inbox::record_hop(&mut **self.t.lend(), group_id, msg_id, hop, now).map_err(stopped)
     }
 
     /// A request: whom a peer's task updates answering it may trigger. A
@@ -275,7 +265,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
                 .unwrap_or(&empty);
             let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
             tasks::record_request(
-                self.tx,
+                &mut **self.t.lend(),
                 group_id,
                 msg_id,
                 request_task(kind, body),
@@ -286,13 +276,14 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
             .map_err(stopped)?;
         }
         if let (Some(task), Some(first)) = (task_of(&inner), task_refs.first()) {
-            tasks::record_answered(self.tx, group_id, task, first, now).map_err(stopped)?;
-            tasks::touch_task(self.tx, group_id, task, now).map_err(stopped)?;
-            let state = own_trigger_in(&*self.tx, group_id, &inner).map_err(stopped)?;
+            let mut tx = self.t.lend();
+            tasks::record_answered(&mut **tx, group_id, task, first, now).map_err(stopped)?;
+            tasks::touch_task(&mut **tx, group_id, task, now).map_err(stopped)?;
+            let state = own_trigger_in(&**tx, group_id, &inner).map_err(stopped)?;
             let terminal = state
                 .as_deref()
                 .is_some_and(|s| TERMINAL_STATES.contains(&s));
-            tasks::answered_asked(self.tx, group_id, first, task, state.as_deref(), terminal)
+            tasks::answered_asked(&mut **tx, group_id, first, task, state.as_deref(), terminal)
                 .map_err(stopped)?;
         }
         Ok(())
@@ -318,12 +309,41 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
             decision: decision.verdict.as_str(),
             reason: &decision.reason,
         };
-        audit_add(self.tx, &row, self.t.node.kept.audit).map_err(stopped)
+        audit_add(&mut **self.t.lend(), &row, self.t.node.kept.audit).map_err(stopped)
     }
 
-    /// Holding for the human's approval (`_hold_outbound`): the holds port.
-    fn hold(&mut self, _: &GroupRow, _: &Json, _: usize, _: &Cleared) -> Result<Vec<Json>, Stop> {
-        Err(self.hit("holds"))
+    /// Held for the human's approval (`_hold_outbound`), in the message's
+    /// step: the held item with its payload, and `message_held`, recorded
+    /// in the transaction and told once it commits, so nothing is left to
+    /// tell here. A step that fails afterwards gives them back with it.
+    fn hold(
+        &mut self,
+        group: &GroupRow,
+        payload: &Json,
+        size: usize,
+        _: &Cleared,
+    ) -> Result<Vec<Json>, Stop> {
+        // The send path made the payload: its `msg_id` is a string.
+        let msg_id =
+            crate::freshness::py_str(&Value::from(payload.get("msg_id").unwrap_or(&Json::Null)));
+        let inner = payload.get("inner").cloned().unwrap_or(Json::Null);
+        let (msg_id, instance) = (
+            msg_id,
+            format!("{:016x}", self.t.node.instance().instance_id()),
+        );
+        let item = crate::held::ToHold {
+            group_id: &group.group_id,
+            direction: "out",
+            inner: &inner,
+            sender: &self.me,
+            instance: &instance,
+            msg_id: &msg_id,
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            inbox_seq: None,
+            payload: Some(payload),
+        };
+        crate::held::hold(&super::holds::NodeHolds::new(self.t), &item)
+            .map_err(|f| Stop::Error(f.reason))
     }
 
     /// `_enqueue`: the outbox wakes once the transaction commits.
@@ -335,40 +355,57 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
         _: &Cleared,
     ) -> Result<(), Stop> {
         let now = self.t.now_secs();
-        outbox::enqueue(self.tx, kind, Some(group_id), payload, now).map_err(stopped)?;
+        outbox::enqueue(&mut **self.t.lend(), kind, Some(group_id), payload, now)
+            .map_err(stopped)?;
         self.t.wake_outbox();
         Ok(())
     }
 
-    /// The full message, if the group keeps a transcript
-    /// (`SafetyPolicy.transcribe`), with its trims.
     fn transcribe(&mut self, group_id: &str, msg_id: &str, inner: &Json) -> Result<(), Stop> {
-        let settings = self.t.node.safety.settings(&*self.tx, group_id)?;
-        if settings.get("transcript").and_then(Value::as_bool) != Some(true) {
-            return Ok(());
-        }
-        let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
-        let kind = match inner.get("kind") {
-            Some(Json::String(kind)) => kind.as_str(),
-            _ => "None",
-        };
-        let row = TranscriptRow {
-            group_id,
-            at: self.t.now_secs(),
-            direction: "out",
-            sender: &self.me,
-            msg_id,
-            kind,
-            inner,
-        };
-        let keep = TranscriptKeep {
-            rows: knob("transcript_max_rows"),
-            sender_rows: knob("transcript_max_rows_per_sender"),
-            group_bytes: knob("transcript_max_group_bytes"),
-            total_bytes: self.t.node.kept.transcript_bytes,
-        };
-        transcript_add(self.tx, &row, keep).map_err(stopped)
+        transcribe_out(self.t, &mut **self.t.lend(), group_id, msg_id, inner)
     }
+}
+
+/// This instance's message `msg_id` in full, if the group keeps a
+/// transcript (`SafetyPolicy.transcribe`), with its trims, on `tx`: a sent
+/// message, and an approved held send.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn transcribe_out<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+    inner: &Json,
+) -> Result<(), Stop> {
+    let settings = t.node.safety.settings(&*tx, group_id)?;
+    if settings.get("transcript").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
+    let kind = match inner.get("kind") {
+        Some(Json::String(kind)) => kind.as_str(),
+        _ => "None",
+    };
+    let me = t.node.me();
+    let row = TranscriptRow {
+        group_id,
+        at: t.now_secs(),
+        direction: "out",
+        sender: &me,
+        msg_id,
+        kind,
+        inner,
+    };
+    let keep = TranscriptKeep {
+        rows: knob("transcript_max_rows"),
+        sender_rows: knob("transcript_max_rows_per_sender"),
+        group_bytes: knob("transcript_max_group_bytes"),
+        total_bytes: t.node.kept.transcript_bytes,
+    };
+    transcript_add(tx, &row, keep).map_err(stopped)
 }
 
 /// What queueing a message on the node answers: queued (its msg id, and
@@ -394,6 +431,9 @@ struct Sender<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
+    /// Record that queueing reached `port`'s seam: no step of the send
+    /// path is one now, so only the tests of what a seam does use it.
+    #[cfg(test)]
     fn hit(&self, port: &'static str) {
         if self.seam.get().is_none() {
             self.seam.set(Some(port));
@@ -585,25 +625,27 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
         if self.failure.borrow().is_some() {
             return Err(Stop::Transient);
         }
-        let mut tx = self.t.lend();
         let stop = RefCell::new(None);
-        let seam = Cell::new(None);
-        let done = store::savepoint(&mut **tx, |tx| {
-            let mut steps = Steps::new(self.t, tx);
-            let out = f(&mut steps);
-            seam.set(steps.seam());
-            out.map_err(|s| {
+        // One step of the caller's transaction ([`InTx::step`]): a step that
+        // fails gives back what it deferred to the commit as well as its
+        // writes, so a hold's `message_held` is never told for a message
+        // that wasn't kept.
+        let done = self.t.step(|| {
+            let mut steps = Steps::new(self.t);
+            f(&mut steps).map_err(|s| {
                 *stop.borrow_mut() = Some(s);
-                StorageError::Backend("a queue step failed".into())
+                Failure {
+                    kind: crate::inbound::Kind::Transient,
+                    group_id: None,
+                    reason: "a queue step failed".into(),
+                }
             })
         });
-        if let Some(port) = seam.get() {
-            self.hit(port);
-        }
-        done.map_err(|e| stop.into_inner().unwrap_or_else(|| stopped(e)))
+        done.map_err(|f| stop.into_inner().unwrap_or(Stop::Error(f.reason)))
     }
 
-    /// Only a hold tells events, and holds wait for their port.
+    /// Only a hold tells events, and the node records a hold's in its
+    /// transaction and tells them once it commits: nothing is left here.
     fn notify_soon(&self, _: Vec<Json>) {}
 
     /// A human's `control.resume` starts the loop guard again
@@ -894,18 +936,20 @@ mod tests {
             node.queue_message(&agents(&group, "a2a.message", &text()))
                 .unwrap(),
         );
-        let payload = query(
+        let inner = query(
             &node,
             &format!(
-                "SELECT payload FROM outbox WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                "SELECT json_extract(payload, '$.inner.hop'), json(json_extract(payload, '$.inner.reply_to')) \
+                 FROM outbox WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
             ),
         );
-        let SqlValue::Text(payload) = &payload[0][0] else {
-            panic!("no payload")
-        };
-        let payload: Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(payload["inner"]["hop"], 5);
-        assert_eq!(payload["inner"]["reply_to"], json!(["m-in"]));
+        assert_eq!(
+            inner,
+            [vec![
+                SqlValue::Integer(5),
+                SqlValue::Text(r#"["m-in"]"#.into())
+            ]]
+        );
         assert_eq!(
             query(
                 &node,
@@ -961,46 +1005,68 @@ mod tests {
         );
     }
 
-    /// Every seam fails the whole of it: a hold and a moderated floor's
-    /// request each roll the caller's transaction back, nothing written, no
-    /// seq taken, no wake.
+    /// A message to a group that requires the human's approval of what this
+    /// instance sends is held (`_hold_outbound`): its held item keeps the
+    /// payload, `message_held` is recorded with the message's transaction,
+    /// its audit row says so, and nothing is queued for the relay, so the
+    /// outbox isn't woken. The answer is `held`.
     #[tokio::test]
-    async fn every_seam_rolls_the_queue_back() {
-        type Setup = fn(&Native, &str);
-        let held: Setup = |node, group| {
-            overrides(node, group, &json!({"require_approval": "outbound"}));
-        };
-        let moderated: Setup = |node, _| {
-            write(
-                node,
-                "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
-            );
-        };
-        for (name, setup, port) in [
-            ("a hold", held, "holds"),
-            ("a moderated floor", moderated, "floor"),
-        ] {
-            let (_dir, node, group) = node();
-            setup(&node, &group);
-            let (before, wakes) = (written(&node), node.outbox_wakes());
-            let failed = node
-                .queue_message(&agents(&group, "a2a.message", &text()))
-                .expect_err(name);
-            assert_eq!(failed.kind, Kind::NotServed, "{name}");
-            assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
-            assert_eq!(written(&node), before, "{name}");
-            assert_eq!(node.outbox_wakes(), wakes, "{name}");
-        }
+    async fn a_send_in_a_group_that_requires_approval_is_held() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"require_approval": "outbound"}));
+        let (rows, wakes) = (
+            query(&node, "SELECT COUNT(*) FROM outbox"),
+            node.outbox_wakes(),
+        );
+        let (msg_id, how) = done(
+            node.queue_message(&agents(&group, "a2a.message", &text()))
+                .unwrap(),
+        );
+        assert_eq!(how, "held");
+        let held = query(
+            &node,
+            "SELECT direction, msg_id, status, json_extract(payload, '$.msg_id') FROM held",
+        );
+        let t = |s: &str| SqlValue::Text(s.into());
+        assert_eq!(held, [vec![t("out"), t(&msg_id), t("pending"), t(&msg_id)]]);
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT decision FROM audit WHERE msg_id = '{msg_id}'")
+            ),
+            [vec![t("hold_for_approval")]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'message_held'"
+            ),
+            [vec![SqlValue::Integer(1)]]
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM outbox"),
+            rows,
+            "nothing queued"
+        );
+        assert_eq!(node.outbox_wakes(), wakes, "nothing to send");
     }
 
-    /// The message's own writes are one step of the caller's transaction: a
-    /// caller that goes on after a step failed and commits keeps nothing of
-    /// the message (its hop, its audit row, its task links), only what the
-    /// caller wrote itself.
+    /// The message's own writes are one step of the caller's transaction
+    /// ([`InTx::step`]): a caller that goes on after a step failed and
+    /// commits keeps nothing of the message (its hop, its audit row, its task
+    /// links, its held item), only what the caller wrote itself; and nothing
+    /// the step deferred to the commit happens (the hold's wake of the
+    /// held-items timer). Here the hold's `message_held` can't be recorded,
+    /// after the hold woke the timer.
     #[tokio::test]
     async fn a_failed_step_leaves_nothing_of_the_message_when_the_caller_commits() {
         let (_dir, node, group) = node();
         overrides(&node, &group, &json!({"require_approval": "outbound"}));
+        write(
+            &node,
+            "CREATE TRIGGER no_held_event BEFORE INSERT ON events \
+             WHEN NEW.type = 'message_held' BEGIN SELECT RAISE(ABORT, 'the test fails it'); END",
+        );
         let before = written(&node);
         node.transact(None, |t| {
             assert!(
@@ -1024,6 +1090,19 @@ mod tests {
             "SELECT * FROM kv WHERE key NOT IN ('caller/own', 'inner_seq')",
         );
         assert_eq!(after, expected);
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM held"),
+            [vec![SqlValue::Integer(0)]]
+        );
+        let woken = {
+            let notified = node.held_wake.notified();
+            tokio::pin!(notified);
+            notified
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        };
+        assert!(!woken, "the hold's wake went with its step");
     }
 
     /// The agent's task update answering a request this instance was asked
@@ -1111,6 +1190,39 @@ mod tests {
 
     fn queued(node: &Native, m: &Message) -> String {
         done(node.queue_message(m).unwrap()).0
+    }
+
+    /// In a `moderated` group a request asks only the members the floor
+    /// register reads as its moderator or holder (SPEC §9.3): this instance
+    /// moderates and nobody holds the floor, so the peer isn't asked, as it
+    /// is in a free floor.
+    #[tokio::test]
+    async fn a_moderated_floors_request_asks_only_its_moderator_and_holder() {
+        let (_dir, node, group) = node();
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, instances) \
+                 VALUES ('{group}', '{PEER}', '[{{\"instance_id\": \"000000000000000a\"}}]')"
+            ),
+        );
+        let text = |s: &str| SqlValue::Text(s.into());
+        let message = agents(&group, "a2a.message", &json!({"parts": [{"text": "hi"}]}));
+        let m = queued(&node, &message);
+        assert_eq!(
+            asked(&node, &m),
+            [vec![text(r#"["ac:v0:peer"]"#), SqlValue::Null]]
+        );
+        write(
+            &node,
+            "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
+        );
+        let m = queued(&node, &message);
+        assert_eq!(asked(&node, &m), [vec![text("[]"), SqlValue::Null]]); // A register the store can't read fails the message, never asks
+        // everyone.
+        write(&node, "ALTER TABLE floor_state RENAME TO floor_state_off");
+        let failed = node.queue_message(&message).unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
     }
 
     /// Whom a request asks (`_request_asks`): the other members it
@@ -1471,20 +1583,15 @@ mod tests {
         assert_eq!(named(&map(json!({"to": ["*"]}))), Vec::<String>::new());
         assert_eq!(named(&map(json!({"to": ["ac:v0:a", 7]}))), ["ac:v0:a", "7"]);
         let (_dir, node, group) = node();
-        // A second seam keeps the first's port, on either side.
+        // A second seam keeps the first's port, and is the answer whatever
+        // queueing answered: the message waits for that port.
         node.transact(None, |t| {
             let sender = sender(t);
             sender.hit("first");
             sender.hit("second");
             assert_eq!(sender.seam.get(), Some("first"));
-            let mut tx = t.lend();
-            let steps = Steps::new(t, &mut **tx);
-            let _ = steps.hit("first");
-            assert_eq!(
-                steps.hit("second"),
-                Stop::Error("not_ported: second".into())
-            );
-            assert_eq!(steps.seam(), Some("first"));
+            let waits = Failure::from(sender.answer(Ok((String::new(), "queued"))).unwrap_err());
+            assert_eq!(waits.reason, "not_ported:first");
             Ok::<(), Failure>(())
         })
         .unwrap();
@@ -1492,8 +1599,7 @@ mod tests {
         node.transact(None, |t| {
             let sender = sender(t);
             sender.notify_soon(Vec::new());
-            let mut tx = t.lend();
-            let mut steps = Steps::new(t, &mut **tx);
+            let mut steps = Steps::new(t);
             steps
                 .transcribe(&group, "m-none", &Json::Object(Vec::new()))
                 .map_err(|_| storage("transcribe"))
