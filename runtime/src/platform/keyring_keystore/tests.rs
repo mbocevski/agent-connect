@@ -35,6 +35,47 @@ impl Credentials for Memory {
     }
 }
 
+/// A Keychain that holds entries this program may not read: every read is
+/// refused, as `no_prompt` answers one that would ask; what is written is
+/// counted.
+#[derive(Default)]
+struct Refusing {
+    writes: Mutex<usize>,
+}
+
+impl Credentials for Refusing {
+    fn get(&self, _: &str, _: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+        Err(KeyStoreError::Backend(format!("keyring: {ACCESS_REFUSED}")))
+    }
+
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), KeyStoreError> {
+        *self.writes.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn delete(&self, _: &str, _: &str) -> Result<bool, KeyStoreError> {
+        Ok(false)
+    }
+}
+
+/// A read the Keychain refuses is a failure, never "no entry": the keys
+/// are there, so the identity is never made again beside them, and nothing
+/// is written. The start stops with what to do.
+#[test]
+fn a_refused_read_never_makes_new_keys() {
+    let refusing = Arc::new(Refusing::default());
+    let store = KeyringKeyStore::with(
+        scope("/var/lib/agentconnect"),
+        Arc::clone(&refusing) as Arc<dyn Credentials>,
+    );
+    let read = store.get(crate::identity::IDENTITY).unwrap_err();
+    assert!(read.to_string().contains("Always Allow"), "{read}");
+    assert!(store.put_new(crate::identity::IDENTITY, b"new").is_err());
+    let identity = crate::identity::load_identity(&store, None).unwrap_err();
+    assert!(identity.to_string().contains("Always Allow"), "{identity}");
+    assert_eq!(*refusing.writes.lock().unwrap(), 0, "nothing written");
+}
+
 fn vectors() -> Value {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-keyring-keystore.json");
@@ -119,6 +160,92 @@ fn put_new_refuses_an_existing_entry() {
     assert!(!store.delete("db_key").unwrap());
 }
 
+/// A keyring failure is told by its kind alone: the bytes, the text and
+/// the platform's own error it carries never reach the answer. Off macOS a
+/// call runs as it is, with no prompt to turn off.
+#[test]
+fn a_keyring_failure_is_told_by_its_kind() {
+    let leak = "user-and-secret-text";
+    let platform = || -> keyring::Error { keyring::Error::PlatformFailure(leak.into()) };
+    let cases = [
+        (platform(), "the keyring failed"),
+        (
+            keyring::Error::NoStorageAccess(leak.into()),
+            "the keyring is locked or unavailable",
+        ),
+        (
+            keyring::Error::BadEncoding(leak.as_bytes().to_vec()),
+            "an entry isn't text",
+        ),
+        (
+            keyring::Error::Ambiguous(Vec::new()),
+            "an entry is ambiguous",
+        ),
+        (keyring::Error::NoDefaultStore, "no usable keyring"),
+        (
+            keyring::Error::TooLong(leak.into(), 1),
+            "the keyring refused the request",
+        ),
+    ];
+    for (e, kind) in cases {
+        let told = failed(e).to_string();
+        assert_eq!(told, format!("keystore: keyring: {kind}"));
+        assert!(!told.contains(leak), "{told}");
+    }
+    assert!(!access_refused(&platform()));
+    assert_eq!(no_prompt(|| Ok(7)), Ok(7));
+}
+
+/// What the keyring answers, as the keystore takes it: a password read is
+/// the password, nothing for no entry, or a failure by its kind; a deletion
+/// says whether there was an entry.
+#[test]
+fn the_keyrings_answers_are_taken_by_kind() {
+    let password = "cGFzc3dvcmQ=".to_owned();
+    assert_eq!(
+        got(Ok(password.clone())).unwrap().as_deref(),
+        Some(&password)
+    );
+    assert_eq!(got(Err(keyring::Error::NoEntry)), Ok(None));
+    assert_eq!(
+        got(Err(keyring::Error::NoDefaultStore)),
+        Err(KeyStoreError::Backend("keyring: no usable keyring".into()))
+    );
+    assert_eq!(deleted(Ok(())), Ok(true));
+    assert_eq!(deleted(Err(keyring::Error::NoEntry)), Ok(false));
+    assert_eq!(
+        deleted(Err(keyring::Error::NoDefaultStore)),
+        Err(KeyStoreError::Backend("keyring: no usable keyring".into()))
+    );
+}
+
+/// Opening the keyring's keystore touches no entry: it takes the data
+/// directory's scope, and a directory that can't be resolved, or whose path
+/// isn't text, has none.
+#[test]
+fn opening_takes_the_scope_and_touches_no_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = KeyringKeyStore::open(dir.path()).unwrap();
+    assert_eq!(store.scope, scope_of(dir.path()).unwrap());
+    assert_eq!(
+        KeyringKeyStore::open(&dir.path().join("gone")).unwrap_err(),
+        KeyStoreError::Backend("the data directory can't be resolved".into())
+    );
+    // Only where the file system takes such a name: macOS (APFS) refuses it.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"not-\xff-text"));
+        std::fs::create_dir(&odd).unwrap();
+        assert_eq!(
+            scope_of(&odd).unwrap_err(),
+            KeyStoreError::Backend("the data directory's path isn't text".into())
+        );
+    }
+}
+
 /// A refused name touches no entry; an entry that isn't base64 is refused
 /// by its kind; nothing names a user, a password or a secret.
 #[test]
@@ -185,23 +312,44 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     };
     let open = "import sys, pathlib; from agentconnect.keystore import open_keystore; \
                 k = open_keystore('keyring', pathlib.Path(sys.argv[1]));";
-    // The Rust writes, the Python reads.
-    store.put("identity", &secret).unwrap();
-    let read = python(&format!("{open} print(k.get('identity').hex())"));
-    assert_eq!(read.trim(), agentconnect_core::encoding::hex(&secret));
-    // The Python writes, the Rust reads; the Rust deletes.
+    // The Python writes; the Rust reads.
     python(&format!(
         "{open} k.put('instance', bytes.fromhex('{}'))",
         agentconnect_core::encoding::hex(&secret)
     ));
-    assert_eq!(
-        store.get("instance").unwrap().as_deref(),
-        Some(&secret.to_vec())
-    );
-    assert!(store.delete("instance").unwrap());
-    assert!(store.delete("identity").unwrap());
-    let gone = python(&format!("{open} print(k.get('instance'))"));
-    assert_eq!(gone.trim(), "None");
+    let read = store.get("instance");
+    // On macOS an entry trusts only the program that wrote it, and the
+    // Rust can't be asked whether to read the Python's: it is refused at
+    // once, never waited on, and says what to do. The Python reading the
+    // Rust's entry would wait on that prompt, so it isn't tried here.
+    #[cfg(target_os = "macos")]
+    {
+        // The Python's entry goes first, by the Python: the Rust can't
+        // delete it either, and it must go whatever the assertions find.
+        python(&format!("{open} k.delete('instance')"));
+        let refused = read.unwrap_err().to_string();
+        assert!(refused.contains("Always Allow"), "{refused}");
+        // Its own entries it reads and deletes as ever.
+        store.put("identity", &secret).unwrap();
+        assert_eq!(
+            store.get("identity").unwrap().as_deref(),
+            Some(&secret.to_vec())
+        );
+        assert!(store.delete("identity").unwrap());
+    }
+    // Elsewhere each reads the other's: the Rust deletes the Python's, and
+    // the Python reads the Rust's.
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(read.unwrap().as_deref(), Some(&secret.to_vec()));
+        assert!(store.delete("instance").unwrap());
+        store.put("identity", &secret).unwrap();
+        let read = python(&format!("{open} print(k.get('identity').hex())"));
+        assert_eq!(read.trim(), agentconnect_core::encoding::hex(&secret));
+        assert!(store.delete("identity").unwrap());
+        let gone = python(&format!("{open} print(k.get('instance'))"));
+        assert_eq!(gone.trim(), "None");
+    }
 }
 
 /// The scope comes from the data directory's resolved path: opened through

@@ -155,9 +155,83 @@ pub fn keyring_usable() -> bool {
 /// The OS keyring, through the `keyring` crate's platform store.
 struct Native;
 
+/// What a refused access to an entry says: the Keychain would ask the human
+/// to allow this program to read an entry another program wrote, or to
+/// unlock the Keychain, and nobody can be asked ([`no_prompt`]).
+const ACCESS_REFUSED: &str = "the Keychain would ask before this program reads the entry: \
+     unlock the Keychain if it is locked, or allow this program access in Keychain Access, \
+     or run the daemon once interactively and choose Always Allow \
+     (the daemon configuration guide, Keys)";
+
+/// Run a keyring call with the Keychain's prompts off, so a call that
+/// would wait on one fails at once (`errSecInteractionNotAllowed`) rather
+/// than wait for ever: a daemon has nobody to answer it, under launchd or
+/// on any headless Mac. A Keychain entry trusts the program that wrote it,
+/// and any other program's read of it asks (the other runtime's, a moved
+/// binary's).
+///
+/// The switch is the whole process's, and the guard turns prompts back on
+/// when it is dropped, so calls take it one at a time: no call's guard ends
+/// while another call runs. Being the process's, it also holds for any other
+/// Keychain call made meanwhile: in a host that embeds this runtime beside
+/// the Python keyring, a Python keyring call that comes while a Rust call
+/// runs fails at once rather than prompt.
+#[cfg(target_os = "macos")]
+fn no_prompt<R>(call: impl FnOnce() -> Result<R, KeyStoreError>) -> Result<R, KeyStoreError> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _no_prompt =
+        security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+            .map_err(|_| backend("keyring: the Keychain's prompts can't be turned off"))?;
+    call()
+}
+
+/// Elsewhere the keyring never prompts: the call as it is.
+#[cfg(not(target_os = "macos"))]
+fn no_prompt<R>(call: impl FnOnce() -> Result<R, KeyStoreError>) -> Result<R, KeyStoreError> {
+    call()
+}
+
+/// The Keychain's status code (`OSStatus`) a failure carries, if it is one
+/// of the Keychain's: a number, never the entry's content.
+#[cfg(target_os = "macos")]
+fn keychain_status(e: &keyring::Error) -> Option<i32> {
+    match e {
+        keyring::Error::PlatformFailure(source) | keyring::Error::NoStorageAccess(source) => source
+            .downcast_ref::<security_framework::base::Error>()
+            .map(|e| e.code()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_status(_: &keyring::Error) -> Option<i32> {
+    None
+}
+
+/// The Keychain's answers to a call that would have asked the human, with
+/// its prompts off: interaction not allowed (`errSecInteractionNotAllowed`),
+/// interaction required (`errSecInteractionRequired`), or the
+/// authorization it would have asked for not given (`errSecAuthFailed`).
+const ASKS: [i32; 3] = [-25308, -25315, -25293];
+
+/// Whether `e` is the Keychain refusing a call that would have asked the
+/// human: to allow this program access to the entry, or to unlock it.
+fn access_refused(e: &keyring::Error) -> bool {
+    keychain_status(e).is_some_and(|code| ASKS.contains(&code))
+}
+
 /// A keyring failure by its kind only: some carry the entry's bytes.
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
 fn failed(e: keyring::Error) -> KeyStoreError {
+    if access_refused(&e) {
+        return KeyStoreError::Backend(format!("keyring: {ACCESS_REFUSED}"));
+    }
+    if let Some(code) = keychain_status(&e) {
+        return KeyStoreError::Backend(format!("keyring: the Keychain failed (OSStatus {code})"));
+    }
     let kind = match e {
         keyring::Error::PlatformFailure(_) => "the keyring failed",
         keyring::Error::NoStorageAccess(_) => "the keyring is locked or unavailable",
@@ -169,29 +243,44 @@ fn failed(e: keyring::Error) -> KeyStoreError {
     KeyStoreError::Backend(format!("keyring: {kind}"))
 }
 
+/// A password read, as the keystore takes it: none for no entry, a
+/// failure by its kind.
+fn got(read: keyring::Result<String>) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+    match read {
+        Ok(password) => Ok(Some(Zeroizing::new(password))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// A deletion, as the keystore takes it: whether there was an entry, a
+/// failure by its kind.
+fn deleted(deletion: keyring::Result<()>) -> Result<bool, KeyStoreError> {
+    match deletion {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// Each call runs with no Keychain prompt ([`no_prompt`]).
 impl Credentials for Native {
     fn get(&self, service: &str, user: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
-        let entry = keyring::Entry::new(service, user).map_err(failed)?;
-        match entry.get_password() {
-            Ok(password) => Ok(Some(Zeroizing::new(password))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(failed(e)),
-        }
+        no_prompt(|| got(keyring::Entry::new(service, user).and_then(|e| e.get_password())))
     }
 
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), KeyStoreError> {
-        keyring::Entry::new(service, user)
-            .and_then(|entry| entry.set_password(password))
-            .map_err(failed)
+        no_prompt(|| {
+            keyring::Entry::new(service, user)
+                .and_then(|entry| entry.set_password(password))
+                .map_err(failed)
+        })
     }
 
     fn delete(&self, service: &str, user: &str) -> Result<bool, KeyStoreError> {
-        let entry = keyring::Entry::new(service, user).map_err(failed)?;
-        match entry.delete_credential() {
-            Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(failed(e)),
-        }
+        no_prompt(|| {
+            deleted(keyring::Entry::new(service, user).and_then(|e| e.delete_credential()))
+        })
     }
 }
 

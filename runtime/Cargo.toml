@@ -55,6 +55,7 @@ native = [
     "dep:nix",
     "dep:rustix",
     "dep:rustls",
+    "dep:security-framework",
     "dep:tokio-rustls",
     "dep:tokio-tungstenite",
     "dep:tower",
@@ -77,6 +78,10 @@ stand-in = []
 # on macOS, the only platforms built (Windows is not supported).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 keyring = { workspace = true, optional = true }
+
+# The Keychain's prompts off around each keyring call (KeyringKeyStore).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Its own tests (tests/*.rs) build it with the test-only features.
