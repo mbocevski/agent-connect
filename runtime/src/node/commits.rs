@@ -671,7 +671,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 fn add_not_built(e: &AddError) -> NotBuilt {
     e.not_built().unwrap_or_else(|| {
         if let AddError::Failed(why) = e
-            && let Some(port) = why.strip_prefix("not_ported: ")
+            && let Some(port) = why.strip_prefix("not_ported:").map(str::trim_start)
         {
             tracing::warn!(owner = port, "not_ported");
         }
