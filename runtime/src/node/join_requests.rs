@@ -44,7 +44,7 @@ use crate::config::Config;
 use crate::evaluation::{self, Decision};
 use crate::groups::GroupError;
 use crate::inbound::{Failure, Kind};
-use crate::joins::malformed::{self, MalformedHost, Unread};
+use crate::joins::malformed::{self, JoinSecrets, MalformedHost, Unread};
 use crate::joins::receive::{JoinFailures, ReceiveHost, Verified, on_join_request};
 use crate::joins::record::{self, Capped, RecordHost, Recorded, Req};
 use crate::ledger::{self as replay, Ledger};
@@ -840,7 +840,9 @@ impl<T: Transport + 'static, M: Timer + 'static> MalformedHost for Lookup<'_, T,
             .map(|invite| invite.is_some())
             .map_err(|_| Unread)
     }
+}
 
+impl<T: Transport + 'static, M: Timer + 'static> JoinSecrets for Lookup<'_, T, M> {
     fn pending_joins(&self) -> Result<Vec<String>, Unread> {
         self.0
             .tx(|tx| invites::pending_joins(tx))

@@ -9,12 +9,10 @@
 //! ([`lenient_b64`]) only to find the invite.
 
 use serde_json::Value;
-use zeroize::Zeroizing;
-
-use agentconnect_core::invite::InviteLink;
 
 use super::receive::request_invite;
 use crate::pyjson::Json;
+pub use crate::welcome::JoinSecrets;
 
 /// The window a malformed join request's or Welcome's notice is told once
 /// in, per kind and invite (`MALFORMED_JOIN_WINDOW`).
@@ -25,28 +23,15 @@ pub const MALFORMED_JOIN_WINDOW_SECS: i64 = 3600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unread;
 
-/// What finding a malformed envelope's invite reads of this instance.
-pub trait MalformedHost {
+/// What finding a malformed envelope's invite reads of this instance: the
+/// pending joins and their URLs ([`JoinSecrets`]), and its own invites.
+pub trait MalformedHost: JoinSecrets {
     /// Whether this instance created the invite (any status).
     ///
     /// # Errors
     ///
     /// [`Unread`]: the store's failure.
     fn invite_known(&self, invite_id: &str) -> Result<bool, Unread>;
-
-    /// The invite ids of the joins this instance has pending.
-    ///
-    /// # Errors
-    ///
-    /// [`Unread`]: the store's failure.
-    fn pending_joins(&self) -> Result<Vec<String>, Unread>;
-
-    /// The invite URL a pending join keeps (`join/<invite_id>`), if kept.
-    ///
-    /// # Errors
-    ///
-    /// [`Unread`]: the keystore's failure.
-    fn join_url(&self, invite_id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, Unread>;
 }
 
 /// The URL-safe base64 alphabet's value of an ASCII character.
@@ -113,16 +98,12 @@ pub fn malformed_invite<H: MalformedHost + ?Sized>(
         let invite_id = request_invite(raw)?;
         return host.invite_known(&invite_id).ok()?.then_some(invite_id);
     }
-    for invite_id in host.pending_joins().ok()? {
-        let Some(url) = host.join_url(&invite_id).ok()? else {
-            continue;
-        };
-        let link = InviteLink::parse(std::str::from_utf8(&url).ok()?).ok()?;
-        if link.secret().unwrap_welcome(raw).is_ok() {
-            return Some(invite_id);
-        }
-    }
-    None
+    // Any failure to find it (the store's, the keystore's, a kept URL that
+    // isn't one) leaves the invite unnamed.
+    crate::welcome::matching(host, raw)
+        .ok()
+        .flatten()
+        .map(|m| m.invite_id)
 }
 
 /// The notice of a malformed `kind` (`join_request` or `welcome_wrapped`)

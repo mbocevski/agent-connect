@@ -8,7 +8,7 @@ use std::path::Path;
 
 use agentconnect_core::encoding::{hex, hex_decode};
 use agentconnect_runtime::joins::malformed::{
-    MalformedHost, Unread, lenient_b64, malformed_invite, notice,
+    JoinSecrets, MalformedHost, Unread, lenient_b64, malformed_invite, notice,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -33,7 +33,9 @@ impl MalformedHost for Case<'_> {
             .iter()
             .any(|i| i == invite_id))
     }
+}
 
+impl JoinSecrets for Case<'_> {
     fn pending_joins(&self) -> Result<Vec<String>, Unread> {
         if self.0["store_fails"] == true {
             return Err(Unread);
