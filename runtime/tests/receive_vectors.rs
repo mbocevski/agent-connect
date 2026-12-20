@@ -227,8 +227,19 @@ impl Grouping for Grouper<'_> {
         })
     }
 
-    fn core_epoch(&self, _: &[u8]) -> u64 {
-        self.0["core_epoch"].as_u64().unwrap()
+    fn core_epoch(&self, _: &[u8]) -> Result<u64, Failure> {
+        self.1.lock().unwrap().push("core_epoch".into());
+        match self.0["epoch_read"].as_str() {
+            // A failure that may pass: the message is retried.
+            Some("transient") => Err(Failure {
+                kind: Kind::Transient,
+                group_id: None,
+                reason: "CoreError".into(),
+            }),
+            // A refusal: epoch 0.
+            Some("refused") => Ok(0),
+            _ => Ok(self.0["core_epoch"].as_u64().unwrap()),
+        }
     }
 
     fn process(&self, _: &[u8], ct: &[u8], _: &Value, sender: &str) -> Result<Value, CoreRefusal> {
@@ -263,16 +274,21 @@ fn the_checks_before_the_core_answer_as_the_python() {
         let group = env["group_id"].as_str().unwrap();
         let epoch = case["core_epoch"].as_u64().unwrap();
         let grouper = Grouper(case, std::sync::Mutex::default());
-        block_on(on_group_message(&grouper, group, epoch, env)).unwrap();
+        if let Err(failure) = block_on(on_group_message(&grouper, group, epoch, env)) {
+            // Retried by the inbound worker: nothing judged, nothing acked.
+            assert_eq!(failure.kind, Kind::Transient, "{case}");
+            grouper.1.lock().unwrap().push("raised:transient".into());
+        }
         // The one place the Rust is stricter: a message that marks its group
         // out of sync is acked after the mark, where the Python acks first,
         // so a mark that fails leaves it unacked. The calls are otherwise
         // the Python's, in its order.
         let mut want = strings(&case["calls"]);
+        let first = usize::from(want.first().is_some_and(|c| c == "core_epoch"));
         if want.iter().any(|c| c.starts_with("out_of_sync:"))
-            && want.first().is_some_and(|c| c == "ack")
+            && want.get(first).is_some_and(|c| c == "ack")
         {
-            let ack = want.remove(0);
+            let ack = want.remove(first);
             want.push(ack);
         }
         assert_eq!(grouper.1.into_inner().unwrap(), want, "{case}");

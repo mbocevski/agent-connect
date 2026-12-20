@@ -1524,8 +1524,9 @@ class GroupService:
         try:
             proposal = self._client.propose_leave(gid)
             # The envelope's epoch is what the relay and the members check
-            # the proposal against: never 0 for a read that may pass.
-            epoch = e._core_epoch_strict(gid)
+            # the proposal against: no proposal, rather than one at 0, when
+            # it can't be read.
+            epoch = int(self._client.epoch(gid))
         except (ac.AgentConnectError, ac.CoreError) as err:
             LOG.info("sas_mismatch_no_proposal", reason=str(err)[:60])
             return

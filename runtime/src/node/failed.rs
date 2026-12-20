@@ -225,16 +225,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         let scope = group_id.clone().unwrap_or_default();
         let active = group.as_ref().is_some_and(|g| g.status == "active");
-        let behind = active
-            && text(env, "kind") == Some("commit")
-            && etype.is_none()
-            && env
-                .get("epoch")
-                .and_then(Value::as_u64)
-                .is_some_and(|epoch| {
-                    let gid = b64_decode(&scope, "group_id").unwrap_or_default();
-                    epoch >= self.core_epoch(&gid)
-                });
+        // The core's epoch read strictly: a read that may pass retries the
+        // failure, rolled back, never judged against epoch 0.
+        let behind = match env.get("epoch").and_then(Value::as_u64) {
+            Some(epoch) if active && text(env, "kind") == Some("commit") && etype.is_none() => {
+                let gid = b64_decode(&scope, "group_id").unwrap_or_default();
+                epoch >= self.core_epoch(&gid)?
+            }
+            _ => false,
+        };
         let merged = matches!(etype, Some("commit" | "own_commit_confirmed" | "removed"));
         let settings = {
             let tx = t.lend();
@@ -1218,6 +1217,61 @@ mod tests {
         assert_eq!(
             query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
             [vec![SqlValue::Integer(1), text("commit_unapplied")]]
+        );
+    }
+
+    /// The core's epoch, read to judge whether a failed commit leaves the
+    /// group behind, is read strictly: a read that fails as the core's
+    /// store does (its group tables gone under the open node) retries the
+    /// failure, with nothing kept and the group not marked, never judging
+    /// the commit against epoch 0.
+    #[test]
+    fn a_failed_commit_whose_epoch_cant_be_read_is_retried() {
+        use std::sync::Arc;
+
+        use crate::platform::{FakeClock, KeyStore as _, MemoryKeyStore, TokioTimer};
+
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let (dir, node, group) =
+            crate::node::test_support::node_on_keys(clock, Arc::new(TokioTimer), keys.clone());
+        let key = keys.get(crate::identity::DB_KEY).unwrap().unwrap();
+        let key = agentconnect_core::DbKey::from_bytes(&key).unwrap();
+        let mls = agentconnect_core::provider::open_keyed(
+            &dir.path().join(crate::data_dir::MLS_DB),
+            &key,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        let tables: Vec<String> = mls
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'openmls%'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_ne!(tables, Vec::<String>::new());
+        for table in tables {
+            mls.execute_batch(&format!("DROP TABLE \"{table}\""))
+                .unwrap();
+        }
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let retried = node
+            .fail_message(&commit, &failure(), None, None, true)
+            .unwrap_err();
+        assert_eq!(retried.kind, Kind::Transient);
+        assert_eq!(
+            query(&node, "SELECT out_of_sync FROM groups"),
+            [vec![SqlValue::Integer(0)]]
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-c'"),
+            [vec![SqlValue::Integer(0)]]
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM audit WHERE msg_id = 'm-c'"),
+            [vec![SqlValue::Integer(0)]]
         );
     }
 }

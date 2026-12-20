@@ -3328,7 +3328,9 @@ class Engine:
             # names another kind: every member drops it, so nobody merges
             # it. Otherwise a commit is still processed (dropping an
             # authenticated commit would fork us); its epoch mismatch is
-            # flagged in _after_commit.
+            # flagged in _after_commit. The epoch is read first: a read
+            # that may pass retries the message before anything is done.
+            moved = mismatch == "kind_mismatch" and self._labelled_commit_moved_the_relay(env, gid)
             await self._ack(msg_id)
             await self.emit(
                 group_id,
@@ -3336,9 +3338,21 @@ class Engine:
                 cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
                 reason=mismatch,
             )
-            if mismatch == "kind_mismatch":
-                await self._labelled_commit_moved_the_relay(env, gid)
+            if moved:
+                await self.mark_out_of_sync(
+                    group_id,
+                    "kind_mismatch",
+                    cause=f"out_of_sync/{group_id}/kind_mismatch/{env['epoch']}",
+                )
             return True
+        ahead = head["content_type"] != "commit" and int(head["epoch"]) > group.epoch
+        # The core's epoch is read before anything is done: a read that may
+        # pass retries the message.
+        stale_proposal = (
+            not ahead
+            and env["kind"] == "proposal"
+            and int(env["epoch"]) != self._core_epoch_strict(gid)
+        )
         if mismatch == "group_mismatch":
             # A commit of another group: flagged here, rejected by the core.
             await self.emit(
@@ -3347,7 +3361,7 @@ class Engine:
                 cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
                 reason=mismatch,
             )
-        if head["content_type"] != "commit" and int(head["epoch"]) > group.epoch:
+        if ahead:
             # SPEC 7.1: sealed in an epoch after ours, so this member missed
             # the commit that started it (the relay delivers in order),
             # whatever a queue_overflow marker said (SPEC 8.3). Not
@@ -3358,7 +3372,7 @@ class Engine:
                 group_id, "epoch_ahead", cause=f"out_of_sync/{group_id}/epoch_ahead/{group.epoch}"
             )
             return True
-        if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch_strict(gid):
+        if stale_proposal:
             # SPEC 7.1: a proposal is only valid in the current epoch, so an
             # envelope epoch that differs is dropped, unprocessed and with no
             # inbox row (commits are merged and flagged instead, see
@@ -3373,17 +3387,13 @@ class Engine:
             return True
         return False
 
-    async def _labelled_commit_moved_the_relay(self, env: dict[str, Any], gid: bytes) -> None:
-        """A dropped ``commit`` envelope at our epoch whose content is no
-        commit: the relay accepted it as one and moved on, and no member can
-        merge it, so nobody can follow (SPEC 7.1). One for an earlier epoch
-        is only the alert: a copy of old traffic pushes nobody out."""
-        if env["kind"] != "commit" or int(env["epoch"]) != self._core_epoch_strict(gid):
-            return
-        group_id = str(env["group_id"])
-        await self.mark_out_of_sync(
-            group_id, "kind_mismatch", cause=f"out_of_sync/{group_id}/kind_mismatch/{env['epoch']}"
-        )
+    def _labelled_commit_moved_the_relay(self, env: dict[str, Any], gid: bytes) -> bool:
+        """Whether a dropped ``commit`` envelope whose content is no commit
+        is at our epoch: the relay accepted it as one and moved on, and no
+        member can merge it, so nobody can follow (SPEC 7.1). One for an
+        earlier epoch is only the alert: a copy of old traffic pushes nobody
+        out."""
+        return str(env["kind"]) == "commit" and int(env["epoch"]) == self._core_epoch_strict(gid)
 
     async def _on_group_message(self, group: GroupRow, env: dict[str, Any]) -> None:
         group_id, sender, msg_id = group.group_id, str(env["sender"]), str(env["msg_id"])
