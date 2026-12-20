@@ -761,8 +761,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
         let failed = self
             .stored(|tx| outbox::update(tx, row.seq, None, Some("failed")))
             .and_then(|()| {
-                run_to_end(crate::worker::row_failed(self, row, code))
-                    .unwrap_or_else(|| Err(GroupError::Failed("row_failed: pending".into())))
+                let pending = Err(GroupError::Failed("row_failed: pending".into()));
+                run_to_end(crate::worker::row_failed(self, row, code)).unwrap_or(pending)
             });
         ready(failed)
     }

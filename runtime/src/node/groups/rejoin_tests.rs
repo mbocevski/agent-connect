@@ -254,3 +254,28 @@ fn events_since(node: &Native, seq: i64) -> Value {
         })
         .collect()
 }
+
+/// A roster kept as something other than a list of names fails the rejoin
+/// alone, as a row no reader can use: nothing of the old membership is
+/// forgotten on a guess.
+#[test]
+fn a_roster_that_isnt_a_list_fails_the_rejoin() {
+    let (_dir, node, group) = node();
+    set_up(
+        &node,
+        &json!([
+            ["DELETE FROM members WHERE group_id = ?", [group]],
+            [
+                "INSERT INTO kv (key, value) VALUES (?, 'not a list')",
+                [format!("group_roster/{group}")]
+            ]
+        ]),
+    );
+    let failed = node.transact(Some(&group), |t| {
+        let host = GroupsHost::new(t);
+        run_to_end(rejoined(&host, &group, "Again", ""))
+            .unwrap()
+            .map_err(|e| host.failure(&group, e))
+    });
+    assert_eq!(failed.unwrap_err().kind, crate::inbound::Kind::Fails);
+}
