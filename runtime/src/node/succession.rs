@@ -4,9 +4,11 @@
 //!
 //! The receive side is the node's: the group's policy read from the core,
 //! the vote kept, its event recorded and its audit row written through the
-//! transaction, and a quorum wakes the group timer once it commits. What
-//! isn't ported yet is a seam: what the succession sends (its votes and
-//! commits, the send path). A seam records which port it hit
+//! transaction, and a quorum wakes the group timer once it commits. So is
+//! a succession's commit: queued in the transaction it was lent, and built
+//! from the votes at its quorum when the commit host runs it
+//! ([`commit_votes`]). What isn't ported yet is a seam: what the
+//! succession sends itself (its votes, the send path). A seam records which port it hit
 //! ([`SuccessionNode::seam`]) and fails, so the transaction rolls back and
 //! the message waits for that port.
 
@@ -22,6 +24,7 @@ use crate::errors::ApiError;
 use crate::inbound::Failure;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
+use crate::store::outbox;
 use crate::store::policy::{AuditRow, audit_add};
 use crate::succession::{KIND, Sender, SuccessionHost};
 
@@ -137,8 +140,18 @@ impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNo
         self.t.node.wake_groups();
     }
 
-    fn enqueue_commit(&self, _: &mut dyn Tx, _: &str, _: &Json) -> Result<(), StorageError> {
-        Err(self.hit(SENDING))
+    /// The succession's commit row (`Engine._enqueue`), queued in the
+    /// transaction it was lent; the outbox is woken once that commits.
+    fn enqueue_commit(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        intent: &Json,
+    ) -> Result<(), StorageError> {
+        let payload = Json::Object(vec![("intent".into(), intent.clone())]);
+        outbox::enqueue(tx, "commit", Some(group_id), &payload, self.t.now_secs())?;
+        self.t.wake_outbox();
+        Ok(())
     }
 
     fn enqueue_app(&self, _: &mut dyn Tx, _: &str, _: &Json, _: &str) -> Result<(), StorageError> {
@@ -487,7 +500,10 @@ mod tests {
             h.wake_groups();
             assert_eq!(h.seam(), None, "the group timer is the node's");
             let mut tx = t.lend();
-            assert!(h.enqueue_commit(&mut **tx, &group, &Json::Null).is_err());
+            // The succession's commit is queued here; the rest is the
+            // send path's.
+            h.enqueue_commit(&mut **tx, &group, &Json::Null).unwrap();
+            assert_eq!(h.seam(), None, "a commit is the node's to queue");
             assert!(h.enqueue_app(&mut **tx, &group, &Json::Null, "m").is_err());
             drop(tx);
             assert_eq!(h.msg_id(), "");
@@ -653,6 +669,56 @@ mod tests {
             [vec![SqlValue::Integer(0)]],
             "the lapsed vote goes"
         );
+    }
+
+    /// The succession's commit row is queued in the transaction it was
+    /// lent, with its intent, and the outbox is woken once that commits;
+    /// one that rolls back keeps no row and wakes nothing.
+    #[tokio::test]
+    async fn a_successions_commit_is_queued_in_the_transaction_and_wakes_the_outbox_once_committed()
+    {
+        let (_dir, node, group) = node();
+        let intent = crate::pyjson::loads(
+            br#"{"type": "succession", "old_owner": "ac:v0:old", "new_owner": "ac:v0:new"}"#,
+            4,
+        )
+        .unwrap();
+        let rows = |node: &Native| {
+            query(
+                node,
+                "SELECT kind, group_id, json_extract(payload, '$.intent.new_owner') FROM outbox \
+                 WHERE kind = 'commit'",
+            )
+        };
+        let wakes = node.outbox_wakes();
+        let queue = |t: &InTx<'_, _, _>| {
+            let h = SuccessionNode::new(t);
+            h.enqueue_commit(&mut **t.lend(), &group, &intent)
+                .map_err(storage)?;
+            assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+            Ok::<(), Failure>(())
+        };
+        let rolled = node.transact(None, |t| {
+            queue(t)?;
+            Err::<(), _>(not_ported("roll back"))
+        });
+        assert!(rolled.is_err());
+        assert_eq!(
+            rows(&node),
+            Vec::<Vec<SqlValue>>::new(),
+            "rolled back: no row"
+        );
+        assert_eq!(node.outbox_wakes(), wakes, "rolled back: not woken");
+        node.transact(None, queue).unwrap();
+        assert_eq!(
+            rows(&node),
+            [vec![
+                SqlValue::Text("commit".into()),
+                SqlValue::Text(group.clone()),
+                SqlValue::Text("ac:v0:new".into()),
+            ]]
+        );
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once committed");
     }
 
     /// A quorum wakes the group timer once the vote's transaction commits,
