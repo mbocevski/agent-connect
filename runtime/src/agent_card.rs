@@ -385,7 +385,7 @@ fn fields(m: Msg) -> &'static [Field] {
 }
 
 /// A `google.protobuf.Value`, as a `Struct` or a `ListValue` holds it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Value {
     Null,
     Bool(bool),
@@ -396,7 +396,7 @@ enum Value {
 }
 
 /// What a field holds once set.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Slot {
     Str(String),
     Bool(bool),
@@ -409,7 +409,7 @@ enum Slot {
 }
 
 /// A message as parsed: each of its fields' slot, `None` while unset.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Parsed {
     msg: Msg,
     slots: Vec<Option<Slot>>,
@@ -421,6 +421,51 @@ impl Parsed {
             msg,
             slots: vec![None; fields(msg).len()],
         }
+    }
+}
+
+// A card is a peer's (a received message's): its `Debug` names the
+// message type and each value's kind, never what the peer wrote.
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Null => "Null",
+            Self::Bool(_) => "Bool",
+            Self::Number(_) => "Number",
+            Self::Text(_) => "Text",
+            Self::List(_) => "List",
+            Self::Object(_) => "Object",
+        })
+    }
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Str(_) => "Str",
+            Self::Bool(_) => "Bool",
+            Self::Strs(_) => "Strs",
+            Self::Message(_) => "Message",
+            Self::Messages(_) => "Messages",
+            Self::MapStr(_) => "MapStr",
+            Self::MapMessage(_) => "MapMessage",
+            Self::Struct(_) => "Struct",
+        })
+    }
+}
+
+impl std::fmt::Debug for Parsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Parsed")
+            .field("msg", &self.msg)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Card {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Card").field(&self.0).finish()
     }
 }
 
@@ -658,7 +703,7 @@ fn value(v: &Json, depth: usize) -> Parse<Value> {
 }
 
 /// A card [`parse_card`] read.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Card(Parsed);
 
 /// `convert.parse_card`: the card `body` holds, or `None` when protobuf's

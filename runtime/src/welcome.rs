@@ -36,7 +36,7 @@ use crate::store::{Store, groups, inbox, invites, kv};
 /// What the core holds of a group it joined, for its row: its name and
 /// purpose (from its metadata, empty when that can't be read) and the MLS
 /// epoch the core is at.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Joined<'a> {
     /// The group, base64url.
     pub group_id: &'a str,
@@ -47,6 +47,12 @@ pub struct Joined<'a> {
     /// The core's epoch.
     pub epoch: i64,
 }
+
+// A joined group's name and purpose are its creator's words.
+crate::redact::redacting_debug!(Joined<'a> {
+    shown: [group_id, epoch],
+    hidden: [name, purpose],
+});
 
 /// Record the row of a group the core joined (`add_group` in
 /// `_finish_welcome` and `_joined_out_of_sync`): active, with an empty
@@ -267,7 +273,7 @@ impl Parked {
 }
 
 /// What a joined group's core metadata gives its row and records.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GroupMeta {
     /// Its name.
     pub name: String,
@@ -276,6 +282,12 @@ pub struct GroupMeta {
     /// Its creator's identity.
     pub created_by: String,
 }
+
+// A joined group's name and purpose are its creator's words.
+crate::redact::redacting_debug!(GroupMeta {
+    shown: [created_by],
+    hidden: [name, purpose],
+});
 
 /// One transaction of a join's (`Engine._apply`): its writes, its events
 /// and what it defers to its commit, all kept or all gone, as the host runs

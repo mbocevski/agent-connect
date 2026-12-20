@@ -100,3 +100,6 @@ mod tests {
         assert_eq!(format!("{Hidden:#?}"), "[redacted]");
     }
 }
+
+#[cfg(test)]
+mod peer_text;

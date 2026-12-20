@@ -509,7 +509,7 @@ pub fn open_counts(
 }
 
 /// What a decision on a request changes (`decide_knock_request`'s keywords).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Decision<'a> {
     /// The states it may move from.
     pub expect: &'a [&'a str],
@@ -522,6 +522,12 @@ pub struct Decision<'a> {
     /// The group's purpose.
     pub purpose: Option<&'a str>,
 }
+
+// The group's purpose is the human's own words.
+crate::redact::redacting_debug!(Decision<'a> {
+    shown: [expect, keep_secret, keep_name, group_id],
+    hidden: [purpose],
+});
 
 impl Default for Decision<'_> {
     fn default() -> Self {

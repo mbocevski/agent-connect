@@ -62,13 +62,20 @@ pub struct Invite {
 }
 
 /// A join this instance started and the core hasn't finished.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PendingJoin {
     /// The invite it joins through.
     pub invite_id: String,
     /// Its metadata's `expires_at`, as stored (any JSON value).
     pub expires_at: Option<Value>,
 }
+
+// Its `expires_at` is the invite's metadata as the relay gave it, which the
+// inviter or the relay may have written as anything.
+crate::redact::redacting_debug!(PendingJoin {
+    shown: [invite_id],
+    hidden: [expires_at],
+});
 
 /// What the housekeeping pass needs from the runtime.
 pub trait Expiring {

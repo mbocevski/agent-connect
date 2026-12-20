@@ -41,7 +41,7 @@ fn json_text(v: &SqlValue, what: &str) -> Result<Json, StorageError> {
 }
 
 /// A standing rule as the store keeps it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RuleRow {
     /// Its name.
     pub name: String,
@@ -62,6 +62,13 @@ pub struct RuleRow {
     /// Its kind's fields.
     pub fields: Json,
 }
+
+// Its fields are its anchors (pinned keys and their labels, domains,
+// introducers) and its purpose is the human's own words: never printed.
+crate::redact::redacting_debug!(RuleRow {
+    shown: [name, kind, enabled, created_at, changed_at, caps, profile],
+    hidden: [purpose, fields],
+});
 
 const RULE_COLUMNS: &str =
     "name, kind, enabled, created_at, changed_at, caps, profile, purpose, fields";

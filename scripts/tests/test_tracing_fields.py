@@ -311,41 +311,81 @@ NOT_CONTENT = re.compile(r"\b(bool|u8|u16|u32|u64|usize|i32|i64|f64|Duration|Ins
 
 # (file, type, field): why it is no content.
 EXEMPT = {
-    ("agent_card.rs", "Field", "json"): "a static field name",
-    ("config.rs", "DirectoryConfig", "url"): "the configured base URL of a directory",
-    ("deliver.rs", "Cursors", "inner"): "a mutex of the cursors' positions",
-    ("errors.rs", "ApiError", "message"): "the error's text for the human, fixed in the code",
-    ("groups.rs", "CoreRefusal", "message"): "the core's refusal text, fixed in the core",
-    ("listing.rs", "Warning", "message"): "a warning's text, fixed in the code",
-    ("platform/pinned.rs", "PinnedRequest", "request"): "an `HttpRequest`, which redacts itself",
-    ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight",
+    ("agent_card.rs", "Field", "json"): "a protobuf field's name, static in the code",
+    ("config.rs", "DirectoryConfig", "url"): (
+        "a directory's scheme and host: the config refuses userinfo, query, fragment and path"
+    ),
+    ("deliver.rs", "Cursors", "inner"): "a mutex of the cursors' positions: numbers",
+    ("errors.rs", "ApiError", "message"): (
+        "text fixed in the code, or built from the caller's own input, config or error kinds: "
+        "never a peer's, and the body the caller gets anyway"
+    ),
+    ("groups.rs", "CoreRefusal", "message"): (
+        "the core's error text for the human's own policy change"
+    ),
+    ("listing.rs", "Warning", "message"): (
+        "sentences fixed in the code, with a count and the human's own owner domain"
+    ),
+    ("platform/pinned.rs", "PinnedRequest", "request"): (
+        "an `HttpRequest`, whose Debug shows its method, origin, header names and body length"
+    ),
+    ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight: a count",
     ("commit.rs", "Built", "routing"): "who a commit adds and removes: ids",
-    ("config.rs", "Config", "policy_knobs"): "the configured defaults of the policy knobs",
-    ("delivery.rs", "Capabilities", "agent_card"): "this agent's own card, public by design",
-    ("expire.rs", "PendingJoin", "expires_at"): "a timestamp the Python wrote as it is",
-    ("floor/register.rs", "Reported", "mode"): "the floor's mode: a name",
-    ("floor/register.rs", "Reported", "moderator"): "the floor's moderator: an identity",
-    ("floor/register.rs", "State", "other"): "the register's other facts: names and ids",
-    ("floor.rs", "Facts", "mode"): "the floor's mode: a name",
-    ("floor.rs", "Facts", "moderator"): "the floor's moderator: an identity",
-    ("floor.rs", "Facts", "owner"): "the group's owner: an identity",
-    ("knocks.rs", "Checked", "owner"): "an owner file, which is public by design",
-    ("policy.rs", "Settings", "values"): "a group's settings: numbers and names",
+    ("config.rs", "Config", "policy_knobs"): "the configured defaults of the policy knobs: numbers",
+    ("delivery.rs", "Capabilities", "agent_card"): (
+        "this runtime's own adapters' card, never a peer's"
+    ),
+    ("floor/register.rs", "Reported", "mode"): "the floor's mode, from our own floor state: a name",
+    ("floor/register.rs", "Reported", "moderator"): (
+        "the floor's moderator, from our own floor state: an identity"
+    ),
+    ("floor/register.rs", "State", "other"): (
+        "the register's other keys, in our own store: names and ids"
+    ),
+    ("floor.rs", "Facts", "mode"): "the floor's mode, from the core's typed policy: a name",
+    ("floor.rs", "Facts", "moderator"): (
+        "the floor's moderator, from the core's typed policy: an identity"
+    ),
+    ("floor.rs", "Facts", "owner"): "the group's owner, from the core's typed policy: an identity",
+    ("knocks.rs", "Checked", "owner"): (
+        "an owner file: a public document of keys and the owner's domain, no free text"
+    ),
+    ("policy.rs", "Settings", "values"): "a group's safety settings: numbers and setting names",
     ("policy.rs", "Settings", "senders"): "per-sender limits: numbers",
-    ("store/membership.rs", "NewGroup", "policy"): "a group's policy: settings",
-    ("store/membership.rs", "NewGroup", "origin"): "how a group began: a kind and ids",
-    ("store/trust.rs", "RuleRow", "caps"): "a standing rule's caps: numbers",
-    ("store/trust.rs", "RuleRow", "fields"): "a standing rule's fields, as the human wrote it",
-    ("store.rs", "GroupRow", "policy"): "a group's policy: settings",
-    ("store.rs", "GroupRow", "origin"): "how a group began: a kind and ids",
-    ("store.rs", "MemberRow", "instances"): "a member's instances: ids and flags",
     ("trust.rs", "KindSpec", "check"): "a function pointer",
-    ("agent_card.rs", "Value::List", "0"): "a parsed Agent Card, which is public by design",
-    ("agent_card.rs", "Value::Object", "0"): "a parsed Agent Card, which is public by design",
-    ("agent_card.rs", "Slot::Struct", "0"): "a parsed Agent Card, which is public by design",
-    ("group_routes.rs", "PolicyCall::Human", "0"): "the human's own change of a group's policy",
-    ("pyjson.rs", "Json::Array", "0"): "the JSON value itself: a type that holds content hides it",
-    ("pyjson.rs", "Json::Object", "0"): "the JSON value itself: a type that holds content hides it",
+    ("group_routes.rs", "PolicyCall::Human", "0"): (
+        "the human's own change of a group's policy, never a peer's"
+    ),
+    ("pyjson.rs", "Json::Array", "0"): (
+        "the JSON value type itself: a type that holds content redacts its own fields"
+    ),
+    ("pyjson.rs", "Json::Object", "0"): (
+        "the JSON value type itself: a type that holds content redacts its own fields"
+    ),
+}
+
+
+# Free text under an ordinary name: a group's name and purpose (its creator's words), what a
+# member calls itself, a purpose the human wrote. A field of one of these names fails unless
+# its type is static (`&'static str`) or the field is named below with why it holds a name no
+# peer wrote and no free text.
+FREE_TEXT_NAMES = re.compile(r"^(name|purpose|display_name)$")
+STATIC = re.compile(r"&'static str")
+
+# (file, type, field): why it is no peer's text and no free text.
+NAMES = {
+    ("config.rs", "Config", "display_name"): "this runtime's own name, as configured",
+    ("node/invites.rs", "InviteState", "display_name"): "this runtime's own name, as configured",
+    ("store/sent.rs", "SentKnock", "display_name"): "the name this runtime knocked under",
+    ("knocks.rs", "Checked", "name"): "a listing's name: an ASCII slug the core checks",
+    ("listing/manager.rs", "Withdrawn", "name"): "this runtime's own listing's name",
+    ("store/doors.rs", "DoorRow", "name"): "this runtime's own listing's name",
+    ("store/knocks.rs", "SeenRow", "name"): "a listing's name: an ASCII slug the core checks",
+    ("store/sent.rs", "SentKnock", "name"): "a listing's name: an ASCII slug the core checks",
+    ("store/sent.rs", "ListedPeer", "name"): "a listing's name: an ASCII slug the core checks",
+    ("trust.rs", "Request", "name"): "a knocked listing's name: an ASCII slug the core checks",
+    ("owner_domains.rs", "Rule", "name"): "a standing rule's name, the human's handle for it",
+    ("targets.rs", "Registered", "name"): "an adapter's name, from the configuration",
 }
 
 
@@ -415,9 +455,15 @@ def test_no_type_derives_debug_over_a_field_named_like_content() -> None:
                 and (rel, ty, field) not in EXEMPT
             ):
                 problems.append(f"{rel}: `{ty}.{field}: {declared}` derives Debug")
+            elif (
+                FREE_TEXT_NAMES.match(field)
+                and not STATIC.search(declared)
+                and (rel, ty, field) not in NAMES
+            ):
+                problems.append(f"{rel}: `{ty}.{field}: {declared}` derives Debug over free text")
     assert not problems, (
         "give the type a `redacting_debug!` (runtime/src/redact.rs), or name the field in "
-        "EXEMPT with why it holds no content:\n" + "\n".join(problems)
+        "EXEMPT (or NAMES, for a name) with why it holds no content:\n" + "\n".join(problems)
     )
 
 
@@ -445,11 +491,25 @@ def test_the_debug_lint_sees_a_derived_struct_and_ignores_a_redacting_one() -> N
     assert derived_debug_fields(tuple) == [("C", "0", "Vec<u8>")]
 
 
+def test_a_derived_debug_over_a_free_text_name_needs_its_reason() -> None:
+    derived = (
+        "#[derive(Clone, Debug)]\npub struct G {\n    pub name: String,\n"
+        "    pub purpose: String,\n    pub kind: &'static str,\n}\n"
+    )
+    fields = derived_debug_fields(derived)
+    flagged = [
+        f for _ty, f, declared in fields if FREE_TEXT_NAMES.match(f) and not STATIC.search(declared)
+    ]
+    assert flagged == ["name", "purpose"]
+    assert not STATIC.search("String")
+    assert STATIC.search("&'static str")
+
+
 def test_every_exemption_names_a_field_that_still_exists() -> None:
     seen = set()
     for path in sources():
         rel = str(path.relative_to(RUNTIME))
         for ty, field, _declared in derived_debug_fields(path.read_text(encoding="utf-8")):
             seen.add((rel, ty, field))
-    stale = [k for k in EXEMPT if k not in seen]
+    stale = [k for k in [*EXEMPT, *NAMES] if k not in seen]
     assert not stale, f"exemptions for fields that no longer derive Debug: {stale}"
