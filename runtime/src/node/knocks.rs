@@ -946,6 +946,33 @@ pub(super) trait KnockPort: Send + Sync {
         request_id: &str,
         purpose: Option<&str>,
     ) -> Result<Json, crate::knocks::owner::OwnerError>;
+
+    /// End the rules' connections due now (`rules.end_due`), then carry out
+    /// what their transactions left for after the commit.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn end_due(&self) -> Result<(), StorageError>;
+
+    /// The approved knock `request_id` can't be completed
+    /// (`knocks.add_failed`), in the caller's transaction `tx`: what it
+    /// leaves for after the commit (the core's delete of its group, its
+    /// notice) waits for [`KnockPort::flush`] once that commits.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn add_failed_in(
+        &self,
+        tx: &mut dyn Tx,
+        request_id: &str,
+        code: &str,
+    ) -> Result<(), StorageError>;
+
+    /// Carry out what the service's committed transactions left for after
+    /// their commit.
+    fn flush(&self);
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> {
@@ -1025,6 +1052,25 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> 
         self.wake.notify_waiters();
     }
 
+    fn end_due(&self) -> Result<(), StorageError> {
+        let done = KnockOwnerHost::end_due(self.owner.host());
+        self.owner.host().flush();
+        done
+    }
+
+    fn add_failed_in(
+        &self,
+        tx: &mut dyn Tx,
+        request_id: &str,
+        code: &str,
+    ) -> Result<(), StorageError> {
+        owner::add_failed(self.owner.host(), tx, request_id, code)
+    }
+
+    fn flush(&self) {
+        self.owner.host().flush();
+    }
+
     fn approve_soon(&self, request_id: &str) {
         let done = self.owner.approve_auto(request_id);
         self.owner.host().flush();
@@ -1090,6 +1136,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// End the rules' connections whose lifetime passed (while the node
+    /// was down, say) before anything is delivered or sent: the knock
+    /// service is started for it if it isn't. One that can't be ended now
+    /// is logged; the knock timer's passes try again.
+    pub(super) fn end_lapsed_connections(self: &Arc<Self>) {
+        self.start_knocks();
+        if let Some(knocks) = self.owner_knocks()
+            && let Err(e) = knocks.end_due()
+        {
+            tracing::warn!(error = %e, "rule_connections_not_ended");
+        }
+    }
+
     /// The `[knock]` limit `key` (`config.knock_<key>`); one the config
     /// doesn't have is 0, so nothing is admitted.
     fn knock_limit(&self, key: &str) -> i64 {
@@ -1112,22 +1171,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub(super) fn owner_knocks(&self) -> Option<&Arc<dyn KnockPort>> {
         self.knocking.knocks.get()
     }
-}
-
-/// The port a rule's knock waits for on the node.
-const RULES: &str = "rule connections";
-
-/// Whether the knock `request_id` was decided by a standing rule: its Add
-/// waits on the node until the rules' connections and introductions are
-/// reachable there (R4: postponed, never failed). Adding the knocker only to
-/// remove it again would be a commit the peer sees; waiting isn't.
-fn rule_knock<H: KnockOwnerHost + ?Sized>(
-    host: &H,
-    request_id: &str,
-) -> Result<bool, StorageError> {
-    host.store().transaction(|tx| {
-        Ok(crate::store::knocks::get(tx, request_id)?.is_some_and(|r| r.rule.is_some()))
-    })
 }
 
 /// The relay's answer to a request, as the Add's hook reads it: taken,
@@ -1219,14 +1262,6 @@ pub(super) fn build_add<T: Transport + 'static, M: Timer + 'static>(
     let Some(host) = NodeKnockHost::new(node) else {
         return Err(NotBuilt::Retry(Stop::Transient));
     };
-    match rule_knock(&host, &request_id_of(intent)) {
-        Ok(false) => {}
-        Ok(true) => {
-            tracing::info!(port = RULES, "not_ported");
-            return Err(NotBuilt::Retry(Stop::Transient));
-        }
-        Err(e) => return Err(not_built(crate::emit::stored(e))),
-    }
     match owner::build_add(&host, gid, intent) {
         Ok(built) => Ok(built),
         Err(BuildError::Gone(_) | BuildError::Core(_)) => Err(NotBuilt::Other),
@@ -1271,12 +1306,6 @@ pub(super) fn after_add<'a, T: Transport + 'static, M: Timer + 'static>(
 ) -> BoxFuture<'a, Result<(), Stop>> {
     Box::pin(async move {
         let host = NodeKnockHost::new(node).ok_or(Stop::Transient)?;
-        // A rule's knock is never added on the node yet (see `build_add`);
-        // one added elsewhere waits here rather than being removed again.
-        if rule_knock(&host, &request_id_of(intent)).map_err(stored)? {
-            tracing::info!(port = RULES, "not_ported");
-            return Err(Stop::Transient);
-        }
         let done = owner::after_add(&host, seq, group, intent, payload).await;
         host.flush();
         // The row as the hook left it in the store.
@@ -2116,10 +2145,119 @@ mod tests {
         node.stop().await;
     }
 
-    /// A rule connection this runtime can't end yet is refused at the
-    /// door: a store with an active one doesn't open, one without opens.
+    /// A rule's knock whose connection's lifetime passed before its Add
+    /// (the knocker never added) is failed when the node starts, before
+    /// anything else runs: the approval fails as `lifetime`, audited, and
+    /// its group goes from the core.
     #[tokio::test]
-    async fn a_store_with_an_active_rule_connection_isnt_opened() {
+    async fn a_lapsed_knock_connection_fails_its_approval_at_start() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        seed(&node, "approving", &group, Some("od"));
+        let now = node.now_secs();
+        execute(
+            &node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, expires_at) VALUES (?, 'ac:v0:knocker', 'od', \
+             'owner_domain', 'knock', 'kn-1', 'h-od', ?, ?)",
+            &[
+                text(&group),
+                SqlValue::Integer(now - 100),
+                SqlValue::Integer(now - 1),
+            ],
+        );
+        node.start(&crate::platform::TokioSpawn::new(
+            tokio::runtime::Handle::current(),
+        ));
+        assert_eq!(
+            status(&node),
+            text("failed"),
+            "at start, not at a later pass"
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM audit WHERE reason = 'knock_approval_failed:lifetime'",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
+        );
+        assert!(!in_core(&node, &group), "its group deleted");
+        node.stop().await;
+    }
+
+    /// The Python engine's ends of the rules' due connections
+    /// (`testdata/runtime-rule-connections-end.json`), replayed on the node
+    /// as its start ends them: the same rows read back, and nothing written
+    /// where nothing was due.
+    #[tokio::test]
+    async fn the_due_connections_end_as_the_pythons_do() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/runtime-rule-connections-end.json");
+        let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let everything = |node: &Native| {
+            let tables = query(
+                node,
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY 1",
+                &[],
+            );
+            tables
+                .iter()
+                .map(|t| match &t[0] {
+                    SqlValue::Text(t) => query(node, &format!("SELECT * FROM \"{t}\""), &[]),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let json_of = |v: &SqlValue| match v {
+            SqlValue::Null => Value::Null,
+            SqlValue::Integer(n) => Value::from(*n),
+            SqlValue::Text(t) => Value::from(t.as_str()),
+            other => panic!("{other:?}"),
+        };
+        for case in vectors["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let (_dir, node, group) = node();
+            assert_eq!(group, vectors["group"].as_str().unwrap());
+            let node = Arc::new(node);
+            for statement in case["seed"].as_array().unwrap() {
+                let args: Vec<SqlValue> = statement[1]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| match v {
+                        Value::Null => SqlValue::Null,
+                        Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+                        Value::String(s) => text(s),
+                        other => panic!("{other}"),
+                    })
+                    .collect();
+                execute(&node, statement[0].as_str().unwrap(), &args);
+            }
+            let before = everything(&node);
+            node.end_lapsed_connections();
+            let want = &case["recorded"];
+            assert_eq!(
+                before == everything(&node),
+                want["unchanged"].as_bool().unwrap(),
+                "{name}: wrote nothing"
+            );
+            for q in vectors["queries"].as_array().unwrap() {
+                let (table, sql) = (q[0].as_str().unwrap(), q[1].as_str().unwrap());
+                let got: Vec<Vec<Value>> = query(&node, sql, &[])
+                    .iter()
+                    .map(|r| r.iter().map(json_of).collect())
+                    .collect();
+                assert_eq!(Value::from(got), want["read"][table], "{name}: {table}");
+            }
+            node.stop().await;
+        }
+    }
+
+    /// A store holding an active rule connection opens: the node ends its
+    /// connections when they are due, as the Python runtime does.
+    #[tokio::test]
+    async fn a_store_with_an_active_rule_connection_opens() {
         use crate::platform::FakeClock;
 
         let (dir, node, group) = node();
@@ -2132,39 +2270,21 @@ mod tests {
         );
         drop(node);
         let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
-        let refused = crate::node::test_support::open_at(
+        let opened = crate::node::test_support::open_at(
             dir.path(),
-            Arc::clone(&clock),
+            clock,
             Arc::new(crate::platform::TokioTimer),
+        )
+        .unwrap();
+        assert_eq!(
+            query(
+                &opened,
+                "SELECT COUNT(*) FROM auto_connections WHERE ended_at IS NULL",
+                &[]
+            ),
+            [[SqlValue::Integer(1)]]
         );
-        assert!(matches!(
-            refused,
-            Err(crate::node::NodeError::RuleConnections)
-        ));
-        // Ended: nothing left to end, so it opens.
-        {
-            use crate::platform::KeyStore as _;
-            use sha2::Digest as _;
-
-            let keys = crate::platform::MemoryKeyStore::new();
-            keys.put(
-                crate::data_dir::DB_KEY,
-                &sha2::Sha256::digest(b"agentconnect/test/data-dir-db-key"),
-            )
-            .unwrap();
-            let data = crate::data_dir::DataDir::open(dir.path(), &keys).unwrap();
-            data.daemon
-                .transaction(|tx| tx.execute("UPDATE auto_connections SET ended_at = 1", &[]))
-                .unwrap();
-        }
-        assert!(
-            crate::node::test_support::open_at(
-                dir.path(),
-                clock,
-                Arc::new(crate::platform::TokioTimer)
-            )
-            .is_ok()
-        );
+        opened.stop().await;
     }
 
     /// An owner file that is due fails as `unreachable` while its fetch
@@ -2496,10 +2616,12 @@ mod tests {
         );
     }
 
-    /// A rule's knock waits, at both hooks, until the rules are reachable on
-    /// the node: no Add built, nothing removed or sent.
+    /// A rule's knock is rechecked when its Add is built, as any knock's
+    /// approval is: one whose rule no longer approves it (here, no rule by
+    /// that name is left) isn't built, and its hook fails the approval and
+    /// deletes its group from the core. Nothing waits on the rules.
     #[tokio::test]
-    async fn a_rules_knock_waits() {
+    async fn a_rules_knock_whose_rule_is_gone_isnt_added() {
         let (_dir, node, group) = node();
         let row = node
             .databases()
@@ -2516,13 +2638,18 @@ mod tests {
         seed(&node, "approving", &group, Some("od"));
         let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
         assert_eq!(
-            build_add(&node, &gid, &intent()),
-            Err(NotBuilt::Retry(Stop::Transient))
+            build_add(&node, &gid, &intent()).map(drop),
+            Err(NotBuilt::Other)
         );
-        let waits = after_add(&node, 1, &row, &intent(), &mut payload).await;
-        assert_eq!(waits, Err(Stop::Transient));
-        assert_eq!(status(&node), text("approving"));
-        assert!(in_core(&node, &group), "its group untouched");
+        assert_eq!(
+            status(&node),
+            text("approving"),
+            "the worker's hook decides"
+        );
+        let done = after_add(&node, 1, &row, &intent(), &mut payload).await;
+        assert_eq!(done, Ok(()));
+        assert_eq!(status(&node), text("failed"));
+        assert!(!in_core(&node, &group), "its group deleted");
     }
 
     /// A knock row the store can't read fails alone, as every other store

@@ -554,16 +554,6 @@ fn opened_with_rules() -> (tempfile::TempDir, Native, String, String) {
     (dir, node, human, group)
 }
 
-/// `route` answers `501 not_ported` naming `port`, and leaves every table
-/// as it was.
-fn rolls_back(node: &Native, port: &str, route: impl FnOnce() -> Result<Json, ApiError>) {
-    let before = store_tables(node);
-    let e = route().expect_err("the seam refuses");
-    assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "{e:?}");
-    assert_eq!(e.message, port);
-    assert_eq!(store_tables(node), before, "nothing kept");
-}
-
 macro_rules! human {
     ($node:expr, $token:expr) => {{
         let presented = Presented::new($token.clone());
@@ -580,10 +570,11 @@ macro_rules! human {
     }};
 }
 
-/// Removing a rule fails a knock it decided whose Add isn't built yet: the
-/// knock service's work, so the route waits for it.
+/// Removing a rule fails a knock it decided whose Add isn't built yet, in
+/// the route's transaction: the knock service fails the approval and
+/// audits it, and the route answers.
 #[tokio::test]
-async fn a_knock_to_fail_rolls_the_rule_route_back() {
+async fn removing_a_rule_fails_its_knock_not_yet_added() {
     for status in ["auto", "approving"] {
         a_knock_to_fail(status).await;
     }
@@ -591,6 +582,8 @@ async fn a_knock_to_fail_rolls_the_rule_route_back() {
 
 async fn a_knock_to_fail(status: &str) {
     let (_dir, node, token, _group) = opened_with_rules();
+    let node = Arc::new(node);
+    node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
     run_sql(
         &node,
         &[
@@ -614,7 +607,24 @@ async fn a_knock_to_fail(status: &str) {
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");
     };
-    rolls_back(&node, "knocks", || node.trust_rule_remove(&human, "pinned"));
+    node.trust_rule_remove(&human, "pinned").expect("removed");
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT (SELECT status FROM knock_requests WHERE request_id = 'req-k'), \
+                 (SELECT COUNT(*) FROM audit WHERE reason LIKE 'knock_approval_failed:%')",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        [[txt("failed"), SqlValue::Integer(1)]],
+        "{status}: failed and audited"
+    );
     node.stop().await;
 }
 
@@ -1416,5 +1426,103 @@ async fn a_sas_start_for_a_malformed_instance_is_refused() {
         .unwrap_err();
     assert_eq!((gone.status, gone.code.as_str()), (404, "not_found"));
     assert!(node.sas_runs().lock().unwrap().is_empty());
+    node.stop().await;
+}
+
+/// An adapter that takes every delivery at once, and keeps the ids it was
+/// handed.
+struct Taker {
+    taken: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Adapter for Taker {
+    fn name(&self) -> &str {
+        "taker"
+    }
+    fn deliver(&self, _: &View, delivery: &Json) -> Handover {
+        if let Some(Json::String(id)) = delivery.get("msg_id") {
+            self.taken.lock().unwrap().push(id.clone());
+        }
+        Handover {
+            outcome: Box::pin(async { Outcome::Ack }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        Handover {
+            outcome: Box::pin(async { Outcome::Ack }),
+            stopped: Box::pin(async {}),
+        }
+    }
+    fn idle(&self) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        Ok(Withdrawal::none())
+    }
+}
+
+/// A rule connection whose lifetime passed while the node was down is
+/// ended before any delivery is handed to an adapter: what its peer sent
+/// that still waits is dropped (`connection_ending`), never delivered, and
+/// the connection is ending, its removal queued. Another sender's delivery
+/// goes as ever.
+#[tokio::test]
+async fn a_lapsed_rule_connection_ends_before_any_delivery() {
+    let (_dir, node, _token, group) = opened_with_rules();
+    let node = Arc::new(node);
+    let mut setup = vec![rule_row("pinned", "pinned", &pins())];
+    setup.extend(connection(&group, None));
+    setup.push((
+        "UPDATE auto_connections SET expires_at = ?",
+        vec![SqlValue::Integer(START - 1)],
+    ));
+    setup.push(pending(&group, "m-lapsed", PEER, BROUGHT));
+    setup.push(pending(&group, "m-other", OTHER, BROUGHT));
+    run_sql(&node, &setup);
+    let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let taker = Arc::new(Taker {
+        taken: Arc::clone(&taken),
+    }) as Arc<dyn Adapter>;
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    let settings = Settings {
+        timeout: Duration::from_secs(10),
+        retry_base: Duration::from_secs(1),
+        retry_cap: Duration::from_secs(4),
+        cancel_grace: Duration::from_secs(5),
+    };
+    node.start_adapters(vec![taker], settings, vec!["taker".into()], &spawn)
+        .unwrap();
+    for _ in 0..10_000 {
+        if !taken.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *taken.lock().unwrap(),
+        ["m-other"],
+        "never the lapsed peer's"
+    );
+    assert_eq!(
+        inbox_states(&node),
+        [
+            ("m-lapsed".into(), "dropped".into()),
+            ("m-other".into(), "done".into()),
+        ]
+    );
+    assert_eq!(ending_audit(&node), [(PEER.into(), "m-lapsed".into(), 45)]);
+    let ending = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT ending FROM auto_connections", &[]))
+        .unwrap();
+    assert_eq!(ending, [[txt("lifetime")]]);
     node.stop().await;
 }

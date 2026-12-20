@@ -35,8 +35,6 @@ use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::store::invites::{self, InviteRow};
 use crate::trust::Introduced;
 
-/// The rule connections' port: withdrawing a join whose lifetime passed.
-pub(super) const CONNECTIONS: &str = "rule connections";
 /// A group's size (SPEC §8.3, `MAX_INSTANCES`): what a policy without
 /// `max_members` allows.
 const MAX_INSTANCES: i64 = 50;
@@ -270,8 +268,22 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_,
         crate::introductions::used_by(&IntroHost::new(self.t), tx, intro_id)
     }
 
-    fn withdraw_join(&self, _: &mut dyn Tx, _: &str, _: &str, _: &str) -> Result<(), StorageError> {
-        Err(StorageError::Backend(self.hit(CONNECTIONS)))
+    /// A rule's join whose lifetime passed before its Add
+    /// (`RuleService.withdraw_join`), in this transaction.
+    fn withdraw_join(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        identity: &str,
+        request_id: &str,
+    ) -> Result<(), StorageError> {
+        let host = super::api::hosts::ApiHost::new(self.t);
+        let done =
+            crate::rules::connections::withdraw_join(&host, tx, group_id, identity, request_id);
+        if let Some(port) = host.seam() {
+            return Err(StorageError::Backend(self.hit(port)));
+        }
+        done
     }
 
     /// An approval queued its Add as a commit row: the outbox builds it
@@ -639,13 +651,12 @@ mod tests {
         w.node.stop().await;
     }
 
-    /// A join whose rule connection's lifetime passed is withdrawn by the
-    /// rule connections, not on the node yet: the seam rolls it back and
-    /// names its port, and its commit row ends, not built, once its counted
-    /// tries run out, so the group's commits go on. The approvals' room is
-    /// theirs too.
+    /// A join whose rule connection's lifetime passed before its Add is
+    /// withdrawn (`RuleService.withdraw_join`): the Add is refused as
+    /// `lifetime`, the approval expires (giving the invite's use back) and
+    /// the connection ends, all kept.
     #[tokio::test(flavor = "current_thread")]
-    async fn what_isnt_on_the_node_rolls_back_naming_its_port() {
+    async fn a_join_whose_rule_connection_lapsed_is_withdrawn() {
         let w = world("seams");
         approved(&w, "r1", true, true);
         let (now, group) = (w.node.now_secs(), w.group.clone());
@@ -669,45 +680,21 @@ mod tests {
                 .map(drop)
             })
             .unwrap();
-        let waits = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        let refused = build_join_add(&w.node, &w.group, "r1").unwrap_err();
         assert!(
-            matches!(&waits, AddError::Failed(why) if why == "not_ported: rule connections"),
-            "{waits:?}"
+            matches!(&refused, AddError::Refused(e) if e.code == "lifetime"),
+            "{refused:?}"
         );
-        assert_eq!(status(&w, "r1"), "approving", "rolled back");
-        // Its commit row runs again, each try counted, until the tries run
-        // out: then it ends, not built, the join not admitted, and the
-        // group's commit lane goes on to what follows it (a removal
-        // included) rather than wait for the rule connections' port.
-        let intent =
-            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
-        let seq = w
+        assert_eq!(status(&w, "r1"), "expired", "its use given back");
+        let ended = w
             .node
-            .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
+            .tx(|tx| {
+                Ok(trust::autos(tx, &group)?
+                    .remove("ac:v0:jo")
+                    .and_then(|c| c.ended_at))
+            })
             .unwrap();
-        let committer = super::super::commits::Committer::new(&w.node);
-        for attempt in 1..=crate::outbox::MAX_COMMIT_ATTEMPTS {
-            let (row, g) = w
-                .node
-                .tx(|tx| {
-                    Ok((
-                        crate::store::outbox::get(tx, seq)?.unwrap(),
-                        crate::store::groups::get(tx, &group)?.unwrap(),
-                    ))
-                })
-                .unwrap();
-            let ran = committer.run(&row, &g).await;
-            if attempt < crate::outbox::MAX_COMMIT_ATTEMPTS {
-                assert_eq!(ran, Err(crate::send::Stop::Transient), "try {attempt}");
-            } else {
-                assert_eq!(ran, Ok(crate::send::Ran::Failed("not_built".into())));
-            }
-        }
-        assert_eq!(
-            status(&w, "r1"),
-            "failed",
-            "never built: its approval failed"
-        );
+        assert_eq!(ended, Some(now), "the connection ended");
         w.node.stop().await;
     }
 
@@ -882,6 +869,49 @@ mod tests {
             })
             .unwrap();
         assert_eq!(named, Some("first"));
+        w.node.stop().await;
+    }
+
+    /// A join's Add whose build keeps failing in a way that may pass (a
+    /// keystore that stays locked) runs again, each try counted, until the
+    /// tries run out: then its row ends, not built, its approval fails, and
+    /// the group's commit lane goes on to what follows it rather than wait
+    /// for ever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_add_that_keeps_failing_ends_not_built() {
+        let w = world("tries");
+        approved(&w, "r1", true, true);
+        w.keys.failing.store(true, Ordering::SeqCst);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        let intent =
+            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
+        let seq = w
+            .node
+            .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
+            .unwrap();
+        let committer = super::super::commits::Committer::new(&w.node);
+        for attempt in 1..=crate::outbox::MAX_COMMIT_ATTEMPTS {
+            let (row, g) = w
+                .node
+                .tx(|tx| {
+                    Ok((
+                        crate::store::outbox::get(tx, seq)?.unwrap(),
+                        crate::store::groups::get(tx, &group)?.unwrap(),
+                    ))
+                })
+                .unwrap();
+            let ran = committer.run(&row, &g).await;
+            if attempt < crate::outbox::MAX_COMMIT_ATTEMPTS {
+                assert_eq!(ran, Err(crate::send::Stop::Transient), "try {attempt}");
+            } else {
+                assert_eq!(ran, Ok(crate::send::Ran::Failed("not_built".into())));
+            }
+        }
+        assert_eq!(
+            status(&w, "r1"),
+            "failed",
+            "never built: its approval failed"
+        );
         w.node.stop().await;
     }
 }

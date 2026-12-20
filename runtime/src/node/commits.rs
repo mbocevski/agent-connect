@@ -351,7 +351,13 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             Some("policy commits")
         } else {
             match kind {
-                "knock_add" => Some("knock add"),
+                "knock_add" => {
+                    // An approved knock's Add: the knock service's.
+                    let Ok(gid) = b64_decode(group_id, "group_id") else {
+                        return Err(NotBuilt::Other);
+                    };
+                    return super::knocks::build_add(self.node, &gid, intent);
+                }
                 "succession" => Some("succession commits"),
                 _ => None,
             }
@@ -562,20 +568,25 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         })
     }
 
-    /// An approved knock's Add: knocks.
-    fn knock_add_failed(&self, _: &str, _: &str) -> Result<(), Stop> {
-        Err(seam("knock add"))
+    /// An approved knock's Add that can't be completed: the knock
+    /// service's (`Knocks.add_failed`).
+    fn knock_add_failed(&self, request_id: &str, code: &str) -> Result<(), Stop> {
+        super::knocks::add_failed(self.node, request_id, code)
     }
 
-    /// An approved knock's Add: knocks.
+    /// An approved knock's Add is in: its Welcome, the knock service's
+    /// (`Knocks.after_add`).
     fn knock_after_add<'a>(
         &'a self,
-        _: i64,
-        _: &'a GroupRow,
-        _: &'a Json,
-        _: &'a Json,
+        seq: i64,
+        group: &'a GroupRow,
+        intent: &'a Json,
+        payload: &'a Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
-        Box::pin(async { Err(seam("knock add")) })
+        Box::pin(async move {
+            let mut payload = payload.clone();
+            super::knocks::after_add(self.node, seq, group, intent, &mut payload).await
+        })
     }
 
     /// Whether the join may no longer be admitted now that its Add is in
@@ -653,16 +664,16 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
 /// How the commit runner takes an Add that wasn't built
 /// ([`AddError::not_built`]). A failure the builder reports as it is (a
-/// store's or keystore's, or a port the node doesn't serve yet: the rule
-/// connections' withdrawal of a join whose lifetime passed) runs the row
-/// again, counted toward its tries: one that never passes ends the row as
-/// not built, the join not admitted, and the group's later commits,
-/// removals included, go on. Until the rule connections are on the node,
-/// such a join fails here where the Python withdraws it.
+/// store's or keystore's, or a port the node doesn't serve yet) runs the
+/// row again, counted toward its tries: one that never passes ends the row
+/// as not built, the join not admitted, and the group's later commits,
+/// removals included, go on.
 fn add_not_built(e: &AddError) -> NotBuilt {
     e.not_built().unwrap_or_else(|| {
-        if matches!(e, AddError::Failed(why) if why.starts_with("not_ported")) {
-            tracing::warn!(owner = super::joins::CONNECTIONS, "not_ported");
+        if let AddError::Failed(why) = e
+            && let Some(port) = why.strip_prefix("not_ported:").map(str::trim_start)
+        {
+            tracing::warn!(owner = port, "not_ported");
         }
         NotBuilt::Transient
     })
@@ -1165,7 +1176,6 @@ mod tests {
             r#"{"type": "owner"}"#,
             r#"{"type": "role"}"#,
             r#"{"type": "drop_roles"}"#,
-            r#"{"type": "knock_add"}"#,
             r#"{"type": "succession"}"#,
         ] {
             let seq = queue_commit(&node, &group, intent);
@@ -1203,7 +1213,7 @@ mod tests {
         // A failure reported as it is, a port the node doesn't serve yet
         // included, runs the row again, counted toward its tries: the
         // commit runner ends it, not built, once they run out.
-        for why in ["not_ported: rule connections", "keystore"] {
+        for why in ["not_ported: a port", "keystore"] {
             assert!(matches!(
                 add_not_built(&AddError::Failed(why.into())),
                 NotBuilt::Transient
@@ -1393,10 +1403,12 @@ mod tests {
         };
         let row_group = store_group(&node, &group);
         let intent = Json::Null;
-        assert_eq!(c.knock_add_failed("req", "x"), Err(Stop::Transient));
+        // The knock service's: a knock it doesn't hold has nothing to fail,
+        // and nothing to welcome.
+        assert_eq!(c.knock_add_failed("req", "x"), Ok(()));
         assert_eq!(
             c.knock_after_add(seq, &row_group, &intent, &intent).await,
-            Err(Stop::Transient)
+            Ok(())
         );
         // A human's approval (no rule connection) stands.
         assert_eq!(c.join_withdrawn(&group, &approval), Ok(false));
