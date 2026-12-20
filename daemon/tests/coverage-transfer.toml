@@ -11606,6 +11606,56 @@ candidates = [
 ]
 note = "The retention pass (trim) replayed call by call: a pass that completes ends with the checkpoint, after what it deletes. The node doesn't run the pass yet (housekeeping)."
 
+["test_strict_epoch.py::test_a_failed_commit_retries_rather_than_judge_itself_behind"]
+area = "strict_epoch"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/src/node/failed.rs::a_failed_commit_whose_epoch_cant_be_read_is_retried"]
+candidates = [
+    "runtime/src/node/failed.rs::a_failed_commit_the_core_didnt_merge_leaves_the_group_behind",
+    "runtime/src/node/commits.rs::a_commit_not_built_is_retried_only_when_the_python_retries_it",
+    "runtime/src/node/knocks.rs::a_failed_approval_ends_its_group_after_the_commit",
+]
+note = "The node's failed message: the core's store failing under the open node retries the failure, nothing kept, the group not marked."
+
+["test_strict_epoch.py::test_a_leave_proposal_isnt_sent_under_epoch_0"]
+area = "strict_epoch"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/group_members_vectors.rs::the_sas_mismatch_s_group_action_is_the_python_s",
+]
+candidates = [
+    "core/tests/sender_binding.rs::a_leave_proposal_under_another_mailbox_is_refused",
+    "runtime/src/node/outbox.rs::a_leave_proposals_row_runs_and_fails_with_no_leave_under_way",
+    "core/tests/group.rs::leave_via_remove_proposal",
+]
+note = "The mismatch vectors' epoch_fails cases: no proposal is queued."
+
+["test_strict_epoch.py::test_a_refused_commit_retries_rather_than_mark_the_group"]
+area = "strict_epoch"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "gap"
+covered_by = []
+candidates = [
+    "runtime/src/node/commits.rs::a_lost_commit_or_a_refused_group_marks_the_group",
+    "harness/tests/test_core_errors.py::test_a_commit_that_fails_marks_the_group_out_of_sync",
+    "runtime/src/node/route.rs::a_commit_that_isnt_one_is_acked_and_marks_its_group",
+]
+note = "The node's rejected message doesn't yet judge a refused commit against the core's epoch (commit_rejected); when it does, it reads the epoch strictly and before the ack: a transient read retries the message, unacked, and leaves the group in sync."
+
+["test_strict_epoch.py::test_the_strict_read_raises_what_may_pass_and_reads_a_refusal_as_0"]
+area = "strict_epoch"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/src/node/route.rs::the_strict_epoch_read_fails_only_on_what_may_pass"]
+candidates = [
+    "runtime/src/node/commits.rs::a_core_failure_may_pass_only_as_the_pythons_does",
+    "runtime/src/node/commits.rs::a_panic_in_the_core_or_a_stopped_node_may_pass",
+    "runtime/src/node/knocker.rs::a_join_may_come_while_the_knocks_cant_be_read",
+]
+note = "The node's strict read: a transient core failure or a panic is the error, a refusal or a group the core doesn't hold reads 0."
+
 ["test_tasks.py::test_a_task_that_stops_itself_with_others_is_skipped"]
 area = "tasks"
 reaches = "uses cancel_and_wait from agentconnect.tasks"
@@ -12163,7 +12213,6 @@ covered_by = [
     "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
 ]
 candidates = [
-    "runtime/tests/node_api_trust.rs::a_knock_to_fail_rolls_the_rule_route_back",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]

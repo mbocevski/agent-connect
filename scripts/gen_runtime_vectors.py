@@ -2871,6 +2871,7 @@ def _before_core_calls(
     head: dict[str, Any] | None,
     core_epoch: int,
     core_error: str | None = None,
+    epoch_read: str = "ok",
 ) -> list[str]:
     """The engine calls ``Engine._on_group_message`` makes up to and around
     ``client.process``, with the MLS header peek answering ``head`` (``None``:
@@ -2918,6 +2919,18 @@ def _before_core_calls(
     async def mark_out_of_sync(_g: str, reason: str, *, cause: str | None = None) -> None:
         calls.append(f"out_of_sync:{reason}:{cause}")
 
+    def epoch(_gid: bytes) -> int:
+        # The core's epoch, read now: a failure that may pass (a panic), or
+        # a refusal (a group the core doesn't hold).
+        calls.append("core_epoch")
+        if epoch_read == "transient":
+            raise ac.CoreError("panicked")
+        if epoch_read == "refused":
+            error = ac.AgentConnectError("unknown group")
+            error.kind = "malformed"
+            raise error
+        return core_epoch
+
     engine = SimpleNamespace(
         mark_out_of_sync=mark_out_of_sync,
         _malformed=malformed,
@@ -2925,27 +2938,63 @@ def _before_core_calls(
         _ack=ack,
         emit=emit,
         now=lambda: START,
-        _core_epoch=lambda _gid: core_epoch,
         failpoints=SimpleNamespace(hit=lambda _n: None),
-        client=SimpleNamespace(process=process),
+        client=SimpleNamespace(process=process, epoch=epoch),
         _finish=finish,
         store=SimpleNamespace(record_inbox=record_inbox),
     )
-    engine._dropped_before_core = MethodType(Engine._dropped_before_core, engine)
+    for name in ("_core_epoch", "_core_epoch_strict", "_dropped_before_core"):
+        setattr(engine, name, MethodType(getattr(Engine, name), engine))
     engine._labelled_commit_moved_the_relay = MethodType(
         Engine._labelled_commit_moved_the_relay, engine
     )
     group = SimpleNamespace(group_id=env["group_id"], epoch=core_epoch)
     with mock.patch.object(ac, "peek_header", peek):
-        asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
+        try:
+            asyncio.run(Engine._on_group_message(cast("Engine", engine), cast("Any", group), env))
+        except ac.CoreError:
+            # Retried by the inbound worker: nothing judged, nothing acked.
+            calls.append("raised:transient")
     return calls
+
+
+def _epoch_read_vectors(gid: bytes) -> list[dict[str, Any]]:
+    """The core's epoch, read to judge a proposal's or a commit label's
+    epoch: a read that may pass retries the message, never judging it
+    against epoch 0; a refusal is read as epoch 0, as before."""
+    cases: list[dict[str, Any]] = []
+    for epoch_read in ("transient", "refused"):
+        for kind, head_kind, epoch in (
+            ("proposal", "proposal", 5),
+            ("commit", "application", 5),
+        ):
+            env = {
+                "v": 0,
+                "kind": kind,
+                "msg_id": "m",
+                "sender": "s",
+                "group_id": b64(gid),
+                "epoch": epoch,
+                "ct": "Y3Q",
+            }
+            head = {"group_id": gid.hex(), "epoch": epoch, "content_type": head_kind}
+            cases.append(
+                {
+                    "env": env,
+                    "head": head,
+                    "core_epoch": 5,
+                    "epoch_read": epoch_read,
+                    "calls": _before_core_calls(env, head, 5, None, epoch_read),
+                }
+            )
+    return cases
 
 
 def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
     """The checks before the core, for ``testdata/runtime-receive.json``."""
     gid = bytes(rng.getrandbits(8) for _ in range(16))
     other = bytes(rng.getrandbits(8) for _ in range(16))
-    cases = []
+    cases: list[dict[str, Any]] = []
     for kind in ("application", "proposal", "commit"):
         for ct in ("Y3Q", "AAA", "A", "é", "Y3!Q"):
             for head_kind in (None, "application", "proposal", "commit"):
@@ -3005,6 +3054,7 @@ def before_core_vectors(rng: random.Random) -> list[dict[str, Any]]:
                     "calls": _before_core_calls(env, head, core_epoch),
                 }
             )
+    cases += _epoch_read_vectors(gid)
     # The core refuses a message that passed the checks: another member's
     # message under the envelope's sender (SPEC 7.1), or any other refusal.
     for kind in ("application", "proposal", "commit"):

@@ -642,6 +642,13 @@ def _deletion_deferred(e: BaseException) -> bool:
     return isinstance(e, KeystoreError | keyring.errors.KeyringError | OSError)
 
 
+def _may_pass(e: BaseException) -> bool:
+    """Whether a core failure may pass if tried again: a panic, or a
+    storage, key, randomness or internal failure (the ``transient`` kind).
+    It says nothing about the input."""
+    return isinstance(e, ac.CoreError) or str(getattr(e, "kind", "")) == "transient"
+
+
 def _transient(e: BaseException) -> bool:
     """Whether a failure handling a frame may pass if the same frame is
     tried again: it comes from local state or a connection, not from the
@@ -2185,9 +2192,23 @@ class Engine:
                 self.store.kv_set(f"{CREATOR_KEY}/{group_id}", str(meta["created_by"]))
 
     def _core_epoch(self, gid: bytes) -> int:
+        """The group's epoch to show: 0 when the core can't say. Never one
+        to compare with (:meth:`_core_epoch_strict`)."""
         try:
             return int(self.client.epoch(gid))
         except (ac.AgentConnectError, ac.CoreError):
+            return 0
+
+    def _core_epoch_strict(self, gid: bytes) -> int:
+        """The group's epoch to compare with: 0 when the core refuses (a
+        group it doesn't hold), and the core's own failure, raised as it is,
+        when the read may pass if tried again (:func:`_may_pass`), so the
+        message is retried rather than judged against epoch 0."""
+        try:
+            return int(self.client.epoch(gid))
+        except (ac.AgentConnectError, ac.CoreError) as e:
+            if _may_pass(e):
+                raise
             return 0
 
     def _trust_state(self, group_id: str) -> dict[str, Any]:
@@ -2921,6 +2942,16 @@ class Engine:
             self.store.record_inbox(sender, msg_id, group_id, "done", self.now())
             await self._ack(msg_id)
             return
+        # A commit for the current (or a later) epoch that we can't merge:
+        # the group moves on without us. (Replays of older commits are
+        # harmless and don't count.) The core's epoch is read before the
+        # ack: a refused message has no journal entry, so a read that may
+        # pass retries it rather than give it up.
+        behind = (
+            reason != "own_commit_lost"
+            and env["kind"] == "commit"
+            and int(env["epoch"]) >= self._core_epoch_strict(unb64(group_id))
+        )
         # Refused, so its sender is unchecked: no inbox row takes the key
         # (SPEC 7.1). A redelivery is refused again.
         await self._ack(msg_id)
@@ -2949,10 +2980,7 @@ class Engine:
                 cause=f"unauthorized_commit/{group_id}/{epoch}",
                 detail=str(e),
             )
-        if env["kind"] == "commit" and int(env["epoch"]) >= self._core_epoch(unb64(group_id)):
-            # A commit for the current (or a later) epoch that we can't
-            # merge: the group moves on without us. (Replays of older
-            # commits are harmless and don't count.)
+        if behind:
             await self.mark_out_of_sync(
                 group_id,
                 "commit_rejected",
@@ -3169,7 +3197,7 @@ class Engine:
             and env.get("kind") == "commit"
             and etype is None
             and isinstance(env.get("epoch"), int)
-            and int(env["epoch"]) >= self._core_epoch(unb64(str(group_id)))
+            and int(env["epoch"]) >= self._core_epoch_strict(unb64(str(group_id)))
         )
         merged = etype in ("commit", "own_commit_confirmed", "removed")
         report_key = (group_id or "", identity)
@@ -3324,7 +3352,9 @@ class Engine:
             # names another kind: every member drops it, so nobody merges
             # it. Otherwise a commit is still processed (dropping an
             # authenticated commit would fork us); its epoch mismatch is
-            # flagged in _after_commit.
+            # flagged in _after_commit. The epoch is read first: a read
+            # that may pass retries the message before anything is done.
+            moved = mismatch == "kind_mismatch" and self._labelled_commit_moved_the_relay(env, gid)
             await self._ack(msg_id)
             await self.emit(
                 group_id,
@@ -3332,9 +3362,21 @@ class Engine:
                 cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
                 reason=mismatch,
             )
-            if mismatch == "kind_mismatch":
-                await self._labelled_commit_moved_the_relay(env, gid)
+            if moved:
+                await self.mark_out_of_sync(
+                    group_id,
+                    "kind_mismatch",
+                    cause=f"out_of_sync/{group_id}/kind_mismatch/{env['epoch']}",
+                )
             return True
+        ahead = head["content_type"] != "commit" and int(head["epoch"]) > group.epoch
+        # The core's epoch is read before anything is done: a read that may
+        # pass retries the message.
+        stale_proposal = (
+            not ahead
+            and env["kind"] == "proposal"
+            and int(env["epoch"]) != self._core_epoch_strict(gid)
+        )
         if mismatch == "group_mismatch":
             # A commit of another group: flagged here, rejected by the core.
             await self.emit(
@@ -3343,7 +3385,7 @@ class Engine:
                 cause=f"header_mismatch/{group_id}/{mismatch}/{group.epoch}",
                 reason=mismatch,
             )
-        if head["content_type"] != "commit" and int(head["epoch"]) > group.epoch:
+        if ahead:
             # SPEC 7.1: sealed in an epoch after ours, so this member missed
             # the commit that started it (the relay delivers in order),
             # whatever a queue_overflow marker said (SPEC 8.3). Not
@@ -3354,7 +3396,7 @@ class Engine:
                 group_id, "epoch_ahead", cause=f"out_of_sync/{group_id}/epoch_ahead/{group.epoch}"
             )
             return True
-        if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
+        if stale_proposal:
             # SPEC 7.1: a proposal is only valid in the current epoch, so an
             # envelope epoch that differs is dropped, unprocessed and with no
             # inbox row (commits are merged and flagged instead, see
@@ -3369,17 +3411,13 @@ class Engine:
             return True
         return False
 
-    async def _labelled_commit_moved_the_relay(self, env: dict[str, Any], gid: bytes) -> None:
-        """A dropped ``commit`` envelope at our epoch whose content is no
-        commit: the relay accepted it as one and moved on, and no member can
-        merge it, so nobody can follow (SPEC 7.1). One for an earlier epoch
-        is only the alert: a copy of old traffic pushes nobody out."""
-        if env["kind"] != "commit" or int(env["epoch"]) != self._core_epoch(gid):
-            return
-        group_id = str(env["group_id"])
-        await self.mark_out_of_sync(
-            group_id, "kind_mismatch", cause=f"out_of_sync/{group_id}/kind_mismatch/{env['epoch']}"
-        )
+    def _labelled_commit_moved_the_relay(self, env: dict[str, Any], gid: bytes) -> bool:
+        """Whether a dropped ``commit`` envelope whose content is no commit
+        is at our epoch: the relay accepted it as one and moved on, and no
+        member can merge it, so nobody can follow (SPEC 7.1). One for an
+        earlier epoch is only the alert: a copy of old traffic pushes nobody
+        out."""
+        return str(env["kind"]) == "commit" and int(env["epoch"]) == self._core_epoch_strict(gid)
 
     async def _on_group_message(self, group: GroupRow, env: dict[str, Any]) -> None:
         group_id, sender, msg_id = group.group_id, str(env["sender"]), str(env["msg_id"])

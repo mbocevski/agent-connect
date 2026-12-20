@@ -165,21 +165,28 @@ fn header_mismatch(env: &Value, group_id: &[u8], head: &MessageHeader) -> Option
 /// instance holds: the store's group row's epoch (`GroupRow.epoch`), not
 /// the core's, as the Python compares against and names in causes, with
 /// `peek` reading the unprotected MLS header and
-/// `core_epoch` the group's epoch in the core (asked only for a proposal).
-pub fn before_core<E>(
+/// `core_epoch` the group's epoch in the core (asked only for a proposal
+/// and for a commit label on other content).
+///
+/// # Errors
+///
+/// The core's epoch read's failure (`_core_epoch_strict`): one that may
+/// pass, so the message is retried before anything is done, never judged
+/// against epoch 0.
+pub fn before_core<E, F>(
     env: &Value,
     group_id: &[u8],
     group_epoch: u64,
     peek: impl FnOnce(&[u8]) -> Result<MessageHeader, E>,
-    core_epoch: impl Fn() -> u64,
-) -> BeforeCore {
+    core_epoch: impl Fn() -> Result<u64, F>,
+) -> Result<BeforeCore, F> {
     // SPEC §7.1: canonical unpadded base64url, nothing else.
     let Ok(ct) = b64_decode(text(env, "ct").unwrap_or_default(), "ct") else {
-        return BeforeCore::Malformed;
+        return Ok(BeforeCore::Malformed);
     };
     // Peeking uses no key, so a dropped message consumes none.
     let Ok(head) = peek(&ct) else {
-        return BeforeCore::Rejected;
+        return Ok(BeforeCore::Rejected);
     };
     let mismatch = header_mismatch(env, group_id, &head);
     if let Some(reason) = mismatch
@@ -191,11 +198,11 @@ pub fn before_core<E>(
         // (dropping an authenticated commit would fork this instance).
         let moved = reason == "kind_mismatch"
             && text(env, "kind") == Some("commit")
-            && env.get("epoch").and_then(Value::as_u64) == Some(core_epoch());
-        return BeforeCore::Dropped {
+            && env.get("epoch").and_then(Value::as_u64) == Some(core_epoch()?);
+        return Ok(BeforeCore::Dropped {
             reason,
             out_of_sync: moved,
-        };
+        });
     }
     // A commit of another group is reported here, and the core refuses it.
     let flagged = mismatch == Some("group_mismatch");
@@ -203,18 +210,18 @@ pub fn before_core<E>(
         // Sealed in an epoch after this instance's, so it missed the commit
         // that started it (the relay delivers in order): not processed, no
         // inbox row. A commit from ahead is refused by the core.
-        return BeforeCore::EpochAhead;
+        return Ok(BeforeCore::EpochAhead);
     }
     if text(env, "kind") == Some("proposal")
-        && env.get("epoch").and_then(Value::as_u64) != Some(core_epoch())
+        && env.get("epoch").and_then(Value::as_u64) != Some(core_epoch()?)
     {
-        return BeforeCore::OutOfEpoch { flagged };
+        return Ok(BeforeCore::OutOfEpoch { flagged });
     }
-    BeforeCore::Process {
+    Ok(BeforeCore::Process {
         ct,
         flagged,
         sender: text(env, "sender").unwrap_or_default().to_owned(),
-    }
+    })
 }
 
 /// The alert's cause for a group envelope that disagrees with its MLS
@@ -420,8 +427,15 @@ pub trait Grouping: Sync {
     /// doesn't parse.
     fn peek(&self, ct: &[u8]) -> Option<MessageHeader>;
 
-    /// The epoch the core holds for the group.
-    fn core_epoch(&self, group_id: &[u8]) -> u64;
+    /// The epoch the core holds for the group, read strictly
+    /// (`_core_epoch_strict`): a group the core doesn't hold, or a refusal,
+    /// reads 0.
+    ///
+    /// # Errors
+    ///
+    /// A failure that may pass: the message is retried, never judged
+    /// against epoch 0.
+    fn core_epoch(&self, group_id: &[u8]) -> Result<u64, Failure>;
 
     /// Process `ct` in the core, journalled, the envelope's `sender` bound
     /// to the MLS sender (`client.process`): the event, or the refusal.
@@ -477,7 +491,7 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
         group_epoch,
         |ct| g.peek(ct).ok_or(()),
         || g.core_epoch(&gid),
-    ) {
+    )? {
         BeforeCore::Malformed => g.malformed(env, "ct").await,
         BeforeCore::Rejected => g.rejected(group_id, env, &CoreRefusal { kind: None }).await,
         BeforeCore::Dropped {

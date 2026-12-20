@@ -2726,7 +2726,7 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
     e.safety = types.SimpleNamespace(forget_group=lambda _g: None)
     e.now = lambda: START
     service._now = lambda: START
-    for name in ("_group_or_raise", "_core_epoch"):
+    for name in ("_group_or_raise", "_core_epoch", "_core_epoch_strict"):
         setattr(e, name, types.MethodType(getattr(Engine, name), e))
     for name in (
         "sas_mismatch",

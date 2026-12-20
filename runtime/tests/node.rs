@@ -2108,10 +2108,10 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     // The core's answers for a group it holds, and for one it doesn't.
     let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
     assert_eq!(
-        Grouping::core_epoch(&node, &gid),
+        Grouping::core_epoch(&node, &gid).unwrap(),
         expected()["epoch"].as_u64().unwrap()
     );
-    assert_eq!(Grouping::core_epoch(&node, b"no such group"), 0);
+    assert_eq!(Grouping::core_epoch(&node, b"no such group").unwrap(), 0);
     let refused =
         Grouping::process(&node, b"no such group", b"ct", &env("m-x", &left), "s").unwrap_err();
     assert_eq!(
@@ -2154,7 +2154,9 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
             kind: Some("transient".into())
         }
     );
-    assert_eq!(Grouping::core_epoch(&node, &gid), 0);
+    // Nor its epoch: retried, never judged against epoch 0.
+    let failure = Grouping::core_epoch(&node, &gid).unwrap_err();
+    assert_eq!(failure.kind, agentconnect_runtime::inbound::Kind::Transient);
 }
 
 /// An envelope whose `sender` isn't a mailbox id (SPEC 7.1: a control or

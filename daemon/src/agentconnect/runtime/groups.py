@@ -1522,6 +1522,10 @@ class GroupService:
         e = self._engine
         gid = unb64(group.group_id)
         try:
+            # The envelope's epoch is what the relay and the members check
+            # the proposal against: no proposal, rather than one at 0, when
+            # it can't be read. Read first, so the core makes none unsent.
+            epoch = int(self._client.epoch(gid))
             proposal = self._client.propose_leave(gid)
         except (ac.AgentConnectError, ac.CoreError) as err:
             LOG.info("sas_mismatch_no_proposal", reason=str(err)[:60])
@@ -1531,7 +1535,7 @@ class GroupService:
             "v": 0,
             "kind": "proposal",
             "group_id": group.group_id,
-            "epoch": e._core_epoch(gid),
+            "epoch": epoch,
             "msg_id": msg_id,
             "sender": e.mailbox,
             "ct": b64(proposal),

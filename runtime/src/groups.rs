@@ -2924,6 +2924,12 @@ pub async fn settle_hand_over<H: HandOverHost + ?Sized>(
 ///
 /// The store's.
 fn propose_own_leave<H: MismatchHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+    // The envelope's epoch is what the relay and the members check the
+    // proposal against: no proposal, rather than one at 0, when it can't be
+    // read. Read first, so the core makes none that isn't sent.
+    let Ok(epoch) = host.epoch(group_id) else {
+        return Ok(());
+    };
     let Ok(proposal) = host.propose_leave(group_id) else {
         return Ok(());
     };
@@ -2932,7 +2938,7 @@ fn propose_own_leave<H: MismatchHost + ?Sized>(host: &H, group_id: &str) -> Resu
         ("v", Json::Number(0.into())),
         ("kind", Json::String("proposal".into())),
         ("group_id", Json::String(group_id.into())),
-        ("epoch", Json::Number(core_epoch(host, group_id).into())),
+        ("epoch", Json::Number(epoch.into())),
         ("msg_id", Json::String(msg_id.clone())),
         ("sender", Json::String(host.mailbox().into())),
         (
@@ -2948,7 +2954,8 @@ fn propose_own_leave<H: MismatchHost + ?Sized>(host: &H, group_id: &str) -> Resu
     )
 }
 
-/// The core's epoch, 0 if it can't be read (`_core_epoch`).
+/// The core's epoch, 0 if it can't be read (`_core_epoch`): only where it
+/// is shown.
 fn core_epoch<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> i64 {
     host.epoch(group_id).unwrap_or(0)
 }

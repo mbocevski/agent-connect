@@ -33,7 +33,7 @@ use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{MessageHeader, peek_header};
 use serde_json::Value;
 
-use super::inbound::storage;
+use super::inbound::{stopped, storage};
 use super::{Node, event};
 use crate::deliver::{PENDING_MAX_AGE_SECS, PENDING_MAX_BYTES};
 use crate::envelope;
@@ -288,21 +288,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
         peek_header(ct).ok()
     }
 
-    /// The core's epoch for the group; 0 if it can't be read (the checks
-    /// then take the message as from an epoch ahead, and it waits).
-    fn core_epoch(&self, group_id: &[u8]) -> u64 {
-        let Some(databases) = self.databases() else {
-            return 0;
-        };
+    /// The core's epoch for the group, read strictly: a node that stopped
+    /// meanwhile, or a failure that may pass, is retried.
+    fn core_epoch(&self, group_id: &[u8]) -> Result<u64, Failure> {
+        let databases = self.databases().ok_or_else(stopped)?;
         let client = databases
             .client()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        client
-            .load_group(group_id)
-            .ok()
-            .flatten()
-            .map_or(0, |group| group.epoch())
+        core_epoch_strict(&client, group_id).map_err(|_| Failure {
+            kind: Kind::Transient,
+            group_id: None,
+            reason: "CoreError".into(),
+        })
     }
 
     fn process(
@@ -444,6 +442,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
 
     fn pulse(&self) {
         crate::emit::Recording::pulse(self);
+    }
+}
+
+/// The group's epoch in the core, read strictly (`_core_epoch_strict`): a
+/// group the core doesn't hold, or a refusal, reads 0; a failure that may
+/// pass (the core's transient kind: a storage, key, randomness or internal
+/// failure, or a panic) is the error, so what compares an epoch with it is
+/// retried rather than judged against epoch 0.
+///
+/// # Errors
+///
+/// The core's failure of the transient kind.
+pub(crate) fn core_epoch_strict<S: agentconnect_core::Store>(
+    client: &agentconnect_core::Client<S>,
+    group_id: &[u8],
+) -> Result<u64, agentconnect_core::Error> {
+    strict_epoch(|| Ok(client.load_group(group_id)?.map(|g| g.epoch())))
+}
+
+/// [`core_epoch_strict`] on what `read` answers: the epoch of the group it
+/// holds, if it holds it.
+fn strict_epoch(
+    read: impl FnOnce() -> agentconnect_core::Result<Option<u64>>,
+) -> Result<u64, agentconnect_core::Error> {
+    match catch_unwind(AssertUnwindSafe(read)) {
+        Ok(Ok(epoch)) => Ok(epoch.unwrap_or(0)),
+        Ok(Err(e)) if e.kind() == agentconnect_core::ErrorKind::Transient => Err(e),
+        Ok(Err(_)) => Ok(0),
+        Err(_) => Err(agentconnect_core::Error::Internal("panicked")),
     }
 }
 
@@ -630,6 +657,25 @@ mod tests {
                 kind: Some("sender_mismatch".into())
             })
         );
+    }
+
+    /// The epoch read strictly: a failure that may pass (the core's
+    /// transient kind, or a panic) is the error, so the message is retried;
+    /// a refusal, or a group the core doesn't hold, reads 0.
+    #[test]
+    fn the_strict_epoch_read_fails_only_on_what_may_pass() {
+        use agentconnect_core::Error;
+        assert_eq!(strict_epoch(|| Ok(Some(7))).unwrap(), 7);
+        assert_eq!(strict_epoch(|| Ok(None)).unwrap(), 0);
+        assert_eq!(strict_epoch(|| Err(Error::Malformed("x"))).unwrap(), 0);
+        for transient in [Error::Storage("x".into()), Error::StorageKey, Error::Rng] {
+            assert_eq!(
+                strict_epoch(|| Err(transient)).unwrap_err().kind(),
+                agentconnect_core::ErrorKind::Transient
+            );
+        }
+        let panicked = strict_epoch(|| panic!("in the core")).unwrap_err();
+        assert_eq!(panicked.kind(), agentconnect_core::ErrorKind::Transient);
     }
 
     /// A group message the core processed that fails alone is recorded as
