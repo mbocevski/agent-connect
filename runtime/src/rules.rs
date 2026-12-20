@@ -265,8 +265,10 @@ pub struct Plan {
     pub shown: Shown,
 }
 
-/// A plan's rules and moves in the Python's key order.
-#[derive(Clone, Debug, PartialEq)]
+/// A plan's rules and moves in the Python's key order. Its `Debug` shows
+/// none of them: a rule names its anchors (pinned keys and their labels,
+/// domains, introducers).
+#[derive(Clone, PartialEq)]
 pub struct Shown {
     /// The rule as it is.
     pub before: Option<Json>,
@@ -275,6 +277,11 @@ pub struct Shown {
     /// The moves.
     pub moves: Vec<Json>,
 }
+
+crate::redact::redacting_debug!(Shown {
+    shown: [],
+    hidden: [before, after, moves],
+});
 
 impl Plan {
     /// The hash the human commits the change with ([`trust::plan_hash`]).
@@ -964,4 +971,27 @@ fn withdraw_in_flight(h: &mut dyn RulesHost, name: &str, reason: &str) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan's rules and moves stay out of `Debug`: a rule names its
+    /// anchors.
+    #[test]
+    fn a_plans_shown_rules_stay_out_of_debug() {
+        let rule = Json::Object(vec![(
+            "label".into(),
+            Json::String("a label of the human's".into()),
+        )]);
+        let shown = Shown {
+            before: Some(rule.clone()),
+            after: rule.clone(),
+            moves: vec![rule],
+        };
+        let printed = format!("{shown:?}");
+        assert!(!printed.contains("label"), "{printed}");
+        assert!(printed.contains("[redacted]"), "{printed}");
+    }
 }
