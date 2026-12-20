@@ -1324,6 +1324,13 @@ mod tests {
             h.group_or_raise(&group).unwrap();
             assert_eq!(h.group_or_raise(UNKNOWN).unwrap_err().status, 404);
             assert!(h.sign_vote(b"p", b"g", "ac:v0:p", 0, 0).is_err());
+            // The group's own id and policy: a policy that doesn't parse, and
+            // a vote the core won't sign (a lifetime of 0), are each refused
+            // with the core's reason.
+            let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+            let policy = h.policy(&group).unwrap();
+            assert!(h.sign_vote(b"p", &gid, "ac:v0:p", 0, 1).is_err());
+            assert!(h.sign_vote(&policy, &gid, &node.me(), 0, 0).is_err());
             let mut ran = false;
             h.transaction(&mut |_| {
                 ran = true;

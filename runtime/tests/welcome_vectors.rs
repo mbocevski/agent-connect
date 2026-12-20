@@ -214,12 +214,6 @@ impl JoinerHost for Host<'_> {
         }
         Ok(())
     }
-    fn send_capabilities(&self, group_id: &str) {
-        self.call(json!(["send_capabilities", group_id]));
-    }
-    fn send_card(&self, group_id: &str, to: &[&str]) {
-        self.call(json!(["send_card", group_id, to]));
-    }
     fn ack(&self, msg_id: &str) {
         self.call(json!(["ack", msg_id]));
     }
@@ -280,6 +274,14 @@ impl JoinTx for Fake<'_, '_, '_> {
     }
     fn wake_freshness_later(&self) {
         self.later.borrow_mut().push(json!(["freshness_wake"]));
+    }
+    fn send_capabilities(&self, group_id: &str) -> Result<(), Failure> {
+        self.host.call(json!(["send_capabilities", group_id]));
+        Ok(())
+    }
+    fn send_card(&self, group_id: &str, to: &[&str]) -> Result<(), Failure> {
+        self.host.call(json!(["send_card", group_id, to]));
+        Ok(())
     }
 }
 

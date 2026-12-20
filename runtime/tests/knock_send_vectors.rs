@@ -26,7 +26,7 @@ use agentconnect_runtime::knocks::knocker::{KnockOptions, KnockSender, Knocks, S
 use agentconnect_runtime::knocks::{KnockerHost, LookupError, Lookups};
 use agentconnect_runtime::ownerfile::OwnerFetch;
 use agentconnect_runtime::platform::{
-    FailpointError, KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
+    FailpointError, KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Tx,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::relay::RelayError;
@@ -410,13 +410,11 @@ impl KnockSender for Host {
     fn default_adapter(&self) -> String {
         unreachable!("no Welcome comes here")
     }
-    fn refresh(&self, _: &mut dyn Tx, _: &str) -> Result<(), StorageError> {
-        unreachable!("no Welcome comes here")
-    }
-    fn send_capabilities(&self, _: &str) {
-        unreachable!("no Welcome comes here")
-    }
-    fn send_card(&self, _: &str, _: &[&str]) {
+    fn apply(
+        &self,
+        _: Option<&str>,
+        _: &mut dyn FnMut(&dyn agentconnect_runtime::welcome::JoinTx) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         unreachable!("no Welcome comes here")
     }
     fn journal_consume(&self, _: &str) {

@@ -16,6 +16,7 @@ use agentconnect_core::rng::Rng;
 use serde_json::{Map, Value};
 
 use super::Node;
+use super::joiner::NodeJoinTx;
 use super::knocks::Handle;
 use super::storage::NodeStorage;
 use crate::config::{Config, DirectoryConfig};
@@ -26,12 +27,13 @@ use crate::knocks::knocker::{KnockSender, Knocks, Sent};
 use crate::knocks::routes;
 use crate::knocks::{KnockerHost, LookupError, Lookups};
 use crate::ownerfile::{OwnerFetch, fetch_owner_file};
-use crate::platform::{Clock, FailpointError, PinnedTransport, StorageError, Timer, Transport, Tx};
+use crate::platform::{Clock, FailpointError, PinnedTransport, StorageError, Timer, Transport};
 use crate::pyjson::Json;
 use crate::relay::{RelayError, RelayLink};
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::Store;
 use crate::tokens::Human;
+use crate::welcome::JoinTx;
 
 /// The knocker's host over the node.
 pub(super) struct NodeKnocker<T: Transport + 'static, M: Timer + 'static> {
@@ -307,24 +309,17 @@ where
     fn default_adapter(&self) -> String {
         self.default_adapter.clone()
     }
-    /// The joined group's members, policy and epoch, read from the core
-    /// into the join's transaction (`refresh_in`).
-    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-        let node = self
-            .node
-            .get()
-            .ok_or_else(|| StorageError::Backend("stopped".into()))?;
-        super::tx::refresh_in(&node, tx, group_id)
-    }
-    /// The groups port: the join holds, and the capabilities go once it is
-    /// on the node.
-    fn send_capabilities(&self, _: &str) {
-        tracing::info!(port = "groups", "capabilities_not_sent");
-    }
-    /// The Agent Card port: the join holds, and the card goes once it is on
-    /// the node.
-    fn send_card(&self, _: &str, _: &[&str]) {
-        tracing::info!(port = "agent card", "card_not_sent");
+    /// The join's body in a node transaction under `scope`, as an invite's
+    /// join runs (`_apply`): the refresh is the node's view refresh, the
+    /// capabilities and the Agent Card are queued in it, and its events are
+    /// told once it commits. A node that stopped runs nothing.
+    fn apply(
+        &self,
+        scope: Option<&str>,
+        body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let node = self.node.get().ok_or_else(super::inbound::stopped)?;
+        node.transact(scope, |t| body(&NodeJoinTx { t }))
     }
     fn journal_consume(&self, key: &str) {
         if let Ok(databases) = self.databases() {
@@ -757,22 +752,35 @@ mod tests {
         node.stop().await;
     }
 
-    /// The knocker host's join hooks over the node: the group's refresh
-    /// reads the core, the capabilities and the card are left for
-    /// their ports with the join holding, an acked Welcome is acked once,
-    /// and consuming a journal entry the core doesn't hold is suppressed.
+    /// The knocker host's join hooks over the node: a join's body runs in
+    /// one node transaction, its refresh reading the core and its
+    /// capabilities queued in it, and a body that fails keeps nothing; an
+    /// acked Welcome is acked once, and consuming a journal entry the core
+    /// doesn't hold is suppressed.
     #[tokio::test]
     async fn the_knocker_hosts_join_hooks_work_over_the_node() {
         let (_dir, node, group, cfg, _both) = node();
         let host = node.knocker_host(&cfg).unwrap();
-        let databases = node.databases().unwrap();
-        let refreshed = databases
-            .store()
-            .transaction(|tx| Ok(host.refresh(tx, &group)))
-            .unwrap();
-        assert_eq!(refreshed, Ok(()));
-        host.send_capabilities(&group);
-        host.send_card(&group, &["ac:v0:owner"]);
+        let capabilities = || {
+            one(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE payload LIKE '%control.capabilities%'",
+            )
+        };
+        let before = capabilities();
+        let failed = host.apply(Some("k/apply"), &mut |t| {
+            t.send_capabilities(&group)?;
+            Err(super::super::inbound::stopped())
+        });
+        assert!(failed.is_err());
+        assert_eq!(capabilities(), before, "a body that fails keeps nothing");
+        host.apply(Some("k/apply"), &mut |t| {
+            t.refresh(&group)?;
+            t.send_capabilities(&group)?;
+            t.send_card(&group, &["ac:v0:owner"])
+        })
+        .unwrap();
+        assert_ne!(capabilities(), before, "queued with the join");
         host.journal_consume("no/such-entry");
         assert_eq!(host.journal_pending_knocks().unwrap(), Vec::<String>::new());
         let acks = node.acks_sent();
@@ -812,15 +820,9 @@ mod tests {
         );
         assert!(host.forget_knock(&knock).is_err());
         assert!(host.journal_pending_knocks().is_err());
-        // A transaction of a live node's store: this one's stopped with it.
-        let (_dir2, live, _, _, _) = self::node();
-        let refreshed = live
-            .databases()
-            .unwrap()
-            .store()
-            .transaction(|tx| Ok(host.refresh(tx, "g")))
-            .unwrap();
-        assert!(matches!(refreshed, Err(StorageError::Backend(ref why)) if why == "stopped"));
+        // A join's body runs nowhere: the node stopped.
+        let ran = host.apply(None, &mut |_| unreachable!("no node to run it on"));
+        assert_eq!(ran.unwrap_err().reason, "stopped");
         host.journal_consume("no/such-entry");
         host.ack("m-1");
         host.wake();
