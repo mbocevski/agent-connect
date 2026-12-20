@@ -69,6 +69,8 @@ pub mod config;
 pub mod data_dir;
 pub mod deliver;
 pub mod delivery;
+#[cfg(feature = "native")]
+pub mod delivery_queue;
 pub mod directory;
 pub mod effects;
 pub mod emit;
@@ -105,6 +107,7 @@ pub mod notify;
 pub mod outbox;
 pub mod owner_domains;
 pub mod ownerfile;
+pub mod payloads;
 pub mod platform;
 pub mod policy;
 pub mod pyjson;

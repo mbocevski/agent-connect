@@ -1,0 +1,40 @@
+//! The node's delivery queue ([`crate::delivery_queue`]): the adapter the
+//! MCP host registers, bound to the node's own store.
+
+use std::sync::{Arc, Weak};
+
+use super::Node;
+use crate::delivery_queue::{DeliveryQueue, QueueStore};
+use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+
+/// The node's store as the queue reaches it: each call one transaction of
+/// the runtime database, failing once the node is gone or stopped.
+struct NodeStore<T: Transport + 'static, M: Timer + 'static>(Weak<Node<T, M>>);
+
+impl<T: Transport + 'static, M: Timer + 'static> QueueStore for NodeStore<T, M> {
+    fn tx(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let stopped = || StorageError::Backend("the node is stopped".into());
+        let node = self.0.upgrade().ok_or_else(stopped)?;
+        let databases = node.databases().ok_or_else(stopped)?;
+        databases.store().transaction(|tx| f(tx))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The node's delivery queue, bound to its store (`bind_store`): what
+    /// the MCP host registers as its adapter ([`crate::delivery_queue::ADAPTER_NAME`])
+    /// and the deliveries routes take from. One queue per node, whoever
+    /// asks.
+    #[must_use]
+    pub fn delivery_queue(self: &Arc<Self>) -> Arc<DeliveryQueue<M>> {
+        self.delivery_queue
+            .bind_store(Arc::new(NodeStore(Arc::downgrade(self))));
+        Arc::clone(&self.delivery_queue)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -65,6 +65,7 @@ mod capabilities;
 mod commits;
 mod decide;
 mod deliveries;
+mod delivery_queue;
 mod event;
 mod events;
 mod failed;
@@ -326,6 +327,9 @@ pub struct Node<T: Transport, M: Timer> {
     sas: Mutex<crate::sas::run::Runs>,
     /// The source of the runs' and their messages' ids.
     sas_ids: Rng,
+    /// The delivery queue the MCP host registers as its adapter
+    /// ([`Node::delivery_queue`]).
+    delivery_queue: Arc<crate::delivery_queue::DeliveryQueue<M>>,
     /// Wakes the SAS timer ([`Node::sas_worker`]), and the groups whose
     /// mismatch action is under way.
     sas_state: sas::SasState,
@@ -551,6 +555,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             &databases,
         )?;
         let policy = safety::safety(config, Arc::clone(&clock));
+        let delivery_queue = Arc::new(crate::delivery_queue::DeliveryQueue::new(
+            crate::delivery_queue::ADAPTER_NAME,
+            Arc::clone(&clock),
+            Arc::clone(&timer),
+            rng(options.testing, "delivery-queue")?,
+        ));
         Ok(Self {
             identity: Arc::new(identity),
             keys,
@@ -582,6 +592,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
+            delivery_queue,
             sas_state: sas::SasState::default(),
             safety: policy,
             kept: safety::Kept::of(config),
@@ -896,6 +907,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub async fn stop(&self) {
         self.stop.send_replace(true);
         self.link.stop();
+        // Waiting takes answer now, empty.
+        self.delivery_queue.close();
         self.close_adapters().await;
         let mut running = self.running.subscribe();
         let _ = running.wait_for(|n| *n == 0).await;
