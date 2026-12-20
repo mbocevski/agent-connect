@@ -8,8 +8,7 @@ use std::sync::PoisonError;
 use agentconnect_core::encoding::b64_decode;
 
 use super::Node;
-use super::groups::GroupsHost;
-use super::inbound::{not_ported, storage};
+use super::inbound::storage;
 use super::tx::InTx;
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};
@@ -95,17 +94,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     Some(WELCOME_FAILED),
                 )
             })?;
-            // Members, roles and policy as far as they can be read: a
-            // refresh that fails leaves nothing of itself, and the group
-            // stays recorded.
-            let refreshed = t.step(|| {
-                let host = GroupsHost::new(t);
-                let refreshed = crate::groups::refresh(&host, group_id);
-                if let Some(port) = host.seam() {
-                    return Err(not_ported(port));
-                }
-                refreshed.map_err(|_| storage("refresh"))
-            });
+            // The group's view as `_refresh` takes it (members, roles,
+            // policy, the floor row, the creator): a refresh that fails
+            // leaves nothing of itself, and the group stays recorded.
+            let refreshed = t.step(|| super::groups::refresh_view_in(t, group_id));
             if refreshed.is_err() {
                 tracing::info!(
                     group = %crate::log::hid_str(Some(group_id)),

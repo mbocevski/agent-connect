@@ -660,6 +660,61 @@ mod tests {
         assert_eq!(accepted["status"], "pending");
     }
 
+    /// A group the core joined from a Welcome whose message then failed
+    /// (`_joined_out_of_sync`, its store row new) can be rejoined by the
+    /// human: it is recorded out of sync, with its creator and members, so
+    /// the rejoin has what it checks the group against.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_human_can_rejoin_a_group_joined_from_a_failed_welcome() {
+        use crate::platform::Storage as _;
+        let w = world();
+        // Another member's invite into the group, made before this
+        // instance lost it.
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().to_owned();
+        let invite_id = made["invite_id"].as_str().unwrap().to_owned();
+        let creator_key = format!("{}/{}", crate::invites::CREATOR_KEY, w.group);
+        w.node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                for (sql, key) in [
+                    ("DELETE FROM members WHERE group_id = ?", &w.group),
+                    ("DELETE FROM floor_state WHERE group_id = ?", &w.group),
+                    ("DELETE FROM groups WHERE group_id = ?", &w.group),
+                    ("DELETE FROM kv WHERE key = ?", &creator_key),
+                ] {
+                    tx.execute(sql, &[crate::platform::SqlValue::Text(key.clone())])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        w.node
+            .transact(None, |t| w.node.joined_out_of_sync(t, &w.group, None))
+            .unwrap();
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        answer(&w, 200, json!({"status": "open"}));
+        let accepted = Value::from(
+            &w.node
+                .accept_invite(&human, &body(&json!({"url": url, "rejoin": w.group})))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(accepted["status"], "pending");
+        let target = w
+            .node
+            .invites_host()
+            .kv_get(&format!("{}/{invite_id}", crate::invites::REJOIN_KEY))
+            .unwrap()
+            .unwrap();
+        let target: Value = serde_json::from_str(&target).unwrap();
+        assert_eq!(target["group_id"], json!(w.group));
+        assert_eq!(target["created_by"], json!(w.node.me()));
+        assert_eq!(target["roster"], json!([w.node.me()]));
+    }
+
     /// Accepting is refused, with nothing kept, for an invite that isn't
     /// open, the agent's rejoin, and the restricted tier.
     #[tokio::test(flavor = "current_thread")]
