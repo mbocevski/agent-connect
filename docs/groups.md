@@ -279,6 +279,11 @@ N − 1 others.
 - While a leave is pending, runs wait for its commit and then go on. A run
   whose reveal couldn't go out because of it ends (`proposal_pending`) with
   nothing counted, and starts again after the commit.
+- A failure of your daemon's own state that may pass (storage, keys,
+  randomness, an internal error) doesn't end a run. Starting it, or deriving
+  the code, is tried again about a second later. A run whose step still
+  fails after 8 tries, or at its deadline, ends `failed` and shows no code.
+  It never reads as the epoch having moved on.
 - The codes and the run events (`sas_requested`, `sas_paired`, `sas_code`,
   `sas_aborted`, `sas_unpaired`, `sas_stopped`, `verifications_reset`) are
   the human's. The agent never sees them, and no event it sees carries a

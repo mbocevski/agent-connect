@@ -259,8 +259,21 @@ def store_vectors() -> dict[str, Any]:
 # -- the runs (SasService) ----------------------------------------------------
 
 
-class CoreError(Exception):
-    """The scripted core's refusal (as ``ac.CoreError``)."""
+class RefusedError(Exception):
+    """The scripted core's refusal (as ``ac.AgentConnectError``)."""
+
+    kind = "other"
+
+
+class MayPassError(RefusedError):
+    """A failure the scripted core says may pass (its ``transient`` kind:
+    storage, keys, randomness, internal)."""
+
+    kind = "transient"
+
+
+class PanickedError(Exception):
+    """A panic in the scripted core (as ``ac.CoreError``)."""
 
 
 def fake_commitment(  # noqa: PLR0913, PLR0917 - the core's own arguments
@@ -296,6 +309,10 @@ class SasWorld:
         self.pending_commit = False
         self.pending_proposals = False
         self.code_fails = False
+        # A core call's name -> how many of its next calls fail as ones that
+        # may pass; each failure is recorded as the call, answered
+        # "transient".
+        self.transient: dict[str, int] = {}
         # identity -> (display name, [instance hex])
         self.members: dict[str, tuple[str | None, list[str]]] = {
             self.me: ("me", [self.my_instance]),
@@ -338,8 +355,18 @@ class SasClient:
             msg = "a call about another group"
             raise ValueError(msg)
 
+    def _may_fail(self, name: str, args: list[Any]) -> None:
+        """A failure that may pass, if the world scripted one for ``name``."""
+        left = self.w.transient.get(name, 0)
+        if left:
+            self.w.transient[name] = left - 1
+            self.calls.append(["core", name, args, "transient"])
+            msg = "storage busy"
+            raise MayPassError(msg)
+
     def epoch(self, gid: bytes) -> int:
         self._ours(gid)
+        self._may_fail("epoch", [self.w.group])
         return self.w.epoch
 
     def has_pending_commit(self, gid: bytes) -> bool:
@@ -351,6 +378,7 @@ class SasClient:
         return self.w.pending_proposals
 
     def sas_nonce(self) -> FakeNonce:
+        self._may_fail("sas_nonce", [])
         raw = self.w.rng.randbytes(32)
         self.calls.append(["core", "sas_nonce", [], raw.hex()])
         return FakeNonce(raw)
@@ -358,6 +386,7 @@ class SasClient:
     def sas_commitment(self, gid: bytes, peer: str, nonce: FakeNonce) -> bytes:
         self._ours(gid)
         w = self.w
+        self._may_fail("sas_commitment", [w.group, peer, nonce.raw.hex()])
         got = fake_commitment(w.group, w.epoch, w.me, int(w.my_instance, 16), peer, nonce.raw)
         self.calls.append(["core", "sas_commitment", [w.group, peer, nonce.raw.hex()], got.hex()])
         return got
@@ -367,10 +396,11 @@ class SasClient:
     ) -> Any:
         self._ours(gid)
         args = [self.w.group, epoch, nonce.raw.hex(), peer, inst, peer_nonce.hex()]
+        self._may_fail("sas_code", args)
         if self.w.code_fails or epoch != self.w.epoch:
             self.calls.append(["core", "sas_code", args, None])
             msg = "wrong epoch or no such member"
-            raise CoreError(msg)
+            raise RefusedError(msg)
         digest = hashlib.sha256(b"code" + json.dumps(args).encode()).digest()
         decimal = "-".join(str(1000 + int.from_bytes(digest[i : i + 2]) % 8192) for i in (0, 2, 4))
         code = {"decimal": decimal, "emoji_indices": [b % 64 for b in digest[6:13]]}
@@ -524,6 +554,9 @@ class SasScenario:
             result: Any = {"ok": call()}
         except (SasError, DaemonError) as err:
             result = {"error": [err.code, str(err)]}
+        except MayPassError:
+            # The route answers `internal`: the human asks again.
+            result = {"transient": True}
         self.record(op, args, result)
 
 
@@ -572,8 +605,13 @@ def _message(  # noqa: PLR0913, PLR0917
         body["epoch"] = epoch
     group = cast("GroupRow", types.SimpleNamespace(group_id=w.group, status=w.status))
     event = {"sender": {"identity": sender, "instance_id_hex": inst}, "epoch": epoch}
-    sc.svc.on_message(group, event, inner)
-    sc.record("on_message", {"event": event, "inner": inner}, None)
+    try:
+        sc.svc.on_message(group, event, inner)
+        result: Any = None
+    except MayPassError:
+        # The message is tried again later, nothing of a run changed.
+        result = {"transient": True}
+    sc.record("on_message", {"event": event, "inner": inner}, result)
 
 
 def _epoch_change(sc: SasScenario, committer: str | None) -> None:
@@ -1492,6 +1530,75 @@ def _story_sealed_again(st: Story) -> None:
     st.human("view", other)
 
 
+def _story_begin_retried(st: Story) -> None:
+    """A begin that meets a core failure that may pass leaves the run
+    starting, nothing stored or sent; the timer's next pass draws a new
+    nonce and commitment, and only those are committed and revealed."""
+    st.w.transient["sas_commitment"] = 1
+    run, inst = st.start(), st.insts[0]
+    st.human("view", run)
+    st.step()
+    st.done(run, inst)
+    st.human("view", run)
+
+
+def _story_begin_exhausted(st: Story) -> None:
+    """Begins that keep failing that way end the run `failed` once their
+    tries run out, before the run's own deadline."""
+    st.w.transient["sas_nonce"] = sas.MAX_STEP_TRIES
+    run = st.start()
+    for _ in range(sas.MAX_STEP_TRIES - 1):
+        st.tick(1)
+        st.step()
+    st.human("view", run)
+
+
+def _story_code_retried(st: Story) -> None:
+    """A code the core can't derive now isn't shown: the timer's next pass
+    derives it."""
+    run, inst = st.start(), st.insts[0]
+    st.w.transient["sas_code"] = 1
+    st.done(run, inst)
+    st.human("view", run)
+    st.tick(1)
+    st.step()
+    st.human("view", run)
+
+
+def _story_code_exhausted(st: Story) -> None:
+    """A code that keeps failing that way is never shown: once the tries
+    run out the run ends `failed`, and no later pass derives one."""
+    run, inst = st.start(), st.insts[0]
+    st.w.transient["sas_code"] = sas.MAX_STEP_TRIES
+    st.done(run, inst)
+    for _ in range(sas.MAX_STEP_TRIES - 1):
+        st.tick(1)
+        st.step()
+    st.human("view", run)
+    st.tick(1)
+    st.step()
+    st.human("view", run)
+
+
+def _story_epoch_unread(st: Story) -> None:
+    """An epoch the core can't read now is never taken as another: a start
+    is refused for now and asked again, a peer's message is tried again
+    with nothing of the run changed, and a merged commit's runs are judged
+    on the timer's next pass."""
+    st.w.transient["epoch"] = 1
+    st.try_start()
+    run, inst = st.start(), st.insts[0]
+    st.w.transient["epoch"] = 1
+    st.commit(inst)
+    st.commit(inst)
+    st.sent(run)
+    st.w.transient["epoch"] = 1
+    st.epoch(st.peer)
+    st.human("view", run)
+    st.step()
+    st.human("view", run)
+
+
 STORIES = (
     _story_shapes,
     _story_no_restart_when_stopped,
@@ -1526,6 +1633,11 @@ STORIES = (
     _story_revealed_epoch,
     _story_epoch_after_begin,
     _story_sealed_again,
+    _story_begin_retried,
+    _story_begin_exhausted,
+    _story_code_retried,
+    _story_code_exhausted,
+    _story_epoch_unread,
 )
 
 
@@ -1558,8 +1670,8 @@ def runs_vectors() -> dict[str, Any]:
     )
     module["ac"] = types.SimpleNamespace(
         sas_commitment=lambda *a: _static_commitment(current.calls())(*a),  # noqa: PLW0108 - the calls of the scenario running at call time
-        AgentConnectError=CoreError,
-        CoreError=CoreError,
+        AgentConnectError=RefusedError,
+        CoreError=PanickedError,
     )
     scenarios = []
     try:

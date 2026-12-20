@@ -127,6 +127,16 @@ impl StandIn<'_> {
         self.calls.push(next.clone());
         next[3].clone()
     }
+
+    /// The next recorded core call, `name` with `args`, answered with a
+    /// failure that may pass: `Err` if the Python's was.
+    fn core_or_transient(&mut self, name: &str, args: &Value) -> Result<Value, Error> {
+        let got = self.core(name, args);
+        if got == "transient" {
+            return Err(Error::Transient("storage busy".into()));
+        }
+        Ok(got)
+    }
 }
 
 impl Host for StandIn<'_> {
@@ -196,9 +206,18 @@ impl Host for StandIn<'_> {
         Ok(out)
     }
 
-    fn core_epoch(&mut self, group_id: &str) -> u64 {
+    /// The world's epoch; a read the Python recorded as failing (the only
+    /// epoch reads recorded) fails the same.
+    fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
         self.ours(group_id);
-        self.world["epoch"].as_u64().unwrap()
+        let failing = self
+            .script
+            .front()
+            .is_some_and(|next| next[0] == "core" && next[1] == "epoch");
+        if failing {
+            self.core_or_transient("epoch", &json!([group_id]))?;
+        }
+        Ok(self.world["epoch"].as_u64().unwrap())
     }
 
     fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
@@ -212,7 +231,7 @@ impl Host for StandIn<'_> {
     }
 
     fn sas_nonce(&mut self) -> Result<SasNonce, Error> {
-        let got = self.core("sas_nonce", &json!([]));
+        let got = self.core_or_transient("sas_nonce", &json!([]))?;
         Ok(SasNonce::from_bytes(unhex32(got.as_str().unwrap())))
     }
 
@@ -222,10 +241,10 @@ impl Host for StandIn<'_> {
         peer: &str,
         nonce: &SasNonce,
     ) -> Result<[u8; 32], Error> {
-        let got = self.core(
+        let got = self.core_or_transient(
             "sas_commitment",
             &json!([group_id, peer, hex(nonce.expose())]),
-        );
+        )?;
         Ok(unhex32(got.as_str().unwrap()))
     }
 
@@ -246,7 +265,7 @@ impl Host for StandIn<'_> {
             peer_instance,
             hex(peer_nonce)
         ]);
-        let got = self.core("sas_code", &args);
+        let got = self.core_or_transient("sas_code", &args)?;
         if got.is_null() {
             return Err(Error::Core("refused".into()));
         }
@@ -334,6 +353,8 @@ fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Va
     match got {
         Ok(v) => Ok(json!({ "ok": ok(v) })),
         Err(RunError::Refused(e)) => Ok(json!({ "error": [e.code, e.message] })),
+        // The route's `internal`: the human asks again.
+        Err(RunError::Failed(Error::Transient(_))) => Ok(json!({ "transient": true })),
         Err(RunError::Failed(e)) => Err(e),
     }
 }
@@ -382,7 +403,7 @@ fn step(
         }
         "on_message" => {
             let sender = &args["event"]["sender"];
-            run::on_message(
+            match run::on_message(
                 h,
                 runs,
                 g,
@@ -390,8 +411,14 @@ fn step(
                 sender["instance_id_hex"].as_str().unwrap(),
                 args["event"]["epoch"].as_u64().unwrap(),
                 args["inner"].as_object().unwrap(),
-            )?;
-            Value::Null
+            ) {
+                // Tried again later, nothing of a run changed.
+                Err(Error::Transient(_)) => json!({ "transient": true }),
+                done => {
+                    done?;
+                    Value::Null
+                }
+            }
         }
         "on_sent" => {
             run::on_sent(h, runs, &args["meta"])?;

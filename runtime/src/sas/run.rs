@@ -41,9 +41,9 @@ use serde_json::{Map, Value};
 
 use super::{
     ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, ENDED_KEEP_SECS, HELD_TTL_SECS, MAX_EPOCH,
-    MAX_RESTARTS, NONCE_LEN, OWN_ENDS, PROPOSAL_PENDING, REPLICAS_TEXT, RUN_TIMEOUT_SECS,
-    SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT, SAS_REVEAL, SIBLING_WINDOW_SECS, STOP_TEXT,
-    UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT, UPDATE_DEFER_SECS, WARNING_STOP, WARNING_TEXT,
+    MAX_RESTARTS, MAX_STEP_TRIES, NONCE_LEN, OWN_ENDS, PROPOSAL_PENDING, REPLICAS_TEXT,
+    RUN_TIMEOUT_SECS, SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT, SAS_REVEAL, SIBLING_WINDOW_SECS,
+    STOP_TEXT, UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT, UPDATE_DEFER_SECS, WARNING_STOP, WARNING_TEXT,
     canonical_b64, canonical_identity, label,
 };
 use crate::errors::{ApiError, status_for};
@@ -64,6 +64,13 @@ pub enum Error {
     /// The core refused (another epoch, a member gone): the run ends.
     #[error("the core refused: {0}")]
     Core(String),
+    /// A core failure that may pass (a panic, or its `transient` kind:
+    /// storage, keys, randomness, internal): it says nothing about the run.
+    /// A run's step meeting it is tried again on the timer's next pass,
+    /// counted ([`MAX_STEP_TRIES`]); a message meeting it is tried again
+    /// by the inbound worker; a route answers it `internal`.
+    #[error("the core failed for now: {0}")]
+    Transient(String),
     /// A value the run keeps isn't one it would write.
     #[error("unreadable SAS run state: {0}")]
     State(&'static str),
@@ -128,8 +135,13 @@ pub trait Host {
     ///
     /// The store's failure.
     fn members(&mut self, group_id: &str) -> Result<Vec<MemberRow>, Error>;
-    /// The group's MLS epoch; 0 when the core can't say (`_core_epoch`).
-    fn core_epoch(&mut self, group_id: &str) -> u64;
+    /// The group's MLS epoch; 0 when the core refuses (`_core_epoch`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transient`] when the core can't read it now: never read
+    /// as epoch 0, which a run's checks would take for another epoch.
+    fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error>;
     /// Whether an own commit of the group waits for the relay.
     ///
     /// # Errors
@@ -265,6 +277,10 @@ struct Run {
     answered: bool,
     next: Option<String>,
     acknowledged: bool,
+    /// A step's tries that met a core failure that may pass
+    /// ([`MAX_STEP_TRIES`]).
+    begin_tries: u32,
+    code_tries: u32,
 }
 
 crate::redact::redacting_debug!(Run {
@@ -294,7 +310,9 @@ crate::redact::redacting_debug!(Run {
         same_closed,
         answered,
         next,
-        acknowledged
+        acknowledged,
+        begin_tries,
+        code_tries
     ],
     hidden: [peer_nonce],
 });
@@ -347,6 +365,8 @@ impl Run {
             answered: self.answered,
             next: self.next.clone(),
             acknowledged: self.acknowledged,
+            begin_tries: self.begin_tries,
+            code_tries: self.code_tries,
         }
     }
 }
@@ -363,6 +383,7 @@ pub struct Mark {
     budgets: BTreeMap<SenderKey, VecDeque<i64>>,
     defer_since: BTreeMap<String, i64>,
     ended: BTreeMap<(String, String), (String, i64)>,
+    epoch_due: BTreeMap<String, Option<String>>,
 }
 
 /// (group, sender identity, sender instance): an instance id is unique only
@@ -388,6 +409,9 @@ pub struct Runs {
     /// showed a code, kept for [`ENDED_KEEP_SECS`]. Keyed by the group too,
     /// so one is found only in its own group.
     ended: BTreeMap<(String, String), (String, i64)>,
+    /// group -> the committer of a merged commit whose epoch couldn't be
+    /// read yet: its runs are judged on the timer's next pass.
+    epoch_due: BTreeMap<String, Option<String>>,
 }
 
 impl Runs {
@@ -426,6 +450,7 @@ impl Runs {
             budgets: self.budgets.clone(),
             defer_since: self.defer_since.clone(),
             ended: self.ended.clone(),
+            epoch_due: self.epoch_due.clone(),
         }
     }
 
@@ -468,6 +493,7 @@ impl Runs {
         self.budgets = mark.budgets;
         self.defer_since = mark.defer_since;
         self.ended = mark.ended;
+        self.epoch_due = mark.epoch_due;
         failed
     }
 
@@ -793,7 +819,8 @@ fn maybe_done(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> 
     let (Some((instance, _)), Some(peer_nonce)) = (run.paired.clone(), run.peer_nonce) else {
         return Ok(());
     };
-    if !run.revealed {
+    // An ended run, or one with its code, derives none.
+    if !run.revealed || !run.under_way() || run.code.is_some() {
         return Ok(());
     }
     let nonce = run
@@ -811,6 +838,18 @@ fn maybe_done(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> 
     );
     let code = match got {
         Ok(code) => code,
+        // No code from this try. The SAS timer tries again, until the tries
+        // run out: then the run fails, and shows none.
+        Err(Error::Transient(why)) => {
+            runs.all[i].code_tries += 1;
+            if runs.all[i].code_tries < MAX_STEP_TRIES {
+                tracing::info!(error = %why, "sas_code_retry");
+                h.wake();
+                return Ok(());
+            }
+            tracing::info!(error = %why, "sas_code_failed");
+            return abort(h, runs, i, "failed", None);
+        }
         // Another epoch by now, or the peer instance left: no code.
         Err(Error::Core(_)) => return abort(h, runs, i, "epoch_changed", None),
         Err(e) => return Err(e),
@@ -839,26 +878,35 @@ fn begin(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
     let waits = h
         .has_pending_commit(&group_id)
         .and_then(|c| Ok(c || h.has_pending_proposals(&group_id)?));
-    match waits {
+    // Kept only together, just before the commitment is sent: a try that
+    // fails leaves nothing stored or sent, so the next one draws its own
+    // nonce and commitment.
+    let made = match waits {
         // Waits: begun after the commit is confirmed or discarded, or once
         // the pending proposals are committed.
         Ok(true) => return Ok(()),
-        Ok(false) => {}
-        Err(Error::Core(_)) => return abort(h, runs, i, "failed", None),
-        Err(e) => return Err(e),
-    }
-    // The epoch is the run's from here, even if the core then refuses.
-    let epoch = h.core_epoch(&group_id);
-    runs.all[i].epoch = Some(epoch);
-    let made = h
-        .sas_nonce()
-        .and_then(|nonce| Ok((h.sas_commitment(&group_id, &peer, &nonce)?, nonce)));
-    let (commitment, nonce) = match made {
+        Ok(false) => h.core_epoch(&group_id).and_then(|epoch| {
+            let nonce = h.sas_nonce()?;
+            Ok((epoch, h.sas_commitment(&group_id, &peer, &nonce)?, nonce))
+        }),
+        Err(e) => Err(e),
+    };
+    let (epoch, commitment, nonce) = match made {
         Ok(made) => made,
-        Err(Error::Core(_)) => return abort(h, runs, i, "failed", None),
+        Err(e @ (Error::Core(_) | Error::Transient(_))) => {
+            runs.all[i].begin_tries += 1;
+            if matches!(e, Error::Transient(_)) && runs.all[i].begin_tries < MAX_STEP_TRIES {
+                // Still starting: the SAS timer tries again on its next pass.
+                tracing::info!("sas_begin_retry");
+                return Ok(());
+            }
+            tracing::info!("sas_begin_failed");
+            return abort(h, runs, i, "failed", None);
+        }
         Err(e) => return Err(e),
     };
     let run = &mut runs.all[i];
+    run.epoch = Some(epoch);
     run.nonce = Some(nonce);
     run.commitment = Some(commitment);
     run.state = "waiting";
@@ -937,7 +985,8 @@ fn start_run(
             "a comparison with this member is under way",
         ));
     }
-    let epoch = h.core_epoch(group_id);
+    // One that may pass is the route's `internal`: the human asks again.
+    let epoch = h.core_epoch(group_id)?;
     if epoch > MAX_EPOCH {
         return Err(refused(
             "bad_request",
@@ -994,6 +1043,8 @@ fn start_run(
         answered: false,
         next: None,
         acknowledged: acknowledge,
+        begin_tries: 0,
+        code_tries: 0,
     });
     let i = runs.all.len() - 1;
     runs.active.insert(key, run_id);
@@ -1306,7 +1357,14 @@ fn send_cancel(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<(), Error> {
         return Ok(());
     }
     let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
-    if epoch != h.core_epoch(&group_id) {
+    let current = match h.core_epoch(&group_id) {
+        Ok(current) => current,
+        // Can't tell now: sent anyway. It names only a commitment already
+        // sent, and a member in another epoch drops it.
+        Err(Error::Transient(_)) => epoch,
+        Err(e) => return Err(e),
+    };
+    if epoch != current {
         return Ok(()); // the epoch's end dropped it everywhere already
     }
     let body = Json::Object(vec![
@@ -1639,7 +1697,9 @@ pub fn on_message(
     if !shaped {
         return Ok(());
     }
-    if epoch != h.core_epoch(group_id) {
+    // One that may pass fails the message before anything of a run
+    // changed: it is tried again.
+    if epoch != h.core_epoch(group_id)? {
         return Ok(()); // from an earlier epoch (the grace window): never pairs
     }
     let key = (group_id.to_owned(), sender.to_owned(), instance.to_owned());
@@ -1750,7 +1810,19 @@ pub fn on_epoch_changed(
     group_id: &str,
     committer: Option<&str>,
 ) -> Result<(), Error> {
-    let epoch = h.core_epoch(group_id);
+    let epoch = match h.core_epoch(group_id) {
+        Ok(epoch) => epoch,
+        Err(Error::Transient(why)) => {
+            // Judged on the timer's next pass, once the epoch can be read.
+            tracing::info!(error = %why, "sas_epoch_unread");
+            runs.epoch_due
+                .insert(group_id.to_owned(), committer.map(str::to_owned));
+            h.wake();
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    runs.epoch_due.remove(group_id);
     if committer == Some(h.me()) {
         runs.defer_since.remove(group_id); // what waited went out
     }
@@ -1786,6 +1858,8 @@ pub fn on_epoch_changed(
 fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec<i64>, Error> {
     if runs.all[i].state == "starting" {
         begin(h, runs, i)?;
+    } else if runs.all[i].code_tries > 0 {
+        maybe_done(h, runs, i)?;
     }
     let run = &runs.all[i];
     let deadline = run.started_at + RUN_TIMEOUT_SECS;
@@ -1795,7 +1869,7 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
         return Ok(Vec::new());
     }
     let mut due = vec![deadline];
-    if run.state == "starting" {
+    if run.state == "starting" || (run.code_tries > 0 && run.under_way()) {
         due.push(now + 1);
     }
     if run.paired.is_none() {
@@ -1823,6 +1897,12 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
 pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     let now = h.now();
     let mut due = Vec::new();
+    for (group_id, committer) in runs.epoch_due.clone() {
+        on_epoch_changed(h, runs, &group_id, committer.as_deref())?;
+        if runs.epoch_due.contains_key(&group_id) {
+            due.push(now + 1);
+        }
+    }
     // By index: a pass only ever adds runs (a restart), never removes one.
     let under_way: Vec<usize> = (0..runs.all.len())
         .filter(|&i| runs.all[i].under_way())
@@ -1891,6 +1971,14 @@ pub fn defer(h: &mut dyn Host, runs: &mut Runs, group_id: &str) -> bool {
     now - since < UPDATE_DEFER_SECS
 }
 
+/// The group's epoch, or `otherwise` when the core can't read it now.
+fn epoch_or(h: &mut dyn Host, group_id: &str, otherwise: u64) -> Result<u64, Error> {
+    match h.core_epoch(group_id) {
+        Err(Error::Transient(_)) => Ok(otherwise),
+        read => read,
+    }
+}
+
 /// On start: runs don't survive a restart, so their queued messages are
 /// dropped, and every commitment sent in the last [`HELD_TTL_SECS`] and not
 /// yet revealed is cancelled, so its peer doesn't pair with it.
@@ -1904,7 +1992,7 @@ pub fn recover(h: &mut dyn Host) -> Result<(), Error> {
     for row in store::sas::sent(h.tx())? {
         if h.group_status(&row.group_id)?.as_deref() == Some("active")
             && now - row.at < HELD_TTL_SECS
-            && row.epoch == h.core_epoch(&row.group_id)
+            && row.epoch == epoch_or(h, &row.group_id, row.epoch)?
         {
             let body = Json::Object(vec![
                 ("commitment".into(), text(&b64(&row.commitment))),
@@ -1994,11 +2082,132 @@ mod tests {
             answered: false,
             next: None,
             acknowledged: false,
+            begin_tries: 0,
+            code_tries: 0,
         }
     }
 
     fn nonce() -> SasNonce {
         SasNonce::generate(&agentconnect_core::rng::Rng::for_test("sas/mark")).unwrap()
+    }
+
+    /// A host every call of which fails the test: what a step must never
+    /// reach.
+    struct Untouched;
+
+    impl Host for Untouched {
+        fn tx(&mut self) -> &mut dyn Tx {
+            unreachable!("the store")
+        }
+        fn now(&self) -> i64 {
+            unreachable!("the clock")
+        }
+        fn me(&self) -> &str {
+            unreachable!("me")
+        }
+        fn instance(&self) -> &str {
+            unreachable!("the instance")
+        }
+        fn random_id(&mut self) -> String {
+            unreachable!("an id")
+        }
+        fn group_status(&mut self, _: &str) -> Result<Option<String>, Error> {
+            unreachable!("the group")
+        }
+        fn members(&mut self, _: &str) -> Result<Vec<MemberRow>, Error> {
+            unreachable!("the members")
+        }
+        fn core_epoch(&mut self, _: &str) -> Result<u64, Error> {
+            unreachable!("the epoch")
+        }
+        fn has_pending_commit(&mut self, _: &str) -> Result<bool, Error> {
+            unreachable!("a pending commit")
+        }
+        fn has_pending_proposals(&mut self, _: &str) -> Result<bool, Error> {
+            unreachable!("pending proposals")
+        }
+        fn sas_nonce(&mut self) -> Result<SasNonce, Error> {
+            unreachable!("a nonce")
+        }
+        fn sas_commitment(&mut self, _: &str, _: &str, _: &SasNonce) -> Result<Bytes32, Error> {
+            unreachable!("a commitment")
+        }
+        fn sas_code(
+            &mut self,
+            _: &str,
+            _: u64,
+            _: &SasNonce,
+            _: &str,
+            _: u64,
+            _: &Bytes32,
+        ) -> Result<Code, Error> {
+            unreachable!("a code")
+        }
+        fn expected_commitment(
+            &mut self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: &Bytes32,
+        ) -> Result<Bytes32, Error> {
+            unreachable!("a peer's commitment")
+        }
+        fn set_verified(&mut self, _: &str, _: &str, _: Option<u64>) -> Result<bool, Error> {
+            unreachable!("a verification")
+        }
+        fn enqueue(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Json,
+            _: Vec<String>,
+            _: String,
+            _: Json,
+        ) -> Result<(), Error> {
+            unreachable!("a message")
+        }
+        fn tell(&mut self, _: &str, _: &str, _: Json) {
+            unreachable!("an event")
+        }
+        fn wake(&mut self) {
+            unreachable!("a wake")
+        }
+        fn drop_queued_sas(&mut self) -> Result<(), Error> {
+            unreachable!("the queue")
+        }
+    }
+
+    /// A run that ended, or already shows its code, derives none, whatever
+    /// it holds: no call reaches the core. So a run that ended `failed`
+    /// never shows a code, from any caller.
+    #[test]
+    fn an_ended_run_or_one_with_its_code_derives_none() {
+        for (state, code) in [
+            ("aborted", None),
+            ("done", None),
+            (
+                "exchanging",
+                Some(Code {
+                    decimal: "493827".into(),
+                    emoji_indices: vec![17, 42],
+                }),
+            ),
+        ] {
+            let mut runs = Runs::new();
+            let mut r = run("a", "p1");
+            r.state = state;
+            r.revealed = true;
+            r.nonce = Some(nonce());
+            r.paired = Some(("0000000000000001".into(), Vec::new()));
+            r.peer_nonce = Some(*nonce().expose());
+            r.code.clone_from(&code);
+            runs.all.push(r);
+            maybe_done(&mut Untouched, &mut runs, 0).unwrap();
+            assert_eq!(runs.all[0].state, state);
+            assert_eq!(runs.all[0].code, code);
+        }
     }
 
     /// Two runs under way, `a` with a nonce and `b` without.
