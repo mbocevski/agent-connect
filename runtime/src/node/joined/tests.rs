@@ -246,12 +246,41 @@ fn rows(node: &Native, sql: &str) -> Value {
     )
 }
 
+/// A stored JSON text, parsed, so that the Python's spelling and the
+/// node's compare as values.
+fn parsed(v: &Value) -> Value {
+    match v {
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| v.clone()),
+        other => other.clone(),
+    }
+}
+
+/// A vector case's store rows, and its join's secret when it names an
+/// invite.
+fn seed_case(node: &Native, case: &Value) {
+    for seed in case["seed_sql"].as_array().unwrap() {
+        let params: Vec<SqlValue> = seed[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| text(v.as_str().unwrap()))
+            .collect();
+        exec(node, seed[0].as_str().unwrap(), &params);
+    }
+    if let Some(invite) = case["invite"].as_str() {
+        node.keys()
+            .put(&format!("join/{invite}"), b"https://relay.example.org/i/x")
+            .unwrap();
+    }
+}
+
 /// Contract vector `testdata/runtime-joined-out-of-sync.json`: the node
 /// records a joined Welcome's group as the Python's `_joined_out_of_sync`
-/// does, for every combination of the store holding the group or not, the
-/// core holding it or not, and the join's invite or none: the same row
-/// (the columns the record writes), the same joins, the same events and
-/// the same secrets deleted after the commit.
+/// does, over the same fixture's core, for every combination of the store
+/// holding the group or not, the core holding it or not, and the join's
+/// invite or none: the same row (the columns the record writes), the same
+/// creator and floor row (the refresh's), the same joins and events, and
+/// the join's secret deleted after the commit.
 #[test]
 fn a_joined_welcomes_group_is_recorded_as_the_python_records_it() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -261,25 +290,17 @@ fn a_joined_welcomes_group_is_recorded_as_the_python_records_it() {
     assert_eq!(cases.len(), 8);
     for (i, case) in cases.iter().enumerate() {
         let (_dir, node, _fixture) = node();
-        for seed in case["seed_sql"].as_array().unwrap() {
-            let params: Vec<SqlValue> = seed[1]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| text(v.as_str().unwrap()))
-                .collect();
-            exec(&node, seed[0].as_str().unwrap(), &params);
-        }
+        seed_case(&node, case);
         let invite = case["invite"].as_str();
-        if let Some(invite) = invite {
-            node.keys()
-                .put(&format!("join/{invite}"), b"https://relay.example.org/i/x")
-                .unwrap();
-        }
         let group_id = case["group_id"].as_str().unwrap();
-        let events_before = query(&node, "SELECT COUNT(*) FROM events")[0][0].clone();
+        let SqlValue::Integer(before) =
+            query(&node, "SELECT COALESCE(MAX(seq), 0) FROM events")[0][0]
+        else {
+            panic!()
+        };
         node.transact(None, |t| node.joined_out_of_sync(t, group_id, invite))
             .unwrap();
+        let at = |what: &str| format!("case {i}: {what}");
         assert_eq!(
             rows(
                 &node,
@@ -289,7 +310,33 @@ fn a_joined_welcomes_group_is_recorded_as_the_python_records_it() {
                 )
             ),
             case["group"],
-            "case {i}: the group"
+            "{}",
+            at("the group")
+        );
+        assert_eq!(
+            rows(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'group_creator/{group_id}'")
+            ),
+            case["creator"],
+            "{}",
+            at("the creator")
+        );
+        let floor = |v: &Value| -> Vec<(Value, Value)> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0].clone(), parsed(&r[1])))
+                .collect()
+        };
+        assert_eq!(
+            floor(&rows(
+                &node,
+                &format!("SELECT holder, state FROM floor_state WHERE group_id = '{group_id}'")
+            )),
+            floor(&case["floor"]),
+            "{}",
+            at("the floor row")
         );
         assert_eq!(
             rows(
@@ -297,35 +344,33 @@ fn a_joined_welcomes_group_is_recorded_as_the_python_records_it() {
                 "SELECT invite_id, status, group_id FROM joins ORDER BY invite_id"
             ),
             case["joins"],
-            "case {i}: the joins"
+            "{}",
+            at("the joins")
         );
-        let SqlValue::Integer(before) = events_before else {
-            panic!("{events_before:?}")
+        let events = |v: &Value| -> Vec<Vec<Value>> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_array().unwrap().iter().map(parsed).collect())
+                .collect()
         };
-        let raised: Vec<Value> = query(
-            &node,
-            &format!("SELECT group_id, type, data FROM events WHERE seq > {before} ORDER BY seq"),
-        )
-        .iter()
-        .map(|r| {
-            let SqlValue::Text(data) = &r[2] else {
-                panic!("{r:?}")
-            };
-            json!({"group_id": json_cell(&r[0]), "kind": json_cell(&r[1]),
-                "data": serde_json::from_str::<Value>(data).unwrap()})
-        })
-        .collect();
-        assert_eq!(Value::Array(raised), case["events"], "case {i}: the events");
-        let deleted: Vec<Value> = invite
-            .map(|invite| format!("join/{invite}"))
-            .filter(|name| node.keys().get(name).unwrap().is_none())
-            .into_iter()
-            .map(Value::String)
-            .collect();
         assert_eq!(
-            Value::Array(deleted),
-            case["secrets_deleted"],
-            "case {i}: the secrets deleted"
+            events(&rows(
+                &node,
+                &format!(
+                    "SELECT group_id, type, data FROM events WHERE seq > {before} ORDER BY seq"
+                )
+            )),
+            events(&case["events"]),
+            "{}",
+            at("the events")
         );
+        let kept = invite.is_some_and(|invite| {
+            node.keys()
+                .get(&format!("join/{invite}"))
+                .unwrap()
+                .is_some()
+        });
+        assert_eq!(json!(kept), case["secret_kept"], "{}", at("the secret"));
     }
 }
