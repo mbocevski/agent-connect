@@ -723,9 +723,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 /// How the commit runner takes a policy change the groups' builder didn't
 /// plan (`_build_commit`): one the policy already has is benign (nothing to
 /// tell), one this member may not make refused, any other refusal or a row
-/// that isn't the store's shape not built, and a failure the builder reports
-/// as it is tried again, counted toward the row's tries, as a join's Add's
-/// is ([`add_not_built`]).
+/// that isn't the store's shape not built; a failure the groups report as
+/// the core's of the transient kind is tried again, counted toward the
+/// row's tries, the core's refusal isn't built, and this runtime's own (its
+/// store) waits, uncounted ([`super::groups::build_failure`]).
 fn policy_not_built(e: GroupError) -> NotBuilt {
     match e {
         GroupError::Refused(e) if e.code == crate::groups::UNCHANGED => NotBuilt::Benign,
@@ -738,7 +739,8 @@ fn policy_not_built(e: GroupError) -> NotBuilt {
             tracing::info!("commit_not_built");
             NotBuilt::Other
         }
-        GroupError::Failed(_) | GroupError::Locked => NotBuilt::Transient,
+        GroupError::Failed(why) => super::groups::build_failure(&why),
+        GroupError::Locked => NotBuilt::Retry(Stop::Transient),
     }
 }
 
@@ -1597,8 +1599,8 @@ mod tests {
     /// How the groups' builder's answer ends a policy commit's row, as
     /// `_build_commit` takes it: a change the policy already has is benign,
     /// one this member may not make refused, any other refusal or a row
-    /// that isn't the store's shape not built, and a failure that may pass
-    /// tried again, counted.
+    /// that isn't the store's shape not built, the core's failure that may
+    /// pass tried again, counted, and this runtime's own store's, uncounted.
     #[test]
     fn a_policy_builders_answers_end_its_row_as_the_pythons_do() {
         use crate::errors::ApiError;
@@ -1614,9 +1616,19 @@ mod tests {
             policy_not_built(GroupError::Corrupt("policy".into())),
             NotBuilt::Other
         );
+        // The groups' host's failures: the core's transient kind counted,
+        // its refusal not built, this runtime's own store uncounted.
+        assert_eq!(
+            policy_not_built(GroupError::Failed("core: transient".into())),
+            NotBuilt::Transient
+        );
+        assert_eq!(
+            policy_not_built(GroupError::Failed("core refused: malformed".into())),
+            NotBuilt::Other
+        );
         assert_eq!(
             policy_not_built(GroupError::Failed("disk".into())),
-            NotBuilt::Transient
+            NotBuilt::Retry(Stop::Transient)
         );
     }
 

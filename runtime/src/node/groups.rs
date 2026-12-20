@@ -373,6 +373,23 @@ pub(super) fn group_failure(seam: Option<&str>, group_id: &str, e: GroupError) -
     }
 }
 
+/// What a failure the groups' host reported is, for a commit's builder
+/// (`_build_commit`): the core's of the transient kind may pass, counted
+/// toward the row's tries; the core's refusal, or a store's broken lock
+/// order, isn't built; anything else is this runtime's own (its store, a
+/// stopped node, a seam) and waits, uncounted.
+pub(super) fn build_failure(why: &str) -> crate::commit::NotBuilt {
+    use crate::commit::NotBuilt;
+    if why.starts_with(CORE_REFUSED) || why.starts_with(LOCK_ORDER) {
+        tracing::info!("commit_not_built");
+        NotBuilt::Other
+    } else if why.starts_with("core: ") {
+        NotBuilt::Transient
+    } else {
+        NotBuilt::Retry(crate::send::Stop::Transient)
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> PolicyHost for GroupsHost<'_, '_, T, M> {
     fn me(&self) -> &str {
         &self.me
