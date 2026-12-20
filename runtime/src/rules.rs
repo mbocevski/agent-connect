@@ -243,8 +243,10 @@ pub fn get(h: &mut dyn RulesHost, _human: &Human<'_>, name: &str) -> Result<Valu
     existing(h.tx(), name)
 }
 
-/// A change as the human previews it, and commits it (`_Plan`).
-#[derive(Clone, Debug, PartialEq)]
+/// A change as the human previews it, and commits it (`_Plan`). Its
+/// `Debug` shows what it does to which rule, never the rule: a rule names
+/// its anchors (pinned keys and their labels, domains, introducers).
+#[derive(Clone, PartialEq)]
 pub struct Plan {
     /// `create`, `change` or `enable`.
     pub action: &'static str,
@@ -264,6 +266,11 @@ pub struct Plan {
     /// gave them). The hash reads the plan's content, never these bytes.
     pub shown: Shown,
 }
+
+crate::redact::redacting_debug!(Plan {
+    shown: [action, name, widening],
+    hidden: [before, after, moves, shown],
+});
 
 /// A plan's rules and moves in the Python's key order. Its `Debug` shows
 /// none of them: a rule names its anchors (pinned keys and their labels,
@@ -731,8 +738,8 @@ pub fn commit(h: &mut dyn RulesHost, _human: &Human<'_>, body: &Json) -> Result<
 }
 
 /// What [`disable`] did, and the listing the node withdraws next, if the
-/// human asked.
-#[derive(Clone, Debug, PartialEq)]
+/// human asked. Its `Debug` shows the listing, never the rule.
+#[derive(Clone, PartialEq)]
 pub struct Disabled {
     /// The rule as it is now, as the routes answer it.
     pub rule: Json,
@@ -740,6 +747,11 @@ pub struct Disabled {
     /// transaction commits, if it is this daemon's withdrawable listing.
     pub withdraw_listing: Option<(String, String)>,
 }
+
+crate::redact::redacting_debug!(Disabled {
+    shown: [withdraw_listing],
+    hidden: [rule],
+});
 
 /// How [`disable`] stops a rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -993,5 +1005,39 @@ mod tests {
         let printed = format!("{shown:?}");
         assert!(!printed.contains("label"), "{printed}");
         assert!(printed.contains("[redacted]"), "{printed}");
+    }
+
+    /// A plan's `Debug` shows what it does to which rule, and a disabled
+    /// rule's the listing it withdraws; neither shows the rule.
+    #[test]
+    fn a_plan_and_a_disabled_rule_show_no_rule_in_debug() {
+        let rule = serde_json::json!({"label": "a label of the human's"});
+        let json = Json::from(&rule);
+        let plan = Plan {
+            action: "change",
+            name: "friends".into(),
+            before: Some(rule.clone()),
+            after: rule.clone(),
+            widening: true,
+            moves: vec![rule],
+            shown: Shown {
+                before: Some(json.clone()),
+                after: json.clone(),
+                moves: vec![json.clone()],
+            },
+        };
+        let printed = format!("{plan:?}");
+        assert!(!printed.contains("label"), "{printed}");
+        assert!(
+            printed.contains("friends") && printed.contains("change"),
+            "{printed}"
+        );
+        let disabled = Disabled {
+            rule: json,
+            withdraw_listing: Some(("https://directory.example.org".into(), "a listing".into())),
+        };
+        let printed = format!("{disabled:?}");
+        assert!(!printed.contains("label"), "{printed}");
+        assert!(printed.contains("a listing"), "{printed}");
     }
 }
