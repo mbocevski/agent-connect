@@ -12,16 +12,19 @@
 //! leaves, a removal, a removal of instances, a withdrawal of votes and a
 //! presence. Whether one wasn't built is the Python's `_build_commit`'s
 //! answer, by the core's kind: nothing to commit is benign, a change this
-//! member may not make is refused, and anything else wasn't built; none of
-//! them is ever retried.
+//! member may not make is refused, and any other refusal wasn't built; none
+//! of them is ever retried. A build the core says may pass (its `transient`
+//! kind) or one it panicked in is retried, counted as below.
 //!
 //! What counts toward a row's tries is the Python's rule
-//! (`_refused_for_now`): only the relay's "not now" answers to the row's
-//! own send, and the one that uses up [`crate::outbox::MAX_COMMIT_ATTEMPTS`]
-//! fails the row. A paused budget and a wait for the sender's undelivered
-//! budget aren't counted, and neither is a store or core failure that may
-//! pass: the row is postponed on its own backoff, capped at a minute, so a
-//! full disk is waited out rather than turned into a lost commit. What no
+//! (`_refused_for_now`): the relay's "not now" answers to the row's own
+//! send, and a build that may pass, and the one that uses up
+//! [`crate::outbox::MAX_COMMIT_ATTEMPTS`] fails the row. A paused budget
+//! and a wait for the sender's undelivered budget aren't counted, and
+//! neither is a failure of this runtime's own store or a node that stopped:
+//! the row is postponed
+//! on its own backoff, capped at a minute, so a full disk is waited out
+//! rather than turned into a lost commit. What no
 //! retry passes (a corrupt row, a lock-order refusal) fails the row at once
 //! ([`super::outbox::retried`]), so nothing is retried for ever on a
 //! failure that can't pass.
@@ -129,9 +132,11 @@ fn value(v: &Json) -> Value {
 
 /// Why the core didn't build a commit, as the Python's `_build_commit`
 /// takes it: nothing to commit is benign, a change this member may not make
-/// is refused, any other refusal wasn't built; none is retried. Only a
-/// panic, the Python's `CoreError`, and a node that stopped reach the
-/// outbox loop, which runs the row again.
+/// is refused, and any other refusal wasn't built, none of them retried. A
+/// failure the core says may pass (its `transient` kind: storage, keys,
+/// randomness, internal) and a panic are a "not now" counted toward the
+/// row's tries ([`NotBuilt::Transient`]); a node that stopped is retried
+/// uncounted.
 fn not_built(call: Call) -> NotBuilt {
     match call {
         Call::Core(e) => match e.kind() {
@@ -140,6 +145,7 @@ fn not_built(call: Call) -> NotBuilt {
                 tracing::info!(reason = e.kind().as_str(), "commit_not_built");
                 NotBuilt::Refused
             }
+            ErrorKind::Transient => NotBuilt::Transient,
             _ => {
                 tracing::info!(reason = e.kind().as_str(), "commit_not_built");
                 NotBuilt::Other
@@ -149,7 +155,8 @@ fn not_built(call: Call) -> NotBuilt {
             tracing::info!("commit_not_built");
             NotBuilt::Other
         }
-        Call::Panicked | Call::Stopped => NotBuilt::Retry(Stop::Transient),
+        Call::Panicked => NotBuilt::Transient,
+        Call::Stopped => NotBuilt::Retry(Stop::Transient),
     }
 }
 
@@ -1362,8 +1369,10 @@ mod tests {
     }
 
     /// Why the core didn't build a commit, as the Python's `_build_commit`
-    /// takes it, class by class: none of the core's refusals is retried,
-    /// only a panic (`CoreError`) or a node that stopped is.
+    /// takes it, class by class: a refusal fails the intent at once; a
+    /// failure the core says may pass (its `transient` kind) or a panic is
+    /// retried, counted toward the row's tries; a node that stopped is
+    /// retried uncounted.
     #[test]
     fn a_commit_not_built_is_retried_only_when_the_python_retries_it() {
         use agentconnect_core::Error;
@@ -1372,12 +1381,16 @@ mod tests {
             (Call::Core(Error::Unauthorized("x")), NotBuilt::Refused),
             (Call::Core(Error::NotPermitted("x")), NotBuilt::Refused),
             (Call::Core(Error::UnknownMember), NotBuilt::Other),
-            // The core's own storage failure is a refusal like any other
-            // (`AgentConnectError`), as the Python takes it.
-            (Call::Core(Error::Storage("disk".into())), NotBuilt::Other),
+            (
+                Call::Core(Error::Storage("disk".into())),
+                NotBuilt::Transient,
+            ),
+            (Call::Core(Error::StorageKey), NotBuilt::Transient),
+            (Call::Core(Error::Rng), NotBuilt::Transient),
+            (Call::Core(Error::Internal("x")), NotBuilt::Transient),
             (Call::BadId, NotBuilt::Other),
             (Call::NoGroup, NotBuilt::Other),
-            (Call::Panicked, NotBuilt::Retry(Stop::Transient)),
+            (Call::Panicked, NotBuilt::Transient),
             (Call::Stopped, NotBuilt::Retry(Stop::Transient)),
         ] {
             assert_eq!(not_built(call), want);
