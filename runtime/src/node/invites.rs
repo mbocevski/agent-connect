@@ -836,7 +836,11 @@ mod tests {
                 let made = created(w, &Caller::Agent, json!({})).await;
                 let url = made["url"].as_str().unwrap().to_owned();
                 let invite_id = made["invite_id"].as_str().unwrap().to_owned();
-                answer(w, 200, json!({"status": "open"}));
+                answer(
+                    w,
+                    200,
+                    json!({"expires_at": made["expires_at"], "status": "open"}),
+                );
                 let answered = w
                     .node
                     .accept_invite(caller, &body(&json!({"url": url})))
