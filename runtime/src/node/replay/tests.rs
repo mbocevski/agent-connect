@@ -192,13 +192,13 @@ async fn a_knocks_welcome_entry_is_finished_by_the_knocker() {
     );
 }
 
-/// A Welcome's entry fails alone without its message's event, and its join
-/// secrets are forgotten (`_fail_entry`); while the joins' port isn't on
-/// the node, its group can't be recorded nor its secrets forgotten, so the
-/// failure doesn't go: it is logged by its kind and the entry's tag, and
-/// the entry stays for the replay to finish.
+/// A Welcome's entry fails alone without its message's event, its group
+/// recorded out of sync and its join over, and the secrets of joins that
+/// ended are forgotten (`_fail_entry`): the entry goes. A pending join's
+/// secret stays. Regression: forgetting them answered the joins' seam, so
+/// the entry never went.
 #[tokio::test]
-async fn a_welcomes_entry_that_fails_stays_until_the_joins_port() {
+async fn a_welcomes_entry_that_fails_goes_and_forgets_ended_joins_secrets() {
     let (_dir, node, group) = node();
     let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
     let failure = Failure {
@@ -206,8 +206,36 @@ async fn a_welcomes_entry_that_fails_stays_until_the_joins_port() {
         group_id: None,
         reason: "ValueError".into(),
     };
+    let now = node.now_secs();
+    let meta = crate::pyjson::Json::Object(Vec::new());
+    for (invite_id, status) in [
+        ("inv-0", "failed"),
+        ("inv-1", "pending"),
+        ("inv-2", "pending"),
+    ] {
+        node.tx(|tx| {
+            crate::store::invites::add_join(tx, invite_id, &meta, "Bob", now)?;
+            match status {
+                "pending" => Ok(()),
+                _ => crate::store::invites::finish_join(tx, invite_id, status, None),
+            }
+        })
+        .unwrap();
+        node.keys()
+            .put(
+                &format!("join/{invite_id}"),
+                &node.event_rng().array::<32>().unwrap(),
+            )
+            .unwrap();
+    }
+    let secret = |invite_id: &str| {
+        node.keys()
+            .get(&format!("join/{invite_id}"))
+            .unwrap()
+            .is_some()
+    };
     // With an envelope that names its message: its failure is recorded
-    // for the group the core joined, which waits for the groups' port.
+    // for the group the core joined, and the join through `inv-1` is over.
     let named = JournalEntry {
         welcome: true,
         event: None,
@@ -218,14 +246,36 @@ async fn a_welcomes_entry_that_fails_stays_until_the_joins_port() {
         .into_bytes(),
         ..application(&gid)
     };
-    assert!(!Node::fail_entry(&node, &named, &failure));
-    // With none: nothing to record, but forgetting its join secrets waits
-    // for the joins' port.
+    assert!(Node::fail_entry(&node, &named, &failure));
+    assert_eq!(
+        crate::node::test_support::query(
+            &node,
+            "SELECT invite_id, status FROM joins ORDER BY invite_id"
+        ),
+        [
+            ["inv-0", "failed"],
+            ["inv-1", "joined"],
+            ["inv-2", "pending"]
+        ]
+        .map(|r| r
+            .map(|s| crate::platform::SqlValue::Text(s.into()))
+            .to_vec())
+    );
+    assert!(!secret("inv-0"), "an ended join's secret goes");
+    assert!(!secret("inv-1"), "the joined one's goes");
+    assert!(secret("inv-2"), "a pending join's stays");
+    // With none: nothing to record, and the ended joins' secrets are
+    // forgotten all the same.
+    node.keys()
+        .put("join/inv-0", &node.event_rng().array::<32>().unwrap())
+        .unwrap();
     let unnamed = JournalEntry {
         context: json!({"env": {}}).to_string().into_bytes(),
         ..named.clone()
     };
-    assert!(!Node::fail_entry(&node, &unnamed, &failure));
+    assert!(Node::fail_entry(&node, &unnamed, &failure));
+    assert!(!secret("inv-0"));
+    assert!(secret("inv-2"));
 }
 
 /// The replay's own way to fail an entry alone and to settle it bare are

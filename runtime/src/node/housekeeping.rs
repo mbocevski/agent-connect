@@ -79,6 +79,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Delete the secrets of joins that ended (`_forget_join_secrets`,
+    /// SPEC §6.3): each joined, failed or expired join's `join/<invite_id>`;
+    /// a pending join's stays. One the keystore can't delete now is kept
+    /// for a later pass ([`expire::forget_secret`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a name the keystore refuses (a bug): the secrets
+    /// after it wait for the next call.
+    pub(super) fn forget_join_secrets(&self) -> Result<(), Failure> {
+        let host = Housekeeper(self);
+        for invite_id in host.tx(|tx| invites::joined_invites(tx))? {
+            expire::forget_secret(&host, &format!("join/{invite_id}"))?;
+        }
+        Ok(())
+    }
+
     /// Note the mailbox as read now (`_note_online`): at most once a
     /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed).
     ///

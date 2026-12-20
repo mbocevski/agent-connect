@@ -509,3 +509,88 @@ async fn a_drains_online_note_that_cant_be_written_is_logged() {
     );
     w.node.stop().await;
 }
+
+/// Joins `ended` (ended as each status says) and `pending`, each with its
+/// secret in the keystore, generated from the run's seed.
+fn joins_with_secrets(w: &World, joins: &[(&str, &str)]) {
+    let now = w.node.now_secs();
+    for (invite_id, status) in joins {
+        w.execute(
+            "INSERT INTO joins (invite_id, meta, display_name, created_at, status) \
+             VALUES (?, '{}', 'Bob', ?, ?)",
+            &[
+                SqlValue::Text((*invite_id).into()),
+                SqlValue::Integer(now),
+                SqlValue::Text((*status).into()),
+            ],
+        );
+        w.keys
+            .put(
+                &format!("join/{invite_id}"),
+                &w.node.event_rng().array::<32>().unwrap(),
+            )
+            .unwrap();
+    }
+}
+
+fn has_secret(w: &World, name: &str) -> bool {
+    w.keys.get(name).unwrap().is_some()
+}
+
+fn kept_secrets(w: &World) -> Vec<Vec<SqlValue>> {
+    query(&w.node, "SELECT value FROM kv WHERE key = 'secrets/kept'")
+}
+
+/// The secrets of joins that ended go (`_forget_join_secrets`, SPEC §6.3):
+/// a joined, a failed and an expired join's. A pending join's stays, so
+/// its Welcome can still be opened. Regression: the node answered the
+/// joins' seam and deleted none.
+#[tokio::test(flavor = "current_thread")]
+async fn the_secrets_of_ended_joins_go_and_a_pending_joins_stays() {
+    let w = world();
+    joins_with_secrets(
+        &w,
+        &[
+            ("joined", "joined"),
+            ("failed", "failed"),
+            ("expired", "expired"),
+            ("pending", "pending"),
+        ],
+    );
+    crate::journal::Bare::forget_join_secrets(&w.node).unwrap();
+    for ended in ["joined", "failed", "expired"] {
+        assert!(!has_secret(&w, &format!("join/{ended}")), "{ended}: gone");
+    }
+    assert!(has_secret(&w, "join/pending"), "a pending join's stays");
+    assert_eq!(kept_secrets(&w), Vec::<Vec<SqlValue>>::new());
+    w.node.stop().await;
+}
+
+/// A secret the keystore can't delete now (locked, unavailable) is kept
+/// for a later housekeeping pass, in `secrets/kept`, and the others still
+/// go; that pass deletes it once the keystore can. A name the keystore
+/// refuses is a bug: it is answered, as `_forget_secret` raises it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later() {
+    let w = world();
+    joins_with_secrets(&w, &[("locked", "joined"), ("other", "failed")]);
+    w.keys.deferred.lock().unwrap().insert("join/locked".into());
+    crate::journal::Bare::forget_join_secrets(&w.node).unwrap();
+    assert!(has_secret(&w, "join/locked"), "kept in the keystore");
+    assert!(!has_secret(&w, "join/other"), "the other goes");
+    assert_eq!(
+        kept_secrets(&w),
+        [[SqlValue::Text(r#"["join/locked"]"#.into())]]
+    );
+
+    w.keys.deferred.lock().unwrap().clear();
+    w.node.housekeep().await;
+    assert!(!has_secret(&w, "join/locked"), "the later pass deletes it");
+    assert_eq!(kept_secrets(&w), [[SqlValue::Text("[]".into())]]);
+
+    joins_with_secrets(&w, &[("refused", "joined")]);
+    w.keys.refused.lock().unwrap().insert("join/refused".into());
+    assert!(crate::journal::Bare::forget_join_secrets(&w.node).is_err());
+    assert_eq!(kept_secrets(&w), [[SqlValue::Text("[]".into())]]);
+    w.node.stop().await;
+}
