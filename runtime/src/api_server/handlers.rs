@@ -111,7 +111,7 @@ route_groups! {
 
     // sas
 
-    // succession
+    succession,
 }
 
 /// Every handler name the groups serve, sorted.

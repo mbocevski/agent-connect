@@ -1,0 +1,5 @@
+{
+  "description": "What the Python's local API answers the human's owner-succession routes (GET /v0/groups/{gid}/succession, POST /v0/groups/{gid}/succession/vote, .../withdraw and .../present), routed, admitted and run by agentconnect.runtime.api.ApiServer on a copy of testdata/data-dir with no relay, after the file's setup row (a group left), one case after another: the vote's body refused as the handler reads it, and each route on groups it can't act in, the fixture's group, with succession off, among them. Each case's token by kind only, its socket, the separate-OS-user gate's verdicts and its body, and the status and JSON answered; the Rust node answers each alike. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_routes_succession.py, with _api_routes.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its router (runtime/tests/api_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
