@@ -302,11 +302,7 @@ pub(super) fn commit_votes<T: Transport + 'static, M: Timer + 'static>(
             let mut tx = t.lend();
             crate::succession::commit_votes(&host, &mut **tx, group_id, intent)
         };
-        match (votes, host.seam()) {
-            (_, Some(port)) => Err(not_ported(port)),
-            (Ok(votes), None) => Ok(votes),
-            (Err(e), None) => Err(storage(e)),
-        }
+        settled(votes, host.seam())
     })
 }
 
@@ -328,20 +324,16 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
         let mut tx = t.lend();
         crate::succession::check(&host, &mut **tx, group_id)
     };
-    match (due, host.seam()) {
-        (_, Some(port)) => Err(not_ported(port)),
-        (Ok(due), None) => Ok(due),
-        (Err(e), None) => Err(storage(e)),
-    }
+    settled(due, host.seam())
 }
 
 /// What the succession answered, unless a seam was hit: then the port it
 /// waits for, whatever the answer (a value-returning stub lets it carry on,
 /// on a placeholder).
-fn settled(handled: Result<(), StorageError>, seam: Option<&'static str>) -> Result<(), Failure> {
+fn settled<R>(handled: Result<R, StorageError>, seam: Option<&'static str>) -> Result<R, Failure> {
     match (handled, seam) {
         (_, Some(port)) => Err(not_ported(port)),
-        (Ok(()), None) => Ok(()),
+        (Ok(answer), None) => Ok(answer),
         (Err(e), None) => Err(storage(e)),
     }
 }

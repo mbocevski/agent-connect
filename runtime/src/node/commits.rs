@@ -218,12 +218,14 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
         let votes = super::succession::commit_votes(self.node, group_id, intent)
             .map_err(|f| NotBuilt::Retry(super::outbox::stop_of(f)))?
             .ok_or(NotBuilt::Benign)?;
+        // The votes passed the core's checks when they were read; one that
+        // doesn't parse now fails the build as any core error does.
         self.core(group_id, move |c, g| {
-            let votes = votes
+            votes
                 .iter()
                 .map(|v| SuccessionVote::from_json(v))
-                .collect::<agentconnect_core::Result<Vec<_>>>()?;
-            g.succession_commit(c, &votes)
+                .collect::<agentconnect_core::Result<Vec<_>>>()
+                .and_then(|votes| g.succession_commit(c, &votes))
         })
         .map(built)
         .map_err(not_built)
