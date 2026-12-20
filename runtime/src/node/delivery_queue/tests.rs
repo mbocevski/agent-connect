@@ -593,3 +593,147 @@ async fn a_queue_without_a_store_retries() {
             .is_err()
     );
 }
+
+/// The queue is the main agent's `mcp` adapter: it is no restricted
+/// tier's endpoint, so a tier group's messages never reach it (ADR-007
+/// Decision 6); an event is the agent's event log's, acknowledged and not
+/// queued; and no handler of it is ever left running.
+#[tokio::test(flavor = "current_thread")]
+async fn the_queue_is_the_main_agents_mcp_adapter() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    let adapter: &dyn Adapter = &*queue;
+    assert_eq!(adapter.name(), ADAPTER_NAME);
+    assert!(!adapter.restricted());
+    let event = crate::emit::Event {
+        kind: "member_joined".into(),
+        group_id: Some(GROUP.into()),
+        data: Json::Object(Vec::new()),
+        event_id: "e1".into(),
+    };
+    assert_eq!(
+        adapter.on_event(Some(&view(GROUP)), &event).outcome.await,
+        Outcome::Ack
+    );
+    adapter.idle().await;
+    assert_eq!(
+        query(&node, "SELECT seq FROM adapter_events").len(),
+        0,
+        "nothing queued"
+    );
+}
+
+/// A delivery whose kind isn't a string is no content kind: acknowledged,
+/// and not queued.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delivery_without_a_kind_is_acknowledged_and_not_queued() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    let Json::Object(mut fields) = message(1, GROUP, "ac:v0:peer", "p1") else {
+        unreachable!("an object")
+    };
+    fields.retain(|(k, _)| k != "kind");
+    let outcome = queue
+        .deliver(&view(GROUP), &Json::Object(fields))
+        .outcome
+        .await;
+    assert_eq!(outcome, Outcome::Ack);
+    assert_eq!(
+        query(&node, "SELECT seq FROM adapter_events").len(),
+        0,
+        "nothing queued"
+    );
+}
+
+/// An empty lease token holds nothing: its ack takes nothing off the queue,
+/// and the lease that does hold the message still acks it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_empty_lease_acks_nothing() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    assert_eq!(queue.ack("", &ids).unwrap(), Vec::<i64>::new());
+    assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), ids);
+}
+
+/// A holder's ack between the commit of the step that withdrew its message
+/// and the withdrawal's forget finds the row gone: it acks nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ack_between_the_steps_commit_and_its_forget_finds_nothing() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    let acked = Arc::new(std::sync::Mutex::new(None));
+    crate::after_commit::transaction(|| {
+        in_store(&node, &mut |tx| {
+            let w = queue.withdraw_in(tx, GROUP, "ac:v0:peer", None).unwrap();
+            let (q, lease, ids, acked) = (
+                Arc::clone(&queue),
+                batch.lease.clone(),
+                ids.clone(),
+                Arc::clone(&acked),
+            );
+            crate::after_commit::after_commit(Box::new(move || {
+                *acked.lock().unwrap() = Some(q.ack(&lease, &ids).unwrap());
+            }));
+            if let Some(forget) = w.forget {
+                crate::after_commit::after_commit(forget);
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(acked.lock().unwrap().take(), Some(Vec::<i64>::new()));
+}
+
+/// A queue that can't read its rows in the step refuses to withdraw: the
+/// step that ends the connection rolls back rather than leave the sender's
+/// messages takeable.
+#[tokio::test(flavor = "current_thread")]
+async fn a_queue_that_cant_read_its_rows_refuses_to_withdraw() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    let refused = in_store(&node, &mut |tx| {
+        tx.execute("DROP TABLE adapter_events", &[])?;
+        assert!(queue.withdraw_in(tx, GROUP, "ac:v0:peer", None).is_err());
+        Err(StorageError::Backend("roll back".into()))
+    });
+    assert!(refused.is_err());
+}
+
+/// Once its node stops, the queue retries a delivery, having no store to
+/// keep it in, and a take answers at once, empty: the queue is closed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_nodes_queue_retries_and_answers_empty() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    node.stop().await;
+    let outcome = queue
+        .deliver(&view(GROUP), &message(1, GROUP, "ac:v0:peer", "p1"))
+        .outcome
+        .await;
+    assert_eq!(outcome, Outcome::Retry);
+    let ask = Ask {
+        wait_secs: MAX_WAIT_SECS,
+        ..Ask::default()
+    };
+    let batch = queue.take(&ask, std::future::pending()).await.unwrap();
+    assert!(batch.lease.is_empty() && batch.items.is_empty());
+}
+
+/// The queue's `Debug` shows no lease token it holds.
+#[tokio::test(flavor = "current_thread")]
+async fn the_queues_debug_shows_no_lease() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let shown = format!("{queue:?}");
+    assert!(!shown.contains(&batch.lease), "{shown}");
+}
