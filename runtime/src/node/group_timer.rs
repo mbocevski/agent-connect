@@ -1,7 +1,8 @@
 //! The node's group timer (`GroupService.run`): each pass first drops the
 //! secrets of the invites a commit closed and revokes them at the relay
 //! ([`crate::groups::revoke_closed_invites`]), then the per-group checks:
-//! the pending leaves' ([`crate::groups::check_leaves`]) and the
+//! the pending leaves' ([`crate::groups::check_leaves`]), this instance's
+//! own leave's timeout ([`crate::groups::leave_timeout`]) and the
 //! succession's ([`crate::succession::check`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
@@ -76,10 +77,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (unix seconds). The invites a commit closed are revoked first; then
     /// the succession's lapsed votes go and the next to lapse is a time to
     /// come back; then each active group whose view is in sync is checked
-    /// (its pending leaves, then its succession), each check in a
-    /// transaction of its own, so a failure keeps nothing of that check, is
-    /// logged and skips the rest of that group's pass, never another
-    /// group's. The leave timeout comes with its port.
+    /// (its pending leaves, this instance's own leave's timeout, then its
+    /// succession), each check in a transaction of its own, so a failure
+    /// keeps nothing of that check, is logged and skips the rest of that
+    /// group's pass, never another group's.
     ///
     /// # Errors
     ///
@@ -103,19 +104,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 continue; // an out-of-sync view decides nothing
             }
             let gid = group.group_id.as_str();
-            // `check_leaves`, then the succession's, each in a transaction
-            // of its own, as the Python's store keeps each write: a leaves'
-            // commit queued stays queued whatever the succession's check
-            // meets after it, and one that failed skips the rest of the
-            // group's pass.
+            // `check_leaves`, the leave's timeout, then the succession's,
+            // each in a transaction of its own, as the Python's store keeps
+            // each write: what one did stays whatever a later one meets, and
+            // one that failed skips the rest of the group's pass.
             let checked = self
                 .transact(None, |t| {
                     let groups = super::groups::GroupsHost::new(t);
                     crate::groups::check_leaves(&groups, gid).map_err(|e| groups.failure(gid, e))
                 })
                 .and_then(|leaves| {
+                    let timeout = self.transact(None, |t| {
+                        let groups = super::groups::GroupsHost::new(t);
+                        super::apply::run_to_end(crate::groups::leave_timeout(&groups, gid))
+                            .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
+                            .map_err(|e| groups.failure(gid, e))
+                    })?;
                     let succession = self.transact(None, |t| super::succession::check(t, gid))?;
-                    Ok([leaves, succession])
+                    Ok([leaves, timeout, succession])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
@@ -455,7 +461,10 @@ mod tests {
 
     /// A peer that joins the group's core through an invite of this
     /// instance's: its identity.
-    fn core_peer<M: Timer + 'static>(node: &Node<NativeTransport, M>, group: &str) -> String {
+    fn core_peer<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+    ) -> String {
         use agentconnect_core::group::Client;
         use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
 
@@ -567,6 +576,117 @@ mod tests {
         // Queued already: the next pass queues nothing more.
         node.group_timer_step(&mut revoke).await.unwrap();
         assert_eq!(proposals(&node).len(), 1);
+        node.stop().await;
+    }
+
+    /// This instance leaving, `overdue` seconds past its leave's timeout,
+    /// with `owner` the core's owner of the group (another member joined
+    /// first, if it isn't this instance).
+    fn leaving_overdue<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        owner_is_me: bool,
+    ) -> i64 {
+        if !owner_is_me {
+            let peer = core_peer(node, group);
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.owner = peer;
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        let since = node.now_secs() - node.leave_timeout_secs - 1;
+        node.stored(|tx| {
+            kv::set(tx, &format!("leaving/{group}"), "1")?;
+            kv::set(tx, &format!("leaving_since/{group}"), &since.to_string())
+        })
+        .unwrap();
+        since
+    }
+
+    fn group_status<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+    ) -> String {
+        node.stored(|tx| groups::get(tx, group))
+            .unwrap()
+            .map_or_else(String::new, |g| g.status)
+    }
+
+    fn told<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        kind: &str,
+    ) -> Vec<Vec<SqlValue>> {
+        sql(node, |tx| {
+            tx.query(
+                "SELECT data FROM events WHERE type = ?",
+                &[SqlValue::Text(kind.into())],
+            )
+        })
+    }
+
+    /// A leave no commit completed ends at its timeout on a pass
+    /// (`_leave_timeout`): once this instance's view is current (connected,
+    /// the drain handled, the journal replayed) and it isn't the owner, the
+    /// group is left, unconfirmed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        // The reconnect's drain handled, with nothing given up.
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+        assert!(node.link_drained());
+        leaving_overdue(&node, &group, false);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(group_status(&node, &group), "left");
+        assert_eq!(
+            told(&node, "left"),
+            [vec![SqlValue::Text(r#"{"confirmed": false}"#.into())]]
+        );
+        node.stop().await;
+    }
+
+    /// Not caught up (here, never connected), the overdue leave waits: the
+    /// group stays and nothing is told; catching up wakes the timer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_overdue_leave_waits_until_the_view_is_current() {
+        let (_dir, node, group) = node();
+        leaving_overdue(&node, &group, false);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(group_status(&node, &group), "active");
+        assert_eq!(told(&node, "left"), Vec::<Vec<SqlValue>>::new());
+        node.stop().await;
+    }
+
+    /// An instance of the owner never times out on its own, caught up or
+    /// not: the human is told once more that the leave waits (timed out,
+    /// `owner_must_transfer`, the owner's last instance here), and the
+    /// group stays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_owners_overdue_leave_is_told_once_and_never_ends_the_group() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        leaving_overdue(&node, &group, true);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(group_status(&node, &group), "active");
+        let blocked = told(&node, "leave_blocked");
+        assert_eq!(blocked.len(), 1, "told once: {blocked:?}");
+        let SqlValue::Text(data) = &blocked[0][0] else {
+            panic!("{blocked:?}")
+        };
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(
+            (&data["reason"], &data["timed_out"]),
+            (
+                &serde_json::json!("owner_must_transfer"),
+                &serde_json::json!(true)
+            )
+        );
         node.stop().await;
     }
 
