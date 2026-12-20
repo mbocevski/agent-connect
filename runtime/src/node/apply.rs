@@ -1334,34 +1334,38 @@ mod tests {
         })
     }
 
-    /// What the groups do with a commit, on the node's transaction: the
-    /// follow-up rolls back whole at the first service another port owns,
-    /// and the message waits for that port. A commit passes the rule
-    /// connections (`instances_gone`) and waits at the succession.
+    /// What the groups do with a commit, on the node's transaction: every
+    /// service that follows a commit runs in it (the rule connections'
+    /// `instances_gone`, freshness, the SAS runs, the floor, the
+    /// succession), so a peer's commit, received or relayed, is followed to
+    /// its end and recorded.
     #[tokio::test]
-    async fn a_commit_waits_for_the_first_port_it_reaches() {
+    async fn a_commit_is_followed_to_its_end() {
         let (_dir, node, group) = node();
         let inbox = |node: &Native| query(node, "SELECT COUNT(*) FROM inbox");
-        let before = inbox(&node);
         let commit = json!({
             "type": "commit", "epoch": 1, "committer": peer(), "added": [], "removed": [],
             "left": [], "routing": {"add": [], "remove": []}, "policy_changed": false,
         });
-        for (name, from_relay, port) in [
-            ("commit", false, "succession"),
-            ("relayed", true, "succession"),
-        ] {
-            let failed = node
+        for (name, from_relay) in [("commit", false), ("relayed", true)] {
+            let done = node
                 .apply("receive", &env(&group, name), from_relay, |a| {
                     a.record("done", None, None).unwrap();
                     let applied = run_to_end(a.after_commit(&commit, false));
                     Some(applied.unwrap().map(|()| "done".to_owned()))
                 })
-                .unwrap_err();
-            assert_eq!(failed.kind, Kind::NotServed, "{name}");
-            assert!(failed.reason.contains(port), "{name}: {}", failed.reason);
-            assert_eq!(inbox(&node), before, "{name}: nothing kept");
+                .unwrap();
+            assert_eq!(done, "done", "{name}");
+            assert_eq!(
+                query(
+                    &node,
+                    &format!("SELECT state FROM inbox WHERE msg_id = '{name}'")
+                ),
+                [vec![SqlValue::Text("done".into())]],
+                "{name}: recorded"
+            );
         }
+        let before = inbox(&node);
         // A summary whose epoch is negative or missing is corrupt: it fails
         // the message alone, before any port, never retried.
         let negative = {

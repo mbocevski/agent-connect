@@ -825,21 +825,16 @@ mod tests {
 
     /// An Update's row: built, stored with its envelope before it is sent,
     /// sent, and once the relay took it merged under its own confirmation
-    /// in the core's journal. What a merged commit sets off on the node
-    /// still waits for the ports that follow a commit (freshness, the SAS
-    /// runs, the floor), so the row waits, queued: run again, it isn't sent
-    /// twice, and the journal gives the same confirmation back.
+    /// in the core's journal, and followed to its end on the node: the
+    /// ports that follow a commit (freshness, the SAS runs, the floor, the
+    /// succession) run in its transaction, so the row is done.
     #[tokio::test]
-    async fn an_update_is_built_stored_sent_and_merged_and_waits_for_what_follows() {
+    async fn an_update_is_built_stored_sent_merged_and_followed() {
         let (_dir, node, group, mut peer) = connected().await;
         let before = epoch(&node, &group);
         let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
         let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
-        assert_eq!(
-            ran,
-            Err(Stop::Transient),
-            "the hooks after a commit are seams"
-        );
+        assert_eq!(ran, Ok(Ran::Done), "followed to its end");
         assert_eq!(sent.len(), 1, "{sent:?}");
         let frame = &sent[0];
         let env = &frame["env"];
@@ -870,7 +865,9 @@ mod tests {
         assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
         assert_eq!(epoch(&node, &group), before + 1, "merged in the core");
         let key = crate::envelope::journal_key(&node.mailbox(), env["msg_id"].as_str().unwrap());
-        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(true));
+        // Its confirmation was journalled, then consumed once its effects
+        // were recorded: nothing is left to replay.
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(false));
         // Merged: a refusal now would discard nothing.
         let ct =
             agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
@@ -878,10 +875,66 @@ mod tests {
             Committer::new(&node).discard_pending_unless_merged(&group, &ct),
             Discard::Merged
         );
+    }
+
+    /// An own commit the relay took whose follow-up then fails: the
+    /// transaction rolls back and the row waits, queued, with the core's
+    /// confirmation pending in its journal. Run again, it isn't sent twice:
+    /// the journal gives the confirmation back, and the follow-up finishes.
+    #[tokio::test]
+    async fn a_follow_up_that_fails_is_replayed_from_the_journal_not_resent() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        // The follow-up's events can't be recorded until the trigger goes.
+        super::super::outbox::tests::write(
+            &node,
+            "CREATE TRIGGER no_events BEFORE INSERT ON events \
+             BEGIN SELECT RAISE(ABORT, 'no events'); END",
+        );
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert!(ran.is_err(), "{ran:?}");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
+        assert_eq!(epoch(&node, &group), before + 1, "merged in the core");
+        let key = crate::envelope::journal_key(
+            &node.mailbox(),
+            sent[0]["env"]["msg_id"].as_str().unwrap(),
+        );
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(true));
+        super::super::outbox::tests::write(&node, "DROP TRIGGER no_events");
         let (again, resent) = run_once(&node, &mut peer, seq, &group, accepted).await;
-        assert_eq!(again, Err(Stop::Transient));
+        assert_eq!(again, Ok(Ran::Done), "replayed and followed");
         assert!(resent.is_empty(), "never sent twice: {resent:?}");
         assert_eq!(epoch(&node, &group), before + 1);
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(false));
+    }
+
+    /// An own commit confirmed in the core but not yet followed to its end
+    /// leaves its confirmation in the core's journal, under its key only:
+    /// the next run finds it there and replays it instead of sending again.
+    #[tokio::test]
+    async fn a_confirmation_not_yet_followed_is_found_in_the_journal() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let out = c
+            .core(&group, |c, g| g.update(c))
+            .map_err(Call::core_error)
+            .unwrap();
+        let key = crate::envelope::journal_key(&node.mailbox(), &out.msg_id);
+        let env = pyjson::loads(
+            json!({"sender": node.mailbox(), "msg_id": out.msg_id, "group_id": group})
+                .to_string()
+                .as_bytes(),
+            4,
+        )
+        .unwrap();
+        c.confirm_pending_commit(&group, &out.msg_id, &key, &env)
+            .unwrap();
+        assert_eq!(c.journal_confirms(&key), Ok(true));
+        let other = crate::envelope::journal_key(&node.mailbox(), "another");
+        assert_eq!(c.journal_confirms(&other), Ok(false));
+        node.stop().await;
     }
 
     /// A commit the relay refuses for good, end to end through the commit
@@ -1038,7 +1091,7 @@ mod tests {
             ),
             winner
         );
-        assert_eq!(ran, Err(Stop::Transient), "merged, then the hooks' seams");
+        assert_eq!(ran, Ok(Ran::Done), "merged and followed");
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_ne!(
             sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"],
@@ -1078,7 +1131,7 @@ mod tests {
             ),
             wait
         );
-        assert_eq!(ran, Err(Stop::Transient));
+        assert_eq!(ran, Ok(Ran::Done));
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_ne!(sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"]);
     }

@@ -333,6 +333,37 @@ async fn card_trouble_never_fails_the_commit() {
     }
 }
 
+/// A card the store can't queue fails the groups' after-commit, so the
+/// commit's transaction rolls back and the message waits: the card trouble
+/// that never fails a commit is the card's own, never the store's.
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_the_store_cant_queue_fails_the_commit() {
+    use crate::groups::{FollowupHost as _, GroupError};
+
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    let before = queued(&node).len();
+    let failed: Result<(), crate::inbound::Failure> = node.transact(None, |t| {
+        t.stored(|tx| tx.execute("DROP TABLE outbox", &[]).map(drop))?;
+        let host = crate::node::groups::GroupsHost::new(t);
+        let sent = crate::node::apply::run_to_end(
+            host.send_card(&group, vec!["ac:v0:newcomer".to_owned()]),
+        )
+        .unwrap();
+        assert!(matches!(sent, Err(GroupError::Failed(_))), "{sent:?}");
+        Err(crate::node::inbound::storage("rolled back"))
+    });
+    assert!(failed.is_err());
+    assert_eq!(
+        queued(&node).len(),
+        before,
+        "the table is back, with no card"
+    );
+}
+
 /// The card and its hold mark ride the commit's transaction: one that
 /// fails after them keeps neither.
 #[tokio::test(flavor = "current_thread")]

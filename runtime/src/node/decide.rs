@@ -1202,18 +1202,12 @@ mod tests {
     /// it took included) and it waits, unacked.
     #[tokio::test]
     async fn every_seam_rolls_the_message_back_and_leaves_it_unacked() {
+        // Every delivery decision waits at the tests' seam, a port no one
+        // closes: the paths that waited at a real port have all landed.
         type Setup = fn(&Native, &str);
-        let plain: Setup = |_, _| {};
-        let cases: Vec<(&str, Setup, Value, &str)> = vec![
-            // The groups' follow-up waits for the first service it reaches
-            // that the node doesn't hold yet.
-            (
-                "a commit",
-                plain,
-                json!({"type": "commit", "epoch": 1}),
-                "succession",
-            ),
-        ];
+        let waits: Setup = |node, _| node.decisions_wait_for_tests(true);
+        let cases: Vec<(&str, Setup, Value, &str)> =
+            vec![("a message", waits, event_of(&message(), false), "tests")];
         for (name, setup, event, port) in cases {
             let (_dir, node, group) = node();
             setup(&node, &group);
