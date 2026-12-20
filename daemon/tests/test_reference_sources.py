@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import re
+from pathlib import Path
 
 from agentconnect import cli_json, cli_support, config
 from agentconnect.runtime import api, errors
@@ -88,6 +89,103 @@ def test_error_table_lists_every_status_the_server_maps() -> None:
     for status, code, meaning in api.API_ERRORS:
         assert meaning
         assert status in api.STATUS_TEXT, code
+
+
+RUST_SOURCES = Path(__file__).resolve().parents[2] / "runtime" / "src"
+# The helpers of the Rust runtime that build an error answer from a code. A new helper
+# is added here on purpose, so that its codes are read too.
+CODE_FIRST_HELPERS = ("refuse", "refused", "conflict", "RelayError::refused")
+STATUS_FIRST_HELPERS = ("ApiError::new", "api")
+CODE_FIRST = re.compile(
+    r"(?<![\w:])(?:" + "|".join(map(re.escape, CODE_FIRST_HELPERS)) + r')\(\s*"([a-z_0-9]+)"'
+)
+STATUS_FIRST = re.compile(r"(?:ApiError::new|(?<![\w:.])api)\(\s*\d{3}\s*,\s*\"([a-z_0-9]+)\"")
+TEST_MODULE = re.compile(r"^#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", re.M)
+# Codes the Rust routes build that never reach a caller as an answer, each with why.
+NEVER_ANSWERED = {
+    "bad_intent": (
+        "a policy intent is made by the runtime itself (a policy change, an ownership or role "
+        "change), never read from a request; an unknown one is a bug that fails the outbox row"
+    ),
+    "bad_relay_url": (
+        "the relay URL is checked by the config loader when the daemon starts; the check in "
+        "the relay client is a second guard that a loaded configuration cannot fail"
+    ),
+    "lifetime": (
+        "an automatic approval's Add found its connection's lifetime over: the worker records "
+        "it as the request's failure reason; no request is answering"
+    ),
+    "rule_withdrawn": (
+        "an automatic approval's Add found its rule gone: the worker records it as the "
+        "request's failure reason; no request is answering"
+    ),
+    "not_ported": (
+        "answered only while the Rust node lacks a route (501), which the Python runtime "
+        "never does; it ends at the cut-over, when every route is served"
+    ),
+}
+
+
+def rust_error_codes(text: str) -> set[str]:
+    """The error codes the production code of one Rust source builds, through the helpers
+    above. Everything from a `#[cfg(test)] mod` to the end of the file is test code."""
+    test = TEST_MODULE.search(text)
+    text = text[: test.start()] if test else text
+    found = [str(code) for code in CODE_FIRST.findall(text) + STATUS_FIRST.findall(text)]
+    return set(found)
+
+
+def rust_route_codes() -> set[str]:
+    codes: set[str] = set()
+    for path in sorted(RUST_SOURCES.rglob("*.rs")):
+        if path.name == "tests.rs" or path.name.endswith("_tests.rs") or "tests" in path.parts:
+            continue
+        codes |= rust_error_codes(path.read_text(encoding="utf-8"))
+    return codes
+
+
+def test_every_error_code_the_rust_routes_answer_is_documented() -> None:
+    documented = {code for _, code, _ in api.API_ERRORS}
+    missing = rust_route_codes() - documented - set(NEVER_ANSWERED)
+    assert not missing, (
+        f"{sorted(missing)} are answered by the Rust routes and not in API_ERRORS: "
+        "document each (status and meaning), or list it in NEVER_ANSWERED with the reason"
+    )
+
+
+def test_the_never_answered_list_holds_only_codes_that_are_built_and_not_documented() -> None:
+    documented = {code for _, code, _ in api.API_ERRORS}
+    built = rust_route_codes()
+    assert set(NEVER_ANSWERED) <= built, "a code that no route builds any more: remove it"
+    assert not set(NEVER_ANSWERED) & documented, "a documented code needs no reason here"
+    assert all(NEVER_ANSWERED.values())
+
+
+def test_the_scan_reads_each_helper_and_skips_test_code() -> None:
+    source = """
+fn f() -> Result<(), Error> {
+    Err(refuse("a_code", "m"))?;
+    Err(conflict(
+        "b_code",
+        "m",
+    ))?;
+    Err(ApiError::new(409, "c_code", "m"))?;
+    Err(api(
+        422,
+        "d_code",
+        "m",
+    ))?;
+    Err(RelayError::refused("e_code", "m"))
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        refuse("only_in_tests", "m");
+    }
+}
+"""
+    assert rust_error_codes(source) == {"a_code", "b_code", "c_code", "d_code", "e_code"}
+    assert rust_error_codes('fn f() { other("not_a_code", "m"); status_for("x"); }') == set()
 
 
 def test_json_notes_belong_to_a_schema() -> None:
