@@ -448,6 +448,14 @@ updated `coverage-baseline.json` with the change. (`main` only changes through
 PRs, so there is no separate baseline step after merging.) Never lower the
 baseline to make a failure pass; add tests instead.
 
+The one reset so far: the `runtime` baseline went from 99.55% to the measured 99.33% on
+2026-12-20, by the owner's decision. The runtime had been ported in many pull requests
+that each added untested lines (defensive arms their callers rule out, arguments of
+tracing macros that llvm-cov cannot attribute to a test), so it had settled at 99.32%
+with a gate of 99.30%, and most pull requests failed it without anything being wrong
+with them. The measure did not change: every line the test build compiles still counts,
+test code included (leaving it out would have lowered the figure by about 0.06 pp).
+
 ## Flaky tests
 
 - `core` and `relay`: **no retries**. nextest runs with `retries = 0`. A flaky
