@@ -201,7 +201,7 @@ fn keychain_status(e: &keyring::Error) -> Option<i32> {
     match e {
         keyring::Error::PlatformFailure(source) | keyring::Error::NoStorageAccess(source) => source
             .downcast_ref::<security_framework::base::Error>()
-            .map(security_framework::base::Error::code),
+            .map(|e| e.code()),
         _ => None,
     }
 }
