@@ -1465,6 +1465,18 @@ mod tests {
         ));
     }
 
+    /// An approved knock's Add is built by the knock service's builder: one
+    /// for a group id that isn't one, or for a knock that is no longer
+    /// waiting (`gone`), isn't built.
+    #[test]
+    fn a_knocks_add_is_the_knock_services() {
+        let (_dir, node, group) = crate::node::test_support::node();
+        let c = Committer::new(&node);
+        let add = pyjson::loads(br#"{"type": "knock_add", "request_id": "gone"}"#, 4).unwrap();
+        assert!(matches!(c.build("not base64!", &add), Err(NotBuilt::Other)));
+        assert!(matches!(c.build(&group, &add), Err(NotBuilt::Other)));
+    }
+
     /// The relay delivers a frame the inbound worker hasn't handled.
     async fn delivered(node: &Memory, peer: &Peer) {
         let (before, _) = node.frames_counted();

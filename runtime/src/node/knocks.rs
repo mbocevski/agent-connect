@@ -3190,6 +3190,24 @@ mod tests {
             .collect()
     }
 
+    /// Lapsed rule connections that can't be ended at start (the store
+    /// fails) are logged by kind and the node goes on: nothing is ended,
+    /// and the knock timer's passes try again.
+    #[tokio::test]
+    async fn lapsed_connections_that_cant_be_ended_are_logged() {
+        let (_dir, node, _group) = node();
+        let node = Arc::new(node);
+        let _ = logged("");
+        execute(
+            &node,
+            "ALTER TABLE auto_connections RENAME TO autos_away",
+            &[],
+        );
+        node.end_lapsed_connections();
+        assert!(logged("rule_connections_not_ended"));
+        node.stop().await;
+    }
+
     /// What the process logged at INFO and above, from the first call on:
     /// one collector for the process, as each test runs in its own.
     fn logged(event: &str) -> bool {

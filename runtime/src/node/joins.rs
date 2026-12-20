@@ -277,13 +277,10 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_,
         identity: &str,
         request_id: &str,
     ) -> Result<(), StorageError> {
+        // The routes' host hits no seam here: withdrawing a join reads and
+        // writes the approval, the connection and the queued Add alone.
         let host = super::api::hosts::ApiHost::new(self.t);
-        let done =
-            crate::rules::connections::withdraw_join(&host, tx, group_id, identity, request_id);
-        if let Some(port) = host.seam() {
-            return Err(StorageError::Backend(self.hit(port)));
-        }
-        done
+        crate::rules::connections::withdraw_join(&host, tx, group_id, identity, request_id)
     }
 
     /// An approval queued its Add as a commit row: the outbox builds it
