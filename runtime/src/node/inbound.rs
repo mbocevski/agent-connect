@@ -292,6 +292,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Whether any frame is parked.
+    pub(super) fn any_parked(&self) -> bool {
+        !lock(&self.inbound.parked).is_empty()
+    }
+
+    /// Drop every parked frame (`_parked.clear()`): no join can come.
+    pub(super) fn clear_parked(&self) {
+        lock(&self.inbound.parked).clear();
+    }
+
     /// The frames parked for `group_id`, joined now, queued to follow the
     /// frame being handled.
     pub(super) fn release_parked(&self, group_id: &str) {

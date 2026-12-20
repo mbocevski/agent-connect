@@ -498,3 +498,51 @@ async fn parked_frames_follow_the_welcome_that_joins_their_group() {
     }
     assert_eq!(rest, [json!("m-2")], "the other group's stayed parked");
 }
+
+/// Frames parked while a join was pending are dropped by housekeeping once
+/// no join can come any more (`expire`'s parked step), so they don't hold
+/// the parking's places: a later join's own early frames are kept and
+/// follow its Welcome.
+#[tokio::test]
+async fn parked_frames_go_once_no_join_can_come() {
+    let w = world();
+    let ann = inviter(&w, "ann");
+    let first = ann.invite();
+    pending(&w, &first, "Trip");
+    let sender = ann.client.instance().mailbox_id();
+    let message = |msg_id: &str, group: &str| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+            "group_id": group, "epoch": 1, "ct": "Y3Q"})
+    };
+    for n in 0..crate::welcome::MAX_PARKED_GROUPS {
+        let group = b64(&[u8::try_from(n).unwrap() + 1; 16]);
+        w.node
+            .route_env(&message(&format!("m-{n}"), &group))
+            .await
+            .unwrap();
+    }
+    assert!(w.node.any_parked());
+    // Housekeeping keeps them while a join may come.
+    w.node.housekeep().await;
+    assert!(w.node.any_parked(), "a join may still come");
+    w.node
+        .tx(|tx| invites::finish_join(tx, &first.secret().id_b64(), "failed", None))
+        .unwrap();
+    w.node.housekeep().await;
+    assert!(!w.node.any_parked(), "no join can come: dropped");
+
+    let mut bea = inviter(&w, "bea");
+    let second = bea.invite();
+    pending(&w, &second, "Trip");
+    let wrapped = bea.welcome(&w, &second);
+    w.node
+        .route_env(&message("early", &bea.group_id()))
+        .await
+        .unwrap();
+    w.node.route_env(&bea.env("w-2", &wrapped)).await.unwrap();
+    let mut followed = Vec::new();
+    while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
+        followed.push(frame["env"]["msg_id"].clone());
+    }
+    assert_eq!(followed, [json!("early")]);
+}
