@@ -2195,6 +2195,15 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../testdata/runtime-rule-connections-end.json");
         let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let json_of = |v: &SqlValue| match v {
+            SqlValue::Integer(n) => Value::from(*n),
+            SqlValue::Text(t) => Value::from(t.as_str()),
+            // The vectors' columns are integers, text or NULL alone.
+            other => {
+                assert_eq!(other, &SqlValue::Null);
+                Value::Null
+            }
+        };
         let everything = |node: &Native| {
             let tables = query(
                 node,
@@ -2203,17 +2212,12 @@ mod tests {
             );
             tables
                 .iter()
-                .map(|t| match &t[0] {
-                    SqlValue::Text(t) => query(node, &format!("SELECT * FROM \"{t}\""), &[]),
-                    other => panic!("{other:?}"),
+                .map(|t| {
+                    let name = json_of(&t[0]);
+                    let sql = format!("SELECT * FROM \"{}\"", name.as_str().unwrap());
+                    query(node, &sql, &[])
                 })
                 .collect::<Vec<_>>()
-        };
-        let json_of = |v: &SqlValue| match v {
-            SqlValue::Null => Value::Null,
-            SqlValue::Integer(n) => Value::from(*n),
-            SqlValue::Text(t) => Value::from(t.as_str()),
-            other => panic!("{other:?}"),
         };
         for case in vectors["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
@@ -3188,6 +3192,24 @@ mod tests {
             .into_iter()
             .filter(|r| r.event == event && r.level == tracing::Level::WARN)
             .collect()
+    }
+
+    /// Lapsed rule connections that can't be ended at start (the store
+    /// fails) are logged by kind and the node goes on: nothing is ended,
+    /// and the knock timer's passes try again.
+    #[tokio::test]
+    async fn lapsed_connections_that_cant_be_ended_are_logged() {
+        let (_dir, node, _group) = node();
+        let node = Arc::new(node);
+        let _ = logged("");
+        execute(
+            &node,
+            "ALTER TABLE auto_connections RENAME TO autos_away",
+            &[],
+        );
+        node.end_lapsed_connections();
+        assert!(logged("rule_connections_not_ended"));
+        node.stop().await;
     }
 
     /// What the process logged at INFO and above, from the first call on:
