@@ -936,18 +936,20 @@ mod tests {
             node.queue_message(&agents(&group, "a2a.message", &text()))
                 .unwrap(),
         );
-        let payload = query(
+        let inner = query(
             &node,
             &format!(
-                "SELECT payload FROM outbox WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                "SELECT json_extract(payload, '$.inner.hop'), json(json_extract(payload, '$.inner.reply_to')) \
+                 FROM outbox WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
             ),
         );
-        let SqlValue::Text(payload) = &payload[0][0] else {
-            panic!("no payload")
-        };
-        let payload: Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(payload["inner"]["hop"], 5);
-        assert_eq!(payload["inner"]["reply_to"], json!(["m-in"]));
+        assert_eq!(
+            inner,
+            [vec![
+                SqlValue::Integer(5),
+                SqlValue::Text(r#"["m-in"]"#.into())
+            ]]
+        );
         assert_eq!(
             query(
                 &node,
@@ -1216,7 +1218,11 @@ mod tests {
             "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",
         );
         let m = queued(&node, &message);
-        assert_eq!(asked(&node, &m), [vec![text("[]"), SqlValue::Null]]);
+        assert_eq!(asked(&node, &m), [vec![text("[]"), SqlValue::Null]]); // A register the store can't read fails the message, never asks
+        // everyone.
+        write(&node, "ALTER TABLE floor_state RENAME TO floor_state_off");
+        let failed = node.queue_message(&message).unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient);
     }
 
     /// Whom a request asks (`_request_asks`): the other members it
@@ -1577,12 +1583,15 @@ mod tests {
         assert_eq!(named(&map(json!({"to": ["*"]}))), Vec::<String>::new());
         assert_eq!(named(&map(json!({"to": ["ac:v0:a", 7]}))), ["ac:v0:a", "7"]);
         let (_dir, node, group) = node();
-        // A second seam keeps the first's port.
+        // A second seam keeps the first's port, and is the answer whatever
+        // queueing answered: the message waits for that port.
         node.transact(None, |t| {
             let sender = sender(t);
             sender.hit("first");
             sender.hit("second");
             assert_eq!(sender.seam.get(), Some("first"));
+            let waits = Failure::from(sender.answer(Ok((String::new(), "queued"))).unwrap_err());
+            assert_eq!(waits.reason, "not_ported:first");
             Ok::<(), Failure>(())
         })
         .unwrap();

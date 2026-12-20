@@ -214,6 +214,33 @@ async fn a_moderated_groups_message_is_queued_and_a_bad_body_refused() {
     assert_eq!(queued(&node), before + 1, "refused before anything");
 }
 
+/// A send whose queueing the store fails answers `500 internal`, and
+/// nothing of it is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn a_send_the_store_fails_answers_internal() {
+    let (_dir, node, group) = node();
+    let before = queued(&node);
+    node.tx(|tx| {
+        tx.execute("ALTER TABLE hops RENAME TO hops_off", &[])
+            .map(drop)
+    })
+    .unwrap();
+    let e = node
+        .send_message(
+            &Caller::Agent,
+            &group,
+            &Json::from(&json!({"text": "hello"})),
+        )
+        .unwrap_err();
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"));
+    node.tx(|tx| {
+        tx.execute("ALTER TABLE hops_off RENAME TO hops", &[])
+            .map(drop)
+    })
+    .unwrap();
+    assert_eq!(queued(&node), before);
+}
+
 /// A stale group (SPEC 9.5: its freshness set, no peer heard): the agent's
 /// message waits and the answer says `stale`; a control from the human
 /// goes at once, so its answer doesn't.

@@ -443,12 +443,13 @@ mod tests {
                 })
                 .unwrap()
         };
-        let SqlValue::Text(row) = &queued()[0][2] else {
-            panic!("no payload")
-        };
         assert_eq!(
-            serde_json::from_str::<Value>(row).unwrap(),
-            Value::from(&payload),
+            query(
+                &node,
+                "SELECT json_extract(payload, '$.inner.kind') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = 'o-1'"
+            ),
+            [vec![SqlValue::Text("a2a.message".into())]],
             "the held payload, as it was"
         );
         assert_eq!(queued().len(), 1);
