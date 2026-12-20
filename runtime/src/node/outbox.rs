@@ -1058,9 +1058,9 @@ pub(super) mod tests {
         );
     }
 
-    /// A commit's row goes to the node's commit host: a policy change,
-    /// whose builder isn't on the node yet, waits, queued (a transient
-    /// stop, so the worker tries it again).
+    /// A commit's row goes to the node's commit host: a policy change the
+    /// policy already has is built by the groups' builder as nothing to
+    /// tell, and ends benign, nothing sent.
     #[tokio::test]
     async fn a_commit_row_goes_to_the_nodes_commit_host() {
         let (_dir, node, group, _peer) = connected().await;
@@ -1080,13 +1080,8 @@ pub(super) mod tests {
         let group_row = worker.group(&group).unwrap().unwrap();
         assert_eq!(
             worker.run_commit(&row, &group_row).await,
-            Err(Stop::Transient)
+            Ok(Ran::Failed(crate::commit::BENIGN.into()))
         );
-        let kept = node
-            .outbox_stored(|tx| store::outbox::get(tx, seq))
-            .unwrap()
-            .unwrap();
-        assert_eq!(kept.state, "queued", "it waits, queued");
         node.stop().await;
     }
 

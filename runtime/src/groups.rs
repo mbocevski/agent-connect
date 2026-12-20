@@ -628,8 +628,10 @@ fn departed_from(raw: Option<String>) -> Result<Vec<(String, i64)>, GroupError> 
     let raw = raw
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "{}".to_owned());
+    // A record that can't be read is corrupt: whatever reads it fails, never
+    // waits for a store that will answer the same.
     let parsed = crate::pyjson::loads(raw.as_bytes(), 64)
-        .map_err(|e| GroupError::Failed(format!("{e:?}")))?;
+        .map_err(|_| GroupError::Corrupt("kv.departed_roles".into()))?;
     let Json::Object(m) = parsed else {
         return Ok(Vec::new());
     };
@@ -637,7 +639,7 @@ fn departed_from(raw: Option<String>) -> Result<Vec<(String, i64)>, GroupError> 
         .map(|(k, v)| {
             py_int(&v)
                 .map(|n| (k, n))
-                .ok_or_else(|| GroupError::Failed("a departed role's epoch isn't a number".into()))
+                .ok_or_else(|| GroupError::Corrupt("kv.departed_roles".into()))
         })
         .collect()
 }
@@ -3145,13 +3147,15 @@ mod tests {
             departed_from(Some(r#"{"a": "3", "b": 2.0}"#.into())).unwrap(),
             [("a".to_owned(), 3), ("b".to_owned(), 2)]
         );
+        // A record that can't be read is corrupt, never a failure that
+        // may pass: whatever reads it fails rather than waits for ever.
         assert!(matches!(
             departed_from(Some(r#"{"a": "x"}"#.into())),
-            Err(GroupError::Failed(_))
+            Err(GroupError::Corrupt(_))
         ));
         assert!(matches!(
             departed_from(Some("{".into())),
-            Err(GroupError::Failed(_))
+            Err(GroupError::Corrupt(_))
         ));
     }
 
