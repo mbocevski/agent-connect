@@ -349,6 +349,27 @@ async fn a_rolled_back_withdrawal_leaves_the_lease_acking() {
     assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), ids);
 }
 
+/// A batch's `Debug` shows neither its lease, which acknowledges what it
+/// holds, nor a message's payload.
+#[tokio::test(flavor = "current_thread")]
+async fn a_batchs_debug_shows_no_lease_or_payload() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 7, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let shown = format!("{batch:?}");
+    assert!(
+        !batch.lease.is_empty() && !shown.contains(&batch.lease),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("t7") && shown.contains("[redacted]"),
+        "{shown}"
+    );
+}
+
 /// A committed withdrawal leaves its holder nothing to ack.
 #[tokio::test(flavor = "current_thread")]
 async fn a_committed_withdrawal_leaves_its_holder_nothing() {

@@ -101,7 +101,9 @@ struct Holder {
 }
 
 /// What one take leased: `lease` acknowledges or releases it (`Batch`).
-#[derive(Clone, Debug, PartialEq)]
+/// Its `Debug` hides the lease, which acknowledges what it holds, and
+/// each message's payload.
+#[derive(Clone, PartialEq)]
 pub struct Batch {
     /// The lease token; empty when nothing was leased.
     pub lease: String,
@@ -121,14 +123,25 @@ impl Batch {
     }
 }
 
-/// One leased message: `delivery_id` acknowledges it (`Taken`).
-#[derive(Clone, Debug, PartialEq)]
+/// One leased message: `delivery_id` acknowledges it (`Taken`). Its
+/// `Debug` hides the payload: a peer's message.
+#[derive(Clone, PartialEq)]
 pub struct Taken {
     /// Its row in the queue.
     pub delivery_id: i64,
     /// Its payload, as the webhook adapter's ([`payloads::message_payload`]).
     pub payload: Json,
 }
+
+crate::redact::redacting_debug!(Batch {
+    shown: [items, more],
+    hidden: [lease],
+});
+
+crate::redact::redacting_debug!(Taken {
+    shown: [delivery_id],
+    hidden: [payload],
+});
 
 /// What a take asks for (`take`'s parameters).
 #[derive(Clone, Debug, Default)]
