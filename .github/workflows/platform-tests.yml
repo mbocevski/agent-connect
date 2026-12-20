@@ -98,3 +98,60 @@ jobs:
         if: runner.os == 'macOS'
         continue-on-error: true
         run: uv run --all-packages python scripts/keychain_probe.py
+      # The Rust runtime's keyring keystore and the Python runtime's share the
+      # login Keychain's entries: each reads what the other wrote (the probe
+      # above showed the Keychain usable on a hosted runner, no unlock needed).
+      # Informational until it passes: on a hosted runner the Rust keystore's
+      # test hangs until the test runner ends it at 30 s, where the Python probe
+      # above round-trips fine. Whether the Keychain call waits for an access
+      # prompt (an item made by one binary asked for by another) or the test's
+      # Python child is what hangs isn't known yet. Remove `continue-on-error`
+      # when it is found.
+      - name: Keyring shared with the Python runtime (macOS)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        env:
+          AC_KEYRING_TEST: "1"
+        run: cargo nextest run -p agentconnect-runtime --locked -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)'
+
+  # The same round trip through a Secret Service on Linux: gnome-keyring,
+  # unlocked with a password made for the run, on a session bus both runtimes
+  # share. Its own job: it installs packages, and a failure here must not hold
+  # up the required jobs (this workflow is not required).
+  keyring:
+    name: keyring (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-build-profile
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          save-cache: ${{ !startsWith(github.ref, 'refs/heads/train/') }}
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: just,cargo-nextest
+      - run: uv sync --all-packages
+      # apt gets timeouts and retries, and the install a limit of its own: a
+      # mirror download that hangs would otherwise hold the step for the job's
+      # whole 30 minutes (as it did once in the browser job).
+      - name: apt timeouts and retries
+        run: |
+          printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' \
+            'Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-ci-timeouts >/dev/null
+      - name: Install a Secret Service
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnome-keyring dbus-user-session
+        timeout-minutes: 10
+      - name: Keyring shared with the Python runtime
+        run: |
+          # The keyring's password is made here and lives in this step only.
+          KEYRING_PW="$(openssl rand -hex 16)"
+          export KEYRING_PW
+          dbus-run-session -- scripts/keyring-roundtrip.sh
