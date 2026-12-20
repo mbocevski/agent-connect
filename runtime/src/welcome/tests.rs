@@ -7,6 +7,7 @@ use agentconnect_core::{Invite, InviteSecret};
 use serde_json::json;
 
 use super::*;
+use agentconnect_core::rng::Rng;
 
 /// Pending joins, each its invite's URL in the keystore (or not, or not a
 /// URL), recording what is read.

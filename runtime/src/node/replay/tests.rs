@@ -57,12 +57,12 @@ fn a_journalled_event_reads_as_core_py_gives_it() {
     assert_eq!(entry_event(&welcome), None);
 }
 
-/// A Welcome's entry that the node can't finish yet waits for its port:
-/// an invite's for a group the store still holds (the groups' rejoin), a
-/// knock's (the knocks'). It answers `not_ported`, is never failed, and
-/// stays in the journal, the core having joined the group.
+/// A knock's Welcome entry waits for the knocks' port: it answers
+/// `not_ported`, is never failed, and stays in the journal, the core having
+/// joined the group. An invite's is finished, whether or not the store
+/// holds its group (a rejoin forgets the old membership).
 #[tokio::test]
-async fn a_welcomes_entry_waits_for_its_port() {
+async fn a_knocks_welcome_entry_waits_for_its_port() {
     let (_dir, node, group) = node();
     let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
     let entry = JournalEntry {
@@ -71,28 +71,20 @@ async fn a_welcomes_entry_waits_for_its_port() {
         ..application(&gid)
     };
     let env = serde_json::Map::new();
-    for (step, port) in [
-        (
-            Step::Welcome {
-                env: env.clone(),
-                invite_id: "inv".into(),
-                sender: "s".into(),
-            },
-            "2c groups",
-        ),
-        (
-            Step::KnockWelcome {
-                env: env.clone(),
-                knock_id: "k".into(),
-                sender: "s".into(),
-            },
-            "knock welcomes",
-        ),
-    ] {
-        let waits = Journal::finish(&node, &entry, step).await.unwrap_err();
-        assert_eq!(waits.kind, Kind::NotServed, "{port}");
-        assert_eq!(waits.reason, format!("not_ported:{port}"));
-    }
+    let step = Step::KnockWelcome {
+        env: env.clone(),
+        knock_id: "k".into(),
+        sender: "s".into(),
+    };
+    let waits = Journal::finish(&node, &entry, step).await.unwrap_err();
+    assert_eq!(waits.kind, Kind::NotServed);
+    assert_eq!(waits.reason, "not_ported:knock welcomes");
+    let step = Step::Welcome {
+        env,
+        invite_id: "inv".into(),
+        sender: "s".into(),
+    };
+    Journal::finish(&node, &entry, step).await.unwrap();
 }
 
 /// A Welcome's entry fails alone without its message's event, and its join

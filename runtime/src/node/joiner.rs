@@ -3,31 +3,35 @@
 //! recorded in the daemon database, and the frames parked for it released
 //! to follow it.
 //!
-//! What the node doesn't run yet: a Welcome that rejoins a group the store
-//! still holds (the groups' rejoin) waits for the groups' port, its journal
-//! entry kept, as the joins' failure after the core joined always is; the
-//! capabilities and the Agent Card after a join are logged and skipped, and
-//! the join holds, as a knock's join does.
+//! A join's bookkeeping runs in one node transaction, as `_apply` runs
+//! it: a Welcome that rejoins a group the store still holds forgets the
+//! old membership and tells the human what changed (the groups' rejoin),
+//! and the SAS runs it ended are put back if the transaction rolls back.
+//! What the node doesn't run yet: the capabilities and the Agent Card after
+//! a join are logged and skipped, and the join holds, as a knock's join
+//! does.
 
 use std::sync::{Arc, PoisonError};
 
 use agentconnect_core::Error as CoreError;
-use agentconnect_core::rng::Rng;
 use agentconnect_core::{InviteLink, InviteMeta, Rejoin};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::inbound::not_ported;
+use super::apply::run_to_end;
+use super::groups::GroupsHost;
 use super::storage::NodeStorage;
 use super::tx::InTx;
 use super::{Databases, Node};
-use crate::emit::{self, Event, Recording};
-use crate::inbound::{Failure, Kind};
+use crate::emit::Recording;
+use crate::groups::GroupError;
+use crate::groups::rejoin::{self, Before};
+use crate::inbound::Failure;
 use crate::joins::malformed::Unread;
-use crate::platform::{FailpointError, Timer, Transport, Tx};
+use crate::platform::{FailpointError, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::Store;
-use crate::welcome::{self, GroupMeta, JoinerHost};
+use crate::welcome::{self, GroupMeta, JoinTx, JoinerHost};
 
 /// The joiner's host over the node, for one Welcome.
 pub(super) struct NodeJoiner<'n, T: Transport + 'static, M: Timer + 'static> {
@@ -130,30 +134,15 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     fn knock_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure> {
         self.node.knock_welcome(env, wrapped)
     }
-    /// The groups' rejoin: its port. The core has joined, so the Welcome's
-    /// journal entry stays, to be finished once it is on the node.
-    fn rejoined(&self, _: &mut dyn Tx, _: &str, _: &GroupMeta) -> Result<Json, Failure> {
-        Err(not_ported("2c groups"))
-    }
-    fn tell_rejoined(&self, _: &mut dyn Tx, _: &str, _: &Json, _: &str) -> Result<(), Failure> {
-        Err(not_ported("2c groups"))
-    }
-    /// The joined group's view, read from the core into the join's
-    /// transaction (the node's view refresh): a refresh that would raise
-    /// what only a node transaction tells fails alone, as nobody carries
-    /// it over.
-    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), Failure> {
-        let t = InTx::lent_to(self.node, &self.databases, self.node.now_secs(), tx);
-        super::groups::refresh_view_in(&t, group_id)?;
-        if t.raised_nothing() && !t.outbox_woken() {
-            Ok(())
-        } else {
-            Err(Failure {
-                kind: Kind::Fails,
-                group_id: Some(group_id.to_owned()),
-                reason: "a join's refresh raised what only a node transaction tells".into(),
-            })
-        }
+    /// The body in a node transaction under `scope`: its events are told,
+    /// its secrets deleted and its wakes run once it commits, and the SAS
+    /// runs a rejoin ended are put back if it rolls back.
+    fn apply(
+        &self,
+        scope: Option<&str>,
+        body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.node.transact(scope, |t| body(&NodeJoinTx { t }))
     }
     /// The groups port: the join holds, and the capabilities go once it is
     /// on the node.
@@ -165,34 +154,63 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     fn send_card(&self, _: &str, _: &[&str]) {
         tracing::info!(port = "agent card", "card_not_sent");
     }
-    fn forget_secret(&self, name: &str) {
-        if self.node.forget_secret(name).is_err() {
-            // The kind only: the name says whose join it was.
-            tracing::warn!(error = "StorageError", "secret_not_forgotten");
-        }
-    }
-    fn wake_freshness(&self) {
-        self.node.fresh.wake.notify_one();
-    }
-    fn events(&self) -> &dyn Recording {
-        self.node
-    }
-    fn rng(&self) -> &Rng {
-        self.node.event_rng()
-    }
-    /// Told at once: the joiner calls it once its transaction committed.
-    fn notify_soon(&self, events: Vec<Event>) {
-        for event in &events {
-            if emit::queue(self.node, event).is_err() {
-                tracing::warn!(r#type = %event.kind, "event_not_handed_on");
-            }
-        }
-    }
     fn ack(&self, msg_id: &str) {
         self.node.send_ack(msg_id);
     }
     fn pulse(&self) {
         Recording::pulse(self.node);
+    }
+}
+
+/// A join's transaction on the node: a node transaction, the groups'
+/// rejoin and refresh over it.
+struct NodeJoinTx<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> NodeJoinTx<'_, '_, T, M> {
+    /// A groups' step, each ready at once, run to its end.
+    fn groups<R>(
+        &self,
+        group_id: &str,
+        step: impl FnOnce(&GroupsHost<'_, '_, T, M>) -> Option<Result<R, GroupError>>,
+    ) -> Result<R, Failure> {
+        let host = GroupsHost::new(self.t);
+        let done =
+            step(&host).unwrap_or_else(|| Err(GroupError::Failed("a rejoin step waited".into())));
+        done.map_err(|e| host.failure(group_id, e))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T, M> {
+    fn stored(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), Failure> {
+        self.t.stored(|tx| f(tx))
+    }
+    fn emit(&self, group_id: Option<&str>, kind: &str, data: &Json) -> Result<(), Failure> {
+        self.t.emit(group_id, kind, None, data)
+    }
+    fn rejoined(&self, group_id: &str, meta: &GroupMeta) -> Result<Before, Failure> {
+        self.groups(group_id, |host| {
+            run_to_end(rejoin::rejoined(host, group_id, &meta.name, &meta.purpose))
+        })
+    }
+    fn tell_rejoined(&self, group_id: &str, before: &Before, inviter: &str) -> Result<(), Failure> {
+        self.groups(group_id, |host| {
+            run_to_end(rejoin::tell_rejoined(host, group_id, before, inviter))
+        })
+    }
+    fn refresh(&self, group_id: &str) -> Result<(), Failure> {
+        super::groups::refresh_view_in(self.t, group_id)
+    }
+    fn forget_secret_later(&self, name: &str) {
+        self.t.forget_secret_later(name);
+    }
+    fn wake_freshness_later(&self) {
+        let wake = Arc::clone(&self.t.node.fresh.wake);
+        crate::after_commit::after_commit(Box::new(move || wake.notify_one()));
     }
 }
 

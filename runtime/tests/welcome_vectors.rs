@@ -17,10 +17,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use agentconnect_core::encoding::{b64, b64_decode};
-use agentconnect_core::rng::Rng;
 use agentconnect_core::{Error as CoreError, InviteLink, Rejoin};
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
-use agentconnect_runtime::emit::{Event, Recording};
+use agentconnect_runtime::groups::rejoin::Before;
 use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::joins::malformed::Unread;
 use agentconnect_runtime::platform::{
@@ -28,7 +27,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::store::{Store, events};
-use agentconnect_runtime::welcome::{self, GroupMeta, JoinerHost, Parked};
+use agentconnect_runtime::welcome::{self, GroupMeta, JoinTx, JoinerHost, Parked};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -93,7 +92,6 @@ struct Host<'c> {
     case: &'c Value,
     kdf: &'c Value,
     calls: RefCell<Vec<Value>>,
-    rng: Rng,
 }
 
 impl Host<'_> {
@@ -108,51 +106,6 @@ fn stored(e: StorageError) -> Failure {
         group_id: None,
         reason: e.to_string(),
     }
-}
-
-impl Recording for Host<'_> {
-    fn now(&self) -> i64 {
-        NOW
-    }
-    fn hidden_from_agent(&self, _: Option<&str>) -> Result<bool, Failure> {
-        Ok(false)
-    }
-    fn visible_to_restricted(&self, _: &str) -> Result<bool, Failure> {
-        Ok(false)
-    }
-    fn add_event(
-        &self,
-        group_id: Option<&str>,
-        kind: &str,
-        data: &Json,
-        now: i64,
-        event_id: &str,
-        agent: bool,
-        restricted: bool,
-    ) -> Result<bool, Failure> {
-        self.store
-            .transaction(|tx| {
-                events::add(tx, group_id, kind, data, now, event_id, agent, restricted)
-            })
-            .map_err(stored)
-    }
-    fn event_notified(&self, event_id: &str) -> Result<bool, Failure> {
-        self.store
-            .transaction(|tx| events::notified(tx, event_id))
-            .map_err(stored)
-    }
-    fn agent_visible(&self, event_id: &str) -> Result<bool, Failure> {
-        self.store
-            .transaction(|tx| events::agent_visible(tx, event_id))
-            .map_err(stored)
-    }
-    fn mark_notified(&self, event_id: &str) -> Result<(), Failure> {
-        self.store
-            .transaction(|tx| events::mark_notified(tx, event_id))
-            .map_err(stored)
-    }
-    fn wake_events(&self) {}
-    fn pulse(&self) {}
 }
 
 impl JoinerHost for Host<'_> {
@@ -233,25 +186,32 @@ impl JoinerHost for Host<'_> {
         self.call(json!(["knocks_on_welcome", b64(wrapped)]));
         Ok(self.case["knock"].as_str().map(str::to_owned))
     }
-    fn rejoined(&self, _: &mut dyn Tx, group_id: &str, meta: &GroupMeta) -> Result<Json, Failure> {
-        self.call(json!(["groups_rejoined", group_id, meta.name]));
-        Ok(Json::Object(vec![(
-            "members".into(),
-            Json::Array(Vec::new()),
-        )]))
-    }
-    fn tell_rejoined(
+    fn apply(
         &self,
-        _: &mut dyn Tx,
-        group_id: &str,
-        _: &Json,
-        inviter: &str,
+        _: Option<&str>,
+        body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        self.call(json!(["groups_tell_rejoined", group_id, inviter]));
-        Ok(())
-    }
-    fn refresh(&self, _: &mut dyn Tx, group_id: &str) -> Result<(), Failure> {
-        self.call(json!(["refresh", group_id]));
+        let later = RefCell::new(Vec::new());
+        let mut failure = None;
+        let done = self.store.transaction(|tx| {
+            let t = Fake {
+                host: self,
+                tx: RefCell::new(tx),
+                later: &later,
+            };
+            body(&t).map_err(|f| {
+                failure = Some(f);
+                StorageError::Backend("rolled back".into())
+            })
+        });
+        if let Some(f) = failure {
+            return Err(f);
+        }
+        done.map_err(stored)?;
+        // Once it committed, in the order deferred (`Engine._apply`).
+        for call in later.take() {
+            self.call(call);
+        }
         Ok(())
     }
     fn send_capabilities(&self, group_id: &str) {
@@ -260,23 +220,67 @@ impl JoinerHost for Host<'_> {
     fn send_card(&self, group_id: &str, to: &[&str]) {
         self.call(json!(["send_card", group_id, to]));
     }
-    fn forget_secret(&self, name: &str) {
-        self.call(json!(["delete_join_url", name]));
-    }
-    fn wake_freshness(&self) {
-        self.call(json!(["freshness_wake"]));
-    }
-    fn events(&self) -> &dyn Recording {
-        self
-    }
-    fn rng(&self) -> &Rng {
-        &self.rng
-    }
-    fn notify_soon(&self, _: Vec<Event>) {}
     fn ack(&self, msg_id: &str) {
         self.call(json!(["ack", msg_id]));
     }
     fn pulse(&self) {}
+}
+
+/// A join's transaction in the case's store, its deferred work kept for
+/// after the commit.
+struct Fake<'h, 'c, 't> {
+    host: &'h Host<'c>,
+    tx: RefCell<&'t mut dyn Tx>,
+    later: &'h RefCell<Vec<Value>>,
+}
+
+impl JoinTx for Fake<'_, '_, '_> {
+    fn stored(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), Failure> {
+        f(&mut **self.tx.borrow_mut()).map_err(stored)
+    }
+    fn emit(&self, group_id: Option<&str>, kind: &str, data: &Json) -> Result<(), Failure> {
+        let id = format!("e-{}", self.host.calls.borrow().len());
+        events::add(
+            &mut **self.tx.borrow_mut(),
+            group_id,
+            kind,
+            data,
+            NOW,
+            &id,
+            true,
+            false,
+        )
+        .map(drop)
+        .map_err(stored)
+    }
+    fn rejoined(&self, group_id: &str, meta: &GroupMeta) -> Result<Before, Failure> {
+        self.host
+            .call(json!(["groups_rejoined", group_id, meta.name]));
+        Ok(Before {
+            owner: None,
+            members: Vec::new(),
+        })
+    }
+    fn tell_rejoined(&self, group_id: &str, _: &Before, inviter: &str) -> Result<(), Failure> {
+        self.host
+            .call(json!(["groups_tell_rejoined", group_id, inviter]));
+        Ok(())
+    }
+    fn refresh(&self, group_id: &str) -> Result<(), Failure> {
+        self.host.call(json!(["refresh", group_id]));
+        Ok(())
+    }
+    fn forget_secret_later(&self, name: &str) {
+        self.later
+            .borrow_mut()
+            .push(json!(["delete_join_url", name]));
+    }
+    fn wake_freshness_later(&self) {
+        self.later.borrow_mut().push(json!(["freshness_wake"]));
+    }
 }
 
 fn cell(v: &SqlValue) -> Value {
@@ -363,7 +367,6 @@ fn a_welcome_is_handled_as_the_python_handles_it() {
             case,
             kdf: &kdf,
             calls: RefCell::new(Vec::new()),
-            rng: Rng::for_test("welcome-vectors"),
         };
         let mut parked = Parked::default();
         for p in case["parked"].as_array().unwrap() {

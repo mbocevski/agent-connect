@@ -17,14 +17,14 @@ use std::fmt;
 
 use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::{b64, b64_decode};
-use agentconnect_core::rng::Rng;
 use agentconnect_core::{InviteLink, Rejoin};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::emit::{self, Causes, Event, Recording};
+use crate::emit;
 use crate::envelope;
 use crate::expire::WELCOME_WAITING;
+use crate::groups::rejoin::Before;
 use crate::inbound::{Failure, Kind};
 use crate::invites::{CREATOR_KEY, REJOIN_KEY};
 use crate::joins::malformed::Unread;
@@ -277,11 +277,57 @@ pub struct GroupMeta {
     pub created_by: String,
 }
 
+/// One transaction of a join's (`Engine._apply`): its writes, its events
+/// and what it defers to its commit, all kept or all gone, as the host runs
+/// them.
+pub trait JoinTx {
+    /// Run `f` on the transaction's store.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn stored(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), Failure>;
+    /// Record an event, told once the transaction commits (`emit`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn emit(&self, group_id: Option<&str>, kind: &str, data: &Json) -> Result<(), Failure>;
+    /// A group the store holds was joined again (`groups.rejoined`): the
+    /// daemon's record of the old membership forgotten, and what it was.
+    ///
+    /// # Errors
+    ///
+    /// The groups'.
+    fn rejoined(&self, group_id: &str, meta: &GroupMeta) -> Result<Before, Failure>;
+    /// Tell the human what a rejoin changed (`groups.tell_rejoined`).
+    ///
+    /// # Errors
+    ///
+    /// The groups'.
+    fn tell_rejoined(&self, group_id: &str, before: &Before, inviter: &str) -> Result<(), Failure>;
+    /// Read a group's members and state from the core (`_refresh`).
+    ///
+    /// # Errors
+    ///
+    /// The store's or the groups'.
+    fn refresh(&self, group_id: &str) -> Result<(), Failure>;
+    /// Delete a secret once the transaction commits, keeping its name for
+    /// housekeeping if that fails (`_defer(_forget_secret)`).
+    fn forget_secret_later(&self, name: &str);
+    /// Wake the freshness timer once the transaction commits: a joiner
+    /// starts stale and beacons from now on (`_defer(freshness.wake)`).
+    fn wake_freshness_later(&self);
+}
+
 /// What the joiner's side needs from the runtime.
 pub trait JoinerHost {
     /// The daemon database's storage.
     type Storage: Storage;
-    /// The daemon database.
+    /// The daemon database, for reads and writes of their own.
     fn store(&self) -> &Store<Self::Storage>;
     /// The time, in seconds.
     fn now(&self) -> i64;
@@ -344,48 +390,22 @@ pub trait JoinerHost {
     ///
     /// The knocks'.
     fn knock_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure>;
-    /// A group the store holds was joined again (`groups.rejoined`), in
-    /// `tx`: what the store held of it before.
+    /// Run `body` in one transaction (`_apply`), its events taking their
+    /// causes from `scope` when given (`_causing`): what it defers runs
+    /// once it commits, and none of it if `body` fails.
     ///
     /// # Errors
     ///
-    /// The groups'.
-    fn rejoined(&self, tx: &mut dyn Tx, group_id: &str, meta: &GroupMeta) -> Result<Json, Failure>;
-    /// Tell a rejoined group who was there before (`groups.tell_rejoined`),
-    /// in `tx`.
-    ///
-    /// # Errors
-    ///
-    /// The groups'.
-    fn tell_rejoined(
+    /// `body`'s, or the store's.
+    fn apply(
         &self,
-        tx: &mut dyn Tx,
-        group_id: &str,
-        before: &Json,
-        inviter: &str,
+        scope: Option<&str>,
+        body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure>;
-    /// Read a group's members and state from the core (`_refresh`), in
-    /// `tx`.
-    ///
-    /// # Errors
-    ///
-    /// The store's or the groups'.
-    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), Failure>;
     /// Tell the group what this daemon can do (`send_capabilities`).
     fn send_capabilities(&self, group_id: &str);
     /// Send this daemon's Agent Card to `to` (`_send_card`).
     fn send_card(&self, group_id: &str, to: &[&str]);
-    /// Delete a secret from the keystore, keeping its name for
-    /// housekeeping if that fails (`_forget_secret`).
-    fn forget_secret(&self, name: &str);
-    /// A joiner starts stale and beacons from now on (`freshness.wake`).
-    fn wake_freshness(&self);
-    /// The engine's events.
-    fn events(&self) -> &dyn Recording;
-    /// The random source an event's id may need.
-    fn rng(&self) -> &Rng;
-    /// Tell the adapters of `events`: their transaction committed.
-    fn notify_soon(&self, events: Vec<Event>);
     /// Ack the relay's message (`_ack`).
     fn ack(&self, msg_id: &str);
     /// Something changed (`_pulse`).
@@ -564,38 +584,15 @@ fn join_failed<H: JoinerHost + ?Sized>(
     match kind.as_str() {
         "transient" => Err(failing(Kind::Transient, "AgentConnectError")),
         "duplicate" => Ok(()),
-        reason => {
-            let mut batch = Vec::new();
-            let now = host.now();
-            let mut failure = None;
-            let done = host.store().transaction(|tx| {
-                invites::finish_join(tx, invite_id, "failed", None)?;
-                let data = Json::Object(vec![
-                    ("invite_id".into(), Json::String(invite_id.to_owned())),
-                    ("reason".into(), Json::String(reason.to_owned())),
-                ]);
-                record_event(
-                    host,
-                    tx,
-                    now,
-                    &mut batch,
-                    (None, "join_failed"),
-                    &data,
-                    None,
-                )
-                .map_err(|f| {
-                    failure = Some(f);
-                    StorageError::Backend("rolled back".into())
-                })
-            });
-            if let Some(f) = failure {
-                return Err(f);
-            }
-            done.map_err(emit::stored)?;
-            host.forget_secret(&format!("join/{invite_id}"));
-            host.notify_soon(batch);
-            Ok(())
-        }
+        reason => host.apply(None, &mut |t| {
+            t.stored(&mut |tx| invites::finish_join(tx, invite_id, "failed", None))?;
+            t.forget_secret_later(&format!("join/{invite_id}"));
+            let data = Json::Object(vec![
+                ("invite_id".into(), Json::String(invite_id.to_owned())),
+                ("reason".into(), Json::String(reason.to_owned())),
+            ]);
+            t.emit(None, "join_failed", &data)
+        }),
     }
 }
 
@@ -635,34 +632,6 @@ fn py_str(v: &Json) -> String {
         Json::Bool(false) => "False".into(),
         other => crate::pyjson::dumps(other),
     }
-}
-
-/// Record one event in `tx`, to tell once it commits.
-fn record_event<H: JoinerHost + ?Sized>(
-    host: &H,
-    tx: &mut dyn Tx,
-    now: i64,
-    batch: &mut Vec<Event>,
-    (group_id, kind): (Option<&str>, &str),
-    data: &Json,
-    causes: Option<&mut Causes>,
-) -> Result<(), Failure> {
-    let recording = emit::InTx {
-        tx: std::cell::RefCell::new(tx),
-        engine: host.events(),
-        now,
-    };
-    let mut none = Causes::default();
-    emit::emit(
-        &recording,
-        group_id,
-        kind,
-        None,
-        data,
-        causes.unwrap_or(&mut none),
-        host.rng(),
-        Some(batch),
-    )
 }
 
 /// Record a journalled join once, consume its entry and ack it
@@ -710,17 +679,13 @@ fn join_once<H: JoinerHost + ?Sized>(
 ) -> Result<(), Failure> {
     let core = |e: CoreError| failing(Kind::Transient, e.kind().as_str());
     let meta = host.group_meta(gid).map_err(core)?;
-    let mut batch = Vec::new();
-    let mut failure = None;
-    let mut causes = Causes::default();
-    causes.enter(&format!("{key}/apply"));
-    let done = host.store().transaction(|tx| {
-        let mut body = || -> Result<(), Result<StorageError, Failure>> {
-            let now = host.now();
-            // The core joined only a group this join named as its rejoin,
-            // or one this daemon had no record of (SPEC §9.1).
-            let inviter = invites::pending_joins(tx)
-                .map_err(Ok)?
+    host.apply(Some(&format!("{key}/apply")), &mut |t| {
+        let now = host.now();
+        // The core joined only a group this join named as its rejoin, or
+        // one this daemon had no record of (SPEC §9.1).
+        let (mut inviter, mut held) = (String::new(), false);
+        t.stored(&mut |tx| {
+            inviter = invites::pending_joins(tx)?
                 .into_iter()
                 .find(|j| j.invite_id == invite_id)
                 .and_then(|j| match &j.meta {
@@ -731,70 +696,51 @@ fn join_once<H: JoinerHost + ?Sized>(
                     _ => None,
                 })
                 .unwrap_or_default();
-            let before = if groups::get(tx, group_id).map_err(Ok)?.is_some() {
-                Some(host.rejoined(tx, group_id, &meta).map_err(Err)?)
-            } else {
-                let epoch = host.group_epoch(gid).map_err(|e| Err(core(e)))?;
-                let joined = Joined {
-                    group_id,
-                    name: &meta.name,
-                    purpose: &meta.purpose,
-                    epoch,
-                };
-                add_joined_group(tx, &joined, &host.default_adapter(), now, None).map_err(Ok)?;
-                None
-            };
-            host.refresh(tx, group_id).map_err(Err)?;
-            let name = invites::join_name(tx, invite_id)
-                .map_err(Ok)?
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| host.display_name());
-            membership::set_display_name(tx, group_id, &host.me(), &name).map_err(Ok)?;
-            invites::finish_join(tx, invite_id, "joined", Some(group_id)).map_err(Ok)?;
-            kv::delete(tx, &format!("{REJOIN_KEY}/{invite_id}")).map_err(Ok)?;
-            kv::set(tx, &format!("{CREATOR_KEY}/{group_id}"), &meta.created_by).map_err(Ok)?;
-            inbox::record(tx, sender, msg_id, Some(group_id), "done", now, None, None)
-                .map_err(Ok)?;
-            let data = Json::Object(vec![(
-                "invite_id".into(),
-                Json::String(invite_id.to_owned()),
-            )]);
-            record_event(
-                host,
-                tx,
-                now,
-                &mut batch,
-                (Some(group_id), "joined"),
-                &data,
-                Some(&mut causes),
-            )
-            .map_err(Err)?;
-            if let Some(before) = &before {
-                host.tell_rejoined(tx, group_id, before, &inviter)
-                    .map_err(Err)?;
-            }
-            host.send_capabilities(group_id);
-            host.send_card(group_id, &["*"]);
+            held = groups::get(tx, group_id)?.is_some();
             Ok(())
+        })?;
+        let before = if held {
+            Some(t.rejoined(group_id, &meta)?)
+        } else {
+            let epoch = host.group_epoch(gid).map_err(core)?;
+            let joined = Joined {
+                group_id,
+                name: &meta.name,
+                purpose: &meta.purpose,
+                epoch,
+            };
+            let adapter = host.default_adapter();
+            t.stored(&mut |tx| add_joined_group(tx, &joined, &adapter, now, None))?;
+            None
         };
-        body().map_err(|e| match e {
-            Ok(e) => e,
-            Err(f) => {
-                failure = Some(f);
-                StorageError::Backend("rolled back".into())
-            }
-        })
-    });
-    if let Some(f) = failure {
-        return Err(f);
-    }
-    done.map_err(emit::stored)?;
-    // SPEC §6.3: the invite secret goes once the join succeeded; SPEC 9.5:
-    // a joiner starts stale, and beacons from now on.
-    host.forget_secret(&format!("join/{invite_id}"));
-    host.wake_freshness();
-    host.notify_soon(batch);
-    Ok(())
+        t.refresh(group_id)?;
+        let (me, fallback) = (host.me(), host.display_name());
+        t.stored(&mut |tx| {
+            let name = invites::join_name(tx, invite_id)?
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| fallback.clone());
+            membership::set_display_name(tx, group_id, &me, &name)?;
+            invites::finish_join(tx, invite_id, "joined", Some(group_id))?;
+            kv::delete(tx, &format!("{REJOIN_KEY}/{invite_id}"))?;
+            kv::set(tx, &format!("{CREATOR_KEY}/{group_id}"), &meta.created_by)?;
+            inbox::record(tx, sender, msg_id, Some(group_id), "done", now, None, None)
+        })?;
+        // SPEC §6.3: the invite secret goes once the join succeeded.
+        t.forget_secret_later(&format!("join/{invite_id}"));
+        let data = Json::Object(vec![(
+            "invite_id".into(),
+            Json::String(invite_id.to_owned()),
+        )]);
+        t.emit(Some(group_id), "joined", &data)?;
+        // SPEC 9.5: a joiner starts stale, and beacons from now on.
+        t.wake_freshness_later();
+        if let Some(before) = &before {
+            t.tell_rejoined(group_id, before, &inviter)?;
+        }
+        host.send_capabilities(group_id);
+        host.send_card(group_id, &["*"]);
+        Ok(())
+    })
 }
 
 #[cfg(test)]
