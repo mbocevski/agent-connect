@@ -117,14 +117,35 @@ code they test.
 
 ## The `rust` host
 
-There is no Rust runtime yet. On `rust`, creating a node (or asking
-`runtime_api` for the runtime) raises `RustRuntimeMissingError`, and the
-harness plugin marks every `rust` item as expected to fail with exactly
-that error (`xfail`, strict). The run stays green, and it reports how many
-items are still to port. Any other failure on `rust`, or a pass, fails the
-run. So when a path is ported, the scenarios that now pass have to be
-taken off the expected-to-fail list, and the gap closes in the run's
-counts.
+On `rust`, `Cluster.node` starts a node on the Rust runtime through
+core-py's `agentconnect_core.Node` (`agentconnect_harness/rust_node.py`).
+It gets the config tables a Python host's config gives (the node's relay
+proxy, data directory, display name and `auto_approve`), the cluster's
+seed, and a clock that starts at the cluster's and moves when
+`Cluster.advance` moves the cluster's. It starts with its delivery queue
+as its adapter, which takes the recording adapter's place. Its local API is
+served on its socket (`Node.serve`), and a scenario calls it with the
+human or agent token, as a client does (`node.api`). It has no change
+pulse, so its waits read the node again every millisecond, and on any frame
+through a relay proxy. A node that asks for what the Rust node doesn't take
+yet (a replica, extra adapters, the Python API server, `Options` seams or
+other config) raises `RustRuntimeMissingError`.
+
+Scenario files are wired to the `rust` host one by one:
+
+- A file that isn't wired yet still raises `RustRuntimeMissingError` on
+  `rust`, and the plugin marks each of its `rust` items as expected to
+  fail with exactly that error (`xfail`, strict).
+- A wired file carries `pytestmark = pytest.mark.rust_wired`, and its
+  `rust` items run on the Rust node.
+- A wired scenario that fails on `rust` because a path isn't ported yet
+  carries `@pytest.mark.rust_pending("<what it waits on>")`. It is a
+  strict expected failure: the run reports the reason, and a pass fails
+  the run, so the mark comes off when the path lands.
+
+A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
+on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
+plugin marks it as it marks a file not yet wired.
 
 ## What the Rust runtime must hold to
 

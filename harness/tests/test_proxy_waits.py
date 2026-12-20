@@ -6,9 +6,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
 from websockets.asyncio.client import connect
 
 from agentconnect_harness.cluster import WAIT, Cluster
+
+pytestmark = pytest.mark.rust_wired
 
 
 async def test_a_wait_wakes_on_a_frame_only_the_proxy_saw(cluster: Cluster) -> None:
