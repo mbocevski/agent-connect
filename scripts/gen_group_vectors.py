@@ -1615,8 +1615,11 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
         if name != "invite_meta":
             return {}
         meta = {"status": case["meta_status"], "group_name": "Ops"}
-        if "meta_expires" in case:
-            meta["expires_at"] = case["meta_expires"]
+        # As the relay inspects an invite: always with its expiry, unless the
+        # case leaves it out.
+        expires = case.get("meta_expires", START + 600)
+        if expires != "missing":
+            meta["expires_at"] = expires
         return meta
 
     async def register(meta: dict[str, Any]) -> Any:
@@ -1811,12 +1814,28 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
         # An invite the relay says is used up, or in a state it has no
         # warning for.
         *({**accept, "meta_status": status} for status in ("exhausted", "expired")),
-        # An open invite whose expiry is a time is accepted; one whose expiry
-        # is present but no time (a string, null, negative, a bool, a
-        # fraction, past an i64) is refused, nothing kept.
+        # An open invite whose expiry is a time the relay could have set is
+        # accepted, the latest one included (now + 7 days + 1 hour of clock
+        # skew); a missing expiry, one that is no time (a string, null,
+        # negative, a bool, a fraction) or later than that is refused,
+        # nothing kept.
         *(
             {**accept, "meta_status": "open", "meta_expires": expires}
-            for expires in (START + 600, 0, "600", None, -1, True, 1.5, 2**63)
+            for expires in (
+                START + 600,
+                0,
+                START + 7 * 86_400 + 3_600,
+                START + 7 * 86_400 + 3_601,
+                START + 8 * 86_400,
+                2**63 - 1,
+                2**63,
+                "missing",
+                "600",
+                None,
+                -1,
+                True,
+                1.5,
+            )
         ),
     ]
 

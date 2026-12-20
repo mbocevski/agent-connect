@@ -391,9 +391,15 @@ impl InviteApiHost for Host<'_> {
             ),
             ("group_name".into(), Json::String("Ops".into())),
         ];
-        // The expiry the relay says the invite has, when the case gives one.
-        if let Some(expires) = self.case.get("meta_expires") {
-            fields.push(("expires_at".into(), Json::from(expires)));
+        // As the relay inspects an invite: always with its expiry, unless the
+        // case leaves it out.
+        let expires = self
+            .case
+            .get("meta_expires")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(START + 600));
+        if expires != "missing" {
+            fields.push(("expires_at".into(), Json::from(&expires)));
         }
         let meta = Json::Object(fields);
         ready(self.rest("invite_meta", invite_id).map(|()| meta))
