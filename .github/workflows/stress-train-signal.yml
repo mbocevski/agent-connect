@@ -1,0 +1,55 @@
+# Temporary: never merged. Runs the merge train's interrupt test many times, in
+# parallel and over-subscribed, on the architecture and bash version where it
+# failed once (exit 2 instead of 143), and prints bash's version and every
+# failing run's stderr.
+name: stress-train-signal
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/stress-train-signal.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: stress (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv sync --all-packages
+      - name: The interrupt test, many times
+        run: |
+          bash --version | head -1
+          uname -m
+          nproc
+          out="$RUNNER_TEMP/stress"
+          mkdir -p "$out"
+          export out
+          run_one() {
+            if ! .venv/bin/pytest -q -p no:cacheprovider \
+              scripts/tests/test_merge_train_batch.py \
+              -k test_an_interrupted_train_deletes_its_train_branch \
+              >"$out/run-$1.txt" 2>&1; then
+              echo "FAIL $1"
+            fi
+          }
+          export -f run_one
+          seq 1 600 | xargs -P 16 -I{} bash -c 'run_one {}' | tee "$out/fails.txt"
+          echo "runs: 600, failures: $(wc -l <"$out/fails.txt")"
+          echo "with the trap parse error: $(grep -l 'unexpected EOF' "$out"/run-*.txt | wc -l)"
+          while read -r _ n; do
+            echo "== failing run $n"
+            tail -30 "$out/run-$n.txt"
+          done <"$out/fails.txt"
