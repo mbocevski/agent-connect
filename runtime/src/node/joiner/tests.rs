@@ -1,0 +1,548 @@
+//! The joiner's side on the node, with real Welcomes: an inviter's own
+//! core adds the node's, from a join request the node's core made for one
+//! of its pending joins.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use agentconnect_core::clock::FakeClock;
+use agentconnect_core::encoding::b64;
+use agentconnect_core::{Client, Group, Identity, Invite, JoinRequest, MemoryStore};
+use serde_json::json;
+
+use super::*;
+use crate::config::Config;
+use crate::inbound::Kind;
+use crate::node::test_support::{Native, node_on_keys, query};
+use crate::platform::{KeyStore, KeyStoreError, MemoryKeyStore, SqlValue, TokioTimer};
+use crate::receive::Dispatching as _;
+use crate::store::invites;
+use agentconnect_core::rng::Rng;
+
+/// A keystore that can be locked, as a locked keyring is.
+#[derive(Default)]
+struct Lockable {
+    keys: MemoryKeyStore,
+    locked: AtomicBool,
+}
+
+impl KeyStore for Lockable {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Backend("locked".into()));
+        }
+        self.keys.get(name)
+    }
+    fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.keys.put(name, secret)
+    }
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+        self.keys.put_new(name, secret)
+    }
+    fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+        self.keys.delete(name)
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    node: Arc<Native>,
+    keys: Arc<Lockable>,
+    clock: Arc<FakeClock>,
+}
+
+/// A node with its knocker started (a Welcome no join opens goes to its
+/// knocks, which have none waiting).
+fn world() -> World {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let keys = Arc::new(Lockable::default());
+    let (dir, node, _group) = node_on_keys(
+        Arc::clone(&clock),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+    );
+    let node = Arc::new(node);
+    let mut config = Config::from_tables(
+        &serde_json::Map::new(),
+        false,
+        Path::new("/c/config.toml"),
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    config.data_dir = dir.path().to_owned();
+    node.start_knocker(&config);
+    World {
+        _dir: dir,
+        node,
+        keys,
+        clock,
+    }
+}
+
+/// Another daemon's instance, with a group of its own.
+struct Inviter {
+    client: Client<MemoryStore>,
+    group: Group,
+}
+
+fn inviter(w: &World, label: &str) -> Inviter {
+    let rng = Rng::for_test(&format!("joiner/{label}"));
+    let identity = Identity::generate(&rng).unwrap();
+    let instance = identity.create_instance(&rng, w.clock.as_ref()).unwrap();
+    let client = Client::new(
+        MemoryStore::new(),
+        Rng::for_test(&format!("joiner/{label}/client")),
+        instance,
+        Arc::clone(&w.clock) as Arc<dyn agentconnect_core::clock::Clock>,
+    )
+    .unwrap();
+    let group = client.create_group("Trip", "Plan").unwrap();
+    Inviter { client, group }
+}
+
+impl Inviter {
+    fn invite(&self) -> Invite {
+        Invite::create(
+            self.client.rng(),
+            self.client.clock(),
+            "relay.example.org",
+            Duration::from_secs(3600),
+        )
+        .unwrap()
+    }
+
+    /// The node's core asks to join through `invite`, and this inviter
+    /// adds it: the wrapped Welcome.
+    fn welcome(&mut self, w: &World, invite: &Invite) -> Vec<u8> {
+        let request = {
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            core.create_join_request(invite.secret(), "Bob").unwrap()
+        };
+        let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+        let verified = self
+            .client
+            .verify_join_request(&request, invite, &request.mailbox_id)
+            .unwrap();
+        let out = self
+            .group
+            .add_member(&self.client, &verified, invite, true)
+            .unwrap();
+        self.group
+            .confirm_pending_commit(&self.client, &out.msg_id)
+            .unwrap();
+        out.welcome.unwrap()
+    }
+
+    fn env(&self, msg_id: &str, wrapped: &[u8]) -> Value {
+        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": msg_id,
+            "sender": self.client.instance().mailbox_id(),
+            "group_id": b64(self.group.group_id()), "ct": b64(wrapped)})
+    }
+
+    fn group_id(&self) -> String {
+        b64(self.group.group_id())
+    }
+}
+
+/// A pending join through `invite`, as accepting it leaves one: the
+/// invite's metadata as shown (naming `group_name`), and its URL kept.
+fn pending(w: &World, invite: &Invite, group_name: &str) {
+    let id = invite.secret().id_b64();
+    let meta = crate::pyjson::loads(
+        json!({"invite_id": id, "group_name": group_name, "purpose": "Plan",
+            "inviter_name": "Ann", "protocol": 0})
+        .to_string()
+        .as_bytes(),
+        8,
+    )
+    .unwrap();
+    let now = w.node.now_secs();
+    w.node
+        .tx(|tx| invites::add_join(tx, &id, &meta, "Bob", now))
+        .unwrap();
+    w.keys
+        .put(&format!("join/{id}"), invite.url().as_bytes())
+        .unwrap();
+}
+
+fn one(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
+    query(node, sql)
+}
+
+fn text(s: &str) -> SqlValue {
+    SqlValue::Text(s.into())
+}
+
+fn join_of(w: &World, invite: &Invite) -> Vec<Vec<SqlValue>> {
+    one(
+        &w.node,
+        &format!(
+            "SELECT status, group_id FROM joins WHERE invite_id = '{}'",
+            invite.secret().id_b64()
+        ),
+    )
+}
+
+fn events(node: &Native, kind: &str) -> Vec<Value> {
+    one(
+        node,
+        &format!("SELECT data FROM events WHERE type = '{kind}' ORDER BY seq"),
+    )
+    .into_iter()
+    .map(|r| match &r[0] {
+        SqlValue::Text(t) => serde_json::from_str(t).unwrap(),
+        other => panic!("{other:?}"),
+    })
+    .collect()
+}
+
+fn journal_pending(node: &Native) -> usize {
+    let databases = node.databases().unwrap();
+    let pending = databases
+        .client()
+        .lock()
+        .unwrap()
+        .journal_pending()
+        .unwrap();
+    pending.len()
+}
+
+/// A Welcome for a pending join joins its group: the group recorded from
+/// the core (its members, its creator), the join over and its secret
+/// gone, `joined` told, the Welcome recorded and acked and its journal
+/// entry consumed. The same Welcome again is only acked: joined once.
+#[tokio::test]
+async fn a_welcome_for_a_pending_join_joins_its_group() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let env = inviter.env("w-1", &wrapped);
+    let acks = w.node.acks_sent();
+    w.node.route_env(&env).await.unwrap();
+    let group_id = inviter.group_id();
+    assert_eq!(
+        one(
+            &w.node,
+            &format!(
+                "SELECT name, purpose, status, out_of_sync FROM groups WHERE group_id = '{group_id}'"
+            )
+        ),
+        [[
+            text("Trip"),
+            text("Plan"),
+            text("active"),
+            SqlValue::Integer(0)
+        ]]
+    );
+    assert_eq!(join_of(&w, &invite), [[text("joined"), text(&group_id)]]);
+    let secret = format!("join/{}", invite.secret().id_b64());
+    assert_eq!(w.keys.get(&secret).unwrap(), None, "the secret is gone");
+    assert_eq!(
+        events(&w.node, "joined"),
+        [json!({"invite_id": invite.secret().id_b64()})]
+    );
+    assert_eq!(
+        one(
+            &w.node,
+            &format!("SELECT value FROM kv WHERE key = 'group_creator/{group_id}'")
+        ),
+        [[text(inviter.client.instance().identity())]]
+    );
+    let members = one(
+        &w.node,
+        &format!("SELECT identity FROM members WHERE group_id = '{group_id}' ORDER BY identity"),
+    );
+    assert_eq!(members.len(), 2, "the refresh read both from the core");
+    assert_eq!(
+        one(&w.node, "SELECT state FROM inbox WHERE msg_id = 'w-1'"),
+        [[text("done")]]
+    );
+    assert_eq!(w.node.acks_sent(), acks + 1);
+    assert_eq!(journal_pending(&w.node), 0, "consumed");
+
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(w.node.acks_sent(), acks + 2, "acked again");
+    assert_eq!(events(&w.node, "joined").len(), 1, "joined once");
+}
+
+/// What no pending join opens joins nothing and changes no pending join:
+/// a Welcome under an invite with no pending join (unknown, or one whose
+/// join is over), one under a pending join's id that its kept secret
+/// doesn't open, and one tampered with. Each is recorded and acked.
+#[tokio::test]
+async fn a_welcome_nothing_opens_joins_nothing() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let kept = ann.invite();
+    pending(&w, &kept, "Trip");
+    let groups = || one(&w.node, "SELECT COUNT(*) FROM groups");
+    let before = groups();
+    // An invite this node has no pending join for.
+    let mut bea = inviter(&w, "bea");
+    let unknown = bea.invite();
+    let unknown_welcome = bea.welcome(&w, &unknown);
+    // An invite whose join is over.
+    let mut cal = inviter(&w, "cal");
+    let over = cal.invite();
+    pending(&w, &over, "Trip");
+    let over_welcome = cal.welcome(&w, &over);
+    w.node
+        .tx(|tx| invites::finish_join(tx, &over.secret().id_b64(), "failed", None))
+        .unwrap();
+    // A pending join whose kept URL is another invite's: its secret opens
+    // nothing this invite's inviter wraps.
+    let mut dee = inviter(&w, "dee");
+    let wrong = dee.invite();
+    pending(&w, &wrong, "Trip");
+    let other = dee.invite();
+    w.keys
+        .put(
+            &format!("join/{}", wrong.secret().id_b64()),
+            other.url().as_bytes(),
+        )
+        .unwrap();
+    let wrong_welcome = dee.welcome(&w, &wrong);
+    // A Welcome for the pending join, tampered with.
+    let mut tampered = ann.welcome(&w, &kept);
+    tampered[20] ^= 1;
+    let inviter = ann;
+    let acks = w.node.acks_sent();
+    for (n, wrapped) in [unknown_welcome, over_welcome, wrong_welcome, tampered]
+        .iter()
+        .enumerate()
+    {
+        let msg_id = format!("w-{n}");
+        w.node
+            .route_env(&inviter.env(&msg_id, wrapped))
+            .await
+            .unwrap();
+        assert_eq!(
+            one(
+                &w.node,
+                &format!("SELECT state FROM inbox WHERE msg_id = '{msg_id}'")
+            ),
+            [[text("done")]],
+            "{n}"
+        );
+    }
+    assert_eq!(w.node.acks_sent(), acks + 4);
+    assert_eq!(groups(), before, "nothing joined");
+    assert_eq!(join_of(&w, &kept), [[text("pending"), SqlValue::Null]]);
+    assert_eq!(join_of(&w, &wrong), [[text("pending"), SqlValue::Null]]);
+    assert!(
+        w.keys
+            .get(&format!("join/{}", kept.secret().id_b64()))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(events(&w.node, "joined"), Vec::<Value>::new());
+    assert_eq!(journal_pending(&w.node), 0, "nothing journalled");
+}
+
+/// A Welcome that opens under a pending join's secret but that the core
+/// refuses (the group isn't the one shown to the human) has used the
+/// KeyPackage up: the join fails, its secret goes, and `join_failed` tells
+/// the error's kind, never its text. Nothing is joined.
+#[tokio::test]
+async fn a_welcome_the_core_refuses_fails_its_join() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Not the group shown");
+    let wrapped = inviter.welcome(&w, &invite);
+    let env = inviter.env("w-1", &wrapped);
+    let before = one(&w.node, "SELECT COUNT(*) FROM groups");
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(join_of(&w, &invite), [[text("failed"), SqlValue::Null]]);
+    assert_eq!(
+        w.keys
+            .get(&format!("join/{}", invite.secret().id_b64()))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        events(&w.node, "join_failed"),
+        [json!({"invite_id": invite.secret().id_b64(), "reason": "other"})]
+    );
+    assert_eq!(one(&w.node, "SELECT COUNT(*) FROM groups"), before);
+    assert_eq!(
+        one(&w.node, "SELECT state FROM inbox WHERE msg_id = 'w-1'"),
+        [[text("done")]]
+    );
+}
+
+/// While the keystore is locked a Welcome waits, unacked, as long as that
+/// lasts (never failed), and no pending join lapses meanwhile
+/// (`welcome_waiting`); once it unlocks the same Welcome joins.
+#[tokio::test]
+async fn a_welcome_waits_while_the_keystore_is_locked() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let env = inviter.env("w-1", &wrapped);
+    w.keys.locked.store(true, Ordering::SeqCst);
+    let acks = w.node.acks_sent();
+    let waits = w.node.route_env(&env).await.unwrap_err();
+    assert_eq!(waits.kind, Kind::WaitsUnbounded);
+    assert_eq!(w.node.acks_sent(), acks, "unacked");
+    let now = w.node.now_secs().to_string();
+    assert_eq!(
+        one(
+            &w.node,
+            "SELECT value FROM kv WHERE key = 'welcome_waiting'"
+        ),
+        [[text(&now)]]
+    );
+    assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
+    w.keys.locked.store(false, Ordering::SeqCst);
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(join_of(&w, &invite)[0][0], text("joined"));
+    assert_eq!(
+        one(
+            &w.node,
+            "SELECT value FROM kv WHERE key = 'welcome_waiting'"
+        ),
+        [[text("")]],
+        "it waits no more"
+    );
+}
+
+/// A join the core journalled but whose bookkeeping never ran (a crash
+/// between the two) is finished once by the journal's replay, and the
+/// Welcome redelivered after it is only acked.
+#[tokio::test]
+async fn a_join_the_core_journalled_is_finished_by_the_replay() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let env = inviter.env("w-1", &wrapped);
+    {
+        // What `on_welcome` does before the crash: the core's journalled
+        // join, nothing recorded.
+        let joiner = NodeJoiner::new(&w.node).unwrap();
+        let link = InviteLink::parse(&invite.url()).unwrap();
+        let pending = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
+        let meta = crate::send::canonical(&pending[0].meta);
+        let key = crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), "w-1");
+        let context = crate::journal::context(&env, true, Some(&invite.secret().id_b64()), None);
+        let ct = b64_decode_ct(&env);
+        joiner
+            .join(&link, &meta, &ct, (&key, &context), &[], None)
+            .unwrap();
+    }
+    assert_eq!(journal_pending(&w.node), 1);
+    w.node.replay_journal().await.unwrap();
+    assert_eq!(
+        join_of(&w, &invite),
+        [[text("joined"), text(&inviter.group_id())]]
+    );
+    assert_eq!(events(&w.node, "joined").len(), 1);
+    assert_eq!(journal_pending(&w.node), 0);
+    let acks = w.node.acks_sent();
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(w.node.acks_sent(), acks + 1);
+    assert_eq!(events(&w.node, "joined").len(), 1, "finished once");
+}
+
+fn b64_decode_ct(env: &Value) -> Vec<u8> {
+    agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap()
+}
+
+/// Frames for a group a Welcome may be about to join are parked, unacked,
+/// and follow the Welcome once it joins, in the order parked; another
+/// group's stay parked.
+#[tokio::test]
+async fn parked_frames_follow_the_welcome_that_joins_their_group() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let group_id = inviter.group_id();
+    let sender = inviter.client.instance().mailbox_id();
+    let message = |msg_id: &str, group: &str| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+            "group_id": group, "epoch": 1, "ct": "Y3Q"})
+    };
+    let other = b64(&[7; 16]);
+    let acks = w.node.acks_sent();
+    for env in [
+        message("m-1", &group_id),
+        message("m-2", &other),
+        message("m-3", &group_id),
+    ] {
+        w.node.route_env(&env).await.unwrap();
+    }
+    assert_eq!(w.node.acks_sent(), acks, "parked, unacked");
+    w.node
+        .route_env(&inviter.env("w-1", &wrapped))
+        .await
+        .unwrap();
+    let mut followed = Vec::new();
+    while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
+        followed.push(frame["env"]["msg_id"].clone());
+    }
+    assert_eq!(followed, [json!("m-1"), json!("m-3")]);
+    w.node.release_parked(&other);
+    let mut rest = Vec::new();
+    while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
+        rest.push(frame["env"]["msg_id"].clone());
+    }
+    assert_eq!(rest, [json!("m-2")], "the other group's stayed parked");
+}
+
+/// Frames parked while a join was pending are dropped by housekeeping once
+/// no join can come any more (`expire`'s parked step), so they don't hold
+/// the parking's places: a later join's own early frames are kept and
+/// follow its Welcome.
+#[tokio::test]
+async fn parked_frames_go_once_no_join_can_come() {
+    let w = world();
+    let ann = inviter(&w, "ann");
+    let first = ann.invite();
+    pending(&w, &first, "Trip");
+    let sender = ann.client.instance().mailbox_id();
+    let message = |msg_id: &str, group: &str| {
+        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+            "group_id": group, "epoch": 1, "ct": "Y3Q"})
+    };
+    for n in 0..crate::welcome::MAX_PARKED_GROUPS {
+        let group = b64(&[u8::try_from(n).unwrap() + 1; 16]);
+        w.node
+            .route_env(&message(&format!("m-{n}"), &group))
+            .await
+            .unwrap();
+    }
+    assert!(w.node.any_parked());
+    // Housekeeping keeps them while a join may come.
+    w.node.housekeep().await;
+    assert!(w.node.any_parked(), "a join may still come");
+    w.node
+        .tx(|tx| invites::finish_join(tx, &first.secret().id_b64(), "failed", None))
+        .unwrap();
+    w.node.housekeep().await;
+    assert!(!w.node.any_parked(), "no join can come: dropped");
+
+    let mut bea = inviter(&w, "bea");
+    let second = bea.invite();
+    pending(&w, &second, "Trip");
+    let wrapped = bea.welcome(&w, &second);
+    w.node
+        .route_env(&message("early", &bea.group_id()))
+        .await
+        .unwrap();
+    w.node.route_env(&bea.env("w-2", &wrapped)).await.unwrap();
+    let mut followed = Vec::new();
+    while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
+        followed.push(frame["env"]["msg_id"].clone());
+    }
+    assert_eq!(followed, [json!("early")]);
+}

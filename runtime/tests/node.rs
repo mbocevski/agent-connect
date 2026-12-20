@@ -2580,15 +2580,15 @@ async fn replay_through_the_worker(node: &Native, clock: &Arc<FakeClock>) {
     worker.take(json!({"t": "_replay_journal"})).await;
 }
 
-/// A journalled Welcome waits for the joins' port on every start: the
-/// replay stops at it, the worker gives back its count, and it is never
-/// failed as exhausted, however many times the node restarts. The group
-/// the core joined is never lost. Both ways the replay runs: through the
-/// worker, as the node starts it, and called alone, whose stop gives back
-/// its own count (`journal::replay`).
+/// A journalled Welcome whose bookkeeping never ran (here for a group the
+/// store still holds: a rejoin, the old membership forgotten and the human
+/// told) is finished by the replay on the next start, through the worker
+/// as the node starts it: its row recorded, its entry consumed, never
+/// counted. A later start, the replay called alone,
+/// finds nothing left.
 #[tokio::test]
-async fn a_waiting_welcome_survives_any_number_of_restarts() {
-    use agentconnect_runtime::inbound::{Attempts as _, Kind, MAX_ENTRY_ATTEMPTS};
+async fn a_journalled_welcome_is_finished_on_the_next_start() {
+    use agentconnect_runtime::inbound::Attempts as _;
     use agentconnect_runtime::receive::Dispatching;
 
     let (dir, keys) = fixture();
@@ -2603,21 +2603,35 @@ async fn a_waiting_welcome_survives_any_number_of_restarts() {
     assert_eq!(pending_keys(&node), vec![key.clone()]);
     node.stop().await;
     drop(node);
-    for start in 1..=(MAX_ENTRY_ATTEMPTS + 2) {
-        let node = open(&cfg, &keys, &clock).unwrap();
-        if start % 2 == 0 {
-            replay_through_the_worker(&node, &clock).await;
-        } else {
-            let waits = node.replay_journal().await.unwrap_err();
-            assert_eq!(waits.kind, Kind::NotServed, "start {start}");
-        }
-        assert_eq!(node.count(&key).unwrap(), 0, "start {start}: never counted");
-        assert_eq!(
-            pending_keys(&node),
-            vec![key.clone()],
-            "start {start}: kept"
-        );
-        assert_eq!(inbox_state(&node, "m-welcome"), None, "start {start}");
-        node.stop().await;
-    }
+    let node = open(&cfg, &keys, &clock).unwrap();
+    replay_through_the_worker(&node, &clock).await;
+    assert_eq!(node.count(&key).unwrap(), 0, "never counted");
+    assert_eq!(pending_keys(&node), Vec::<String>::new(), "consumed");
+    assert_eq!(inbox_state(&node, "m-welcome").as_deref(), Some("done"));
+    // The rejoin told the human, and the agent, the old membership is gone.
+    let told = {
+        use agentconnect_runtime::platform::{SqlValue, Storage as _};
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT type FROM events WHERE group_id = ? AND type IN \
+                     ('group_rejoined', 'rejoined', 'joined') ORDER BY seq",
+                    &[SqlValue::Text(peer.group_id.clone())],
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        told.len(),
+        3,
+        "joined, group_rejoined and rejoined: {told:?}"
+    );
+    node.stop().await;
+    drop(node);
+    let node = open(&cfg, &keys, &clock).unwrap();
+    node.replay_journal().await.unwrap();
+    assert_eq!(pending_keys(&node), Vec::<String>::new());
+    node.stop().await;
 }

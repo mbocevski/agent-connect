@@ -215,16 +215,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
         Box::pin(std::future::ready(told))
     }
 
-    /// The node parks no frame.
+    /// Whether frames are parked for a Welcome that may come.
     fn parked(&self) -> bool {
-        false
+        self.0.any_parked()
     }
 
     fn may_join(&self) -> Result<bool, Failure> {
         Ok(crate::receive::Lookups::may_join(self.0))
     }
 
-    fn clear_parked(&self) {}
+    /// No join can come any more: the parked frames go, unacked, for the
+    /// relay to deliver again.
+    fn clear_parked(&self) {
+        self.0.clear_parked();
+    }
 
     fn forget_old(&self, now: i64) -> Result<(), Failure> {
         retention::forget(self, now)
