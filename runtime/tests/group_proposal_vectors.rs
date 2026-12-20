@@ -178,6 +178,28 @@ fn outcome(ran: Result<Ran, Stop>) -> String {
     }
 }
 
+/// An active group row named `group_id`.
+fn group(group_id: &str) -> GroupRow {
+    GroupRow {
+        group_id: group_id.into(),
+        name: "g".into(),
+        purpose: String::new(),
+        policy: Value::Object(serde_json::Map::new()),
+        adapter: "a2a".into(),
+        status: "active".into(),
+        out_of_sync: false,
+        out_of_sync_reason: None,
+        epoch: 0,
+        created_at: 0,
+        last_own_commit_at: 0,
+        msgs_since_commit: 0,
+        hidden: false,
+        origin: None,
+        adapters: None,
+        tier: false,
+    }
+}
+
 #[test]
 fn a_leave_proposal_runs_as_the_python_runs_it() {
     let raw = std::fs::read_to_string(testdata("runtime-group-proposals.json")).unwrap();
@@ -208,24 +230,7 @@ fn a_leave_proposal_runs_as_the_python_runs_it() {
                 .clone(),
             state: "queued".into(),
         };
-        let group = GroupRow {
-            group_id: group_id.into(),
-            name: "g".into(),
-            purpose: String::new(),
-            policy: Value::Object(serde_json::Map::new()),
-            adapter: "a2a".into(),
-            status: "active".into(),
-            out_of_sync: false,
-            out_of_sync_reason: None,
-            epoch: 0,
-            created_at: 0,
-            last_own_commit_at: 0,
-            msgs_since_commit: 0,
-            hidden: false,
-            origin: None,
-            adapters: None,
-            tier: false,
-        };
+        let group = group(group_id);
         let ran = block_on(run_proposal(&host, &row, &group));
         let want: Vec<String> = case["calls"]
             .as_array()
@@ -236,4 +241,38 @@ fn a_leave_proposal_runs_as_the_python_runs_it() {
         assert_eq!(*host.calls.lock().unwrap(), want, "{case}");
         assert_eq!(outcome(ran), case["outcome"].as_str().unwrap(), "{case}");
     }
+}
+
+/// A stored payload the Python never writes: one that isn't an object has
+/// no proposal to send, so the row builds one (here, with no leave under
+/// way, it fails); a stored envelope whose message id isn't text goes out
+/// under that value's text.
+#[test]
+fn an_odd_stored_payload_is_read_as_the_python_reads_it() {
+    let case = serde_json::json!({
+        "epochs": [3], "leaving": false, "answer": "taken",
+    });
+    let host = Host {
+        case: &case,
+        mailbox: "mbox".into(),
+        calls: Mutex::default(),
+        taken: Mutex::default(),
+    };
+    let row = |payload: Json| OutboxRow {
+        seq: 1,
+        kind: "proposal".into(),
+        group_id: Some("g".into()),
+        payload,
+        state: "queued".into(),
+    };
+    let ran = block_on(run_proposal(&host, &row(Json::Null), &group("g")));
+    assert_eq!(outcome(ran), "failed");
+    assert_eq!(*host.calls.lock().unwrap(), ["leaving:g:False"]);
+    host.calls.lock().unwrap().clear();
+    let stored = pyjson::loads(br#"{"env": {"epoch": 3, "msg_id": 7}}"#, 8).unwrap();
+    let ran = block_on(run_proposal(&host, &row(stored), &group("g")));
+    assert_eq!(outcome(ran), "done");
+    let calls = host.calls.lock().unwrap();
+    assert_eq!(calls[0], "epoch:g:3");
+    assert!(calls[1].ends_with(":7"), "{calls:?}");
 }

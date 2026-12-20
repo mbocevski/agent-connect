@@ -109,9 +109,8 @@ impl<T: Transport + 'static, M: Timer + 'static> ProposalHost for Proposer<'_, T
 
     fn blocked<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
         let told = self.groups(group_id, |h| {
-            run_to_end(crate::groups::blocked(h, group_id)).unwrap_or_else(|| {
-                Err(crate::groups::GroupError::Failed("blocked: pending".into()))
-            })
+            let pending = Err(crate::groups::GroupError::Failed("blocked: pending".into()));
+            run_to_end(crate::groups::blocked(h, group_id)).unwrap_or(pending)
         });
         Box::pin(async move { told })
     }
