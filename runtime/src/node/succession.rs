@@ -269,6 +269,34 @@ pub(super) fn on_vote<T: Transport + 'static, M: Timer + 'static>(
     settled(handled, host.seam())
 }
 
+/// The votes of the pair a succession intent was queued for, if they make
+/// the quorum now (`Succession.build_commit`), read in a transaction of
+/// their own: votes that no longer pass go, and with no quorum the round's
+/// marker goes and the group timer is woken once that commits, so the pair
+/// at the quorum now is queued after its own delay.
+///
+/// # Errors
+///
+/// The store's, or the port a seam waits for.
+pub(super) fn commit_votes<T: Transport + 'static, M: Timer + 'static>(
+    node: &super::Node<T, M>,
+    group_id: &str,
+    intent: &Json,
+) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+    node.transact(None, |t| {
+        let host = SuccessionNode::new(t);
+        let votes = {
+            let mut tx = t.lend();
+            crate::succession::commit_votes(&host, &mut **tx, group_id, intent)
+        };
+        match (votes, host.seam()) {
+            (_, Some(port)) => Err(not_ported(port)),
+            (Ok(votes), None) => Ok(votes),
+            (Err(e), None) => Err(storage(e)),
+        }
+    })
+}
+
 /// What the succession answered, unless a seam was hit: then the port it
 /// waits for, whatever the answer (a value-returning stub lets it carry on,
 /// on a placeholder).
@@ -482,6 +510,148 @@ mod tests {
         assert_eq!(
             count(&node, "SELECT COUNT(*) FROM kv WHERE key = 'kept'"),
             SqlValue::Integer(0)
+        );
+    }
+
+    /// `voter`'s vote for itself as the owner, signed on `policy`
+    /// `issued_ago` seconds ago with `lifetime` seconds to run, kept as a
+    /// received one is: its bytes.
+    fn keep_vote(
+        node: &Native,
+        group: &str,
+        voter: &Identity,
+        policy: &agentconnect_core::GroupPolicy,
+        issued_ago: u64,
+        lifetime: u64,
+    ) -> Vec<u8> {
+        let gid: [u8; 16] = b64_decode(group, "group_id").unwrap().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap() - issued_ago;
+        let vote = SuccessionVote::sign(voter, policy, &gid, &voter.id(), now, lifetime).unwrap();
+        let int = |n: u64| i64::try_from(n).unwrap();
+        let row = crate::store::succession::VoteRow {
+            group_id: group.to_owned(),
+            voter: vote.voter.clone(),
+            old_owner: vote.old_owner.clone(),
+            new_owner: vote.new_owner.clone(),
+            round: int(vote.round),
+            seq: int(vote.seq),
+            expires_at: int(vote.expires_at),
+            vote: vote.to_json(),
+            received_at: node.now_secs(),
+        };
+        node.tx(|tx| crate::store::succession::put(tx, &row))
+            .unwrap();
+        vote.to_json()
+    }
+
+    fn woken(node: &Native) -> bool {
+        std::pin::pin!(node.group_wake.notified())
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_ready()
+    }
+
+    /// A succession's commit takes the votes of the pair its intent names
+    /// that make the quorum when it is built (`Succession.build_commit`),
+    /// and only that pair's. A pair below the quorum then (too few votes,
+    /// or another pair's), or an intent with no pair, gives nothing: the
+    /// round's marker goes, and the group timer is woken once that commits,
+    /// to queue the pair at the quorum now after its own delay.
+    #[tokio::test]
+    async fn a_successions_commit_takes_the_votes_that_make_the_quorum_when_built() {
+        let (_dir, node, group) = node();
+        let rng = Rng::for_test("node-succession-commit");
+        let (a, b) = (
+            Identity::generate(&rng).unwrap(),
+            Identity::generate(&rng).unwrap(),
+        );
+        let policy = with_admin(&node, &group, &a.id());
+        let marker = format!("succession/queued/{group}");
+        let pair = |new: &str| {
+            crate::pyjson::loads(
+                json!({"type": "succession", "old_owner": policy.owner, "new_owner": new})
+                    .to_string()
+                    .as_bytes(),
+                4,
+            )
+            .unwrap()
+        };
+        let queued = || {
+            node.tx(|tx| kv::set(tx, &marker, r#"{"round": 0}"#))
+                .unwrap();
+        };
+        let kept_marker = || node.tx(|tx| kv::get(tx, &marker)).unwrap();
+        // One vote of the two the quorum needs.
+        keep_vote(&node, &group, &a, &policy, 0, 3600);
+        for intent in [
+            pair(&a.id()),
+            pair(&b.id()),
+            crate::pyjson::loads(br#"{"type": "succession"}"#, 4).unwrap(),
+        ] {
+            queued();
+            assert_eq!(commit_votes(&node, &group, &intent), Ok(None), "{intent:?}");
+            assert_eq!(kept_marker(), None, "the round's marker goes");
+            assert!(woken(&node), "the timer is woken");
+        }
+        // A quorum of one, which starts a round: the vote of this round is
+        // the pair's commit, and the marker stays.
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let one = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut core = client.load_group(&gid).unwrap().unwrap();
+            let mut one = core.policy().unwrap();
+            one.succession = Some(Quorum { quorum: 1 });
+            let out = core.set_policy(&client, &one).unwrap();
+            core.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            core.policy().unwrap()
+        };
+        let vote = keep_vote(&node, &group, &a, &one, 0, 3600);
+        queued();
+        assert_eq!(
+            commit_votes(&node, &group, &pair(&a.id())),
+            Ok(Some(vec![vote]))
+        );
+        assert!(kept_marker().is_some(), "kept: the commit is the pair's");
+        assert!(!woken(&node), "nothing to look at again");
+        assert_eq!(
+            commit_votes(&node, &group, &pair(&b.id())),
+            Ok(None),
+            "another pair's"
+        );
+    }
+
+    /// A vote that has lapsed when the commit is built doesn't count: it
+    /// goes, and the pair it made the quorum for gives nothing.
+    #[tokio::test]
+    async fn a_vote_that_lapsed_before_the_build_counts_for_nothing() {
+        let (_dir, node, group) = node();
+        let a = Identity::generate(&Rng::for_test("node-succession-lapse")).unwrap();
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let mut policy = with_admin(&node, &group, &a.id());
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut core = client.load_group(&gid).unwrap().unwrap();
+            policy.succession = Some(Quorum { quorum: 1 });
+            let out = core.set_policy(&client, &policy).unwrap();
+            core.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            policy = core.policy().unwrap();
+        }
+        // Issued two minutes ago, for one.
+        keep_vote(&node, &group, &a, &policy, 120, 60);
+        let intent = crate::pyjson::loads(
+            json!({"type": "succession", "old_owner": policy.owner, "new_owner": a.id()})
+                .to_string()
+                .as_bytes(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(commit_votes(&node, &group, &intent), Ok(None));
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM succession_votes"),
+            [vec![SqlValue::Integer(0)]],
+            "the lapsed vote goes"
         );
     }
 
