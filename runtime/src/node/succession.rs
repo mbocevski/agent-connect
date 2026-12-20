@@ -302,47 +302,38 @@ pub(super) fn commit_votes<T: Transport + 'static, M: Timer + 'static>(
             let mut tx = t.lend();
             crate::succession::commit_votes(&host, &mut **tx, group_id, intent)
         };
-        match (votes, host.seam()) {
-            (_, Some(port)) => Err(not_ported(port)),
-            (Ok(votes), None) => Ok(votes),
-            (Err(e), None) => Err(storage(e)),
-        }
+        settled(votes, host.seam())
     })
 }
 
-/// The group timer's check of `group_id` (`Succession.check`), in a
-/// transaction of its own: a pair at the quorum whose delay is over has its
-/// commit queued, and the outbox is woken once that commits. When the next
-/// check is due (unix seconds), if one is.
+/// The group timer's check of `group_id` (`Succession.check`), over the
+/// transaction it is given: a pair at the quorum whose delay is
+/// over has its commit queued, and the outbox is woken once that commits.
+/// When the next check is due (unix seconds), if one is.
 ///
 /// # Errors
 ///
-/// The store's, or the port a seam waits for: nothing of the check is kept.
+/// The store's, or the port a seam waits for: the transaction then keeps
+/// nothing of it.
 pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
-    node: &super::Node<T, M>,
+    t: &InTx<'_, T, M>,
     group_id: &str,
 ) -> Result<Option<i64>, Failure> {
-    node.transact(None, |t| {
-        let host = SuccessionNode::new(t);
-        let due = {
-            let mut tx = t.lend();
-            crate::succession::check(&host, &mut **tx, group_id)
-        };
-        match (due, host.seam()) {
-            (_, Some(port)) => Err(not_ported(port)),
-            (Ok(due), None) => Ok(due),
-            (Err(e), None) => Err(storage(e)),
-        }
-    })
+    let host = SuccessionNode::new(t);
+    let due = {
+        let mut tx = t.lend();
+        crate::succession::check(&host, &mut **tx, group_id)
+    };
+    settled(due, host.seam())
 }
 
 /// What the succession answered, unless a seam was hit: then the port it
 /// waits for, whatever the answer (a value-returning stub lets it carry on,
 /// on a placeholder).
-fn settled(handled: Result<(), StorageError>, seam: Option<&'static str>) -> Result<(), Failure> {
+fn settled<R>(handled: Result<R, StorageError>, seam: Option<&'static str>) -> Result<R, Failure> {
     match (handled, seam) {
         (_, Some(port)) => Err(not_ported(port)),
-        (Ok(()), None) => Ok(()),
+        (Ok(answer), None) => Ok(answer),
         (Err(e), None) => Err(storage(e)),
     }
 }
