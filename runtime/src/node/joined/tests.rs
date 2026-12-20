@@ -374,3 +374,86 @@ fn a_joined_welcomes_group_is_recorded_as_the_python_records_it() {
         assert_eq!(json!(kept), case["secret_kept"], "{}", at("the secret"));
     }
 }
+
+/// A keystore whose deletions fail, as a locked one's do.
+#[derive(Default)]
+struct NoDeletes(crate::platform::MemoryKeyStore);
+
+impl crate::platform::KeyStore for NoDeletes {
+    fn get(
+        &self,
+        name: &str,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::platform::KeyStoreError> {
+        self.0.get(name)
+    }
+    fn put(&self, name: &str, secret: &[u8]) -> Result<(), crate::platform::KeyStoreError> {
+        self.0.put(name, secret)
+    }
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, crate::platform::KeyStoreError> {
+        self.0.put_new(name, secret)
+    }
+    fn delete(&self, _: &str) -> Result<bool, crate::platform::KeyStoreError> {
+        Err(crate::platform::KeyStoreError::Backend("locked".into()))
+    }
+}
+
+/// A join's secret the keystore can't delete once the join commits is
+/// kept for housekeeping to retry (`secrets/kept`); one whose keeping
+/// fails too is logged by the error's kind, never its name, and the join
+/// stays committed and answered.
+#[test]
+fn a_secret_the_keystore_cant_delete_is_kept_or_logged() {
+    let records = crate::node::test_support::log_records();
+    let clock = std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
+        std::time::Duration::from_hours(482_136),
+    ));
+    let (_dir, node, group) = crate::node::test_support::node_on_keys(
+        clock,
+        std::sync::Arc::new(crate::platform::TokioTimer),
+        std::sync::Arc::new(NoDeletes::default()),
+    );
+    pending_join(&node, "inv-k");
+    node.transact(None, |t| t.join_over("inv-k", &group))
+        .unwrap();
+    assert_eq!(
+        joins(&node),
+        [[text("inv-k"), text("joined"), text(&group)]]
+    );
+    assert!(node.keys().get("join/inv-k").unwrap().is_some());
+    assert_eq!(
+        query(
+            &node,
+            &format!(
+                "SELECT value FROM kv WHERE key = '{}'",
+                crate::expire::KEPT_SECRETS
+            )
+        ),
+        [[text(r#"["join/inv-k"]"#)]]
+    );
+
+    // The kept list can't be written either: logged, the join answered.
+    pending_join(&node, "inv-l");
+    let answered = node.transact(None, |t| {
+        t.join_over("inv-l", &group)?;
+        t.stored(|tx| {
+            tx.execute("ALTER TABLE kv RENAME TO kv_away", &[])
+                .map(drop)
+        })
+    });
+    assert_eq!(answered, Ok(()));
+    assert_eq!(
+        joins(&node)[1],
+        [text("inv-l"), text("joined"), text(&group)]
+    );
+    let logged: Vec<_> = records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.event == "secret_not_forgotten")
+        .map(|r| r.fields.clone())
+        .collect();
+    assert_eq!(
+        logged,
+        [vec![("error".to_owned(), Value::from("StorageError"))]]
+    );
+}
