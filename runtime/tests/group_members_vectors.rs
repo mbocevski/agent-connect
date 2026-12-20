@@ -12,8 +12,9 @@ use std::sync::Mutex;
 
 use agentconnect_runtime::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, HandOverHost, InviteHost, InviteRevokeHost,
-    MemberHost, MismatchHost, PolicyCommit, PolicyHost, Revoked, after_commit, check_leaves,
-    follow_policy, on_leave_proposed, on_removed, refresh, sas_mismatch, trust_state,
+    LeaveTimeoutHost, MemberHost, MismatchHost, PolicyCommit, PolicyHost, Revoked, after_commit,
+    check_leaves, follow_policy, leave_timeout, on_leave_proposed, on_removed, refresh,
+    sas_mismatch, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::BoxFuture;
@@ -578,6 +579,16 @@ impl HandOverHost for Host<'_> {
     }
 }
 
+impl LeaveTimeoutHost for Host<'_> {
+    fn caught_up(&self) -> bool {
+        self.case["caught_up"].as_bool().unwrap()
+    }
+
+    fn leave_timeout_secs(&self) -> i64 {
+        self.case["timeout"].as_i64().unwrap()
+    }
+}
+
 fn strings(v: &[String]) -> String {
     pyjson::dumps(&Json::Array(v.iter().cloned().map(Json::String).collect()))
 }
@@ -776,4 +787,41 @@ fn the_sas_mismatch_s_group_action_is_the_python_s() {
         }
     }
     assert!(refused > 10, "{refused}");
+}
+
+/// Contract vector `testdata/runtime-group-leave-timeout.json`: a leave no
+/// commit completes ends as the Python's `_leave_timeout` ends it, over the
+/// same recording stand-ins: not yet due, an owner's instance told once (and
+/// once more at the timeout), one not caught up or no longer a member left
+/// alone, and anyone else's group ended (`gone`, `left`); a
+/// `leaving_since` Python's `int()` can't read raises, after the same calls.
+#[test]
+fn a_leave_no_commit_completes_times_out_as_the_python_does() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-leave-timeout.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 160);
+    let (mut gone, mut told, mut raised) = (0, 0, 0);
+    for (i, c) in cases.iter().enumerate() {
+        let case = &c["case"];
+        let host = host_for(case);
+        let gid = case["group_id"].as_str().unwrap();
+        let answer = match block_on(leave_timeout(&host, gid)) {
+            // Python's float(due).
+            Ok(due) => json!({"due": due.map(|d| d as f64)}),
+            Err(GroupError::Corrupt(_)) => json!({"raises": "ValueError"}),
+            Err(e) => panic!("case {i}: {e:?}"),
+        };
+        let calls = host.calls.lock().unwrap().clone();
+        assert_eq!(json!(calls), c["calls"], "case {i}: {case}");
+        assert_eq!(answer, c["answer"], "case {i}");
+        gone += usize::from(calls.iter().any(|c| c.starts_with("update_group:")));
+        told += usize::from(calls.iter().any(|c| c.contains(":leave_blocked:")));
+        raised += usize::from(answer.get("raises").is_some());
+    }
+    assert!(
+        gone >= 10 && told >= 10 && raised >= 10,
+        "{gone} {told} {raised}"
+    );
 }

@@ -1847,6 +1847,9 @@ pub fn follow_policy<H: MemberHost + ?Sized>(
 /// Why a leave waits: the owner's last instance must hand ownership over
 /// first (`OWNER_MUST_TRANSFER`).
 pub const OWNER_MUST_TRANSFER: &str = "owner_must_transfer";
+/// Why a timed-out leave of an owner's instance waits: it may not have
+/// seen that it is the owner's last one (`OWNER_INSTANCE`).
+pub const OWNER_INSTANCE: &str = "owner_instance";
 /// A blocked leave's warning for the owner's last instance
 /// (`LEAVE_BLOCKED_WARNING`).
 pub const LEAVE_BLOCKED_WARNING: &str = "This instance is the group owner's last one, so it can't \
@@ -2218,27 +2221,115 @@ fn proposal_queued<H: FollowupHost + ?Sized>(host: &H, group_id: &str) -> Result
     }))
 }
 
+/// Tell the human that this leave waits for an ownership transfer
+/// (`_blocked`): once, and once more at the timeout.
+///
+/// # Errors
+///
+/// The store's, or the event's.
 pub(crate) async fn blocked<H: FollowupHost + ?Sized>(
     host: &H,
     group_id: &str,
 ) -> Result<(), GroupError> {
+    blocked_with(host, group_id, false, OWNER_MUST_TRANSFER).await
+}
+
+/// [`blocked`], `timed_out` at the leave's timeout, for `reason`
+/// ([`OWNER_MUST_TRANSFER`] or [`OWNER_INSTANCE`]).
+async fn blocked_with<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    timed_out: bool,
+    reason: &str,
+) -> Result<(), GroupError> {
     let key = format!("leave_blocked/{group_id}");
     let state = host.kv(&key)?.unwrap_or_default();
-    if state == "blocked" || state == "timeout" {
+    let want = if timed_out { "timeout" } else { "blocked" };
+    if state == want || state == "timeout" {
         return Ok(());
     }
-    host.kv_set(&key, "blocked")?;
+    host.kv_set(&key, want)?;
     let since = host
         .kv(&format!("leaving_since/{group_id}"))?
         .unwrap_or_default();
-    let cause = format!("leave_blocked/{since}/blocked");
+    let cause = format!("leave_blocked/{since}/{want}");
+    let warning = if reason == OWNER_MUST_TRANSFER {
+        LEAVE_BLOCKED_WARNING
+    } else {
+        OWNER_LEAVE_WARNING
+    };
     let data = object(vec![
-        ("reason", Json::String(OWNER_MUST_TRANSFER.into())),
-        ("timed_out", Json::Bool(false)),
-        ("warning", Json::String(LEAVE_BLOCKED_WARNING.into())),
+        ("reason", Json::String(reason.into())),
+        ("timed_out", Json::Bool(timed_out)),
+        ("warning", Json::String(warning.into())),
     ]);
     host.emit(group_id, "leave_blocked", Some(&cause), data)
         .await
+}
+
+/// What a leave's timeout asks of the rest of the runtime, beyond the
+/// groups' follow-up.
+pub trait LeaveTimeoutHost: FollowupHost {
+    /// Whether this runtime's view is as current as the relay can make it
+    /// (`Engine.caught_up`): connected, the reconnect drain handled with no
+    /// frame given up, the journal replayed.
+    fn caught_up(&self) -> bool;
+    /// How long a leave waits for a commit before it ends here
+    /// (`groups.leave_timeout_secs`).
+    fn leave_timeout_secs(&self) -> i64;
+}
+
+/// A leave no commit completes ends here once its timeout is over
+/// (`_leave_timeout`, D10). Never for an instance of the owner, as the
+/// core holds the policy: a sibling's leave, or the commit that made it the
+/// owner's only instance, may not have reached it, so it keeps its state
+/// and tells the human (`leave_blocked`, timed out). Anyone else ends the
+/// group only once its view is current and it is still a member: a
+/// transfer to an instance that slept through its deadline reaches it
+/// first. When to check again, or `None`.
+///
+/// # Errors
+///
+/// The store's or the core's, or a `leaving_since` Python's `int()`
+/// can't read.
+pub async fn leave_timeout<H: LeaveTimeoutHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Option<i64>, GroupError> {
+    if !leaving(host, group_id)? {
+        return Ok(None);
+    }
+    let now = InviteHost::now(host);
+    let since = match host
+        .kv(&format!("leaving_since/{group_id}"))?
+        .filter(|t| !t.is_empty())
+    {
+        None => now,
+        Some(text) => crate::trust::python_int(&serde_json::Value::String(text))
+            .ok_or_else(|| GroupError::Corrupt("leaving_since".into()))?,
+    };
+    let due = since.saturating_add(host.leave_timeout_secs());
+    if now < due {
+        return Ok(Some(due));
+    }
+    let current = host.caught_up();
+    if is(host.policy(group_id)?.get("owner"), host.me()) {
+        let reason = if owner_must_transfer(host, group_id)? {
+            OWNER_MUST_TRANSFER
+        } else {
+            OWNER_INSTANCE
+        };
+        blocked_with(host, group_id, true, reason).await?;
+        return Ok(None);
+    }
+    if !current || own_leaf(&host.leaves(group_id)?, host.mailbox()).is_none() {
+        return Ok(None); // catching up wakes the timer
+    }
+    tracing::info!(group = %crate::log::hid_str(Some(group_id)), "leave_timed_out");
+    let cause = format!("left/{group_id}/{since}");
+    let data = object(vec![("confirmed", Json::Bool(false))]);
+    gone(host, group_id, "left", Some(&cause), data).await?;
+    Ok(None)
 }
 
 /// After a commit while leaving (`_propose_again`): the epoch ended this

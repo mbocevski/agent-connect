@@ -1,0 +1,5 @@
+{
+  "description": "A leave that no commit completes, as the Python runtime ends it at its timeout (GroupService._leave_timeout, with the real _blocked, owner_must_transfer and gone), recorded over the groups' recording stand-ins of scripts/gen_group_vectors.py: the calls made to the store, the core and the services, in order, and the answer (when to check again, nothing, or the error raised). Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_leave_timeout.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/group_members_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
