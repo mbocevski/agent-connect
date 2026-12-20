@@ -395,6 +395,40 @@ async def test_the_main_agents_status_counts_no_held_send_of_a_tier_group(tier: 
     assert (await AgentApi(engine, restricted=True).status())["held_messages"] == 2
 
 
+async def test_the_main_agents_approvals_list_no_held_send_of_a_group_it_doesnt_see(
+    tier: Tier,
+) -> None:
+    """The agent's approvals list holds its own held sends in the groups it
+    sees only: a tier group exists for the restricted agent alone, and a
+    hidden group for no agent, so neither's held sends are listed to the
+    main agent, as its status doesn't count them."""
+    engine = tier.rt._engine
+    own = engine.create_group("own", "")
+    hidden = engine.create_group("hidden", "")
+    engine.store.update_group(hidden, hidden=True)
+    gid = tier.tier_group()
+    for n, g in enumerate((own, gid, hidden)):
+        engine.store.add_held(
+            {
+                "hold_id": f"h{n}",
+                "group_id": g,
+                "direction": "out",
+                "sender": engine.me,
+                "msg_id": f"m{n}",
+                "kind": "a2a.message",
+                "size": 1,
+                "payload": {"inner": {}},
+                "created_at": NOW,
+                "expires_at": NOW + 3600,
+            }
+        )
+    listed = await tier.rt.agent.approvals()
+    assert listed["approvals"] == []
+    assert [m["hold_id"] for m in listed["messages"]] == ["h0"]
+    tiers = await AgentApi(engine, restricted=True).approvals()
+    assert [m["hold_id"] for m in tiers["messages"]] == ["h1"]
+
+
 async def test_the_restricted_token_reads_the_tiers_events_by_its_own_sequence(
     tier: Tier,
 ) -> None:

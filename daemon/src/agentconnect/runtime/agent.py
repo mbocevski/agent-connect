@@ -183,13 +183,16 @@ class AgentApi:
     async def approvals(self) -> dict[str, Any]:
         """No join requests and no held peer messages (their sender, msg_id
         and task would tell the agent what the policy did); only the
-        agent's own held sends. Expiry failing on a pass is logged by its
-        type only, and the listing still answers."""
+        agent's own held sends, in the groups it sees: a tier group's are
+        the restricted agent's alone, and a hidden group's no agent's (as
+        :meth:`status` counts them). Expiry failing on a pass is logged by
+        its type only, and the listing still answers."""
         try:
             await self._engine.expire_held()
         except Exception as e:
             LOG.warning("held_expiry_failed", error=type(e).__name__)
-        return {"approvals": [], "messages": self._engine.held_messages(direction="out")}
+        held = self._engine.held_messages(direction="out")
+        return {"approvals": [], "messages": [h for h in held if self._shown(str(h["group_id"]))]}
 
     async def safety(self, group_id: str) -> dict[str, Any]:
         """The group's safety settings (read only)."""

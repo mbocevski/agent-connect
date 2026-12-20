@@ -1,0 +1,1 @@
+- The agent's approvals list (`GET /v0/approvals` with the agent's token) no longer lists its held sends in a restricted tier's group or in a group hidden from it: the main agent learned those groups' ids and the restricted agent's send activity, which only the restricted agent may see. Its status already left them out of its count.
