@@ -214,6 +214,9 @@ struct Opening<'a> {
     root_owned: bool,
     environ: BTreeMap<String, String>,
     holder: &'a str,
+    /// The relay's REST base URL when it isn't the WebSocket URL's
+    /// (`relay_rest_url`, which has no config key): tests only.
+    rest_url: Option<String>,
 }
 
 impl Opening<'_> {
@@ -228,11 +231,14 @@ impl Opening<'_> {
         let tables: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(self.tables_json)
                 .map_err(|_| PyValueError::new_err("tables_json is a JSON object"))?;
-        let config =
+        let mut config =
             Config::from_tables(&tables, self.root_owned, &self.config_path, &self.environ)
                 .map_err(|e| {
                     PyValueError::new_err(redact_urls(&e.to_string(), &tables, &self.environ))
                 })?;
+        if self.rest_url.is_some() {
+            config.relay_rest_url = self.rest_url;
+        }
         let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
         let clock_for_server = Arc::clone(&clock);
         let options = Options {
@@ -306,6 +312,7 @@ impl Node {
             root_owned,
             environ,
             holder,
+            rest_url: None,
         };
         opening.open(py, volatile_keys, Arc::new(SystemClock), None)
     }
@@ -313,11 +320,13 @@ impl Node {
     /// **Tests only** (the `test-hooks` build): [`Node::open`] with seeded
     /// randomness (`seed`, as the Python runtime's `Options.testing`) and a
     /// clock the test drives, starting at `now_secs` after the Unix epoch
-    /// ([`Node::_advance_for_testing`]). Keys and ids from a seed are
-    /// guessable; no host opens a node so.
+    /// ([`Node::_advance_for_testing`]). `relay_rest_url` is the relay's
+    /// REST base URL when the WebSocket URL is a test's proxy that doesn't
+    /// pass REST on. Keys and ids from a seed are guessable; no host opens
+    /// a node so.
     #[cfg(feature = "test-hooks")]
     #[staticmethod]
-    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, seed, now_secs, holder="daemon"))]
+    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, seed, now_secs, holder="daemon", relay_rest_url=None))]
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     fn _open_for_testing(
         py: Python<'_>,
@@ -329,6 +338,7 @@ impl Node {
         seed: u64,
         now_secs: f64,
         holder: &str,
+        relay_rest_url: Option<String>,
     ) -> PyResult<Self> {
         let start = std::time::Duration::try_from_secs_f64(now_secs)
             .map_err(|_| PyValueError::new_err("now_secs is a time after the Unix epoch"))?;
@@ -339,6 +349,7 @@ impl Node {
             root_owned,
             environ,
             holder,
+            rest_url: relay_rest_url,
         };
         let mut node = opening.open(
             py,

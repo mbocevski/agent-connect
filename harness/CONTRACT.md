@@ -123,11 +123,26 @@ It gets the config tables a Python host's config gives (the node's relay
 proxy, data directory, display name and `auto_approve`), the cluster's
 seed, and a clock that starts at the cluster's and moves when
 `Cluster.advance` moves the cluster's. It starts with its delivery queue
-as its adapter, which takes the recording adapter's place. Its local API is
+as its adapter, which takes the recording adapter's place: the harness
+takes from the queue, records each message in `node.adapter.deliveries` as
+the recording adapter would, and acks it, as an attached MCP session does.
+Of the inner message, the queue's payload keeps only the reply references
+and the addressees, so a recorded delivery's `inner` holds just those.
+Events aren't recorded. Its local API is
 served on its socket (`Node.serve`), and a scenario calls it with the
 human or agent token, as a client does (`node.api`). It has no change
 pulse, so its waits read the node again every millisecond, and on any frame
-through a relay proxy. A node that asks for what the Rust node doesn't take
+through a relay proxy; so does a Python node's wait in a cluster that has a
+Rust node.
+
+A scenario and the cluster's helpers (`Cluster.group`, `invite`, `settle`)
+run on every host through what both nodes offer: `create_group`,
+`create_invite`, `accept_invite`, `send`, `epoch`, `has_group`,
+`settled_at`, `idle` and `wait_texts`. On the Rust node these go through
+its local API (a read in a wait's predicate blocks until the node
+answers). One cluster can hold nodes on both runtimes (`host=` on
+`Cluster.node`), so a scenario can check that they talk to each other. A
+node that asks for what the Rust node doesn't take
 yet (a replica, extra adapters, the Python API server, `Options` seams or
 other config) raises `RustRuntimeMissingError`.
 

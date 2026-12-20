@@ -145,9 +145,11 @@ class Node:
         seed: int,
         now_secs: float,
         holder: str = "daemon",
+        relay_rest_url: str | None = None,
     ) -> Node:
-        """**Tests only** (the test-hooks build): seeded randomness and a
-        clock the test drives."""
+        """**Tests only** (the test-hooks build): seeded randomness, a
+        clock the test drives, and the relay's REST URL when the WebSocket
+        URL is a proxy that doesn't pass REST on."""
     def _advance_for_testing(self, seconds: float) -> None:
         """**Tests only**: move a test node's clock forward."""
     @property

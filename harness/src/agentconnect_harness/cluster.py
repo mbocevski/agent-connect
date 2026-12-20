@@ -55,6 +55,7 @@ from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, on_free_port
+from agentconnect_harness.rust_node import POLL as RUST_POLL
 from agentconnect_harness.rust_node import RustNode
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
@@ -394,17 +395,21 @@ class Node:
         async def loop() -> None:
             while True:
                 nodes = list({id(n): n for n in (self, *self.peers)}.values())
-                engines = [n.daemon for n in nodes]
+                # A rust host's node in the cluster has no daemon and no
+                # pulse: its state is polled (TESTING.md).
+                python = [n for n in nodes if not isinstance(n, RustNode)]
+                poll = None if len(python) == len(nodes) else RUST_POLL
+                engines = [n.daemon for n in python]
                 pulses = [e._changed for e in engines if hasattr(e, "_changed")]
                 pulses += [n.proxy.changed for n in nodes]
                 for pulse in pulses:  # clear before checking: no pulse is lost
                     pulse.clear()
                 if predicate():
-                    await handed_over(list({id(n): n for n in (self, *self.peers)}.values()))
+                    await handed_over(python)
                     return
                 waits = [asyncio.ensure_future(p.wait()) for p in pulses]
                 try:
-                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(waits, timeout=poll, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     for w in waits:
                         w.cancel()
@@ -432,6 +437,30 @@ class Node:
 
     def epoch(self, group_id: str) -> int:
         return int(self.daemon.group_info(group_id)["epoch"])
+
+    # What the rust host's node offers too (rust_node.py), so a scenario and
+    # the cluster's helpers run on every host.
+
+    async def create_group(self, name: str, purpose: str = "") -> str:
+        return self.daemon.create_group(name, purpose)
+
+    async def create_invite(self, group_id: str, **kwargs: Any) -> dict[str, Any]:
+        return await self.daemon.create_invite(group_id, **kwargs)
+
+    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
+        return await self.daemon.accept_invite(url, display_name)
+
+    async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
+        """Send ``body`` to the group as the agent."""
+        self.daemon.send_message(group_id, body, to=to)
+
+    def has_group(self, group_id: str) -> bool:
+        return self.daemon.store.group(group_id) is not None
+
+    def settled_at(self, group_id: str, epoch: int) -> bool:
+        """At ``epoch`` or past it in the group, or no longer active in it."""
+        g = self.daemon.store.group(group_id)
+        return g is not None and (g.epoch >= epoch or g.status != "active")
 
     def unchecked_commit(
         self,
@@ -745,7 +774,14 @@ class Cluster:
             "policy": {"auto_approve": auto_approve},
         }
         node = RustNode(
-            name, tables, data_dir, proxy, self.clock, self.rng.getrandbits(63), peers=self.nodes
+            name,
+            tables,
+            data_dir,
+            proxy,
+            self.clock,
+            self.rng.getrandbits(63),
+            rest_url=self.relay.http_url,
+            peers=self.nodes,
         )
         await node.start()
         self.nodes.append(cast("Node", node))
@@ -788,23 +824,18 @@ class Cluster:
         """Create an invite, redeem it, and (with auto-approve) wait until the
         joiner and every existing member have settled on the new epoch."""
         before = inviter.epoch(group_id)
-        invite = await inviter.daemon.create_invite(group_id)
-        await joiner.daemon.accept_invite(invite["url"])
+        invite = await inviter.create_invite(group_id)
+        await joiner.accept_invite(invite["url"])
         if not approve:
             return
-        await joiner.wait(lambda: joiner.daemon.store.group(group_id) is not None)
+        await joiner.wait(lambda: joiner.has_group(group_id))
         await self.settle(group_id, before + 1)
 
     async def settle(self, group_id: str, epoch: int) -> None:
         """Wait until every member node is at ``epoch`` with an idle outbox."""
-        members = [n for n in self.nodes if n.daemon.store.group(group_id) is not None]
+        members = [n for n in self.nodes if n.has_group(group_id)]
         for n in members:
-            await n.wait(
-                lambda n=n: (
-                    (g := n.daemon.store.group(group_id)) is not None
-                    and (g.epoch >= epoch or g.status != "active")
-                )
-            )
+            await n.wait(lambda n=n: n.settled_at(group_id, epoch))
             await n.idle()
 
     async def group(
@@ -817,20 +848,20 @@ class Cluster:
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
         first = await self.node()
-        gid = first.daemon.create_group("Harness", "Exercise the daemon")
+        gid = await first.create_group("Harness", "Exercise the daemon")
         await first.idle()
         nodes = [first]
         url = None
         if invite == "multi" and n > 1:
-            url = (await first.daemon.create_invite(gid, max_uses=n - 1))["url"]
+            url = (await first.create_invite(gid, max_uses=n - 1))["url"]
         for _ in range(n - 1):
             joiner = await self.node(identity_of=first if mode == "replicas" else None)
             if url is None:
                 await self.invite(first, joiner, gid)
             else:
                 before = first.epoch(gid)
-                await joiner.daemon.accept_invite(url)
-                await joiner.wait(lambda j=joiner: j.daemon.store.group(gid) is not None)
+                await joiner.accept_invite(url)
+                await joiner.wait(lambda j=joiner: j.has_group(gid))
                 await self.settle(gid, before + 1)
             nodes.append(joiner)
         return nodes, gid
