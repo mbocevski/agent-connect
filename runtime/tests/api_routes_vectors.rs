@@ -55,6 +55,7 @@ const FILES: &[&str] = &[
     "runtime-api-routes-group-info.json",
     "runtime-api-routes-group-info-tier.json",
     "runtime-api-routes-rules.json",
+    "runtime-api-routes-connections.json",
 ];
 
 fn testdata(name: &str) -> PathBuf {

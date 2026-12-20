@@ -49,12 +49,14 @@ const BODY_DEPTH: usize = 64;
 /// binds its names as it lands.
 pub const BOUND: &[&str] = &[
     "_accept",
+    "_agent_introductions",
     "_audit",
     "_create_group",
     "_create_invite",
     "_events",
     "_group_info",
     "_inspect",
+    "_introduce",
     "_leave",
     "_list_groups",
     "_owner",
@@ -74,12 +76,14 @@ pub const BOUND: &[&str] = &[
     "_status",
     "_stay",
     "_transcript",
+    "_trust_connections",
+    "_trust_revoke",
+    "_trust_revoke_introduced",
 ];
 
 /// The table's handler names not served on the node yet: their routes
 /// answer 501 `not_ported`.
 pub const NOT_PORTED: &[&str] = &[
-    "_agent_introductions",
     "_approve",
     "_approve_message",
     "_claim_domain",
@@ -89,7 +93,6 @@ pub const NOT_PORTED: &[&str] = &[
     "_deliveries_release",
     "_floor",
     "_held_message",
-    "_introduce",
     "_knock",
     "_knock_inspect",
     "_knocks",
@@ -112,9 +115,6 @@ pub const NOT_PORTED: &[&str] = &[
     "_succession_present",
     "_succession_vote",
     "_succession_withdraw",
-    "_trust_connections",
-    "_trust_revoke",
-    "_trust_revoke_introduced",
     "_verify",
 ];
 
