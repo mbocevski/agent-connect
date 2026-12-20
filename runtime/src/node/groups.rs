@@ -365,6 +365,11 @@ pub(super) fn group_failure(seam: Option<&str>, group_id: &str, e: GroupError) -
             group_id: Some(group_id.to_owned()),
             reason: why,
         },
+        GroupError::Locked => Failure {
+            kind: Kind::WaitsUnbounded,
+            group_id: Some(group_id.to_owned()),
+            reason: "keystore".into(),
+        },
     }
 }
 

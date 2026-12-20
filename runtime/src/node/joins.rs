@@ -31,7 +31,7 @@ use crate::approvals::ApproveHost;
 use crate::commit::Built;
 use crate::groups::GroupError;
 use crate::joins::add::{AddError, AddHost, build_add};
-use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
 use crate::store::invites::{self, InviteRow};
 use crate::trust::Introduced;
 
@@ -104,22 +104,24 @@ pub(super) fn room<T: Transport + 'static, M: Timer + 'static>(
 }
 
 /// The invite with its secret from the keystore (`_invite_object`):
-/// `None` when the keystore holds none. A keystore that fails is a passing
-/// failure; a stored invite id or secret that isn't one, or an expiry
-/// before 1970, is a row nothing can be built on.
+/// `None` when the keystore holds none. A keystore that can't be read now
+/// waits for its unlock; a stored invite id or secret that isn't one, or
+/// an expiry before 1970, is a row nothing can be built on.
 ///
 /// # Errors
 ///
-/// `Failed` for the keystore's failure, `Corrupt` for such a row.
+/// `Locked` for a keystore that can't be read now, `Failed` for a name it
+/// refuses, `Corrupt` for such a row.
 pub(super) fn invite_object<T: Transport + 'static, M: Timer + 'static>(
     node: &Node<T, M>,
     invite: &InviteRow,
 ) -> Result<Option<Invite>, GroupError> {
     let name = format!("invite/{}", invite.invite_id);
-    let Some(secret) = node
-        .keys()
-        .get(&name)
-        .map_err(|_| GroupError::Failed("keystore".into()))?
+    let Some(secret) = node.keys().get(&name).map_err(|e| match e {
+        // A name the keystore refuses is the code's, never its state's.
+        KeyStoreError::Name => GroupError::Failed("keystore".into()),
+        KeyStoreError::Backend(_) => GroupError::Locked,
+    })?
     else {
         return Ok(None);
     };
@@ -143,7 +145,8 @@ pub(super) fn invite_object<T: Transport + 'static, M: Timer + 'static>(
 
 /// Build the Add of `request_id`'s approved join in `group_id`, in a
 /// transaction of its own that commits unless the Add failed in a way that
-/// may pass ([`AddError::Failed`], or a seam: then it rolls back).
+/// may pass ([`AddError::Failed`], [`AddError::Locked`], or a seam: then it
+/// rolls back).
 ///
 /// # Errors
 ///
@@ -161,17 +164,17 @@ pub(super) fn build_join_add<T: Transport + 'static, M: Timer + 'static>(
         let host = JoinAddHost::new(t);
         let built = build_add(&host, &mut **t.lend(), group_id, request_id);
         let why = match (host.seam(), built) {
-            (Some(port), _) => format!("not_ported: {port}"),
-            (None, Err(AddError::Failed(why))) => why,
+            (Some(port), _) => AddError::Failed(format!("not_ported: {port}")),
+            (None, Err(e @ (AddError::Failed(_) | AddError::Locked))) => e,
             (None, other) => return Ok(other),
         };
         rolled_back.set(Some(why));
         Err(storage("rolled back"))
     });
     done.unwrap_or_else(|failure| {
-        Err(AddError::Failed(
-            rolled_back.take().unwrap_or(failure.reason),
-        ))
+        Err(rolled_back
+            .take()
+            .unwrap_or(AddError::Failed(failure.reason)))
     })
 }
 
@@ -550,19 +553,19 @@ mod tests {
         w.node.stop().await;
     }
 
-    /// A keystore that can't be read is a failure that may pass: the whole
-    /// of it rolls back and the commit worker tries again.
+    /// A keystore that can't be read waits for its unlock: the whole of it
+    /// rolls back and the commit worker tries again, uncounted.
     #[tokio::test(flavor = "current_thread")]
     async fn a_locked_keystore_rolls_the_add_back() {
         let w = world("locked");
         approved(&w, "r1", true, true);
         w.keys.failing.store(true, Ordering::SeqCst);
         let failed = build_join_add(&w.node, &w.group, "r1").unwrap_err();
-        assert!(
-            matches!(&failed, AddError::Failed(why) if why == "keystore"),
-            "{failed:?}"
+        assert!(matches!(&failed, AddError::Locked), "{failed:?}");
+        assert_eq!(
+            failed.not_built(),
+            Some(NotBuilt::Retry(crate::send::Stop::Transient))
         );
-        assert_eq!(failed.not_built(), None);
         assert_eq!(status(&w, "r1"), "approving");
         w.keys.failing.store(false, Ordering::SeqCst);
         assert!(
@@ -873,15 +876,20 @@ mod tests {
     }
 
     /// A join's Add whose build keeps failing in a way that may pass (a
-    /// keystore that stays locked) runs again, each try counted, until the
-    /// tries run out: then its row ends, not built, its approval fails, and
-    /// the group's commit lane goes on to what follows it rather than wait
-    /// for ever.
+    /// store that can't read its invite) runs again, each try counted,
+    /// until the tries run out: then its row ends, not built, its approval
+    /// fails, and the group's commit lane goes on to what follows it rather
+    /// than wait for ever.
     #[tokio::test(flavor = "current_thread")]
     async fn a_join_add_that_keeps_failing_ends_not_built() {
         let w = world("tries");
         approved(&w, "r1", true, true);
-        w.keys.failing.store(true, Ordering::SeqCst);
+        w.node
+            .tx(|tx| {
+                tx.execute("ALTER TABLE invites RENAME TO invites_away", &[])
+                    .map(drop)
+            })
+            .unwrap();
         let (now, group) = (w.node.now_secs(), w.group.clone());
         let intent =
             crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
@@ -912,6 +920,53 @@ mod tests {
             "failed",
             "never built: its approval failed"
         );
+        w.node.stop().await;
+    }
+
+    /// A join's Add whose keystore is locked waits for the human to unlock
+    /// it, uncounted, however many tries that takes (`_waits_unbounded`):
+    /// its row runs again past the commit tries, never ending not built,
+    /// and the approval stands. Once the keystore unlocks, the Add is built.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_add_waits_for_a_locked_keystore_however_long() {
+        let w = world("waits");
+        approved(&w, "r1", true, true);
+        w.keys.failing.store(true, Ordering::SeqCst);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        let intent =
+            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
+        let seq = w
+            .node
+            .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
+            .unwrap();
+        let row = || {
+            w.node
+                .tx(|tx| {
+                    Ok((
+                        crate::store::outbox::get(tx, seq)?.unwrap(),
+                        crate::store::groups::get(tx, &group)?.unwrap(),
+                    ))
+                })
+                .unwrap()
+        };
+        let committer = super::super::commits::Committer::new(&w.node);
+        for attempt in 1..=2 * crate::outbox::MAX_COMMIT_ATTEMPTS {
+            let (r, g) = row();
+            let ran = committer.run(&r, &g).await;
+            assert_eq!(ran, Err(crate::send::Stop::Transient), "try {attempt}");
+        }
+        assert_eq!(status(&w, "r1"), "approving", "the approval stands");
+        let failed = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(
+            matches!(failed.not_built(), Some(NotBuilt::Retry(_))),
+            "uncounted: {failed:?}"
+        );
+        w.keys.failing.store(false, Ordering::SeqCst);
+        assert!(
+            build_join_add(&w.node, &w.group, "r1").is_ok(),
+            "built once the keystore unlocks"
+        );
+        assert_eq!(status(&w, "r1"), "approving");
         w.node.stop().await;
     }
 }

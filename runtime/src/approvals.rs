@@ -162,7 +162,9 @@ pub fn approve(
         let approval = match approved(h, tx, request_id) {
             Ok(approval) => approval,
             Err(refused @ GroupError::Refused(_)) => return Ok(Err(refused)),
-            Err(e @ (GroupError::Failed(_) | GroupError::Corrupt(_))) => return Err(Failed(e)),
+            Err(e @ (GroupError::Failed(_) | GroupError::Corrupt(_) | GroupError::Locked)) => {
+                return Err(Failed(e));
+            }
         };
         // The human lets this identity back in: a revoke of theirs no
         // longer holds its next joins here (a rule's included).

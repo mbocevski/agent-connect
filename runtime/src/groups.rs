@@ -414,6 +414,11 @@ pub enum GroupError {
     /// ([`crate::platform::StorageError::Corrupt`]): what reads it fails
     /// alone, never retried as a passing failure.
     Corrupt(String),
+    /// The keystore can't be read now: locked or unavailable, an OS
+    /// keyring nobody unlocked yet (`_waits_unbounded`). Waiting loses
+    /// nothing and the human unlocking it fixes it, so what needs it waits,
+    /// uncounted, for as long as that takes.
+    Locked,
 }
 
 impl From<crate::platform::StorageError> for GroupError {

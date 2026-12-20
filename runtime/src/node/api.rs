@@ -107,6 +107,7 @@ impl From<crate::groups::GroupError> for Stop {
             GroupError::Refused(e) => Self::Refused(e),
             GroupError::Failed(why) => Self::Storage(StorageError::Backend(why)),
             GroupError::Corrupt(what) => Self::Storage(StorageError::Corrupt(what)),
+            GroupError::Locked => Self::Storage(StorageError::Backend("keystore".into())),
         }
     }
 }

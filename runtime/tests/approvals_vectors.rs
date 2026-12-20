@@ -150,6 +150,7 @@ fn answer(got: Result<Value, GroupError>) -> Value {
         Err(GroupError::Failed(why) | GroupError::Corrupt(why)) => {
             panic!("a failure the Python didn't have: {why}")
         }
+        Err(GroupError::Locked) => panic!("a failure the Python didn't have: keystore"),
     }
 }
 

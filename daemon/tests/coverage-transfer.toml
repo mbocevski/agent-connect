@@ -808,6 +808,21 @@ candidates = [
 ]
 note = "A build that fails with the core's transient kind once runs the row again, nothing sent, and is built the next time."
 
+["test_build_retry.py::test_a_build_that_meets_a_locked_keystore_waits_however_long"]
+area = "build_retry"
+reaches = "uses NotConnectedError from agentconnect.relay"
+status = "covered"
+covered_by = [
+    "runtime/src/node/joins.rs::a_join_add_waits_for_a_locked_keystore_however_long",
+    "runtime/src/node/commits.rs::a_joins_add_is_the_joins_builders",
+]
+candidates = [
+    "runtime/src/node/joins.rs::a_join_add_waits_for_a_locked_keystore_however_long",
+    "runtime/src/node/join_requests/tests.rs::a_request_waits_for_a_locked_keystore",
+    "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
+]
+note = "A build that meets a locked keystore runs the row again past MAX_COMMIT_ATTEMPTS, uncounted and never failed, and is built once the keystore unlocks; a name the keystore refuses is no wait."
+
 ["test_build_retry.py::test_a_build_that_panics_every_time_fails_its_row_once_the_tries_run_out"]
 area = "build_retry"
 reaches = "reads private runtime._engine"

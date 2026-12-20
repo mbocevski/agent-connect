@@ -196,6 +196,7 @@ fn answered(e: GroupError) -> ApiError {
     match e {
         GroupError::Refused(e) => e,
         GroupError::Failed(why) | GroupError::Corrupt(why) => internal(&why),
+        GroupError::Locked => internal("keystore"),
     }
 }
 

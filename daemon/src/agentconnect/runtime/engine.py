@@ -6353,6 +6353,15 @@ class Engine:
             self._fail_codes[row.seq] = code
             self._fail_intent(intent, "not_built")
             return False
+        except Exception as e:
+            if not _waits_unbounded(e):
+                raise
+            # The keystore is locked or unavailable (a join's Add reads its
+            # invite's secret): the human unlocking it fixes it and waiting
+            # loses nothing, so the row runs again on its backoff with the
+            # intent kept, never counted toward its tries.
+            LOG.warning("commit_build_waits_for_keystore", intent=intent["type"])
+            raise TransientError(group.group_id, "keystore") from None
         payload["env"] = {
             "v": 0,
             "kind": "commit",
