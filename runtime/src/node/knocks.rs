@@ -1247,9 +1247,8 @@ fn not_built(f: Failure) -> NotBuilt {
     }
 }
 
-/// The node's `build` for a `knock_add` intent (`_build`'s knock branch):
-/// a knock no longer to add, or one the core refuses, fails the intent
-/// (`not_built`); a store that can't answer now postpones the row.
+/// The node's `build` for a `knock_add` intent (`_build`'s knock branch),
+/// its failures as [`add_not_built`] reads them.
 ///
 /// # Errors
 ///
@@ -1262,10 +1261,20 @@ pub(super) fn build_add<T: Transport + 'static, M: Timer + 'static>(
     let Some(host) = NodeKnockHost::new(node) else {
         return Err(NotBuilt::Retry(Stop::Transient));
     };
-    match owner::build_add(&host, gid, intent) {
-        Ok(built) => Ok(built),
-        Err(BuildError::Gone(_) | BuildError::Core(_)) => Err(NotBuilt::Other),
-        Err(BuildError::Failed(f)) => Err(not_built(f)),
+    owner::build_add(&host, gid, intent).map_err(add_not_built)
+}
+
+/// Why a knock's Add wasn't built, as `_build_commit` takes it: a knock no
+/// longer to add, or the core's refusal, fails the intent; a failure the
+/// core says may pass (its `transient` kind) is a "not now" counted
+/// toward the row's tries; the store's postpones the row.
+fn add_not_built(e: BuildError) -> NotBuilt {
+    match e {
+        BuildError::Core(e) if e.kind() == agentconnect_core::ErrorKind::Transient => {
+            NotBuilt::Transient
+        }
+        BuildError::Gone(_) | BuildError::Core(_) => NotBuilt::Other,
+        BuildError::Failed(f) => not_built(f),
     }
 }
 
@@ -2421,6 +2430,28 @@ mod tests {
                 text("[\"00000000000000bb\"]")
             ]]
         );
+    }
+
+    /// A knock's Add that met a failure the core says may pass (storage,
+    /// keys, randomness, internal) is retried, counted toward the row's
+    /// tries, as any commit's build is; the core's refusal and a knock gone
+    /// fail the intent.
+    #[test]
+    fn a_knock_add_the_core_may_build_later_is_retried() {
+        use agentconnect_core::Error;
+        for e in [
+            Error::Storage("disk".into()),
+            Error::StorageKey,
+            Error::Rng,
+            Error::Internal("x"),
+        ] {
+            assert_eq!(add_not_built(BuildError::Core(e)), NotBuilt::Transient);
+        }
+        assert_eq!(
+            add_not_built(BuildError::Core(Error::UnknownMember)),
+            NotBuilt::Other
+        );
+        assert_eq!(add_not_built(BuildError::Gone("gone")), NotBuilt::Other);
     }
 
     /// A knock no longer waiting, or one whose stored knock the core can't
