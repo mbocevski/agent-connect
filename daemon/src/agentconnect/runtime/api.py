@@ -1628,6 +1628,11 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     (409, "invite_not_open", "The invite was used up, revoked or never open."),
     (
         409,
+        "bad_invite",
+        "The relay's metadata for the invite isn't valid: its expiry isn't a time.",
+    ),
+    (
+        409,
         "set_aside",
         "Held message: it couldn't be read and was set aside (`held_set_aside`); it can't "
         "be read, approved or rejected.",

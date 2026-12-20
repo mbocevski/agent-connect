@@ -1612,7 +1612,12 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
         error = _relay_answer(answer)
         if error is not None:
             raise error
-        return {"status": case["meta_status"], "group_name": "Ops"} if name == "invite_meta" else {}
+        if name != "invite_meta":
+            return {}
+        meta = {"status": case["meta_status"], "group_name": "Ops"}
+        if "meta_expires" in case:
+            meta["expires_at"] = case["meta_expires"]
+        return meta
 
     async def register(meta: dict[str, Any]) -> Any:
         return await rest_call("register_invite", json.dumps(meta))
@@ -1806,6 +1811,13 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
         # An invite the relay says is used up, or in a state it has no
         # warning for.
         *({**accept, "meta_status": status} for status in ("exhausted", "expired")),
+        # An open invite whose expiry is a time is accepted; one whose expiry
+        # is present but no time (a string, null, negative, a bool, a
+        # fraction, past an i64) is refused, nothing kept.
+        *(
+            {**accept, "meta_status": "open", "meta_expires": expires}
+            for expires in (START + 600, 0, "600", None, -1, True, 1.5, 2**63)
+        ),
     ]
 
 

@@ -1,0 +1,1 @@
+- Accepting an invite whose metadata from the relay has an expiry that isn't a time (not a non-negative integer) is refused with `409 bad_invite`, and nothing is kept: before, the join stayed pending, as housekeeping lapses a join only at an integer expiry, so a relay or inviter could keep it waiting for good.

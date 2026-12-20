@@ -474,6 +474,15 @@ OUTBOUND_PROBLEMS = {
 }
 
 
+def _expiry_ok(meta: dict[str, Any]) -> bool:
+    """Whether an invite's inspected metadata has no ``expires_at``, or a
+    time: a non-negative integer that fits an i64 (``bool`` isn't one)."""
+    if "expires_at" not in meta:
+        return True
+    expires = meta["expires_at"]
+    return type(expires) is int and 0 <= expires <= 2**63 - 1
+
+
 def _core_error(e: Exception) -> str:
     """What a core failure means for the message, by the error's kind: a
     panic (``CoreError``) and storage, key, randomness or internal failures
@@ -6979,6 +6988,10 @@ class Engine:
         meta = info["meta"]
         if meta.get("status") != "open":
             raise DaemonError("invite_not_open", info["warning"] or "invite is not open")
+        if not _expiry_ok(meta):
+            # A relay or inviter could otherwise keep the join pending for
+            # ever: housekeeping lapses a join only at an integer expiry.
+            raise DaemonError("bad_invite", "the invite's expiry isn't a time")
         name = display_name or self.config.display_name
         try:
             request = self.client.create_join_request(link, name)
