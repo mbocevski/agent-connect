@@ -184,11 +184,11 @@ async fn the_answer_is_the_queued_messages() {
     assert_eq!(payload["inner"]["body"]["contextId"], json!(group));
 }
 
-/// A step whose port hasn't landed (a hold, here) answers `501
-/// not_ported` naming it, and nothing is queued; a body that isn't an
-/// object is refused before anything.
+/// A message in a `moderated` group goes: whom it asks is the floor
+/// register's, read on the route's transaction, and one row is queued. A
+/// body that isn't an object is refused before anything.
 #[tokio::test(flavor = "current_thread")]
-async fn a_seam_answers_not_ported_and_queues_nothing() {
+async fn a_moderated_groups_message_is_queued_and_a_bad_body_refused() {
     let (_dir, node, group) = node();
     flag(
         &node,
@@ -196,19 +196,22 @@ async fn a_seam_answers_not_ported_and_queues_nothing() {
         "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated') WHERE group_id = ?",
     );
     let before = queued(&node);
-    let e = node
-        .send_message(
-            &Caller::Agent,
-            &group,
-            &Json::from(&json!({"text": "hello"})),
-        )
-        .unwrap_err();
-    assert_eq!((e.status, e.code.as_str()), (501, "not_ported"));
-    assert_eq!(queued(&node), before);
+    let sent = Value::from(
+        &node
+            .send_message(
+                &Caller::Agent,
+                &group,
+                &Json::from(&json!({"text": "hello"})),
+            )
+            .unwrap(),
+    );
+    assert_eq!(sent["status"], "queued");
+    assert_eq!(queued(&node), before + 1);
     let e = node
         .send_message(&Caller::Agent, &group, &Json::from(&json!([1])))
         .unwrap_err();
     assert_eq!((e.status, e.code.as_str()), (400, "bad_request"));
+    assert_eq!(queued(&node), before + 1, "refused before anything");
 }
 
 /// A stale group (SPEC 9.5: its freshness set, no peer heard): the agent's
