@@ -13,6 +13,7 @@ proxy."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
 import socket
@@ -31,8 +32,9 @@ from agentconnect_harness.proxy import RelayProxy
 #: How often a wait reads the node again: it has no pulse to wait on.
 POLL = 0.001
 
-#: The longest a take from the delivery queue waits (its cap).
-MAX_TAKE_WAIT = 300.0
+#: How long one take from the delivery queue waits before the recorder
+#: takes again: short, so nothing of a test's node waits long after it.
+TAKE_WAIT = 0.5
 
 OK = 200
 NOT_FOUND = 404
@@ -150,24 +152,29 @@ class RustNode:
         await self.connected()
 
     async def stop(self) -> None:
-        if self.native is not None:
-            native, self.native = self.native, None
-            await native.stop()
-        if self._recording is not None:
-            # The queue closes with its node: the take answers empty.
-            recording, self._recording = self._recording, None
-            await asyncio.wait_for(recording, _wait())
-        shutil.rmtree(self._sockdir, ignore_errors=True)
+        try:
+            if self.native is not None:
+                native, self.native = self.native, None
+                await native.stop()
+        finally:
+            if self._recording is not None:
+                # The recorder awaits only its take, and a cancelled take
+                # leases nothing: so cancelling it never drops a message it
+                # recorded but hadn't acked. Collected whether the node's
+                # stop raised or not, so nothing of it outlives the test.
+                recording, self._recording = self._recording, None
+                recording.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await recording
+            shutil.rmtree(self._sockdir, ignore_errors=True)
 
     async def _record(self, queue: ac.DeliveryQueue) -> None:
         """Take what the node queues for its agent, record it and ack it,
-        as an attached MCP session would, until the queue closes."""
-        while True:
-            lease, items, _more = await queue.take(wait_secs=MAX_TAKE_WAIT)
+        as an attached MCP session would, until the node stops."""
+        while self.native is not None:
+            lease, items, _more = await queue.take(wait_secs=TAKE_WAIT)
             if not lease:
-                if not items and self.native is None:
-                    return  # closed: the node stopped
-                continue  # the wait ran out
+                continue  # the wait ran out, or the queue closed
             for _, payload in items:
                 self.adapter.deliveries.append(delivery_of(json.loads(payload)))
             queue.ack(lease, [i for i, _ in items])
