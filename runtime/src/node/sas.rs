@@ -595,6 +595,7 @@ pub(super) mod tests {
     use crate::inbound::Kind;
     use crate::node::test_support::{Native, node};
     use crate::node::tx::InTx;
+    use crate::node::tx::step_tests::then_panic;
     use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
     use crate::sas::run::RunError;
     use crate::tokens::HumanDigest;
@@ -715,10 +716,7 @@ pub(super) mod tests {
         // the transaction: the run is put back, the transaction commits.
         node.transact(None, |t| {
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = t.step(|| -> Result<(), Failure> {
-                    start(t)?;
-                    panic!("the step panics")
-                });
+                let _ = t.step(|| then_panic(true, || start(t)));
             }));
             assert!(caught.is_err());
             assert!(t.sas_mark.borrow().is_none(), "as if never touched");
@@ -1039,12 +1037,13 @@ pub(super) mod tests {
         let human = HumanDigest::for_tests(token);
         let human = human.admit(token).unwrap();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            node.transact(None, |t| -> Result<(), Failure> {
-                node.with_runs(t, Some(&group), |h, runs| {
-                    run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
-                    Ok(())
-                })?;
-                std::panic::panic_any("in the body")
+            node.transact(None, |t| {
+                then_panic(true, || {
+                    node.with_runs(t, Some(&group), |h, runs| {
+                        run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                        Ok(())
+                    })
+                })
             })
         }));
         assert!(panicked.is_err());

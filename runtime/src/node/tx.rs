@@ -716,7 +716,7 @@ mod tests {
 
 /// What a failed step ([`InTx::step`]) keeps and gives back.
 #[cfg(test)]
-mod step_tests {
+pub(super) mod step_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -909,20 +909,17 @@ mod step_tests {
             (node.delivery_wakes(), node.outbox_wakes(), node.pulses());
         node.transact(Some("probe"), |t| {
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = t.step(|| -> Result<(), Failure> {
-                    t.stored(|tx| crate::store::kv::set(tx, "step_probe", "kept?"))?;
-                    raise(t, &group, 1)?;
-                    t.forget_group_later(&group);
-                    t.wake_delivery();
-                    t.wake_outbox();
-                    let (ran, undone) = (Arc::clone(&ran), Arc::clone(&undone));
-                    after_commit::after_commit(Box::new(move || {
-                        ran.fetch_add(1, Ordering::SeqCst);
-                    }));
-                    after_commit::on_rollback(Box::new(move || {
-                        undone.fetch_add(1, Ordering::SeqCst);
-                    }));
-                    panic!("the step panics");
+                let _ = t.step(|| {
+                    then_panic(true, || {
+                        t.stored(|tx| crate::store::kv::set(tx, "step_probe", "kept?"))?;
+                        raise(t, &group, 1)?;
+                        t.forget_group_later(&group);
+                        t.wake_delivery();
+                        t.wake_outbox();
+                        after_commit::after_commit(counting(&ran));
+                        after_commit::on_rollback(counting(&undone));
+                        Ok(())
+                    })
                 });
             }));
             assert!(caught.is_err(), "the panic goes on");
@@ -944,6 +941,41 @@ mod step_tests {
         assert_eq!(node.pulses(), pulses);
         assert_eq!(ran.load(Ordering::SeqCst), 0, "its action never runs");
         assert_eq!(undone.load(Ordering::SeqCst), 1, "its undo runs");
+        // The same step answering instead keeps its write and its action.
+        node.transact(Some("probe"), |t| {
+            t.step(|| {
+                then_panic(false, || {
+                    t.stored(|tx| crate::store::kv::set(tx, "step_probe", "kept"))?;
+                    after_commit::after_commit(counting(&ran));
+                    Ok(())
+                })
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM kv WHERE key = 'step_probe'"),
+            [[SqlValue::Integer(1)]]
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "its action runs");
+    }
+
+    /// `body`'s answer, then, when `panics`, a panic: a step that panics
+    /// after what it did, or the same step answering.
+    pub(in crate::node) fn then_panic<R>(
+        panics: bool,
+        body: impl FnOnce() -> Result<R, Failure>,
+    ) -> Result<R, Failure> {
+        let answer = body()?;
+        assert!(!panics, "the step panics");
+        Ok(answer)
+    }
+
+    /// An action that adds one to `count` when it runs.
+    fn counting(count: &Arc<AtomicUsize>) -> after_commit::Action {
+        let count = Arc::clone(count);
+        Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
     }
 
     /// Nested steps: an inner step that fails drops only its own events,
