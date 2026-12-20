@@ -1592,6 +1592,63 @@ mod tests {
         assert!(woken.as_mut().poll(&mut cx).is_ready(), "the timer woke");
     }
 
+    /// After a merged commit that turned `freshness` off in a stale group:
+    /// the state goes, the human is told the group is fresh (`off`), and
+    /// the outbox is woken to send what it held, once the transaction
+    /// commits; one that rolls back wakes nothing and keeps the state, as
+    /// `Freshness.after_commit` does.
+    #[tokio::test]
+    async fn a_commit_turning_freshness_off_wakes_the_outbox_once_committed() {
+        let (_dir, node, group) = node();
+        let summary = pyjson::loads(br#"{"epoch": 2}"#, 4).unwrap();
+        let stale = |t: &InTx<'_, _, _>| {
+            let mut state = crate::freshness::State::new(BTreeSet::new(), BTreeSet::new());
+            state.turns = 1;
+            t.stored(|tx| kv::set(tx, &format!("freshness/{group}"), &state.to_json()))
+        };
+        let told = |node: &crate::node::test_support::Native| {
+            node.transact(None, |t| {
+                t.stored(|tx| {
+                    tx.query(
+                        "SELECT data FROM events WHERE group_id = ? AND type = 'group_fresh'",
+                        &[SqlValue::Text(group.clone())],
+                    )
+                })
+            })
+            .unwrap()
+        };
+        node.transact(None, |t| stale(t)).unwrap();
+        let wakes = node.outbox_wakes();
+        let rolled = node.transact(None, |t| {
+            let h = GroupsHost::new(t);
+            crate::node::apply::run_to_end(h.freshness_after_commit(&group, &summary, &[]))
+                .unwrap()
+                .unwrap();
+            Err::<(), _>(not_ported("roll back"))
+        });
+        assert!(rolled.is_err());
+        assert_eq!(node.outbox_wakes(), wakes, "rolled back: not woken");
+        assert_eq!(told(&node), Vec::<Vec<SqlValue>>::new(), "nothing told");
+        node.transact(None, |t| {
+            assert!(fresh_state(t, &group).is_some(), "kept");
+            let h = GroupsHost::new(t);
+            crate::node::apply::run_to_end(h.freshness_after_commit(&group, &summary, &[]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(h.seam(), None);
+            // Gone, stored empty as the Python's `_save(None)` stores it.
+            let raw = t.stored(|tx| kv::get(tx, &format!("freshness/{group}")))?;
+            assert_eq!(raw.as_deref(), Some(""), "the state goes");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once committed");
+        assert_eq!(
+            told(&node),
+            [vec![SqlValue::Text(r#"{"reason": "off"}"#.into())]]
+        );
+    }
+
     /// The hook wakes the timer only once its transaction commits.
     #[tokio::test]
     async fn the_hook_wakes_the_timer_only_after_the_commit() {
