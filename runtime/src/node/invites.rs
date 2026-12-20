@@ -237,10 +237,37 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             .map_err(|e| e.to_string())
     }
 
+    /// The join, in one transaction with the agent's bound counted again
+    /// (other accepts may have added theirs since the route counted): past
+    /// it nothing is added, the secret the accept kept is deleted, and the
+    /// accept is refused.
     fn add_join(&self, invite_id: &str, meta: &Json, display_name: &str) -> Result<(), GroupError> {
         let now = self.node.now_secs();
-        self.node
-            .stored(|tx| invites::add_join(tx, invite_id, meta, display_name, now))
+        let cap = self.agent_cap;
+        let added = self.node.stored(|tx| {
+            if cap {
+                let others = invites::pending_joins(tx)?
+                    .iter()
+                    .filter(|j| j.invite_id != invite_id)
+                    .count();
+                if others >= crate::invites::MAX_AGENT_PENDING_JOINS {
+                    return Ok(false);
+                }
+            }
+            invites::add_join(tx, invite_id, meta, display_name, now).map(|()| true)
+        })?;
+        if added {
+            return Ok(());
+        }
+        if self
+            .node
+            .keys()
+            .delete(&format!("join/{invite_id}"))
+            .is_err()
+        {
+            tracing::warn!(error = "KeyStoreError", "secret_not_forgotten");
+        }
+        Err(GroupError::Refused(crate::invites::too_many_joins()))
     }
 
     fn new_msg_id(&self) -> String {
@@ -261,7 +288,19 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The invites' host over this node.
     pub(super) fn invites_host(&self) -> NodeInvites<'_, T, M> {
-        NodeInvites { node: self }
+        NodeInvites {
+            node: self,
+            agent_cap: false,
+        }
+    }
+
+    /// The invites' host for the agent's accept: its join is added only
+    /// within the agent's pending joins' bound.
+    pub(super) fn agent_invites_host(&self) -> NodeInvites<'_, T, M> {
+        NodeInvites {
+            node: self,
+            agent_cap: true,
+        }
     }
 }
 
@@ -822,6 +861,61 @@ mod tests {
         let (taken, _) = accept(&human).await;
         assert_eq!(Value::from(&taken.unwrap())["status"], "pending");
         assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS + 1);
+    }
+
+    /// The bound holds however accepts interleave: two agent accepts that
+    /// both counted 63 others before either added its join, the second's
+    /// add (in the transaction that counts again) is refused, the secret it
+    /// kept deleted and no join added. Adding again a join already pending
+    /// replaces it and passes; the human's add passes at the bound.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_agents_bound_is_counted_again_where_the_join_is_added() {
+        let w = world();
+        let now = w.node.now_secs();
+        let meta = Json::Object(vec![("protocol".into(), Json::Number(0.into()))]);
+        let bound = crate::invites::MAX_AGENT_PENDING_JOINS;
+        w.node
+            .tx(|tx| {
+                for n in 1..bound {
+                    crate::store::invites::add_join(tx, &format!("seeded-{n}"), &meta, "Me", now)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let pending = || {
+            w.node
+                .tx(|tx| crate::store::invites::pending_joins(tx))
+                .unwrap()
+                .len()
+        };
+        let agent = w.node.agent_invites_host();
+        // The first of the two takes the last place.
+        w.keys.put("join/first", b"url").unwrap();
+        agent.add_join("first", &meta, "Me").unwrap();
+        assert_eq!(pending(), bound);
+        // The second, past the bound now: refused, its secret gone.
+        w.keys.put("join/second", b"url").unwrap();
+        let e = agent.add_join("second", &meta, "Me").unwrap_err();
+        let crate::groups::GroupError::Refused(e) = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!((e.status, e.code.as_str()), (409, "too_many_joins"));
+        assert_eq!(
+            e,
+            crate::invites::too_many_joins(),
+            "the same answer as the route's"
+        );
+        assert!(w.keys.get("join/second").unwrap().is_none());
+        assert_eq!(pending(), bound);
+        // A join already pending is replaced, not added: it passes.
+        agent.add_join("first", &meta, "Me").unwrap();
+        assert_eq!(pending(), bound);
+        // The human's isn't bounded.
+        w.node
+            .invites_host()
+            .add_join("human", &meta, "Me")
+            .unwrap();
+        assert_eq!(pending(), bound + 1);
     }
 
     /// The routes aren't the restricted tier's; a `ttl_secs` outside the

@@ -827,6 +827,21 @@ fn expiry_ok(meta: &Json, now: i64) -> bool {
 /// has no such bound.
 pub const MAX_AGENT_PENDING_JOINS: usize = 64;
 
+/// The agent's accept past [`MAX_AGENT_PENDING_JOINS`] (`409 too_many_joins`):
+/// the text says how pending joins end, and that the human may still
+/// accept, and nothing of which joins there are.
+#[must_use]
+pub fn too_many_joins() -> ApiError {
+    ApiError::new(
+        409,
+        "too_many_joins",
+        format!(
+            "this daemon has {MAX_AGENT_PENDING_JOINS} pending joins; each ends when it joins \
+             or its invite expires, and the human can still accept invites"
+        ),
+    )
+}
+
 /// Send the JoinRequest; the Welcome is processed when it arrives
 /// (`accept_invite`). It joins a new group: a Welcome for a group this
 /// daemon knows is refused.

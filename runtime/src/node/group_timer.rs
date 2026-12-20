@@ -89,8 +89,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
         revoke: &mut (dyn Delay + Send),
     ) -> Result<Option<f64>, GroupError> {
-        let revoke_again =
-            crate::groups::revoke_closed_invites(&NodeInvites { node: self }, revoke).await?;
+        let revoke_again = crate::groups::revoke_closed_invites(
+            &NodeInvites {
+                node: self,
+                agent_cap: false,
+            },
+            revoke,
+        )
+        .await?;
         let mut times: Vec<f64> = revoke_again.into_iter().collect();
         let now = self.now_secs();
         let expiry = self.stored(|tx| {
@@ -216,6 +222,9 @@ fn kind(e: &GroupError) -> &'static str {
 /// transaction.
 pub(super) struct NodeInvites<'n, T: Transport, M: Timer> {
     pub(super) node: &'n Node<T, M>,
+    /// The agent's accept: a join is added only while the agent's pending
+    /// joins' bound allows ([`crate::invites::MAX_AGENT_PENDING_JOINS`]).
+    pub(super) agent_cap: bool,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> InviteHost for NodeInvites<'_, T, M> {
@@ -409,7 +418,10 @@ mod tests {
         assert!(!woken(&node), "taken once");
         crate::receive::Dispatching::wake_groups(&node);
         assert!(woken(&node), "outside a transaction: at once");
-        InviteHost::wake(&NodeInvites { node: &node });
+        InviteHost::wake(&NodeInvites {
+            node: &node,
+            agent_cap: false,
+        });
         assert!(woken(&node), "the timer's own host");
         node.stop().await;
     }
@@ -817,7 +829,12 @@ mod tests {
         // A revocation whose `ts` can't be stored never reaches the relay:
         // a failure that stops the pass, never a relay's code (which a
         // pass would take as revoked).
-        let revoked = NodeInvites { node: &node }.revoke_invite("i").await;
+        let revoked = NodeInvites {
+            node: &node,
+            agent_cap: false,
+        }
+        .revoke_invite("i")
+        .await;
         assert_eq!(revoked, Err(RevokeFailure::Other("stopped".into())));
         assert_eq!(kind(&GroupError::Failed("x".into())), "Failed");
         assert_eq!(kind(&GroupError::Corrupt("x".into())), "Corrupt");
