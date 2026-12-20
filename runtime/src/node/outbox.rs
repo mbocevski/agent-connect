@@ -1097,6 +1097,15 @@ pub(super) mod tests {
         app.update_outbox(seq, None, Some("done")).unwrap();
         assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "done");
         app.bump_messages(&group).unwrap();
+        // After a step of the run failed, the cadence Update's commit isn't
+        // run either: the row waits, as after a seam.
+        let failed = App::new(&node);
+        failed.stop("a step");
+        let group_row = failed.group(&group).unwrap().unwrap();
+        assert_eq!(
+            failed.run_commit(&row, &group_row).await,
+            Err(Stop::Transient)
+        );
         node.stop().await;
     }
 
@@ -1819,10 +1828,7 @@ pub(super) mod tests {
         let human = super::super::api::Caller::Human(proof.admit("the human's token").unwrap());
         let me = node.me();
         let granted = node.grant_floor(&human, group, Some(&me)).unwrap();
-        match granted.get("msg_id") {
-            Some(Json::String(msg_id)) => msg_id.clone(),
-            other => panic!("{other:?}"),
-        }
+        Value::from(&granted)["msg_id"].as_str().unwrap().to_owned()
     }
 
     /// The register's holder, its pending own grants and its writes.
@@ -1839,16 +1845,11 @@ pub(super) mod tests {
         )
     }
 
-    fn floor_changed(node: &Memory) -> usize {
+    fn floor_changed(node: &Memory) -> Vec<Vec<SqlValue>> {
         query(
             node,
             "SELECT COUNT(*) FROM events WHERE type = 'floor_changed'",
         )
-        .first()
-        .map_or(0, |r| match r[0] {
-            SqlValue::Integer(n) => usize::try_from(n).unwrap(),
-            _ => 0,
-        })
     }
 
     /// A grant that passes its checks goes out (`FloorService.seal`,
@@ -1893,7 +1894,11 @@ pub(super) mod tests {
                 me
             ]]
         );
-        assert!(floor_changed(&node) >= 1, "the human was told");
+        assert_eq!(
+            floor_changed(&node),
+            [vec![SqlValue::Integer(1)]],
+            "the human was told"
+        );
     }
 
     /// A grant the relay refuses for good never went out (`unsent`): its
@@ -1916,7 +1921,11 @@ pub(super) mod tests {
         let (state, writes) = register(&node);
         assert_eq!(state, [vec![SqlValue::Null, SqlValue::Text("{}".into())]]);
         assert!(writes.is_empty(), "taken back: {writes:?}");
-        assert_eq!(floor_changed(&node), 2, "the grant, then its taking back");
+        assert_eq!(
+            floor_changed(&node),
+            [vec![SqlValue::Integer(2)]],
+            "the grant, then its taking back"
+        );
     }
 
     /// A grant the relay answers "not now" goes again from its stored
@@ -1948,5 +1957,29 @@ pub(super) mod tests {
         assert_eq!(resent, sent, "the stored envelope, byte for byte");
         let (_, writes) = register(&node);
         assert_eq!(writes.len(), 1, "one write, one counter: {writes:?}");
+    }
+
+    /// A grant whose register the store can't read as it is sealed waits:
+    /// the seal's transaction rolls back whole (no envelope stored, no write
+    /// taken, nothing told), nothing is sent, and the row stays queued for
+    /// another try.
+    #[tokio::test]
+    async fn a_grant_whose_register_cant_be_read_as_it_is_sealed_waits() {
+        let (_dir, node, group, mut peer) = connected().await;
+        moderated(&node, &group);
+        let msg_id = grant(&node, &group);
+        let told = floor_changed(&node);
+        write(&node, "DROP TABLE floor_writes");
+        step(&node).await;
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "still queued, nothing stored"
+        );
+        assert_eq!(floor_changed(&node), told, "nothing told");
+        assert!(
+            matches!(peer.from_runtime.try_recv(), Err(TryRecvError::Empty)),
+            "nothing sent"
+        );
     }
 }

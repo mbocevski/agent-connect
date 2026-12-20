@@ -539,6 +539,9 @@ mod tests {
             );
             let policy = Value::from(&host.policy(&group).unwrap());
             assert_eq!(policy["floor"], "free");
+            // A group id that isn't base64 is the core's refusal, never read
+            // as another group.
+            assert!(matches!(host.policy("not base64!"), Err(Error::Host(_))));
             let members = host.client_members(&group).unwrap();
             assert_eq!(members.len(), 1);
             assert_eq!(members[0].identity, node.me());
@@ -1163,6 +1166,35 @@ mod tests {
         assert_eq!(got.kind, Kind::Transient, "{got:?}");
         let got = failed("UPDATE floor_state SET state = '{\"facts\": 5}'");
         assert_eq!((got.kind, got.reason.as_str()), (Kind::Fails, "CorruptRow"));
+    }
+
+    /// A queued floor row that isn't what the send path writes (no message
+    /// id, or not an object) can't be sealed: it fails alone, its register
+    /// untouched.
+    #[tokio::test]
+    async fn a_floor_row_the_send_path_didnt_write_fails_alone() {
+        let (_dir, node, group) = node();
+        for (name, mut payload) in [
+            (
+                "no msg id",
+                pyjson::loads(br#"{"inner": {"body": {}}}"#, 8).unwrap(),
+            ),
+            ("not an object", pyjson::loads(br#"["msg_id"]"#, 8).unwrap()),
+            ("no inner", pyjson::loads(br#"{"msg_id": "m"}"#, 8).unwrap()),
+        ] {
+            let failed = node
+                .transact(None, |t| seal(t, &group, &mut payload, 0))
+                .unwrap_err();
+            assert_eq!(
+                (failed.kind, failed.reason.as_str()),
+                (Kind::Fails, "FloorState"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM floor_writes"),
+            [vec![SqlValue::Integer(0)]]
+        );
     }
 
     /// A seam the host hit is what the node reports, whatever the
