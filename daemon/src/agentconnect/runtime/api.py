@@ -1549,6 +1549,13 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "`wrong_directory`, `bad_door` and `stale_ts`: the directory's codes "
         "(directory/README.md).",
     ),
+    (
+        400,
+        "open_is_restricted",
+        "Rule: an open rule must use the restricted profile, so that a stranger never gets "
+        "the main agent's tools.",
+    ),
+    (400, "unknown_kind", "Rule: no rule of this kind can be created yet."),
     (401, "auth_failed", "The bearer token is missing or wrong."),
     (
         403,
@@ -1674,6 +1681,12 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     ),
     (
         409,
+        "too_many_joins",
+        "Accept: the agent already has 64 pending joins; each ends when it joins, fails or "
+        "its invite expires, and the human's accepts aren't capped.",
+    ),
+    (
+        409,
         "listing_exists",
         "Publish: the runtime already has another listing; withdraw it first.",
     ),
@@ -1691,6 +1704,94 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     (409, "listing_changed", "Knock: the listing changed since it was inspected."),
     (409, "already_pending", "Knock: a knock on this listing already waits for an answer."),
     (409, "door_closed", "Knock: the listing has no open door."),
+    (
+        409,
+        "already_decided",
+        "Held message: it was already approved, rejected or decided another way; the "
+        "message names its status.",
+    ),
+    (
+        409,
+        "directory_marks_full",
+        "Knock: this runtime keeps as many rollback marks for the directory as it allows; a "
+        "new listing from it isn't recorded or shown until older marks expire.",
+    ),
+    (409, "listing_has_open_rule", "Rule: an open rule already opens this listing's door."),
+    (
+        409,
+        "listing_says_human_approves",
+        "Rule: the listing says a human approves every connection, which an open rule would "
+        "make false; publish it again with the open-door sentence the message gives.",
+    ),
+    (
+        409,
+        "mismatch_in_progress",
+        "SAS mismatch: another mismatch action is already under way for this group (this "
+        "daemon allows one at a time).",
+    ),
+    (
+        409,
+        "needs_isolation",
+        "Standing rules, and the invites and introductions they approve, need the "
+        "separate-OS-user mode with a config file root owns (docs/isolation.md); here connections "
+        "stay a person's, one at a time.",
+    ),
+    (
+        409,
+        "needs_restricted_profile",
+        "Rule: `accept_agent` needs the restricted profile: an introduction an agent asked "
+        "for connects only into the restricted tier.",
+    ),
+    (
+        409,
+        "no_restricted_endpoint",
+        "Rule: no restricted endpoint is configured; set `isolation.restricted_users` "
+        "(docs/isolation.md).",
+    ),
+    (409, "not_a_pair", "Introduce: introductions are made in a group of exactly two identities."),
+    (
+        409,
+        "not_sent",
+        "Send or introduce: nothing can be sent to this group right now, because a member's "
+        "removal hasn't landed yet.",
+    ),
+    (
+        409,
+        "one_hop",
+        "Rule: a peer connected only by an introduction or an open door can't introduce; "
+        "pin it first if you trust it.",
+    ),
+    (
+        409,
+        "out_of_sync",
+        "Create invite: the group is out of sync, so no one could join through it; start a "
+        "new group.",
+    ),
+    (
+        409,
+        "over_ceiling",
+        "Rule: the rule is past its kind's ceiling, or the rules together would approve "
+        "more new connections a day than the limit allows.",
+    ),
+    (
+        409,
+        "removal_in_flight",
+        "Abandon a removal: it is built and sent, so the relay may still take it; wait for "
+        "it to land or fail, then abandon.",
+    ),
+    (409, "rule_exists", "Rule: a rule with this name exists."),
+    (
+        409,
+        "stale",
+        "Introduce: the group is stale (too few members heard from lately); `confirm_stale` "
+        "sends the introduction anyway.",
+    ),
+    (
+        409,
+        "stale_preview",
+        "Rule or revoke: the rule, the change or the connections the peer introduced differ "
+        "from what the preview showed; preview again.",
+    ),
     (410, "listing_withdrawn", "Knock: the directory says the listing was withdrawn."),
     (413, "too_large", "The headers or the body (over 1 MiB) are too large."),
     (
@@ -1700,6 +1801,16 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "form, schema) or its door key is unusable. Also `listing_mismatch` (a listing "
         "for another name or directory) and `listing_rolled_back` (older than one this "
         "daemon has seen).",
+    ),
+    (
+        422,
+        "listing_mismatch",
+        "Knock: the directory served a listing for another name or directory.",
+    ),
+    (
+        422,
+        "listing_rolled_back",
+        "Knock: the directory served an older listing than one this runtime has seen.",
     ),
     (429, "too_many_knocks", "Knock: 8 knocks (`knock.max_outgoing`) already wait."),
     (
@@ -1716,6 +1827,11 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "didn't serve the listing.",
     ),
     (
+        502,
+        "relay_unreachable",
+        "The relay can't be reached: connection refused, a DNS failure or a timeout.",
+    ),
+    (
         503,
         "busy",
         "A connection whose request line and headers hadn't arrived was closed to make "
@@ -1724,6 +1840,13 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "with the agent token, 16 with the human token), or one OS user holds 16 event "
         "streams (separate-OS-user mode). Deliveries: `429` when 4 polls of the token "
         "wait already.",
+    ),
+    (
+        503,
+        "listing_unknown",
+        "Disable a rule: the rule is disabled, but whether its listing is still published "
+        "is unknown (it couldn't be read, or its withdrawal didn't finish); check the "
+        "listing's status.",
     ),
 )
 
