@@ -76,7 +76,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             # Wired, and expected to fail until the path its mark names is
             # ported: a pass shows.
             item.add_marker(
-                pytest.mark.xfail(strict=True, reason=f"rust: {_pending_reason(pending)}")
+                pytest.mark.xfail(strict=True, reason=f"rust: {_pending_reason(item, pending)}")
             )
         elif (
             _host_of(item) == "rust" and item.get_closest_marker("rust_wired") is None
@@ -95,8 +95,17 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         items[:] = kept
 
 
-def _pending_reason(marker: pytest.Mark) -> str:
-    """What a ``rust_pending`` mark waits on: its one argument, required."""
+def _pending_reason(item: pytest.Item, marker: pytest.Mark) -> str:
+    """What a ``rust_pending`` mark waits on: its one argument, required.
+    It goes only on a scenario in a wired file and not on a differential
+    one: there its expected failure, which takes any error, would hide one
+    that isn't the missing runtime."""
+    if (
+        item.get_closest_marker("rust_wired") is None
+        or item.get_closest_marker("differential") is not None
+    ):
+        msg = "rust_pending goes only on a scenario in a rust_wired file, never a differential one"
+        raise pytest.UsageError(msg)
     if len(marker.args) != 1 or not str(marker.args[0]).strip():
         msg = "rust_pending needs one reason: the difference or port it waits on"
         raise pytest.UsageError(msg)
@@ -146,7 +155,8 @@ async def cluster(
     """Runs each scenario once per host: ``daemon``, ``embedded``, ``rust``
     (expected to fail until ADR-011 ports the runtime) and ``browser``
     (expected to fail until the browser member runs it)."""
-    c = Cluster(relay, tmp_path, rng, host=str(request.param))
+    wired = request.node.get_closest_marker("rust_wired") is not None
+    c = Cluster(relay, tmp_path, rng, host=str(request.param), rust_wired=wired)
     try:
         yield c
     finally:

@@ -623,15 +623,19 @@ async def converged(nodes: list[Node], group_id: str) -> None:
 
 
 class Cluster:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         relay: RelayProcess,
         tmp: Path,
         rng: random.Random,
         host: str = "daemon",
         start: datetime | None = None,
+        *,
+        rust_wired: bool = False,
     ) -> None:
-        """``start`` is the fake clock's first reading (now, by default)."""
+        """``start`` is the fake clock's first reading (now, by default).
+        ``rust_wired``: the scenario's file runs on the Rust node; in any
+        other, a node on ``rust`` raises :class:`RustRuntimeMissingError`."""
         if host not in HOSTS:
             msg = f"unknown host {host}"
             raise ValueError(msg)
@@ -639,6 +643,7 @@ class Cluster:
         self.tmp = tmp
         self.rng = rng
         self.host = host
+        self.rust_wired = rust_wired
         self.clock = FakeClock(start or datetime.now(UTC).replace(microsecond=0))
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
@@ -669,14 +674,16 @@ class Cluster:
         name = name or f"n{len(self.nodes)}"
         if (host or self.host) == "rust":
             if (
-                identity_of is not None
+                not self.rust_wired
+                or identity_of is not None
                 or make_adapters
                 or serve_api
                 or options is not None
                 or overrides
             ):
-                # Not on the rust node yet: replicas, extra adapters, the
-                # Python server, Options seams and other config.
+                # Not on the rust node yet: a file not wired to it, and
+                # replicas, extra adapters, the Python server, Options
+                # seams and other config.
                 raise RustRuntimeMissingError
             return await self._rust_node(name, auto_approve, default_adapter, data_dir)
         proxy = RelayProxy(self.relay.ws_url)

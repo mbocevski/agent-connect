@@ -141,7 +141,11 @@ Scenario files are wired to the `rust` host one by one:
 - A wired scenario that fails on `rust` because a path isn't ported yet
   carries `@pytest.mark.rust_pending("<what it waits on>")`. It is a
   strict expected failure: the run reports the reason, and a pass fails
-  the run, so the mark comes off when the path lands.
+  the run, so the mark comes off when the path lands. Any failure counts
+  as the expected one, a hang to the test's timeout included, so an
+  `XFAIL` there says only that the scenario doesn't pass yet. The mark goes
+  only on a scenario in a wired file, never on a differential one: the
+  plugin refuses it elsewhere.
 
 A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
 on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
