@@ -300,20 +300,20 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
 mod tests {
     use crate::node::test_support::node;
 
-    /// The first seam the host reaches is the one it names: a later one
-    /// doesn't replace it.
+    /// Whether a group is stale is read on the transaction, not a seam: a
+    /// host that asked names no port.
     #[tokio::test(flavor = "current_thread")]
-    async fn the_first_seam_is_the_one_named() {
-        let (_dir, node, _group) = node();
-        let named = node
+    async fn asking_whether_a_group_is_stale_names_no_seam() {
+        use crate::introductions::IntroductionsHost;
+        let (_dir, node, group) = node();
+        let (stale, named) = node
             .transact(None, |t| {
                 let host = super::IntroHost::new(t);
-                let _ = host.hit("first");
-                let _ = host.hit("second");
-                Ok(host.seam())
+                Ok((host.is_stale(&group), host.seam()))
             })
             .unwrap();
-        assert_eq!(named, Some("first"));
+        assert!(!stale);
+        assert_eq!(named, None);
         node.stop().await;
     }
 }
