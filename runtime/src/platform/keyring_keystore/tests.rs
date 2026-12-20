@@ -119,6 +119,42 @@ fn put_new_refuses_an_existing_entry() {
     assert!(!store.delete("db_key").unwrap());
 }
 
+/// A keyring failure is told by its kind alone: the bytes, the text and
+/// the platform's own error it carries never reach the answer. Off macOS a
+/// call runs as it is, with no prompt to turn off.
+#[test]
+fn a_keyring_failure_is_told_by_its_kind() {
+    let leak = "user-and-secret-text";
+    let platform = || -> keyring::Error { keyring::Error::PlatformFailure(leak.into()) };
+    let cases = [
+        (platform(), "the keyring failed"),
+        (
+            keyring::Error::NoStorageAccess(leak.into()),
+            "the keyring is locked or unavailable",
+        ),
+        (
+            keyring::Error::BadEncoding(leak.as_bytes().to_vec()),
+            "an entry isn't text",
+        ),
+        (
+            keyring::Error::Ambiguous(Vec::new()),
+            "an entry is ambiguous",
+        ),
+        (keyring::Error::NoDefaultStore, "no usable keyring"),
+        (
+            keyring::Error::TooLong(leak.into(), 1),
+            "the keyring refused the request",
+        ),
+    ];
+    for (e, kind) in cases {
+        let told = failed(e).to_string();
+        assert_eq!(told, format!("keystore: keyring: {kind}"));
+        assert!(!told.contains(leak), "{told}");
+    }
+    assert!(!access_refused(&platform()));
+    assert_eq!(no_prompt(|| Ok(7)), Ok(7));
+}
+
 /// A refused name touches no entry; an entry that isn't base64 is refused
 /// by its kind; nothing names a user, a password or a secret.
 #[test]
@@ -185,23 +221,42 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     };
     let open = "import sys, pathlib; from agentconnect.keystore import open_keystore; \
                 k = open_keystore('keyring', pathlib.Path(sys.argv[1]));";
-    // The Rust writes, the Python reads.
-    store.put("identity", &secret).unwrap();
-    let read = python(&format!("{open} print(k.get('identity').hex())"));
-    assert_eq!(read.trim(), agentconnect_core::encoding::hex(&secret));
-    // The Python writes, the Rust reads; the Rust deletes.
+    // The Python writes; the Rust reads.
     python(&format!(
         "{open} k.put('instance', bytes.fromhex('{}'))",
         agentconnect_core::encoding::hex(&secret)
     ));
-    assert_eq!(
-        store.get("instance").unwrap().as_deref(),
-        Some(&secret.to_vec())
-    );
-    assert!(store.delete("instance").unwrap());
-    assert!(store.delete("identity").unwrap());
-    let gone = python(&format!("{open} print(k.get('instance'))"));
-    assert_eq!(gone.trim(), "None");
+    let read = store.get("instance");
+    // On macOS an entry trusts only the program that wrote it, and the
+    // Rust can't be asked whether to read the Python's: it is refused at
+    // once, never waited on, and says what to do. The Python reading the
+    // Rust's entry would wait on that prompt, so it isn't tried here.
+    #[cfg(target_os = "macos")]
+    {
+        let refused = read.unwrap_err().to_string();
+        assert!(refused.contains("Always Allow"), "{refused}");
+        python(&format!("{open} k.delete('instance')"));
+        // Its own entries it reads and deletes as ever.
+        store.put("identity", &secret).unwrap();
+        assert_eq!(
+            store.get("identity").unwrap().as_deref(),
+            Some(&secret.to_vec())
+        );
+        assert!(store.delete("identity").unwrap());
+    }
+    // Elsewhere each reads the other's: the Rust deletes the Python's, and
+    // the Python reads the Rust's.
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(read.unwrap().as_deref(), Some(&secret.to_vec()));
+        assert!(store.delete("instance").unwrap());
+        store.put("identity", &secret).unwrap();
+        let read = python(&format!("{open} print(k.get('identity').hex())"));
+        assert_eq!(read.trim(), agentconnect_core::encoding::hex(&secret));
+        assert!(store.delete("identity").unwrap());
+        let gone = python(&format!("{open} print(k.get('instance'))"));
+        assert_eq!(gone.trim(), "None");
+    }
 }
 
 /// The scope comes from the data directory's resolved path: opened through
