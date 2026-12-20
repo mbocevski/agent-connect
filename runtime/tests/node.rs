@@ -971,7 +971,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
         group_id: group.clone(),
         invite_id: None,
     };
-    assert!(node.atomically(vec![joined]).await.is_err());
+    node.atomically(vec![joined]).await.unwrap();
 
     // A frame whose message fails for good, its handlings exhausted, is
     // settled bare: marked failed under its unchecked key, then acked. Its
@@ -1299,14 +1299,14 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
             SqlValue::Text("failed".into()),
         ]]
     );
-    // A Welcome's: its group recorded out of sync is the joins' port.
+    // A Welcome's: its group is recorded out of sync.
     let welcome = JournalEntry {
         welcome: true,
         key: "welcome:PeerMailbox-0000000000/w".into(),
         ..entry
     };
     assert!(FrameFailing::joined(&node, &welcome).is_some());
-    assert!(!Frames::fail_entry_bare(&node, &welcome).await);
+    assert!(Frames::fail_entry_bare(&node, &welcome).await);
     // What a frame's settling and acking go through.
     FrameFailing::settle_recorded(&node, &env).await.unwrap();
     // A message recorded done is acked; so is a pending one while its

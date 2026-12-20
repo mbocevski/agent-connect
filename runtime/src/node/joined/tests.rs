@@ -457,3 +457,101 @@ fn a_secret_the_keystore_cant_delete_is_kept_or_logged() {
         [vec![("error".to_owned(), Value::from("StorageError"))]]
     );
 }
+
+/// A joined Welcome's journal entry settled bare (`_fail_entry_bare`, the
+/// last resort): in one transaction its message is marked failed and its
+/// group recorded out of sync (`_joined_out_of_sync`), so the human can
+/// see and leave it; the join is over, the entry consumed and the ended
+/// joins' secrets forgotten. For a group the store doesn't hold, the group
+/// is recorded from the core; for one it holds, marked. Regression: the
+/// node answered the joins' seam and the entry was never settled.
+#[tokio::test]
+async fn a_joined_welcomes_entry_settled_bare_records_its_group_out_of_sync() {
+    let (_dir, node, group) = node();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    for (held, invite_id, msg_id) in [(false, "inv-b1", "m-b1"), (true, "inv-b2", "m-b2")] {
+        if !held {
+            exec(
+                &node,
+                "DELETE FROM groups WHERE group_id = ?",
+                &[text(&group)],
+            );
+        }
+        pending_join(&node, invite_id);
+        let entry = bare_welcome(&gid, msg_id, invite_id);
+        assert!(
+            crate::journal::fail_entry_bare(&node, &entry).await,
+            "{msg_id}"
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT state FROM inbox WHERE msg_id = '{msg_id}'")
+            ),
+            [[text("failed")]],
+            "{msg_id}"
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT out_of_sync, out_of_sync_reason FROM groups WHERE group_id = '{group}'"
+                )
+            ),
+            [[SqlValue::Integer(1), text("welcome_failed")]],
+            "{msg_id}"
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT status FROM joins WHERE invite_id = '{invite_id}'")
+            ),
+            [[text("joined")]]
+        );
+        assert_eq!(node.keys().get(&format!("join/{invite_id}")).unwrap(), None);
+    }
+    assert_eq!(out_of_sync_events(&node).len(), 2, "told each time");
+}
+
+/// The group recorded out of sync and the message's failed mark are one
+/// transaction: if the group can't be recorded, the message isn't marked
+/// either (a later sight of it would take it as recorded and consume the
+/// entry with no group), the join stays pending with its secret, and the
+/// entry isn't settled.
+#[tokio::test]
+async fn a_bare_settle_whose_group_cant_be_recorded_keeps_nothing() {
+    let (_dir, node, group) = node();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    pending_join(&node, "inv-b3");
+    exec(&node, "ALTER TABLE events RENAME TO events_away", &[]);
+    let entry = bare_welcome(&gid, "m-b3", "inv-b3");
+    assert!(!crate::journal::fail_entry_bare(&node, &entry).await);
+    exec(&node, "ALTER TABLE events_away RENAME TO events", &[]);
+    assert_eq!(
+        query(&node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-b3'"),
+        [[SqlValue::Integer(0)]]
+    );
+    assert_eq!(
+        query(&node, "SELECT status FROM joins WHERE invite_id = 'inv-b3'"),
+        [[text("pending")]]
+    );
+    assert!(node.keys().get("join/inv-b3").unwrap().is_some());
+}
+
+/// A Welcome's journal entry for `gid` through `invite_id`, its envelope
+/// naming `msg_id`.
+fn bare_welcome(
+    gid: &[u8],
+    msg_id: &str,
+    invite_id: &str,
+) -> agentconnect_core::journal::JournalEntry {
+    agentconnect_core::journal::JournalEntry {
+        group_id: gid.to_vec(),
+        key: crate::envelope::journal_key("InviterMailbox-000000", msg_id),
+        welcome: true,
+        context: json!({"env": welcome(msg_id), "invite_id": invite_id})
+            .to_string()
+            .into_bytes(),
+        event: None,
+    }
+}
