@@ -767,6 +767,63 @@ mod tests {
         );
     }
 
+    /// The agent's accepts stop at its pending joins' bound: the accept
+    /// that makes the 64th pending join is taken, the next is refused
+    /// (`too_many_joins`, saying the human may still accept) with nothing
+    /// kept, and the human's accept past the bound is taken.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_agents_accepts_stop_at_its_pending_joins_bound() {
+        let w = world();
+        let now = w.node.now_secs();
+        let meta = Json::Object(vec![("protocol".into(), Json::Number(0.into()))]);
+        w.node
+            .tx(|tx| {
+                for n in 1..crate::invites::MAX_AGENT_PENDING_JOINS {
+                    crate::store::invites::add_join(tx, &format!("seeded-{n}"), &meta, "Me", now)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let pending = || {
+            w.node
+                .tx(|tx| crate::store::invites::pending_joins(tx))
+                .unwrap()
+                .len()
+        };
+        let accept = |caller| {
+            let w = &w;
+            async move {
+                let made = created(w, &Caller::Agent, json!({})).await;
+                let url = made["url"].as_str().unwrap().to_owned();
+                let invite_id = made["invite_id"].as_str().unwrap().to_owned();
+                answer(w, 200, json!({"status": "open"}));
+                let answered = w
+                    .node
+                    .accept_invite(caller, &body(&json!({"url": url})))
+                    .await;
+                (answered, invite_id)
+            }
+        };
+        let (taken, _) = accept(&Caller::Agent).await;
+        assert_eq!(Value::from(&taken.unwrap())["status"], "pending");
+        assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS);
+        let (refused, invite_id) = accept(&Caller::Agent).await;
+        let e = refused.unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "too_many_joins"));
+        assert!(
+            e.message.contains("the human can still accept"),
+            "{}",
+            e.message
+        );
+        assert!(w.keys.get(&format!("join/{invite_id}")).unwrap().is_none());
+        assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS);
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        let (taken, _) = accept(&human).await;
+        assert_eq!(Value::from(&taken.unwrap())["status"], "pending");
+        assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS + 1);
+    }
+
     /// The routes aren't the restricted tier's; a `ttl_secs` outside the
     /// core's bounds is refused; a `--pinned-only` invite needs the
     /// separate-OS-user mode.

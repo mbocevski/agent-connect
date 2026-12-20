@@ -825,3 +825,42 @@ async fn a_welcome_on_a_stopped_node_waits() {
     assert_eq!(waits.kind, Kind::Transient);
     assert_eq!(w.node.acks_sent(), acks);
 }
+
+/// At the agent's bound of pending joins, a Welcome none of them opens
+/// changes none of them and raises nothing: only its own inbox row is
+/// written, and it is acked.
+#[tokio::test]
+async fn a_welcome_matching_none_at_the_bound_writes_only_its_row() {
+    let w = world();
+    let ann = inviter(&w, "ann");
+    for _ in 0..crate::invites::MAX_AGENT_PENDING_JOINS {
+        pending(&w, &ann.invite(), "Trip");
+    }
+    let mut bea = inviter(&w, "bea");
+    let unknown = bea.invite();
+    let wrapped = bea.welcome(&w, &unknown);
+    let snapshot = |w: &World| {
+        (
+            one(
+                &w.node,
+                "SELECT invite_id, status, group_id FROM joins ORDER BY invite_id",
+            ),
+            one(&w.node, "SELECT COUNT(*) FROM events"),
+            one(&w.node, "SELECT key, value FROM kv ORDER BY key"),
+            one(&w.node, "SELECT COUNT(*) FROM groups"),
+        )
+    };
+    let before = snapshot(&w);
+    let inbox = one(&w.node, "SELECT COUNT(*) FROM inbox");
+    let acks = w.node.acks_sent();
+    w.node.route_env(&ann.env("w-1", &wrapped)).await.unwrap();
+    assert_eq!(snapshot(&w), before);
+    let SqlValue::Integer(n) = inbox[0][0] else {
+        panic!()
+    };
+    assert_eq!(
+        one(&w.node, "SELECT COUNT(*) FROM inbox"),
+        [[SqlValue::Integer(n + 1)]]
+    );
+    assert_eq!(w.node.acks_sent(), acks + 1);
+}

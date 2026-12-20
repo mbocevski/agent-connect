@@ -201,6 +201,20 @@ fn answered(e: GroupError) -> ApiError {
 }
 
 /// The route isn't the restricted tier's: it answers as the admission does.
+/// The agent's accept past [`invites::MAX_AGENT_PENDING_JOINS`]: the text
+/// says how they end, and that the human may still accept.
+fn too_many_joins() -> ApiError {
+    refuse(
+        409,
+        "too_many_joins",
+        &format!(
+            "this daemon has {} pending joins; each ends when it joins or its invite \
+             expires, and the human can still accept invites",
+            invites::MAX_AGENT_PENDING_JOINS
+        ),
+    )
+}
+
 fn not_for_the_tier() -> ApiError {
     refuse(404, "not_found", "no such endpoint")
 }
@@ -307,7 +321,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// `400 bad_request` for a field of the wrong type, a URL that isn't
     /// an invite link, or a request the core refuses; `403 human_only` for
-    /// the agent's rejoin; `wrong_relay`, `invite_not_open`,
+    /// the agent's rejoin; `409 too_many_joins` for the agent's accept
+    /// past its pending joins' bound; `wrong_relay`, `invite_not_open`,
     /// `not_rejoinable` or `rejoin_unverifiable`; `500 internal` for a
     /// failure.
     pub async fn accept_invite(&self, caller: &Caller<'_>, body: &Json) -> Result<Json, ApiError> {
@@ -329,8 +344,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             (Some(group_id), Some(human)) => {
                 invites::rejoin_by_invite(&host, &url, name, &group_id, human).await
             }
-            // `accept` refused a rejoin without the human token.
-            _ => invites::accept_invite(&host, &url, name).await,
+            (None, Some(_)) => invites::accept_invite(&host, &url, name).await,
+            // `accept` refused a rejoin without the human token: the agent's
+            // accept, refused past its pending joins' bound.
+            _ => {
+                let pending = self
+                    .tx(|tx| crate::store::invites::pending_joins(tx))
+                    .map_err(|f| internal(&f.reason))?;
+                if pending.len() >= invites::MAX_AGENT_PENDING_JOINS {
+                    return Err(too_many_joins());
+                }
+                invites::accept_invite(&host, &url, name).await
+            }
         }
         .map_err(answered)
     }
