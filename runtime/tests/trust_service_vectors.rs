@@ -208,8 +208,8 @@ fn run(h: &mut StandIn<'_>, human: &Human<'_>, op: &str, args: &Value) -> Result
     match op {
         "list" => rules::list(h, human),
         "get" => rules::get(h, human, name()),
-        "preview" => rules::preview(h, human, &args["body"]),
-        "commit" => rules::commit(h, human, &args["body"]),
+        "preview" => rules::preview(h, human, &Json::from(&args["body"])).map(|j| Value::from(&j)),
+        "commit" => rules::commit(h, human, &Json::from(&args["body"])).map(|j| Value::from(&j)),
         "remove" => rules::remove(h, human, name()),
         "disable" => {
             let options = DisableOptions {
@@ -218,7 +218,7 @@ fn run(h: &mut StandIn<'_>, human: &Human<'_>, op: &str, args: &Value) -> Result
                 withdraw: flag("withdraw"),
             };
             let done = rules::disable(h, human, name(), options)?;
-            let mut rule = done.rule;
+            let mut rule = Value::from(&done.rule);
             if let Some((directory, listing)) = done.withdraw_listing {
                 // The node's part, once the transaction commits: withdraw the
                 // listing if it is this daemon's withdrawable one.
@@ -324,7 +324,7 @@ fn with_rule(caps: &str, body: &Value) -> Error {
                 calls: Vec::new(),
                 fail_audit: false,
             };
-            out = rules::preview(&mut host, &human, body).err();
+            out = rules::preview(&mut host, &human, &Json::from(body)).err();
             Ok(())
         })
         .unwrap();
@@ -374,10 +374,10 @@ fn a_change_that_fails_part_way_writes_nothing() {
             calls: Vec::new(),
             fail_audit,
         };
-        let preview = rules::preview(&mut h, &human, body).unwrap();
+        let preview = Value::from(&rules::preview(&mut h, &human, &Json::from(body)).unwrap());
         let mut commit = body.clone();
         commit["hash"] = preview["hash"].clone();
-        rules::commit(&mut h, &human, &commit).map(drop)
+        rules::commit(&mut h, &human, &Json::from(&commit)).map(drop)
     };
     let rules_now = |store: &Store<SqlCipherStorage>| {
         store

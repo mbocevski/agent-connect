@@ -33,6 +33,7 @@ use agentconnect_runtime::delivery::{
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::Seeded;
+use agentconnect_runtime::node::api::Isolation;
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
     Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, Spawn, SqlValue, Storage,
@@ -53,6 +54,7 @@ const FILES: &[&str] = &[
     "runtime-api-routes-groups.json",
     "runtime-api-routes-group-info.json",
     "runtime-api-routes-group-info-tier.json",
+    "runtime-api-routes-rules.json",
 ];
 
 fn testdata(name: &str) -> PathBuf {
@@ -211,6 +213,14 @@ fn node(
             }) as Arc<dyn Adapter>
         })
         .collect();
+    if file["rules_active"].as_bool().unwrap() {
+        // As the separate-OS-user mode's start-up check sets it.
+        node.set_isolation(Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+    }
     if !adapters.is_empty() {
         let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
         let settings = Settings {

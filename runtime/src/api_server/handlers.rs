@@ -11,6 +11,7 @@
 mod groups;
 mod invites;
 mod reads;
+mod rules;
 mod safety;
 
 use crate::errors::ApiError;
@@ -65,6 +66,12 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_remove" => groups::remove(node, req),
         "_leave" => groups::leave(node, req),
         "_stay" => groups::stay(node, req),
+        "_rules" => rules::list(node, req),
+        "_rule" => rules::get(node, req),
+        "_rule_preview" => rules::preview(node, req),
+        "_rule_commit" => rules::commit(node, req),
+        "_rule_disable" => rules::disable(node, req),
+        "_rule_remove" => rules::remove(node, req),
         _ => return None,
     })
 }
@@ -92,6 +99,12 @@ pub(super) const SERVED: &[&str] = &[
     "_remove",
     "_leave",
     "_stay",
+    "_rules",
+    "_rule",
+    "_rule_preview",
+    "_rule_commit",
+    "_rule_disable",
+    "_rule_remove",
 ];
 
 /// A refusal of `status`, `code` and `message`.
