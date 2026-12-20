@@ -33,6 +33,7 @@ use agentconnect_core::sas::{self as core_sas, SasNonce};
 use serde_json::{Map, Value};
 
 use super::Node;
+use super::route::core_epoch_strict;
 use super::tx::InTx;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -177,15 +178,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         Ok(members::of(&**self.tx, group_id)?)
     }
 
-    /// `Engine._core_epoch`: 0 when the core can't say.
-    /// Strict: a failure that may pass is the caller's to try again; a
-    /// refusal reads as 0, as `_core_epoch` does.
+    /// The group's epoch to compare with (`Engine._core_epoch_strict`,
+    /// [`core_epoch_strict`]): a failure that may pass, a panic included, is
+    /// the caller's to try again; a refusal or a group the core doesn't
+    /// hold reads as 0.
     fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
-        match self.group(group_id, |g, _| Ok(g.epoch())) {
-            Ok(epoch) => Ok(epoch),
-            Err(e @ Error::Transient(_)) => Err(e),
-            Err(_) => Ok(0),
-        }
+        let Ok(gid) = b64_decode(group_id, "group_id") else {
+            return Ok(0);
+        };
+        let client = self
+            .t
+            .databases()
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        core_epoch_strict(&client, &gid).map_err(|e| core(&e))
     }
 
     fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
