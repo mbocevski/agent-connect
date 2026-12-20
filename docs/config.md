@@ -273,6 +273,10 @@ question: it stops at that read, either with an error that says the
 Keychain asks to allow this program access to the entry, or by waiting
 until access is allowed.
 
+The same error comes when the login Keychain is locked, as for a daemon
+that starts before anyone logs in: log in, or start the daemon after
+logging in.
+
 To let the daemon read the entry, do one of these once:
 
 - In Keychain Access, open the entry (service `agentconnect`), and under
@@ -280,6 +284,11 @@ To let the daemon read the entry, do one of these once:
   allowed.
 - Run the daemon once from a terminal on the Mac's desktop session, and
   choose Always Allow when macOS asks.
+
+While the daemon reads or writes the Keychain it turns macOS's Keychain
+prompts off for its whole process. A program that embeds it and also uses
+the Keychain itself (through Python's `keyring`, for example) may see one
+of its own Keychain calls fail at that moment instead of asking.
 
 On Linux the Secret Service doesn't ask per program, and the file keystore
 (`daemon.keystore = "file"`) has no such question.

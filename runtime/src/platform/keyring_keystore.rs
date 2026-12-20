@@ -155,11 +155,12 @@ pub fn keyring_usable() -> bool {
 /// The OS keyring, through the `keyring` crate's platform store.
 struct Native;
 
-/// What a refused access to an entry says: the Keychain asks the human to
-/// allow this program to read an entry another program wrote, and nobody
-/// can be asked ([`no_prompt`]).
-const ACCESS_REFUSED: &str = "the Keychain asks to allow this program access to the entry: \
-     allow it in Keychain Access, or run the daemon once interactively and choose Always Allow \
+/// What a refused access to an entry says: the Keychain would ask the human
+/// to allow this program to read an entry another program wrote, or to
+/// unlock the Keychain, and nobody can be asked ([`no_prompt`]).
+const ACCESS_REFUSED: &str = "the Keychain would ask before this program reads the entry: \
+     unlock the Keychain if it is locked, or allow this program access in Keychain Access, \
+     or run the daemon once interactively and choose Always Allow \
      (the daemon configuration guide, Keys)";
 
 /// Run a keyring call with the Keychain's prompts off, so a call that
@@ -171,7 +172,10 @@ const ACCESS_REFUSED: &str = "the Keychain asks to allow this program access to 
 ///
 /// The switch is the whole process's, and the guard turns prompts back on
 /// when it is dropped, so calls take it one at a time: no call's guard ends
-/// while another call runs.
+/// while another call runs. Being the process's, it also holds for any other
+/// Keychain call made meanwhile: in a host that embeds this runtime beside
+/// the Python keyring, a Python keyring call that comes while a Rust call
+/// runs fails at once rather than prompt.
 #[cfg(target_os = "macos")]
 fn no_prompt<R>(call: impl FnOnce() -> Result<R, KeyStoreError>) -> Result<R, KeyStoreError> {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

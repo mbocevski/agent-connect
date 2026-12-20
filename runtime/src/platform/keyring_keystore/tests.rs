@@ -231,7 +231,8 @@ fn opening_takes_the_scope_and_touches_no_entry() {
         KeyringKeyStore::open(&dir.path().join("gone")).unwrap_err(),
         KeyStoreError::Backend("the data directory can't be resolved".into())
     );
-    #[cfg(unix)]
+    // Only where the file system takes such a name: macOS (APFS) refuses it.
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt as _;
         let odd = dir
