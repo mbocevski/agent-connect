@@ -506,6 +506,13 @@ pub async fn run_app<H: AppHost + ?Sized>(
             if let Some(event) = event {
                 host.notify(event).await?;
             }
+        } else {
+            // Sealed on an earlier run, whose ceremony step may not have
+            // heard it (`on_sealed` failed after the seal committed): it
+            // hears now, before the stored envelope goes out. A run that
+            // already heard it is unchanged.
+            let sas = payload.get("sas").filter(|s| **s != Json::Null).cloned();
+            host.sas_on_sealed(sas.as_ref());
         }
         let env = payload.get("env").cloned().unwrap_or(Json::Null);
         let frame = Json::Object(vec![

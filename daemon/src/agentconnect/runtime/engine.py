@@ -5949,7 +5949,7 @@ class Engine:
             return PROPOSAL_PENDING
         return None
 
-    async def _run_app(self, row: OutboxRow, group: GroupRow) -> str:
+    async def _run_app(self, row: OutboxRow, group: GroupRow) -> str:  # noqa: PLR0912 - one branch per way a send goes
         if group.out_of_sync:
             self._fail_codes[row.seq] = "out_of_sync"
             return "failed"
@@ -5992,6 +5992,12 @@ class Engine:
                 self.sas.on_sealed(sas)
                 if event is not None:
                     await self._notify(event)
+            else:
+                # Sealed on an earlier run, whose ceremony step may not have
+                # heard it (``on_sealed`` failed after the seal committed):
+                # it hears now, before the stored envelope goes out. A run
+                # that already heard it is unchanged.
+                self.sas.on_sealed(payload.get("sas"))
             try:
                 await self._request({"t": "send", "env": payload["env"]}, payload["msg_id"])
             except RelayError as e:

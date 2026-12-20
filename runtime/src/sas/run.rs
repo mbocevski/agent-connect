@@ -1686,7 +1686,10 @@ pub fn on_sealed(h: &mut dyn Host, runs: &mut Runs, meta: Option<&Value>) -> Res
     let (Some(i), Some(SAS_REVEAL)) = meta_run(runs, meta) else {
         return Ok(());
     };
-    if runs.all[i].revealed {
+    // Heard once: a run that already heard its seal, or one that ended
+    // (a rolled-back step that spent its nonce ends it), is left as it is
+    // when its row goes out again from the stored envelope.
+    if runs.all[i].revealed || !runs.all[i].under_way() {
         return Ok(());
     }
     runs.all[i].revealed = true;

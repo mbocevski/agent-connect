@@ -15,7 +15,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime.engine import DaemonError, new_msg_id
+from agentconnect.runtime.engine import DaemonError, TransientError, new_msg_id
 from agentconnect.runtime.sas import (
     BUDGET,
     ENDED_KEEP_SECS,
@@ -374,6 +374,40 @@ async def test_one_run_per_pair_of_identities_and_labels(cluster: Cluster) -> No
         "peer": a.daemon.instance.instance_id_hex[:8],
     }
     assert seen_b["peer_instance"] == a.daemon.instance.instance_id_hex
+
+
+async def test_a_reveal_whose_seal_step_failed_completes_from_its_stored_envelope(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """A reveal whose seal committed (its envelope stored) and whose
+    ``Sas.on_sealed`` then failed goes out later from the stored envelope,
+    never sealed again: the run hears its seal before that send, and both
+    sides reach the same code. Hearing it once more changes nothing."""
+    (a, b), gid = await group(2)
+    sas = a.daemon.sas
+    real, failed = sas.on_sealed, []
+
+    def failing_once(meta: dict[str, Any] | None) -> None:
+        if meta is not None and meta.get("kind") == SAS_REVEAL and not failed:
+            failed.append(dict(meta))
+            raise TransientError(gid, "failpoint")
+        real(meta)
+
+    sas.on_sealed = failing_once
+    run_a = str(a.daemon.sas_start(gid, b.me)["run"])
+    run_b = str(b.daemon.sas_start(gid, a.me)["run"])
+    await a.wait(lambda: bool(failed))
+    stored = [
+        r for r in a.daemon.store.outbox() if (r.payload.get("sas") or {}).get("kind") == SAS_REVEAL
+    ]
+    assert len(stored) == 1, "the reveal waits, sealed"
+    assert "env" in stored[0].payload
+    await advance(2)  # its backoff
+    seen_a, seen_b = await ended(a, gid, run_a), await ended(b, gid, run_b)
+    assert seen_a["state"] == seen_b["state"] == "done", (seen_a, seen_b)
+    assert seen_a["sas"] == seen_b["sas"]
+    real(failed[0])
+    assert view(a, gid, run_a) == seen_a, "heard again: nothing changes"
 
 
 # -- interaction with the instance's own sends ------------------------------------------------

@@ -584,6 +584,29 @@ fn both_sides_derive_the_cores_code_and_mirrored_labels() {
     assert!(b.told.iter().any(|(k, _)| k == "sas_code"));
 }
 
+/// A reveal's seal heard again (its row sent once more from the stored
+/// envelope after the first `on_sealed`) changes nothing: the run stays
+/// done with its code, and nothing more is told.
+#[test]
+fn a_seal_heard_again_changes_nothing() {
+    let (va, _, mut a, _) = exchange(Tamper::None, Tamper::None);
+    assert_eq!(va["state"], "done", "{va}");
+    let (_dir, store) = open();
+    let run_id = va["run"].as_str().unwrap().to_owned();
+    let meta = json!({"run": run_id, "kind": "control.sas_reveal", "epoch": a.group.epoch()});
+    let told = a.told.len();
+    let mut runs = std::mem::take(&mut a.runs);
+    act(&store, &mut a, |h| {
+        run::on_sealed(h, &mut runs, Some(&meta)).unwrap()
+    });
+    a.runs = runs;
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    assert_eq!(view(&store, &human, &mut a, &run_id), va);
+    assert_eq!(a.told.len(), told, "nothing more told");
+    assert!(a.errors.is_empty());
+}
+
 #[test]
 fn a_nonce_that_isnt_the_committed_one_gives_no_code() {
     // A's reveal carries another nonce: B ends its run as a warning.
