@@ -363,7 +363,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             // An approved join's Add (`_build`, `add`): the joins' builder.
             let request_id = text(intent, "request_id").unwrap_or_default();
             return super::joins::build_join_add(self.node, group_id, request_id)
-                .map_err(add_not_built);
+                .map_err(|e| add_not_built(&e));
         }
         let Some(answer) = self.build_core(group_id, intent) else {
             // An intent no runtime writes (`bad_intent`).
@@ -652,18 +652,19 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 }
 
 /// How the commit runner takes an Add that wasn't built
-/// ([`AddError::not_built`]): what isn't on the node yet waits for its
-/// port, uncounted; a store's or keystore's failure runs the row again,
-/// counted toward its tries, so one that never passes fails it.
-fn add_not_built(e: AddError) -> NotBuilt {
-    e.not_built().unwrap_or_else(|| match e {
-        AddError::Failed(why) if why.starts_with("not_ported") => {
-            NotBuilt::Retry(seam(super::joins::CONNECTIONS))
+/// ([`AddError::not_built`]). A failure the builder reports as it is (a
+/// store's or keystore's, or a port the node doesn't serve yet: the rule
+/// connections' withdrawal of a join whose lifetime passed) runs the row
+/// again, counted toward its tries: one that never passes ends the row as
+/// not built, the join not admitted, and the group's later commits,
+/// removals included, go on. Until the rule connections are on the node,
+/// such a join fails here where the Python withdraws it.
+fn add_not_built(e: &AddError) -> NotBuilt {
+    e.not_built().unwrap_or_else(|| {
+        if matches!(e, AddError::Failed(why) if why.starts_with("not_ported")) {
+            tracing::warn!(owner = super::joins::CONNECTIONS, "not_ported");
         }
-        // Counted toward the row's tries: one that recurs fails the row,
-        // not built, once they run out, rather than hold the group's later
-        // commits for ever.
-        _ => NotBuilt::Transient,
+        NotBuilt::Transient
     })
 }
 
@@ -1192,25 +1193,24 @@ mod tests {
 
     /// An approved join's Add is built by the joins' builder: an Add whose
     /// approval is gone isn't built (`gone`, not built); a failure the
-    /// builder reports as it is waits, for its port or to run again.
+    /// builder reports as it is runs the row again, counted.
     #[test]
     fn a_joins_add_is_the_joins_builders() {
         let (_dir, node, group) = crate::node::test_support::node();
         let c = Committer::new(&node);
         let gone = pyjson::loads(br#"{"type": "add", "request_id": "gone"}"#, 4).unwrap();
         assert!(matches!(c.build(&group, &gone), Err(NotBuilt::Other)));
-        // A failure reported as it is: a seam waits for its port, uncounted;
-        // anything else runs the row again, counted toward its tries.
+        // A failure reported as it is, a port the node doesn't serve yet
+        // included, runs the row again, counted toward its tries: the
+        // commit runner ends it, not built, once they run out.
+        for why in ["not_ported: rule connections", "keystore"] {
+            assert!(matches!(
+                add_not_built(&AddError::Failed(why.into())),
+                NotBuilt::Transient
+            ));
+        }
         assert!(matches!(
-            add_not_built(AddError::Failed("not_ported: rule connections".into())),
-            NotBuilt::Retry(Stop::Transient)
-        ));
-        assert!(matches!(
-            add_not_built(AddError::Failed("keystore".into())),
-            NotBuilt::Transient
-        ));
-        assert!(matches!(
-            add_not_built(AddError::Corrupt("x".into())),
+            add_not_built(&AddError::Corrupt("x".into())),
             NotBuilt::Other
         ));
     }
