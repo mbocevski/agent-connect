@@ -17,6 +17,7 @@ use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{Group, MemberInfo};
 use agentconnect_core::{Client, SqliteStore};
 
+use super::Node;
 use super::api::hosts::ApiHost;
 use super::apply::{Forks, run_to_end};
 use super::fresh::FreshTx;
@@ -276,6 +277,41 @@ fn floor_error(e: crate::floor::register::Error) -> GroupError {
         Error::Storage(e) => GroupError::from(e),
         Error::State(what) => GroupError::Corrupt(format!("floor_state: {what}")),
         Error::Host(_) => GroupError::Failed(format!("{CORE_REFUSED}floor")),
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The store's view of `group_id` follows the core again
+    /// (`Engine._refresh`), in a transaction of its own: its members,
+    /// roles, policy and epoch (`groups::refresh`), a floor row with nobody
+    /// holding the floor if it has none, and its creator if none is kept
+    /// (one the core can't say is left out, as the Python suppresses it).
+    ///
+    /// Run after a message's effects rolled back, "whatever fails": a
+    /// failure is logged by the group's tag and its kind, and changes
+    /// nothing. The view stays as the rollback left it until the next
+    /// refresh, which every merged commit runs first (`after_commit`), as
+    /// does the next rollback.
+    pub(super) fn refresh_view(&self, group_id: &str) {
+        let refreshed = self.transact(Some(group_id), |t| {
+            let host = GroupsHost::new(t);
+            crate::groups::refresh(&host, group_id).map_err(|e| host.failure(group_id, e))?;
+            super::floor::ensure(t, group_id)?;
+            let key = format!("{}/{group_id}", crate::invites::CREATOR_KEY);
+            if t.stored(|tx| kv::get(tx, &key))?.is_none()
+                && let Ok(meta) = host.in_core(group_id, |g, _| g.meta())
+            {
+                t.stored(|tx| kv::set(tx, &key, &meta.created_by))?;
+            }
+            Ok(())
+        });
+        if let Err(failure) = refreshed {
+            tracing::warn!(
+                group = %crate::log::hid_str(Some(group_id)),
+                error = ?failure.kind,
+                "group_refresh_failed"
+            );
+        }
     }
 }
 
@@ -1491,5 +1527,85 @@ mod tests {
             Err::<(), _>(not_ported("test roll back"))
         })
         .unwrap_err();
+    }
+
+    /// After a message's effects roll back, the store's view of its group
+    /// follows the core again (`Engine._refresh`): its members, roles,
+    /// policy and epoch, a floor row with nobody holding the floor, and its
+    /// creator, in a transaction of its own. A refresh that fails is logged
+    /// by the group's tag and its error's kind, and changes nothing; the
+    /// next refresh (the next merged commit's, or the next rollback's)
+    /// brings the view back.
+    #[test]
+    fn a_refresh_after_a_rollback_brings_the_view_back_to_the_core() {
+        use crate::receive::Finishing as _;
+
+        let records = crate::node::test_support::log_records();
+        let (_dir, node, group) = node();
+        let query = |sql: &str| crate::node::test_support::query(&node, sql);
+        let view = || {
+            (
+                query("SELECT identity, role, instances FROM members ORDER BY identity"),
+                query("SELECT epoch, policy FROM groups"),
+                query("SELECT COUNT(*) FROM floor_state"),
+                query("SELECT value FROM kv WHERE key LIKE 'group_creator/%'"),
+            )
+        };
+        let core = view();
+        assert!(!core.0.is_empty(), "the fixture's group has members");
+        let creator = {
+            let gid = b64_decode(&group, "group_id").unwrap();
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            client
+                .load_group(&gid)
+                .unwrap()
+                .unwrap()
+                .meta()
+                .unwrap()
+                .created_by
+        };
+        // The view as a rolled-back message's effects could leave it apart
+        // from the core.
+        let stale = [
+            ("DELETE FROM members", vec![]),
+            ("UPDATE groups SET epoch = 7, policy = '{}'", vec![]),
+            ("DELETE FROM floor_state", vec![]),
+            ("DELETE FROM kv WHERE key LIKE 'group_creator/%'", vec![]),
+        ];
+        write(&node, &stale);
+        let stale_view = view();
+
+        // A refresh that fails changes nothing and says so in the log.
+        write(
+            &node,
+            &[("ALTER TABLE floor_state RENAME TO floor_away", vec![])],
+        );
+        node.refresh(&group);
+        write(
+            &node,
+            &[("ALTER TABLE floor_away RENAME TO floor_state", vec![])],
+        );
+        assert_eq!(view(), stale_view, "rolled back whole");
+        let tag = crate::log::hid_str(Some(&group));
+        let failed: Vec<_> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == "group_refresh_failed")
+            .filter(|r| r.fields.iter().any(|(k, v)| k == "group" && *v == tag))
+            .cloned()
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let fields: Vec<&str> = failed[0].fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(fields, ["group", "error"]);
+
+        // The next one brings the view back to the core's.
+        node.refresh(&group);
+        let refreshed = view();
+        assert_eq!(refreshed.0, core.0, "members and roles");
+        assert_eq!(refreshed.1, core.1, "epoch and policy");
+        assert_eq!(refreshed.2, [vec![SqlValue::Integer(1)]], "a floor row");
+        assert_eq!(refreshed.3, [vec![SqlValue::Text(creator)]], "the creator");
     }
 }
