@@ -866,6 +866,39 @@ mod tests {
         );
     }
 
+    /// An own commit the relay took whose follow-up then fails: the
+    /// transaction rolls back and the row waits, queued, with the core's
+    /// confirmation pending in its journal. Run again, it isn't sent twice:
+    /// the journal gives the confirmation back, and the follow-up finishes.
+    #[tokio::test]
+    async fn a_follow_up_that_fails_is_replayed_from_the_journal_not_resent() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        // The follow-up's events can't be recorded until the trigger goes.
+        super::super::outbox::tests::write(
+            &node,
+            "CREATE TRIGGER no_events BEFORE INSERT ON events \
+             BEGIN SELECT RAISE(ABORT, 'no events'); END",
+        );
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert!(ran.is_err(), "{ran:?}");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
+        assert_eq!(epoch(&node, &group), before + 1, "merged in the core");
+        let key = crate::envelope::journal_key(
+            &node.mailbox(),
+            sent[0]["env"]["msg_id"].as_str().unwrap(),
+        );
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(true));
+        super::super::outbox::tests::write(&node, "DROP TRIGGER no_events");
+        let (again, resent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(again, Ok(Ran::Done), "replayed and followed");
+        assert!(resent.is_empty(), "never sent twice: {resent:?}");
+        assert_eq!(epoch(&node, &group), before + 1);
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(false));
+    }
+
     /// An own commit confirmed in the core but not yet followed to its end
     /// leaves its confirmation in the core's journal, under its key only:
     /// the next run finds it there and replays it instead of sending again.
