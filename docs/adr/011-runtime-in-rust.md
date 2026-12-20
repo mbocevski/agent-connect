@@ -126,7 +126,9 @@ Each is a trait with a native and a browser implementation, and a test one:
 - **The adapter interface** becomes a trait the runtime calls, implemented
   by Python objects (webhook, callback, A2A, MCP). The runtime keeps the
   per-group delivery workers, ordering, handler timeouts and retries
-  (ADR-005's notes); Python runs only the handler.
+  (ADR-005's notes); Python runs only the handler. (Amended: an adapter
+  whose state is the runtime's own lives in the runtime; see the amendment
+  at the end.)
 - **This boundary is the hardest part of the port.** Much of what #212's
   five review rounds found was on the adapter side of it: the MCP queue and
   SSE retention, the callback adapter parked on `_open`, A2A's card fetch.
@@ -474,3 +476,47 @@ Sequencing, changed on acceptance (2026-12-04), as section 6 now says:
   ADR-010's key client follows this ADR: the first is a native app on the
   Rust runtime, after phase 2, and the web key client follows the browser
   host (phase 4).
+
+## Amendment (2026-12-20): adapters whose state is the runtime's own
+
+This narrows "the adapter interface becomes a trait the runtime calls,
+implemented by Python objects" (section 3). An adapter whose state is the
+runtime's own lives in the runtime, in Rust: today the MCP delivery queue
+(`deliveries.py`'s `DeliveryQueue`, the `mcp` adapter). The others
+(webhook, callback, A2A) stay Python objects behind the trait.
+
+Why the queue:
+
+- **Its state is the runtime's database.** The queue keeps each message in
+  the runtime's encrypted store until an agent's tool call takes it, and
+  leases what a call took. Nothing of it lives outside the runtime: there is
+  no handler to run, only rows to keep.
+- **Its withdraw must happen in the step that ends a connection.** When a
+  sender's connection ends, what an adapter still holds of its messages is
+  given back inside that transaction, held back until it commits and kept
+  if it rolls back, so the agent can't take one in between. A Python
+  adapter can't take part in a node transaction: it runs on the host's
+  event loop, never under the store's lock, so its withdraw would come after
+  the commit and leave that window open. The queue is the adapter whose
+  messages wait for the agent to pull them, so it is exactly the case this
+  is about.
+- **The local API moved to the node.** The deliveries routes
+  (`GET /v0/deliveries`, `.../ack`, `.../release`) are served by the
+  node's local API, so they reach the queue from Rust. Behind a call back
+  into the host, every take, ack and release would cross the binding's
+  async boundary on the agent's hot path.
+
+What changes:
+
+- The node registers the queue as the `mcp` adapter and serves the
+  deliveries routes from it. Its behaviour is the Python queue's, pinned by
+  vectors recorded from the Python runtime (leases, takes, acks, releases
+  and withdrawals).
+- The adapter trait gains a withdraw that is given the step's transaction;
+  every other adapter keeps the plain one, unchanged.
+- The SSE feed's retention, also kept in the runtime's store, follows the
+  same rule when it is ported.
+
+Rejected: keeping the queue in Python behind an internal call from the
+node, which keeps the window above; and serving the MCP host's deliveries
+through the SSE feed, which changes the MCP host's contract.
