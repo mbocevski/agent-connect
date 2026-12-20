@@ -44,7 +44,8 @@ use agentconnect_core::{Client, CommitOut, ErrorKind, SqliteStore};
 use serde_json::Value;
 
 use super::Node;
-use super::outbox::{seam, stop_of};
+use super::outbox::stop_of;
+use super::tx::InTx;
 use crate::commit::{
     Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NotBuilt, REBUILD_WAIT_SECS, Refusal,
 };
@@ -235,25 +236,31 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
     /// transaction through the groups' host (the present identities, a
     /// departed role's return), then set by the core.
     fn build_policy(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
-        let seamed = std::cell::Cell::new(None);
         let planned = self.node.transact(None, |t| {
-            let host = super::groups::GroupsHost::new(t);
-            let planned = crate::groups::build_policy_commit(&host, group_id, intent);
-            seamed.set(host.seam());
-            Ok(planned)
+            let reads = PolicyReads {
+                committer: self,
+                t,
+                me: self.node.me(),
+                cause: std::cell::RefCell::new(None),
+            };
+            let planned = crate::groups::build_policy_commit(&reads, group_id, intent);
+            Ok((planned, reads.cause.into_inner()))
         });
-        if let Some(port) = seamed.get() {
-            return Err(NotBuilt::Retry(seam(port)));
-        }
         // The transaction's own failure (the store's, a stopped node): not
         // now, uncounted, as the succession's and a knock's Add builders
         // take theirs; a row that isn't the store's shape isn't built.
-        let policy = planned
-            .map_err(|f| match super::outbox::stop_of(f) {
-                Stop::Error(_) => NotBuilt::Other,
-                stop => NotBuilt::Retry(stop),
-            })?
-            .map_err(policy_not_built)?;
+        let (planned, cause) = planned.map_err(|f| match stop_of(f) {
+            Stop::Error(_) => NotBuilt::Other,
+            stop => NotBuilt::Retry(stop),
+        })?;
+        let policy = match (planned, cause) {
+            (Ok(policy), _) => policy,
+            // A read that failed, by the kind it failed with.
+            (Err(_), Some(Cause::Core(call))) => return Err(not_built(call)),
+            (Err(_), Some(Cause::Store(e))) => return Err(store_not_built(&e)),
+            // The builder's own answer: a refusal, or a row it can't read.
+            (Err(e), None) => return Err(policy_not_built(e)),
+        };
         // A policy the core refuses to read is refused as malformed, as the
         // Python's set_policy's from_json does: not built.
         self.core(group_id, |c, g| {
@@ -720,13 +727,140 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     }
 }
 
+/// Why one of a policy build's reads failed, as it came: the core's call
+/// or the store's, so the build's answer follows its kind (never a text).
+enum Cause {
+    Core(Call),
+    Store(StorageError),
+}
+
+/// The policy builder's reads (`build_policy_commit`) for a commit's build:
+/// the policy in force and the present identities from the core, the
+/// departed roles and the members from the store, in the build's
+/// transaction. Each failure is kept as it came ([`Cause`]) before the
+/// builder gets it as a [`GroupError`].
+struct PolicyReads<'r, 'n, 'x, 'a, T: Transport + 'static, M: Timer + 'static> {
+    committer: &'r Committer<'n, T, M>,
+    t: &'x InTx<'a, T, M>,
+    me: String,
+    cause: std::cell::RefCell<Option<Cause>>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> PolicyReads<'_, '_, '_, '_, T, M> {
+    fn core<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&Client<SqliteStore>, &mut Group) -> agentconnect_core::Result<R>,
+    ) -> Result<R, GroupError> {
+        self.committer.core(group_id, f).map_err(|call| {
+            let failed = GroupError::Failed("the core".into());
+            self.cause.borrow_mut().get_or_insert(Cause::Core(call));
+            failed
+        })
+    }
+
+    fn stored<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, GroupError> {
+        let mut tx = self.t.lend();
+        f(&mut **tx).map_err(|e| {
+            let failed = GroupError::Failed(e.to_string());
+            self.cause.borrow_mut().get_or_insert(Cause::Store(e));
+            failed
+        })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> crate::groups::PolicyHost
+    for PolicyReads<'_, '_, '_, '_, T, M>
+{
+    fn me(&self) -> &str {
+        &self.me
+    }
+
+    fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
+        self.stored(|tx| store::groups::get(tx, group_id))
+    }
+
+    fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
+        let text = self.core(group_id, |_, g| g.policy()?.to_json())?;
+        pyjson::loads(&text, crate::limits::MAX_DEPTH)
+            .map_err(|_| GroupError::Corrupt("the core's policy".into()))
+    }
+
+    fn identities(&self, group_id: &str) -> Result<Vec<String>, GroupError> {
+        let mut ids: Vec<String> = self
+            .core(group_id, |_, g| g.members())?
+            .into_iter()
+            .map(|m| m.identity)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Not a build's: only a route checks a change before it queues it.
+    fn check_policy_change(
+        &self,
+        group_id: &str,
+        policy: &[u8],
+    ) -> Result<(), crate::groups::CoreRefusal> {
+        let refusal = |e: agentconnect_core::Error| crate::groups::CoreRefusal {
+            kind: e.kind().as_str().to_owned(),
+            message: e.to_string(),
+        };
+        let p = agentconnect_core::GroupPolicy::from_json(policy).map_err(refusal)?;
+        let gid = b64_decode(group_id, "group_id").map_err(refusal)?;
+        let databases = self
+            .committer
+            .node
+            .databases()
+            .ok_or_else(|| refusal(agentconnect_core::Error::Malformed("stopped")))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = client
+            .load_group(&gid)
+            .map_err(refusal)?
+            .ok_or_else(|| refusal(agentconnect_core::Error::Malformed("unknown group id")))?;
+        group.check_policy_change(&client, &p).map_err(refusal)
+    }
+
+    fn kv(&self, key: &str) -> Result<Option<String>, GroupError> {
+        self.stored(|tx| store::kv::get(tx, key))
+    }
+
+    fn members(&self, group_id: &str) -> Result<Vec<store::MemberRow>, GroupError> {
+        self.stored(|tx| store::members::of(tx, group_id))
+    }
+
+    /// Not a build's: a build commits, it never queues another commit.
+    fn enqueue_commit(&self, _: &str, _: &Json) -> Result<(), GroupError> {
+        Err(GroupError::Corrupt("a build queues no commit".into()))
+    }
+}
+
+/// How the commit runner takes a store's failure in a policy build's reads:
+/// a row it can't read or a broken lock order (a bug) isn't built; anything
+/// else is this runtime's own and waits, uncounted, as the other builders'
+/// store failures do.
+fn store_not_built(e: &StorageError) -> NotBuilt {
+    match e {
+        StorageError::Corrupt(_) | StorageError::LockOrder(_) => {
+            tracing::info!("commit_not_built");
+            NotBuilt::Other
+        }
+        _ => NotBuilt::Retry(Stop::Transient),
+    }
+}
+
 /// How the commit runner takes a policy change the groups' builder didn't
 /// plan (`_build_commit`): one the policy already has is benign (nothing to
 /// tell), one this member may not make refused, any other refusal or a row
-/// that isn't the store's shape not built; a failure the groups report as
-/// the core's of the transient kind is tried again, counted toward the
-/// row's tries, the core's refusal isn't built, and this runtime's own (its
-/// store) waits, uncounted ([`super::groups::build_failure`]).
+/// that isn't the store's shape not built. A read that failed never reaches
+/// here: [`PolicyReads`] keeps its cause, classified by its kind.
 fn policy_not_built(e: GroupError) -> NotBuilt {
     match e {
         GroupError::Refused(e) if e.code == crate::groups::UNCHANGED => NotBuilt::Benign,
@@ -739,8 +873,8 @@ fn policy_not_built(e: GroupError) -> NotBuilt {
             tracing::info!("commit_not_built");
             NotBuilt::Other
         }
-        GroupError::Failed(why) => super::groups::build_failure(&why),
-        GroupError::Locked => NotBuilt::Retry(Stop::Transient),
+        // Only a read fails so, and its cause is taken first.
+        GroupError::Failed(_) | GroupError::Locked => NotBuilt::Retry(Stop::Transient),
     }
 }
 
@@ -1596,6 +1730,36 @@ mod tests {
         assert!(!Committer::new(&node).has_pending_commit(&group).unwrap());
     }
 
+    /// A policy build whose store read fails (the departed roles a
+    /// `drop_roles` reads, its table away) waits, uncounted, with nothing
+    /// sent; once the store answers it is built.
+    #[tokio::test]
+    async fn a_policy_build_whose_store_read_fails_waits() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let intent = r#"{"type": "drop_roles", "identities": ["ac:v0:gone"]}"#;
+        let seq = queue_commit(&node, &group, intent);
+        let rename = |from: &str, to: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), &[]))
+                .unwrap();
+        };
+        rename("kv", "kv_away");
+        for _ in 0..2 * crate::outbox::MAX_COMMIT_ATTEMPTS {
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            assert_eq!(ran, Err(Stop::Transient));
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+        rename("kv_away", "kv");
+        let (ran, _) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(
+            ran,
+            Ok(Ran::Failed(crate::commit::BENIGN.into())),
+            "no admin to drop"
+        );
+    }
+
     /// How the groups' builder's answer ends a policy commit's row, as
     /// `_build_commit` takes it: a change the policy already has is benign,
     /// one this member may not make refused, any other refusal or a row
@@ -1616,19 +1780,20 @@ mod tests {
             policy_not_built(GroupError::Corrupt("policy".into())),
             NotBuilt::Other
         );
-        // The groups' host's failures: the core's transient kind counted,
-        // its refusal not built, this runtime's own store uncounted.
+        // A read's failure, by its kind: the core's as any build's
+        // (`not_built`), and the store's: a row it can't read or a broken
+        // lock order not built, anything else uncounted.
         assert_eq!(
-            policy_not_built(GroupError::Failed("core: transient".into())),
-            NotBuilt::Transient
+            store_not_built(&StorageError::Backend("disk".into())),
+            NotBuilt::Retry(Stop::Transient)
         );
         assert_eq!(
-            policy_not_built(GroupError::Failed("core refused: malformed".into())),
+            store_not_built(&StorageError::Corrupt("policy".into())),
             NotBuilt::Other
         );
         assert_eq!(
-            policy_not_built(GroupError::Failed("disk".into())),
-            NotBuilt::Retry(Stop::Transient)
+            store_not_built(&StorageError::LockOrder("x".into())),
+            NotBuilt::Other
         );
     }
 
