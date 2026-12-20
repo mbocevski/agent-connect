@@ -35,6 +35,47 @@ impl Credentials for Memory {
     }
 }
 
+/// A Keychain that holds entries this program may not read: every read is
+/// refused, as `no_prompt` answers one that would ask; what is written is
+/// counted.
+#[derive(Default)]
+struct Refusing {
+    writes: Mutex<usize>,
+}
+
+impl Credentials for Refusing {
+    fn get(&self, _: &str, _: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+        Err(KeyStoreError::Backend(format!("keyring: {ACCESS_REFUSED}")))
+    }
+
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), KeyStoreError> {
+        *self.writes.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn delete(&self, _: &str, _: &str) -> Result<bool, KeyStoreError> {
+        Ok(false)
+    }
+}
+
+/// A read the Keychain refuses is a failure, never "no entry": the keys
+/// are there, so the identity is never made again beside them, and nothing
+/// is written. The start stops with what to do.
+#[test]
+fn a_refused_read_never_makes_new_keys() {
+    let refusing = Arc::new(Refusing::default());
+    let store = KeyringKeyStore::with(
+        scope("/var/lib/agentconnect"),
+        Arc::clone(&refusing) as Arc<dyn Credentials>,
+    );
+    let read = store.get(crate::identity::IDENTITY).unwrap_err();
+    assert!(read.to_string().contains("Always Allow"), "{read}");
+    assert!(store.put_new(crate::identity::IDENTITY, b"new").is_err());
+    let identity = crate::identity::load_identity(&store, None).unwrap_err();
+    assert!(identity.to_string().contains("Always Allow"), "{identity}");
+    assert_eq!(*refusing.writes.lock().unwrap(), 0, "nothing written");
+}
+
 fn vectors() -> Value {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-keyring-keystore.json");
