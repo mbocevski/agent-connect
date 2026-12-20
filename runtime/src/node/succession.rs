@@ -310,6 +310,32 @@ pub(super) fn commit_votes<T: Transport + 'static, M: Timer + 'static>(
     })
 }
 
+/// The group timer's check of `group_id` (`Succession.check`), in a
+/// transaction of its own: a pair at the quorum whose delay is over has its
+/// commit queued, and the outbox is woken once that commits. When the next
+/// check is due (unix seconds), if one is.
+///
+/// # Errors
+///
+/// The store's, or the port a seam waits for: nothing of the check is kept.
+pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
+    node: &super::Node<T, M>,
+    group_id: &str,
+) -> Result<Option<i64>, Failure> {
+    node.transact(None, |t| {
+        let host = SuccessionNode::new(t);
+        let due = {
+            let mut tx = t.lend();
+            crate::succession::check(&host, &mut **tx, group_id)
+        };
+        match (due, host.seam()) {
+            (_, Some(port)) => Err(not_ported(port)),
+            (Ok(due), None) => Ok(due),
+            (Err(e), None) => Err(storage(e)),
+        }
+    })
+}
+
 /// What the succession answered, unless a seam was hit: then the port it
 /// waits for, whatever the answer (a value-returning stub lets it carry on,
 /// on a placeholder).
