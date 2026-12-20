@@ -210,3 +210,60 @@ fn past_its_bounds_a_frame_is_refused_never_another_pushed_out() {
         "the bytes freed are room again"
     );
 }
+
+/// A stored value as the Python's `str()` spells it, for the inviter's
+/// name a join keeps: a string as it is, the constants by their Python
+/// names, anything else as JSON.
+#[test]
+fn a_stored_value_is_spelled_as_the_pythons_str() {
+    assert_eq!(py_str(&Json::String("Ann".into())), "Ann");
+    assert_eq!(py_str(&Json::Null), "None");
+    assert_eq!(py_str(&Json::Bool(true)), "True");
+    assert_eq!(py_str(&Json::Bool(false)), "False");
+    assert_eq!(py_str(&Json::Number(7.into())), "7");
+}
+
+/// The group a pending join rejoins (`_rejoin_target`): none without a
+/// target, or with an empty one; a target without a roster has an empty
+/// one; a target that doesn't read as the accept wrote it is a corrupt row,
+/// never a rejoin of some other group.
+#[test]
+fn a_rejoin_target_is_read_as_the_accept_wrote_it() {
+    let (_dir, node, group) = crate::node::test_support::node();
+    let read = |value: Option<&str>| {
+        use crate::platform::Storage as _;
+        node.databases().unwrap().store().transaction(|tx| {
+            if let Some(value) = value {
+                kv::set(tx, &format!("{REJOIN_KEY}/inv"), value)?;
+            }
+            rejoin_target(tx, "inv")
+        })
+    };
+    assert!(read(None).unwrap().is_none());
+    assert!(read(Some("")).unwrap().is_none());
+    let whole = json!({"group_id": group, "created_by": "ac:v0:c", "roster": ["ac:v0:p"]});
+    let target = read(Some(&whole.to_string())).unwrap().unwrap();
+    assert_eq!(b64(&target.group_id), group);
+    assert_eq!(
+        (target.created_by.as_str(), target.roster),
+        ("ac:v0:c", vec!["ac:v0:p".to_owned()])
+    );
+    let rosterless = json!({"group_id": group, "created_by": "ac:v0:c"});
+    assert_eq!(
+        read(Some(&rosterless.to_string())).unwrap().unwrap().roster,
+        Vec::<String>::new()
+    );
+    for corrupt in [
+        "not json".to_owned(),
+        json!({"created_by": "ac:v0:c"}).to_string(),
+        json!({"group_id": "not base64!", "created_by": "ac:v0:c"}).to_string(),
+        json!({"group_id": group, "created_by": "ac:v0:c", "roster": [7]}).to_string(),
+        json!({"group_id": group, "created_by": "ac:v0:c", "roster": "ac:v0:p"}).to_string(),
+    ] {
+        let failed = read(Some(&corrupt)).unwrap_err();
+        assert!(
+            matches!(failed, StorageError::Corrupt(_)),
+            "{corrupt}: {failed:?}"
+        );
+    }
+}
