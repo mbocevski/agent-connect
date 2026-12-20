@@ -302,7 +302,7 @@ def test_a_field_under_a_name_the_log_redacts_fails_even_when_allowed_by_value()
 CONTENT_NAMES = re.compile(
     r"^(body|payload|inner|plaintext|note|text|content|token|secret|url|nonce|sig|signature|"
     r"raw|frame|invite_url|invite_secret|db_key|data|request|response|headers|message|"
-    r"delivery|env|meta|envelope)$"
+    r"delivery|env|meta|envelope|\w+_url)$"
 )
 # What holds a JSON value can hold content whatever it is called, so the lint goes by the type
 # as well as the name: a field of one needs an exemption below, with its reason.
@@ -331,7 +331,6 @@ EXEMPT = {
     ),
     ("relay.rs", "FrameSender", "bytes"): "a semaphore of the bytes in flight: a count",
     ("commit.rs", "Built", "routing"): "who a commit adds and removes: ids",
-    ("config.rs", "Config", "policy_knobs"): "the configured defaults of the policy knobs: numbers",
     ("delivery.rs", "Capabilities", "agent_card"): (
         "this runtime's own adapters' card, never a peer's"
     ),
@@ -374,7 +373,6 @@ STATIC = re.compile(r"&'static str")
 
 # (file, type, field): why it is no peer's text and no free text.
 NAMES = {
-    ("config.rs", "Config", "display_name"): "this runtime's own name, as configured",
     ("node/invites.rs", "InviteState", "display_name"): "this runtime's own name, as configured",
     ("store/sent.rs", "SentKnock", "display_name"): "the name this runtime knocked under",
     ("knocks.rs", "Checked", "name"): "a listing's name: an ASCII slug the core checks",

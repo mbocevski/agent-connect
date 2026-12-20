@@ -149,3 +149,40 @@ fn a_knock_groups_purpose_is_hidden() {
     };
     hides(&format!("{decision:?}"));
 }
+
+/// A configured URL may carry a password or a token (the relay's userinfo
+/// or query, a callback's query): the configuration, and the status built
+/// from it, print none of it.
+#[test]
+fn a_configured_urls_credentials_are_hidden() {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let mut tables = serde_json::Map::new();
+    tables.insert(
+        "relay".into(),
+        json!({"url": format!("wss://user:{PLANTED}@relay.example.org/?token={PLANTED}")}),
+    );
+    tables.insert(
+        "webhook".into(),
+        json!({"callback_url": format!("http://127.0.0.1:9000/hook?secret={PLANTED}")}),
+    );
+    let config = crate::config::Config::from_tables(
+        &tables,
+        false,
+        Path::new("/c/config.toml"),
+        &BTreeMap::new(),
+    )
+    .expect("a config");
+    // Planted where the configuration keeps them.
+    assert!(config.relay_url.contains(PLANTED));
+    assert!(
+        config
+            .webhook_url
+            .as_deref()
+            .is_some_and(|u| u.contains(PLANTED))
+    );
+    let debug = format!("{config:?}");
+    hides(&debug);
+    assert!(debug.contains("relay_url: [redacted]"), "{debug}");
+}

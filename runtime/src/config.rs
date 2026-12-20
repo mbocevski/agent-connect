@@ -87,7 +87,7 @@ pub struct DirectoryConfig {
 }
 
 /// The runtime's configuration: the Python's `Config`, field for field.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[allow(missing_docs, clippy::struct_excessive_bools)] // the docs are docs/config.md
 pub struct Config {
     pub relay_url: String,
@@ -143,6 +143,58 @@ pub struct Config {
     /// The other `[policy]` integers, `policy_<key>`.
     pub policy_limits: Vec<(&'static str, i64)>,
 }
+
+// A configured URL may carry a password or a token (the relay's userinfo or query, a callback's query): never printed.
+crate::redact::redacting_debug!(Config {
+    shown: [
+        relay_host,
+        data_dir,
+        display_name,
+        default_adapter,
+        adapters,
+        keystore,
+        event_retention_days,
+        auto_approve,
+        api_socket,
+        api_tcp_port,
+        webhook_socket,
+        webhook_restricted_socket,
+        webhook_allow_remote,
+        webhook_timeout,
+        sse_retention,
+        sdk_handler_timeout,
+        a2a_local_agent_socket,
+        a2a_restricted_socket,
+        a2a_local_agent_token_file,
+        a2a_card_keys_file,
+        a2a_facade_port,
+        a2a_facade_socket,
+        a2a_context_messages,
+        a2a_frame_text,
+        a2a_reply_timeout,
+        isolation,
+        isolation_agent_dir,
+        isolation_group,
+        isolation_agent_users,
+        isolation_human_users,
+        isolation_restricted_users,
+        isolation_restricted_dir,
+        isolation_restricted_group,
+        directories,
+        listing_card_file,
+        listing_token_file,
+        listing_door_lifetime_secs,
+        knock_agent_may_knock,
+        knock_domain_check,
+        knock_limits,
+        groups_leave_timeout_secs,
+        groups_cleanup_departed_roles,
+        config_root_owned,
+        policy_knobs,
+        policy_limits
+    ],
+    hidden: [relay_url, relay_rest_url, webhook_url, a2a_local_agent_url],
+});
 
 /// The `[knock]` integer keys: (default, lowest, highest). The highest is
 /// the SPEC's limit, so a setting can only tighten it.
