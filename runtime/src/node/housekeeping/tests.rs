@@ -26,6 +26,8 @@ const START: Duration = Duration::from_hours(482_136);
 struct Deferring {
     keys: MemoryKeyStore,
     deferred: Mutex<BTreeSet<String>>,
+    /// Names it refuses outright, as a bad name is refused.
+    refused: Mutex<BTreeSet<String>>,
 }
 
 impl KeyStore for Deferring {
@@ -41,6 +43,9 @@ impl KeyStore for Deferring {
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
         if self.deferred.lock().unwrap().contains(name) {
             return Err(KeyStoreError::Backend("locked".into()));
+        }
+        if self.refused.lock().unwrap().contains(name) {
+            return Err(KeyStoreError::Name);
         }
         self.keys.delete(name)
     }
@@ -383,6 +388,124 @@ async fn a_failing_step_holds_up_no_other() {
             "SELECT status FROM invites WHERE invite_id = 'gone'"
         ),
         [[SqlValue::Text("expired".into())]]
+    );
+    w.node.stop().await;
+}
+
+/// A secret's name the keystore refuses is a bug: its invite doesn't end,
+/// and its secret isn't kept for a later pass, which would refuse it again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_secret_name_ends_nothing() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('refused', ?, ?, 1, ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - 1),
+            SqlValue::Integer(now - 100),
+        ],
+    );
+    w.keys
+        .refused
+        .lock()
+        .unwrap()
+        .insert("invite/refused".into());
+    w.node.housekeep().await;
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT status FROM invites WHERE invite_id = 'refused'"
+        ),
+        [[SqlValue::Text("open".into())]]
+    );
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT COUNT(*) FROM kv WHERE key = 'secrets/kept'"
+        ),
+        [[SqlValue::Integer(0)]]
+    );
+    w.node.stop().await;
+}
+
+/// An ended invite's requests that can't be forgotten fail the step: the
+/// invite has ended (its secret went), and the next pass forgets them.
+#[tokio::test(flavor = "current_thread")]
+async fn requests_that_cant_be_forgotten_fail_the_step_alone() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('ended', ?, ?, 1, ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - 1),
+            SqlValue::Integer(now - 100),
+        ],
+    );
+    w.execute("ALTER TABLE join_ledger RENAME TO join_ledger_away", &[]);
+    w.node.housekeep().await;
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT status FROM invites WHERE invite_id = 'ended'"
+        ),
+        [[SqlValue::Text("expired".into())]]
+    );
+    w.node.stop().await;
+}
+
+/// The node parks no frame: the parked step finds none, and dropping them
+/// changes nothing; whether a Welcome may still come is the node's answer.
+#[tokio::test(flavor = "current_thread")]
+async fn the_node_parks_nothing() {
+    use crate::expire::Expiring as _;
+
+    let w = world();
+    let host = super::Housekeeper(&w.node);
+    assert!(!host.parked());
+    host.clear_parked();
+    assert_eq!(
+        host.may_join().unwrap(),
+        crate::receive::Lookups::may_join(&w.node)
+    );
+    w.node.stop().await;
+}
+
+/// A group whose safety settings can't be read is pruned by the default
+/// window, and the others' retention runs.
+#[tokio::test(flavor = "current_thread")]
+async fn unreadable_settings_take_the_defaults() {
+    use crate::violations::Purging as _;
+
+    let w = world();
+    w.execute(
+        "INSERT INTO group_safety (group_id, settings) VALUES (?, 'not json')",
+        &[SqlValue::Text(w.group.clone())],
+    );
+    let host = super::Housekeeper(&w.node);
+    assert_eq!(host.window(&w.group), super::DEFAULT_WINDOW);
+    assert_eq!(
+        host.transcript_retention_days(&w.group),
+        super::DEFAULT_TRANSCRIPT_DAYS
+    );
+    w.node.stop().await;
+}
+
+/// A reconnect's drain notes the mailbox as read; one the store can't
+/// write is logged and holds up nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drains_online_note_that_cant_be_written_is_logged() {
+    let w = world();
+    w.execute("ALTER TABLE kv RENAME TO kv_away", &[]);
+    crate::receive::Dispatching::note_online(&w.node);
+    w.execute("ALTER TABLE kv_away RENAME TO kv", &[]);
+    crate::receive::Dispatching::note_online(&w.node);
+    assert_eq!(
+        query(&w.node, "SELECT COUNT(*) FROM kv WHERE key = 'last_online'"),
+        [[SqlValue::Integer(1)]]
     );
     w.node.stop().await;
 }

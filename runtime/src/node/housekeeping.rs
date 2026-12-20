@@ -319,13 +319,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Trimming for Housekeeper<'_, T,
             .client()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match client.journal_pending() {
-            Ok(entries) => Some(entries.into_iter().map(|e| e.key).collect()),
-            Err(e) => {
-                tracing::warn!(error = e.kind().as_str(), "inbox_purge_skipped");
-                None
-            }
-        }
+        let entries = client
+            .journal_pending()
+            .inspect_err(|e| tracing::warn!(error = e.kind().as_str(), "inbox_purge_skipped"))
+            .ok()?;
+        Some(entries.into_iter().map(|e| e.key).collect())
     }
 
     fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure> {

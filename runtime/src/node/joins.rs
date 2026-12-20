@@ -807,4 +807,22 @@ mod tests {
         assert_eq!(ended, Some(now));
         w.node.stop().await;
     }
+
+    /// The first seam an Add reaches is the one it names: a later one doesn't
+    /// replace it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_first_seam_is_the_one_named() {
+        let w = world("seams-first");
+        let named = w
+            .node
+            .transact(None, |t| {
+                let host = JoinAddHost::new(t);
+                let _ = host.hit("first");
+                let _ = host.hit("second");
+                Ok(host.seam())
+            })
+            .unwrap();
+        assert_eq!(named, Some("first"));
+        w.node.stop().await;
+    }
 }

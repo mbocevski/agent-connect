@@ -394,3 +394,31 @@ async fn the_routes_host_sends_a_held_card_in_the_lent_transaction() {
         .unwrap();
     assert_eq!(held, None);
 }
+
+/// The senders' warnings, each by its own event: a card the relay refused,
+/// and any other the senders name.
+#[tokio::test(flavor = "current_thread")]
+async fn the_senders_warnings_are_logged_by_their_event() {
+    use crate::capabilities::CardHost as _;
+
+    let records = crate::node::test_support::log_records();
+    let (_dir, node, _group) = node();
+    node.transact(None, |t| {
+        let cards = super::Cards(t);
+        cards.warn("own_card_refused", ("code", "too_large"));
+        cards.warn("another_warning", ("code", "x"));
+        Ok(())
+    })
+    .unwrap();
+    let logged = |event: &str, field: (&str, &str)| {
+        records.lock().unwrap().iter().any(|r| {
+            r.event == event
+                && r.fields
+                    .iter()
+                    .any(|(k, v)| k == field.0 && v.as_str() == Some(field.1))
+        })
+    };
+    assert!(logged("own_card_refused", ("code", "too_large")));
+    assert!(logged("capabilities_warning", ("event", "another_warning")));
+    node.stop().await;
+}
