@@ -229,12 +229,12 @@ impl Host for RealHost<'_> {
         Ok(by)
     }
 
-    fn core_epoch(&mut self, group_id: &str) -> u64 {
-        if group_id == self.side.group_id() {
+    fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
+        Ok(if group_id == self.side.group_id() {
             self.side.group.epoch()
         } else {
             0
-        }
+        })
     }
 
     fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {

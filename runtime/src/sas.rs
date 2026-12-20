@@ -49,6 +49,10 @@ pub const SAME_WINDOW_SECS: i64 = 600;
 pub const SIBLING_WINDOW_SECS: i64 = 600;
 /// How many times one command's run starts again after an epoch change.
 pub const MAX_RESTARTS: u32 = 3;
+/// Tries of a run's step that meets a core failure that may pass (its
+/// begin, or its code) before the run ends `failed`; the run's own
+/// deadline ends it sooner. The SAS timer tries again on its next pass.
+pub const MAX_STEP_TRIES: u32 = 8;
 /// The warnings with a peer at which runs with it stop.
 pub const WARNING_STOP: i64 = 2;
 /// Ceremony messages a minute from one sending instance.

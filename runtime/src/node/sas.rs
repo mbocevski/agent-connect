@@ -100,16 +100,31 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> SasHost<'b, 'a, T, M> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let gid = b64_decode(group_id, "group_id").map_err(|e| core(&e))?;
-        let group = client
-            .load_group(&gid)
-            .map_err(|e| core(&e))?
-            .ok_or_else(|| Error::Core("unknown group".into()))?;
-        f(&group, &client).map_err(|e| core(&e))
+        caught(|| {
+            let group = client
+                .load_group(&gid)
+                .map_err(|e| core(&e))?
+                .ok_or_else(|| Error::Core("unknown group".into()))?;
+            f(&group, &client).map_err(|e| core(&e))
+        })
     }
 }
 
+/// The core's failure, by its kind: one that may pass (storage, keys,
+/// randomness, internal) is [`Error::Transient`], any other a refusal.
 fn core(e: &agentconnect_core::Error) -> Error {
-    Error::Core(e.to_string())
+    if e.kind() == agentconnect_core::ErrorKind::Transient {
+        Error::Transient(e.kind().as_str().into())
+    } else {
+        Error::Core(e.to_string())
+    }
+}
+
+/// `call`, a panic in the core taken as a failure that may pass, as the
+/// Python's `CoreError` is.
+fn caught<R>(call: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+        .unwrap_or_else(|_| Err(Error::Transient("panic".into())))
 }
 
 /// The next per-instance inner `seq` (SPEC §7.2, `Store.next_seq`),
@@ -163,8 +178,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
     }
 
     /// `Engine._core_epoch`: 0 when the core can't say.
-    fn core_epoch(&mut self, group_id: &str) -> u64 {
-        self.group(group_id, |g, _| Ok(g.epoch())).unwrap_or(0)
+    /// Strict: a failure that may pass is the caller's to try again; a
+    /// refusal reads as 0, as `_core_epoch` does.
+    fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
+        match self.group(group_id, |g, _| Ok(g.epoch())) {
+            Ok(epoch) => Ok(epoch),
+            Err(e @ Error::Transient(_)) => Err(e),
+            Err(_) => Ok(0),
+        }
     }
 
     fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
@@ -182,7 +203,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
             .client()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        SasNonce::generate(client.rng()).map_err(|e| core(&e))
+        caught(|| SasNonce::generate(client.rng()).map_err(|e| core(&e)))
     }
 
     fn sas_commitment(
@@ -352,6 +373,9 @@ fn failure(group_id: Option<&str>, e: &Error) -> Failure {
             };
         }
         Error::Core(_) => (Kind::Fails, "CoreError"),
+        // Tried again by the inbound worker, counted: nothing of a run
+        // changed.
+        Error::Transient(_) => (Kind::Transient, "transient"),
         Error::State(_) => (Kind::Fails, "SasState"),
     };
     Failure {
@@ -1067,6 +1091,8 @@ pub(super) mod tests {
                 "LockOrder",
             ),
             (Error::Core("x".into()), Kind::Fails, "CoreError"),
+            // A core failure that may pass: the message is tried again.
+            (Error::Transient("x".into()), Kind::Transient, "transient"),
             (Error::State("x"), Kind::Fails, "SasState"),
         ];
         for (error, kind, reason) in cases {
@@ -1082,6 +1108,29 @@ pub(super) mod tests {
             assert_eq!(got.group_id.as_deref(), Some(group.as_str()));
             assert_eq!(node.sas_runs().lock().unwrap().len(), 0);
         }
+    }
+
+    /// The core's failures as a run reads them, by kind: one that may pass
+    /// (storage, keys, randomness, internal) or a panic is transient, any
+    /// other a refusal; the epoch is read strictly, so a failure that may
+    /// pass is never taken for epoch 0.
+    #[test]
+    fn a_core_failure_that_may_pass_is_transient() {
+        use agentconnect_core::Error as Core;
+        for e in [
+            Core::Storage("disk".into()),
+            Core::StorageKey,
+            Core::Rng,
+            Core::Internal("x"),
+        ] {
+            assert!(matches!(core(&e), Error::Transient(_)), "{e:?}");
+        }
+        for e in [Core::UnknownMember, Core::NotPermitted("x")] {
+            assert!(matches!(core(&e), Error::Core(_)), "{e:?}");
+        }
+        let panicked = caught::<()>(|| panic!("in the core"));
+        assert!(matches!(panicked, Err(Error::Transient(ref why)) if why == "panic"));
+        assert!(matches!(caught(|| Ok(1)), Ok(1)));
     }
 
     /// The host's own answers: this instance, a member marked verified at
@@ -1103,7 +1152,11 @@ pub(super) mod tests {
                 host.has_pending_commit(&unknown),
                 Err(Error::Core(_))
             ));
-            assert_eq!(host.core_epoch(&unknown), 0);
+            assert_eq!(
+                host.core_epoch(&unknown).unwrap(),
+                0,
+                "a refusal reads as 0"
+            );
             Ok(())
         })
         .unwrap();

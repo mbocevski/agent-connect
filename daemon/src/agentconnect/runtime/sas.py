@@ -62,6 +62,10 @@ MAX_EPOCH = (1 << 53) - 1
 # forgotten, so a labels report for it can still be acted on (SPEC 11.5).
 ENDED_KEEP_SECS = 7 * 24 * 3600
 NONCE_LEN = 32
+# Tries of a run's step that meets a core failure that may pass (its begin,
+# or its code) before the run ends `failed`; the run's own deadline ends it
+# sooner. The SAS timer tries again on its next pass.
+MAX_STEP_TRIES = 8
 
 # Human-only by type (SPEC 11.5): a prompt, a run's progress and its code.
 SAS_EVENTS = frozenset(
@@ -111,6 +115,12 @@ class SasError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def _may_pass(err: Exception) -> bool:
+    """A core failure that says nothing about the run (``_core_error``'s
+    ``transient``): a panic, or storage, keys, randomness, internal."""
+    return isinstance(err, ac.CoreError) or str(getattr(err, "kind", "")) == "transient"
 
 
 def _canonical_b64(value: object, size: int) -> bytes | None:
@@ -171,6 +181,9 @@ class Run:
     answered: bool = False
     next_run: str | None = None
     acknowledged: bool = False
+    # A step's tries that met a core failure that may pass (MAX_STEP_TRIES).
+    begin_tries: int = 0
+    code_tries: int = 0
 
     @property
     def under_way(self) -> bool:
@@ -210,9 +223,31 @@ class SasService:
         # run id -> (group, peer identity, forgotten at): the tombstones of
         # runs that showed a code, kept for ENDED_KEEP_SECS.
         self._ended: dict[str, tuple[str, str, int]] = {}
+        # group -> the committer of a merged commit whose epoch couldn't be
+        # read yet: its runs are judged on the timer's next pass.
+        self._epoch_due: dict[str, str | None] = {}
         self._wake = asyncio.Event()
 
     # -- helpers ----------------------------------------------------------------
+
+    def _epoch_or(self, gid: bytes, otherwise: int) -> int:
+        """:meth:`_epoch`, or ``otherwise`` when it can't be read now."""
+        try:
+            return self._epoch(gid)
+        except (ac.AgentConnectError, ac.CoreError):
+            return otherwise
+
+    def _epoch(self, gid: bytes) -> int:
+        """The group's epoch in the core. A failure that may pass (a panic,
+        or storage, keys, randomness, internal) is raised, never read as
+        epoch 0: a run's checks would take it for another epoch. A refusal
+        reads as 0, as ``Engine._core_epoch`` does."""
+        try:
+            return int(self._e.client.epoch(gid))
+        except (ac.AgentConnectError, ac.CoreError) as err:
+            if _may_pass(err):
+                raise
+            return 0
 
     def _now(self) -> int:
         return self._e.now()
@@ -262,7 +297,8 @@ class SasService:
             raise SasError("not_found", "no such instance of this member")
         if (group_id, peer) in self._active:
             raise SasError("conflict", "a comparison with this member is under way")
-        epoch = e._core_epoch(unb64(group_id))
+        # One that may pass is raised: the human asks again.
+        epoch = self._epoch(unb64(group_id))
         if epoch > MAX_EPOCH:
             raise SasError("bad_request", "the group's epoch is beyond a run's range")
         sibling = self._siblings.get((group_id, peer))
@@ -313,13 +349,22 @@ class SasService:
                 # once the pending proposals are committed (nothing is sealed
                 # until then, SPEC 11.3).
                 return
-            run.epoch = e._core_epoch(gid)
-            run.nonce = e.client.sas_nonce()
-            run.commitment = bytes(e.client.sas_commitment(gid, run.peer, run.nonce))
+            # Kept only together, just before the commitment is sent: a try
+            # that fails leaves nothing stored or sent, so the next one draws
+            # its own nonce and commitment.
+            epoch = self._epoch(gid)
+            nonce = e.client.sas_nonce()
+            commitment = bytes(e.client.sas_commitment(gid, run.peer, nonce))
         except (ac.AgentConnectError, ac.CoreError) as err:
+            run.begin_tries += 1
+            if _may_pass(err) and run.begin_tries < MAX_STEP_TRIES:
+                # Still starting: the SAS timer tries again on its next pass.
+                LOG.info("sas_begin_retry", error=type(err).__name__)
+                return
             LOG.info("sas_begin_failed", error=type(err).__name__)
             self._abort(run, "failed")
             return
+        run.epoch, run.nonce, run.commitment = epoch, nonce, commitment
         run.state = "waiting"
         body = {"commitment": b64(run.commitment), "epoch": run.epoch, "peer": run.peer}
         with e.store.tx():
@@ -512,7 +557,13 @@ class SasService:
         e = self._e
         if run.reveal_queued or run.commitment is None or run.epoch is None:
             return
-        if run.epoch != e._core_epoch(unb64(run.group_id)):
+        try:
+            current = self._epoch(unb64(run.group_id))
+        except (ac.AgentConnectError, ac.CoreError):
+            # Can't tell now: sent anyway. It names only a commitment already
+            # sent, and a member in another epoch drops it.
+            current = run.epoch
+        if run.epoch != current:
             return  # the epoch's end dropped it everywhere already
         body = {"commitment": b64(run.commitment), "epoch": run.epoch}
         with e.store.tx():
@@ -573,7 +624,13 @@ class SasService:
 
     def _maybe_done(self, run: Run) -> None:
         """Step 5: the code, under this epoch's authenticator only."""
-        if not (run.revealed and run.peer_nonce is not None and run.paired is not None):
+        if not (
+            run.under_way
+            and run.code is None
+            and run.revealed
+            and run.peer_nonce is not None
+            and run.paired is not None
+        ):
             return
         e = self._e
         try:
@@ -586,6 +643,17 @@ class SasService:
                 run.peer_nonce,
             )
         except (ac.AgentConnectError, ac.CoreError) as err:
+            if _may_pass(err):
+                # No code from this try. The SAS timer tries again, until
+                # the tries run out: then the run fails, and shows none.
+                run.code_tries += 1
+                if run.code_tries < MAX_STEP_TRIES:
+                    LOG.info("sas_code_retry", error=type(err).__name__)
+                    self.wake()
+                    return
+                LOG.info("sas_code_failed", error=type(err).__name__)
+                self._abort(run, "failed")
+                return
             # Another epoch by now, or the peer instance left: no code.
             LOG.info("sas_code_refused", error=type(err).__name__)
             self._abort(run, "epoch_changed")
@@ -603,7 +671,6 @@ class SasService:
     def on_message(self, group: GroupRow, event: dict[str, Any], inner: dict[str, Any]) -> None:
         """A received ceremony message (inside the engine's transaction for
         it). Never delivered: whatever it is, it ends here."""
-        e = self._e
         sender = event["sender"]
         identity, instance = str(sender["identity"]), str(sender["instance_id_hex"])
         epoch = int(event["epoch"])
@@ -621,7 +688,9 @@ class SasService:
             or epoch > MAX_EPOCH
         ):
             return
-        if epoch != e._core_epoch(unb64(group.group_id)):
+        # One that may pass is raised before anything of a run changed: the
+        # message is tried again.
+        if epoch != self._epoch(unb64(group.group_id)):
             return  # from an earlier epoch (the grace window): never pairs
         if inner["kind"] == SAS_COMMIT:
             self._on_commit(group.group_id, (identity, instance), epoch, inner, body)
@@ -825,7 +894,15 @@ class SasService:
         """A commit merged (another member's or this instance's own): the
         runs of the earlier epoch end, held commitments with them."""
         e = self._e
-        epoch = e._core_epoch(unb64(group_id))
+        try:
+            epoch = self._epoch(unb64(group_id))
+        except (ac.AgentConnectError, ac.CoreError) as err:
+            # Judged on the timer's next pass, once the epoch can be read.
+            LOG.info("sas_epoch_unread", error=type(err).__name__)
+            self._epoch_due[group_id] = committer
+            self.wake()
+            return
+        self._epoch_due.pop(group_id, None)
         if committer == e.me:
             self._defer_since.pop(group_id, None)  # what waited went out
         for key in [k for k, h in self._held.items() if k[0] == group_id and h.epoch != epoch]:
@@ -927,6 +1004,10 @@ class SasService:
         own commit; returns the next time something is due."""
         now = self._now()
         due: list[int] = []
+        for group_id, committer in list(self._epoch_due.items()):
+            self.on_epoch_changed(group_id, committer)
+            if group_id in self._epoch_due:
+                due.append(now + 1)
         for run in list(self._runs.values()):
             if run.under_way:
                 due.extend(self._step_run(run, now))
@@ -969,13 +1050,15 @@ class SasService:
         """One run's timers; returns when it next needs a look."""
         if run.state == "starting":
             self._begin(run)
+        elif run.code_tries:
+            self._maybe_done(run)
         deadline = run.started_at + RUN_TIMEOUT_SECS
         if now >= deadline:
             self._send_cancel(run)
             self._abort(run, "timed_out")
             return []
         due = [deadline]
-        if run.state == "starting":
+        if run.state == "starting" or (run.code_tries and run.under_way):
             due.append(now + 1)
         if run.paired is None:
             notice = run.started_at + UNPAIRED_NOTICE_SECS
@@ -1042,7 +1125,7 @@ class SasService:
                 group is not None
                 and group.status == "active"
                 and now - int(row["at"]) < HELD_TTL_SECS
-                and int(row["epoch"]) == e._core_epoch(unb64(row["group_id"]))
+                and int(row["epoch"]) == self._epoch_or(unb64(row["group_id"]), int(row["epoch"]))
             ):
                 body = {"commitment": b64(row["commitment"]), "epoch": int(row["epoch"])}
                 inner = e.inner(SAS_CANCEL, body, [row["peer"]], origin="human", hop=0)
