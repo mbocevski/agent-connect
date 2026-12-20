@@ -321,6 +321,20 @@ pub trait JoinTx {
     /// Wake the freshness timer once the transaction commits: a joiner
     /// starts stale and beacons from now on (`_defer(freshness.wake)`).
     fn wake_freshness_later(&self);
+    /// Tell the group what this daemon can do (`send_capabilities`), in
+    /// the transaction.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the join rolls back, as `_apply`'s does.
+    fn send_capabilities(&self, group_id: &str) -> Result<(), Failure>;
+    /// Queue this daemon's Agent Card to `to` (`_send_card`), in the
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the join rolls back, as `_apply`'s does.
+    fn send_card(&self, group_id: &str, to: &[&str]) -> Result<(), Failure>;
 }
 
 /// What the joiner's side needs from the runtime.
@@ -402,10 +416,6 @@ pub trait JoinerHost {
         scope: Option<&str>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure>;
-    /// Tell the group what this daemon can do (`send_capabilities`).
-    fn send_capabilities(&self, group_id: &str);
-    /// Send this daemon's Agent Card to `to` (`_send_card`).
-    fn send_card(&self, group_id: &str, to: &[&str]);
     /// Ack the relay's message (`_ack`).
     fn ack(&self, msg_id: &str);
     /// Something changed (`_pulse`).
@@ -737,9 +747,8 @@ fn join_once<H: JoinerHost + ?Sized>(
         if let Some(before) = &before {
             t.tell_rejoined(group_id, before, &inviter)?;
         }
-        host.send_capabilities(group_id);
-        host.send_card(group_id, &["*"]);
-        Ok(())
+        t.send_capabilities(group_id)?;
+        t.send_card(group_id, &["*"])
     })
 }
 

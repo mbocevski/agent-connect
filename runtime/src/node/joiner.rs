@@ -144,16 +144,6 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     ) -> Result<(), Failure> {
         self.node.transact(scope, |t| body(&NodeJoinTx { t }))
     }
-    /// The groups port: the join holds, and the capabilities go once it is
-    /// on the node.
-    fn send_capabilities(&self, _: &str) {
-        tracing::info!(port = "groups", "capabilities_not_sent");
-    }
-    /// The Agent Card port: the join holds, and the card goes once it is on
-    /// the node.
-    fn send_card(&self, _: &str, _: &[&str]) {
-        tracing::info!(port = "agent card", "card_not_sent");
-    }
     fn ack(&self, msg_id: &str) {
         self.node.send_ack(msg_id);
     }
@@ -211,6 +201,13 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
     fn wake_freshness_later(&self) {
         let wake = Arc::clone(&self.t.node.fresh.wake);
         crate::after_commit::after_commit(Box::new(move || wake.notify_one()));
+    }
+    fn send_capabilities(&self, group_id: &str) -> Result<(), Failure> {
+        self.t.send_capabilities(group_id)
+    }
+    fn send_card(&self, group_id: &str, to: &[&str]) -> Result<(), Failure> {
+        let to: Vec<String> = to.iter().map(|s| (*s).to_owned()).collect();
+        self.t.send_card(group_id, &to)
     }
 }
 

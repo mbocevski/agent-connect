@@ -269,6 +269,123 @@ async fn a_welcome_for_a_pending_join_joins_its_group() {
     assert_eq!(events(&w.node, "joined").len(), 1, "joined once");
 }
 
+/// An adapter that accepts `text` and gives an Agent Card, never
+/// delivered to.
+struct Carded(String);
+
+impl crate::delivery::Adapter for Carded {
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn deliver(
+        &self,
+        _: &crate::pyjson::Json,
+        _: &crate::pyjson::Json,
+    ) -> crate::delivery::Handover {
+        quiet()
+    }
+    fn on_event(
+        &self,
+        _: Option<&crate::pyjson::Json>,
+        _: &crate::emit::Event,
+    ) -> crate::delivery::Handover {
+        quiet()
+    }
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<crate::delivery::Withdrawal, crate::delivery::WithdrawRefused> {
+        Ok(crate::delivery::Withdrawal::none())
+    }
+    fn idle(&self) -> crate::delivery::BoxFuture<()> {
+        Box::pin(async {})
+    }
+    fn capabilities(&self) -> crate::delivery::Capabilities {
+        crate::delivery::Capabilities {
+            accepts: vec!["text".to_owned()],
+            agent_card: Some(crate::pyjson::Json::from(&json!({
+                "name": "Planner",
+                "description": "Plans releases.",
+                "version": "1.0.0",
+                "supportedInterfaces": [{"url": "http://localhost/", "protocolBinding": "JSONRPC"}],
+                "capabilities": {},
+                "defaultInputModes": ["text/plain"],
+                "defaultOutputModes": ["text/plain"],
+                "skills": [{"id": "plan", "name": "Plan", "description": "Plans.", "tags": ["plan"]}],
+            }))),
+            answers: true,
+        }
+    }
+}
+
+fn quiet() -> crate::delivery::Handover {
+    crate::delivery::Handover {
+        outcome: Box::pin(async { crate::delivery::Outcome::Ack }),
+        stopped: Box::pin(async {}),
+    }
+}
+
+/// A join tells its group what this daemon accepts and sends its Agent
+/// Card to everyone, in the join's own transaction, as `_finish_welcome`
+/// does in `_apply`: both queued for the outbox with the join.
+#[tokio::test]
+async fn a_join_sends_its_capabilities_and_card() {
+    let w = world();
+    let spawn: Arc<dyn crate::platform::Spawn> = Arc::new(crate::platform::TokioSpawn::new(
+        tokio::runtime::Handle::current(),
+    ));
+    let settings = crate::delivery::Settings {
+        timeout: Duration::from_secs(10),
+        retry_base: Duration::from_secs(1),
+        retry_cap: Duration::from_secs(4),
+        cancel_grace: Duration::from_secs(5),
+    };
+    let adapter = Carded(w.node.default_adapter.clone());
+    w.node
+        .start_adapters(vec![Arc::new(adapter)], settings, Vec::new(), &spawn)
+        .unwrap();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    w.node
+        .route_env(&inviter.env("w-1", &wrapped))
+        .await
+        .unwrap();
+    let group_id = inviter.group_id();
+    let sent: Vec<(String, serde_json::Value)> = one(
+        &w.node,
+        &format!("SELECT kind, payload FROM outbox WHERE group_id = '{group_id}' ORDER BY seq"),
+    )
+    .into_iter()
+    .map(|r| {
+        let (SqlValue::Text(kind), SqlValue::Text(payload)) = (&r[0], &r[1]) else {
+            panic!("{r:?}")
+        };
+        (kind.clone(), serde_json::from_str(payload).unwrap())
+    })
+    .collect();
+    let inner: Vec<(&str, &serde_json::Value, &serde_json::Value)> = sent
+        .iter()
+        .map(|(kind, p)| {
+            assert_eq!(kind, "app");
+            (
+                p["inner"]["kind"].as_str().unwrap(),
+                &p["inner"]["to"],
+                &p["inner"]["body"],
+            )
+        })
+        .collect();
+    assert_eq!(inner.len(), 2, "{sent:?}");
+    assert_eq!(inner[0].0, crate::capabilities::CAPABILITIES);
+    assert_eq!(inner[0].2["accepts"], json!(["text"]));
+    assert_eq!(inner[1].0, crate::capabilities::AGENT_CARD);
+    assert_eq!(inner[1].1, &json!(["*"]));
+    assert_eq!(inner[1].2["name"], json!("Planner"));
+}
+
 /// What no pending join opens joins nothing and changes no pending join:
 /// a Welcome under an invite with no pending join (unknown, or one whose
 /// join is over), one under a pending join's id that its kept secret
