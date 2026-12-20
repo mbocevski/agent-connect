@@ -194,22 +194,33 @@ fn no_prompt<R>(call: impl FnOnce() -> Result<R, KeyStoreError>) -> Result<R, Ke
     call()
 }
 
-/// Whether `e` is the Keychain refusing a call that would have asked the
-/// human (`errSecInteractionNotAllowed`).
+/// The Keychain's status code (`OSStatus`) a failure carries, if it is one
+/// of the Keychain's: a number, never the entry's content.
 #[cfg(target_os = "macos")]
-fn access_refused(e: &keyring::Error) -> bool {
-    const INTERACTION_NOT_ALLOWED: i32 = -25308;
+fn keychain_status(e: &keyring::Error) -> Option<i32> {
     match e {
         keyring::Error::PlatformFailure(source) | keyring::Error::NoStorageAccess(source) => source
             .downcast_ref::<security_framework::base::Error>()
-            .is_some_and(|e| e.code() == INTERACTION_NOT_ALLOWED),
-        _ => false,
+            .map(security_framework::base::Error::code),
+        _ => None,
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn access_refused(_: &keyring::Error) -> bool {
-    false
+fn keychain_status(_: &keyring::Error) -> Option<i32> {
+    None
+}
+
+/// The Keychain's answers to a call that would have asked the human, with
+/// its prompts off: interaction not allowed (`errSecInteractionNotAllowed`),
+/// interaction required (`errSecInteractionRequired`), or the
+/// authorization it would have asked for not given (`errSecAuthFailed`).
+const ASKS: [i32; 3] = [-25308, -25315, -25293];
+
+/// Whether `e` is the Keychain refusing a call that would have asked the
+/// human: to allow this program access to the entry, or to unlock it.
+fn access_refused(e: &keyring::Error) -> bool {
+    keychain_status(e).is_some_and(|code| ASKS.contains(&code))
 }
 
 /// A keyring failure by its kind only: some carry the entry's bytes.
@@ -217,6 +228,9 @@ fn access_refused(_: &keyring::Error) -> bool {
 fn failed(e: keyring::Error) -> KeyStoreError {
     if access_refused(&e) {
         return KeyStoreError::Backend(format!("keyring: {ACCESS_REFUSED}"));
+    }
+    if let Some(code) = keychain_status(&e) {
+        return KeyStoreError::Backend(format!("keyring: the Keychain failed (OSStatus {code})"));
     }
     let kind = match e {
         keyring::Error::PlatformFailure(_) => "the keyring failed",
