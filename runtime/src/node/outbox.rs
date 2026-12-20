@@ -960,6 +960,79 @@ pub(super) mod tests {
         assert!(env["ct"].as_str().is_some_and(|ct| !ct.is_empty()));
     }
 
+    /// SPEC §3.1: a message queued while the group's cadence Update is due
+    /// goes out only after the Update. The Update's commit is built, sent
+    /// and merged first, its own row done, and the message is sealed and
+    /// sent after it, in the epoch the Update made.
+    #[tokio::test]
+    async fn a_due_cadence_update_goes_before_the_message() {
+        let (_dir, node, group, mut peer) = connected().await;
+        write(&node, "UPDATE groups SET last_own_commit_at = 0");
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            let update = next(&mut peer).await;
+            assert_eq!(update["env"]["kind"], "commit", "the Update first");
+            say(
+                &peer,
+                &json!({"t": "accepted", "msg_id": update["env"]["msg_id"]}),
+            );
+            let sent = next(&mut peer).await;
+            assert_eq!(sent["env"]["kind"], "application");
+            assert_eq!(sent["env"]["msg_id"], msg_id.as_str());
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            (update, sent)
+        };
+        let ((), (update, sent)) = tokio::join!(step(&node), relay);
+        let epoch = |f: &Value| f["env"]["epoch"].as_u64().unwrap();
+        assert_eq!(
+            epoch(&sent),
+            epoch(&update) + 1,
+            "sealed in the Update's epoch"
+        );
+        assert_eq!(
+            query(&node, "SELECT state FROM outbox WHERE kind = 'commit'"),
+            [vec![SqlValue::Text("done".into())]],
+            "the Update's own row"
+        );
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// A SAS run under way defers the cadence Update (SPEC 11.3, `Sas.defer`):
+    /// a message queued while the Update is due goes without it, in the
+    /// epoch the run began in, and no commit is sent.
+    #[tokio::test]
+    async fn a_sas_run_defers_the_cadence_update() {
+        let (_dir, node, group, mut peer) = connected().await;
+        start_run(&node, &group);
+        write(&node, "UPDATE groups SET last_own_commit_at = 0");
+        let msg_id = queue(&node, &group);
+        let mut kinds = Vec::new();
+        loop {
+            let relay = async {
+                let frame = next(&mut peer).await;
+                say(
+                    &peer,
+                    &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+                );
+                frame
+            };
+            let ((), frame) = tokio::join!(step(&node), relay);
+            kinds.push(frame["env"]["kind"].as_str().unwrap().to_owned());
+            if frame["env"]["msg_id"] == msg_id.as_str() {
+                break;
+            }
+        }
+        assert!(kinds.iter().all(|k| k == "application"), "{kinds:?}");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE json_extract(payload, '$.intent.type') = 'update'"
+            ),
+            [vec![SqlValue::Integer(0)]],
+            "no Update queued"
+        );
+    }
+
     /// The relay's answers to a sent message: "not now" keeps it queued (a
     /// paused budget pauses the whole outbox, anything else postpones its
     /// lane); an epoch conflict seals it again in the epoch the group is at
