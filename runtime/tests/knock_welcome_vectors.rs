@@ -21,6 +21,7 @@ use agentconnect_runtime::config::DirectoryConfig;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::directory::DirectoryError;
 use agentconnect_runtime::emit::{Event, Recording};
+use agentconnect_runtime::groups::rejoin::Before;
 use agentconnect_runtime::inbound::Failure;
 use agentconnect_runtime::knocks::knocker::{KnockOptions, KnockSender, Knocks, Sent};
 use agentconnect_runtime::knocks::{KnockerHost, LookupError, Lookups};
@@ -33,6 +34,7 @@ use agentconnect_runtime::relay::RelayError;
 use agentconnect_runtime::send::{BoxFuture, Stop};
 use agentconnect_runtime::store::{Store, events};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
+use agentconnect_runtime::welcome::{GroupMeta, JoinTx};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -488,29 +490,36 @@ impl KnockSender for Host {
     fn default_adapter(&self) -> String {
         "a2a".into()
     }
-    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-        self.call(json!(["refresh", group_id]));
-        let owner = self.context["welcome"]["owner"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        for identity in [self.me(), owner] {
-            tx.execute(
-                "INSERT OR IGNORE INTO members (group_id, identity, display_name, role, \
-                 verified, instances) VALUES (?, ?, NULL, 'member', 0, '[]')",
-                &[
-                    SqlValue::Text(group_id.to_owned()),
-                    SqlValue::Text(identity),
-                ],
-            )?;
+    /// One store transaction, as `_apply`: the join's events written in it
+    /// and told once it commits; none of it if the body fails.
+    fn apply(
+        &self,
+        _: Option<&str>,
+        body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let told = std::cell::RefCell::new(Vec::new());
+        let mut failure = None;
+        let done = self.store.transaction(|tx| {
+            told.borrow_mut().clear();
+            let t = KnockJoin {
+                host: self,
+                tx: std::cell::RefCell::new(tx),
+                told: &told,
+            };
+            body(&t).map_err(|f| {
+                failure = Some(f);
+                StorageError::Backend("rolled back".into())
+            })
+        });
+        if let Some(f) = failure {
+            return Err(f);
+        }
+        done.map_err(stored)?;
+        let kinds = told.take();
+        if !kinds.is_empty() {
+            self.call(json!(["notify", kinds]));
         }
         Ok(())
-    }
-    fn send_capabilities(&self, group_id: &str) {
-        self.call(json!(["send_capabilities", group_id]));
-    }
-    fn send_card(&self, group_id: &str, to: &[&str]) {
-        self.call(json!(["send_card", group_id, to]));
     }
     fn journal_consume(&self, key: &str) {
         self.call(json!(["journal_consume", key]));
@@ -526,6 +535,81 @@ impl KnockSender for Host {
             .map_or(Vec::new(), |ids| {
                 ids.iter().map(|i| i.as_str().unwrap().to_owned()).collect()
             }))
+    }
+}
+
+/// A knock join's transaction in the case's store: the refresh writes the
+/// two members the core would hold, and the events are written in it.
+struct KnockJoin<'h, 't> {
+    host: &'h Host,
+    tx: std::cell::RefCell<&'t mut dyn Tx>,
+    told: &'h std::cell::RefCell<Vec<String>>,
+}
+
+impl JoinTx for KnockJoin<'_, '_> {
+    fn stored(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), Failure> {
+        f(&mut **self.tx.borrow_mut()).map_err(stored)
+    }
+    fn emit(&self, group_id: Option<&str>, kind: &str, data: &Json) -> Result<(), Failure> {
+        let id = format!("e-{}", self.told.borrow().len());
+        let now = KnockerHost::now(self.host);
+        events::add(
+            &mut **self.tx.borrow_mut(),
+            group_id,
+            kind,
+            data,
+            now,
+            &id,
+            true,
+            false,
+        )
+        .map_err(stored)?;
+        self.told.borrow_mut().push(kind.to_owned());
+        Ok(())
+    }
+    fn rejoined(&self, _: &str, _: &GroupMeta) -> Result<Before, Failure> {
+        unreachable!("a knock makes a new group")
+    }
+    fn tell_rejoined(&self, _: &str, _: &Before, _: &str) -> Result<(), Failure> {
+        unreachable!("a knock makes a new group")
+    }
+    fn refresh(&self, group_id: &str) -> Result<(), Failure> {
+        self.host.call(json!(["refresh", group_id]));
+        let owner = self.host.context["welcome"]["owner"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for identity in [KnockerHost::me(self.host), owner] {
+            self.tx
+                .borrow_mut()
+                .execute(
+                    "INSERT OR IGNORE INTO members (group_id, identity, display_name, role, \
+                     verified, instances) VALUES (?, ?, NULL, 'member', 0, '[]')",
+                    &[
+                        SqlValue::Text(group_id.to_owned()),
+                        SqlValue::Text(identity),
+                    ],
+                )
+                .map_err(stored)?;
+        }
+        Ok(())
+    }
+    fn forget_secret_later(&self, _: &str) {
+        unreachable!("a knock's secret goes with its row")
+    }
+    fn wake_freshness_later(&self) {
+        unreachable!("not a knock's")
+    }
+    fn send_capabilities(&self, group_id: &str) -> Result<(), Failure> {
+        self.host.call(json!(["send_capabilities", group_id]));
+        Ok(())
+    }
+    fn send_card(&self, group_id: &str, to: &[&str]) -> Result<(), Failure> {
+        self.host.call(json!(["send_card", group_id, to]));
+        Ok(())
     }
 }
 

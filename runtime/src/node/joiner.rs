@@ -7,9 +7,9 @@
 //! it: a Welcome that rejoins a group the store still holds forgets the
 //! old membership and tells the human what changed (the groups' rejoin),
 //! and the SAS runs it ended are put back if the transaction rolls back.
-//! What the node doesn't run yet: the capabilities and the Agent Card after
-//! a join are logged and skipped, and the join holds, as a knock's join
-//! does.
+//! The capabilities and the Agent Card are queued in that transaction, so a
+//! join that rolls back sends neither. A knock's join runs in the same kind
+//! of transaction ([`NodeJoinTx`]).
 
 use std::sync::{Arc, PoisonError};
 
@@ -152,10 +152,11 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     }
 }
 
-/// A join's transaction on the node: a node transaction, the groups'
-/// rejoin and refresh over it.
-struct NodeJoinTx<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
-    t: &'b InTx<'a, T, M>,
+/// A join's transaction on the node, an invite's or a knock's: a node
+/// transaction, the groups' rejoin and refresh over it, and the
+/// capabilities and the Agent Card queued in it.
+pub(super) struct NodeJoinTx<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    pub(super) t: &'b InTx<'a, T, M>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> NodeJoinTx<'_, '_, T, M> {

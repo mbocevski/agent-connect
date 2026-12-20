@@ -386,6 +386,55 @@ async fn a_join_sends_its_capabilities_and_card() {
     assert_eq!(inner[1].2["name"], json!("Planner"));
 }
 
+/// A join whose capabilities can't be queued rolls back whole, as
+/// `_apply` does: no group, the join still pending, `joined` untold and
+/// the Welcome unacked, the core's journalled join kept. Once queueing
+/// works again the journal's replay finishes it, once.
+#[tokio::test]
+async fn a_join_that_cant_queue_its_capabilities_rolls_back() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let env = inviter.env("w-1", &wrapped);
+    let sql = |sql: &str| {
+        w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    };
+    sql("ALTER TABLE outbox RENAME TO outbox_away");
+    let acks = w.node.acks_sent();
+    assert!(w.node.route_env(&env).await.is_err());
+    let group_id = inviter.group_id();
+    assert_eq!(
+        one(
+            &w.node,
+            &format!("SELECT COUNT(*) FROM groups WHERE group_id = '{group_id}'")
+        ),
+        [[SqlValue::Integer(0)]],
+        "no group"
+    );
+    assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
+    assert!(events(&w.node, "joined").is_empty(), "joined untold");
+    assert_eq!(w.node.acks_sent(), acks, "unacked");
+    assert_eq!(journal_pending(&w.node), 1, "the core's join is kept");
+    sql("ALTER TABLE outbox_away RENAME TO outbox");
+    w.node.replay_journal().await.unwrap();
+    assert_eq!(join_of(&w, &invite), [[text("joined"), text(&group_id)]]);
+    assert_eq!(events(&w.node, "joined").len(), 1);
+    assert_eq!(journal_pending(&w.node), 0);
+    assert_eq!(
+        one(
+            &w.node,
+            &format!(
+                "SELECT COUNT(*) FROM outbox WHERE group_id = '{group_id}' \
+                 AND payload LIKE '%control.capabilities%'"
+            )
+        ),
+        [[SqlValue::Integer(1)]],
+        "the capabilities go with the join"
+    );
+}
+
 /// What no pending join opens joins nothing and changes no pending join:
 /// a Welcome under an invite with no pending join (unknown, or one whose
 /// join is over), one under a pending join's id that its kept secret

@@ -23,6 +23,7 @@ use crate::send::{BoxFuture, Stop};
 use crate::store::sent::{self, SentKnock};
 use crate::store::{kv, outbox};
 use crate::tokens::Human;
+use crate::welcome::JoinTx;
 
 /// A knock lapses `ts` + this (SPEC 6.6.4, `LAPSE_SECS`).
 pub const LAPSE_SECS: i64 = 3_600;
@@ -134,16 +135,19 @@ pub trait KnockSender: KnockerHost {
     fn group_epoch(&self, gid: &[u8]) -> Result<i64, CoreError>;
     /// The adapter a new group uses (`config.default_adapter`).
     fn default_adapter(&self) -> String;
-    /// Read a group's members and state from the core (`_refresh`), in `tx`.
+    /// Run `body` as one transaction of a knock join's (`Engine._apply`)
+    /// under `scope`: its writes, its refresh, its events and its sends all
+    /// kept, its events told once it commits, and none of it if `body`
+    /// fails.
     ///
     /// # Errors
     ///
-    /// The store's.
-    fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError>;
-    /// Tell the group what this daemon can do (`send_capabilities`).
-    fn send_capabilities(&self, group_id: &str);
-    /// Send this daemon's Agent Card to `to` (`_send_card`).
-    fn send_card(&self, group_id: &str, to: &[&str]);
+    /// `body`'s, or the store's.
+    fn apply(
+        &self,
+        scope: Option<&str>,
+        body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
+    ) -> Result<(), Failure>;
     /// Consume a journal entry (`client.journal_consume`); a failure is
     /// suppressed, as the Python's is.
     fn journal_consume(&self, key: &str);
@@ -944,7 +948,11 @@ impl<H: KnockSender> Knocks<H> {
         Ok(group_id)
     }
 
-    /// The join's effects, in one transaction (`finish_welcome`'s body).
+    /// The join's effects, in one transaction (`finish_welcome`'s body,
+    /// under `_apply`): the group recorded and read from the core, the
+    /// names, the listed peer, the knock joined, the Welcome recorded,
+    /// `joined` told, and the capabilities and the Agent Card sent. The
+    /// knock's KeyPackage goes once it committed.
     #[allow(clippy::too_many_lines)] // the Python's one body
     fn join_once(
         &self,
@@ -957,127 +965,100 @@ impl<H: KnockSender> Knocks<H> {
         let core = |e: CoreError| failed(e.kind().as_str());
         let (name, purpose) = host.group_meta(gid).map_err(core)?;
         let epoch = host.group_epoch(gid).map_err(core)?;
-        let mut batch = Vec::new();
         let mut forget = None;
-        let mut failure = None;
-        let done = crate::after_commit::transaction(|| {
-            host.store().transaction(|tx| {
-                let mut body = || -> Result<(), Result<StorageError, Failure>> {
-                    let now = host.now();
-                    let k = sent::get(tx, knock_id).map_err(Ok)?;
-                    if crate::store::groups::get(tx, group_id)
-                        .map_err(Ok)?
-                        .is_none()
-                    {
-                        crate::store::membership::add(
-                            tx,
-                            &crate::store::membership::NewGroup {
-                                group_id: group_id.to_owned(),
-                                name: name.clone(),
-                                purpose: purpose.clone(),
-                                policy: Json::Object(Vec::new()),
-                                adapter: host.default_adapter(),
-                                status: "active".into(),
-                                out_of_sync: false,
-                                out_of_sync_reason: None,
-                                epoch,
-                                created_at: now,
-                                last_own_commit_at: now,
-                                msgs_since_commit: 0,
-                                hidden: false,
-                                origin: None,
-                                adapters: None,
-                                tier: false,
-                            },
-                        )
-                        .map_err(Ok)?;
-                    }
-                    host.refresh(tx, group_id).map_err(Ok)?;
-                    let mut data = vec![("knock_id", s(knock_id))];
-                    if let Some(k) = &k {
-                        let listing =
-                            agentconnect_core::listing::SignedListing::from_bytes(&k.listing)
-                                .map_err(|_| Ok(StorageError::Corrupt("knocks.listing".into())))?;
-                        let identity = listing.params().identity.clone();
-                        crate::store::membership::set_display_name(
-                            tx,
-                            group_id,
-                            &host.me(),
-                            &k.display_name,
-                        )
-                        .map_err(Ok)?;
-                        // The listing's name: its owner's claim, shown
-                        // unverified.
-                        let shown: String = listing.card().name.chars().take(80).collect();
-                        crate::store::membership::set_display_name(tx, group_id, &identity, &shown)
-                            .map_err(Ok)?;
-                        sent::add_listed_peer(
-                            tx,
-                            &sent::ListedPeer {
-                                group_id: group_id.to_owned(),
-                                identity: identity.clone(),
-                                directory: k.directory.clone(),
-                                name: k.name.clone(),
-                                owner_domain: k.owner_domain.clone(),
-                                owner_state: k.owner_state.clone(),
-                                listing_sha256: k.listing_sha256.clone(),
-                                recorded_at: now,
-                            },
-                        )
-                        .map_err(Ok)?;
-                        forget = sent::secret(tx, knock_id).map_err(Ok)?;
-                        sent::joined(tx, knock_id, group_id, now).map_err(Ok)?;
-                        data.extend([
-                            (
-                                "listing",
-                                obj(vec![
-                                    ("directory", s(&k.directory)),
-                                    ("name", s(&k.name)),
-                                    ("identity", s(&identity)),
-                                ]),
-                            ),
-                            ("owner_state", s(&k.owner_state)),
-                        ]);
-                    }
-                    crate::store::inbox::record(
+        let scope = format!("{}/apply", crate::envelope::journal_key(sender, msg_id));
+        host.apply(Some(&scope), &mut |t| {
+            let now = host.now();
+            let mut k = None;
+            t.stored(&mut |tx| {
+                k = sent::get(tx, knock_id)?;
+                if crate::store::groups::get(tx, group_id)?.is_none() {
+                    crate::store::membership::add(
                         tx,
-                        sender,
-                        msg_id,
-                        Some(group_id),
-                        "done",
-                        now,
-                        None,
-                        None,
-                    )
-                    .map_err(Ok)?;
-                    record_event(
-                        host,
+                        &crate::store::membership::NewGroup {
+                            group_id: group_id.to_owned(),
+                            name: name.clone(),
+                            purpose: purpose.clone(),
+                            policy: Json::Object(Vec::new()),
+                            adapter: host.default_adapter(),
+                            status: "active".into(),
+                            out_of_sync: false,
+                            out_of_sync_reason: None,
+                            epoch,
+                            created_at: now,
+                            last_own_commit_at: now,
+                            msgs_since_commit: 0,
+                            hidden: false,
+                            origin: None,
+                            adapters: None,
+                            tier: false,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            t.refresh(group_id)?;
+            let mut data = vec![("knock_id", s(knock_id))];
+            forget = None;
+            if let Some(k) = &k {
+                let listing = agentconnect_core::listing::SignedListing::from_bytes(&k.listing)
+                    .map_err(|_| emit::stored(StorageError::Corrupt("knocks.listing".into())))?;
+                let identity = listing.params().identity.clone();
+                // The listing's name: its owner's claim, shown unverified.
+                let shown: String = listing.card().name.chars().take(80).collect();
+                t.stored(&mut |tx| {
+                    crate::store::membership::set_display_name(
                         tx,
-                        &mut batch,
-                        Some(group_id),
-                        "joined",
-                        None,
-                        &obj(data),
-                    )
-                    .map_err(Err)?;
-                    host.send_capabilities(group_id);
-                    host.send_card(group_id, &["*"]);
-                    Ok(())
-                };
-                body().map_err(|e| match e {
-                    Ok(e) => e,
-                    Err(f) => {
-                        failure = Some(f);
-                        StorageError::Backend("rolled back".into())
-                    }
-                })
-            })
-        });
-        if let Some(f) = failure {
-            return Err(f);
-        }
-        done.map_err(emit::stored)?;
-        host.notify_soon(batch);
+                        group_id,
+                        &host.me(),
+                        &k.display_name,
+                    )?;
+                    crate::store::membership::set_display_name(tx, group_id, &identity, &shown)?;
+                    sent::add_listed_peer(
+                        tx,
+                        &sent::ListedPeer {
+                            group_id: group_id.to_owned(),
+                            identity: identity.clone(),
+                            directory: k.directory.clone(),
+                            name: k.name.clone(),
+                            owner_domain: k.owner_domain.clone(),
+                            owner_state: k.owner_state.clone(),
+                            listing_sha256: k.listing_sha256.clone(),
+                            recorded_at: now,
+                        },
+                    )?;
+                    forget = sent::secret(tx, knock_id)?;
+                    sent::joined(tx, knock_id, group_id, now)
+                })?;
+                data.extend([
+                    (
+                        "listing",
+                        obj(vec![
+                            ("directory", s(&k.directory)),
+                            ("name", s(&k.name)),
+                            ("identity", s(&identity)),
+                        ]),
+                    ),
+                    ("owner_state", s(&k.owner_state)),
+                ]);
+            }
+            t.stored(&mut |tx| {
+                crate::store::inbox::record(
+                    tx,
+                    sender,
+                    msg_id,
+                    Some(group_id),
+                    "done",
+                    now,
+                    None,
+                    None,
+                )
+                .map(drop)
+            })?;
+            t.emit(Some(group_id), "joined", &obj(data))?;
+            t.send_capabilities(group_id)?;
+            t.send_card(group_id, &["*"])
+        })?;
         // The knock's KeyPackage goes once the join committed.
         if let Some(knock) = forget.and_then(|secret| Knock::from_json(&secret).ok()) {
             let _ = host.forget_knock(&knock);
