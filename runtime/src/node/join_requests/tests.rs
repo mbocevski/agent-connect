@@ -741,6 +741,10 @@ async fn the_hosts_calls_read_and_write_the_node() {
                 Json::Object(vec![]),
                 Json::Object(vec![("received_at".into(), Json::String("x".into()))]),
                 Json::Object(vec![("received_at".into(), Json::Number(1.into()))]),
+                Json::Object(vec![(
+                    "received_at".into(),
+                    crate::pyjson::loads(b"1.5", 8).unwrap(),
+                )]),
             ] {
                 assert!(
                     matches!(
@@ -792,4 +796,60 @@ async fn a_rules_approval_wakes_the_knock_timer() {
     );
     node.stop().await;
     drop(dir);
+}
+
+/// A join ledger the store can't read fails the request as one that may
+/// pass: it waits unacked, nothing kept.
+#[tokio::test(flavor = "current_thread")]
+async fn a_ledger_the_store_cant_read_fails_the_request_for_now() {
+    let w = world("ledger-gone", |_| {});
+    let secret = invite(&w, 1);
+    w.node
+        .tx(|tx| {
+            tx.execute("ALTER TABLE join_ledger RENAME TO join_ledger_away", &[])
+                .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let failed = w
+        .node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.kind, crate::inbound::Kind::Transient, "{failed:?}");
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 0);
+    w.node.stop().await;
+}
+
+/// A node that stopped answers its join hosts' store calls as stopped,
+/// never as a refusal: what they handle waits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_node_answers_stopped() {
+    use crate::groups::GroupError;
+    use crate::joins::receive::ReceiveHost as _;
+    use crate::platform::Storage as _;
+
+    let w = world("stopped", |_| {});
+    let databases = w.node.databases().unwrap();
+    let group = w.group.clone();
+    w.node.stop().await;
+    assert_eq!(
+        super::NodeJoins::new(&w.node).invite("inv"),
+        Err(GroupError::Failed("stopped".into()))
+    );
+    let room = databases
+        .store()
+        .transaction(|tx| Ok(super::super::joins::room(&w.node, tx, &group)))
+        .unwrap();
+    assert_eq!(room, Err(GroupError::Failed("stopped".into())));
+    // The invites' host too: a new invite and a group's members.
+    let invites = super::super::group_timer::NodeInvites { node: &w.node };
+    assert!(matches!(
+        crate::invites::InviteApiHost::new_invite(&invites, 60),
+        Err(GroupError::Failed(why)) if why == "stopped"
+    ));
+    assert_eq!(
+        crate::invites::InviteApiHost::member_count(&invites, &group),
+        Err(GroupError::Failed("stopped".into()))
+    );
 }

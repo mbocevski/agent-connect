@@ -689,6 +689,11 @@ mod tests {
             query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-alone'"),
             [[text("failed")]]
         );
+        // While a join is pending a Welcome may still come.
+        let now = node.now_secs();
+        node.tx(|tx| invites::add_join(tx, "inv", &Json::Null, "Jo", now))
+            .unwrap();
+        assert!(Lookups::may_join(&node));
         node.stop().await;
     }
 }
