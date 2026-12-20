@@ -829,8 +829,6 @@ mod tests {
                 "door_id": door, "ct": "Y3Q"}),
             json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
                 "sender": sender, "group_id": group, "ct": "Y3Q"}),
-            json!({"v": 0, "kind": "join_request", "msg_id": "m-join", "sender": sender,
-                "ct": "Y3Q"}),
         ];
         for env in envs {
             // A wait in place would never end: the timer is never advanced.
@@ -853,5 +851,17 @@ mod tests {
             assert_eq!(node.count(&key).unwrap(), 0, "{kind}: never counted");
         }
         assert_eq!(node.acks_sent(), 0, "none acked");
+        // A join request is served now: handled at once and acked, not
+        // given up.
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let backoff =
+            Backoff::new(1.0, 300.0, 2.0, agentconnect_core::Rng::for_test("once")).unwrap();
+        let mut worker = Inbound::new(&node, &counter, clock.as_ref(), &timer, backoff);
+        let join = json!({"t": "deliver", "env": {"v": 0, "kind": "join_request",
+            "msg_id": "m-join", "sender": sender, "ct": "Y3Q"}});
+        let given_up = node.given_up();
+        worker.process(&join).await;
+        assert_eq!(node.given_up(), given_up, "join_request: not given up");
+        assert_eq!(node.acks_sent(), 1, "join_request: acked");
     }
 }

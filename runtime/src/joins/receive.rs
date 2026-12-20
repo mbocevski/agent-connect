@@ -324,7 +324,7 @@ fn id16(value: &str) -> bool {
 /// The `invite_id` a JoinRequest names, read without trusting it
 /// (`_join_request_invite`): JSON nested past the bound, or an id that
 /// isn't ASCII, is `None`.
-fn request_invite(raw: &[u8]) -> Option<String> {
+pub(crate) fn request_invite(raw: &[u8]) -> Option<String> {
     match loads(raw, MAX_PAYLOAD_DEPTH).ok()?.get("invite_id")? {
         Value::String(id) if id.is_ascii() => Some(id.clone()),
         _ => None,

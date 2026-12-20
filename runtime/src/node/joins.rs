@@ -105,6 +105,44 @@ pub(super) fn room<T: Transport + 'static, M: Timer + 'static>(
     ))
 }
 
+/// The invite with its secret from the keystore (`_invite_object`):
+/// `None` when the keystore holds none. A keystore that fails is a passing
+/// failure; a stored invite id or secret that isn't one, or an expiry
+/// before 1970, is a row nothing can be built on.
+///
+/// # Errors
+///
+/// `Failed` for the keystore's failure, `Corrupt` for such a row.
+pub(super) fn invite_object<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    invite: &InviteRow,
+) -> Result<Option<Invite>, GroupError> {
+    let name = format!("invite/{}", invite.invite_id);
+    let Some(secret) = node
+        .keys()
+        .get(&name)
+        .map_err(|_| GroupError::Failed("keystore".into()))?
+    else {
+        return Ok(None);
+    };
+    let corrupt = |what: &str| GroupError::Corrupt(format!("invites.{what}"));
+    let id: [u8; 16] = b64_decode(&invite.invite_id, "invite_id")
+        .ok()
+        .and_then(|id| id.try_into().ok())
+        .ok_or_else(|| corrupt("invite_id"))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    if secret.len() != key.len() {
+        return Err(GroupError::Corrupt("keystore.invite".into()));
+    }
+    key.copy_from_slice(&secret);
+    let expires_at = u64::try_from(invite.expires_at).map_err(|_| corrupt("expires_at"))?;
+    Ok(Some(Invite::from_parts(
+        node.relay_host().to_owned(),
+        InviteSecret::from_parts(id, &key),
+        expires_at,
+    )))
+}
+
 /// Build the Add of `request_id`'s approved join in `group_id`, in a
 /// transaction of its own that commits unless the Add failed in a way that
 /// may pass ([`AddError::Failed`], or a seam: then it rolls back).
@@ -212,45 +250,18 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_,
         Err(StorageError::Backend(self.hit(CONNECTIONS)))
     }
 
+    /// An approval queued its Add as a commit row: the outbox builds it
+    /// once the transaction commits.
     fn wake_outbox(&self) {
-        self.t.wake_delivery();
+        self.t.wake_outbox();
     }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> AddHost for JoinAddHost<'_, '_, T, M> {
     type Request = VerifiedJoinRequest;
 
-    /// The invite with its secret from the keystore (`_invite_object`):
-    /// `None` when the keystore holds none. A keystore that fails is a
-    /// passing failure; a stored invite id or secret that isn't one, or an
-    /// expiry before 1970, is a row the Add can't be built on.
     fn invite_object(&self, invite: &InviteRow) -> Result<Option<Invite>, GroupError> {
-        let name = format!("invite/{}", invite.invite_id);
-        let Some(secret) = self
-            .t
-            .node
-            .keys()
-            .get(&name)
-            .map_err(|_| GroupError::Failed("keystore".into()))?
-        else {
-            return Ok(None);
-        };
-        let corrupt = |what: &str| GroupError::Corrupt(format!("invites.{what}"));
-        let id: [u8; 16] = b64_decode(&invite.invite_id, "invite_id")
-            .ok()
-            .and_then(|id| id.try_into().ok())
-            .ok_or_else(|| corrupt("invite_id"))?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        if secret.len() != key.len() {
-            return Err(GroupError::Corrupt("keystore.invite".into()));
-        }
-        key.copy_from_slice(&secret);
-        let expires_at = u64::try_from(invite.expires_at).map_err(|_| corrupt("expires_at"))?;
-        Ok(Some(Invite::from_parts(
-            self.t.node.relay_host().to_owned(),
-            InviteSecret::from_parts(id, &key),
-            expires_at,
-        )))
+        invite_object(self.t.node, invite)
     }
 
     fn verify(
@@ -724,25 +735,31 @@ mod tests {
         w.node.stop().await;
     }
 
-    /// A row the approvals queued wakes the delivery workers once the
-    /// transaction commits (`_outbox_wake`), never on a rollback.
+    /// A row the approvals queued wakes the outbox, which builds it, once
+    /// the transaction commits (`_enqueue`'s `_outbox_wake`), never on a
+    /// rollback; the delivery workers have nothing to do with it.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_queued_row_wakes_delivery_once_it_commits() {
+    async fn a_queued_row_wakes_the_outbox_once_it_commits() {
         let w = world("wake");
-        let before = w.node.delivery_wakes();
+        let (outbox, delivery) = (w.node.outbox_wakes(), w.node.delivery_wakes());
         let rolled = w.node.transact(None, |t| {
             JoinAddHost::new(t).wake_outbox();
             Err::<(), _>(storage("rolled back"))
         });
         assert!(rolled.is_err());
-        assert_eq!(w.node.delivery_wakes(), before, "rolled back: none");
+        assert_eq!(w.node.outbox_wakes(), outbox, "rolled back: none");
         w.node
             .transact(None, |t| {
                 JoinAddHost::new(t).wake_outbox();
                 Ok(())
             })
             .unwrap();
-        assert_eq!(w.node.delivery_wakes(), before + 1, "committed");
+        assert_eq!(w.node.outbox_wakes(), outbox + 1, "committed");
+        assert_eq!(
+            w.node.delivery_wakes(),
+            delivery,
+            "not the delivery workers"
+        );
         w.node.stop().await;
     }
 

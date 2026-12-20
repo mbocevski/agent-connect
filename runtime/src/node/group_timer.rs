@@ -199,11 +199,13 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteRevokeHost for NodeInvite
         self.node.forget_secret(name)
     }
 
-    /// The node keeps no join ledger in memory yet: the store's rows are
-    /// all there is to forget.
+    /// The store's rows, then the ledger in memory, which is read again.
     fn forget_invite_requests(&self, invite_id: &str) -> Result<(), GroupError> {
-        self.node
-            .stored(|tx| invites::join_ledger_forget(tx, invite_id).map(drop))
+        let forgotten = self
+            .node
+            .stored(|tx| invites::join_ledger_forget(tx, invite_id).map(drop));
+        self.node.joins.reload();
+        forgotten
     }
 
     fn forget_ended_invite(&self, invite_id: &str) -> Result<(), GroupError> {

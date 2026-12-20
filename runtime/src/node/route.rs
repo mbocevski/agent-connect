@@ -15,11 +15,11 @@
 //! ([`Node::out_of_sync`]).
 //!
 //! What the node doesn't run yet fails closed, each naming the port that
-//! fills it ([`not_ported`]): a knock (the knocks' port), a join request
-//! and a Welcome (the joins' port), and a message's effects and its
-//! failing alone (N3b). Their frames wait unacked. Until the knocks' port
-//! says whether a knock waits, a Welcome may always still come, so a
-//! message for a group this node doesn't hold is
+//! fills it ([`not_ported`]): a knock (the knocks' port), a Welcome for a
+//! pending join (the joins' port), and a message's effects and its failing
+//! alone (N3b). Their frames wait unacked. Until the knocks' port says
+//! whether a knock waits, a Welcome may always still come, so a message for
+//! a group this node doesn't hold is
 //! parked; parking keeps nothing until the joins' port releases it, so the
 //! message is left unacked and the relay delivers it again. A pending
 //! message's copy stays at the relay (unacked) while its group's pending
@@ -131,9 +131,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
         })
     }
 
-    /// A join request for one of this node's invites: the joins' port (2c).
-    fn join_request<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("2c joins")) })
+    /// A join request for one of this node's invites (`_on_join_request`).
+    fn join_request<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(Node::receive_join_request(self, env))
     }
 
     /// A Welcome (`_on_welcome_env`): a pending invite's join is the joins'
@@ -233,14 +233,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Malforming for Node<T, M> {
         Box::pin(async move { marked })
     }
 
-    /// A malformed join request or Welcome: the joins' port (2c).
+    /// A malformed join request or Welcome (`_malformed_join`).
     fn malformed_join<'a>(
         &'a self,
-        _: &'a Value,
-        _: &'a str,
-        _: &'a str,
+        env: &'a Value,
+        kind: &'a str,
+        problem: &'a str,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("2c joins")) })
+        let told = Node::tell_malformed_join(self, env, kind, problem);
+        Box::pin(async move { told })
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
@@ -664,5 +665,35 @@ mod tests {
                 kind: Some("sender_mismatch".into())
             })
         );
+    }
+
+    /// A group message the core processed that fails alone is recorded as
+    /// failed through the node's `fail_message` (`_fail_message`): its
+    /// inbox row marked failed, so a redelivery is only acked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_message_failing_alone_is_recorded_failed() {
+        let (_dir, node, group) = node();
+        let sender = mailbox();
+        let env = json!({"v": 0, "kind": "application", "msg_id": "m-alone",
+            "sender": sender, "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        let event = json!({"type": "application", "sender": {"identity": "ac:v0:peer"}});
+        let failure = Failure {
+            kind: Kind::Fails,
+            group_id: Some(group.clone()),
+            reason: "ValueError".into(),
+        };
+        Finishing::fail_message(&node, &env, &event, failure)
+            .await
+            .unwrap();
+        assert_eq!(
+            query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-alone'"),
+            [[text("failed")]]
+        );
+        // While a join is pending a Welcome may still come.
+        let now = node.now_secs();
+        node.tx(|tx| invites::add_join(tx, "inv", &Json::Null, "Jo", now))
+            .unwrap();
+        assert!(Lookups::may_join(&node));
+        node.stop().await;
     }
 }
