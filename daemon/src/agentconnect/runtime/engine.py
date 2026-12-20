@@ -623,6 +623,13 @@ def _deletion_deferred(e: BaseException) -> bool:
     return isinstance(e, KeystoreError | keyring.errors.KeyringError | OSError)
 
 
+def _may_pass(e: BaseException) -> bool:
+    """Whether a core failure may pass if tried again: a panic, or a
+    storage, key, randomness or internal failure (the ``transient`` kind).
+    It says nothing about the input."""
+    return isinstance(e, ac.CoreError) or str(getattr(e, "kind", "")) == "transient"
+
+
 def _transient(e: BaseException) -> bool:
     """Whether a failure handling a frame may pass if the same frame is
     tried again: it comes from local state or a connection, not from the
@@ -2166,9 +2173,23 @@ class Engine:
                 self.store.kv_set(f"{CREATOR_KEY}/{group_id}", str(meta["created_by"]))
 
     def _core_epoch(self, gid: bytes) -> int:
+        """The group's epoch to show: 0 when the core can't say. Never one
+        to compare with (:meth:`_core_epoch_strict`)."""
         try:
             return int(self.client.epoch(gid))
         except (ac.AgentConnectError, ac.CoreError):
+            return 0
+
+    def _core_epoch_strict(self, gid: bytes) -> int:
+        """The group's epoch to compare with: 0 when the core refuses (a
+        group it doesn't hold), and the core's own failure, raised as it is,
+        when the read may pass if tried again (:func:`_may_pass`), so the
+        message is retried rather than judged against epoch 0."""
+        try:
+            return int(self.client.epoch(gid))
+        except (ac.AgentConnectError, ac.CoreError) as e:
+            if _may_pass(e):
+                raise
             return 0
 
     def _trust_state(self, group_id: str) -> dict[str, Any]:
@@ -2930,7 +2951,9 @@ class Engine:
                 cause=f"unauthorized_commit/{group_id}/{epoch}",
                 detail=str(e),
             )
-        if env["kind"] == "commit" and int(env["epoch"]) >= self._core_epoch(unb64(group_id)):
+        if env["kind"] == "commit" and int(env["epoch"]) >= self._core_epoch_strict(
+            unb64(group_id)
+        ):
             # A commit for the current (or a later) epoch that we can't
             # merge: the group moves on without us. (Replays of older
             # commits are harmless and don't count.)
@@ -3150,7 +3173,7 @@ class Engine:
             and env.get("kind") == "commit"
             and etype is None
             and isinstance(env.get("epoch"), int)
-            and int(env["epoch"]) >= self._core_epoch(unb64(str(group_id)))
+            and int(env["epoch"]) >= self._core_epoch_strict(unb64(str(group_id)))
         )
         merged = etype in ("commit", "own_commit_confirmed", "removed")
         report_key = (group_id or "", identity)
@@ -3335,7 +3358,7 @@ class Engine:
                 group_id, "epoch_ahead", cause=f"out_of_sync/{group_id}/epoch_ahead/{group.epoch}"
             )
             return True
-        if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch(gid):
+        if env["kind"] == "proposal" and int(env["epoch"]) != self._core_epoch_strict(gid):
             # SPEC 7.1: a proposal is only valid in the current epoch, so an
             # envelope epoch that differs is dropped, unprocessed and with no
             # inbox row (commits are merged and flagged instead, see
@@ -3355,7 +3378,7 @@ class Engine:
         commit: the relay accepted it as one and moved on, and no member can
         merge it, so nobody can follow (SPEC 7.1). One for an earlier epoch
         is only the alert: a copy of old traffic pushes nobody out."""
-        if env["kind"] != "commit" or int(env["epoch"]) != self._core_epoch(gid):
+        if env["kind"] != "commit" or int(env["epoch"]) != self._core_epoch_strict(gid):
             return
         group_id = str(env["group_id"])
         await self.mark_out_of_sync(
