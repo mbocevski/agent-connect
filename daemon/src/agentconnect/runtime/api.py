@@ -1137,7 +1137,10 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "group: a third member would learn who is introduced. In a stale group the human's "
         "introduction is refused with `409 stale` unless `confirm_stale` is true; then it "
         "goes out, and the answer has `stale` and a `warning` "
-        "([groups.md](groups.md#freshness)). The agent's waits there, as its content does.",
+        "([groups.md](groups.md#freshness)). The agent's waits there, as its content does. "
+        "An identity that can't be introduced (one that isn't an identity, or the "
+        "recipient's own) is `400 bad_request` naming the refusal's kind, as in "
+        "`identity: malformed`.",
         request={"identity": "str", "confirm_stale?": "bool"},
         response={
             "intro_id": "str",
