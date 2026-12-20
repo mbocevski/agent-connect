@@ -2195,6 +2195,15 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../testdata/runtime-rule-connections-end.json");
         let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let json_of = |v: &SqlValue| match v {
+            SqlValue::Integer(n) => Value::from(*n),
+            SqlValue::Text(t) => Value::from(t.as_str()),
+            // The vectors' columns are integers, text or NULL alone.
+            other => {
+                assert_eq!(other, &SqlValue::Null);
+                Value::Null
+            }
+        };
         let everything = |node: &Native| {
             let tables = query(
                 node,
@@ -2203,17 +2212,12 @@ mod tests {
             );
             tables
                 .iter()
-                .map(|t| match &t[0] {
-                    SqlValue::Text(t) => query(node, &format!("SELECT * FROM \"{t}\""), &[]),
-                    other => panic!("{other:?}"),
+                .map(|t| {
+                    let name = json_of(&t[0]);
+                    let sql = format!("SELECT * FROM \"{}\"", name.as_str().unwrap());
+                    query(node, &sql, &[])
                 })
                 .collect::<Vec<_>>()
-        };
-        let json_of = |v: &SqlValue| match v {
-            SqlValue::Null => Value::Null,
-            SqlValue::Integer(n) => Value::from(*n),
-            SqlValue::Text(t) => Value::from(t.as_str()),
-            other => panic!("{other:?}"),
         };
         for case in vectors["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
