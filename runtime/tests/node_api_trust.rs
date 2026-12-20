@@ -6,9 +6,8 @@
 //! `daemon/tests/test_api_vectors.py`.
 //!
 //! A human's introduction in an active group waits for the group's
-//! freshness on the node, and the succession's vote, withdrawal and
-//! present commit wait for the groups' port: they answer `501 not_ported`
-//! here where the Python answered, and leave every table as it was.
+//! freshness on the node: it answers `501 not_ported` here where the
+//! Python answered, and leaves every table as it was.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -357,24 +356,14 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                     .await
             }
             "succession" => node.succession_status(&human, s("group_id")),
-            op @ ("succession_vote" | "succession_withdraw" | "succession_present") => {
-                let got = match op {
-                    "succession_vote" => node.succession_vote(
-                        &human,
-                        s("group_id"),
-                        s("new_owner"),
-                        a["old_owner"].as_str(),
-                    ),
-                    "succession_withdraw" => node.succession_withdraw(&human, s("group_id")),
-                    _ => node.succession_present(&human, s("group_id")),
-                };
-                // The groups' port first (`_refuse_if_ending`): refused
-                // before anything, and nothing written.
-                let e = got.expect_err("the succession's writes wait for the groups' port");
-                assert_eq!((e.status, e.code.as_str()), (501, "not_ported"), "step {i}");
-                assert_eq!(store_tables(&node), before, "step {i}: nothing kept");
-                continue;
-            }
+            "succession_vote" => node.succession_vote(
+                &human,
+                s("group_id"),
+                s("new_owner"),
+                a["old_owner"].as_str(),
+            ),
+            "succession_withdraw" => node.succession_withdraw(&human, s("group_id")),
+            "succession_present" => node.succession_present(&human, s("group_id")),
             "introduce" => {
                 let asker = if s("origin") == "human" {
                     Asker::Human(&human)

@@ -13,10 +13,14 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use agentconnect_core::GroupPolicy;
+use agentconnect_core::succession::SuccessionVote;
+
+use super::super::introductions::IntroHost;
 use super::super::tx::InTx;
 use crate::deliver;
 use crate::floor::register as floor;
-use crate::introductions::{self, Leaf as IntroLeaf};
+use crate::introductions::{self, IntroductionsHost as _, Leaf as IntroLeaf};
 use crate::node::floor as node_floor;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -528,9 +532,6 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
     fn wake_knocks(&mut self) {}
 }
 
-/// The send path's (`Engine.queue_message`, `Engine.inner`).
-pub(super) const SEND: &str = "send path";
-
 /// The floor register's host for the grant route: the route's transaction
 /// lent whole, the core read through the node's client.
 pub(super) struct FloorNode<'c, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -696,17 +697,20 @@ fn route_seam<T: Transport + 'static, M: Timer + 'static>(
     floor::Error::Storage(host.hit(port))
 }
 
-/// The groups' port (`Engine._refuse_if_ending`, `Freshness`).
-pub(super) const GROUPS: &str = "groups";
-
-/// The succession routes' host over a route's transaction.
+/// The succession routes' host over a route's transaction. A vote goes out
+/// as an introduction does (`Engine.inner`, `Engine._enqueue("app", …)`,
+/// `_refuse_if_ending(held=True)`): through the introductions' host.
 pub(super) struct SuccessionNode<'h, 'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     host: &'h ApiHost<'b, 'a, T, M>,
+    sends: IntroHost<'b, 'a, T, M>,
 }
 
 impl<'h, 'b, 'a, T: Transport + 'static, M: Timer + 'static> SuccessionNode<'h, 'b, 'a, T, M> {
     pub(super) fn new(host: &'h ApiHost<'b, 'a, T, M>) -> Self {
-        Self { host }
+        Self {
+            host,
+            sends: IntroHost::new(host.t),
+        }
     }
 }
 
@@ -806,33 +810,30 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
         ConnectionsHost::enqueue_commit(self.host, tx, group_id, intent)
     }
 
-    /// A seam ([`SEND`]): reached only past `refuse_if_ending` and `inner`.
+    /// Queued with the route's write (`Engine._enqueue("app", …)`): the
+    /// outbox is woken once the route commits.
     fn enqueue_app(
         &self,
-        _tx: &mut dyn Tx,
-        _group_id: &str,
-        _inner: &Json,
-        _msg_id: &str,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        inner: &Json,
+        msg_id: &str,
     ) -> Result<(), StorageError> {
-        Err(self.host.hit(SEND))
+        self.sends.enqueue_app(tx, group_id, inner, msg_id)
     }
 
-    /// A seam ([`SEND`]): reached only past `refuse_if_ending`.
     fn msg_id(&self) -> String {
-        let _ = self.host.hit(SEND);
-        String::new()
+        self.sends.msg_id()
     }
 
-    /// A seam ([`SEND`]): `Engine.inner`.
-    fn inner(&self, _kind: &str, _body: &Json, _to: &[String], _origin: &str, _hop: i64) -> Json {
-        let _ = self.host.hit(SEND);
-        Json::Null
+    /// `Engine.inner`: under the next per-instance `seq`.
+    fn inner(&self, kind: &str, body: &Json, to: &[String], origin: &str, hop: i64) -> Json {
+        self.sends.inner(kind, body, to, origin, hop)
     }
 
-    /// A seam ([`GROUPS`]): `Engine._refuse_if_ending`.
-    fn refuse_if_ending(&self, _group_id: &str) -> Result<(), crate::errors::ApiError> {
-        let _ = self.host.hit(GROUPS);
-        Err(crate::errors::ApiError::new(501, "not_ported", GROUPS))
+    /// `Engine._refuse_if_ending(held=True)`.
+    fn refuse_if_ending(&self, group_id: &str) -> Result<(), crate::errors::ApiError> {
+        self.sends.refuse_if_ending(group_id)
     }
 
     /// `Engine._group_or_raise`: the group, active.
@@ -857,17 +858,31 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
         }
     }
 
-    /// A seam ([`SEND`]): reached only past `refuse_if_ending`.
+    /// This identity's vote, signed with its key
+    /// (`Identity.sign_succession_vote`), as its JCS. A failure says the
+    /// core's reason, which names no secret.
     fn sign_vote(
         &self,
-        _policy: &[u8],
-        _group_id: &[u8],
-        _new_owner: &str,
-        _issued_at: u64,
-        _lifetime_secs: u64,
+        policy: &[u8],
+        group_id: &[u8],
+        new_owner: &str,
+        issued_at: u64,
+        lifetime_secs: u64,
     ) -> Result<Vec<u8>, String> {
-        let _ = self.host.hit(SEND);
-        Err(format!("not_ported: {SEND}"))
+        let gid: [u8; 16] = group_id
+            .try_into()
+            .map_err(|_| "group id: 16 bytes".to_owned())?;
+        let policy = GroupPolicy::from_json(policy).map_err(|e| e.to_string())?;
+        SuccessionVote::sign(
+            &self.host.t.node.identity,
+            &policy,
+            &gid,
+            new_owner,
+            issued_at,
+            lifetime_secs,
+        )
+        .map(|vote| vote.to_json())
+        .map_err(|e| e.to_string())
     }
 
     fn transaction(
@@ -883,6 +898,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A port the send path names, for the seams the tests hit.
+    const SEND: &str = "send path";
     use crate::node::test_support::{Native, node};
     use crate::platform::{Executed, Rows, SqlValue};
     use crate::rules::connections::Audit;
@@ -1169,10 +1187,10 @@ mod tests {
     }
 
     /// The succession's host: the core's policy, an audit row of the route's
-    /// time, events through the batch, a commit queued, and the send path
-    /// and the groups' as seams.
+    /// time, events through the batch, a commit and an app message queued,
+    /// and no seam.
     #[tokio::test]
-    async fn the_succession_host_reads_writes_and_seams_where_the_pythons_does() {
+    async fn the_succession_host_reads_and_writes_where_the_pythons_does() {
         use crate::succession::SuccessionHost;
         let (_dir, node, group) = node();
         within(&node, |host| {
@@ -1199,16 +1217,22 @@ mod tests {
                 h.enqueue_commit(&mut **tx, &group, &Json::Object(vec![]))
                     .unwrap();
                 assert_eq!(count(&**tx, "SELECT 1 FROM outbox"), queued + 1);
-                assert!(h.enqueue_app(&mut **tx, &group, &Json::Null, "m").is_err());
+                h.enqueue_app(&mut **tx, &group, &Json::Null, "m").unwrap();
+                assert_eq!(count(&**tx, "SELECT 1 FROM outbox"), queued + 2);
             }
             h.notify_soon(Vec::new());
             h.wake_groups();
             h.emit(&group, "succession_vote", &Json::Object(vec![]))
                 .unwrap();
-            assert_eq!(h.msg_id(), "");
-            assert_eq!(h.inner("k", &Json::Null, &[], "agent", 0), Json::Null);
-            assert_eq!(host.seam(), Some(SEND));
-            assert_eq!(h.refuse_if_ending(&group).unwrap_err().status, 501);
+            assert_eq!(h.msg_id().len(), 22);
+            let inner = Value::from(&h.inner("k", &Json::Null, &[], "agent", 0));
+            assert_eq!(
+                (&inner["kind"], &inner["origin"]),
+                (&json!("k"), &json!("agent"))
+            );
+            h.refuse_if_ending(&group).unwrap();
+            assert_eq!(h.refuse_if_ending(UNKNOWN).unwrap_err().status, 404);
+            assert_eq!(host.seam(), None);
             h.group_or_raise(&group).unwrap();
             assert_eq!(h.group_or_raise(UNKNOWN).unwrap_err().status, 404);
             assert!(h.sign_vote(b"p", b"g", "ac:v0:p", 0, 0).is_err());
