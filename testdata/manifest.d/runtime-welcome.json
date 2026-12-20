@@ -1,5 +1,11 @@
 {
-  "description": "A Welcome on the joiner's side as the Python engine handles it (Engine._on_welcome_env, _on_welcome, _finish_welcome, _rejoin_target, _park), over a copy of testdata/data-dir/daemon.sqlite3 seeded with pending joins made from testdata/invite-kdf.json's invites (real wrapped Welcomes), their secrets in the keystore, rejoin targets, a group already held, the Welcome-waiting mark and parked frames; the core's and the knocks' answers scripted. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/welcome.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust joiner side (runtime/src/welcome.rs) will replay it.",
-  "suites": ["python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "A Welcome on the joiner's side as the Python engine handles it (Engine._on_welcome_env, _on_welcome, _finish_welcome, _rejoin_target, _park), over a copy of testdata/data-dir/daemon.sqlite3 seeded with pending joins made from testdata/invite-kdf.json's invites (real wrapped Welcomes), their secrets in the keystore, rejoin targets, a group already held, the Welcome-waiting mark and parked frames; the core's and the knocks' answers scripted. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/welcome.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust joiner side (runtime/src/welcome.rs) replays it (runtime/tests/welcome_vectors.rs), telling a refused Welcome's join_failed by the core error's kind where the Python tells its text.",
+  "suites": [
+    "rust",
+    "python"
+  ],
+  "generated_by": [
+    "scripts/gen_runtime_vectors.py",
+    "scripts/runtime_vector_sections"
+  ]
 }
