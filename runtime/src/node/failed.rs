@@ -1194,4 +1194,30 @@ mod tests {
         assert_eq!(events(&node, "out_of_sync").len(), 1);
         assert_eq!(statuses()[1], [text("inv-b"), text("open")]);
     }
+
+    /// A commit the core didn't merge, sealed in the group's epoch or a
+    /// later one, leaves this member behind the group (`_fail_message`'s
+    /// `behind`): its group is marked out of sync as for a merged commit
+    /// whose bookkeeping was skipped. One whose epoch isn't a number isn't.
+    #[test]
+    fn a_failed_commit_the_core_didnt_merge_leaves_the_group_behind() {
+        let (_dir, node, group) = node();
+        let unreadable = json!({"v": 0, "kind": "commit", "msg_id": "m-x", "sender": "mbox-peer",
+            "group_id": group, "epoch": "zero", "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&unreadable, &failure(), None, None, true),
+            Ok("failed".into())
+        );
+        assert_eq!(events(&node, "out_of_sync"), Vec::<Value>::new());
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+            "group_id": group, "epoch": 0, "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&commit, &failure(), None, None, true),
+            Ok("failed".into())
+        );
+        assert_eq!(
+            query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            [vec![SqlValue::Integer(1), text("commit_unapplied")]]
+        );
+    }
 }
