@@ -541,3 +541,124 @@ async fn a_restricted_leave_is_judged_by_the_tiers_view() {
         "leaving"
     );
 }
+
+/// The human's answer to the owner's close (`Engine.stay`): the close no
+/// longer waits, so the agent may leave on its own again; the answer is
+/// `staying`. A group that isn't active is `404 not_found`, and nothing is
+/// written.
+#[tokio::test]
+async fn the_human_stays_and_the_agent_may_leave_again() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    node.tx(|tx| crate::store::kv::set(tx, &format!("close_pending/{group}"), "1"))
+        .unwrap();
+    let answer = node.stay(&human, &group).unwrap();
+    assert_eq!(Value::from(&answer), json!({"status": "staying"}));
+    assert_eq!(
+        kv_of(&node, &format!("close_pending/{group}")).as_deref(),
+        Some("")
+    );
+    assert_ne!(
+        node.leave(&Caller::Agent, &group).map_err(|e| e.code),
+        Err("human_decides".to_owned())
+    );
+    node.tx(|tx| {
+        tx.execute(
+            "UPDATE groups SET status = 'left' WHERE group_id = ?",
+            &[SqlValue::Text(group.clone())],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    node.tx(|tx| crate::store::kv::set(tx, &format!("close_pending/{group}"), "1"))
+        .unwrap();
+    for gid in [group.as_str(), "nowhere"] {
+        let refused = node.stay(&human, gid).unwrap_err();
+        assert_eq!(
+            (
+                refused.status,
+                refused.code.as_str(),
+                refused.message.as_str()
+            ),
+            (404, "not_found", "no such active group")
+        );
+    }
+    assert_eq!(
+        kv_of(&node, &format!("close_pending/{group}")).as_deref(),
+        Some("1")
+    );
+}
+
+/// A store that fails under `stay` answers `500` and writes nothing: its
+/// group's row can't be read, or its close can't be answered.
+#[tokio::test]
+async fn a_store_failure_under_stay_is_internal() {
+    for table in ["groups", "kv"] {
+        let (_dir, node, group) = node();
+        let proof = HumanDigest::for_tests(TOKEN);
+        let human = proof.admit(TOKEN).unwrap();
+        node.tx(|tx| tx.execute(&format!("DROP TABLE {table}"), &[]).map(drop))
+            .unwrap();
+        let refused = node.stay(&human, &group).unwrap_err();
+        assert_eq!(refused.status, 500, "{table}");
+    }
+}
+
+/// A leave whose group the store holds active but the core can't load (its
+/// id not one the core can read, or a group it doesn't have) answers `500`;
+/// so does one whose close can't be read.
+#[tokio::test]
+async fn a_leave_the_core_or_the_store_cant_follow_is_internal() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    for gid in ["not base64!", "AAAAAAAAAAAAAAAAAAAAAA"] {
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, adapter, created_at, \
+                 last_own_commit_at) VALUES (?, 'n', 'p', 'a2a', 0, 0)",
+                &[SqlValue::Text(gid.to_owned())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let refused = node.leave(&human, gid).unwrap_err();
+        assert_eq!(refused.status, 500, "{gid}");
+    }
+    node.tx(|tx| tx.execute("DROP TABLE kv", &[]).map(drop))
+        .unwrap();
+    assert_eq!(node.leave(&human, &group).unwrap_err().status, 500);
+}
+
+/// A leave whose flags can't be written answers `500`, and its whole
+/// transaction is undone: the leave being started, or the owner's close
+/// answered on a leave already under way.
+#[tokio::test]
+async fn a_leave_whose_flags_cant_be_written_is_internal_and_undone() {
+    for refused_key in ["leaving/%", "close_pending/%"] {
+        let (_dir, node, group) = node();
+        let peer = core_peer(&node, &group);
+        core_owner(&node, &group, &peer);
+        let proof = HumanDigest::for_tests(TOKEN);
+        let human = Caller::Human(proof.admit(TOKEN).unwrap());
+        if refused_key == "close_pending/%" {
+            assert_eq!(status(&node.leave(&human, &group).unwrap()), "leaving");
+        }
+        let kinds = outbox_kinds(&node);
+        node.tx(|tx| {
+            tx.execute(
+                &format!(
+                    "CREATE TRIGGER refuse BEFORE INSERT ON kv WHEN NEW.key LIKE \
+                     '{refused_key}' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                ),
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let refused = node.leave(&human, &group).unwrap_err();
+        assert_eq!(refused.status, 500, "{refused_key}");
+        assert_eq!(outbox_kinds(&node), kinds, "{refused_key}: nothing queued");
+    }
+}

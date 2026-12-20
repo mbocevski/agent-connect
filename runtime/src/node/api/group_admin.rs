@@ -252,6 +252,43 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// `POST /v0/groups/{gid}/stay` (`ApiServer._stay`, `Engine.stay`): the
+    /// human's answer to the owner's close. The instance stays in the
+    /// group, the close no longer waits for the human, and the agent may
+    /// leave on its own judgement again.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for a group that isn't active, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.stay("gA");
+    /// }
+    /// ```
+    pub fn stay(&self, _human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let answer = (|| {
+                let active = t
+                    .stored(|tx| group_rows::get(tx, group_id))
+                    .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?
+                    .is_some_and(|g| g.status == "active");
+                if !active {
+                    return Err(not_shown());
+                }
+                t.stored(|tx| kv::set(tx, &format!("close_pending/{group_id}"), ""))
+                    .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
+                Ok(json_object! {"status": "staying"})
+            })();
+            (answer, None)
+        })
+    }
+
     fn leave_on(
         &self,
         t: &InTx<'_, T, M>,
