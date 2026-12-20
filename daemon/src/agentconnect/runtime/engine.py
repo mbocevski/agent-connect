@@ -813,6 +813,18 @@ def _str_list(value: Any) -> bool:
     return isinstance(value, list) and all(_short_str(x) for x in value)
 
 
+def _mailbox(value: Any) -> bool:
+    """A mailbox id (SPEC 2), as the relay checks one. A mailbox id is
+    ASCII: anything else (a lone surrogate among them, which the binding
+    can't take as text) is none, without asking it."""
+    return isinstance(value, str) and value.isascii() and ac.is_mailbox_id(value)
+
+
+def _mailbox_list(value: Any) -> bool:
+    """``to``, ``routing.add`` and ``routing.remove`` (SPEC 7.1): mailbox ids."""
+    return isinstance(value, list) and all(_mailbox(x) for x in value)
+
+
 def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0912
     """Why a delivered envelope is malformed (SPEC 7.1), or None.
 
@@ -823,15 +835,10 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
     kind = env.get("kind")
     if not isinstance(kind, str) or kind not in ENVELOPE_KINDS:
         return "kind"  # a list or object isn't hashable: test the type first
-    sender = env.get("sender")
     # SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
     # takes the envelope: one that can't be, a control or format character,
     # a confusable letter, is never stored or shown.
-    # A mailbox id is ASCII: one that isn't (a lone surrogate among them,
-    # which the binding can't take as text) is none, without asking it.
-    if not _short_str(env.get("msg_id")) or not (
-        isinstance(sender, str) and sender.isascii() and ac.is_mailbox_id(sender)
-    ):
+    if not _short_str(env.get("msg_id")) or not _mailbox(env.get("sender")):
         return "ids"
     if not isinstance(env.get("ct"), str) or not _canonical_b64(env["ct"]):
         # SPEC 7.1: one spelling. Refused here, for every kind, so a
@@ -851,12 +858,12 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
         epoch = env.get("epoch")
         if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
             return "epoch"
-    if "to" in env and not _str_list(env["to"]):
+    if "to" in env and not _mailbox_list(env["to"]):
         return "to"
     if kind == "commit" and "routing" in env:
         routing = env["routing"]
         if not isinstance(routing, dict) or not all(
-            _str_list(routing.get(k, [])) for k in ("add", "remove")
+            _mailbox_list(routing.get(k, [])) for k in ("add", "remove")
         ):
             return "routing"
     return None

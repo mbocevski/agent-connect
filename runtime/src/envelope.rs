@@ -34,8 +34,15 @@ fn short_str(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= MAX_ID_LEN)
 }
 
-fn str_list(v: &Value) -> bool {
-    matches!(v, Value::Array(items) if items.iter().all(|i| short_str(Some(i))))
+/// A mailbox id (SPEC §2), as the relay checks one.
+fn mailbox(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::String(s)) if is_mailbox_id(s))
+}
+
+/// A list of mailbox ids: `to`, `routing.add` and `routing.remove`
+/// (SPEC 7.1), as the relay checks them.
+fn mailbox_list(v: &Value) -> bool {
+    matches!(v, Value::Array(items) if items.iter().all(|i| mailbox(Some(i))))
 }
 
 /// Canonical base64url of 16 bytes.
@@ -67,8 +74,7 @@ pub fn problem(env: &Value) -> Option<&'static str> {
     // SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
     // takes the envelope: one that can't be refused here, a control or
     // format character, a confusable letter, is never stored or shown.
-    let sender = matches!(env.get("sender"), Some(Value::String(s)) if is_mailbox_id(s));
-    if !short_str(env.get("msg_id")) || !sender {
+    if !short_str(env.get("msg_id")) || !mailbox(env.get("sender")) {
         return Some("ids");
     }
     match env.get("ct") {
@@ -95,7 +101,7 @@ pub fn problem(env: &Value) -> Option<&'static str> {
         return Some("epoch");
     }
     if let Some(to) = env.get("to")
-        && !str_list(to)
+        && !mailbox_list(to)
     {
         return Some("to");
     }
@@ -105,7 +111,7 @@ pub fn problem(env: &Value) -> Option<&'static str> {
         let ok = match routing {
             Value::Object(r) => ["add", "remove"]
                 .iter()
-                .all(|k| r.get(*k).is_none_or(str_list)),
+                .all(|k| r.get(*k).is_none_or(mailbox_list)),
             _ => false,
         };
         if !ok {
