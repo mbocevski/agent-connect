@@ -1,8 +1,9 @@
 //! The daemon's status on the Rust runtime answers what the Python engine's
 //! does (`runtime-status.json`): for the human and for the agent, on seeded
 //! copies of the data-directory fixture. Python's status expires what is due
-//! before it counts; the Rust one counts with the same rules and writes
-//! nothing, so the answers are the same.
+//! before it counts; this count reads with the same rules and writes
+//! nothing, so the answers are the same either way. What the node's status
+//! writes first is checked against the vectors' `after` on the node.
 
 use std::path::{Path, PathBuf};
 

@@ -10,7 +10,9 @@ their hour, knocks pending, due and decided, and when this instance was
 last online; with whether the relay link is up and the node's own facts.
 Each with what the human's status answers, then the agent's. The human's
 status runs first, and it expires what is due as it lists the approvals;
-the agent's counts the same either way.
+the agent's counts the same either way. ``after``: what the two left in
+the store (each join request's and knock's status) and what they raised
+(the events, the knocks' audit rows), in order.
 """
 
 # The probabilities below shape random test inputs; naming each one would
@@ -67,10 +69,16 @@ class _Engine:
             relay_url=facts["relay_url"], relay_host="relay.example.org", data_dir=store_dir
         )
         self.options = types.SimpleNamespace(owner_fetcher=object())
-        self._record = lambda *_a, **_k: None
+        # What the status writes besides the store's rows: the events it
+        # raises and the knocks' audit rows, in order.
+        self.recorded: list[list[Any]] = []
+        self.audited: list[dict[str, Any]] = []
+        self._record = lambda group, kind, cause, data: self.recorded.append(
+            [group, kind, cause, data]
+        )
         self._notify_soon = lambda _events: None
         self.safety = types.SimpleNamespace(
-            audit=lambda *_a, **_k: None, audit_knock=lambda *_a, **_k: None
+            audit=lambda *_a, **_k: None, audit_knock=lambda **k: self.audited.append(k)
         )
         for name in (
             "status",
@@ -303,6 +311,12 @@ def _case(gen: Any, rng: random.Random, scripted: bool) -> dict[str, Any]:
             engine = _Engine(store, now, facts, connected, Path(tmp))
             human = engine.status()
             agent = asyncio.run(AgentApi(engine).status())  # ty: ignore[invalid-argument-type]
+            approvals = store._db.execute(
+                "SELECT request_id, status FROM approvals ORDER BY request_id"
+            ).fetchall()
+            knocks = store._db.execute(
+                "SELECT request_id, status FROM knock_requests ORDER BY request_id"
+            ).fetchall()
             return {
                 "seed_sql": seed,
                 "now": now,
@@ -310,6 +324,12 @@ def _case(gen: Any, rng: random.Random, scripted: bool) -> dict[str, Any]:
                 "facts": facts,
                 "human": human,
                 "agent": agent,
+                "after": {
+                    "approvals": [list(r) for r in approvals],
+                    "knocks": [list(r) for r in knocks],
+                    "events": engine.recorded,
+                    "audit": engine.audited,
+                },
             }
         finally:
             store.close()

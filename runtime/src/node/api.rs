@@ -335,7 +335,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// `GET /v0/status` (`Engine.status`, and the agent's
     /// `AgentApi.status`): for the human, or for the agent with what is
-    /// hidden from it left out ([`status::status`]). It writes nothing.
+    /// hidden from it left out ([`status::status`]). As the Python's lists
+    /// the approvals to count them, it first expires the join requests past
+    /// their hour and, for the human, lapses the knocks that are due, with
+    /// their audit rows and events; then it counts.
     ///
     /// # Errors
     ///
@@ -347,6 +350,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Caller::Agent => status::Scope::Agent,
             Caller::Restricted => return Err(refuse(404, "not_found", "no such endpoint")),
         };
+        // `join_approvals`, then for the human `knocks.approvals()`: what is
+        // due expires before it is counted. The knocks' service lapses them
+        // once it has started; before that the count leaves them out alone.
+        let now = self.now_secs();
+        self.api_tx(|tx| crate::approvals::expire_lapsed(tx, now))?;
+        if let (Caller::Human(human), Some(knocks)) = (caller, self.owner_knocks()) {
+            knocks.approvals(human).map_err(|f| internal(&f.reason))?;
+        }
         let (me, fingerprint) = (self.me(), self.identity.fingerprint());
         let (instance_id, mailbox_id) = (self.instance.cert().instance_id_hex(), self.mailbox());
         // The relay by its origin only: a password or a token in the
@@ -615,6 +626,164 @@ mod tests {
         }
         let refused = node.status(&Caller::Restricted).unwrap_err();
         assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+    }
+
+    fn sql(v: &serde_json::Value) -> SqlValue {
+        match v {
+            serde_json::Value::Null => SqlValue::Null,
+            serde_json::Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+            serde_json::Value::String(t) => SqlValue::Text(t.clone()),
+            other => panic!("{other}"),
+        }
+    }
+
+    fn json(v: &SqlValue) -> serde_json::Value {
+        match v {
+            SqlValue::Text(t) => serde_json::from_str(t).unwrap_or_else(|_| t.clone().into()),
+            SqlValue::Integer(n) => (*n).into(),
+            SqlValue::Null => serde_json::Value::Null,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What the status left in the store and raised after the events' and
+    /// the audit's `seq`s, in the shape of `runtime-status.json`'s `after`.
+    fn written(node: &Native, events: i64, audit: i64) -> serde_json::Value {
+        let rows = |sql: &str| -> serde_json::Value {
+            query(node, sql)
+                .iter()
+                .map(|r| r.iter().map(json).collect::<Vec<_>>().into())
+                .collect::<Vec<serde_json::Value>>()
+                .into()
+        };
+        let audited = query(
+            node,
+            &format!(
+                "SELECT sender, msg_id, size, decision, reason FROM audit \
+                 WHERE seq > {audit} ORDER BY seq"
+            ),
+        )
+        .iter()
+        .map(|r| {
+            let keys = ["sender", "msg_id", "size", "decision", "reason"];
+            keys.iter()
+                .zip(r)
+                .map(|(k, v)| ((*k).to_owned(), json(v)))
+                .collect()
+        })
+        .collect::<Vec<serde_json::Map<_, _>>>();
+        serde_json::json!({
+            "approvals": rows("SELECT request_id, status FROM approvals ORDER BY request_id"),
+            "knocks": rows("SELECT request_id, status FROM knock_requests ORDER BY request_id"),
+            "events": rows(&format!(
+                "SELECT group_id, type, data FROM events WHERE seq > {events} ORDER BY seq"
+            )),
+            "audit": audited,
+        })
+    }
+
+    /// The status writes what the Python's writes (`runtime-status.json`'s
+    /// `after`): listing the approvals to count them, the human's status
+    /// expires the join requests past their hour and lapses the knocks
+    /// that are due, with their audit rows and `knock_expired` events; the
+    /// agent's then finds nothing more to expire. Each case's statuses,
+    /// events and audit rows are the Python's, in order.
+    #[tokio::test]
+    async fn the_status_expires_what_the_pythons_does() {
+        use crate::platform::{FakeClock, TokioTimer};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/runtime-status.json");
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let cases = vectors["cases"].as_array().unwrap();
+        for (c, case) in cases.iter().enumerate() {
+            let now = u64::try_from(case["now"].as_i64().unwrap()).unwrap();
+            let clock = Arc::new(FakeClock::new(std::time::Duration::from_secs(now)));
+            let (_dir, node, _group) =
+                crate::node::test_support::node_on(clock, Arc::new(TokioTimer));
+            let node = Arc::new(node);
+            node.start_knocks();
+            node.tx(|tx| {
+                for s in case["seed_sql"].as_array().unwrap() {
+                    let params: Vec<SqlValue> = s[1].as_array().unwrap().iter().map(sql).collect();
+                    tx.execute(s[0].as_str().unwrap(), &params)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let last = |table: &str| {
+                let sql = format!("SELECT COALESCE(MAX(seq), 0) FROM {table}");
+                json(&query(&node, &sql)[0][0]).as_i64().unwrap()
+            };
+            let (events, audit) = (last("events"), last("audit"));
+            let human = proof.admit("human token").unwrap();
+            for (caller, key) in [(Caller::Human(human), "human"), (Caller::Agent, "agent")] {
+                let answered = serde_json::Value::from(&node.status(&caller).unwrap());
+                let want = &case[key]["pending_approvals"];
+                assert_eq!(&answered["pending_approvals"], want, "case {c}, {key}");
+            }
+            let mut want = case["after"].clone();
+            // The Python's events as recorded: group, kind, cause, data.
+            want["events"] = want["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| serde_json::json!([e[0], e[1], e[3]]))
+                .collect();
+            assert_eq!(written(&node, events, audit), want, "case {c}");
+            node.stop().await;
+        }
+        assert!(cases.len() > 40);
+    }
+
+    /// The agent's status expires the join requests past their hour, as
+    /// `join_approvals` does for it, but lapses no knock: the knocks are
+    /// the human's (`knocks.approvals()` is the human's list alone).
+    #[tokio::test]
+    async fn the_agents_status_lapses_no_knock() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        node.start_knocks();
+        let now = node.now_secs();
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at, status) \
+                 VALUES ('r-due', 'i1', ?, 'e30=', 'ac:v0:x', '', 'mb-1', ?, 'pending')",
+                &[SqlValue::Text(group.clone()), SqlValue::Integer(now - 3601)],
+            )?;
+            tx.execute(
+                "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
+                 identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status) \
+                 VALUES ('k-due', 'kn', 'd1', 'directory.example.org', 'listing', 'ac:v0:y', \
+                 'mb-2', 'kp', ?, ?, ?, 'pending')",
+                &[
+                    SqlValue::Integer(now - 3600),
+                    SqlValue::Integer(now),
+                    SqlValue::Integer(now - 3600),
+                ],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        node.status(&Caller::Agent).unwrap();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT status FROM approvals WHERE request_id = 'r-due'"
+            ),
+            [[SqlValue::Text("expired".into())]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT status FROM knock_requests WHERE request_id = 'k-due'"
+            ),
+            [[SqlValue::Text("pending".into())]],
+            "the human's to lapse"
+        );
+        node.stop().await;
     }
 
     /// The status shows the relay by its origin: a password or a token in
