@@ -758,11 +758,16 @@ mod tests {
         internal(&e);
     }
 
-    /// The fixture's group with succession on, by a commit of its own: with
-    /// `admin`, its ownership handed to another identity and this one an
-    /// admin; else this one still the owner, the other its admin. The other
-    /// identity.
+    /// The fixture's group with succession on (quorum 2), by a commit of its
+    /// own: with `admin`, its ownership handed to another identity and this
+    /// one an admin; else this one still the owner, the other its admin. The
+    /// other identity.
     fn succession_on(node: &Native, group: &str, admin: bool) -> String {
+        succession_quorum(node, group, admin, 2)
+    }
+
+    /// [`succession_on`] with `quorum`.
+    fn succession_quorum(node: &Native, group: &str, admin: bool, quorum: u32) -> String {
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -801,7 +806,7 @@ mod tests {
         let other = joiner.instance().identity().to_owned();
         let mut g = client.load_group(&raw).unwrap().unwrap();
         let mut policy = g.policy().unwrap();
-        policy.succession = Some(agentconnect_core::policy::Succession { quorum: 2 });
+        policy.succession = Some(agentconnect_core::policy::Succession { quorum });
         if admin {
             policy.admins = vec![node.me()];
             policy.owner.clone_from(&other);
@@ -898,6 +903,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(kept.len(), 1, "the vote is kept");
+    }
+
+    /// The human's vote that completes its own pair's quorum queues the
+    /// succession commit at once, with the app message (`_on_quorum_change`):
+    /// the delay is the old owner's window, and this human's vote is for
+    /// that pair.
+    #[tokio::test]
+    async fn a_vote_that_completes_its_quorum_commits_at_once() {
+        let human = HumanDigest::for_tests(TOKEN);
+        let human = human.admit(TOKEN).unwrap();
+        let (_dir, node, group) = node();
+        let owner = succession_quorum(&node, &group, true, 1);
+        let queued = outbox(&node, 0).len();
+        let me = node.me();
+        node.succession_vote(&human, &group, &me, Some(&owner))
+            .unwrap();
+        let queued = outbox(&node, queued);
+        let kinds: Vec<&str> = queued.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(kinds, ["app", "commit"], "{queued:?}");
+        assert_eq!(
+            queued[1].1["intent"],
+            json!({"type": "succession", "old_owner": owner, "new_owner": me})
+        );
     }
 
     /// An admin's withdraw and the owner's present commit are queued as the

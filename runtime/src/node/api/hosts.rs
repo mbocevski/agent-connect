@@ -797,9 +797,11 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
             .map_err(failure)
     }
 
-    /// A hint to look again, not state: the group timer is the groups'
-    /// port's, and it checks every group when it starts.
-    fn wake_groups(&self) {}
+    /// `Groups.wake`: the group timer, which commits a quorum's
+    /// succession after its delay, woken once the route commits.
+    fn wake_groups(&self) {
+        self.host.t.node.wake_groups();
+    }
 
     fn enqueue_commit(
         &self,
@@ -1186,6 +1188,29 @@ mod tests {
         });
     }
 
+    /// The succession's host wakes the group timer (`Groups.wake`) once the
+    /// route commits, and not when it rolls back: a pass before the commit
+    /// would find nothing to do.
+    #[tokio::test]
+    async fn the_succession_host_wakes_the_group_timer_once_the_route_commits() {
+        use crate::succession::SuccessionHost;
+        let (_dir, node, _group) = node();
+        let woken = || {
+            std::pin::pin!(node.group_wake.notified())
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        };
+        within(&node, |host| SuccessionNode::new(host).wake_groups());
+        assert!(!woken(), "rolled back");
+        node.transact(None, |t| {
+            SuccessionNode::new(&ApiHost::new(t)).wake_groups();
+            Ok(())
+        })
+        .unwrap();
+        assert!(woken(), "committed");
+    }
+
     /// The succession's host: the core's policy, an audit row of the route's
     /// time, events through the batch, a commit and an app message queued,
     /// and no seam.
@@ -1221,6 +1246,8 @@ mod tests {
                 assert_eq!(count(&**tx, "SELECT 1 FROM outbox"), queued + 2);
             }
             h.notify_soon(Vec::new());
+            // The group timer is woken once the route commits: this one
+            // rolls back.
             h.wake_groups();
             h.emit(&group, "succession_vote", &Json::Object(vec![]))
                 .unwrap();
