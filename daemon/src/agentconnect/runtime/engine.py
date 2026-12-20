@@ -2923,6 +2923,16 @@ class Engine:
             self.store.record_inbox(sender, msg_id, group_id, "done", self.now())
             await self._ack(msg_id)
             return
+        # A commit for the current (or a later) epoch that we can't merge:
+        # the group moves on without us. (Replays of older commits are
+        # harmless and don't count.) The core's epoch is read before the
+        # ack: a refused message has no journal entry, so a read that may
+        # pass retries it rather than give it up.
+        behind = (
+            reason != "own_commit_lost"
+            and env["kind"] == "commit"
+            and int(env["epoch"]) >= self._core_epoch_strict(unb64(group_id))
+        )
         # Refused, so its sender is unchecked: no inbox row takes the key
         # (SPEC 7.1). A redelivery is refused again.
         await self._ack(msg_id)
@@ -2951,12 +2961,7 @@ class Engine:
                 cause=f"unauthorized_commit/{group_id}/{epoch}",
                 detail=str(e),
             )
-        if env["kind"] == "commit" and int(env["epoch"]) >= self._core_epoch_strict(
-            unb64(group_id)
-        ):
-            # A commit for the current (or a later) epoch that we can't
-            # merge: the group moves on without us. (Replays of older
-            # commits are harmless and don't count.)
+        if behind:
             await self.mark_out_of_sync(
                 group_id,
                 "commit_rejected",

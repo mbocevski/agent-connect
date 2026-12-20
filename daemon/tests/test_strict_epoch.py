@@ -43,6 +43,7 @@ class _Epoch:
     def __init__(self, client: Any) -> None:
         self._client = client
         self.read = "ok"
+        self.proposed: list[bytes] = []
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
@@ -55,6 +56,10 @@ class _Epoch:
             error.kind = "malformed"  # type: ignore[attr-defined]
             raise error
         return int(self._client.epoch(gid))
+
+    def propose_leave(self, gid: bytes) -> Any:
+        self.proposed.append(gid)
+        return self._client.propose_leave(gid)
 
 
 @pytest.fixture
@@ -141,12 +146,23 @@ async def test_a_failed_commit_retries_rather_than_judge_itself_behind(engine: E
 async def test_a_refused_commit_retries_rather_than_mark_the_group(engine: Engine) -> None:
     """A commit the core refused moves the group on without this member
     only if it is at the group's epoch or later; a read that may pass
-    retries it rather than mark the group out of sync against epoch 0."""
+    retries it rather than mark the group out of sync against epoch 0. The
+    read comes before the ack: a refused message has no journal entry, so
+    one acked before the read raised would never come again."""
     refused = ac.AgentConnectError("refused")
     refused.kind = "malformed"  # type: ignore[attr-defined]
+    acked: list[str] = []
+    real_ack = engine._ack
+
+    async def ack(msg_id: str) -> None:
+        acked.append(msg_id)
+        await real_ack(msg_id)
+
+    engine._ack = ack  # type: ignore[method-assign]
     _read(engine, "transient")
     with pytest.raises(ac.CoreError):
         await engine._rejected(GROUP, _commit("r-1", 0), refused)
+    assert acked == [], "not acked before the read"
     group = engine.store.group(GROUP)
     assert group is not None
     assert not group.out_of_sync
@@ -161,7 +177,8 @@ async def test_a_refused_commit_retries_rather_than_mark_the_group(engine: Engin
 async def test_a_leave_proposal_isnt_sent_under_epoch_0(engine: Engine) -> None:
     """The SAS mismatch's own leave proposal carries the epoch the relay and
     the members check it against: a read that may pass sends none, as a
-    proposal the core can't make sends none."""
+    proposal the core can't make sends none. The epoch is read first, so
+    the core makes no proposal that isn't sent."""
     group = engine.store.group(GROUP)
     assert group is not None
     frames = lambda: [  # noqa: E731
@@ -171,3 +188,4 @@ async def test_a_leave_proposal_isnt_sent_under_epoch_0(engine: Engine) -> None:
     _read(engine, "transient")
     engine.groups._propose_own_leave(group)
     assert len(frames()) == before, "nothing sent under epoch 0"
+    assert cast("Any", engine.client).proposed == [], "no proposal made"

@@ -2922,13 +2922,13 @@ pub async fn settle_hand_over<H: HandOverHost + ?Sized>(
 ///
 /// The store's.
 fn propose_own_leave<H: MismatchHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
-    let Ok(proposal) = host.propose_leave(group_id) else {
-        return Ok(());
-    };
     // The envelope's epoch is what the relay and the members check the
     // proposal against: no proposal, rather than one at 0, when it can't be
-    // read.
+    // read. Read first, so the core makes none that isn't sent.
     let Ok(epoch) = host.epoch(group_id) else {
+        return Ok(());
+    };
+    let Ok(proposal) = host.propose_leave(group_id) else {
         return Ok(());
     };
     let msg_id = host.new_msg_id();

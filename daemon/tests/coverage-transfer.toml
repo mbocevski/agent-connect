@@ -11642,7 +11642,7 @@ candidates = [
     "harness/tests/test_core_errors.py::test_a_commit_that_fails_marks_the_group_out_of_sync",
     "runtime/src/node/route.rs::a_commit_that_isnt_one_is_acked_and_marks_its_group",
 ]
-note = "The node's rejected message doesn't yet judge a refused commit against the core's epoch (commit_rejected); when it does, it reads the epoch strictly: a transient read retries the message and leaves the group in sync."
+note = "The node's rejected message doesn't yet judge a refused commit against the core's epoch (commit_rejected); when it does, it reads the epoch strictly and before the ack: a transient read retries the message, unacked, and leaves the group in sync."
 
 ["test_strict_epoch.py::test_the_strict_read_raises_what_may_pass_and_reads_a_refusal_as_0"]
 area = "strict_epoch"
