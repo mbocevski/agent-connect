@@ -1040,10 +1040,10 @@ mod tests {
             .transaction(|tx| groups::get(tx, &group))
             .unwrap()
             .unwrap();
-        let inner = json!({"v": 1, "kind": "a2a.message", "reply_to": ["AAAAAAAAAAAAAAAAAAAAAA"], "body": {}});
-        let Value::Object(inner) = inner else {
-            unreachable!()
-        };
+        let inner = json!({"v": 1, "kind": "a2a.message", "reply_to": ["AAAAAAAAAAAAAAAAAAAAAA"], "body": {}})
+            .as_object()
+            .unwrap()
+            .clone();
         let passed = node.transact(None, |t| {
             t.stored(|tx| {
                 tx.execute("ALTER TABLE hops RENAME TO hops_away", &[])

@@ -1255,14 +1255,14 @@ mod tests {
                 )
             })
             .unwrap();
-        let epoch = query(
-            &node,
-            &format!("SELECT epoch FROM groups WHERE group_id = '{group}'"),
-        )[0][0]
-            .clone();
-        let SqlValue::Integer(epoch) = epoch else {
-            panic!("{epoch:?}")
-        };
+        let epoch = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| groups_store::get(tx, &group))
+            .unwrap()
+            .unwrap()
+            .epoch;
         let epoch = u64::try_from(epoch).unwrap();
         let ahead = node.now_secs() + 3_600;
         let body = pyjson::loads(
@@ -1293,6 +1293,36 @@ mod tests {
             )
         })
         .unwrap();
+    }
+
+    /// Safety settings the store can't read stop the message's effects as
+    /// the store's failure, retried: the transcript and the decision both
+    /// read them in the transaction.
+    #[tokio::test]
+    async fn settings_the_store_cant_read_stop_the_effects() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO group_safety (group_id, settings) VALUES (?, 'not json')",
+                    &[SqlValue::Text(group.clone())],
+                )
+            })
+            .unwrap();
+        node.apply("receive", &env(&group, "m-s"), false, |a| {
+            let unread = a.settings().unwrap_err();
+            assert_eq!(
+                (unread.kind, unread.reason.as_str()),
+                (Kind::Transient, "StorageError")
+            );
+            let unread =
+                transcribe(a.t, &group, ("in", "ac:v0:peer", "m-s"), &Json::Null).unwrap_err();
+            assert_eq!(unread.kind, Kind::Transient);
+            Some(Err(not_ported("test")))
+        })
+        .unwrap_err();
     }
 
     fn peer() -> Value {
