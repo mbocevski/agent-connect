@@ -21,13 +21,16 @@ use agentconnect_core::clock::SystemClock;
 use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::Holder;
+use agentconnect_runtime::delivery::{Adapter, Settings};
+use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::limits::MAX_DEPTH;
 use agentconnect_runtime::node::api::{Access, Isolation, Peer};
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
 use agentconnect_runtime::platform::{
-    KeyStore, MemoryKeyStore, NativeTransport, StorageError, TokioSpawn, TokioTimer, url_origin,
+    KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
+    url_origin,
 };
 use agentconnect_runtime::pyjson::{Json, dumps, loads};
 use agentconnect_runtime::tokens::Presented;
@@ -39,7 +42,10 @@ use zeroize::Zeroizing;
 
 use crate::{DataDirLockedError, SchemaTooNewError};
 
+mod queue;
 mod routes;
+
+pub use queue::DeliveryQueue;
 
 type Native = RustNode<NativeTransport, TokioTimer>;
 
@@ -268,10 +274,13 @@ impl Node {
     /// Start the node: set what the host's start-up check found (the
     /// rules count, a restricted tier is served), then run its workers and
     /// its listing manager. The isolation is set first, as the start reads
-    /// it (rules that count for nothing here are told to the human).
+    /// it (rules that count for nothing here are told to the human). With
+    /// `deliveries`, the node's delivery queue is its adapter (`mcp`, the
+    /// MCP host's), and its delivery workers hand it each message.
     ///
     /// Raises `RuntimeError` when the node was started already or stopped.
-    fn start(&self, rules_active: bool, serves_restricted: bool) -> PyResult<()> {
+    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false))]
+    fn start(&self, rules_active: bool, serves_restricted: bool, deliveries: bool) -> PyResult<()> {
         let node = self.running()?;
         let mut started = lock(&self.started);
         if *started {
@@ -290,7 +299,29 @@ impl Node {
         node.start(&spawn);
         node.start_listings(&self.config, &spawn)
             .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
+        if deliveries {
+            let queue: Arc<dyn Adapter> = node.delivery_queue();
+            let spawn: Arc<dyn Spawn> = Arc::new(spawn);
+            node.start_adapters(
+                vec![queue],
+                Settings::default(),
+                vec![ADAPTER_NAME.to_owned()],
+                &spawn,
+            )
+            .map_err(|_| PyRuntimeError::new_err("the delivery queue didn't start"))?;
+        }
         Ok(())
+    }
+
+    /// The node's delivery queue, which the MCP host's sessions take from:
+    /// take, ack and release only. Its withdrawal is the node's, in the
+    /// step that ends a connection.
+    ///
+    /// Raises `RuntimeError` when the node is stopped.
+    fn delivery_queue(&self) -> PyResult<DeliveryQueue> {
+        Ok(DeliveryQueue {
+            queue: self.running()?.delivery_queue(),
+        })
     }
 
     /// Stop the node: its workers end, both databases close and the data

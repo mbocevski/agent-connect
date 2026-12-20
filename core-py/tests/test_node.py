@@ -9,6 +9,7 @@ address, so its link only retries."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gc
 import json
@@ -415,3 +416,54 @@ def test_python_exiting_with_a_node_open_stops_it_cleanly(tmp_path: Path) -> Non
     # key went with the volatile keys.
     with pytest.raises(ValueError, match="database key"):
         _open(data)
+
+
+async def test_the_delivery_queue_takes_acks_and_releases_only(tmp_path: Path) -> None:
+    """The MCP host's door to the node's delivery queue: take, ack and
+    release. Nothing on the Python side withdraws: a sender's messages
+    leave the queue only in the node's step that ends its connection."""
+    node = _open(tmp_path / "data", holder="mcp")
+    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    queue = node.delivery_queue()
+    public = {name for name in dir(queue) if not name.startswith("_")}
+    assert public == {"take", "ack", "release", "waiting"}
+    assert await queue.take() == ("", [], False)
+    assert queue.ack("not a lease", [1, 2]) == []
+    queue.release("not a lease", [1])
+    assert queue.waiting == 0
+    await node.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        node.delivery_queue()
+
+
+async def _waiting(queue: ac.DeliveryQueue, n: int) -> None:
+    """Until `n` takes wait: they run on the binding's runtime, so this
+    yields to the loop until they have started."""
+    for _ in range(100_000):
+        if queue.waiting == n:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"{queue.waiting} takes wait, not {n}")
+
+
+async def test_a_waiting_take_answers_empty_when_the_node_stops(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data", holder="mcp")
+    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    queue = node.delivery_queue()
+    take = asyncio.ensure_future(queue.take(wait_secs=60))
+    await _waiting(queue, 1)
+    await node.stop()
+    assert await take == ("", [], False)
+
+
+async def test_a_cancelled_take_leases_nothing_and_stops_waiting(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data", holder="mcp")
+    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    queue = node.delivery_queue()
+    take = asyncio.ensure_future(queue.take(wait_secs=60))
+    await _waiting(queue, 1)
+    take.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await take
+    await _waiting(queue, 0)
+    await node.stop()
