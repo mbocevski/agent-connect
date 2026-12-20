@@ -1132,7 +1132,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "which a rule of that member's may use to let `identity` in when it knocks or joins. "
         "It names the identity and the recipient, not a door. The human token always; the "
         "agent token only where the human allowed it (`/v0/trust/agent-introductions`), at "
-        "most 4 a day per group, else `403 human_only`. `409 not_a_pair` in any other "
+        "most 4 a day per group, else `403 human_only`; a group the agent doesn't see is "
+        "`404 not_found`, as an unknown one is. `409 not_a_pair` in any other "
         "group: a third member would learn who is introduced. In a stale group the human's "
         "introduction is refused with `409 stale` unless `confirm_stale` is true; then it "
         "goes out, and the answer has `stale` and a `warning` "
@@ -2296,6 +2297,10 @@ class ApiServer:
         if not isinstance(confirm, bool):
             raise ApiError(400, "bad_request", "confirm_stale is true or false")
         origin = "human" if p.get(SCOPE) == "human" else "agent"
+        if origin == "agent":
+            # A group the agent doesn't see is as missing as an unknown one,
+            # whatever its human allowed there (ADR-007 Decision 6).
+            self._agent(p)._visible(p["gid"])
         return self.daemon.introductions.introduce(
             p["gid"], identity, origin=origin, confirm_stale=confirm
         )

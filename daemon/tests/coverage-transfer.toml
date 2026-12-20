@@ -12115,6 +12115,18 @@ candidates = [
 ]
 note = "The trim is ported with vectors, but nothing pins this case: 300 strangers' knock holds (group \"\", one row each) past the group's share don't trim the human's rule_changed rows. Add it as an audit vector case."
 
+["test_trust_rules.py::test_the_agent_cant_introduce_in_a_group_it_doesnt_see"]
+area = "trust_rules"
+reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
+status = "gap"
+covered_by = []
+candidates = [
+    "harness/tests/test_headless.py::test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams",
+    "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
+    "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
+]
+note = "The agent's introduction into a hidden or tier group is refused as an unknown group is. The introductions route isn't on the node yet (the node API routes); pin it there with a hidden and a tier group in the recorded route vectors."
+
 ["test_trust_rules.py::test_the_agent_token_cant_introduce_unless_its_human_allowed_it"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
