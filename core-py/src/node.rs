@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use agentconnect_core::clock::SystemClock;
+use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
+use agentconnect_runtime::api_server::Server;
+use agentconnect_runtime::api_server::router::Router;
 use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::Holder;
@@ -25,6 +27,7 @@ use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::IdentityError;
+use agentconnect_runtime::isolation::{self, SystemAccounts};
 use agentconnect_runtime::limits::MAX_DEPTH;
 use agentconnect_runtime::node::api::{Access, Isolation, Peer};
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
@@ -191,6 +194,80 @@ pub struct Node {
     node: Mutex<Option<Arc<Native>>>,
     config: Config,
     started: Mutex<bool>,
+    /// The local API's server, once [`Node::serve`] started it.
+    server: Mutex<Option<Server>>,
+    /// The node's clock, for the server's timeouts.
+    time: Arc<dyn Clock>,
+    /// The clock a test drives (`_open_for_testing`); `None` on the
+    /// system clock.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "only the test hooks drive it")
+    )]
+    clock: Option<Arc<FakeClock>>,
+}
+
+/// What [`Node::open`] reads the config from, as the host gave it.
+struct Opening<'a> {
+    tables_json: &'a str,
+    config_path: PathBuf,
+    root_owned: bool,
+    environ: BTreeMap<String, String>,
+    holder: &'a str,
+}
+
+impl Opening<'_> {
+    /// Open the node on `clock`, with `testing`'s seeded randomness if any.
+    fn open(
+        self,
+        py: Python<'_>,
+        volatile_keys: &Bound<'_, PyDict>,
+        clock: Arc<dyn Clock>,
+        testing: Option<agentconnect_runtime::identity::Seeded>,
+    ) -> PyResult<Node> {
+        let tables: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(self.tables_json)
+                .map_err(|_| PyValueError::new_err("tables_json is a JSON object"))?;
+        let config =
+            Config::from_tables(&tables, self.root_owned, &self.config_path, &self.environ)
+                .map_err(|e| {
+                    PyValueError::new_err(redact_urls(&e.to_string(), &tables, &self.environ))
+                })?;
+        let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
+        let clock_for_server = Arc::clone(&clock);
+        let options = Options {
+            testing,
+            holder: holder(self.holder)?,
+            keystore_kind: "volatile",
+            backoff_rng: None,
+        };
+        let opened = py.detach(|| {
+            let _entered = rt().enter();
+            let transport = NativeTransport::new().map_err(|_| None)?;
+            RustNode::open(
+                &config,
+                keys,
+                clock,
+                Arc::new(TokioTimer),
+                Arc::new(transport),
+                options,
+            )
+            .map_err(Some)
+        });
+        let node = match opened {
+            Ok(node) => node,
+            Err(Some(e)) => return Err(open_error(&e)),
+            Err(None) => return Err(PyRuntimeError::new_err("no transport")),
+        };
+        Ok(Node {
+            node: Mutex::new(Some(Arc::new(node))),
+            config,
+            started: Mutex::new(false),
+            server: Mutex::new(None),
+            time: clock_for_server,
+            clock: None,
+        })
+    }
 }
 
 #[pymethods]
@@ -223,40 +300,71 @@ impl Node {
         volatile_keys: &Bound<'_, PyDict>,
         holder: &str,
     ) -> PyResult<Self> {
-        let tables: serde_json::Map<String, serde_json::Value> = serde_json::from_str(tables_json)
-            .map_err(|_| PyValueError::new_err("tables_json is a JSON object"))?;
-        let config = Config::from_tables(&tables, root_owned, &config_path, &environ)
-            .map_err(|e| PyValueError::new_err(redact_urls(&e.to_string(), &tables, &environ)))?;
-        let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
-        let options = Options {
-            testing: None,
-            holder: self::holder(holder)?,
-            keystore_kind: "volatile",
-            backoff_rng: None,
+        let opening = Opening {
+            tables_json,
+            config_path,
+            root_owned,
+            environ,
+            holder,
         };
-        let opened = py.detach(|| {
-            let _entered = rt().enter();
-            let transport = NativeTransport::new().map_err(|_| None)?;
-            RustNode::open(
-                &config,
-                keys,
-                Arc::new(SystemClock),
-                Arc::new(TokioTimer),
-                Arc::new(transport),
-                options,
-            )
-            .map_err(Some)
-        });
-        let node = match opened {
-            Ok(node) => node,
-            Err(Some(e)) => return Err(open_error(&e)),
-            Err(None) => return Err(PyRuntimeError::new_err("no transport")),
+        opening.open(py, volatile_keys, Arc::new(SystemClock), None)
+    }
+
+    /// **Tests only** (the `test-hooks` build): [`Node::open`] with seeded
+    /// randomness (`seed`, as the Python runtime's `Options.testing`) and a
+    /// clock the test drives, starting at `now_secs` after the Unix epoch
+    /// ([`Node::_advance_for_testing`]). Keys and ids from a seed are
+    /// guessable; no host opens a node so.
+    #[cfg(feature = "test-hooks")]
+    #[staticmethod]
+    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, seed, now_secs, holder="daemon"))]
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    fn _open_for_testing(
+        py: Python<'_>,
+        tables_json: &str,
+        config_path: PathBuf,
+        root_owned: bool,
+        environ: BTreeMap<String, String>,
+        volatile_keys: &Bound<'_, PyDict>,
+        seed: u64,
+        now_secs: f64,
+        holder: &str,
+    ) -> PyResult<Self> {
+        let start = std::time::Duration::try_from_secs_f64(now_secs)
+            .map_err(|_| PyValueError::new_err("now_secs is a time after the Unix epoch"))?;
+        let clock = Arc::new(FakeClock::new(start));
+        let opening = Opening {
+            tables_json,
+            config_path,
+            root_owned,
+            environ,
+            holder,
         };
-        Ok(Self {
-            node: Mutex::new(Some(Arc::new(node))),
-            config,
-            started: Mutex::new(false),
-        })
+        let mut node = opening.open(
+            py,
+            volatile_keys,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Some(agentconnect_runtime::identity::Seeded::new(seed)),
+        )?;
+        node.clock = Some(clock);
+        Ok(node)
+    }
+
+    /// **Tests only** (the `test-hooks` build): move the clock of a node
+    /// opened with [`Node::_open_for_testing`] forward by `seconds`.
+    ///
+    /// Raises `RuntimeError` for a node on the system clock, `ValueError`
+    /// for a negative or unreadable `seconds`.
+    #[cfg(feature = "test-hooks")]
+    fn _advance_for_testing(&self, seconds: f64) -> PyResult<()> {
+        let clock = self
+            .clock
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("the node runs on the system clock"))?;
+        let by = std::time::Duration::try_from_secs_f64(seconds)
+            .map_err(|_| PyValueError::new_err("seconds is a duration"))?;
+        clock.advance(by);
+        Ok(())
     }
 
     /// This node's identity.
@@ -324,12 +432,59 @@ impl Node {
         })
     }
 
+    /// Serve the local API on the node's socket (`ApiServer.start`): the
+    /// runtime's own server and route table over this node, on the socket
+    /// the config names (`api.socket`, or `agentconnectd.sock` in the data
+    /// directory, or the agents' directory in the separate-OS-user mode).
+    /// The socket is bound as the Python daemon binds it: mode 0600, in a
+    /// private directory where its path is too long, never over a file
+    /// that isn't a socket; with the mode on, each connection is let in by
+    /// the peer gate the config sets up. Each request is admitted by its
+    /// token. Stopping the node stops the server and removes the socket.
+    ///
+    /// Raises `RuntimeError` before the node started, after it stopped, or
+    /// when it serves already; `OSError` for a socket it can't bind; and
+    /// `ValueError` for a separate-OS-user setup that isn't safe.
+    fn serve(&self) -> PyResult<()> {
+        // The server's lock first, as `stop` takes it: a stop can't slip in
+        // between reading the node and keeping the server it starts.
+        let mut server = lock(&self.server);
+        let node = self.running()?;
+        if !*lock(&self.started) {
+            return Err(PyRuntimeError::new_err("the node serves once it started"));
+        }
+        if server.is_some() {
+            return Err(PyRuntimeError::new_err("the node serves already"));
+        }
+        let gate = isolation::gate(&self.config, isolation::euid(), &SystemAccounts)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let _entered = rt().enter();
+        let started = Server::start(
+            &self.config.socket_path(),
+            Router::new(node),
+            gate,
+            Arc::clone(&self.time),
+            Arc::new(TokioTimer),
+        )
+        .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+        *server = Some(started);
+        Ok(())
+    }
+
     /// Stop the node: its workers end, both databases close and the data
     /// directory's lock is released, all before the awaitable resolves.
     /// Stopping a stopped node does nothing.
     fn stop<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let node = lock(&self.node).take();
+        // Both taken under the server's lock, as `serve` reads them.
+        let (server, node) = {
+            let mut server = lock(&self.server);
+            (server.take(), lock(&self.node).take())
+        };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // The server first: no request reaches a node that is stopping.
+            if let Some(server) = server {
+                server.stop().await;
+            }
             if let Some(node) = node {
                 stopped(node).await;
             }
@@ -503,6 +658,9 @@ impl Drop for Node {
     /// drop returns: no worker is left inside SQLCipher when the
     /// interpreter exits.
     fn drop(&mut self) {
+        if let Some(server) = lock(&self.server).take() {
+            Python::attach(|py| py.detach(|| rt().block_on(server.stop())));
+        }
         if let Some(node) = lock(&self.node).take() {
             // Without the GIL while it waits: the runtime's other tasks
             // (another binding's awaitable) may need it to finish.
