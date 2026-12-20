@@ -1,7 +1,8 @@
 //! The node's group timer (`GroupService.run`): each pass first drops the
 //! secrets of the invites a commit closed and revokes them at the relay
 //! ([`crate::groups::revoke_closed_invites`]), then the per-group checks:
-//! for now the succession's ([`crate::succession::check`]).
+//! the pending leaves' ([`crate::groups::check_leaves`]) and the
+//! succession's ([`crate::succession::check`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -74,10 +75,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// One pass of the group timer (`Groups.step`); when the next is due
     /// (unix seconds). The invites a commit closed are revoked first; then
     /// the succession's lapsed votes go and the next to lapse is a time to
-    /// come back; then each active group whose view is in sync is checked,
-    /// each in a transaction of its own, so one group's failure is logged
-    /// and keeps nothing of its own check, never another group's. The leave
-    /// checks come with their port.
+    /// come back; then each active group whose view is in sync is checked
+    /// (its pending leaves, then its succession), each check in a
+    /// transaction of its own, so a failure keeps nothing of that check, is
+    /// logged and skips the rest of that group's pass, never another
+    /// group's. The leave timeout comes with its port.
     ///
     /// # Errors
     ///
@@ -100,8 +102,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if group.status != "active" || group.out_of_sync {
                 continue; // an out-of-sync view decides nothing
             }
-            match super::succession::check(self, &group.group_id) {
-                Ok(due) => times.extend(due.map(|at| at as f64)),
+            let gid = group.group_id.as_str();
+            // `check_leaves`, then the succession's, each in a transaction
+            // of its own, as the Python's store keeps each write: a leaves'
+            // commit queued stays queued whatever the succession's check
+            // meets after it, and one that failed skips the rest of the
+            // group's pass.
+            let checked = self
+                .transact(None, |t| {
+                    let groups = super::groups::GroupsHost::new(t);
+                    crate::groups::check_leaves(&groups, gid).map_err(|e| groups.failure(gid, e))
+                })
+                .and_then(|leaves| {
+                    let succession = self.transact(None, |t| super::succession::check(t, gid))?;
+                    Ok([leaves, succession])
+                });
+            match checked {
+                Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
                 // One group's must not stop the others'.
                 Err(failure) => tracing::warn!(
                     group = %crate::log::hid_str(Some(&group.group_id)),
@@ -470,6 +487,87 @@ mod tests {
         let out = g.add_member(&client, &verified, &invite, true).unwrap();
         g.confirm_pending_commit(&client, &out.msg_id).unwrap();
         joiner.instance().identity().to_owned()
+    }
+
+    /// A peer that joins the group's core through an invite of this
+    /// instance's, then proposes its leave, which this instance's core
+    /// takes: the leave is pending.
+    fn peer_leaving<M: Timer + 'static>(node: &Node<NativeTransport, M>, group: &str) {
+        use agentconnect_core::group::Client;
+        use agentconnect_core::invite::InviteMeta;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+
+        let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node/timer leaver");
+        let id = Identity::generate(&rng).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node/timer leaver client"),
+            id.create_instance(&rng, client.clock()).unwrap(),
+            Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(&gid).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        let meta = g.meta().unwrap();
+        let expected = InviteMeta::expected(invite.secret().id(), &meta.name, &meta.purpose);
+        let mut theirs = joiner
+            .join_from_wrapped_welcome(invite.secret(), &expected, out.welcome.as_ref().unwrap())
+            .unwrap();
+        let leave = theirs.propose_leave(&joiner).unwrap();
+        g.process(&client, &leave).unwrap();
+        assert!(g.has_pending_proposals());
+    }
+
+    /// The pass commits another member's pending leave once this instance
+    /// is the one to (`check_leaves`): the lowest leaf not leaving, at once,
+    /// so a proposals commit is queued, the outbox woken once that commits,
+    /// and the pass due again after the grace; then nothing more is queued
+    /// until the grace is over.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::cast_precision_loss)] // unix seconds
+    async fn a_pending_leave_is_committed_by_the_instance_whose_turn_it_is() {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) =
+            node_on_keys(Arc::clone(&clock), timer, Arc::new(MemoryKeyStore::new()));
+        peer_leaving(&node, &group);
+        let proposals = |node: &Node<NativeTransport, ManualTimer>| {
+            sql(node, |tx| {
+                tx.query(
+                    "SELECT group_id FROM outbox WHERE kind = 'commit' \
+                     AND json_extract(payload, '$.intent.type') = 'proposals'",
+                    &[],
+                )
+            })
+        };
+        let wakes = node.outbox_wakes();
+        let mut revoke = node.timer_backoff();
+        let now = node.now_secs();
+        assert_eq!(
+            node.group_timer_step(&mut revoke).await,
+            Ok(Some((now + crate::groups::LEAVE_COMMIT_GRACE_SECS) as f64))
+        );
+        assert_eq!(proposals(&node), [vec![SqlValue::Text(group.clone())]]);
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once it committed");
+        // Queued already: the next pass queues nothing more.
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(proposals(&node).len(), 1);
+        node.stop().await;
     }
 
     /// The pass checks each active group for a succession on its own: a
