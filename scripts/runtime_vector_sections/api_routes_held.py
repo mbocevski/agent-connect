@@ -12,8 +12,7 @@ group and a hidden group; a join request waiting and one past its hour; a
 knock waiting; and a connection a rule made, live, and one ended. The
 human's list shows them all; the agent's only its own held sends in the
 groups it sees, never the tier's or the hidden group's. An
-approved outbound send is queued by the node's send path, which serves it
-once the outbound holds land (``not_ported`` until then).
+approved outbound send is queued by the node's send path.
 """
 
 from __future__ import annotations
@@ -145,14 +144,10 @@ def _cases() -> list[dict[str, Any]]:
         c("reject_message/h-in_again", "POST", f"{m}/h-in/reject", h),
         c("list_approvals/human/after_reject", "GET", "/v0/approvals", h),
         c("list_approvals/agent/after_reject", "GET", "/v0/approvals", "agent"),
-        # Queued by the node's send path once the outbound holds land.
-        c(
-            "approve_message/h-out",
-            "POST",
-            f"{m}/h-out/approve",
-            h,
-            kind=routes.NOT_PORTED,
-        ),
+        # Queued by the node's send path: the human approves the agent's
+        # held send, and it leaves the list.
+        c("approve_message/h-out", "POST", f"{m}/h-out/approve", h),
+        c("list_approvals/agent/after_approve", "GET", "/v0/approvals", "agent"),
     ]
     return cases
 
