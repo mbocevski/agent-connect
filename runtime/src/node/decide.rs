@@ -808,6 +808,18 @@ mod tests {
             .unwrap();
     }
 
+    /// The delivery recorded for `msg_id`.
+    fn delivery_of(node: &Native, msg_id: &str) -> Value {
+        let row = one(
+            node,
+            &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
+        );
+        let SqlValue::Text(delivery) = &row[0] else {
+            panic!("no delivery")
+        };
+        serde_json::from_str(delivery).unwrap()
+    }
+
     fn one(node: &Native, sql: &str) -> Vec<SqlValue> {
         query(node, sql).remove(0)
     }
@@ -1192,17 +1204,7 @@ mod tests {
     async fn every_seam_rolls_the_message_back_and_leaves_it_unacked() {
         type Setup = fn(&Native, &str);
         let plain: Setup = |_, _| {};
-        let mut far = message();
-        far["hop"] = json!(25);
-        let application = |inner: &Value| event_of(inner, false);
         let cases: Vec<(&str, Setup, Value, &str)> = vec![
-            ("the loop guard", plain, application(&far), "loop guard"),
-            (
-                "a beacon",
-                plain,
-                application(&inner_of("control.beacon", &json!({"epoch": 0, "at": 0}))),
-                "freshness",
-            ),
             // The groups' follow-up waits for the first service it reaches
             // that the node doesn't hold yet.
             (
@@ -1228,6 +1230,43 @@ mod tests {
             assert_eq!(written(&node), before, "{name}: nothing kept");
             assert_eq!(node.acks_sent(), acks, "{name}: unacked");
         }
+    }
+
+    /// A message past the group's limit, received end to end, doesn't
+    /// trigger the agent and trips the loop guard with its record (SPEC
+    /// 10.3): the human hears `loop_guard` and the group's `control.pause`
+    /// is queued replying to it, once; the next one past the limit only
+    /// arrives as context.
+    #[tokio::test]
+    async fn a_message_past_the_limit_trips_the_loop_guard_once() {
+        let (_dir, node, group) = node();
+        let mut far = message();
+        far["hop"] = json!(25);
+        for msg_id in ["m-1", "m-2"] {
+            receive(&node, &group, msg_id, &event_of(&far, false), true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query(
+                &node,
+                "SELECT json_extract(data, '$.msg_id'), json_extract(data, '$.hop'), \
+                 json_extract(data, '$.max_agent_turns') FROM events WHERE type = 'loop_guard'"
+            ),
+            [[
+                SqlValue::Text("m-1".into()),
+                SqlValue::Integer(25),
+                SqlValue::Integer(20)
+            ]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.inner.kind') = 'control.pause'"
+            ),
+            [[SqlValue::Text(r#"["m-1"]"#.into())]]
+        );
     }
 
     /// A drop for a violation counts against its sender, and the human
@@ -1402,16 +1441,7 @@ mod tests {
         store(&node, |tx| {
             tasks::record_request(tx, &group, "req-1", None, &[PEER], None, now)
         });
-        let addressed = |msg_id: &str| {
-            let row = one(
-                &node,
-                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
-            );
-            let SqlValue::Text(delivery) = &row[0] else {
-                panic!("no delivery")
-            };
-            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
-        };
+        let addressed = |msg_id: &str| delivery_of(&node, msg_id)["addressed_to_me"].clone();
         let mut nameless = inner_of(
             "a2a.task_status",
             &json!({"status": {"state": "input-required"}}),
@@ -1445,16 +1475,7 @@ mod tests {
     #[tokio::test]
     async fn a_policy_without_a_floor_is_free_and_one_without_a_mode_addresses_nobody() {
         let (_dir, node, group) = node();
-        let addressed = |msg_id: &str| {
-            let row = one(
-                &node,
-                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
-            );
-            let SqlValue::Text(delivery) = &row[0] else {
-                panic!("no delivery")
-            };
-            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
-        };
+        let addressed = |msg_id: &str| delivery_of(&node, msg_id)["addressed_to_me"].clone();
         write(
             &node,
             "UPDATE groups SET policy = json_remove(policy, '$.floor')",
@@ -1480,16 +1501,7 @@ mod tests {
     #[tokio::test]
     async fn a_moderated_floor_addresses_its_moderator_as_the_register_reads_it() {
         let (_dir, node, group) = node();
-        let addressed = |msg_id: &str| {
-            let row = one(
-                &node,
-                &format!("SELECT delivery FROM inbox WHERE msg_id = '{msg_id}'"),
-            );
-            let SqlValue::Text(delivery) = &row[0] else {
-                panic!("no delivery")
-            };
-            serde_json::from_str::<Value>(delivery).unwrap()["addressed_to_me"].clone()
-        };
+        let addressed = |msg_id: &str| delivery_of(&node, msg_id)["addressed_to_me"].clone();
         write(
             &node,
             "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated')",

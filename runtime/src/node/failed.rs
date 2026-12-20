@@ -15,9 +15,9 @@
 //!
 //! What the groups port does after a commit or a Welcome that fails (the
 //! group marked out of sync and its invites closed; a joined Welcome's
-//! group recorded) and the loop guard's trip (a `control.pause` the send
-//! path queues) aren't on the node yet: such a failure is a seam, and the
-//! message waits unacked for its port, as before.
+//! group recorded) isn't on the node yet: such a failure is a seam, and the
+//! message waits unacked for its port, as before. The loop guard decides on
+//! the failed message's hop ([`super::guard`]).
 
 use std::sync::PoisonError;
 
@@ -289,7 +289,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return Err(not_ported("groups"));
         }
         if let Some(group) = group.as_ref().filter(|_| active) {
-            self.follow_failed(t, group, labels, event, merged || behind)?;
+            let who = (msg_id, who.identity.as_str());
+            self.follow_failed(t, group, labels, event, merged || behind, who)?;
         }
         self.report_failed(
             t,
@@ -312,7 +313,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`unapplied`: merged by the core, or this member behind) marks the
     /// group out of sync and closes its invites, a merged commit ends the
     /// earlier epoch's SAS runs, and the loop guard decides on the
-    /// message's hop.
+    /// message's hop. `who`: the message's id and its sender as reported.
     fn follow_failed(
         &self,
         t: &InTx<'_, T, M>,
@@ -320,6 +321,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         labels: &failed::Labels,
         event: Option<&Value>,
         unapplied: bool,
+        (msg_id, identity): (&str, &str),
     ) -> Result<(), Failure> {
         let etype = event.and_then(|e| e.get("type")).and_then(Value::as_str);
         let merged = matches!(etype, Some("commit" | "own_commit_confirmed" | "removed"));
@@ -347,7 +349,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .as_ref()
             .filter(|i| i.get("origin").and_then(Value::as_str) != Some("human"))
         {
-            guard_failed(t, group, inner)?;
+            guard_failed(t, group, msg_id, identity, inner);
         }
         Ok(())
     }
@@ -417,31 +419,36 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 /// SPEC 10.3 for a message that failed (`_guard_failed`): the pause is
-/// decided on its hop alone. A hop that can't be read is logged, so it
-/// never keeps the message from failing alone; one past the group's
-/// limit trips the guard, whose pause is the send path's (a seam).
-fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
+/// decided on its hop alone, as for any other, and the guard trips past the
+/// group's limit ([`InTx::trip_loop_guard`]), in a step of the failure's
+/// transaction. Whatever fails here (a hop that can't be read, the trip) is
+/// logged and leaves nothing, so it never keeps the message from failing
+/// alone.
+pub(super) fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group: &store::GroupRow,
+    msg_id: &str,
+    identity: &str,
     inner: &serde_json::Map<String, Value>,
-) -> Result<(), Failure> {
+) {
     if crate::limits::inner_problem(inner).is_some() {
-        return Ok(());
+        return;
     }
-    let past = t.stored(|tx| {
-        let hop = super::decide::received_hop(tx, &group.group_id, inner)?;
-        Ok(hop > super::decide::max_turns(tx, group))
-    });
-    match past {
-        Ok(true) => Err(not_ported("loop guard")),
-        Ok(false) => Ok(()),
-        Err(_) => {
-            tracing::warn!(
-                group = %crate::log::hid_str(Some(&group.group_id)),
-                "loop_guard_failed"
-            );
-            Ok(())
+    let tripped = t.step(|| {
+        let (hop, max_turns) = t.stored(|tx| {
+            let hop = super::decide::received_hop(tx, &group.group_id, inner)?;
+            Ok((hop, super::decide::max_turns(tx, group)))
+        })?;
+        if hop > max_turns {
+            t.trip_loop_guard(&group.group_id, msg_id, identity, hop, max_turns)?;
         }
+        Ok(())
+    });
+    if tripped.is_err() {
+        tracing::warn!(
+            group = %crate::log::hid_str(Some(&group.group_id)),
+            "loop_guard_failed"
+        );
     }
 }
 
@@ -1033,23 +1040,100 @@ mod tests {
             .transaction(|tx| groups::get(tx, &group))
             .unwrap()
             .unwrap();
-        let inner = json!({"v": 1, "kind": "a2a.message", "reply_to": ["AAAAAAAAAAAAAAAAAAAAAA"], "body": {}});
-        let Value::Object(inner) = inner else {
-            unreachable!()
-        };
+        let inner = json!({"v": 1, "kind": "a2a.message", "reply_to": ["AAAAAAAAAAAAAAAAAAAAAA"], "body": {}})
+            .as_object()
+            .unwrap()
+            .clone();
         let passed = node.transact(None, |t| {
             t.stored(|tx| {
                 tx.execute("ALTER TABLE hops RENAME TO hops_away", &[])
                     .map(drop)
             })?;
-            let verdict = guard_failed(t, &row, &inner);
+            guard_failed(t, &row, "m-h", "ac:v0:peer", &inner);
             t.stored(|tx| {
                 tx.execute("ALTER TABLE hops_away RENAME TO hops", &[])
                     .map(drop)
-            })?;
-            verdict
+            })
         });
         assert_eq!(passed, Ok(()));
+        assert_eq!(events(&node, "loop_guard"), Vec::<Value>::new());
+    }
+
+    /// A failed message whose hop is past the group's limit trips the loop
+    /// guard as any other (`_guard_failed`): the message fails alone, the
+    /// human hears `loop_guard`, the group's `control.pause` is queued
+    /// replying to it, and the guard is paused, all in the failure's
+    /// transaction.
+    #[test]
+    fn a_failed_message_past_the_limit_trips_the_loop_guard() {
+        let (_dir, node, group) = node();
+        let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
+        let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
+        let state = node
+            .fail_message(&looping, &failure(), Some(&looped), None, true)
+            .unwrap();
+        assert_eq!(state, "failed");
+        let tripped = events(&node, "loop_guard");
+        assert_eq!(tripped.len(), 1, "{tripped:?}");
+        assert_eq!(tripped[0]["msg_id"], "m-l");
+        assert_eq!(tripped[0]["hop"], 999);
+        assert_eq!(tripped[0]["max_agent_turns"], 20);
+        assert_eq!(events(&node, "message_failed").len(), 1);
+        assert_eq!(
+            query(
+                &node,
+                "SELECT json_extract(payload, '$.inner.kind'), \
+                 json_extract(payload, '$.inner.reply_to') FROM outbox \
+                 WHERE json_extract(payload, '$.inner.kind') = 'control.pause'"
+            ),
+            vec![vec![
+                SqlValue::Text("control.pause".into()),
+                SqlValue::Text(r#"["m-l"]"#.into())
+            ]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT value FROM kv WHERE key = 'loop_paused/{group}'")
+            ),
+            vec![vec![SqlValue::Text("1".into())]]
+        );
+    }
+
+    /// A trip that fails (here the pause can't be queued) never keeps the
+    /// message from failing alone (`_guard_failed` logs it), and leaves
+    /// nothing of itself: no pause, no `loop_guard` event, the guard not
+    /// paused.
+    #[test]
+    fn a_trip_that_fails_leaves_nothing_and_the_message_fails_alone() {
+        let records = crate::node::test_support::log_records();
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("ALTER TABLE outbox RENAME TO outbox_away", &[]))
+            .unwrap();
+        let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
+        let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
+        let state = node
+            .fail_message(&looping, &failure(), Some(&looped), None, true)
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(events(&node, "loop_guard"), Vec::<Value>::new());
+        assert_eq!(events(&node, "message_failed").len(), 1);
+        assert_eq!(
+            query(
+                &node,
+                &format!("SELECT COUNT(*) FROM kv WHERE key = 'loop_paused/{group}'")
+            ),
+            vec![vec![SqlValue::Integer(0)]]
+        );
+        // Logged by the group's tag only (`_guard_failed`).
+        let tag = crate::log::hid_str(Some(&group));
+        assert!(records.lock().unwrap().iter().any(|r| {
+            r.event == "loop_guard_failed"
+                && r.fields.iter().any(|(k, v)| k == "group" && *v == tag)
+        }));
     }
 
     /// A commit the core merged, or one this member is behind on, that
@@ -1134,25 +1218,17 @@ mod tests {
     }
 
     /// What the node doesn't run yet keeps the message waiting, nothing
-    /// written: a Welcome the core joined (its group recorded), and a
-    /// message whose hop trips the loop guard (its pause).
+    /// written: a Welcome the core joined (its group recorded).
     #[test]
     fn a_failure_whose_port_is_missing_waits_and_writes_nothing() {
         let (_dir, node, group) = node();
         let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
             "group_id": group, "epoch": 0, "ct": "Y3Q"});
         let joined = (group.clone(), None);
-        let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
-        let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
-        for (env, event, joined, port) in [
-            (&commit, None, Some(&joined), "groups"),
-            (&looping, Some(&looped), None, "loop guard"),
-        ] {
-            let waits = node
-                .fail_message(env, &failure(), event, joined, true)
-                .unwrap_err();
-            assert_eq!(waits.reason, format!("not_ported:{port}"));
-        }
+        let waits = node
+            .fail_message(&commit, &failure(), None, Some(&joined), true)
+            .unwrap_err();
+        assert_eq!(waits.reason, "not_ported:groups");
         assert_eq!(
             query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
             SqlValue::Integer(0)

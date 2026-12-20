@@ -73,6 +73,7 @@ mod frames;
 mod fresh;
 mod group_timer;
 mod groups;
+mod guard;
 mod holds;
 mod inbound;
 mod introductions;
