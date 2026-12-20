@@ -873,8 +873,12 @@ fn policy_not_built(e: GroupError) -> NotBuilt {
             tracing::info!("commit_not_built");
             NotBuilt::Other
         }
-        // Only a read fails so, and its cause is taken first.
-        GroupError::Failed(_) | GroupError::Locked => NotBuilt::Retry(Stop::Transient),
+        // A failure no read caused (those are classified by their cause
+        // first) is the builder's own, and would repeat: not built.
+        GroupError::Failed(_) | GroupError::Locked => {
+            tracing::info!("commit_not_built");
+            NotBuilt::Other
+        }
     }
 }
 
@@ -1758,6 +1762,36 @@ mod tests {
             Ok(Ran::Failed(crate::commit::BENIGN.into())),
             "no admin to drop"
         );
+    }
+
+    /// A `drop_roles` whose departed-roles record can't be read ends not
+    /// built at once, as the Python's fails it, rather than wait for ever:
+    /// the commit queued behind it in the group's lane goes out.
+    #[tokio::test]
+    async fn a_drop_roles_over_a_corrupt_record_ends_and_frees_its_lane() {
+        let (_dir, node, group, mut peer) = connected().await;
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO kv (key, value) VALUES (?, '{')",
+                    &[SqlValue::Text(format!("departed_roles/{group}"))],
+                )
+            })
+            .unwrap();
+        let drop = queue_commit(
+            &node,
+            &group,
+            r#"{"type": "drop_roles", "identities": ["ac:v0:gone"]}"#,
+        );
+        let update = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (ran, sent) = run_once(&node, &mut peer, drop, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Failed("not_built".into())));
+        assert!(sent.is_empty(), "{sent:?}");
+        let (ran, sent) = run_once(&node, &mut peer, update, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done), "the lane goes on");
+        assert_eq!(sent.len(), 1, "{sent:?}");
     }
 
     /// How the groups' builder's answer ends a policy commit's row, as
