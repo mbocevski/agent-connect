@@ -458,6 +458,13 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.node.outbox_refused(seq, code)
     }
 
+    fn requeue(&self, seq: i64) -> Result<(), Stop> {
+        if let Some(to) = self.stored(|tx| outbox::requeue(tx, seq))? {
+            self.node.outbox_requeued(seq, to);
+        }
+        Ok(())
+    }
+
     fn on_group_refused<'a>(
         &'a self,
         group_id: &'a str,
@@ -1279,11 +1286,9 @@ mod tests {
             add_not_built(&AddError::Corrupt("x".into())),
             NotBuilt::Other
         ));
-        // A locked keystore waits for its unlock, uncounted.
-        assert_eq!(
-            add_not_built(&AddError::Locked),
-            NotBuilt::Retry(Stop::Transient)
-        );
+        // A locked keystore waits for its unlock at the end of the queue,
+        // uncounted.
+        assert_eq!(add_not_built(&AddError::Locked), NotBuilt::Requeue);
     }
 
     /// The relay delivers a frame the inbound worker hasn't handled.

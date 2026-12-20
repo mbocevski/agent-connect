@@ -12,7 +12,6 @@ use crate::commit::{Built, NotBuilt};
 use crate::errors::{ApiError, status_for};
 use crate::groups::GroupError;
 use crate::platform::Tx;
-use crate::send::Stop;
 use crate::store::invites::{self, InviteRow};
 
 /// What building an Add asks of the rest of the runtime: the keystore and
@@ -70,7 +69,8 @@ pub enum AddError {
     /// alone, never retried as a passing failure.
     Corrupt(String),
     /// The keystore can't be read now ([`GroupError::Locked`]): the row
-    /// waits for its unlock, uncounted, and the approval stands.
+    /// waits for its unlock at the end of the queue, uncounted, and the
+    /// approval stands.
     Locked,
 }
 
@@ -79,7 +79,8 @@ impl AddError {
     /// failure it reports as it is. Nothing left to commit is benign; an
     /// Add this member may not make is refused; a failure the core itself
     /// says may pass runs the row again, counted toward its tries; a locked
-    /// keystore runs it again uncounted; anything else wasn't built.
+    /// keystore moves it to the end of the queue, uncounted; anything else
+    /// wasn't built.
     #[must_use]
     pub fn not_built(&self) -> Option<NotBuilt> {
         match self {
@@ -98,7 +99,7 @@ impl AddError {
                 _ => NotBuilt::Other,
             }),
             Self::Corrupt(_) => Some(NotBuilt::Other),
-            Self::Locked => Some(NotBuilt::Retry(Stop::Transient)),
+            Self::Locked => Some(NotBuilt::Requeue),
             Self::Failed(_) => None,
         }
     }

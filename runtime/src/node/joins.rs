@@ -562,10 +562,7 @@ mod tests {
         w.keys.failing.store(true, Ordering::SeqCst);
         let failed = build_join_add(&w.node, &w.group, "r1").unwrap_err();
         assert!(matches!(&failed, AddError::Locked), "{failed:?}");
-        assert_eq!(
-            failed.not_built(),
-            Some(NotBuilt::Retry(crate::send::Stop::Transient))
-        );
+        assert_eq!(failed.not_built(), Some(NotBuilt::Requeue));
         assert_eq!(status(&w, "r1"), "approving");
         w.keys.failing.store(false, Ordering::SeqCst);
         assert!(
@@ -926,39 +923,63 @@ mod tests {
     /// A join's Add whose keystore is locked waits for the human to unlock
     /// it, uncounted, however many tries that takes (`_waits_unbounded`):
     /// its row runs again past the commit tries, never ending not built,
-    /// and the approval stands. Once the keystore unlocks, the Add is built.
+    /// and the approval stands. It waits at the end of the queue, so the
+    /// group's commits queued behind it (a removal, say) don't wait with
+    /// it. Once the keystore unlocks, the Add is built.
     #[tokio::test(flavor = "current_thread")]
     async fn a_join_add_waits_for_a_locked_keystore_however_long() {
         let w = world("waits");
         approved(&w, "r1", true, true);
         w.keys.failing.store(true, Ordering::SeqCst);
         let (now, group) = (w.node.now_secs(), w.group.clone());
-        let intent =
-            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
-        let seq = w
-            .node
-            .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
-            .unwrap();
-        let row = || {
+        let queue = |json: &[u8]| {
+            let intent = crate::pyjson::loads(json, 4).unwrap();
             w.node
+                .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
+                .unwrap()
+        };
+        let first = queue(br#"{"intent": {"type": "add", "request_id": "r1"}}"#);
+        let behind = queue(br#"{"intent": {"type": "update"}}"#);
+        let lane = || {
+            w.node
+                .tx(|tx| crate::store::outbox::lanes(tx))
+                .unwrap()
+                .into_iter()
+                .filter(|(seq, g)| g.as_deref() == Some(group.as_str()) && *seq >= first)
+                .map(|(seq, _)| seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lane(), [first, behind]);
+        let committer = super::super::commits::Committer::new(&w.node);
+        let mut add = first;
+        for attempt in 1..=2 * crate::outbox::MAX_COMMIT_ATTEMPTS {
+            let (r, g) = w
+                .node
                 .tx(|tx| {
                     Ok((
-                        crate::store::outbox::get(tx, seq)?.unwrap(),
+                        crate::store::outbox::get(tx, add)?.unwrap(),
                         crate::store::groups::get(tx, &group)?.unwrap(),
                     ))
                 })
-                .unwrap()
-        };
-        let committer = super::super::commits::Committer::new(&w.node);
-        for attempt in 1..=2 * crate::outbox::MAX_COMMIT_ATTEMPTS {
-            let (r, g) = row();
+                .unwrap();
             let ran = committer.run(&r, &g).await;
             assert_eq!(ran, Err(crate::send::Stop::Transient), "try {attempt}");
+            let moved = lane();
+            assert_eq!(moved.len(), 2, "try {attempt}");
+            assert_eq!(moved[0], behind, "the commit behind it goes first now");
+            assert!(moved[1] > add, "moved to the end of the queue");
+            add = moved[1];
+            // One row, one wait: the old seq's is gone, and the carried
+            // backoff stays within its 60 s cap.
+            let waits = w.node.outbox_postponed();
+            assert_eq!(waits.len(), 1, "try {attempt}: {waits:?}");
+            assert_eq!(waits[0].0, add);
+            assert!(waits[0].1 <= 60.0, "try {attempt}: {waits:?}");
         }
         assert_eq!(status(&w, "r1"), "approving", "the approval stands");
         let failed = build_join_add(&w.node, &w.group, "r1").unwrap_err();
         assert!(
-            matches!(failed.not_built(), Some(NotBuilt::Retry(_))),
+            matches!(failed.not_built(), Some(NotBuilt::Requeue)),
             "uncounted: {failed:?}"
         );
         w.keys.failing.store(false, Ordering::SeqCst);
@@ -967,6 +988,62 @@ mod tests {
             "built once the keystore unlocks"
         );
         assert_eq!(status(&w, "r1"), "approving");
+        w.node.stop().await;
+    }
+
+    /// An approval revoked while its Add waits on a locked keystore: once
+    /// the keystore unlocks, the re-queued Add goes through the same
+    /// checks as any Add and builds nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_requeued_add_whose_approval_was_revoked_builds_nothing() {
+        let w = world("revoked");
+        approved(&w, "r1", true, true);
+        w.keys.failing.store(true, Ordering::SeqCst);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        let intent =
+            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
+        let first = w
+            .node
+            .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
+            .unwrap();
+        let rows = || {
+            w.node
+                .tx(|tx| {
+                    Ok((
+                        crate::store::outbox::in_state(tx, "queued")?
+                            .into_iter()
+                            .filter(|r| r.seq >= first)
+                            .collect::<Vec<_>>(),
+                        crate::store::groups::get(tx, &group)?.unwrap(),
+                    ))
+                })
+                .unwrap()
+        };
+        let committer = super::super::commits::Committer::new(&w.node);
+        let (queued, g) = rows();
+        assert_eq!(
+            committer.run(&queued[0], &g).await,
+            Err(crate::send::Stop::Transient)
+        );
+        // The human revokes it while the keystore is locked.
+        w.node
+            .tx(|tx| invites::set_approval_status(tx, "r1", "expired"))
+            .unwrap();
+        w.keys.failing.store(false, Ordering::SeqCst);
+        let (queued, g) = rows();
+        assert_eq!(queued.len(), 1, "one row, moved");
+        assert!(queued[0].seq > first);
+        assert_eq!(
+            committer.run(&queued[0], &g).await,
+            Ok(crate::send::Ran::Failed("not_built".into()))
+        );
+        let row = w
+            .node
+            .tx(|tx| crate::store::outbox::get(tx, queued[0].seq))
+            .unwrap()
+            .unwrap();
+        assert!(row.payload.get("env").is_none(), "nothing built");
+        assert_eq!(status(&w, "r1"), "expired");
         w.node.stop().await;
     }
 }

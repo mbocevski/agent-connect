@@ -90,6 +90,30 @@ pub fn enqueue(
     Ok(done.last_insert_rowid)
 }
 
+/// Move queued row `seq` to the end of the queue (`requeue_outbox`): the
+/// same row under a new `seq`, behind every row queued since, so its lane
+/// goes on without it. The new `seq`, or `None` if no such row is queued.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn requeue(tx: &mut dyn Tx, seq: i64) -> Result<Option<i64>, StorageError> {
+    let copied = tx.execute(
+        "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+         SELECT kind, group_id, payload, state, created_at FROM outbox \
+         WHERE seq = ? AND state = 'queued'",
+        &[SqlValue::Integer(seq)],
+    )?;
+    if copied.changes == 0 {
+        return Ok(None);
+    }
+    tx.execute(
+        "DELETE FROM outbox WHERE seq = ?",
+        &[SqlValue::Integer(seq)],
+    )?;
+    Ok(Some(copied.last_insert_rowid))
+}
+
 /// The first queued row, if any.
 ///
 /// # Errors

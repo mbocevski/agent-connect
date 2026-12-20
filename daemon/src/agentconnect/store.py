@@ -3707,6 +3707,22 @@ class Store:
         if state is not None:
             self._db.execute("UPDATE outbox SET state = ? WHERE seq = ?", (state, seq))
 
+    def requeue_outbox(self, seq: int) -> int | None:
+        """Move queued row ``seq`` to the end of the queue: the same row under
+        a new ``seq``, behind every row queued since, so its lane goes on
+        without it. The new ``seq``, or ``None`` if no such row is queued."""
+        with self.tx():
+            cur = self._db.execute(
+                "INSERT INTO outbox (kind, group_id, payload, state, created_at) "
+                "SELECT kind, group_id, payload, state, created_at FROM outbox "
+                "WHERE seq = ? AND state = 'queued'",
+                (seq,),
+            )
+            if cur.rowcount == 0:
+                return None
+            self._db.execute("DELETE FROM outbox WHERE seq = ?", (seq,))
+            return int(cur.lastrowid or 0)
+
     # -- inbox --------------------------------------------------------------
 
     def inbox_seq(self, sender: str, msg_id: str) -> int | None:

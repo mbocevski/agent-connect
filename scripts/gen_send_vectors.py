@@ -403,6 +403,7 @@ def _engine(store: Any, clock: _Clock, units: _Units, stale: set[str]) -> Any:
         _pulse=lambda: None,
     )
     e._app_messages_held = types.MethodType(Engine._app_messages_held, e)
+    e._postpone = types.MethodType(Engine._postpone, e)
     return e
 
 
@@ -454,7 +455,7 @@ def _pick(rng: random.Random, e: Any, last: list[int]) -> tuple[str, dict[str, A
     return op, {}
 
 
-def _apply(  # noqa: PLR0912 - one branch per step
+def _apply(  # noqa: PLR0912, PLR0915 - one branch per step
     e: Any, stale: set[str], last: list[int], op: str, args: dict[str, Any]
 ) -> dict[str, Any]:
     """Run one step of the outbox's scheduling through the engine's methods,
@@ -476,6 +477,8 @@ def _apply(  # noqa: PLR0912 - one branch per step
         clock.millis += args["millis"]
     elif op == "postpone":
         Engine._postpone(e, args["seq"])
+    elif op == "requeue":
+        Engine._requeue(e, args["seq"])
     elif op == "refused":
         try:
             Engine._refused_for_now(e, args["seq"], "g", args["code"])
@@ -536,7 +539,9 @@ def _scripted_schedule() -> list[tuple[str, dict[str, Any]]]:
     content waits while its commit goes past it; the wait after a reconnect,
     where an application message holds its own lane only and the wait ends
     with the drain or after APP_HOLD_SECS; a row whose last try is used up;
-    and the idle wait with nothing to wait for."""
+    and the idle wait with nothing to wait for; a row that waits on a
+    locked keystore, moved to the end of the queue with its backoff, so the
+    row of its lane behind it goes first."""
     g1, g2 = GROUP, OTHER_GROUP
     nxt: tuple[str, dict[str, Any]] = ("next", {})
     done: tuple[str, dict[str, Any]] = ("finish", {"seq": -1, "done": True})
@@ -631,6 +636,25 @@ def _scripted_schedule() -> list[tuple[str, dict[str, Any]]]:
         ("tick", {"millis": 499}),
         nxt,
         ("tick", {"millis": 1}),
+        nxt,
+        done,
+        # A row that waits on a locked keystore after one wait in place:
+        # moved to the end of the queue with its backoff (`_requeue`), and
+        # its run's own postponement of the old seq dropped as finished;
+        # the commit behind it goes first.
+        _commit(g1, 15),
+        _commit(g1, 16),
+        nxt,
+        ("postpone", {"seq": -1}),
+        ("tick", {"millis": 61_000}),
+        nxt,
+        ("requeue", {"seq": -1}),
+        ("postpone", {"seq": -1}),
+        nxt,
+        done,
+        nxt,
+        ("due", {}),
+        ("tick", {"millis": 61_000}),
         nxt,
         done,
     ]

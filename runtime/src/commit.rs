@@ -141,6 +141,12 @@ pub enum NotBuilt {
     /// runtime's outbox fails a row on such a store error instead; the Rust
     /// answer is the one kept.
     Retry(Stop),
+    /// Not now, uncounted, and for as long as it takes: the build waits on
+    /// a locked or unavailable keystore, which the human unlocking fixes.
+    /// So that the rows of its lane behind it don't wait as long, a
+    /// removal among them, the row moves to the end of the queue
+    /// ([`CommitHost::requeue`]) and waits there, its intent kept.
+    Requeue,
 }
 
 /// What [`CommitHost::discard_pending_unless_merged`] did.
@@ -328,6 +334,15 @@ pub trait CommitHost: Sync {
 
     /// The relay answered row `seq`'s own send "not now".
     fn refused(&self, seq: i64, code: &str) -> Refused;
+
+    /// Move row `seq`, not built, to the end of the queue and postpone it
+    /// there ([`NotBuilt::Requeue`]), so its lane goes on without it.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`], when the row can't be moved: it is then postponed in
+    /// place.
+    fn requeue(&self, seq: i64) -> Result<(), Stop>;
 
     /// The relay refused a send to the group for good.
     fn on_group_refused<'a>(
@@ -743,6 +758,11 @@ fn build_commit<H: CommitHost + ?Sized>(
             let code = match why {
                 // Not now: postponed, nothing failed.
                 NotBuilt::Retry(stop) => return Err(stop),
+                // Not now, and not ahead of the rows queued since.
+                NotBuilt::Requeue => {
+                    host.requeue(row.seq)?;
+                    return Err(Stop::Transient);
+                }
                 // Not now, counted: postponed until the row's tries run out.
                 NotBuilt::Transient => match host.refused(row.seq, TRANSIENT_BUILD) {
                     // A build's "not now" never pauses the whole outbox.

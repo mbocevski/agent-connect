@@ -837,6 +837,18 @@ candidates = [
 ]
 note = "A build that panics every time counts toward the row's tries and fails it, not built, after MAX_COMMIT_ATTEMPTS; the group's next row is built."
 
+["test_build_retry.py::test_a_requeued_add_whose_approval_was_revoked_builds_nothing"]
+area = "build_retry"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = ["runtime/src/node/joins.rs::a_requeued_add_whose_approval_was_revoked_builds_nothing"]
+candidates = [
+    "runtime/src/node/joins.rs::a_requeued_add_whose_approval_was_revoked_builds_nothing",
+    "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
+]
+note = "An Add re-queued while the keystore was locked, whose approval was revoked meanwhile, builds nothing once the keystore unlocks."
+
 ["test_callback.py::test_an_event_worker_that_dies_is_logged_and_replaced"]
 area = "callback"
 reaches = "uses Store from agentconnect.store"

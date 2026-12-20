@@ -87,7 +87,9 @@ it, no pending join lapses, as "invite used" or at its invite's expiry
 (for up to the relay's 7 days a Welcome can come again). An approved
 join's Add, which reads its invite's secret, waits the same way: its
 commit is tried again on the outbox's backoff, never counted toward its
-tries, and is built once the keyring opens, so the approval stands. An invite's or a
+tries, and is built once the keyring opens, so the approval stands. It
+waits at the end of the outbox's queue, so the group's other commits,
+a removal among them, don't wait for it. An invite's or a
 join's secret that the keystore can't delete yet (a locked keyring, a
 failing disk) is kept for later and deleted on a later housekeeping pass,
 once it can be; one that keeps failing holds up no other housekeeping.

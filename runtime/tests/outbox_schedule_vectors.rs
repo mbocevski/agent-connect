@@ -1,6 +1,6 @@
 //! Contract vector `testdata/runtime-outbox-schedule.json`: [`Scheduler`]
 //! picks the same outbox row, at the same time, as the Python engine's own
-//! methods do (`Engine._next_row`, `_app_messages_held`, `_postpone`,
+//! methods do (`Engine._next_row`, `_app_messages_held`, `_postpone`, `_requeue`,
 //! `_refused_for_now`, `_pause_outbox`, `_outbox_idle`), step by step over
 //! the same store, with the same jitter draws: every answer and the whole
 //! scheduling state after each step, to the last bit of every time. The
@@ -149,6 +149,12 @@ fn the_next_row_and_its_time_are_the_pythons() {
             }
             "postpone" => {
                 scheduler.postpone(seq(), now);
+                Value::Null
+            }
+            "requeue" => {
+                if let Some(to) = store.transaction(|tx| outbox::requeue(tx, seq())).unwrap() {
+                    scheduler.requeued(seq(), to, now);
+                }
                 Value::Null
             }
             "refused" => json!(

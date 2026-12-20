@@ -90,6 +90,7 @@
 "test_build_retry.py::test_a_build_that_fails_for_now_once_goes_through" = "uses NotConnectedError from agentconnect.relay"
 "test_build_retry.py::test_a_build_that_meets_a_locked_keystore_waits_however_long" = "uses NotConnectedError from agentconnect.relay"
 "test_build_retry.py::test_a_build_that_panics_every_time_fails_its_row_once_the_tries_run_out" = "reads private runtime._engine"
+"test_build_retry.py::test_a_requeued_add_whose_approval_was_revoked_builds_nothing" = "reads private runtime._engine"
 "test_callback.py::test_an_event_worker_that_dies_is_logged_and_replaced" = "uses Store from agentconnect.store"
 "test_callback.py::test_events_are_queued_durably_and_retried_in_order" = "uses Store from agentconnect.store"
 "test_callback.py::test_handled_ids_are_bounded" = "uses Store from agentconnect.store"

@@ -409,6 +409,11 @@ impl CommitHost for Host<'_> {
         self.scheduler.lock().unwrap().refused(seq, code)
     }
 
+    fn requeue(&self, seq: i64) -> Result<(), Stop> {
+        self.call(format!("requeue:{seq}"));
+        Ok(())
+    }
+
     fn on_group_refused<'a>(
         &'a self,
         group_id: &'a str,
