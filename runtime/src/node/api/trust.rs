@@ -306,6 +306,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         confirm_stale: bool,
     ) -> Result<Json, ApiError> {
         self.route(|t| {
+            // The agent's, in a group it doesn't see, is refused as one in
+            // an unknown group, first (`AgentApi._visible`): a tier group is
+            // the restricted agent's alone (ADR-007 Decision 6).
+            if matches!(asker, Asker::Agent) {
+                match t.hidden_from_agent(Some(group_id)) {
+                    Err(e) => return (Err(Stop::Storage(StorageError::Backend(e.reason))), None),
+                    Ok(true) => {
+                        let missing = ApiError::new(404, "not_found", "no such active group");
+                        return (Err(Stop::Refused(missing)), None);
+                    }
+                    Ok(false) => {}
+                }
+            }
             let host = IntroHost::new(t);
             let answer = introductions::introduce(&host, asker, group_id, identity, confirm_stale)
                 .map_err(Stop::from);

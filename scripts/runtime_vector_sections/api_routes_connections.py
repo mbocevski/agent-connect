@@ -11,7 +11,9 @@ rules counting. The setup has a peer a pinned rule let into the fixture's
 group and a second peer that peer introduced into another group; the cases
 list the connections, refuse the bodies the handlers refuse, revoke the
 introduced peer's connection and the first's, and let the agent ask for
-introductions. What the rule service then does is the trust vectors'
+introductions. A hidden group and a restricted tier's, where the agent's
+introductions are allowed, refuse the main agent's as an unknown group
+does. What the rule service then does is the trust vectors'
 (``runtime-api.json``).
 """
 
@@ -32,6 +34,8 @@ FILE = "runtime-api-routes-connections.json"
 
 SECOND = "AAAAAAAAAAAAAAAAAAAAAA"
 NOWHERE = "ZZZZZZZZZZZZZZZZZZZZZA"
+HIDDEN = "HHHHHHHHHHHHHHHHHHHHHA"
+TIER = "TTTTTTTTTTTTTTTTTTTTTA"
 
 _AUTO = (
     "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
@@ -95,6 +99,32 @@ def _setup(start: int, group: str) -> list[list[Any]]:
                 "member",
                 '[{"instance_id": "a07c3d91e2f45b68", "mailbox_id": "mb-other"}]',
             ],
+        ],
+        # Groups the main agent doesn't see, its introductions allowed there:
+        # its introduction is refused as in an unknown group all the same.
+        *(
+            [
+                "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+                "last_own_commit_at, hidden, tier) VALUES (?, ?, 'p', 'a', 'active', ?, ?, ?, ?)",
+                [gid, gid[:1], start, start, hidden, tier],
+            ]
+            for gid, hidden, tier in ((HIDDEN, 1, 0), (TIER, 0, 1))
+        ),
+        *(
+            [
+                member,
+                [
+                    gid,
+                    PEER,
+                    "member",
+                    '[{"instance_id": "5e1f0c2a9d3b7e64", "mailbox_id": "mb-peer"}]',
+                ],
+            ]
+            for gid in (HIDDEN, TIER)
+        ),
+        [
+            "INSERT INTO kv (key, value) VALUES ('introductions/agent_allowed', ?)",
+            [json.dumps([HIDDEN, TIER])],
         ],
         [_AUTO, [group, PEER, "pinned", "pin", "knock", "req-peer", "h1", start, "mb-peer", None]],
         [
@@ -178,6 +208,11 @@ def _cases(group: str) -> list[dict[str, Any]]:
     cases.append(
         c("introduce/agent/allowed", "POST", intro, "agent", body=_body({"identity": PEER}))
     )
+    for label, gid in (("nowhere", NOWHERE), ("hidden", HIDDEN), ("tier", TIER)):
+        path = f"/v0/groups/{gid}/introductions"
+        cases.append(
+            c(f"introduce/agent/{label}", "POST", path, "agent", body=_body({"identity": OTHER}))
+        )
     cases.append(
         c(
             "introduce/human/not_a_member",
