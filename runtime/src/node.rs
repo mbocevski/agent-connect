@@ -105,7 +105,7 @@ mod succession;
 pub use capabilities::CapabilitiesError;
 pub use send::Queued;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod tier;
 mod tx;
 

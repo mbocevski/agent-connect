@@ -1,0 +1,5 @@
+{
+  "description": "What the Python's local API answers the invite routes (POST /v0/groups/{gid}/invites, DELETE /v0/invites/{invite_id}, POST /v0/invites/inspect, POST /v0/invites/accept), routed, admitted and run by agentconnect.runtime.api.ApiServer on a copy of testdata/data-dir with no relay, after the file's setup rows (groups of the restricted tier, hidden, left), one case after another: each case's token by kind only, its socket, the separate-OS-user gate's verdicts and its body, and the status and JSON answered; the Rust node answers each alike. No case reaches the relay: the admission cases of a route that would carry a body refused past admission. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_routes_invites.py, with _api_routes.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its router (runtime/tests/api_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
