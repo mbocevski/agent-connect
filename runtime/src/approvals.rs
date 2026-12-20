@@ -450,6 +450,22 @@ pub(crate) fn join_request_lapsed(now: i64, received_at: i64) -> bool {
     now.saturating_sub(received_at) > APPROVAL_TIMEOUT_SECS
 }
 
+/// Expire the join requests that waited past their hour at `now`
+/// (`join_approvals`' writes): what listing the approvals does first, for
+/// the approvals list and the daemon's status alike.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn expire_lapsed(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
+    for a in invites::approvals(&*tx, "pending")? {
+        if join_request_lapsed(now, a.received_at) {
+            invites::set_approval_status(tx, &a.request_id, "expired")?;
+        }
+    }
+    Ok(())
+}
+
 /// **Human-only.** The join requests waiting for the human (`join_approvals`), oldest
 /// first; one waiting past the hour expires instead. Each with how many
 /// requests on its invite claim its identity: more than one means someone
@@ -465,12 +481,9 @@ pub fn join_approvals(
 ) -> Result<Vec<Json>, GroupError> {
     step(tx, |tx| {
         let now = h.now();
+        expire_lapsed(tx, now)?;
         let mut out = Vec::new();
         for a in invites::approvals(&*tx, "pending")? {
-            if join_request_lapsed(now, a.received_at) {
-                invites::set_approval_status(tx, &a.request_id, "expired")?;
-                continue;
-            }
             let fingerprint = identity_fingerprint(&a.identity)
                 .map_err(|_| StorageError::Corrupt("approvals.identity".into()))?;
             let since = now.saturating_sub(APPROVAL_TIMEOUT_SECS);

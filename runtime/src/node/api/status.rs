@@ -2,12 +2,14 @@
 //! this instance's identity and relay link, its queues and what waits for
 //! the human, and when it was last online.
 //!
-//! The counts are read, never written: Python's status expires the join
-//! requests past their hour and lapses the knocks that are due as it lists
-//! them, and the node's status leaves that to the lists and the knock timer.
-//! It counts with the same rules (`join_request_lapsed`,
-//! `knock_lapsed`, `held_shown`), so its answer is the one Python's
-//! status gives after its writes.
+//! The counts are read, never written here: [`Node::status`] first expires
+//! the join requests past their hour and, for the human, lapses the knocks
+//! that are due, as Python's status does as it lists them. The count uses
+//! the same rules (`join_request_lapsed`, `knock_lapsed`, `held_shown`),
+//! so it answers the same whether or not those writes ran (before the
+//! knocks' service starts, the due knocks are left out alone).
+//!
+//! [`Node::status`]: crate::node::Node::status
 //!
 //! For the agent, nothing counts a group hidden from it: an approved knock's
 //! group before the knocker is in, and the restricted tier's groups. Its
