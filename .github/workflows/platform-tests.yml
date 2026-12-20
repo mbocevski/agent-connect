@@ -101,15 +101,8 @@ jobs:
       # The Rust runtime's keyring keystore and the Python runtime's share the
       # login Keychain's entries: each reads what the other wrote (the probe
       # above showed the Keychain usable on a hosted runner, no unlock needed).
-      # Informational until it passes: on a hosted runner the Rust keystore's
-      # test hangs until the test runner ends it at 30 s, where the Python probe
-      # above round-trips fine. Whether the Keychain call waits for an access
-      # prompt (an item made by one binary asked for by another) or the test's
-      # Python child is what hangs isn't known yet. Remove `continue-on-error`
-      # when it is found.
       - name: Keyring shared with the Python runtime (macOS)
         if: runner.os == 'macOS'
-        continue-on-error: true
         env:
           AC_KEYRING_TEST: "1"
         run: cargo nextest run -p agentconnect-runtime --locked -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)'
