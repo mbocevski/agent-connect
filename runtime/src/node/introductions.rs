@@ -9,8 +9,9 @@
 //! local API route's transaction: the group to send to, the core's signed
 //! introduction, the inner message with its `seq`, and the queued message,
 //! the outbox woken once it commits.
-//! What isn't ported yet is a seam: the group's freshness, and the check
-//! that the standing rules count (the start-up isolation check). A seam
+//! Whether the group is stale is freshness's, read on the same
+//! transaction. What isn't ported yet is a seam: the check that the
+//! standing rules count (the start-up isolation check). A seam
 //! records which port it hit ([`IntroHost::seam`]) and fails, so the
 //! transaction rolls back and the message or route waits for that port.
 //! Until the standing rules count here (the start-up isolation check, which
@@ -53,13 +54,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
     /// The port a seam hit, if one did: the first one.
     pub(super) fn seam(&self) -> Option<&'static str> {
         self.seam.get()
-    }
-
-    fn hit(&self, port: &'static str) -> StorageError {
-        if self.seam.get().is_none() {
-            self.seam.set(Some(port));
-        }
-        StorageError::NotPorted(port)
     }
 
     fn fail(&self, e: StorageError) {
@@ -174,10 +168,11 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         }
     }
 
-    /// `Freshness.is_stale`: the freshness port.
-    fn is_stale(&self, _: &str) -> bool {
-        let _ = self.hit("freshness");
-        true
+    /// `Freshness.is_stale`, on the route's transaction: a group whose
+    /// freshness can't be read is stale, never fresh.
+    fn is_stale(&self, group_id: &str) -> bool {
+        let tx = self.t.lend();
+        self.t.node.is_stale_in(&**tx, group_id)
     }
 
     fn require_rules_active(&self) -> Result<(), ApiError> {
@@ -305,20 +300,20 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
 mod tests {
     use crate::node::test_support::node;
 
-    /// The first seam the host reaches is the one it names: a later one
-    /// doesn't replace it.
+    /// Whether a group is stale is read on the transaction, not a seam: a
+    /// host that asked names no port.
     #[tokio::test(flavor = "current_thread")]
-    async fn the_first_seam_is_the_one_named() {
-        let (_dir, node, _group) = node();
-        let named = node
+    async fn asking_whether_a_group_is_stale_names_no_seam() {
+        use crate::introductions::IntroductionsHost;
+        let (_dir, node, group) = node();
+        let (stale, named) = node
             .transact(None, |t| {
                 let host = super::IntroHost::new(t);
-                let _ = host.hit("first");
-                let _ = host.hit("second");
-                Ok(host.seam())
+                Ok((host.is_stale(&group), host.seam()))
             })
             .unwrap();
-        assert_eq!(named, Some("first"));
+        assert!(!stale);
+        assert_eq!(named, None);
         node.stop().await;
     }
 }
