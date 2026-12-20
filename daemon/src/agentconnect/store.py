@@ -3070,6 +3070,13 @@ class Store:
         )
         return cur.rowcount
 
+    def forget_group_introductions(self, group_id: str) -> int:
+        """Forget the introductions received in ``group_id`` (a rejoin: none
+        of the old membership's trust carries over); how many."""
+        return self._db.execute(
+            "DELETE FROM introductions WHERE group_id = ?", (group_id,)
+        ).rowcount
+
     def purge_introductions(self, expired_before: int) -> int:
         """Forget introductions that expired before ``expired_before``:
         the ledger keeps each until ``expires_at + 300``."""

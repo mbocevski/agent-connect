@@ -131,6 +131,39 @@ fn a_rejoin_leaves_every_member_unverified() {
     );
 }
 
+/// An introduction received from a member of the old membership is that
+/// membership's trust: after a rejoin it no longer satisfies an
+/// `introductions` rule, so it can't let a knock or a join through.
+#[test]
+fn an_introduction_from_before_a_rejoin_no_longer_counts() {
+    let (_dir, node, group) = node();
+    let introduced = "ac:v0:introduced";
+    let found = || {
+        node.transact(None, |t| {
+            let host = super::super::introductions::IntroHost::new(t);
+            let now = t.now_secs();
+            let tx = t.lend();
+            Ok(crate::introductions::candidates(&host, &**tx, introduced, now, now).unwrap())
+        })
+        .unwrap()
+        .len()
+    };
+    let now = node.transact(None, |t| Ok(t.now_secs())).unwrap();
+    set_up(
+        &node,
+        &json!([[
+            "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, introduced, \
+             issued_at, expires_at, origin, object, sig_key, received_at, status) \
+             VALUES ('intro-old', ?, 'ac:v0:peer-before', '0011223344556677', ?, ?, ?, 'listed', \
+             zeroblob(8), zeroblob(8), ?, 'unused')",
+            [group, introduced, now, now + 86_400, now]
+        ]]),
+    );
+    assert_eq!(found(), 1, "the introduction counts before");
+    rejoin(&node, &group, "Again", "", "");
+    assert_eq!(found(), 0, "and not after");
+}
+
 /// Each case does to the group's record what the Python engine recorded.
 #[test]
 fn a_rejoin_does_what_the_python_records() {
@@ -218,6 +251,11 @@ fn a_rejoin_does_what_the_python_records() {
             unbound("SELECT msg_id, state FROM inbox ORDER BY msg_id"),
             recorded["inbox"],
             "{name}: inbox"
+        );
+        assert_eq!(
+            unbound("SELECT intro_id, group_id FROM introductions ORDER BY intro_id"),
+            recorded["introductions"],
+            "{name}: introductions"
         );
         assert_eq!(
             events_since(&node, before_seq),

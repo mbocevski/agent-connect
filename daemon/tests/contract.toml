@@ -255,6 +255,7 @@
 "test_join_ledger.py::test_an_approval_for_a_group_already_left_is_not_held_back" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_an_introduced_joiner_is_approved_on_an_or_introduced_invite" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_an_introduced_joiner_waits_on_an_ordinary_pinned_only_invite" = "uses Engine from agentconnect.runtime.engine"
+"test_join_ledger.py::test_an_introduction_from_before_a_rejoin_no_longer_counts" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_an_unpin_outside_the_mode_moves_nothing" = "uses Engine from agentconnect.runtime.engine"
 "test_join_ledger.py::test_an_unsigned_approval_an_older_daemon_stored_fails_at_start" = "uses Engine from agentconnect.runtime.engine"

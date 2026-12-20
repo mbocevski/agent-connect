@@ -780,6 +780,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
         self.t.forget_safety_later(group_id);
     }
 
+    fn forget_introductions(&self, group_id: &str) -> Result<(), GroupError> {
+        self.stored(|tx| crate::store::introductions::forget_group(tx, group_id).map(drop))
+    }
+
     fn welcome_sender(&self, group_id: &str) -> Result<Option<String>, GroupError> {
         let gid = b64_decode(group_id, "group_id").map_err(|e| Self::core(&e))?;
         self.with_group(group_id, |_, client| client.welcome_sender(&gid))

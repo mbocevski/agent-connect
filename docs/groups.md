@@ -491,12 +491,14 @@ anyone can choose; `owner_before`, `owner_after`, `members_added`, `members_gone
 which tells the agent that what it knew of the group may not hold any
 more. Nothing of its earlier membership carries over. Its view of the
 members, roles and verification comes from the group as it is now, and its
-cards, rule connections, floor, tasks, short-code runs and held messages are
-gone. A send its agent queued for the earlier membership fails
-(`send_failed`, `code: "rejoined"`). The group's adapter list and a loop
-guard's pause stay, since you set them. A Welcome replaces the state an
-instance holds for a group only when it was removed from it, left it, or is
-out of sync with it, never while it is a member in sync.
+cards, rule connections, the introductions it received in the group, floor,
+tasks, short-code runs, held messages and a loop guard's pause are gone: an
+introduction from the earlier membership no longer satisfies an
+`introductions` rule. A send its agent queued for the earlier membership
+fails (`send_failed`, `code: "rejoined"`). The group's adapter list stays,
+since you set it. A Welcome replaces the state an instance holds for a
+group only when it was removed from it, left it, or is out of sync with it,
+never while it is a member in sync.
 
 The removal is a commit, so the route answers `removing` at once. If the
 policy doesn't allow it, the daemon reports `commit_failed` with `intent`

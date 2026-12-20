@@ -925,11 +925,12 @@ class GroupService:
         daemon's record of the old membership goes, so none of it carries
         over: members, roles and verification (the new policy and members
         come from the core next, :meth:`refresh`), cards, rule connections,
-        floor, tasks, SAS state, safety overrides and holds, a leave under
-        way, and anything queued to send to the old membership, which fails
-        (``send_failed``, code ``rejoined``). The group's adapter list, a
-        loop-guard pause and the inbox stay: the first two are the human's,
-        and what arrived while it was a member was its own."""
+        the introductions received in it, floor, tasks, SAS state, safety
+        overrides and holds, a loop-guard pause, a leave under way, and
+        anything queued to send to the old membership, which fails
+        (``send_failed``, code ``rejoined``). The group's adapter list and
+        the inbox stay: the first is the human's, and what arrived while it
+        was a member was its own."""
         e = self._engine
         gid = unb64(group_id)
         old = e.store.group(group_id)
@@ -940,6 +941,7 @@ class GroupService:
         }
         await e._drop_group_holds(group_id)
         e.store.delete_group_data(group_id)
+        e.store.forget_group_introductions(group_id)
         e.store.kv_delete(f"group_roster/{group_id}")
         self._end_leave(group_id)
         self.close_invites(group_id)

@@ -275,6 +275,21 @@ pub fn void(tx: &mut dyn Tx, which: Void<'_>) -> Result<i64, StorageError> {
     Ok(changed(tx.execute(&sql, &params)?.changes))
 }
 
+/// Forget the introductions received in `group_id`, and how many
+/// (`forget_group_introductions`): a rejoin keeps none of the old
+/// membership's trust.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget_group(tx: &mut dyn Tx, group_id: &str) -> Result<i64, StorageError> {
+    let done = tx.execute(
+        "DELETE FROM introductions WHERE group_id = ?",
+        &[SqlValue::Text(group_id.to_owned())],
+    )?;
+    Ok(changed(done.changes))
+}
+
 /// Forget the introductions that expired before `expired_before`, and how
 /// many (`purge_introductions`).
 ///
