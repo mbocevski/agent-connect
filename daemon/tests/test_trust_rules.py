@@ -1243,6 +1243,37 @@ async def test_the_agent_token_cant_introduce_unless_its_human_allowed_it(
     assert not daemon.rt._engine.introductions.agent_allowed(gid)
 
 
+async def test_the_agent_cant_introduce_in_a_group_it_doesnt_see(
+    daemon: Daemon, rng: random.Random
+) -> None:
+    """A hidden group, or a restricted tier's (ADR-007 Decision 6), is as
+    missing to the main agent's introduction as an unknown one: `404`, even
+    where its human allowed the agent's introductions."""
+    from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415
+    from agentconnect.runtime.introductions import AGENT_ALLOWED_KEY  # noqa: PLC0415
+
+    store = daemon.rt._engine.store
+    body = {"identity": _identity(rng)}
+
+    async def refusal(gid: str) -> tuple[type, str, str]:
+        with pytest.raises((ApiError, DaemonError)) as e:
+            await daemon.call("agent", "POST", f"/v0/groups/{gid}/introductions", body)
+        return type(e.value), e.value.code, str(e.value)
+
+    missing = await refusal(b64(rng.randbytes(16)))
+    assert missing == (DaemonError, "not_found", "no such active group")
+    hidden = _pair_of(daemon, rng, _identity(rng), None)
+    store.update_group(hidden, hidden=True)
+    tier = _pair_of(daemon, rng, _identity(rng), None)
+    store.update_group(tier, tier=True)
+    for allowed in ([], [hidden, tier]):
+        store.kv_set(AGENT_ALLOWED_KEY, json.dumps(allowed))
+        for gid in (hidden, tier):
+            assert await refusal(gid) == missing, (gid, allowed)
+    sent = store.events()
+    assert not any(e["kind"] == "introduction_sent" for e in sent)
+
+
 async def test_an_introduction_goes_only_to_a_group_of_two(
     daemon: Daemon, rng: random.Random
 ) -> None:

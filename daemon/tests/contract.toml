@@ -931,6 +931,7 @@
 "test_trust_rules.py::test_rules_outside_the_mode_are_inert_and_said_so_once_per_start" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 "test_trust_rules.py::test_rules_survive_a_restart" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 "test_trust_rules.py::test_strangers_knocks_dont_trim_the_rule_changes_audit_rows" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
+"test_trust_rules.py::test_the_agent_cant_introduce_in_a_group_it_doesnt_see" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 "test_trust_rules.py::test_the_agent_token_cant_introduce_unless_its_human_allowed_it" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 "test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
 "test_trust_rules.py::test_the_claim_is_set_and_cleared_with_the_human_token" = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
