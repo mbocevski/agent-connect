@@ -84,7 +84,10 @@ long as it takes and never fails alone for it, however often the daemon
 restarts meanwhile. Your human sees `processing_failed` with reason
 `KeystoreError` until the keyring opens again. While a Welcome waits for
 it, no pending join lapses, as "invite used" or at its invite's expiry
-(for up to the relay's 7 days a Welcome can come again). An invite's or a
+(for up to the relay's 7 days a Welcome can come again). An approved
+join's Add, which reads its invite's secret, waits the same way: its
+commit is tried again on the outbox's backoff, never counted toward its
+tries, and is built once the keyring opens, so the approval stands. An invite's or a
 join's secret that the keystore can't delete yet (a locked keyring, a
 failing disk) is kept for later and deleted on a later housekeeping pass,
 once it can be; one that keeps failing holds up no other housekeeping.
