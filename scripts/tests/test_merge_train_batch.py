@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1562,6 +1564,37 @@ def test_no_batch_starts_while_the_ruleset_would_refuse_its_second_pr(
     assert world.calls("ci ") == []
 
 
+# On aarch64 Linux, bash 5.2 sometimes fails to parse a trap string when the signal
+# arrives while it forks a command substitution: the train then exits 2 with this
+# message instead of 143, about once in 650 interrupted trains (x86_64 never
+# did in 2600 runs). Its EXIT trap still ran: nothing was left behind in any such
+# run. Only that exit and that message are tolerated, and only on aarch64 Linux
+# (macOS reports arm64); the checks after the exit code still apply.
+BASH_SIGNAL_RACE = f"{TRAIN}: trap: line 2: unexpected EOF while looking for matching `)'\n"
+
+
+def is_the_known_bash_signal_race(code: int, stderr: str, machine: str) -> bool:
+    return code == 2 and stderr == BASH_SIGNAL_RACE and machine == "aarch64"
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "machine", "known"),
+    [
+        (2, BASH_SIGNAL_RACE, "aarch64", True),
+        (2, BASH_SIGNAL_RACE, "x86_64", False),
+        (2, BASH_SIGNAL_RACE, "arm64", False),
+        (1, BASH_SIGNAL_RACE, "aarch64", False),
+        (143, BASH_SIGNAL_RACE, "aarch64", False),
+        (2, "", "aarch64", False),
+        (2, BASH_SIGNAL_RACE + "more\n", "aarch64", False),
+    ],
+)
+def test_only_the_known_bash_race_is_tolerated(
+    code: int, stderr: str, machine: str, known: bool
+) -> None:
+    assert is_the_known_bash_signal_race(code, stderr, machine) is known
+
+
 def test_an_interrupted_train_deletes_its_train_branch(world: World) -> None:
     world.prs(1, ci="pending")
     proc = subprocess.Popen(
@@ -1584,7 +1617,14 @@ def test_an_interrupted_train_deletes_its_train_branch(world: World) -> None:
         # that fails somewhere else than here says what happened.
         code = proc.wait()
         assert proc.stderr is not None
-        assert code == 143, (code, proc.stdout.read(), proc.stderr.read())
+        stdout, stderr = proc.stdout.read(), proc.stderr.read()
+        if is_the_known_bash_signal_race(code, stderr, platform.machine()):
+            warnings.warn(
+                "the interrupted train exited 2 on bash's trap parse error, the known aarch64 race",
+                stacklevel=1,
+            )
+        else:
+            assert code == 143, (code, stdout, stderr)
     finally:
         proc.kill()
         proc.communicate()
