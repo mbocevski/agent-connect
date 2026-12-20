@@ -700,7 +700,7 @@ pub fn profile_values(caps: &Value) -> BTreeMap<&'static str, i64> {
 /// float truncated, a bool as 0 or 1, a string of decimal digits (with
 /// Python's sign, whitespace and single underscores). `None` for anything
 /// else, or a value past an `i64`.
-fn python_int(value: &Value) -> Option<i64> {
+pub(crate) fn python_int(value: &Value) -> Option<i64> {
     match value {
         Value::Bool(b) => Some(i64::from(*b)),
         Value::Number(n) => n.as_i64().or_else(|| {
