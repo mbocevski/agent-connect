@@ -137,10 +137,10 @@ mod tests {
         let id = made["invite_id"].as_str().unwrap().to_owned();
         assert!(url.starts_with("https://relay.test/"), "{made}");
 
-        answers
-            .lock()
-            .unwrap()
-            .push((200, json!({"status": "open", "group_name": "Fixture"})));
+        answers.lock().unwrap().push((
+            200,
+            json!({"status": "open", "group_name": "Fixture", "expires_at": made["expires_at"]}),
+        ));
         let (status, shown) = call(
             &router,
             "POST",
@@ -156,10 +156,10 @@ mod tests {
         );
         assert_eq!(shown["meta"]["group_name"], "Fixture");
 
-        answers
-            .lock()
-            .unwrap()
-            .push((200, json!({"status": "open", "group_name": "Fixture"})));
+        answers.lock().unwrap().push((
+            200,
+            json!({"status": "open", "group_name": "Fixture", "expires_at": made["expires_at"]}),
+        ));
         let (status, accepted) = call(
             &router,
             "POST",

@@ -474,6 +474,25 @@ OUTBOUND_PROBLEMS = {
 }
 
 
+# The longest an invite lives: the relay registers none past it
+# (`invite_max_ttl`, 168 hours), and the inviter's daemon asks for none longer.
+INVITE_MAX_TTL_SECS = 7 * 86_400
+# How far this daemon's clock may run behind the relay's that set an invite's
+# expiry: an honest invite at the relay's ceiling, seen through a clock an hour
+# slow, is still taken.
+EXPIRY_CLOCK_SKEW_SECS = 3_600
+
+
+def _expiry_ok(meta: dict[str, Any], now: int) -> bool:
+    """Whether an invite's inspected metadata gives an expiry the relay could
+    have set: a non-negative integer (``bool`` isn't one) no later than
+    ``now`` plus the invite's longest life and the clock skew allowed. A
+    missing one is none: the relay always sends it."""
+    expires = meta.get("expires_at")
+    latest = now + INVITE_MAX_TTL_SECS + EXPIRY_CLOCK_SKEW_SECS
+    return type(expires) is int and 0 <= expires <= latest
+
+
 def _core_error(e: Exception) -> str:
     """What a core failure means for the message, by the error's kind: a
     panic (``CoreError``) and storage, key, randomness or internal failures
@@ -6985,6 +7004,10 @@ class Engine:
         meta = info["meta"]
         if meta.get("status") != "open":
             raise DaemonError("invite_not_open", info["warning"] or "invite is not open")
+        if not _expiry_ok(meta, self.now()):
+            # A relay could otherwise keep the join pending for good:
+            # housekeeping lapses a join only at an integer expiry.
+            raise DaemonError("bad_invite", "the invite's expiry isn't a time it can have")
         name = display_name or self.config.display_name
         try:
             request = self.client.create_join_request(link, name)

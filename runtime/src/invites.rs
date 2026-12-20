@@ -793,6 +793,30 @@ fn roster_of(stored: Option<&str>) -> Result<Vec<String>, GroupError> {
     }
 }
 
+/// The longest an invite lives: the relay registers none past it
+/// (`invite_max_ttl`, 168 hours), and the inviter's daemon asks for none
+/// longer (`ttl_secs`, at most 7 days).
+const INVITE_MAX_TTL_SECS: i64 = 7 * 86_400;
+
+/// How far this daemon's clock may run behind the relay's that set an
+/// invite's expiry: an honest invite at the relay's ceiling, seen through a
+/// clock an hour slow, is still taken.
+const EXPIRY_CLOCK_SKEW_SECS: i64 = 3_600;
+
+/// Whether an invite's inspected metadata gives an expiry the relay could
+/// have set (`_expiry_ok`): a non-negative integer no later than `now` plus
+/// the invite's longest life and the clock skew allowed. A missing one, or
+/// any other value, is none: housekeeping lapses a pending join only at an
+/// integer expiry, so a relay could otherwise keep one pending for good. A
+/// JSON `true` is no time, though Python's `bool` is an `int`.
+fn expiry_ok(meta: &Json, now: i64) -> bool {
+    let latest = now.saturating_add(INVITE_MAX_TTL_SECS + EXPIRY_CLOCK_SKEW_SECS);
+    match meta.get("expires_at") {
+        Some(Json::Number(n)) => n.as_i64().is_some_and(|e| (0..=latest).contains(&e)),
+        _ => false,
+    }
+}
+
 /// Send the JoinRequest; the Welcome is processed when it arrives
 /// (`accept_invite`). It joins a new group: a Welcome for a group this
 /// daemon knows is refused.
@@ -843,6 +867,14 @@ async fn accept<H: InviteApiHost + ?Sized>(
             _ => "invite is not open".to_owned(),
         };
         return Err(refused("invite_not_open", message));
+    }
+    if !expiry_ok(&meta, host.now()) {
+        // A relay or inviter could otherwise keep the join pending for
+        // ever: housekeeping lapses a join only at an integer expiry.
+        return Err(refused(
+            "bad_invite",
+            "the invite's expiry isn't a time it can have",
+        ));
     }
     let name = display_name
         .filter(|n| !n.is_empty())

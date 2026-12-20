@@ -384,13 +384,24 @@ impl InviteApiHost for Host<'_> {
     }
 
     fn invite_meta<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<Json, RelayError>> {
-        let meta = Json::Object(vec![
+        let mut fields = vec![
             (
                 "status".into(),
                 Json::String(self.opt("meta_status").unwrap().into()),
             ),
             ("group_name".into(), Json::String("Ops".into())),
-        ]);
+        ];
+        // As the relay inspects an invite: always with its expiry, unless the
+        // case leaves it out.
+        let expires = self
+            .case
+            .get("meta_expires")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(START + 600));
+        if expires != "missing" {
+            fields.push(("expires_at".into(), Json::from(&expires)));
+        }
+        let meta = Json::Object(fields);
         ready(self.rest("invite_meta", invite_id).map(|()| meta))
     }
 
