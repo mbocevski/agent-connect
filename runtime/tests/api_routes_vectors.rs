@@ -223,8 +223,12 @@ fn node(
         })
         .unwrap();
     }
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    // The listing manager and the knocker's side, as the Python runtime
+    // always has them.
+    node.start_knocker(&cfg);
+    node.start_listings(&cfg, &*spawn).unwrap();
     if !adapters.is_empty() {
-        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
         let settings = Settings {
             timeout: Duration::from_secs(10),
             retry_base: Duration::from_secs(1),

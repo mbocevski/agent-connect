@@ -34,9 +34,10 @@ pub(super) type Served<'a> = BoxFuture<'a, Result<Json, ApiError>>;
 
 /// Each group of routes: its module, which exports its handler `NAMES`
 /// and its `serve`, and in a test build the `VECTORS` files in testdata
-/// that record the Python's answers for its routes. A group lands as one
-/// line here, one per line and sorted, so groups landing together don't
-/// touch the same lines.
+/// that record the Python's answers for its routes. Each group is one line
+/// of the list below, sorted, with a blank line between any two and a
+/// placeholder for each planned group, so groups landing together each
+/// change only their own line.
 /// [`serve`] tries each in turn; a name no group serves isn't on the node
 /// yet, and its route answers `501 not_ported`.
 macro_rules! route_groups {
@@ -84,13 +85,33 @@ macro_rules! route_groups {
     };
 }
 
+// Each `// name` slot is filled by its route group's change, with the blank lines kept.
 route_groups! {
     connections,
+
+    // deliveries
+
     groups,
+
+    // held
+
     invites,
+
+    // knocks
+
+    // listings
+
+    // messages
+
     reads,
+
     rules,
+
     safety,
+
+    // sas
+
+    // succession
 }
 
 /// Every handler name the groups serve, sorted.
