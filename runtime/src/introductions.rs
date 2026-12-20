@@ -195,7 +195,8 @@ pub trait IntroductionsHost: DecidingHost {
     ///
     /// # Errors
     ///
-    /// The core's refusal, as text.
+    /// The core's refusal, by its kind alone (`malformed`, say): never the
+    /// core's text, which may quote what it was given.
     fn create_introduction(
         &self,
         group_id: &[u8],

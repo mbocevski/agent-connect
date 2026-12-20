@@ -215,7 +215,9 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
                 origin,
             )
             .map(|intro| intro.to_json())
-            .map_err(|e| e.to_string())
+            // Its kind only: the core's text may quote what it was given,
+            // and the answer may be the agent's.
+            .map_err(|e| e.kind().as_str().to_owned())
     }
 
     /// The inner message (`Engine.inner`): its `seq` the next per-instance
@@ -314,6 +316,28 @@ mod tests {
             .unwrap();
         assert!(!stale);
         assert_eq!(named, None);
+        node.stop().await;
+    }
+
+    /// The core's refusal of an introduction reaches the answer by its kind
+    /// alone, never the core's text, which may quote what it was given.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_core_refusal_is_told_by_its_kind() {
+        use agentconnect_core::encoding::b64_decode;
+
+        use super::Origin;
+        use crate::introductions::IntroductionsHost;
+        let (_dir, node, group) = node();
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let me = node.me();
+        let refused = node
+            .transact(None, |t| {
+                let host = super::IntroHost::new(t);
+                Ok(host.create_introduction(&gid, &me, "not an identity", 0, 3600, Origin::Human))
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused, "malformed");
         node.stop().await;
     }
 }

@@ -353,8 +353,9 @@ class StandInEngine:
             data = bytes(
                 self.me_peer.client.create_introduction(group_id, recipient, introduced, **kw)
             )
-        except ac.AgentConnectError:
-            self.calls("create_introduction", args, {"error": True})
+        except ac.AgentConnectError as e:
+            # The refusal's kind: what the answer may name, never its text.
+            self.calls("create_introduction", args, {"error": True, "kind": str(e.kind)})
             raise
         self.calls("create_introduction", args, {"hex": data.hex()})
         return data
@@ -488,6 +489,9 @@ class ServiceRun:
             step["result"] = None
             step["error"] = "ApiError"
             step |= _api(e)
+            if any(c[0] == "create_introduction" and "error" in c[2] for c in self.calls.log):
+                # The core refused it: the answer's whole text.
+                step["message"] = str(e)
         except Exception as e:  # the vectors keep that it raised
             step["result"] = None
             step["error"] = type(e).__name__

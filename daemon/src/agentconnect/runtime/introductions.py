@@ -446,7 +446,9 @@ class IntroductionService:
                 origin=origin,
             )
         except ac.AgentConnectError as e:
-            raise ApiError(400, "bad_request", f"identity: {e}") from None
+            # The refusal's kind only: the core's text may quote what it was
+            # given, and an agent reads this answer.
+            raise ApiError(400, "bad_request", f"identity: {e.kind}") from None
         obj = json.loads(data)
         inner = engine.inner(KIND, {"introduction": obj}, [recipient], origin=origin, hop=0)
         with store.tx():

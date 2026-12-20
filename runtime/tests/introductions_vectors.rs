@@ -280,7 +280,7 @@ impl IntroductionsHost for Replay {
         );
         match made["hex"].as_str() {
             Some(h) => Ok(unhex(h)),
-            None => Err("refused".to_owned()),
+            None => Err(made["kind"].as_str().unwrap().to_owned()),
         }
     }
 
@@ -340,7 +340,7 @@ fn kept_out(k: Option<Kept>) -> Value {
 /// How a step stopped: refused as the local API refuses, or otherwise.
 #[derive(Debug)]
 enum Failed {
-    Api(u16, String),
+    Api(u16, String, String),
     Other(#[allow(dead_code, reason = "shown when a step fails")] StorageError),
 }
 
@@ -353,7 +353,7 @@ impl From<StorageError> for Failed {
 impl From<IntroductionError> for Failed {
     fn from(e: IntroductionError) -> Self {
         match e {
-            IntroductionError::Api(e) => Self::Api(e.status, e.code),
+            IntroductionError::Api(e) => Self::Api(e.status, e.code, e.message),
             IntroductionError::Storage(e) => Self::Other(e),
         }
     }
@@ -509,11 +509,17 @@ fn the_introductions_are_the_pythons_step_by_step() {
         let got = step(&host, &mut intros, &human, st);
         match (&got, st["error"].as_str()) {
             (Ok(value), None) => assert_eq!(value, &st["result"], "step {i}: {st}"),
-            (Err(Failed::Api(status, code)), Some("ApiError")) => assert_eq!(
-                (u64::from(*status), code.as_str()),
-                (st["status"].as_u64().unwrap(), st["code"].as_str().unwrap()),
-                "step {i}: {st}"
-            ),
+            (Err(Failed::Api(status, code, message)), Some("ApiError")) => {
+                assert_eq!(
+                    (u64::from(*status), code.as_str()),
+                    (st["status"].as_u64().unwrap(), st["code"].as_str().unwrap()),
+                    "step {i}: {st}"
+                );
+                // A core refusal's answer names its kind, never its text.
+                if let Some(want) = st["message"].as_str() {
+                    assert_eq!(message, want, "step {i}: {st}");
+                }
+            }
             (Err(Failed::Other(_)), Some(e)) if e != "ApiError" => {}
             (got, want) => panic!("step {i}: {got:?}, the Python: {want:?}: {st}"),
         }
