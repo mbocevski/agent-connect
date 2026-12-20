@@ -399,6 +399,20 @@ pub(in crate::node) trait KnockerPort: Send + Sync {
     /// A transient failure: the Welcome waits, unacked.
     fn on_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure>;
 
+    /// A knock join the core journalled, from the journal replay
+    /// (`finish_welcome`, under the Welcome-and-lapse lock): the group.
+    ///
+    /// # Errors
+    ///
+    /// A transient failure: the entry stays pending.
+    fn replay_welcome(
+        &self,
+        env: &Value,
+        knock_id: &str,
+        gid: &[u8],
+        sender: &str,
+    ) -> Result<String, Failure>;
+
     /// Whether a knock waits for an answer (`waiting`).
     ///
     /// # Errors
@@ -473,6 +487,16 @@ where
 
     fn on_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure> {
         Knocks::on_welcome(self, env, wrapped)
+    }
+
+    fn replay_welcome(
+        &self,
+        env: &Value,
+        knock_id: &str,
+        gid: &[u8],
+        sender: &str,
+    ) -> Result<String, Failure> {
+        Knocks::replay_welcome(self, env, knock_id, gid, Some(sender))
     }
 
     fn waiting(&self) -> Result<bool, StorageError> {
@@ -610,6 +634,27 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<Option<String>, Failure> {
         match self.knocking.knocker.get() {
             Some(knocker) => knocker.on_welcome(env, wrapped),
+            None => Err(super::inbound::unstarted("knocker")),
+        }
+    }
+
+    /// A knock join the core journalled and nothing finished, from the
+    /// journal replay: the group joined. A node whose knocker didn't start
+    /// leaves the entry waiting.
+    ///
+    /// # Errors
+    ///
+    /// A transient failure; one that waits, never counted, while the
+    /// knocker isn't running.
+    pub(super) fn knock_replay(
+        &self,
+        env: &Value,
+        knock_id: &str,
+        gid: &[u8],
+        sender: &str,
+    ) -> Result<String, Failure> {
+        match self.knocking.knocker.get() {
+            Some(knocker) => knocker.replay_welcome(env, knock_id, gid, sender),
             None => Err(super::inbound::unstarted("knocker")),
         }
     }
