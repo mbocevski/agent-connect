@@ -46,6 +46,14 @@ pub trait RejoinHost: FollowupHost {
     /// membership's.
     fn forget_safety_later(&self, group_id: &str);
 
+    /// Forget the introductions this instance received in the group
+    /// (`Store.forget_group_introductions`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn forget_introductions(&self, group_id: &str) -> Result<(), GroupError>;
+
     /// The identity that sent the Welcome this instance joined through
     /// (`Client.welcome_sender`), if the core knows it.
     ///
@@ -88,9 +96,10 @@ fn identities<H: PolicyHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<St
 /// metadata: the daemon's record of the old membership goes. Members,
 /// roles and verification go (the new policy and members come from the
 /// core next, in the caller's refresh), and so do cards, rule connections,
-/// the floor, tasks, SAS state, safety overrides and holds, a leave under
-/// way, open invites (closed), and anything queued to send to the old
-/// membership, which fails with code `rejoined`; a loop-guard pause goes
+/// the introductions received in it, the floor, tasks, SAS state, safety
+/// overrides and holds, a leave under way, open invites (closed), and
+/// anything queued to send to the old membership, which fails with code
+/// `rejoined`; a loop-guard pause goes
 /// with the group's keys too. The group's adapters and the inbox stay: the
 /// first is the human's, and what arrived while it was a member was its
 /// own. The group's creator is kept: it is what a later rejoin is checked
@@ -116,6 +125,7 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     }
     host.drop_group_holds(group_id).await?;
     host.delete_group_data(group_id)?;
+    host.forget_introductions(group_id)?;
     host.kv_delete(&roster_key)?;
     for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
         host.kv_delete(&format!("{key}/{group_id}"))?;

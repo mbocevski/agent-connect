@@ -2071,7 +2071,9 @@ Notes on the table:
   - A refused Welcome creates and replaces nothing. A rejoin that passes
     replaces whatever state the instance held for the group, all of it,
     and keeps nothing of the earlier membership (members, roles,
-    verification, queued sends).
+    verification, introductions received in the group, queued sends):
+    an introduction a member of the earlier membership gave no longer
+    satisfies an `introductions` rule.
 - **One leaf per instance.** Within an identity, an `instance_id`
   (§3.3) names one leaf. Receivers MUST reject a commit after which two
   leaves have the same identity and `instance_id`, and a committer MUST

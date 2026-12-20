@@ -2980,6 +2980,21 @@ candidates = [
 ]
 note = ""
 
+["test_join_ledger.py::test_an_introduction_from_before_a_rejoin_no_longer_counts"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/src/node/groups/rejoin_tests.rs::an_introduction_from_before_a_rejoin_no_longer_counts",
+    "testdata/runtime-group-rejoin.json#the old membership's data goes, the rest stays",
+]
+candidates = [
+    "runtime/src/node/groups/rejoin_tests.rs::an_introduction_from_before_a_rejoin_no_longer_counts",
+    "testdata/introductions.json",
+    "runtime/tests/join_receive_vectors.rs::a_failures_count_poisoned_by_a_panic_fails_the_request",
+]
+note = ""
+
 ["test_join_ledger.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"

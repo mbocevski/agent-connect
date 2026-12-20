@@ -2180,6 +2180,31 @@ async def test_a_joiner_an_agent_introduced_waits_for_the_human(
     assert [w["identity"] for w in owner.engine.join_approvals()] == [bob.client.identity]
 
 
+async def test_an_introduction_from_before_a_rejoin_no_longer_counts(
+    owner: Owner, rng: random.Random
+) -> None:
+    """An introduction received from a member of the old membership is that
+    membership's trust (SPEC §9.1): after a rejoin it no longer satisfies an
+    `introductions` rule, so it can't let a knock or a join through. One
+    received in another group stays."""
+    bob = Joiner(rng, owner.now)
+    _introduced_by(owner, rng, bob)
+    store = owner.engine.store
+    (kept,) = store.unused_introductions(introduced=bob.client.identity, now=owner.now)
+    rejoining = group_of(owner, await owner.invite())
+    store.add_introduction({**kept, "intro_id": "intro-old", "group_id": rejoining})
+
+    def found() -> list[str]:
+        candidates = owner.engine.introductions.candidates(
+            bob.client.identity, owner.now, owner.now
+        )
+        return sorted(c.intro_id for c in candidates)
+
+    assert found() == sorted(["intro-old", kept["intro_id"]])
+    await owner.engine.groups.rejoined(rejoining, {"name": "Again", "purpose": ""})
+    assert found() == [kept["intro_id"]]
+
+
 async def test_an_introduced_joiner_waits_on_an_ordinary_pinned_only_invite(
     owner: Owner, rng: random.Random
 ) -> None:

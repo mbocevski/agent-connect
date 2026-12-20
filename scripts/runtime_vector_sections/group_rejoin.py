@@ -120,6 +120,22 @@ def _old_membership(group: str, start: int) -> list[list[Any]]:
     ):
         out.append(_sql("INSERT INTO kv (key, value) VALUES (?, '1')", f"{key}/{group}"))
     out.append(_sql("INSERT INTO kv (key, value) VALUES (?, '1')", f"leaving/{OTHER}"))
+    # Introductions received in the group, and one in another group.
+    for intro_id, owner in (("intro-old", group), ("intro-other", OTHER)):
+        out.append(
+            _sql(
+                "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, "
+                "introduced, issued_at, expires_at, origin, object, sig_key, received_at, status) "
+                "VALUES (?, ?, ?, '0011223344556677', 'ac:v0:introduced', ?, ?, 'listed', "
+                "zeroblob(8), zeroblob(8), ?, 'unused')",
+                intro_id,
+                owner,
+                PEER,
+                start,
+                start + 86400,
+                start,
+            )
+        )
     out.append(
         _sql(
             "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) "
@@ -211,6 +227,7 @@ def _record(store: Any, group: str, before_seq: int) -> dict[str, Any]:
             f"%/{OTHER}",
         ),
         "inbox": rows("SELECT msg_id, state FROM inbox ORDER BY msg_id"),
+        "introductions": rows("SELECT intro_id, group_id FROM introductions ORDER BY intro_id"),
         "events": [
             [g, kind, json.loads(body), at, None if event_id is None else "<id>"]
             for g, kind, body, at, event_id in store._all(
