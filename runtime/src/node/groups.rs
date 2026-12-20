@@ -709,7 +709,10 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         payload: &Json,
     ) -> Result<(), GroupError> {
         let now = self.t.now_secs();
-        self.stored(|tx| outbox::enqueue(tx, kind, group_id, payload, now).map(drop))
+        self.stored(|tx| outbox::enqueue(tx, kind, group_id, payload, now).map(drop))?;
+        // `Engine._enqueue`: the outbox is woken, once this commits.
+        self.t.wake_outbox();
+        Ok(())
     }
 
     /// A failure of the random source fails the transaction once the
@@ -1647,6 +1650,38 @@ mod tests {
             told(&node),
             [vec![SqlValue::Text(r#"{"reason": "off"}"#.into())]]
         );
+    }
+
+    /// What the groups queue (a commit, a message) wakes the outbox once
+    /// the transaction commits, as `Engine._enqueue` does; a transaction
+    /// that rolls back keeps no row and wakes nothing.
+    #[tokio::test]
+    async fn what_the_groups_queue_wakes_the_outbox_once_committed() {
+        let (_dir, node, group) = node();
+        let payload = pyjson::loads(br#"{"intent": {"type": "proposals"}}"#, 4).unwrap();
+        let rows = |node: &crate::node::test_support::Native| {
+            crate::node::test_support::query(
+                node,
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'",
+            )
+        };
+        let before = rows(&node);
+        let wakes = node.outbox_wakes();
+        let rolled = node.transact(None, |t| {
+            FollowupHost::enqueue(&GroupsHost::new(t), "commit", Some(&group), &payload).unwrap();
+            assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+            Err::<(), _>(not_ported("roll back"))
+        });
+        assert!(rolled.is_err());
+        assert_eq!(rows(&node), before, "rolled back: no row");
+        assert_eq!(node.outbox_wakes(), wakes, "rolled back: not woken");
+        node.transact(None, |t| {
+            FollowupHost::enqueue(&GroupsHost::new(t), "commit", Some(&group), &payload).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(rows(&node), before, "queued");
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once committed");
     }
 
     /// The hook wakes the timer only once its transaction commits.
