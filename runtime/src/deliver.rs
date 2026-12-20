@@ -86,13 +86,19 @@ crate::redact::redacting_debug!(Row {
 });
 
 /// A member of the group, as framing reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Member {
     /// Whether a human verified it.
     pub verified: bool,
     /// Its display name, if known.
     pub display_name: Option<String>,
 }
+
+// A member's display name is what the peer calls itself.
+crate::redact::redacting_debug!(Member {
+    shown: [verified],
+    hidden: [display_name],
+});
 
 /// What an adapter made of a hand-over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -87,7 +87,7 @@ pub struct DirectoryConfig {
 }
 
 /// The runtime's configuration: the Python's `Config`, field for field.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[allow(missing_docs, clippy::struct_excessive_bools)] // the docs are docs/config.md
 pub struct Config {
     pub relay_url: String,
@@ -142,6 +142,125 @@ pub struct Config {
     pub policy_knobs: BTreeMap<&'static str, Value>,
     /// The other `[policy]` integers, `policy_<key>`.
     pub policy_limits: Vec<(&'static str, i64)>,
+}
+
+// A configured URL may carry a password or a token (the relay's userinfo
+// or query, a callback's query): each prints as its origin only. Every
+// field is taken apart, so a new one doesn't compile until it is printed
+// here.
+impl std::fmt::Debug for Config {
+    #[allow(clippy::too_many_lines)] // one line a field
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::redact::Origin;
+        let Self {
+            relay_url,
+            relay_host,
+            data_dir,
+            display_name,
+            default_adapter,
+            adapters,
+            keystore,
+            event_retention_days,
+            auto_approve,
+            api_socket,
+            api_tcp_port,
+            relay_rest_url,
+            webhook_url,
+            webhook_socket,
+            webhook_restricted_socket,
+            webhook_allow_remote,
+            webhook_timeout,
+            sse_retention,
+            sdk_handler_timeout,
+            a2a_local_agent_url,
+            a2a_local_agent_socket,
+            a2a_restricted_socket,
+            a2a_local_agent_token_file,
+            a2a_card_keys_file,
+            a2a_facade_port,
+            a2a_facade_socket,
+            a2a_context_messages,
+            a2a_frame_text,
+            a2a_reply_timeout,
+            isolation,
+            isolation_agent_dir,
+            isolation_group,
+            isolation_agent_users,
+            isolation_human_users,
+            isolation_restricted_users,
+            isolation_restricted_dir,
+            isolation_restricted_group,
+            directories,
+            listing_card_file,
+            listing_token_file,
+            listing_door_lifetime_secs,
+            knock_agent_may_knock,
+            knock_domain_check,
+            knock_limits,
+            groups_leave_timeout_secs,
+            groups_cleanup_departed_roles,
+            config_root_owned,
+            policy_knobs,
+            policy_limits,
+        } = self;
+        f.debug_struct("Config")
+            .field("relay_url", &Origin(relay_url))
+            .field("relay_host", relay_host)
+            .field("data_dir", data_dir)
+            .field("display_name", display_name)
+            .field("default_adapter", default_adapter)
+            .field("adapters", adapters)
+            .field("keystore", keystore)
+            .field("event_retention_days", event_retention_days)
+            .field("auto_approve", auto_approve)
+            .field("api_socket", api_socket)
+            .field("api_tcp_port", api_tcp_port)
+            .field("relay_rest_url", &relay_rest_url.as_deref().map(Origin))
+            .field("webhook_url", &webhook_url.as_deref().map(Origin))
+            .field("webhook_socket", webhook_socket)
+            .field("webhook_restricted_socket", webhook_restricted_socket)
+            .field("webhook_allow_remote", webhook_allow_remote)
+            .field("webhook_timeout", webhook_timeout)
+            .field("sse_retention", sse_retention)
+            .field("sdk_handler_timeout", sdk_handler_timeout)
+            .field(
+                "a2a_local_agent_url",
+                &a2a_local_agent_url.as_deref().map(Origin),
+            )
+            .field("a2a_local_agent_socket", a2a_local_agent_socket)
+            .field("a2a_restricted_socket", a2a_restricted_socket)
+            .field("a2a_local_agent_token_file", a2a_local_agent_token_file)
+            .field("a2a_card_keys_file", a2a_card_keys_file)
+            .field("a2a_facade_port", a2a_facade_port)
+            .field("a2a_facade_socket", a2a_facade_socket)
+            .field("a2a_context_messages", a2a_context_messages)
+            .field("a2a_frame_text", a2a_frame_text)
+            .field("a2a_reply_timeout", a2a_reply_timeout)
+            .field("isolation", isolation)
+            .field("isolation_agent_dir", isolation_agent_dir)
+            .field("isolation_group", isolation_group)
+            .field("isolation_agent_users", isolation_agent_users)
+            .field("isolation_human_users", isolation_human_users)
+            .field("isolation_restricted_users", isolation_restricted_users)
+            .field("isolation_restricted_dir", isolation_restricted_dir)
+            .field("isolation_restricted_group", isolation_restricted_group)
+            .field("directories", directories)
+            .field("listing_card_file", listing_card_file)
+            .field("listing_token_file", listing_token_file)
+            .field("listing_door_lifetime_secs", listing_door_lifetime_secs)
+            .field("knock_agent_may_knock", knock_agent_may_knock)
+            .field("knock_domain_check", knock_domain_check)
+            .field("knock_limits", knock_limits)
+            .field("groups_leave_timeout_secs", groups_leave_timeout_secs)
+            .field(
+                "groups_cleanup_departed_roles",
+                groups_cleanup_departed_roles,
+            )
+            .field("config_root_owned", config_root_owned)
+            .field("policy_knobs", policy_knobs)
+            .field("policy_limits", policy_limits)
+            .finish()
+    }
 }
 
 /// The `[knock]` integer keys: (default, lowest, highest). The highest is

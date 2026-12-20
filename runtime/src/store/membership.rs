@@ -81,7 +81,7 @@ fn dumped(v: &Json) -> SqlValue {
 }
 
 /// A group to add, every column as `GroupRow` has it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NewGroup {
     /// The group's id (b64url).
     pub group_id: String,
@@ -116,6 +116,27 @@ pub struct NewGroup {
     /// A restricted tier's group.
     pub tier: bool,
 }
+
+// A joined group's name and purpose are its creator's words.
+crate::redact::redacting_debug!(NewGroup {
+    shown: [
+        group_id,
+        policy,
+        adapter,
+        status,
+        out_of_sync,
+        out_of_sync_reason,
+        epoch,
+        created_at,
+        last_own_commit_at,
+        msgs_since_commit,
+        hidden,
+        origin,
+        adapters,
+        tier
+    ],
+    hidden: [name, purpose],
+});
 
 /// Add `row`, replacing a group of the same id (`Store.add_group`).
 ///

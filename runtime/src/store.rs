@@ -318,7 +318,7 @@ pub mod kv {
 }
 
 /// A row of `groups` (`agentconnect.store.GroupRow`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GroupRow {
     /// The group's id (b64url).
     pub group_id: String,
@@ -353,6 +353,27 @@ pub struct GroupRow {
     /// A restricted tier's group (ADR-007 Decision 6).
     pub tier: bool,
 }
+
+// A joined group's name and purpose are its creator's words.
+crate::redact::redacting_debug!(GroupRow {
+    shown: [
+        group_id,
+        policy,
+        adapter,
+        status,
+        out_of_sync,
+        out_of_sync_reason,
+        epoch,
+        created_at,
+        last_own_commit_at,
+        msgs_since_commit,
+        hidden,
+        origin,
+        adapters,
+        tier
+    ],
+    hidden: [name, purpose],
+});
 
 /// The `groups` table.
 pub mod groups {
@@ -461,7 +482,7 @@ pub mod groups {
 }
 
 /// A row of `members` (`agentconnect.store.MemberRow`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MemberRow {
     /// The member's identity (`ac:v0:...`).
     pub identity: String,
@@ -477,6 +498,12 @@ pub struct MemberRow {
     /// The epoch whose short code was compared, while verified.
     pub verified_epoch: Option<i64>,
 }
+
+// A member's display name is what the peer calls itself.
+crate::redact::redacting_debug!(MemberRow {
+    shown: [identity, role, verified, instances, verified_epoch],
+    hidden: [display_name],
+});
 
 /// The `members` table.
 pub mod members {

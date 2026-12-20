@@ -194,7 +194,7 @@ pub fn flood_event(
 }
 
 /// What the core verified of a JoinRequest (`VerifiedJoinRequest`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Verified {
     /// The joiner's identity.
     pub identity: String,
@@ -209,6 +209,18 @@ pub struct Verified {
     /// When the replay ledger may forget it.
     pub forget_after: i64,
 }
+
+// The name a joiner asks to be shown under is its own words.
+crate::redact::redacting_debug!(Verified {
+    shown: [
+        identity,
+        mailbox_id,
+        instance_id,
+        key_package_ref,
+        forget_after
+    ],
+    hidden: [display_name],
+});
 
 /// What receiving a JoinRequest asks of the rest of the runtime.
 pub trait ReceiveHost: Send + Sync {
