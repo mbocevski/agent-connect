@@ -871,4 +871,47 @@ mod tests {
         assert_eq!(named, Some("first"));
         w.node.stop().await;
     }
+
+    /// A join's Add whose build keeps failing in a way that may pass (a
+    /// keystore that stays locked) runs again, each try counted, until the
+    /// tries run out: then its row ends, not built, its approval fails, and
+    /// the group's commit lane goes on to what follows it rather than wait
+    /// for ever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_add_that_keeps_failing_ends_not_built() {
+        let w = world("tries");
+        approved(&w, "r1", true, true);
+        w.keys.failing.store(true, Ordering::SeqCst);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        let intent =
+            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
+        let seq = w
+            .node
+            .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now))
+            .unwrap();
+        let committer = super::super::commits::Committer::new(&w.node);
+        for attempt in 1..=crate::outbox::MAX_COMMIT_ATTEMPTS {
+            let (row, g) = w
+                .node
+                .tx(|tx| {
+                    Ok((
+                        crate::store::outbox::get(tx, seq)?.unwrap(),
+                        crate::store::groups::get(tx, &group)?.unwrap(),
+                    ))
+                })
+                .unwrap();
+            let ran = committer.run(&row, &g).await;
+            if attempt < crate::outbox::MAX_COMMIT_ATTEMPTS {
+                assert_eq!(ran, Err(crate::send::Stop::Transient), "try {attempt}");
+            } else {
+                assert_eq!(ran, Ok(crate::send::Ran::Failed("not_built".into())));
+            }
+        }
+        assert_eq!(
+            status(&w, "r1"),
+            "failed",
+            "never built: its approval failed"
+        );
+        w.node.stop().await;
+    }
 }

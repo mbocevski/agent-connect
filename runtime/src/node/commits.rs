@@ -1213,7 +1213,7 @@ mod tests {
         // A failure reported as it is, a port the node doesn't serve yet
         // included, runs the row again, counted toward its tries: the
         // commit runner ends it, not built, once they run out.
-        for why in ["not_ported: rule connections", "keystore"] {
+        for why in ["not_ported: a port", "keystore"] {
             assert!(matches!(
                 add_not_built(&AddError::Failed(why.into())),
                 NotBuilt::Transient
