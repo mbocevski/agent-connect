@@ -55,6 +55,8 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     /// The groups to forget once it commits: wholly, gone ([`Node::forget_group`]),
     /// or their safety state alone, rejoined ([`Node::forget_safety`]).
     forget: RefCell<Vec<(String, Forget)>>,
+    /// The secrets to delete once it commits (`_forget_secret`).
+    secrets: RefCell<Vec<String>>,
     /// Whether to wake the outbox once it commits.
     outbox: Cell<bool>,
     /// For each open step ([`InTx::step`]), innermost last, where the SAS
@@ -131,6 +133,12 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
             .push((group_id.to_owned(), Forget::Safety));
     }
 
+    /// Delete the secret `name` once it commits (`_defer(_forget_secret)`):
+    /// a join's or an invite's that ended. Nothing if it rolls back.
+    pub(super) fn forget_secret_later(&self, name: &str) {
+        self.secrets.borrow_mut().push(name.to_owned());
+    }
+
     /// Wake the outbox once it commits: a row was queued.
     pub(super) fn wake_outbox(&self) {
         self.outbox.set(true);
@@ -159,6 +167,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
             outbox: Cell::new(false),
             sas_mark: RefCell::new(None),
             forget: RefCell::new(Vec::new()),
+            secrets: RefCell::new(Vec::new()),
             step_runs: RefCell::new(Vec::new()),
         }
     }
@@ -183,12 +192,13 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.outbox.get()
     }
 
-    /// Whether it raised no event, woke no delivery, forgot no group and
-    /// marked no SAS run.
+    /// Whether it raised no event, woke no delivery, forgot no group or
+    /// secret and marked no SAS run.
     pub(super) fn raised_nothing(&self) -> bool {
         self.batch.borrow().is_empty()
             && !self.wake.get()
             && self.forget.borrow().is_empty()
+            && self.secrets.borrow().is_empty()
             && self.sas_mark.borrow().is_none()
     }
 
@@ -269,6 +279,7 @@ struct Deferred {
     wake: bool,
     outbox: bool,
     forget: usize,
+    secrets: usize,
     sas_marked: bool,
 }
 
@@ -285,6 +296,7 @@ impl Deferred {
             wake,
             sas_mark,
             forget,
+            secrets,
             outbox,
             step_runs: _, // the step's own slot: given back by `give_back`
         } = t;
@@ -293,6 +305,7 @@ impl Deferred {
             wake: wake.get(),
             outbox: outbox.get(),
             forget: forget.borrow().len(),
+            secrets: secrets.borrow().len(),
             sas_marked: sas_mark.borrow().is_some(),
         }
     }
@@ -308,6 +321,7 @@ impl Deferred {
         t.wake.set(self.wake);
         t.outbox.set(self.outbox);
         t.forget.borrow_mut().truncate(self.forget);
+        t.secrets.borrow_mut().truncate(self.secrets);
         if let Some(mark) = runs {
             t.node.sas_back_to(mark);
         }
@@ -495,6 +509,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // fails after the store's lock is released.
         let kept = RefCell::new(None);
         let forget = RefCell::new(Vec::new());
+        let secrets = RefCell::new(Vec::new());
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
@@ -507,6 +522,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     wake: Cell::new(false),
                     sas_mark: RefCell::new(None),
                     forget: RefCell::new(Vec::new()),
+                    secrets: RefCell::new(Vec::new()),
                     outbox: Cell::new(false),
                     step_runs: RefCell::new(Vec::new()),
                 };
@@ -521,6 +537,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
                 forget.replace(t.forget.take());
+                secrets.replace(t.secrets.take());
                 outbox.set(t.outbox.get());
                 outcome.map_err(|failure| {
                     failed.set(Some(failure));
@@ -550,6 +567,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             match what {
                 Forget::Group => self.forget_group(&group_id),
                 Forget::Safety => self.forget_safety(&group_id),
+            }
+        }
+        // A secret the keystore can't delete now is kept for housekeeping
+        // (`forget_secret`); one whose keeping fails too is logged.
+        for name in secrets.take() {
+            if let Err(e) = self.forget_secret(&name) {
+                // The kind only: the name says whose join it was.
+                let error = match e {
+                    crate::groups::GroupError::Corrupt(_) => "Corrupt",
+                    _ => "StorageError",
+                };
+                tracing::warn!(error, "secret_not_forgotten");
             }
         }
         for event in batch.take() {

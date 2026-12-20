@@ -13,10 +13,11 @@
 //! ([`crate::failed::sender`]), and a sender no record should keep is never
 //! recorded as it came ([`crate::failed::sanitized`]).
 //!
-//! What the groups port does after a commit or a Welcome that fails (the
-//! group marked out of sync and its invites closed; a joined Welcome's
-//! group recorded) isn't on the node yet: such a failure is a seam, and the
-//! message waits unacked for its port, as before. The loop guard decides on
+//! A joined Welcome that fails records its group out of sync
+//! ([`super::joined`]). What the groups port does after a commit that fails
+//! (the group marked out of sync and its invites closed) isn't on the node
+//! yet: such a failure is a seam, and the message waits unacked for its
+//! port, as before. The loop guard decides on
 //! the failed message's hop ([`super::guard`]).
 
 use std::sync::PoisonError;
@@ -36,7 +37,7 @@ use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{self, groups, inbox};
 
 use super::Node;
-use super::inbound::{not_ported, storage};
+use super::inbound::storage;
 use super::tx::InTx;
 
 /// Whom a failure counts against, and its reason, as a violation.
@@ -284,11 +285,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
             Ok(())
         })?;
-        if joined.is_some() {
+        if let Some((group_id, invite_id)) = joined {
             // A joined Welcome's group recorded out of sync (`_joined_out_of_sync`).
-            return Err(not_ported("groups"));
-        }
-        if let Some(group) = group.as_ref().filter(|_| active) {
+            self.joined_out_of_sync(t, group_id, invite_id.as_deref())?;
+        } else if let Some(group) = group.as_ref().filter(|_| active) {
             let who = (msg_id, who.identity.as_str());
             self.follow_failed(t, group, labels, event, merged || behind, who)?;
         }
@@ -1006,28 +1006,6 @@ mod tests {
         );
     }
 
-    /// A Welcome the core joined whose failure is to be recorded waits for
-    /// the groups' port to record its group, whatever the store holds of
-    /// it: nothing is written, and its entry isn't consumed.
-    #[test]
-    fn a_joined_welcomes_failure_waits_for_its_group_to_be_recorded() {
-        let (_dir, node, _group) = node();
-        let welcome = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-jw",
-            "sender": "mbox-peer", "ct": "Y3Q"});
-        // A group the store doesn't hold yet: only the joined Welcome's
-        // own seam can stop it.
-        let joined = ("bm90LWhlbGQtYnktdGhlLXN0b3Jl".to_owned(), None);
-        let waits = node
-            .fail_message(&welcome, &failure(), None, Some(&joined), true)
-            .unwrap_err();
-        assert_eq!(waits.reason, "not_ported:groups");
-        assert_eq!(
-            query(&node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-jw'")[0][0],
-            SqlValue::Integer(0)
-        );
-        assert_eq!(events(&node, "message_failed"), Vec::<Value>::new());
-    }
-
     /// A hop the store can't read never keeps a message from failing alone
     /// (`_guard_failed` logs it): the loop guard lets it pass.
     #[test]
@@ -1217,22 +1195,29 @@ mod tests {
         assert_eq!(statuses()[1], [text("inv-b"), text("open")]);
     }
 
-    /// What the node doesn't run yet keeps the message waiting, nothing
-    /// written: a Welcome the core joined (its group recorded).
+    /// A commit the core didn't merge, sealed in the group's epoch or a
+    /// later one, leaves this member behind the group (`_fail_message`'s
+    /// `behind`): its group is marked out of sync as for a merged commit
+    /// whose bookkeeping was skipped. One whose epoch isn't a number isn't.
     #[test]
-    fn a_failure_whose_port_is_missing_waits_and_writes_nothing() {
+    fn a_failed_commit_the_core_didnt_merge_leaves_the_group_behind() {
         let (_dir, node, group) = node();
+        let unreadable = json!({"v": 0, "kind": "commit", "msg_id": "m-x", "sender": "mbox-peer",
+            "group_id": group, "epoch": "zero", "ct": "Y3Q"});
+        assert_eq!(
+            node.fail_message(&unreadable, &failure(), None, None, true),
+            Ok("failed".into())
+        );
+        assert_eq!(events(&node, "out_of_sync"), Vec::<Value>::new());
         let commit = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
             "group_id": group, "epoch": 0, "ct": "Y3Q"});
-        let joined = (group.clone(), None);
-        let waits = node
-            .fail_message(&commit, &failure(), None, Some(&joined), true)
-            .unwrap_err();
-        assert_eq!(waits.reason, "not_ported:groups");
         assert_eq!(
-            query(&node, "SELECT COUNT(*) FROM inbox")[0][0],
-            SqlValue::Integer(0)
+            node.fail_message(&commit, &failure(), None, None, true),
+            Ok("failed".into())
         );
-        assert_eq!(events(&node, "message_failed"), Vec::<Value>::new());
+        assert_eq!(
+            query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+            [vec![SqlValue::Integer(1), text("commit_unapplied")]]
+        );
     }
 }

@@ -80,6 +80,7 @@ mod inbound;
 mod introductions;
 mod invites;
 mod join_requests;
+mod joined;
 #[cfg_attr(
     not(test),
     expect(

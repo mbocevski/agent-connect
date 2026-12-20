@@ -293,18 +293,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// refresh, which every merged commit runs first (`after_commit`), as
     /// does the next rollback.
     pub(super) fn refresh_view(&self, group_id: &str) {
-        let refreshed = self.transact(Some(group_id), |t| {
-            let host = GroupsHost::new(t);
-            crate::groups::refresh(&host, group_id).map_err(|e| host.failure(group_id, e))?;
-            super::floor::ensure(t, group_id)?;
-            let key = format!("{}/{group_id}", crate::invites::CREATOR_KEY);
-            if t.stored(|tx| kv::get(tx, &key))?.is_none()
-                && let Ok(meta) = host.in_core(group_id, |g, _| g.meta())
-            {
-                t.stored(|tx| kv::set(tx, &key, &meta.created_by))?;
-            }
-            Ok(())
-        });
+        let refreshed = self.transact(Some(group_id), |t| refresh_view_in(t, group_id));
         if let Err(failure) = refreshed {
             tracing::warn!(
                 group = %crate::log::hid_str(Some(group_id)),
@@ -313,6 +302,33 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             );
         }
     }
+}
+
+/// The store's view of `group_id` follows the core again in `t`
+/// (`Engine._refresh`): its members, roles, policy and epoch
+/// (`groups::refresh`), a floor row with nobody holding the floor if it
+/// has none, and its creator if none is kept (one the core can't say is
+/// left out, as the Python suppresses it). [`Node::refresh_view`] runs it
+/// in a transaction of its own; a caller already in one runs it in a step,
+/// so that a refresh that fails leaves nothing of itself.
+///
+/// # Errors
+///
+/// The groups', the floor's or the store's failure, a seam's as its port.
+pub(super) fn refresh_view_in<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let host = GroupsHost::new(t);
+    crate::groups::refresh(&host, group_id).map_err(|e| host.failure(group_id, e))?;
+    super::floor::ensure(t, group_id)?;
+    let key = format!("{}/{group_id}", crate::invites::CREATOR_KEY);
+    if t.stored(|tx| kv::get(tx, &key))?.is_none()
+        && let Ok(meta) = host.in_core(group_id, |g, _| g.meta())
+    {
+        t.stored(|tx| kv::set(tx, &key, &meta.created_by))?;
+    }
+    Ok(())
 }
 
 /// What a groups' answer means for the message: a seam waits for its port,
