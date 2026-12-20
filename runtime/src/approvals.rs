@@ -377,6 +377,50 @@ pub(crate) fn rule_still_approves(
     })
 }
 
+/// Whether a join whose Add the relay accepted may no longer be admitted
+/// (`_join_withdrawn`): no longer being approved, or, for a rule's
+/// approval, its connection ending or ended, past its lifetime, or its rule
+/// no longer approving it as it was when it decided. A human's approval
+/// (no connection, or another request's) stands. `tier_lifetime`: the
+/// restricted tier's connection lifetime for the group, if it is a tier's.
+///
+/// # Errors
+///
+/// The store's.
+#[cfg(feature = "native")]
+pub(crate) fn join_withdrawn(
+    h: &dyn ApproveHost,
+    tx: &dyn Tx,
+    group_id: &str,
+    approval: &Approval,
+    tier_lifetime: Option<i64>,
+) -> Result<bool, StorageError> {
+    if approval.status != "approving" {
+        return Ok(true);
+    }
+    let auto = store::trust::autos(tx, group_id)?.remove(approval.identity.as_str());
+    let Some(auto) = auto.filter(|a| a.request_id == approval.request_id) else {
+        return Ok(false); // the human's approval
+    };
+    if auto.ending.is_some() {
+        return Ok(true); // revoked, or its rule disabled with its connections
+    }
+    let ends = crate::rules::connections::ends_at_with(tx, &auto, tier_lifetime)?;
+    if auto.ended_at.is_some() || ends.is_some_and(|at| h.now() >= at) {
+        return Ok(true);
+    }
+    let request = join_request_of(h, tx, approval, auto.intro_id.as_deref())?;
+    let active = h.rules_active();
+    Ok(!still_approves(
+        tx,
+        &request,
+        &auto.rule,
+        &auto.rule_hash,
+        active,
+        false,
+    )?)
+}
+
 /// A rule's view of an approved join, as it decided on it
 /// (`_join_request_of`): its invite's `--pinned-only` included. An invite
 /// gone since reads as an ordinary one, which the `pinned` rule doesn't

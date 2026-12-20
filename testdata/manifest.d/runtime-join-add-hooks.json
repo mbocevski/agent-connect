@@ -1,0 +1,5 @@
+{
+  "description": "What follows the relay's acceptance of an approved join's Add, as the Python engine decides and records it (Engine._join_withdrawn, then _undo_join or _welcome_failed), over a copy of testdata/data-dir/daemon.sqlite3 seeded with an invite, the approval, the joiner's rule connection, the standing rule, a tier group and a removal already queued: whether the join is withdrawn, the fail code, and the approval, the connection and the queued commits after. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/join_add_hooks.py) and recomputed by daemon/tests/test_runtime_vectors.py; the node's commit host replays it (runtime/src/node/commits.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
