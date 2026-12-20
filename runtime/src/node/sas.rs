@@ -595,6 +595,7 @@ pub(super) mod tests {
     use crate::inbound::Kind;
     use crate::node::test_support::{Native, node};
     use crate::node::tx::InTx;
+    use crate::node::tx::step_tests::then_panic;
     use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
     use crate::sas::run::RunError;
     use crate::tokens::HumanDigest;
@@ -655,7 +656,7 @@ pub(super) mod tests {
     /// transaction is left as if it never touched the runs. Nested: an inner
     /// step that started one and failed gives it back while the outer step
     /// commits; an outer step that fails gives back what an inner step that
-    /// succeeded started.
+    /// succeeded started. A step that panics gives its run back too.
     #[tokio::test]
     async fn a_failed_step_puts_the_runs_back() {
         let (_dir, node, group) = node();
@@ -711,6 +712,18 @@ pub(super) mod tests {
         })
         .unwrap();
         assert_eq!(runs(), 0, "the outer step takes the inner one's run");
+        // A step that panics after starting one, the panic caught inside
+        // the transaction: the run is put back, the transaction commits.
+        node.transact(None, |t| {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = t.step(|| then_panic(true, || start(t)));
+            }));
+            assert!(caught.is_err());
+            assert!(t.sas_mark.borrow().is_none(), "as if never touched");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(runs(), 0, "the panicking step's run is gone");
         // Both succeed: the run is kept.
         node.transact(None, |t| t.step(|| t.step(|| start(t))))
             .unwrap();
@@ -1024,12 +1037,13 @@ pub(super) mod tests {
         let human = HumanDigest::for_tests(token);
         let human = human.admit(token).unwrap();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            node.transact(None, |t| -> Result<(), Failure> {
-                node.with_runs(t, Some(&group), |h, runs| {
-                    run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
-                    Ok(())
-                })?;
-                std::panic::panic_any("in the body")
+            node.transact(None, |t| {
+                then_panic(true, || {
+                    node.with_runs(t, Some(&group), |h, runs| {
+                        run::start(&human, h, runs, &group, &peer(), None, false).unwrap();
+                        Ok(())
+                    })
+                })
             })
         }));
         assert!(panicked.is_err());
