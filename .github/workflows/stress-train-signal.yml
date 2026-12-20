@@ -38,7 +38,7 @@ jobs:
           mkdir -p "$out"
           export out
           run_one() {
-            if ! .venv/bin/pytest -q -p no:cacheprovider \
+            if ! .venv/bin/pytest -q -s -p no:cacheprovider \
               scripts/tests/test_merge_train_batch.py \
               -k test_an_interrupted_train_deletes_its_train_branch \
               >"$out/run-$1.txt" 2>&1; then
@@ -46,10 +46,11 @@ jobs:
             fi
           }
           export -f run_one
-          seq 1 600 | xargs -P 16 -I{} bash -c 'run_one {}' | tee "$out/fails.txt"
-          echo "runs: 600, failures: $(wc -l <"$out/fails.txt")"
-          echo "with the trap parse error: $(grep -l 'unexpected EOF' "$out"/run-*.txt | wc -l)"
-          while read -r _ n; do
-            echo "== failing run $n"
-            tail -30 "$out/run-$n.txt"
-          done <"$out/fails.txt"
+          seq 1 2000 | xargs -P 16 -I{} bash -c 'run_one {}' | tee "$out/fails.txt"
+          echo "runs: 2000, failures: $(wc -l <"$out/fails.txt")"
+          echo "exit codes seen:"
+          grep -h '^STRESS' "$out"/run-*.txt | sed 's/ branches=.*//' | sort | uniq -c
+          echo "runs that left something behind (any exit code):"
+          grep -h '^STRESS' "$out"/run-*.txt | grep -v "branches=\[\] merged=\[\] left=\[\]" || echo none
+          echo "runs that did not exit 143:"
+          grep -h '^STRESS' "$out"/run-*.txt | grep -v 'code=143' || echo none

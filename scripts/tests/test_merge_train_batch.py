@@ -1584,7 +1584,16 @@ def test_an_interrupted_train_deletes_its_train_branch(world: World) -> None:
         # that fails somewhere else than here says what happened.
         code = proc.wait()
         assert proc.stderr is not None
-        assert code == 143, (code, proc.stdout.read(), proc.stderr.read())
+        # Temporary: what is left behind whatever the exit code was.
+        print(
+            "STRESS",
+            f"code={code}",
+            f"branches={world.train_branches()}",
+            f"merged={world.merged()}",
+            f"left={list((world.repo / 'target' / 'merge-train').glob('*'))}",
+            f"stderr={proc.stderr.read()!r}",
+            flush=True,
+        )
     finally:
         proc.kill()
         proc.communicate()
