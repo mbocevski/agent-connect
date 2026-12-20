@@ -380,13 +380,27 @@ fn guarded(call: impl FnOnce() -> agentconnect_core::Result<Value>) -> Result<Va
         Ok(Ok(event)) => Ok(event),
         Ok(Err(e)) => Err(CoreRefusal {
             kind: Some(e.kind().as_str().to_owned()),
-            // The policy rule it broke, a static text of the core's.
-            detail: matches!(e, agentconnect_core::Error::Unauthorized(_)).then(|| e.to_string()),
+            detail: unauthorized_detail(&e),
         }),
         Err(_) => Err(CoreRefusal {
             kind: Some("transient".into()),
             detail: None,
         }),
+    }
+}
+
+/// An unauthorized commit's `detail` (`str(e)` in the Python): built from
+/// the variant's own rule alone, a `&'static str` of the core's, so it
+/// never carries what a peer sent. Never from a formatted or wrapped error.
+fn unauthorized_detail(e: &agentconnect_core::Error) -> Option<String> {
+    match e {
+        agentconnect_core::Error::Unauthorized(rule) => {
+            // Stops compiling if the variant ever holds anything but a
+            // static text.
+            let rule: &'static str = rule;
+            Some(format!("unauthorized commit: {rule}"))
+        }
+        _ => None,
     }
 }
 
@@ -718,6 +732,34 @@ mod tests {
         }
         let panicked = strict_epoch(|| panic!("in the core")).unwrap_err();
         assert_eq!(panicked.kind(), agentconnect_core::ErrorKind::Transient);
+    }
+
+    /// An unauthorized commit's detail is the core's static rule, as the
+    /// Python's `str(e)` reads it; any other refusal has none. Matching on
+    /// `Unauthorized(&'static str)` keeps it a static text: were the variant
+    /// to hold a `String` (anything a peer could put there), this stops
+    /// compiling.
+    #[test]
+    fn only_an_unauthorized_commits_static_rule_is_its_detail() {
+        use agentconnect_core::Error;
+        let refused = Error::Unauthorized("committer may not remove members");
+        let Error::Unauthorized(rule) = refused else {
+            unreachable!()
+        };
+        let rule: &'static str = rule;
+        assert_eq!(
+            unauthorized_detail(&refused).as_deref(),
+            Some("unauthorized commit: committer may not remove members")
+        );
+        assert_eq!(unauthorized_detail(&refused), Some(refused.to_string()));
+        assert!(unauthorized_detail(&refused).unwrap().ends_with(rule));
+        for other in [
+            Error::Malformed("x"),
+            Error::NotPermitted("x"),
+            Error::Storage("x".into()),
+        ] {
+            assert_eq!(unauthorized_detail(&other), None);
+        }
     }
 
     fn rejected_vectors() -> Value {
