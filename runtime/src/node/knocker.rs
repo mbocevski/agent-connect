@@ -885,8 +885,8 @@ mod tests {
     }
 
     /// A Welcome no knock of this node's opens is recorded and acked, the
-    /// waiting Welcome's mark cleared; while an invite's join is pending it
-    /// is the joins' port; before the knocker started it waits, unacked.
+    /// waiting Welcome's mark cleared, whether or not an invite's join is
+    /// pending; before the knocker started it waits, unacked.
     /// Whether a join may come follows the knocks that wait.
     #[tokio::test]
     async fn a_welcome_reaches_the_knocks_when_no_join_is_pending() {
@@ -933,14 +933,20 @@ mod tests {
             &[],
         );
         assert!(crate::receive::Lookups::may_join(&*node));
-        // An invite's join is pending: the joins' port.
+        // An invite's join is pending, but it keeps no URL: its secret
+        // opens nothing, so the knocks have the Welcome, which none opens.
         write(
             &node,
             "INSERT INTO joins (invite_id, meta, display_name, created_at) \
              VALUES ('inv-1', '{}', 'Me', 0)",
             &[],
         );
-        assert!(welcome().await.is_err(), "the joins' port");
+        let second = json!({"v": 0, "kind": "welcome", "sender": "mb-owner", "msg_id": "w-2",
+            "ct": "d2VsY29tZQ"});
+        crate::receive::Handling::welcome(&*node, &second)
+            .await
+            .unwrap();
+        assert_eq!(node.acks_sent(), acks + 2);
         node.stop().await;
     }
 

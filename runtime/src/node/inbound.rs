@@ -32,6 +32,8 @@ use crate::store::{attempts, groups, inbox};
 pub(super) struct InboundState {
     /// Frames a handling queued to follow (`_followups`).
     followups: Mutex<VecDeque<Value>>,
+    /// Frames held for groups a Welcome may be about to join (`_parked`).
+    parked: Mutex<crate::welcome::Parked>,
     /// The journal entry the last replay stopped at.
     pub(super) stopped: Mutex<Option<JournalEntry>>,
     /// What the frame being handled has counted: the worker's counter and
@@ -281,6 +283,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// never waits on the link, so a link whose queue to the node is full
     /// can't hold an ack up. A link that is down drops it, and the relay
     /// redelivers.
+    /// Hold `env` for `group_id`, a group a Welcome may be about to join
+    /// (`_park`): unacked, so the relay keeps it; past the parking's bounds
+    /// it isn't kept, and the relay delivers it again.
+    pub(super) fn park(&self, group_id: &str, env: &Value) {
+        if !lock(&self.inbound.parked).park(group_id, env) {
+            tracing::debug!("parked_full");
+        }
+    }
+
+    /// The frames parked for `group_id`, joined now, queued to follow the
+    /// frame being handled.
+    pub(super) fn release_parked(&self, group_id: &str) {
+        let released = lock(&self.inbound.parked).release(group_id);
+        lock(&self.inbound.followups).extend(released);
+    }
+
     pub(super) fn send_ack(&self, msg_id: &str) {
         self.inbound.acks.fetch_add(1, Ordering::SeqCst);
         let _ = self.link.post(&json!({"t": "ack", "msg_id": msg_id}));

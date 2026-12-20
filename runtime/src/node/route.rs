@@ -32,11 +32,10 @@ use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{MessageHeader, peek_header};
 use serde_json::Value;
 
-use super::inbound::{not_ported, storage};
+use super::inbound::storage;
 use super::{Node, event};
 use crate::deliver::{PENDING_MAX_AGE_SECS, PENDING_MAX_BYTES};
 use crate::envelope;
-use crate::expire::WELCOME_WAITING;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::journal;
 use crate::platform::{Timer, Transport};
@@ -136,57 +135,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
         Box::pin(Node::receive_join_request(self, env))
     }
 
-    /// A Welcome (`_on_welcome_env`): a pending invite's join is the joins'
-    /// port; with none pending, one of this node's knocks may have it (SPEC
-    /// 6.6.5). One nothing opened is recorded and acked.
+    /// A Welcome (`_on_welcome_env`): a pending invite's join, or one of
+    /// this node's knocks (SPEC 6.6.5); the frames parked for the group it
+    /// joined follow it. One nothing opened is recorded and acked.
     fn welcome<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async move {
-            if !self.tx(|tx| invites::pending_joins(tx))?.is_empty() {
-                return Err(not_ported("joins"));
-            }
-            // A ct that isn't base64 is the sender's bytes, the same on
-            // every try: failed alone (the Python's `binascii.Error`).
-            let wrapped =
-                b64_decode(text(env, "ct").unwrap_or_default(), "ct").map_err(|_| Failure {
-                    kind: Kind::Fails,
-                    group_id: None,
-                    reason: "Error".into(),
-                })?;
-            let joined = self.knock_welcome(env, &wrapped)?;
-            // The waiting Welcome stopped waiting (`_welcome_done`).
-            self.tx(|tx| {
-                if crate::store::kv::get(tx, WELCOME_WAITING)?.is_some_and(|v| !v.is_empty()) {
-                    crate::store::kv::set(tx, WELCOME_WAITING, "")?;
-                }
-                Ok(())
-            })?;
-            if joined.is_none() {
-                tracing::info!("welcome_unmatched");
-                let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
-                let now = self.now_secs();
-                self.tx(|tx| {
-                    inbox::record(
-                        tx,
-                        &sender,
-                        &msg_id,
-                        text(env, "group_id"),
-                        "done",
-                        now,
-                        None,
-                        None,
-                    )
-                })?;
-                self.send_ack(&msg_id);
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.on_welcome_env(env) })
     }
 
-    /// Nothing is kept: a parked message is released when its group's
-    /// join completes, which is the joins' port (2c). Until then it is left
-    /// unacked, and the relay delivers it again (so a relay can't grow the
-    /// node's memory with them).
-    fn park(&self, _: &str, _: &Value) {}
+    /// Held for a Welcome that may come (`_park`), unacked; released when
+    /// its group's join completes.
+    fn park(&self, group_id: &str, env: &Value) {
+        Node::park(self, group_id, env);
+    }
 
     fn group_message<'a>(
         &'a self,

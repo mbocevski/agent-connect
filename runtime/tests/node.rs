@@ -2580,7 +2580,8 @@ async fn replay_through_the_worker(node: &Native, clock: &Arc<FakeClock>) {
     worker.take(json!({"t": "_replay_journal"})).await;
 }
 
-/// A journalled Welcome waits for the joins' port on every start: the
+/// A journalled Welcome rejoining a group the store still holds waits for
+/// the groups' rejoin on every start: the
 /// replay stops at it, the worker gives back its count, and it is never
 /// failed as exhausted, however many times the node restarts. The group
 /// the core joined is never lost. Both ways the replay runs: through the

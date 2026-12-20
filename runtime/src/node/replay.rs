@@ -148,8 +148,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Node<T, M> {
                     let env = Value::Object(env);
                     receive::finish(self, &env, &event, from_relay, path).await
                 }
-                // Finishing a join: the joins' port (2c).
-                Step::Welcome { .. } => Err(not_ported("2c joins")),
+                // Finishing a join the core journalled (`_finish_welcome`).
+                Step::Welcome {
+                    env,
+                    invite_id,
+                    sender,
+                } => {
+                    let kind = env.get("kind").and_then(Value::as_str).unwrap_or_default();
+                    let msg = crate::log::hid_str(env.get("msg_id").and_then(Value::as_str));
+                    tracing::info!(kind, msg = %msg, "journal_replay");
+                    let env = Value::Object(env);
+                    self.finish_welcome(&env, &invite_id, &entry.group_id, &sender)
+                }
                 // Finishing a knock's join, under the knocker's Welcome and
                 // lapse lock: the knocks' port, once the groups' refresh is
                 // on the node.

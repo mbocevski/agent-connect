@@ -57,9 +57,10 @@ fn a_journalled_event_reads_as_core_py_gives_it() {
     assert_eq!(entry_event(&welcome), None);
 }
 
-/// A Welcome's entry, an invite's or a knock's, waits for the ports that
-/// finish a join: it answers `not_ported`, is never failed, and stays in
-/// the journal, the core having joined the group.
+/// A Welcome's entry that the node can't finish yet waits for its port:
+/// an invite's for a group the store still holds (the groups' rejoin), a
+/// knock's (the knocks'). It answers `not_ported`, is never failed, and
+/// stays in the journal, the core having joined the group.
 #[tokio::test]
 async fn a_welcomes_entry_waits_for_its_port() {
     let (_dir, node, group) = node();
@@ -77,7 +78,7 @@ async fn a_welcomes_entry_waits_for_its_port() {
                 invite_id: "inv".into(),
                 sender: "s".into(),
             },
-            "2c joins",
+            "2c groups",
         ),
         (
             Step::KnockWelcome {
