@@ -510,6 +510,45 @@ async fn close_stop_and_a_dropped_take_lease_nothing() {
     }
 }
 
+/// A wait that isn't a number of seconds the queue can wait is the
+/// Python's `max(0.0, min(wait, MAX_WAIT_SECS))`: NaN and a negative wait
+/// answer at once, and an infinite one waits `MAX_WAIT_SECS`. A take that
+/// answers at once reads the store once, never in a loop.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_that_isnt_a_number_of_seconds_answers_as_pythons_does() {
+    let (_dir, _node, queue, timer) = queue_at(1_735_689_600);
+    for wait in [f64::NAN, -f64::NAN, -1.0, f64::NEG_INFINITY] {
+        let ask = Ask {
+            wait_secs: wait,
+            ..Ask::default()
+        };
+        let batch = queue.take(&ask, std::future::pending()).await.unwrap();
+        assert!(batch.lease.is_empty() && batch.items.is_empty(), "{wait}");
+        assert_eq!(timer.waiting(), 0, "{wait}: it never waited");
+    }
+    let ask = Ask {
+        wait_secs: f64::INFINITY,
+        ..Ask::default()
+    };
+    let q = Arc::clone(&queue);
+    let waiting = tokio::spawn(async move { q.take(&ask, std::future::pending()).await });
+    while queue.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    timer.advance(Duration::from_secs_f64(MAX_WAIT_SECS - 1.0));
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "an infinite wait waits MAX_WAIT_SECS"
+    );
+    timer.advance(Duration::from_secs(1));
+    assert_eq!(
+        waiting.await.unwrap().unwrap().items.len(),
+        0,
+        "and answers empty"
+    );
+}
+
 /// A limit of 0 takes one, and one past `MAX_BATCH` takes `MAX_BATCH`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_takes_limit_is_clamped() {

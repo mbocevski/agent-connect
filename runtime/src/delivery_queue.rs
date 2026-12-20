@@ -370,7 +370,16 @@ impl<M: Timer> DeliveryQueue<M> {
         stop: impl std::future::Future<Output = ()>,
     ) -> Result<Batch, QueueError> {
         let limit = ask.limit.clamp(1, MAX_BATCH);
-        let deadline = self.now() + ask.wait_secs.clamp(0.0, MAX_WAIT_SECS);
+        // `max(0.0, min(wait_secs, MAX_WAIT_SECS))`, as the Python reads
+        // it: NaN, which `clamp` would keep, waits nothing (a deadline of NaN
+        // would never come, and the take would read the store in a loop); an
+        // infinite wait waits the most.
+        let wait = if ask.wait_secs.is_nan() {
+            0.0
+        } else {
+            ask.wait_secs.clamp(0.0, MAX_WAIT_SECS)
+        };
+        let deadline = self.now() + wait;
         tokio::pin!(stop);
         loop {
             // Registered before checking: no change between the check and
