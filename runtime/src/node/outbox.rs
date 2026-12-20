@@ -25,9 +25,10 @@
 //! transaction, then sent. So do commits, through the node's commit host
 //! (`commits`), as far as the ports that follow a merged commit allow.
 //! Frames go too ([`super::frames`]), but for a knock's (the knocker's
-//! port) and what a refused registration does to its group (groups). What
-//! still waits for its port: leave proposals (groups) and a floor grant
-//! (the floor).
+//! port) and what a refused registration does to its group (groups). A
+//! floor grant goes too: the register takes it as it is sealed, confirms it
+//! once the relay takes it, and takes it back if its row fails. What still
+//! waits for its port: leave proposals (groups).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
@@ -394,19 +395,26 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         ready(Err(seam("leave proposals")))
     }
 
-    /// The row's state; a floor grant's write taken back is the floor's
-    /// (its row could not be sealed before then).
+    /// The row's state, and a failed floor grant's write taken back in the
+    /// same transaction (`FloorService.unsent`); its `floor_changed` is
+    /// recorded there and told once it commits, so nothing is left to tell.
     fn finish_row(
         &self,
         seq: i64,
         state: &str,
         unsent: Option<(&str, &str)>,
     ) -> Result<Option<Json>, Stop> {
-        if unsent.is_some() {
-            return Err(seam("floor unsent grant"));
-        }
+        let Some((group_id, msg_id)) = unsent else {
+            self.node
+                .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
+            return Ok(None);
+        };
         self.node
-            .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
+            .transact(None, |t| {
+                t.stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
+                super::floor::unsent(t, group_id, msg_id)
+            })
+            .map_err(super::floor::stop_of)?;
         Ok(None)
     }
 
@@ -418,9 +426,10 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         databases.store().transaction(outbox::fail_unreadable)
     }
 
-    /// Only the floor's events come here (its unsent grant): its port.
+    /// Only the floor's come here, and the node records them in their
+    /// transaction and tells them once it commits: nothing is left to tell.
     fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
-        ready(Err(seam("floor events")))
+        ready(Ok(()))
     }
 
     /// The SAS runs hear of it (`Sas.on_send_failed`), in a transaction
@@ -475,7 +484,9 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
         }
     }
 
-    /// Record that the run reached `port`'s seam.
+    /// Record that the run reached `port`'s seam: no question of the app
+    /// host is one now, so only the tests of what a seam does use it.
+    #[cfg(test)]
     fn hit(&self, port: &'static str) {
         let mut first = lock(&self.seam);
         if first.is_none() {
@@ -593,8 +604,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         }
     }
 
-    fn floor_confirmed(&self, _: &str, _: &str) -> Result<(), Stop> {
-        Err(seam("floor confirmation"))
+    /// The relay took this instance's grant (`FloorService.confirmed`), in
+    /// a transaction of its own.
+    fn floor_confirmed(&self, group_id: &str, msg_id: &str) -> Result<(), Stop> {
+        super::floor::floor_confirmed(self.node, group_id, msg_id)
     }
 
     /// The seal steps in one transaction; rolled back whole if a seam was
@@ -605,11 +618,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         }
         let stopped = Mutex::new(None);
         let done = self.node.transact(None, |t| {
-            let mut tx = t.lend();
-            let mut steps = Seal {
-                app: self,
-                tx: &mut **tx,
-            };
+            let mut steps = Seal { app: self, t };
             let out = f(&mut steps);
             let out = match out {
                 Ok(_) if self.hit_any() => Err(Stop::Transient),
@@ -627,9 +636,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         done.map_err(|_| lock(&stopped).take().unwrap_or(Stop::Transient))
     }
 
-    /// Only the floor's events come here: its port.
+    /// Only the floor's come here, and the node records them in their
+    /// transaction and tells them once it commits: nothing is left to tell.
     fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
-        ready(Err(seam("floor events")))
+        ready(Ok(()))
     }
 
     /// Sent outside any transaction. Nothing goes once a seam was reached.
@@ -717,17 +727,25 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
     }
 }
 
-/// The seal transaction's steps over the lent transaction.
-struct Seal<'s, 'n, T: Transport + 'static, M: Timer + 'static> {
+/// The seal transaction's steps over the node's transaction, each lending
+/// it for its own step.
+struct Seal<'s, 'n, 't, T: Transport + 'static, M: Timer + 'static> {
     app: &'s App<'n, T, M>,
-    tx: &'s mut dyn Tx,
+    t: &'s super::tx::InTx<'t, T, M>,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, T, M> {
-    /// The floor's: a grant waits for it.
-    fn floor_seal(&mut self, _: &str, _: &mut Json, _: u64) -> Result<Option<Json>, Stop> {
-        self.app.hit("floor seal");
-        Err(Stop::Transient)
+impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, M> {
+    /// The floor takes this instance's grant as it is sealed, its counter
+    /// filled in (`FloorService.seal`); `floor_changed` is recorded in this
+    /// transaction and told once it commits, so nothing is left to tell.
+    fn floor_seal(
+        &mut self,
+        group_id: &str,
+        payload: &mut Json,
+        epoch: u64,
+    ) -> Result<Option<Json>, Stop> {
+        super::floor::seal(self.t, group_id, payload, epoch).map_err(super::floor::stop_of)?;
+        Ok(None)
     }
 
     /// A beacon's body is the epoch it goes in and this instance's clock
@@ -757,7 +775,8 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, T, M> {
     }
 
     fn store_payload(&mut self, seq: i64, payload: &Json) -> Result<(), Stop> {
-        outbox::update(self.tx, seq, Some(payload), None).map_err(retried)
+        let mut tx = self.t.lend();
+        outbox::update(&mut **tx, seq, Some(payload), None).map_err(retried)
     }
 }
 
@@ -1078,6 +1097,15 @@ pub(super) mod tests {
         app.update_outbox(seq, None, Some("done")).unwrap();
         assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "done");
         app.bump_messages(&group).unwrap();
+        // After a step of the run failed, the cadence Update's commit isn't
+        // run either: the row waits, as after a seam.
+        let failed = App::new(&node);
+        failed.stop("a step");
+        let group_row = failed.group(&group).unwrap().unwrap();
+        assert_eq!(
+            failed.run_commit(&row, &group_row).await,
+            Err(Stop::Transient)
+        );
         node.stop().await;
     }
 
@@ -1105,13 +1133,14 @@ pub(super) mod tests {
         assert!(lock(&node.outbox.sched).state().throttled_until > 0.0);
         let worker = Worker { node: &node };
         assert_eq!(worker.fail_unreadable().unwrap(), None);
-        assert_eq!(worker.notify(Json::Null).await, Err(Stop::Transient));
+        assert_eq!(worker.notify(Json::Null).await, Ok(()), "recorded already");
         worker.sas_send_failed(&Json::Null, "x");
         // A removal for no rule's connection: nothing to tell.
         assert_eq!(worker.removal_failed(&group, "ac:v0:p", "x"), Ok(()));
+        // A grant the register holds nothing pending for: nothing taken back.
         assert_eq!(
             worker.finish_row(1, "failed", Some((&group, "m"))),
-            Err(Stop::Transient)
+            Ok(None)
         );
         worker
             .emit(
@@ -1133,8 +1162,9 @@ pub(super) mod tests {
             Some(group.clone())
         );
         assert!(app.outbox_row(1).unwrap().is_none());
-        assert_eq!(app.floor_confirmed(&group, "m"), Err(Stop::Transient));
-        assert_eq!(app.notify(Json::Null).await, Err(Stop::Transient));
+        // Nothing pending under that id: nothing to confirm.
+        assert_eq!(app.floor_confirmed(&group, "m"), Ok(()));
+        assert_eq!(app.notify(Json::Null).await, Ok(()), "recorded already");
         assert_eq!(app.on_group_refused(&group, "x").await, Ok(()));
         app.forget_refusals(1);
         let _ = app.refused(1, "internal");
@@ -1194,12 +1224,8 @@ pub(super) mod tests {
         };
         // A beacon is filled as it is sealed; anything else is left.
         node.transact(None, |t| {
-            let mut tx = t.lend();
             let fresh_app = App::new(&node);
-            let mut seal = Seal {
-                app: &fresh_app,
-                tx: &mut **tx,
-            };
+            let mut seal = Seal { app: &fresh_app, t };
             let mut beacon =
                 pyjson::loads(br#"{"kind": "control.beacon", "body": {}}"#, 8).unwrap();
             seal.freshness_seal(&mut beacon, 4);
@@ -1488,7 +1514,6 @@ pub(super) mod tests {
             })
         };
         let cases: Vec<(&str, Change)> = vec![
-            ("a floor grant", set("floor", "true")),
             ("a leave proposal", kind("proposal")),
             (
                 "a knock",
@@ -1775,6 +1800,186 @@ pub(super) mod tests {
         assert!(
             matches!(relay.from_runtime.try_recv(), Err(TryRecvError::Empty)),
             "sent once"
+        );
+    }
+
+    /// The fixture's group made `moderated`, in the core and the store: this
+    /// instance, its owner, moderates it.
+    fn moderated(node: &Memory, group: &str) {
+        let databases = node.databases().unwrap();
+        {
+            let client = databases.client().lock().unwrap();
+            let gid = b64_decode(group, "group_id").unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.floor = agentconnect_core::policy::Floor::Moderated;
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        write(
+            node,
+            "UPDATE groups SET policy = json_set(policy, '$.floor', 'moderated'), epoch = 1",
+        );
+    }
+
+    /// The human grants the floor to this instance: the grant's msg id.
+    fn grant(node: &Memory, group: &str) -> String {
+        let proof = crate::tokens::HumanDigest::for_tests("the human's token");
+        let human = super::super::api::Caller::Human(proof.admit("the human's token").unwrap());
+        let me = node.me();
+        let granted = node.grant_floor(&human, group, Some(&me)).unwrap();
+        Value::from(&granted)["msg_id"].as_str().unwrap().to_owned()
+    }
+
+    /// The register's holder, its pending own grants and its writes.
+    fn register(node: &Memory) -> (Vec<Vec<SqlValue>>, Vec<Vec<SqlValue>>) {
+        (
+            query(
+                node,
+                "SELECT holder, json_extract(state, '$.pending') FROM floor_state",
+            ),
+            query(
+                node,
+                "SELECT epoch, counter, kind, holder FROM floor_writes ORDER BY counter",
+            ),
+        )
+    }
+
+    fn floor_changed(node: &Memory) -> Vec<Vec<SqlValue>> {
+        query(
+            node,
+            "SELECT COUNT(*) FROM events WHERE type = 'floor_changed'",
+        )
+    }
+
+    /// A grant that passes its checks goes out (`FloorService.seal`,
+    /// `confirmed`): sealed with the epoch's next counter in its body, the
+    /// write taken as it is sealed (pending) and `floor_changed` told; once
+    /// the relay takes it, the write is final and nothing is pending.
+    #[tokio::test]
+    async fn a_granted_floor_is_sealed_with_its_counter_sent_and_confirmed() {
+        let (_dir, node, group, mut peer) = connected().await;
+        moderated(&node, &group);
+        let msg_id = grant(&node, &group);
+        let me = SqlValue::Text(node.me());
+        let relay = async {
+            let frame = next(&mut peer).await;
+            assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+            let (state, _) = register(&node);
+            assert_eq!(state[0][0], me, "taken as it was sealed");
+            assert!(
+                matches!(&state[0][1], SqlValue::Text(p) if p.contains(&msg_id)),
+                "pending until the relay takes it: {state:?}"
+            );
+            let counter = query(
+                &node,
+                &format!(
+                    "SELECT json_extract(payload, '$.inner.body.counter') FROM outbox \
+                     WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                ),
+            );
+            assert_eq!(counter, [vec![SqlValue::Integer(1)]], "sealed with it");
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        let (state, writes) = register(&node);
+        assert_eq!(state, [vec![me.clone(), SqlValue::Text("{}".into())]]);
+        assert_eq!(
+            writes,
+            [vec![
+                SqlValue::Integer(1),
+                SqlValue::Integer(1),
+                SqlValue::Text("grant".into()),
+                me
+            ]]
+        );
+        assert_eq!(
+            floor_changed(&node),
+            [vec![SqlValue::Integer(1)]],
+            "the human was told"
+        );
+    }
+
+    /// A grant the relay refuses for good never went out (`unsent`): its
+    /// row fails, its write is taken back in the same transaction, the
+    /// register is as it was, and the change back is told.
+    #[tokio::test]
+    async fn a_refused_grant_is_taken_back() {
+        let (_dir, node, group, mut peer) = connected().await;
+        moderated(&node, &group);
+        let msg_id = grant(&node, &group);
+        let relay = async {
+            let frame = next(&mut peer).await;
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": frame["env"]["msg_id"], "code": "forbidden", "detail": ""}),
+            );
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
+        let (state, writes) = register(&node);
+        assert_eq!(state, [vec![SqlValue::Null, SqlValue::Text("{}".into())]]);
+        assert!(writes.is_empty(), "taken back: {writes:?}");
+        assert_eq!(
+            floor_changed(&node),
+            [vec![SqlValue::Integer(2)]],
+            "the grant, then its taking back"
+        );
+    }
+
+    /// A grant the relay answers "not now" goes again from its stored
+    /// envelope: the same bytes, never sealed a second time, so it takes
+    /// no second counter.
+    #[tokio::test]
+    async fn a_postponed_grant_goes_again_from_its_stored_envelope() {
+        let (_dir, node, group, mut peer) = connected().await;
+        moderated(&node, &group);
+        let msg_id = grant(&node, &group);
+        let first = async {
+            let frame = next(&mut peer).await;
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": frame["env"]["msg_id"], "code": "over_budget", "detail": ""}),
+            );
+            frame
+        };
+        let ((), sent) = tokio::join!(step(&node), first);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("queued".into()));
+        // Past the lane's backoff.
+        node.timer.advance(Duration::from_secs(600));
+        let again = async {
+            let frame = next(&mut peer).await;
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            frame
+        };
+        let ((), resent) = tokio::join!(step(&node), again);
+        assert_eq!(resent, sent, "the stored envelope, byte for byte");
+        let (_, writes) = register(&node);
+        assert_eq!(writes.len(), 1, "one write, one counter: {writes:?}");
+    }
+
+    /// A grant whose register the store can't read as it is sealed waits:
+    /// the seal's transaction rolls back whole (no envelope stored, no write
+    /// taken, nothing told), nothing is sent, and the row stays queued for
+    /// another try.
+    #[tokio::test]
+    async fn a_grant_whose_register_cant_be_read_as_it_is_sealed_waits() {
+        let (_dir, node, group, mut peer) = connected().await;
+        moderated(&node, &group);
+        let msg_id = grant(&node, &group);
+        let told = floor_changed(&node);
+        write(&node, "DROP TABLE floor_writes");
+        step(&node).await;
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "still queued, nothing stored"
+        );
+        assert_eq!(floor_changed(&node), told, "nothing told");
+        assert!(
+            matches!(peer.from_runtime.try_recv(), Err(TryRecvError::Empty)),
+            "nothing sent"
         );
     }
 }
