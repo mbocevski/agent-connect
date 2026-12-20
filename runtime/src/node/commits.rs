@@ -866,6 +866,33 @@ mod tests {
         );
     }
 
+    /// An own commit confirmed in the core but not yet followed to its end
+    /// leaves its confirmation in the core's journal, under its key only:
+    /// the next run finds it there and replays it instead of sending again.
+    #[tokio::test]
+    async fn a_confirmation_not_yet_followed_is_found_in_the_journal() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let out = c
+            .core(&group, |c, g| g.update(c))
+            .map_err(Call::core_error)
+            .unwrap();
+        let key = crate::envelope::journal_key(&node.mailbox(), &out.msg_id);
+        let env = pyjson::loads(
+            json!({"sender": node.mailbox(), "msg_id": out.msg_id, "group_id": group})
+                .to_string()
+                .as_bytes(),
+            4,
+        )
+        .unwrap();
+        c.confirm_pending_commit(&group, &out.msg_id, &key, &env)
+            .unwrap();
+        assert_eq!(c.journal_confirms(&key), Ok(true));
+        let other = crate::envelope::journal_key(&node.mailbox(), "another");
+        assert_eq!(c.journal_confirms(&other), Ok(false));
+        node.stop().await;
+    }
+
     /// A commit the relay refuses for good, end to end through the commit
     /// host: the row fails, the pending commit is discarded, and the
     /// group's refusal follows: `unknown_group` leaves the group out of
