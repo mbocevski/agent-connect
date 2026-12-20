@@ -245,10 +245,14 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
         if let Some(port) = seamed.get() {
             return Err(NotBuilt::Retry(seam(port)));
         }
-        // The store's failure, or a stopped node: not now, uncounted, as any
-        // builder's read.
+        // The transaction's own failure (the store's, a stopped node): not
+        // now, uncounted, as the succession's and a knock's Add builders
+        // take theirs; a row that isn't the store's shape isn't built.
         let policy = planned
-            .map_err(|_| NotBuilt::Retry(Stop::Transient))?
+            .map_err(|f| match super::outbox::stop_of(f) {
+                Stop::Error(_) => NotBuilt::Other,
+                stop => NotBuilt::Retry(stop),
+            })?
             .map_err(policy_not_built)?;
         // A policy the core refuses to read is refused as malformed, as the
         // Python's set_policy's from_json does: not built.
@@ -719,8 +723,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 /// How the commit runner takes a policy change the groups' builder didn't
 /// plan (`_build_commit`): one the policy already has is benign (nothing to
 /// tell), one this member may not make refused, any other refusal or a row
-/// that isn't the store's shape not built, and a failure that may pass
-/// tried again, counted toward the row's tries.
+/// that isn't the store's shape not built, and a failure the builder reports
+/// as it is tried again, counted toward the row's tries, as a join's Add's
+/// is ([`add_not_built`]).
 fn policy_not_built(e: GroupError) -> NotBuilt {
     match e {
         GroupError::Refused(e) if e.code == crate::groups::UNCHANGED => NotBuilt::Benign,
@@ -1530,6 +1535,63 @@ mod tests {
             assert!(sent.is_empty(), "{intent}");
         }
         assert_eq!(epoch(&node, &group), before, "nothing committed");
+    }
+
+    /// A policy change by a member who may not make it (a peer owns the
+    /// group and this instance is no admin): the core refuses it, and its
+    /// row ends refused (`not_permitted`), nothing sent or committed.
+    #[tokio::test]
+    async fn a_policy_change_this_member_may_not_make_is_refused() {
+        use agentconnect_core::group::Client;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+
+        let (_dir, node, group, mut peer) = connected().await;
+        let gid = b64_decode(&group, "group_id").unwrap();
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let rng = Rng::for_test("node-commit-policy-owner");
+            let id = Identity::generate(&rng).unwrap();
+            let joiner = Client::new(
+                MemoryStore::new(),
+                Rng::for_test("node-commit-policy-owner-client"),
+                id.create_instance(&rng, client.clock()).unwrap(),
+                std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
+                    std::time::Duration::from_hours(482_136),
+                )),
+            )
+            .unwrap();
+            let invite = Invite::create(
+                client.rng(),
+                client.clock(),
+                "relay.example.org",
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+            let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+            let verified = client
+                .verify_join_request(&request, &invite, &request.mailbox_id)
+                .unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.add_member(&client, &verified, &invite, true).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.owner = joiner.instance().identity().to_owned();
+            policy.admins = Vec::new();
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        let before = epoch(&node, &group);
+        let seq = queue_commit(
+            &node,
+            &group,
+            r#"{"type": "policy", "changes": {"floor": "moderated"}}"#,
+        );
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Failed("not_permitted".into())));
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(epoch(&node, &group), before, "nothing committed");
+        assert!(!Committer::new(&node).has_pending_commit(&group).unwrap());
     }
 
     /// How the groups' builder's answer ends a policy commit's row, as
