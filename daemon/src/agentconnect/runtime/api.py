@@ -1678,6 +1678,11 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     ),
     (
         409,
+        "too_many_joins",
+        "Accept: the agent already has 64 pending joins; the human's accepts aren't capped.",
+    ),
+    (
+        409,
         "listing_exists",
         "Publish: the runtime already has another listing; withdraw it first.",
     ),
