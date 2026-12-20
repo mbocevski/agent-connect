@@ -1378,7 +1378,7 @@ async fn a_recorded_message_is_never_recorded_again_as_unchecked() {
 /// sender. A peer starts a group and invites the node's core; its messages
 /// then come through the node: under another member's mailbox it is refused
 /// and reported, acked with nothing journalled; under its real sender the
-/// core processes it once, and the frame waits for the effects' port (N3b),
+/// core processes it once, and the frame waits for the effects' port,
 /// unacked, its journal entry pending, a redelivery replaying it; and bytes
 /// that aren't an MLS message are acked and dropped, with no inbox row.
 #[tokio::test]

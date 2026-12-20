@@ -16,8 +16,9 @@
 //!
 //! What the node doesn't run yet fails closed, each naming the port that
 //! fills it ([`super::inbound::not_ported`]): a knock (the knocks' port),
-//! and a message's effects and its failing alone (N3b). Their frames wait
-//! unacked. A Welcome is the joiner's side's ([`super::joiner`]). Until
+//! and a message's effects and its failing alone (the effects' port).
+//! Their frames wait unacked. A Welcome is the joiner's side's
+//! ([`super::joiner`]). Until
 //! the knocks' port says whether a knock waits, a Welcome may always still
 //! come, so a message for a group this node doesn't hold is parked,
 //! unacked, and follows the Welcome that joins its group; past the

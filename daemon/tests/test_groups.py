@@ -219,7 +219,7 @@ def test_journal_entries_say_their_summaries_report_leaves() -> None:
     assert "ct" not in ctx["env"]
 
 
-# -- roles and the policy (G2, G3, G11) ---------------------------------------------------
+# -- roles and the policy -----------------------------------------------------------------
 
 
 def full_policy(owner: str, **fields: Any) -> dict[str, Any]:

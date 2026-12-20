@@ -22,6 +22,14 @@ PLAN = "back" + "log"
 DOCS = "cont" + "ext7"
 GEN = "Gener" + "ated"
 KEY = "MA" + "R"
+STEP = "N" + "3b"
+LEAD = "team" + "-lead"
+REVIEWER = "security" + "-reviewer"
+TRIAGE = "ci" + "-triager"
+RELEASE = "release" + " manager"
+PORT = "por" + "ter"
+DOER = "imple" + "menter"
+CONDUCTOR = "orches" + "trator"
 
 
 @pytest.mark.parametrize(
@@ -41,6 +49,17 @@ KEY = "MA" + "R"
         f"// {KEY}-9: a proxy that writes ip:port",
         f"P-{KEY}-2 holds it",
         f"see {KEY.lower()}-715 for it",
+        f"// what the node doesn't run yet fails alone ({STEP}).",
+        "/// Wakes the delivery workers (N" + "4).",
+        "# -- invites (G" + "3) and the view (G" + "8, G" + "12) --",
+        "the hidden window (N" + "1 and N" + "2)",
+        f"asked by the {LEAD}",
+        f"the {REVIEWER} verified it",
+        f"Thanks, {TRIAGE}.",
+        f"the {RELEASE} tags it",
+        f"{PORT}2 owns that seam",
+        f"the {DOER} wrote it",
+        f"the {CONDUCTOR} merges",
     ],
 )
 def test_rejects(text: str) -> None:
@@ -67,6 +86,15 @@ def test_rejects(text: str) -> None:
         "ADR-011 phase 4 and SR-30 class",
         f"a longer word, SUM{KEY}-12, is not a key",
         f"the month {KEY}ch 2026 and {KEY}-ker",
+        # Names, calls and review findings that look like a label are not one.
+        "s.drop_group(G1)",
+        "the owner's two instances (A1), so the owner keeps one",
+        "Review N5: the group name reaches the others",
+        "core/src/group/group_mode_tests.rs: G1 and G2 are groups",
+        # Ordinary uses of words that are also role names.
+        f"stopped: an {DOER} reports Ack or Retry",
+        f"and an {CONDUCTOR} would then restart a working directory",
+        "the team leads the release",
     ],
 )
 def test_allows(text: str) -> None:

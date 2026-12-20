@@ -1,6 +1,6 @@
 //! Recording events on the node: the store's side of
 //! [`emit`](crate::emit) (`Engine.emit`), and the wake-up the events
-//! worker (N4) waits on.
+//! worker waits on.
 //!
 //! Each store call is a transaction of its own, as the Python's are outside
 //! a batch. The scope events take their ids from is the node's, as

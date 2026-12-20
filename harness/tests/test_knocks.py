@@ -593,7 +593,7 @@ async def test_a_message_in_the_hidden_window_waits_for_the_agent(
     assert mine.count("member_joined") == 1
 
 
-# -- a Welcome the relay refuses for now (N5) ------------------------------------
+# -- a Welcome the relay refuses for now -----------------------------------------
 
 
 def refuse_welcomes(node: Node, times: int, code: str = "quota_exceeded") -> list[str]:

@@ -241,7 +241,10 @@ them. That rules out:
 - Session links.
 - "Generated with …" notices.
 - Robot emoji.
-- References to task trackers or internal planning tools.
+- References to task trackers or internal planning tools, their issue keys,
+  and the labels of planned steps (a letter and a number in parentheses).
+- The names of the roles that write and review the code; describe the work
+  instead.
 
 Names of products we integrate with are fine (e.g. "Claude Agent SDK" as a
 supported headless framework).
