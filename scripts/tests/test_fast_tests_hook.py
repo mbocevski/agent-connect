@@ -7,10 +7,12 @@ tests were run. Whatever isn't established runs them.
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -106,8 +108,7 @@ class Pushed:
         return ran
 
 
-@pytest.fixture
-def pushed(tmp_path: Path) -> Pushed:
+def build_pushed(tmp_path: Path) -> Pushed:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     just = bin_dir / "just"
@@ -141,6 +142,27 @@ def pushed(tmp_path: Path) -> Pushed:
     repo.git("push", "-q", "origin", "main")
     repo.git("switch", "-q", "feat")
     repo.git("fetch", "-q", "origin")
+    return repo
+
+
+_PUSHED_TEMPLATE: list[Pushed] = []
+
+
+@pytest.fixture
+def pushed(tmp_path: Path) -> Pushed:
+    """A copy of one repository, built the first time a test asks for it in this
+    process (each xdist worker builds its own): building it takes about fifteen
+    git commands, which on macOS was most of these tests' time. Each test works
+    on a copy of its own, so nothing one does reaches another."""
+    if not _PUSHED_TEMPLATE:
+        root = Path(tempfile.mkdtemp(prefix="ac-hook-template-"))
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+        _PUSHED_TEMPLATE.append(build_pushed(root))
+    made = _PUSHED_TEMPLATE[0]
+    shutil.copytree(made.tmp, tmp_path, symlinks=True, dirs_exist_ok=True)
+    repo = Pushed(tmp_path, tmp_path / "work", made.old)
+    # The one absolute path the copy still names is its own now.
+    repo.git("remote", "set-url", "origin", str(tmp_path / "origin.git"))
     return repo
 
 
