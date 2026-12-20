@@ -134,6 +134,22 @@ class Node:
         """``volatile_keys`` are held in memory only: a secret the node
         writes while it runs is lost when it stops. For tests until the
         persistent keystores; no host starts a node with them."""
+    @staticmethod
+    def _open_for_testing(
+        tables_json: str,
+        *,
+        config_path: str | os.PathLike[str],
+        root_owned: bool,
+        environ: dict[str, str],
+        volatile_keys: dict[str, bytes],
+        seed: int,
+        now_secs: float,
+        holder: str = "daemon",
+    ) -> Node:
+        """**Tests only** (the test-hooks build): seeded randomness and a
+        clock the test drives."""
+    def _advance_for_testing(self, seconds: float) -> None:
+        """**Tests only**: move a test node's clock forward."""
     @property
     def me(self) -> str: ...
     @property
@@ -141,6 +157,8 @@ class Node:
     def start(
         self, rules_active: bool, serves_restricted: bool, *, deliveries: bool = False
     ) -> None: ...
+    def serve(self) -> None:
+        """Serve the local API on the node's socket, once it started."""
     def stop(self) -> Awaitable[None]: ...
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(

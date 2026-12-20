@@ -1,0 +1,221 @@
+"""The Rust node's local API on its socket (`Node.serve`), as the Python
+daemon serves it: the runtime's own server and route table, the socket bound
+0600 and never over another file, each request admitted by its token, the
+socket gone once the node stops. With the test hooks, a node opens with
+seeded keys and a clock the test drives.
+
+Each node opens a fresh data directory with volatile keys. Nothing listens
+on the relay's address, so its link only retries, except where a test takes
+the harness's relay."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import stat
+import tempfile
+import time
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import agentconnect_core as ac
+from agentconnect.sockets import bind_path
+from agentconnect_harness.relay import RelayProcess
+
+START = 1_800_000_000
+
+
+def _tables(data: Path, relay: tuple[str, str] = ("ws://127.0.0.1:9", "relay.test")) -> str:
+    return json.dumps(
+        {
+            "relay": {"url": relay[0], "host": relay[1]},
+            "daemon": {"data_dir": str(data)},
+        }
+    )
+
+
+def _open(
+    data: Path,
+    seed: int = 7,
+    now: float = START,
+    relay: tuple[str, str] = ("ws://127.0.0.1:9", "relay.test"),
+) -> ac.Node:
+    return ac.Node._open_for_testing(
+        _tables(data, relay),
+        config_path=data.parent / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={},
+        seed=seed,
+        now_secs=now,
+    )
+
+
+async def _request(
+    sock: Path, method: str, path: str, token: str | None, body: Any = None
+) -> tuple[int, dict[str, Any]]:
+    """One request over the socket, as a client sends it: the answer's
+    status and JSON."""
+    reader, writer = await asyncio.open_unix_connection(str(bind_path(sock)))
+    payload = b"" if body is None else json.dumps(body).encode()
+    head = [f"{method} {path} HTTP/1.1", "Host: localhost", f"Content-Length: {len(payload)}"]
+    if token is not None:
+        head.append(f"Authorization: Bearer {token}")
+    if body is not None:
+        head.append("Content-Type: application/json")
+    writer.write(("\r\n".join(head) + "\r\n\r\n").encode() + payload)
+    await writer.drain()
+    raw = await reader.read()
+    writer.close()
+    status_line, _, rest = raw.partition(b"\r\n")
+    _, _, answer = rest.partition(b"\r\n\r\n")
+    return int(status_line.split()[1]), json.loads(answer)
+
+
+@pytest.fixture
+def short(tmp_path: Path) -> Iterator[Path]:
+    """A short directory for the data: the socket goes in it, and a long
+    path is bound elsewhere (`bind_path`)."""
+    d = Path(tempfile.mkdtemp(prefix="ac-"))
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.fixture
+async def served(short: Path) -> AsyncIterator[tuple[ac.Node, Path, Path]]:
+    data = short / "data"
+    node = _open(data)
+    node.start(rules_active=False, serves_restricted=False)
+    node.serve()
+    try:
+        yield node, data, data / "agentconnectd.sock"
+    finally:
+        await node.stop()
+
+
+async def test_the_node_serves_its_api_on_a_private_socket(
+    served: tuple[ac.Node, Path, Path],
+) -> None:
+    """The socket is where the Python daemon puts it, mode 0600; a request
+    with the human's token is answered by the node's own route table; one
+    with no token, or another token, is refused before any route runs."""
+    _, data, sock = served
+    bound = bind_path(sock)
+    assert stat.S_ISSOCK(bound.stat().st_mode)
+    assert stat.S_IMODE(bound.stat().st_mode) == 0o600
+    human = (data / "human-token").read_text().strip()
+    code, status = await _request(sock, "GET", "/v0/status", human)
+    assert code == 200, status
+    assert status["identity"].startswith("ac:v0:")
+    for token in (None, "not-a-token"):
+        code, refused = await _request(sock, "GET", "/v0/status", token)
+        assert code == 401, refused
+        assert refused["code"] == "auth_failed"
+
+
+async def test_a_timestamped_route_follows_the_test_clock(short: Path, relay: RelayProcess) -> None:
+    """A test node's clock starts where the test says and moves only when it
+    is advanced: the last time it was online, while its link is up, and an
+    invite's expiry follow it. On the harness's relay, with its clock
+    started at the real time (the relay checks a signature's time)."""
+    start = int(time.time())
+    data = short / "data"
+    node = _open(data, now=start, relay=(relay.ws_url, relay.host))
+    node.start(rules_active=False, serves_restricted=False)
+    node.serve()
+    sock = data / "agentconnectd.sock"
+    human = (data / "human-token").read_text().strip()
+    try:
+
+        async def status() -> dict[str, Any]:
+            code, answer = await _request(sock, "GET", "/v0/status", human)
+            assert code == 200, answer
+            return answer
+
+        async def connected() -> None:
+            # The node has no pulse to wait on: polled, as TESTING.md says.
+            while not (await status())["relay"]["connected"]:  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(connected(), 10)
+        assert (await status())["offline"]["last_online_at"] == start
+        code, group = await _request(sock, "POST", "/v0/groups", human, {"name": "g"})
+        assert code == 200, group
+        path = f"/v0/groups/{group['group_id']}/invites"
+        code, invite = await _request(sock, "POST", path, human, {"ttl_secs": 60})
+        assert code == 200, invite
+        assert invite["expires_at"] == start + 60
+        node._advance_for_testing(100)
+        assert (await status())["offline"]["last_online_at"] == start + 100
+        code, invite = await _request(sock, "POST", path, human, {"ttl_secs": 60})
+        assert code == 200, invite
+        assert invite["expires_at"] == start + 160
+        with pytest.raises(ValueError, match="duration"):
+            node._advance_for_testing(-1)
+    finally:
+        await node.stop()
+
+
+async def test_a_seed_makes_the_same_identity(tmp_path: Path) -> None:
+    """The same seed, the same identity; another seed, another. A node on
+    the system clock can't be advanced."""
+    nodes = [_open(tmp_path / n, seed) for n, seed in (("a", 7), ("b", 7), ("c", 8))]
+    try:
+        assert nodes[0].me == nodes[1].me != nodes[2].me
+    finally:
+        for node in nodes:
+            await node.stop()
+    plain = ac.Node.open(
+        _tables(tmp_path / "d"),
+        config_path=tmp_path / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={},
+    )
+    try:
+        with pytest.raises(RuntimeError, match="system clock"):
+            plain._advance_for_testing(1)
+    finally:
+        await plain.stop()
+
+
+async def test_serving_is_refused_out_of_turn_and_stopping_removes_the_socket(
+    short: Path,
+) -> None:
+    """Serving before the start, or twice, is refused; stopping the node
+    stops the server and removes its socket."""
+    data = short / "data"
+    node = _open(data)
+    with pytest.raises(RuntimeError, match="once it started"):
+        node.serve()
+    node.start(rules_active=False, serves_restricted=False)
+    node.serve()
+    with pytest.raises(RuntimeError, match="serves already"):
+        node.serve()
+    sock = bind_path(data / "agentconnectd.sock")
+    assert sock.exists()
+    await node.stop()
+    assert not sock.exists()
+    with pytest.raises(RuntimeError, match="stopped"):
+        node.serve()
+
+
+async def test_a_file_where_the_socket_goes_is_never_replaced(short: Path) -> None:
+    """A file that isn't a socket where the socket goes is refused, as the
+    Python daemon refuses it, and left as it was."""
+    data = short / "data"
+    node = _open(data)
+    node.start(rules_active=False, serves_restricted=False)
+    sock = bind_path(data / "agentconnectd.sock")
+    sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sock.write_text("not a socket")
+    try:
+        with pytest.raises(OSError, match="not a socket"):
+            node.serve()
+        assert sock.read_text() == "not a socket"
+    finally:
+        await node.stop()
