@@ -219,3 +219,29 @@ async def test_a_file_where_the_socket_goes_is_never_replaced(short: Path) -> No
         assert sock.read_text() == "not a socket"
     finally:
         await node.stop()
+
+
+async def test_a_separate_os_user_setup_that_isnt_safe_is_never_served_open(short: Path) -> None:
+    """In the separate-OS-user mode the socket is served only through its
+    peer gate: a setup the gate refuses (a user that doesn't exist) refuses
+    to serve, and no socket is bound. Nothing a host passes picks an open
+    gate instead."""
+    data = short / "data"
+    tables = json.loads(_tables(data))
+    tables["isolation"] = {"enabled": True, "agent_users": ["no-such-user-ac"]}
+    node = ac.Node._open_for_testing(
+        json.dumps(tables),
+        config_path=short / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={},
+        seed=7,
+        now_secs=START,
+    )
+    node.start(rules_active=False, serves_restricted=False)
+    try:
+        with pytest.raises(ValueError, match="isolation"):
+            node.serve()
+        assert not bind_path(data / "agentconnectd.sock").exists()
+    finally:
+        await node.stop()

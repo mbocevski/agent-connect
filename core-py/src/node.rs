@@ -446,11 +446,13 @@ impl Node {
     /// when it serves already; `OSError` for a socket it can't bind; and
     /// `ValueError` for a separate-OS-user setup that isn't safe.
     fn serve(&self) -> PyResult<()> {
+        // The server's lock first, as `stop` takes it: a stop can't slip in
+        // between reading the node and keeping the server it starts.
+        let mut server = lock(&self.server);
         let node = self.running()?;
         if !*lock(&self.started) {
             return Err(PyRuntimeError::new_err("the node serves once it started"));
         }
-        let mut server = lock(&self.server);
         if server.is_some() {
             return Err(PyRuntimeError::new_err("the node serves already"));
         }
@@ -473,8 +475,11 @@ impl Node {
     /// directory's lock is released, all before the awaitable resolves.
     /// Stopping a stopped node does nothing.
     fn stop<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let server = lock(&self.server).take();
-        let node = lock(&self.node).take();
+        // Both taken under the server's lock, as `serve` reads them.
+        let (server, node) = {
+            let mut server = lock(&self.server);
+            (server.take(), lock(&self.node).take())
+        };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             // The server first: no request reaches a node that is stopping.
             if let Some(server) = server {
