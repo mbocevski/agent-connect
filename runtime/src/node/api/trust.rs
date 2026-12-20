@@ -412,7 +412,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    /// The service's refusal, or `500 internal`.
     pub fn succession_vote(
         &self,
         human: &Human<'_>,
@@ -428,7 +428,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    /// The service's refusal, or `500 internal`.
     pub fn succession_withdraw(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
         self.succession_route(|h| succession::withdraw(human, h, group_id).map(status))
     }
@@ -438,7 +438,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// The service's refusal, `501 not_ported`, or `500 internal`.
+    /// The service's refusal, or `500 internal`.
     pub fn succession_present(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
         self.succession_route(|h| succession::present(human, h, group_id).map(status))
     }
@@ -756,6 +756,237 @@ mod tests {
             })
             .unwrap_err();
         internal(&e);
+    }
+
+    /// The fixture's group with succession on (quorum 2), by a commit of its
+    /// own: with `admin`, its ownership handed to another identity and this
+    /// one an admin; else this one still the owner, the other its admin. The
+    /// other identity.
+    fn succession_on(node: &Native, group: &str, admin: bool) -> String {
+        succession_quorum(node, group, admin, 2)
+    }
+
+    /// [`succession_on`] with `quorum`.
+    fn succession_quorum(node: &Native, group: &str, admin: bool, quorum: u32) -> String {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use agentconnect_core::clock::FakeClock;
+        use agentconnect_core::group::Client;
+        use agentconnect_core::rng::Rng;
+        use agentconnect_core::{Identity, Invite, MemoryStore};
+
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let raw = agentconnect_core::encoding::b64_decode(group, "group").unwrap();
+        // The other identity, a member of the group in the core.
+        let rng = Rng::for_test("node-succession-other");
+        let id = Identity::generate(&rng).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node-succession-other-client"),
+            id.create_instance(&rng, client.clock()).unwrap(),
+            Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(&raw).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        let other = joiner.instance().identity().to_owned();
+        let mut g = client.load_group(&raw).unwrap().unwrap();
+        let mut policy = g.policy().unwrap();
+        policy.succession = Some(agentconnect_core::policy::Succession { quorum });
+        if admin {
+            policy.admins = vec![node.me()];
+            policy.owner.clone_from(&other);
+        } else {
+            policy.admins = vec![other.clone()];
+        }
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        other
+    }
+
+    /// The outbox's queued rows past the first `after` (the fixture's own):
+    /// each one's kind and payload.
+    fn outbox(node: &Native, after: usize) -> Vec<(String, Value)> {
+        node.transact(None, |t| {
+            t.stored(|tx| crate::store::outbox::in_state(tx, "queued"))
+        })
+        .unwrap()
+        .into_iter()
+        .skip(after)
+        .map(|row| (row.kind.clone(), Value::from(&row.payload)))
+        .collect()
+    }
+
+    /// The group's succession round in the core.
+    fn round(node: &Native, group: &str) -> u64 {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let raw = agentconnect_core::encoding::b64_decode(group, "group").unwrap();
+        let g = client.load_group(&raw).unwrap().unwrap();
+        g.policy().unwrap().succession_round
+    }
+
+    /// This instance's last inner `seq`.
+    fn last_seq(node: &Native) -> i64 {
+        node.tx(|tx| crate::store::kv::get(tx, "inner_seq"))
+            .unwrap()
+            .map_or(0, |s| s.parse().unwrap())
+    }
+
+    /// An admin's vote on the node (`SuccessionService.vote`): signed with
+    /// this identity's key, kept, and queued to every member as the human's
+    /// `control.succession_vote`, under the next inner `seq` and a fresh
+    /// message id.
+    #[tokio::test]
+    async fn an_admins_vote_is_signed_kept_and_queued_to_every_member() {
+        let (_dir, node, group) = node();
+        let owner = succession_on(&node, &group, true);
+        let (queued, seq) = (outbox(&node, 0).len(), last_seq(&node));
+        let human = HumanDigest::for_tests(TOKEN);
+        let human = human.admit(TOKEN).unwrap();
+        let me = node.me();
+        let answer = node
+            .succession_vote(&human, &group, &me, Some(&owner))
+            .unwrap();
+        let answer = Value::from(&answer);
+        assert_eq!(answer["group_id"], json!(group));
+        assert_eq!(answer["old_owner"], json!(owner));
+        assert_eq!(answer["new_owner"], json!(me));
+        assert_eq!(answer["round"], json!(round(&node, &group)));
+        let queued = outbox(&node, queued);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        let (kind, payload) = &queued[0];
+        assert_eq!(kind, "app");
+        let inner = &payload["inner"];
+        assert_eq!(inner["kind"], json!(crate::succession::KIND));
+        assert_eq!(inner["sender"], json!(me));
+        assert_eq!(inner["to"], json!(["*"]));
+        assert_eq!(
+            (&inner["origin"], &inner["hop"]),
+            (&json!("human"), &json!(0))
+        );
+        assert_eq!(inner["seq"], json!(seq + 1));
+        let vote = &inner["body"]["vote"];
+        assert_eq!(
+            (&vote["voter"], &vote["new_owner"]),
+            (&json!(me), &json!(me))
+        );
+        // Signed: the route verifies the vote before it queues it.
+        assert!(vote["sig"].is_string(), "{vote}");
+        let msg_id = payload["msg_id"].as_str().unwrap();
+        assert_eq!(
+            agentconnect_core::encoding::b64_decode(msg_id, "msg_id")
+                .unwrap()
+                .len(),
+            16
+        );
+        let kept = node
+            .tx(|tx| {
+                tx.query(
+                    "SELECT voter, new_owner FROM succession_votes WHERE group_id = ?",
+                    &[crate::platform::SqlValue::Text(group.clone())],
+                )
+            })
+            .unwrap();
+        assert_eq!(kept.len(), 1, "the vote is kept");
+    }
+
+    /// The human's vote that completes its own pair's quorum queues the
+    /// succession commit at once, with the app message (`_on_quorum_change`):
+    /// the delay is the old owner's window, and this human's vote is for
+    /// that pair.
+    #[tokio::test]
+    async fn a_vote_that_completes_its_quorum_commits_at_once() {
+        let human = HumanDigest::for_tests(TOKEN);
+        let human = human.admit(TOKEN).unwrap();
+        let (_dir, node, group) = node();
+        let owner = succession_quorum(&node, &group, true, 1);
+        let queued = outbox(&node, 0).len();
+        let me = node.me();
+        node.succession_vote(&human, &group, &me, Some(&owner))
+            .unwrap();
+        let queued = outbox(&node, queued);
+        let kinds: Vec<&str> = queued.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(kinds, ["app", "commit"], "{queued:?}");
+        assert_eq!(
+            queued[1].1["intent"],
+            json!({"type": "succession", "old_owner": owner, "new_owner": me})
+        );
+    }
+
+    /// An admin's withdraw and the owner's present commit are queued as the
+    /// group's commits, each with its intent (`SuccessionService.withdraw`,
+    /// `.present`).
+    #[tokio::test]
+    async fn a_withdraw_and_a_present_queue_their_commits() {
+        let human = HumanDigest::for_tests(TOKEN);
+        let human = human.admit(TOKEN).unwrap();
+        for (admin, intent) in [(true, "withdraw_votes"), (false, "present")] {
+            let (_dir, node, group) = node();
+            succession_on(&node, &group, admin);
+            let queued = outbox(&node, 0).len();
+            let answer = if admin {
+                node.succession_withdraw(&human, &group)
+            } else {
+                node.succession_present(&human, &group)
+            };
+            assert_eq!(
+                Value::from(&answer.unwrap()),
+                json!({"status": "committing"})
+            );
+            let queued = outbox(&node, queued);
+            assert_eq!(queued.len(), 1, "{intent}: {queued:?}");
+            assert_eq!(queued[0].0, "commit", "{intent}");
+            assert_eq!(queued[0].1["intent"], json!({"type": intent}), "{intent}");
+        }
+    }
+
+    /// A group that isn't active, or one a connection's ending has stopped
+    /// (`_refuse_if_ending(held=True)`), takes no vote and no commit:
+    /// nothing is kept or queued.
+    #[tokio::test]
+    async fn a_group_that_is_ending_takes_no_vote_or_commit() {
+        let human = HumanDigest::for_tests(TOKEN);
+        let human = human.admit(TOKEN).unwrap();
+        for (setup, code) in [
+            ("UPDATE groups SET status = 'left'", "not_found"),
+            (
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, ending) \
+                 SELECT group_id, 'ac:v0:ending', 'r', 'pin', 'knock', 'q', 'h', 0, 1 FROM groups",
+                "not_sent",
+            ),
+        ] {
+            let (_dir, node, group) = node();
+            let owner = succession_on(&node, &group, true);
+            let queued = outbox(&node, 0).len();
+            run_sql(&node, setup);
+            let me = node.me();
+            for e in [
+                node.succession_vote(&human, &group, &me, Some(&owner)),
+                node.succession_withdraw(&human, &group),
+                node.succession_present(&human, &group),
+            ]
+            .map(Result::unwrap_err)
+            {
+                assert_eq!(e.code, code, "{setup}: {e:?}");
+            }
+            assert_eq!(outbox(&node, queued), vec![], "{setup}");
+        }
     }
 
     /// The fixture's group, its floor moderated by a commit of its own.
