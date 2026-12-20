@@ -9,8 +9,9 @@
 //! local API route's transaction: the group to send to, the core's signed
 //! introduction, the inner message with its `seq`, and the queued message,
 //! the outbox woken once it commits.
-//! What isn't ported yet is a seam: the group's freshness, and the check
-//! that the standing rules count (the start-up isolation check). A seam
+//! Whether the group is stale is freshness's, read on the same
+//! transaction. What isn't ported yet is a seam: the check that the
+//! standing rules count (the start-up isolation check). A seam
 //! records which port it hit ([`IntroHost::seam`]) and fails, so the
 //! transaction rolls back and the message or route waits for that port.
 //! Until the standing rules count here (the start-up isolation check, which
@@ -53,13 +54,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> IntroHost<'b, 'a, T, M>
     /// The port a seam hit, if one did: the first one.
     pub(super) fn seam(&self) -> Option<&'static str> {
         self.seam.get()
-    }
-
-    fn hit(&self, port: &'static str) -> StorageError {
-        if self.seam.get().is_none() {
-            self.seam.set(Some(port));
-        }
-        StorageError::NotPorted(port)
     }
 
     fn fail(&self, e: StorageError) {
@@ -174,10 +168,11 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         }
     }
 
-    /// `Freshness.is_stale`: the freshness port.
-    fn is_stale(&self, _: &str) -> bool {
-        let _ = self.hit("freshness");
-        true
+    /// `Freshness.is_stale`, on the route's transaction: a group whose
+    /// freshness can't be read is stale, never fresh.
+    fn is_stale(&self, group_id: &str) -> bool {
+        let tx = self.t.lend();
+        self.t.node.is_stale_in(&**tx, group_id)
     }
 
     fn require_rules_active(&self) -> Result<(), ApiError> {

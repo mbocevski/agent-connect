@@ -1771,10 +1771,12 @@ mod tests {
             })
             .unwrap();
             assert_eq!(host.refuse_if_ending(&group).unwrap_err().code, "not_sent");
-            assert!(host.is_stale(&group));
+            // A group without freshness is never stale; whether one is, is
+            // freshness's, read on the route's transaction.
+            assert!(!host.is_stale(&group));
             // Rules aren't active on this node: refused, not a seam.
             assert_eq!(host.require_rules_active().unwrap_err().status, 409);
-            assert_eq!(host.seam(), Some("freshness"), "the first one");
+            assert_eq!(host.seam(), None);
             Err::<(), _>(not_ported("test"))
         })
         .unwrap_err();
@@ -1784,6 +1786,63 @@ mod tests {
     /// two: signed, queued with the transaction and the outbox woken once
     /// it commits. Its inner message's `seq` that couldn't be read fails
     /// the queueing.
+    /// A human's introduction in a stale group (SPEC 9.5: its freshness set,
+    /// no peer heard) is refused `409 stale` with nothing queued, unless
+    /// confirmed: then it goes, its answer `stale` with the warning. A group
+    /// whose freshness can't be read is stale, never fresh. The agent's
+    /// isn't asked about it: it waits in the outbox as its content does.
+    #[tokio::test]
+    async fn a_humans_introduction_in_a_stale_group_needs_confirming() {
+        use crate::introductions::Asker;
+        let (_dir, node, group) = node();
+        let (peer, introduced) = (identity_for("peer"), identity_for("introduced"));
+        let write = |sql: &str| {
+            node.transact(None, |t| t.stored(|tx| tx.execute(sql, &[]).map(drop)))
+                .unwrap();
+        };
+        write(&format!(
+            "INSERT INTO members (group_id, identity, role, verified, instances) \
+             VALUES ('{group}', '{peer}', 'member', 0, '[]')"
+        ));
+        write(&format!(
+            "INSERT INTO kv (key, value) VALUES ('introductions/agent_allowed', '[\"{group}\"]')"
+        ));
+        write(
+            "UPDATE groups SET policy = json_set(policy, '$.freshness', \
+             json('{\"interval\": 60, \"identities\": 1}'))",
+        );
+        let introductions = || {
+            query(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE payload LIKE '%control.introduction%'",
+            )
+        };
+        let digest = crate::tokens::HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        let refused = node
+            .introduce(Asker::Human(&human), &group, &introduced, false)
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (409, "stale"));
+        assert_eq!(introductions(), [[SqlValue::Integer(0)]], "nothing queued");
+        let sent = node
+            .introduce(Asker::Human(&human), &group, &introduced, true)
+            .unwrap();
+        assert_eq!(sent.get("stale"), Some(&Json::Bool(true)));
+        assert!(sent.get("warning").is_some());
+        assert_eq!(introductions(), [[SqlValue::Integer(1)]]);
+        let agents = node
+            .introduce(Asker::Agent, &group, &introduced, false)
+            .unwrap();
+        assert_eq!(agents.get("stale"), None, "the agent's isn't asked");
+        assert_eq!(introductions(), [[SqlValue::Integer(2)]]);
+        // Freshness that can't be read is stale.
+        write("UPDATE groups SET policy = json_set(policy, '$.freshness', 5)");
+        let refused = node
+            .introduce(Asker::Human(&human), &group, &introduced, false)
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (409, "stale"));
+    }
+
     #[tokio::test]
     async fn an_introduction_is_signed_and_queued_on_the_routes_transaction() {
         use crate::introductions::{self, Asker, IntroductionsHost};
