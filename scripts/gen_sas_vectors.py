@@ -779,7 +779,14 @@ def _run_op(sc: SasScenario) -> None:  # noqa: PLR0911, PLR0912, PLR0915 - one b
         elif op == "sealed":
             # As the outbox seals: once per message, and never one stale()
             # drops (a reveal of a run that ended keeps its nonce unspent).
-            if svc.stale(meta, w.epoch) or meta in sc.sealed:
+            if svc.stale(meta, w.epoch):
+                return
+            if meta in sc.sealed:
+                # Sent again from its stored envelope, it is heard once more
+                # before the send: a run that heard it, or that ended, is
+                # left as it is.
+                svc.on_sealed(meta)
+                sc.record("on_sealed", {"meta": meta}, None)
                 return
             sc.sealed.append(meta)
             given = meta if rng.random() < 0.95 else None
@@ -1467,6 +1474,24 @@ def _story_tombstones(st: Story) -> None:
     labels(run.run_id)
 
 
+def _story_sealed_again(st: Story) -> None:
+    """A reveal sent again from its stored envelope is heard again before
+    the send: a run that heard its seal and has its code is left as it is,
+    and so is one that ended before its seal was heard."""
+    run, inst = st.start(), st.insts[0]
+    st.done(run, inst)
+    st.human("view", run)
+    st.sealed(run)
+    st.human("view", run)
+    st.tick(601)
+    other = st.start()
+    st.commit(inst)
+    st.sent(other)  # paired, its reveal queued
+    st.human("cancel", other)
+    st.sealed(other)
+    st.human("view", other)
+
+
 STORIES = (
     _story_shapes,
     _story_no_restart_when_stopped,
@@ -1500,6 +1525,7 @@ STORIES = (
     _story_tombstones,
     _story_revealed_epoch,
     _story_epoch_after_begin,
+    _story_sealed_again,
 )
 
 

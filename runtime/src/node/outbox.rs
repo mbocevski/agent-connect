@@ -1734,7 +1734,10 @@ pub(super) mod tests {
     /// A reveal whose seal committed (its envelope stored, its MLS
     /// generation spent) and whose `on_sealed` then failed is postponed,
     /// unsent. Run again, it goes out from the stored envelope, never
-    /// sealed a second time, and reaches the relay once.
+    /// sealed a second time, and reaches the relay once. Its code had taken
+    /// the nonce when the step failed, so the rollback ended the run; the
+    /// run hears the seal again before that send, and an ended run is left
+    /// as it is.
     #[tokio::test]
     async fn a_sealed_row_whose_sas_step_failed_goes_once_from_its_stored_envelope() {
         use agentconnect_core::encoding::{b64, b64_decode};
@@ -1818,6 +1821,11 @@ pub(super) mod tests {
         assert!(
             matches!(relay.from_runtime.try_recv(), Err(TryRecvError::Empty)),
             "sent once"
+        );
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM events WHERE type = 'sas_code'"),
+            [[SqlValue::Integer(0)]],
+            "ended, with no code"
         );
     }
 

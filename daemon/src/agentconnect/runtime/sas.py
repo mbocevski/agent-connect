@@ -786,7 +786,10 @@ class SasService:
         if meta is None or meta.get("kind") != SAS_REVEAL:
             return
         run = self._runs.get(str(meta.get("run")))
-        if run is None or run.revealed:
+        # Heard once: a run that already heard its seal, or one that ended,
+        # is left as it is when its row goes out again from the stored
+        # envelope.
+        if run is None or run.revealed or not run.under_way:
             return
         run.revealed = True
         LOG.info("sas_revealed", group=log.hid(run.group_id))
