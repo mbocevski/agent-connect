@@ -388,7 +388,7 @@ class GroupService:
         gid = unb64(group_id)
         policy = json.loads(self._client.policy(gid))
         epoch = self._client.epoch(gid)
-        # The epoch each instance was first seen in (G8), kept while it stays;
+        # The epoch each instance was first seen in, kept while it stays;
         # by id and mailbox, so a leaf repeating an id never inherits it.
         seen = {
             (str(i["instance_id"]), str(i.get("mailbox_id", ""))): int(i.get("joined_epoch", 0))

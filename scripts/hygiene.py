@@ -36,6 +36,10 @@ ALLOWED_PHRASES: tuple[str, ...] = (
     # The Claude Agent SDK's package and the example directory named after it.
     "claude-agent-sdk",
     "claude_agent_sdk",
+    # Ordinary uses of words that are also the team's role names: a type that
+    # implements a trait, and a container manager restarting a service.
+    "an implementer reports",
+    "an orchestrator would then restart",
 )
 
 # The GitHub login of Dependabot as the API reports it (`dependabot[bot]`) and as
@@ -60,6 +64,19 @@ FORBIDDEN: tuple[tuple[str, str], ...] = (
     # The team's issue keys (its three-letter project code, a dash and digits) stay out of
     # the repository. Only that exact form, as whole words: `ML-KEM-768` doesn't match.
     (r"\bM[A]R-\d+\b", "issue key"),
+    # The labels of planned steps: a letter (N, G, K) and a number, maybe a
+    # letter after it, in parentheses, alone or in a list.
+    # Not right after a name, so a call such as `drop(G1)` is code, not a label.
+    (
+        r"(?<![\w.])\([NGK]\d{1,2}[a-c]?(?:(?:,\s*|\s+and\s+)[NGK]\d{1,2}[a-c]?)*\)",
+        "step label",
+    ),
+    # The team's role names stay out of the repository.
+    (
+        r"\b(t[e]am[- ]lead|security[- ]r[e]viewer|ci[- ]tr[i]ager|release[- ]m[a]nager"
+        r"|p[o]rter\d*|impl[e]menter|[o]rchestrator)\b",
+        "role name",
+    ),
 )
 
 _ALLOWED = [re.compile(re.escape(p), re.IGNORECASE) for p in ALLOWED_PHRASES]
@@ -145,7 +162,8 @@ def main(argv: list[str]) -> int:
         print(f"{f.where}:{f.line}: {f.reason}: {f.text}", file=sys.stderr)
     if findings:
         print(
-            "error: remove AI-tool attribution / internal tooling references (see AGENTS.md).",
+            "error: remove AI-tool attribution / internal tooling references, step labels and "
+            "role names (see AGENTS.md).",
             file=sys.stderr,
         )
         return 1

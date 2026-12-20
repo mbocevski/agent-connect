@@ -1964,7 +1964,7 @@ async def test_a_welcome_from_a_broken_owner_is_refused(world: World, how: str) 
     assert k.engine.store.knock_secret(knock_id) is None
 
 
-# -- the hidden window, finished (N1, N2) ----------------------------------------------
+# -- the hidden window, finished -------------------------------------------------------
 
 
 async def test_events_of_the_hidden_window_reach_the_agent_once_the_knocker_is_in(

@@ -43,7 +43,7 @@ pub(super) struct InboundState {
     caught_up: AtomicU64,
     /// The connection the last frame given up came on.
     gave_up: AtomicU64,
-    /// Wakes the delivery workers (N4).
+    /// Wakes the delivery workers.
     delivery_wake: Notify,
     /// The delivery workers' wake-ups, for the node's own checks.
     delivery_wakes: AtomicU64,

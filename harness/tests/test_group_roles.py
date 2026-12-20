@@ -64,7 +64,7 @@ def roles(node: Node, gid: str) -> list[tuple[str, str, str]]:
     return sorted((d["identity"], d["from"], d["to"]) for d in data(node, "role_changed"))
 
 
-# -- multi-use invites (G10) -----------------------------------------------------------------
+# -- multi-use invites -----------------------------------------------------------------------
 
 
 async def test_three_members_join_by_one_multi_use_invite_and_converge(
@@ -130,7 +130,7 @@ async def test_a_full_group_keeps_a_join_waiting_for_the_human(cluster: Cluster)
     await converged([a, c], gid)
 
 
-# -- the lifecycle: roles, removal, leave, transfer (G3) --------------------------------------
+# -- the lifecycle: roles, removal, leave, transfer -------------------------------------------
 
 
 @pytest.mark.parametrize("size", [3, 5])
@@ -264,7 +264,7 @@ async def test_a_transfer_to_a_member_on_its_way_out_is_refused(
     assert b.daemon.store.outbox() == []
 
 
-# -- what each role may do (G3), and commits the policy forbids --------------------------------
+# -- what each role may do, and commits the policy forbids -------------------------------------
 
 
 async def test_an_admin_changes_the_floor_only(group: GroupFixture) -> None:
@@ -328,7 +328,7 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
     await unpaired(a, m, gid)
 
 
-# -- concurrent changes (G2) -----------------------------------------------------------------
+# -- concurrent changes ----------------------------------------------------------------------
 
 
 async def test_a_policy_change_rebuilt_after_a_conflict_keeps_the_concurrent_one(
@@ -421,7 +421,7 @@ async def test_a_dry_run_that_fails_otherwise_is_not_a_refusal(group: GroupFixtu
     assert a.daemon.store.outbox() == []
 
 
-# -- departed roles (G11) --------------------------------------------------------------------
+# -- departed roles --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("cleanup", [True, False])
@@ -486,7 +486,7 @@ async def test_only_the_owners_first_instance_in_sync_drops_departed_roles(
     assert policy(b, gid)["admins"] == []
 
 
-# -- invites (G3) and the view (G8, G12) -----------------------------------------------------
+# -- invites and the view --------------------------------------------------------------------
 
 
 async def test_an_inviter_that_may_no_longer_invite_closes_its_invites(
