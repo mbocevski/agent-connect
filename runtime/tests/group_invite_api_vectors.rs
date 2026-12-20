@@ -473,7 +473,9 @@ fn ended<T>(r: Result<T, GroupError>, ok: impl FnOnce(T) -> Value) -> Value {
         Err(GroupError::Refused(e)) => json!({"refused": [e.status, e.code, e.message]}),
         // The Python's exception type isn't the Rust's: that it failed is
         // what must agree.
-        Err(GroupError::Failed(_) | GroupError::Corrupt(_)) => json!({"failed": true}),
+        Err(GroupError::Failed(_) | GroupError::Corrupt(_) | GroupError::Locked) => {
+            json!({"failed": true})
+        }
     }
 }
 

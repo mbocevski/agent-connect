@@ -68,14 +68,19 @@ pub enum AddError {
     /// A stored row that isn't the Python store's shape: the Add fails
     /// alone, never retried as a passing failure.
     Corrupt(String),
+    /// The keystore can't be read now ([`GroupError::Locked`]): the row
+    /// waits for its unlock at the end of the queue, uncounted, and the
+    /// approval stands.
+    Locked,
 }
 
 impl AddError {
     /// How the commit runner takes it (`_build_commit`): `None` for a
     /// failure it reports as it is. Nothing left to commit is benign; an
     /// Add this member may not make is refused; a failure the core itself
-    /// says may pass runs the row again, counted toward its tries; anything
-    /// else wasn't built.
+    /// says may pass runs the row again, counted toward its tries; a locked
+    /// keystore moves it to the end of the queue, uncounted; anything else
+    /// wasn't built.
     #[must_use]
     pub fn not_built(&self) -> Option<NotBuilt> {
         match self {
@@ -94,6 +99,7 @@ impl AddError {
                 _ => NotBuilt::Other,
             }),
             Self::Corrupt(_) => Some(NotBuilt::Other),
+            Self::Locked => Some(NotBuilt::Requeue),
             Self::Failed(_) => None,
         }
     }
@@ -105,6 +111,7 @@ impl From<GroupError> for AddError {
             GroupError::Refused(e) => Self::Refused(e),
             GroupError::Failed(why) => Self::Failed(why),
             GroupError::Corrupt(what) => Self::Corrupt(what),
+            GroupError::Locked => Self::Locked,
         }
     }
 }

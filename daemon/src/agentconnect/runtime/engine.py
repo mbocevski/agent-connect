@@ -5706,6 +5706,18 @@ class Engine:
             wait = self._postponed[seq] = Postponed(0.0, backoff)
         wait.at = self.clock.unix_millis() / 1000 + wait.backoff.next()
 
+    def _requeue(self, seq: int) -> None:
+        """Move row ``seq`` to the end of the queue (``requeue_outbox``),
+        where it waits out the backoff it had, one step longer. Its old
+        ``seq``'s wait is dropped by ``_next_row`` as finished."""
+        moved = self.store.requeue_outbox(seq)
+        if moved is None:
+            return
+        wait = self._postponed.pop(seq, None)
+        if wait is not None:
+            self._postponed[moved] = wait
+        self._postpone(moved)
+
     def _refused_for_now(self, seq: int, group_id: str, code: str) -> None:
         """The relay answered row ``seq``'s own send with a "not now" code
         (``RETRYABLE_RELAY_ERRORS``). ``rate_limited`` raises
@@ -6353,6 +6365,18 @@ class Engine:
             self._fail_codes[row.seq] = code
             self._fail_intent(intent, "not_built")
             return False
+        except Exception as e:
+            if not _waits_unbounded(e):
+                raise
+            # The keystore is locked or unavailable (a join's Add reads its
+            # invite's secret): the human unlocking it fixes it and waiting
+            # loses nothing, so the row runs again on its backoff with the
+            # intent kept, never counted toward its tries. It may wait for
+            # hours, so it waits at the end of the queue: the rows of its
+            # lane behind it, a removal among them, don't wait with it.
+            LOG.warning("commit_build_waits_for_keystore", intent=intent["type"])
+            self._requeue(row.seq)
+            raise TransientError(group.group_id, "keystore") from None
         payload["env"] = {
             "v": 0,
             "kind": "commit",

@@ -889,8 +889,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 /// A join request's failure, as the frame's: a refusal or a row that
-/// isn't the store's shape fails it alone; anything else may pass, and it
-/// waits unacked.
+/// isn't the store's shape fails it alone; a locked keystore waits for its
+/// unlock, uncounted; anything else may pass, and it waits unacked.
 fn join_failure(e: GroupError) -> Failure {
     match e {
         GroupError::Refused(refused) => Failure {
@@ -903,6 +903,11 @@ fn join_failure(e: GroupError) -> Failure {
             kind: Kind::Transient,
             group_id: None,
             reason: why,
+        },
+        GroupError::Locked => Failure {
+            kind: Kind::WaitsUnbounded,
+            group_id: None,
+            reason: "keystore".into(),
         },
     }
 }

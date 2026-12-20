@@ -653,6 +653,7 @@ fn a_verified_request_is_recorded_as_the_python_does() {
             Err(GroupError::Refused(e)) => json!({"refused": e.code}),
             Err(GroupError::Failed(e)) => panic!("case {i}: failed: {e}"),
             Err(GroupError::Corrupt(e)) => panic!("case {i}: corrupt: {e}"),
+            Err(GroupError::Locked) => panic!("case {i}: keystore locked"),
         };
         let calls: Vec<Value> = host
             .calls

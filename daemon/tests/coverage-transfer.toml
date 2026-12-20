@@ -808,6 +808,21 @@ candidates = [
 ]
 note = "A build that fails with the core's transient kind once runs the row again, nothing sent, and is built the next time."
 
+["test_build_retry.py::test_a_build_that_meets_a_locked_keystore_waits_however_long"]
+area = "build_retry"
+reaches = "uses NotConnectedError from agentconnect.relay"
+status = "covered"
+covered_by = [
+    "runtime/src/node/joins.rs::a_join_add_waits_for_a_locked_keystore_however_long",
+    "runtime/src/node/commits.rs::a_joins_add_is_the_joins_builders",
+]
+candidates = [
+    "runtime/src/node/joins.rs::a_join_add_waits_for_a_locked_keystore_however_long",
+    "runtime/src/node/join_requests/tests.rs::a_request_waits_for_a_locked_keystore",
+    "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
+]
+note = "A build that meets a locked keystore runs the row again past MAX_COMMIT_ATTEMPTS, uncounted and never failed, and is built once the keystore unlocks; a name the keystore refuses is no wait."
+
 ["test_build_retry.py::test_a_build_that_panics_every_time_fails_its_row_once_the_tries_run_out"]
 area = "build_retry"
 reaches = "reads private runtime._engine"
@@ -821,6 +836,18 @@ candidates = [
     "harness/tests/test_twin.py::test_a_run_that_differs_fails_with_the_diff",
 ]
 note = "A build that panics every time counts toward the row's tries and fails it, not built, after MAX_COMMIT_ATTEMPTS; the group's next row is built."
+
+["test_build_retry.py::test_a_requeued_add_whose_approval_was_revoked_builds_nothing"]
+area = "build_retry"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = ["runtime/src/node/joins.rs::a_requeued_add_whose_approval_was_revoked_builds_nothing"]
+candidates = [
+    "runtime/src/node/joins.rs::a_requeued_add_whose_approval_was_revoked_builds_nothing",
+    "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
+]
+note = "An Add re-queued while the keystore was locked, whose approval was revoked meanwhile, builds nothing once the keystore unlocks."
 
 ["test_callback.py::test_an_event_worker_that_dies_is_logged_and_replaced"]
 area = "callback"

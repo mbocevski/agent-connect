@@ -162,6 +162,7 @@ fn kind(e: &GroupError) -> &'static str {
         GroupError::Refused(_) => "Refused",
         GroupError::Failed(_) => "Failed",
         GroupError::Corrupt(_) => "Corrupt",
+        GroupError::Locked => "Locked",
     }
 }
 

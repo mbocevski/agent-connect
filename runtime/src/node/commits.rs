@@ -481,6 +481,13 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.node.outbox_refused(seq, code)
     }
 
+    fn requeue(&self, seq: i64) -> Result<(), Stop> {
+        if let Some(to) = self.stored(|tx| outbox::requeue(tx, seq))? {
+            self.node.outbox_requeued(seq, to);
+        }
+        Ok(())
+    }
+
     fn on_group_refused<'a>(
         &'a self,
         group_id: &'a str,
@@ -686,12 +693,15 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 }
 
 /// How the commit runner takes an Add that wasn't built
-/// ([`AddError::not_built`]). A failure the builder reports as it is (a
-/// store's or keystore's, or a port the node doesn't serve yet) runs the
-/// row again, counted toward its tries: one that never passes ends the row
-/// as not built, the join not admitted, and the group's later commits,
-/// removals included, go on.
+/// ([`AddError::not_built`]). A locked keystore waits for its unlock,
+/// uncounted. A failure the builder reports as it is (a store's, or a port
+/// the node doesn't serve yet) runs the row again, counted toward its
+/// tries: one that never passes ends the row as not built, the join not
+/// admitted, and the group's later commits, removals included, go on.
 fn add_not_built(e: &AddError) -> NotBuilt {
+    if matches!(e, AddError::Locked) {
+        tracing::warn!(intent = "add", "commit_build_waits_for_keystore");
+    }
     e.not_built().unwrap_or_else(|| {
         if let AddError::Failed(why) = e
             && let Some(port) = why.strip_prefix("not_ported:").map(str::trim_start)
@@ -1463,6 +1473,9 @@ mod tests {
             add_not_built(&AddError::Corrupt("x".into())),
             NotBuilt::Other
         ));
+        // A locked keystore waits for its unlock at the end of the queue,
+        // uncounted.
+        assert_eq!(add_not_built(&AddError::Locked), NotBuilt::Requeue);
     }
 
     /// The relay delivers a frame the inbound worker hasn't handled.

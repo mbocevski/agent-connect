@@ -853,3 +853,77 @@ async fn a_stopped_node_answers_stopped() {
         Err(GroupError::Failed("stopped".into()))
     );
 }
+
+/// A keystore whose reads fail while `locked` is set, as an OS keyring's
+/// do before the human unlocks it.
+#[derive(Default)]
+struct Locked {
+    keys: crate::platform::MemoryKeyStore,
+    locked: std::sync::atomic::AtomicBool,
+}
+
+impl crate::platform::KeyStore for Locked {
+    fn get(
+        &self,
+        name: &str,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::platform::KeyStoreError> {
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::platform::KeyStoreError::Backend("locked".into()));
+        }
+        self.keys.get(name)
+    }
+    fn put(&self, name: &str, secret: &[u8]) -> Result<(), crate::platform::KeyStoreError> {
+        self.keys.put(name, secret)
+    }
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, crate::platform::KeyStoreError> {
+        self.keys.put_new(name, secret)
+    }
+    fn delete(&self, name: &str) -> Result<bool, crate::platform::KeyStoreError> {
+        self.keys.delete(name)
+    }
+}
+
+/// A request whose invite secret is in a locked keystore waits for the
+/// human to unlock it, uncounted (`_waits_unbounded`): left unacked, with
+/// nothing recorded, and taken once the keystore unlocks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_waits_for_a_locked_keystore() {
+    let clock = Arc::new(FakeClock::new(START));
+    let keys = Arc::new(Locked::default());
+    let (dir, node, group) = crate::node::test_support::node_on_keys(
+        Arc::clone(&clock),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
+    );
+    let w = World {
+        _dir: dir,
+        node,
+        group,
+        joiner: joiner(&clock, "node-join-request/locked/joiner"),
+        rng: Rng::for_test("node-join-request/locked"),
+        clock,
+    };
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    keys.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let acks = w.node.acks_sent();
+    let failed = w.node.route_env(&env).await.unwrap_err();
+    assert_eq!(
+        failed.kind,
+        crate::inbound::Kind::WaitsUnbounded,
+        "{failed:?}"
+    );
+    assert_eq!(w.node.acks_sent(), acks, "left unacked");
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 0);
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM join_ledger"), 0);
+    keys.locked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(w.node.acks_sent(), acks + 1, "acked once unlocked");
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("pending")]]
+    );
+    w.node.stop().await;
+}

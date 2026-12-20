@@ -150,6 +150,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.outbox.sched).refused(seq, code)
     }
 
+    /// Row `from` moved to the end of the queue as `to`: `to` waits out
+    /// the backoff `from` had.
+    pub(super) fn outbox_requeued(&self, from: i64, to: i64) {
+        let now = self.now_f64();
+        lock(&self.outbox.sched).requeued(from, to, now);
+    }
+
+    /// Each postponed row's seq and how long until it may run again.
+    #[cfg(test)]
+    pub(super) fn outbox_postponed(&self) -> Vec<(i64, f64)> {
+        let now = self.now_f64();
+        let state = lock(&self.outbox.sched).state();
+        state
+            .postponed
+            .into_iter()
+            .map(|(seq, at)| (seq, at - now))
+            .collect()
+    }
+
     /// Record an event about `group_id`, named by `cause` when it has one,
     /// in a transaction of its own; what no retry passes (a lock-order
     /// refusal) fails the row.

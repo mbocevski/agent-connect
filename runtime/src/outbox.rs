@@ -8,7 +8,10 @@
 //! - **Lanes.** A row that waits out its own backoff ([`Scheduler::postpone`])
 //!   holds up the rest of its lane, and every other lane goes on. A lane's
 //!   first row is the only one of it that is considered, so a lane's rows,
-//!   its commits among them, never go out of order.
+//!   its commits among them, never go out of order. A commit whose build
+//!   waits on a locked keystore, for as long as that takes, moves to the
+//!   end of the queue instead ([`Scheduler::requeued`]), so the rows
+//!   queued behind it go on.
 //! - **The relay's send budget.** While it is used up
 //!   ([`Scheduler::pause`]), nothing runs; then the oldest row goes first.
 //! - **Stale groups** (SPEC §9.5). A stale group's content waits, in order,
@@ -261,6 +264,17 @@ impl Scheduler {
             return Ok(row);
         }
         Ok(None)
+    }
+
+    /// Row `from` was moved to the end of the queue as `to`
+    /// ([`crate::store::outbox::requeue`]): `to` runs after the backoff
+    /// `from` had, one step longer, so the move is no faster than a wait in
+    /// place.
+    pub fn requeued(&mut self, from: i64, to: i64, now: f64) {
+        if let Some(wait) = self.postponed.remove(&from) {
+            self.postponed.insert(to, wait);
+        }
+        self.postpone(to, now);
     }
 
     /// Run row `seq` again after its own backoff; it stays queued

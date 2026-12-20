@@ -36,7 +36,7 @@ pub(super) struct Frames<'n, T: Transport + 'static, M: Timer + 'static> {
 fn forgotten(e: GroupError) -> Stop {
     match e {
         GroupError::Corrupt(why) => Stop::Error(why),
-        GroupError::Refused(_) | GroupError::Failed(_) => Stop::Transient,
+        GroupError::Refused(_) | GroupError::Failed(_) | GroupError::Locked => Stop::Transient,
     }
 }
 
