@@ -966,7 +966,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // An envelope that isn't one is dropped as malformed; with no msg_id,
     // there is nothing to ack.
     node.handle_env(&json!({})).await.unwrap();
-    assert!(node.forget_join_secrets().is_err());
+    node.forget_join_secrets().unwrap();
     let joined = Write::JoinedOutOfSync {
         group_id: group.clone(),
         invite_id: None,

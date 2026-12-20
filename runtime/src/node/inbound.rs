@@ -576,10 +576,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
             .map_err(|e| e.to_string())
     }
 
-    /// Deleting the secrets of joins that ended (`_forget_join_secrets`):
-    /// the joins' port (2c). Until then a Welcome's entry stays.
+    /// Delete the secrets of joins that ended (`_forget_join_secrets`).
     fn forget_join_secrets(&self) -> Result<(), String> {
-        Err("not_ported: 2c joins".into())
+        Node::forget_join_secrets(self).map_err(|f| f.reason)
     }
 }
 
