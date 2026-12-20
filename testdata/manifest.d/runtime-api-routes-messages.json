@@ -1,0 +1,5 @@
+{
+  "description": "What the Python's local API answers a group's messages and its floor (POST /v0/groups/{gid}/messages and POST /v0/groups/{gid}/floor), routed, admitted and run by agentconnect.runtime.api.ApiServer on a copy of testdata/data-dir after the file's setup rows (a peer in the fixture's group; a group whose sends the human holds for approval, one hidden from the agent and a restricted tier's), one case after another: each case's token by kind only, its socket, the separate-OS-user gate's verdicts, and the status and JSON answered. A message's msg_id is a fresh random draw in each runtime: a case's drawn keys hold <drawn> in its answer, and the replay checks the node's is a 16-byte id before comparing. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_routes_messages.py, with _api_routes.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its router (runtime/tests/api_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

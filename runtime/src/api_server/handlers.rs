@@ -101,7 +101,7 @@ route_groups! {
 
     listings,
 
-    // messages
+    messages,
 
     reads,
 
