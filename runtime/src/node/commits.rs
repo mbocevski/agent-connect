@@ -47,6 +47,7 @@ use super::outbox::{seam, stop_of};
 use crate::commit::{
     Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NotBuilt, REBUILD_WAIT_SECS, Refusal,
 };
+use crate::joins::add::AddError;
 use crate::outbox::Refused;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
@@ -352,12 +353,17 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             match kind {
                 "knock_add" => Some("knock add"),
                 "succession" => Some("succession commits"),
-                "add" => Some("join add"),
                 _ => None,
             }
         };
         if let Some(port) = port {
             return Err(NotBuilt::Retry(seam(port)));
+        }
+        if kind == "add" {
+            // An approved join's Add (`_build`, `add`): the joins' builder.
+            let request_id = text(intent, "request_id").unwrap_or_default();
+            return super::joins::build_join_add(self.node, group_id, request_id)
+                .map_err(add_not_built);
         }
         let Some(answer) = self.build_core(group_id, intent) else {
             // An intent no runtime writes (`bad_intent`).
@@ -572,19 +578,154 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         Box::pin(async { Err(seam("knock add")) })
     }
 
-    /// A join's Add: joins.
-    fn join_withdrawn(&self, _: &str, _: &Approval) -> Result<bool, Stop> {
-        Err(seam("join add"))
+    /// Whether the join may no longer be admitted now that its Add is in
+    /// (`_join_withdrawn`), read in a transaction of its own.
+    fn join_withdrawn(&self, group_id: &str, approval: &Approval) -> Result<bool, Stop> {
+        super::joins::join_withdrawn(self.node, group_id, approval).map_err(stop_of)
     }
 
-    /// A join's Add: joins.
-    fn undo_join(&self, _: i64, _: &GroupRow, _: &Json, _: &Approval) -> Result<(), Stop> {
-        Err(seam("join add"))
+    /// The joiner's approval was withdrawn after its Add (`_undo_join`), in
+    /// one transaction: the approval fails if it still runs (giving back
+    /// its use), its connection ends, and its instance's removal is queued
+    /// unless one is already. Nothing goes to the joiner; the agent hears
+    /// only that the Add wasn't built (the commit runner's `not_built`).
+    fn undo_join(
+        &self,
+        _: i64,
+        group: &GroupRow,
+        _: &Json,
+        approval: &Approval,
+    ) -> Result<(), Stop> {
+        let (identity, instance) = (&approval.identity, approval.instance_id.as_deref());
+        let now = self.node.now_secs();
+        let queued = self.stored(|tx| {
+            fail_add(tx, &approval.request_id)?;
+            store::trust::end_auto(tx, &group.group_id, identity, now)?;
+            let Some(instance) = instance.filter(|i| !i.is_empty()) else {
+                return Ok(false);
+            };
+            if removal_queued(&*tx, &group.group_id, identity, instance)? {
+                return Ok(false);
+            }
+            let payload = removal(identity, instance);
+            outbox::enqueue(tx, "commit", Some(&group.group_id), &payload, now)?;
+            Ok(true)
+        })?;
+        if instance.is_none_or(str::is_empty) {
+            // Removing the identity would take its human-approved instances
+            // too: the human removes it, if need be.
+            tracing::warn!("join_withdrawn_no_instance");
+        }
+        if queued {
+            self.node.wake_outbox();
+        }
+        tracing::info!(reason = "rule_withdrawn", "join_withdrawn_after_add");
+        Ok(())
     }
 
-    /// A join's Add: joins.
-    fn welcome_failed(&self, _: i64, _: &GroupRow, _: &Json, _: &Approval) -> Result<(), Stop> {
-        Err(seam("join add"))
+    /// The Add is in, but its Welcome can't reach the joiner
+    /// (`_welcome_failed`), in one transaction: the approval fails
+    /// (releasing its use of the invite) and the instance the Add put in
+    /// the group is removed again.
+    fn welcome_failed(
+        &self,
+        _: i64,
+        group: &GroupRow,
+        _: &Json,
+        approval: &Approval,
+    ) -> Result<(), Stop> {
+        let now = self.node.now_secs();
+        let instance = approval.instance_id.as_deref().filter(|i| !i.is_empty());
+        self.stored(|tx| {
+            fail_add(tx, &approval.request_id)?;
+            if let Some(instance) = instance {
+                let payload = removal(&approval.identity, instance);
+                outbox::enqueue(tx, "commit", Some(&group.group_id), &payload, now)?;
+            }
+            Ok(())
+        })?;
+        if instance.is_some() {
+            self.node.wake_outbox();
+        }
+        Ok(())
+    }
+}
+
+/// How the commit runner takes an Add that wasn't built
+/// ([`AddError::not_built`]): what isn't on the node yet waits for its
+/// port, and a store's or keystore's failure that may pass runs the row
+/// again, uncounted.
+fn add_not_built(e: AddError) -> NotBuilt {
+    e.not_built().unwrap_or_else(|| match e {
+        AddError::Failed(why) if why.starts_with("not_ported") => {
+            NotBuilt::Retry(seam(super::joins::CONNECTIONS))
+        }
+        _ => NotBuilt::Retry(Stop::Transient),
+    })
+}
+
+/// An Add's intent failed (`_fail_intent`, `add`): an approval still
+/// running fails, giving back its use; one a withdrawn rule handed back to
+/// the human stays pending.
+fn fail_add(tx: &mut dyn Tx, request_id: &str) -> Result<(), StorageError> {
+    if invites::approval(&*tx, request_id)?.is_some_and(|a| a.status == "approving") {
+        invites::set_approval_status(tx, request_id, "failed")?;
+    }
+    Ok(())
+}
+
+/// The commit payload that removes `identity`'s `instance` again.
+fn removal(identity: &str, instance: &str) -> Json {
+    Json::Object(vec![(
+        "intent".into(),
+        Json::Object(vec![
+            ("type".into(), Json::String("remove_instances".into())),
+            ("identity".into(), Json::String(identity.to_owned())),
+            (
+                "instances".into(),
+                Json::Array(vec![Json::String(instance.to_owned())]),
+            ),
+        ]),
+    )])
+}
+
+/// Whether that removal is queued already (`_undo_join`'s check, run again
+/// after a crash): a queued commit row of the group whose intent is it.
+fn removal_queued(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    instance: &str,
+) -> Result<bool, StorageError> {
+    let want = removal(identity, instance);
+    let want = want.get("intent");
+    Ok(outbox::in_state(tx, "queued")?.iter().any(|r| {
+        r.kind == "commit"
+            && r.group_id.as_deref() == Some(group_id)
+            && same_json(r.payload.get("intent"), want)
+    }))
+}
+
+/// Python's `==` of two JSON values: objects compare as sets of members.
+fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same(a, b),
+        _ => false,
+    }
+}
+
+fn same(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Object(a), Json::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.iter().any(|(k2, v2)| k == k2 && same(v, v2)))
+        }
+        (Json::Array(a), Json::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (a, b) => a == b,
     }
 }
 
@@ -1030,7 +1171,6 @@ mod tests {
             r#"{"type": "drop_roles"}"#,
             r#"{"type": "knock_add"}"#,
             r#"{"type": "succession"}"#,
-            r#"{"type": "add", "request_id": "r"}"#,
         ] {
             let seq = queue_commit(&node, &group, intent);
             let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
@@ -1053,6 +1193,29 @@ mod tests {
                 "{intent}: nothing stored"
             );
         }
+    }
+
+    /// An approved join's Add is built by the joins' builder: an Add whose
+    /// approval is gone isn't built (`gone`, not built); a failure the
+    /// builder reports as it is waits, for its port or to run again.
+    #[test]
+    fn a_joins_add_is_the_joins_builders() {
+        let (_dir, node, group) = crate::node::test_support::node();
+        let c = Committer::new(&node);
+        let gone = pyjson::loads(br#"{"type": "add", "request_id": "gone"}"#, 4).unwrap();
+        assert!(matches!(c.build(&group, &gone), Err(NotBuilt::Other)));
+        // A failure reported as it is: a seam waits for its port, anything
+        // else runs the row again.
+        for why in ["not_ported: rule connections", "keystore"] {
+            assert!(matches!(
+                add_not_built(AddError::Failed(why.into())),
+                NotBuilt::Retry(Stop::Transient)
+            ));
+        }
+        assert!(matches!(
+            add_not_built(AddError::Corrupt("x".into())),
+            NotBuilt::Other
+        ));
     }
 
     /// The relay delivers a frame the inbound worker hasn't handled.
@@ -1238,15 +1401,8 @@ mod tests {
             c.knock_after_add(seq, &row_group, &intent, &intent).await,
             Err(Stop::Transient)
         );
-        assert_eq!(c.join_withdrawn(&group, &approval), Err(Stop::Transient));
-        assert_eq!(
-            c.undo_join(seq, &row_group, &intent, &approval),
-            Err(Stop::Transient)
-        );
-        assert_eq!(
-            c.welcome_failed(seq, &row_group, &intent, &approval),
-            Err(Stop::Transient)
-        );
+        // A human's approval (no rule connection) stands.
+        assert_eq!(c.join_withdrawn(&group, &approval), Ok(false));
         // Nothing pending: nothing to discard, and nothing merged.
         assert_eq!(
             c.discard_pending_unless_merged(&group, b"x"),
@@ -1402,5 +1558,134 @@ mod tests {
             Err(NotBuilt::Retry(Stop::Transient))
         );
         assert_eq!(c.journal_confirms("k"), Err(CoreError::Transient));
+    }
+
+    /// A stored value as JSON.
+    fn cell(v: &SqlValue) -> Value {
+        match v {
+            SqlValue::Null => Value::Null,
+            SqlValue::Integer(n) => json!(n),
+            SqlValue::Text(t) => json!(t),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The rows `sql` reads, as JSON.
+    fn rows(node: &crate::node::test_support::Native, sql: &str) -> Value {
+        Value::Array(
+            crate::node::test_support::query(node, sql)
+                .iter()
+                .map(|r| Value::Array(r.iter().map(cell).collect()))
+                .collect(),
+        )
+    }
+
+    /// Run a vector's seed statements, their parameters bound as the
+    /// Python's `sqlite3` binds them.
+    fn seeded(node: &crate::node::test_support::Native, seed: &Value) {
+        for statement in seed.as_array().unwrap() {
+            let params: Vec<SqlValue> = statement[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| match v {
+                    Value::Null => SqlValue::Null,
+                    Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+                    Value::String(s) => SqlValue::Text(s.clone()),
+                    other => panic!("{other}"),
+                })
+                .collect();
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(statement[0].as_str().unwrap(), &params))
+                .unwrap();
+        }
+    }
+
+    /// Contract vector `testdata/runtime-join-add-hooks.json`: what follows
+    /// the relay's acceptance of an approved join's Add on the node, as the
+    /// Python's `_join_withdrawn`, `_undo_join` and `_welcome_failed` decide
+    /// and record it over the same seeded data directory: whether the join
+    /// is withdrawn, then the approval, the connection and the commits
+    /// queued after the removal or the failed Welcome.
+    #[test]
+    fn the_join_add_hooks_do_what_the_python_does() {
+        use crate::node::test_support::node_on;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/runtime-join-add-hooks.json");
+        let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (i, case) in vectors["cases"].as_array().unwrap().iter().enumerate() {
+            let now = case["now"].as_u64().unwrap();
+            let clock = std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
+                Duration::from_secs(now),
+            ));
+            let (_dir, node, group) =
+                node_on(clock, std::sync::Arc::new(crate::platform::TokioTimer));
+            seeded(&node, &case["seed_sql"]);
+            if case["rules_active"] == true {
+                node.set_isolation(crate::node::api::Isolation {
+                    rules_active: true,
+                    serves_restricted: false,
+                })
+                .unwrap();
+            }
+            let c = Committer::new(&node);
+            let approval = c.approval("req-1").unwrap().unwrap();
+            let row_group = node
+                .databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| store::groups::get(tx, &group))
+                .unwrap()
+                .unwrap();
+            let intent = Json::Null;
+            let withdrawn = c.join_withdrawn(&group, &approval).unwrap();
+            assert_eq!(json!(withdrawn), case["withdrawn"], "case {i}");
+            if withdrawn {
+                c.undo_join(7, &row_group, &intent, &approval).unwrap();
+            } else {
+                c.welcome_failed(7, &row_group, &intent, &approval).unwrap();
+            }
+            let after = &case["after"];
+            assert_eq!(
+                rows(
+                    &node,
+                    "SELECT status FROM approvals WHERE request_id = 'req-1'"
+                ),
+                after["approval"],
+                "case {i}: the approval"
+            );
+            assert_eq!(
+                rows(
+                    &node,
+                    &format!(
+                        "SELECT request_id, ended_at, ending FROM auto_connections \
+                         WHERE group_id = '{group}' ORDER BY identity"
+                    )
+                ),
+                after["connection"],
+                "case {i}: the connection"
+            );
+            let commits: Vec<Value> = crate::node::test_support::query(
+                &node,
+                &format!(
+                    "SELECT payload FROM outbox WHERE kind = 'commit' AND group_id = '{group}' \
+                     ORDER BY seq"
+                ),
+            )
+            .iter()
+            .map(|r| match &r[0] {
+                SqlValue::Text(t) => serde_json::from_str(t).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+            assert_eq!(
+                Value::Array(commits),
+                after["commits"],
+                "case {i}: the commits"
+            );
+        }
     }
 }

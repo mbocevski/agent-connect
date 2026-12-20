@@ -36,7 +36,7 @@ use crate::store::invites::{self, InviteRow};
 use crate::trust::Introduced;
 
 /// The rule connections' port: withdrawing a join whose lifetime passed.
-const CONNECTIONS: &str = "rule connections";
+pub(super) const CONNECTIONS: &str = "rule connections";
 /// A group's size (SPEC §8.3, `MAX_INSTANCES`): what a policy without
 /// `max_members` allows.
 const MAX_INSTANCES: i64 = 50;
@@ -174,6 +174,30 @@ pub(super) fn build_join_add<T: Transport + 'static, M: Timer + 'static>(
         Err(AddError::Failed(
             rolled_back.take().unwrap_or(failure.reason),
         ))
+    })
+}
+
+/// Whether the join `approval` approved may no longer be admitted, now
+/// that the relay accepted its Add (`_join_withdrawn`,
+/// [`crate::approvals::join_withdrawn`]), read in a transaction of its own:
+/// the restricted tier's lifetime, if the group is a tier's, bounds its
+/// rule connection as the Python's `tier_limits` does.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn join_withdrawn<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    group_id: &str,
+    approval: &invites::Approval,
+) -> Result<bool, crate::inbound::Failure> {
+    node.transact(None, |t| {
+        let host = JoinAddHost::new(t);
+        let tx = t.lend();
+        let tier = super::tier::tier_profile(&**tx, group_id)
+            .map_err(storage)?
+            .and_then(|profile| profile.get("lifetime_secs").copied());
+        crate::approvals::join_withdrawn(&host, &**tx, group_id, approval, tier).map_err(storage)
     })
 }
 
