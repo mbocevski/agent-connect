@@ -371,6 +371,50 @@ const REFUSED: [Tuple; 6] = [
 /// must answer it as the Python does (`same`); a refused tuple may also be
 /// pinned by a deliberate difference (`rust_differs`). A `not_ported` case
 /// pins nothing: it only says the node doesn't serve it yet.
+/// The owner-succession routes on a group the store holds and the core
+/// doesn't (store and core out of step): the node's failure, `500
+/// internal`, never the caller's. The Python answers `400` "malformed
+/// request" there, its catch-all's answer to the core's `ValueError`; the
+/// succession vectors leave that group out.
+#[tokio::test]
+async fn the_succession_routes_answer_a_group_without_core_state_as_the_nodes_failure() {
+    const NO_CORE: &str = "BBBBBBBBBBBBBBBBBBBBBA";
+    let mut file = load("runtime-api-routes-succession.json");
+    let start = file["start"].as_u64().unwrap();
+    file["setup"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!([
+            "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, \
+         last_own_commit_at, hidden, tier) VALUES (?, 'no core', 'p', 'a', 'active', ?, ?, 0, 0)",
+            [NO_CORE, start, start],
+        ]));
+    let (_dir, node, tokens) = node(&file);
+    let router = Router::new(node);
+    let g = format!("/v0/groups/{NO_CORE}/succession");
+    for (method, target, body) in [
+        ("GET", g.clone(), String::new()),
+        (
+            "POST",
+            format!("{g}/vote"),
+            r#"{"new_owner": "ac:v0:peer"}"#.to_owned(),
+        ),
+        ("POST", format!("{g}/withdraw"), String::new()),
+        ("POST", format!("{g}/present"), String::new()),
+    ] {
+        let case = serde_json::json!({
+            "method": method, "target": target, "who": "human", "socket": "main",
+            "human_allowed": true, "restricted_allowed": true, "body": body, "accept": "",
+        });
+        let got = answer(&router, &case, &head_text(&case, &tokens)).await;
+        assert_eq!(
+            (got.status, pyjson::dumps(&got.payload).as_str()),
+            (500, r#"{"code": "internal", "message": "internal error"}"#),
+            "{method} {target}"
+        );
+    }
+}
+
 fn missing_admission_cases(cases: &[Value], bound: &[&str]) -> Vec<String> {
     let mut seen: BTreeMap<String, BTreeSet<(String, String, bool, bool)>> = BTreeMap::new();
     for case in cases {
