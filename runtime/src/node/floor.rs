@@ -457,12 +457,12 @@ pub(super) fn seal<T: Transport + 'static, M: Timer + 'static>(
     epoch: u64,
 ) -> Result<(), Failure> {
     let unreadable = || failure(group_id, &Error::State("a floor row's payload"));
-    let msg_id = match payload.get("msg_id") {
-        Some(Json::String(msg_id)) => msg_id.clone(),
-        _ => return Err(unreadable()),
-    };
     let Json::Object(members) = payload else {
         return Err(unreadable());
+    };
+    let msg_id = match members.iter().find(|(k, _)| k == "msg_id") {
+        Some((_, Json::String(msg_id))) => msg_id.clone(),
+        _ => return Err(unreadable()),
     };
     let inner = members
         .iter_mut()
