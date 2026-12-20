@@ -31,10 +31,6 @@ use crate::store::trust::AutoConnection;
 use crate::store::{inbox, invites, knocks, members, outbox};
 use crate::trust::Introduced;
 
-/// The knock service's (`Knocks.add_failed`): ending a knock's approval
-/// before its Add builds its group's deletion and tells the human.
-pub(super) const KNOCKS: &str = "knocks";
-
 fn failure(e: crate::inbound::Failure) -> StorageError {
     StorageError::Backend(e.reason)
 }
@@ -103,6 +99,29 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
                 "a lent transaction raised what only a node transaction tells".into(),
             ))
         }
+    }
+
+    /// An approved knock that can't be completed (`knocks.add_failed`), in
+    /// `tx`, the route's transaction: the knock service's decision and
+    /// audit are written in it, and what it leaves for after the commit
+    /// (the core's delete of the knock's group, its notice) runs once the
+    /// route commits, never on a rollback. A node whose knock service
+    /// didn't start fails the route, which may pass.
+    fn knock_add_failed(
+        &self,
+        tx: &mut dyn Tx,
+        request_id: &str,
+        code: &str,
+    ) -> Result<(), StorageError> {
+        let knocks = self
+            .t
+            .node
+            .owner_knocks()
+            .cloned()
+            .ok_or_else(|| StorageError::Backend("the knock service isn't running".into()))?;
+        knocks.add_failed_in(tx, request_id, code)?;
+        crate::after_commit::after_commit(Box::new(move || knocks.flush()));
+        Ok(())
     }
 
     pub(super) fn hit(&self, port: &'static str) -> StorageError {
@@ -348,14 +367,15 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
             .and_then(|profile| profile.get("lifetime_secs").copied()))
     }
 
-    /// A seam ([`KNOCKS`]): the knock service's, which always has work.
+    /// The knock service's (`knocks.add_failed`), in the route's
+    /// transaction.
     fn add_failed(
         &self,
-        _tx: &mut dyn Tx,
-        _request_id: &str,
-        _reason: &str,
+        tx: &mut dyn Tx,
+        request_id: &str,
+        reason: &str,
     ) -> Result<(), StorageError> {
-        Err(self.hit(KNOCKS))
+        self.knock_add_failed(tx, request_id, reason)
     }
 
     fn audit_retention_days(&self) -> i64 {
@@ -474,9 +494,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
         knocks::withdraw_knock_approval(&mut **self.tx, request_id, reason)
     }
 
-    /// A seam ([`KNOCKS`]): the knock service's, which always has work.
-    fn knock_failed(&mut self, _request_id: &str, _code: &str) -> Result<(), StorageError> {
-        Err(self.host.hit(KNOCKS))
+    /// The knock service's (`knocks.add_failed`), in the rule change's
+    /// transaction.
+    fn knock_failed(&mut self, request_id: &str, code: &str) -> Result<(), StorageError> {
+        self.host.knock_add_failed(&mut **self.tx, request_id, code)
     }
 
     fn end_now(&mut self, connection: &AutoConnection, reason: &str) -> Result<(), StorageError> {
@@ -993,11 +1014,14 @@ mod tests {
             };
             host.void_instances(&mut **tx, &group, &[gone]).unwrap();
             assert_eq!(host.seam(), None);
+            // Before the knock service starts, a knock's failure is the
+            // store's for now, never a seam.
             assert!(host.add_failed(&mut **tx, "r", "why").is_err());
-            assert_eq!(host.seam(), Some(KNOCKS));
+            assert_eq!(host.seam(), None);
+            let _ = host.hit("first");
             // A later seam doesn't replace the first.
             let _ = host.hit("later");
-            assert_eq!(host.seam(), Some(KNOCKS));
+            assert_eq!(host.seam(), Some("first"));
         });
     }
 
@@ -1096,11 +1120,14 @@ mod tests {
         let e = node
             .route(|t| {
                 let wrote = crate::store::kv::set(&mut **t.lend(), "swallowed", "1");
-                (wrote.map_err(super::super::Stop::Storage), Some(KNOCKS))
+                (
+                    wrote.map_err(super::super::Stop::Storage),
+                    Some("swallowed"),
+                )
             })
             .unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (501, "not_ported"));
-        assert_eq!(e.message, KNOCKS);
+        assert_eq!(e.message, "swallowed");
         let after = node.tx(|tx| Ok(count(&*tx, "SELECT 1 FROM kv"))).unwrap();
         assert_eq!(after, before, "nothing kept");
     }

@@ -292,6 +292,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Some(twice) = adapters.iter().find(|a| !names.insert(a.name().to_owned())) {
             return Err(StartError::Duplicate(twice.name().to_owned()));
         }
+        // Before any pending delivery is handed over: a rule's connection
+        // that lapsed while the node was down ends first, and what its peer
+        // sent goes with it.
+        self.end_lapsed_connections();
         let gate = Gate::new(
             ClockRef(Arc::clone(&self.clock)),
             Arc::clone(&self.timer),

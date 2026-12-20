@@ -151,13 +151,6 @@ pub enum NodeError {
     /// The config names no relay (`Config.require_relay`).
     #[error("no relay is configured")]
     NoRelay,
-    /// The store holds an active rule connection, which this runtime can't
-    /// end yet: start the Python runtime until the rule connections port.
-    #[error(
-        "an active rule connection is in this daemon's store, and this runtime can't end one \
-         yet (the rule connections port): run the Python runtime on this data directory"
-    )]
-    RuleConnections,
     /// The identity, its instance or the database key.
     #[error(transparent)]
     Identity(#[from] IdentityError),
@@ -384,20 +377,6 @@ fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
     }
 }
 
-/// A rule connection this runtime can't end yet (the rule connections
-/// port) is refused at the door: no node runs with one it would leave active
-/// past its end. Only a Python runtime's data has one.
-fn refuse_rule_connections(daemon: &SqlCipherStorage) -> Result<(), NodeError> {
-    if daemon
-        .transaction(|tx| crate::store::trust::open_autos(tx))?
-        .is_empty()
-    {
-        Ok(())
-    } else {
-        Err(NodeError::RuleConnections)
-    }
-}
-
 /// The node's clock, sized, for the generic workers.
 pub(crate) struct ClockRef(pub(crate) Arc<dyn Clock>);
 
@@ -503,7 +482,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // card; a file the Python can't load stops the start here too.
         let card_keys = crate::card_keys::CardKeys::load(config.a2a_card_keys_file.as_deref())?;
         let DataDir { mls, daemon } = DataDir::open(dir, keys.as_ref())?;
-        refuse_rule_connections(&daemon)?;
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
         let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;
@@ -757,8 +735,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Err(failure) = self.sas_recover() {
             tracing::warn!(reason = %failure.reason, "sas_recover_failed");
         }
-        // Before the relay connects: a knock it delivers finds its service.
+        // Before the relay connects: a knock it delivers finds its service,
+        // and a rule's connection that lapsed while the node was down ends
+        // before anything is delivered or sent.
         self.start_knocks();
+        self.end_lapsed_connections();
         if let Some(knocks) = self.owner_knocks().cloned() {
             self.spawn_worker(spawn, "knocks", move || {
                 let knocks = Arc::clone(&knocks);
