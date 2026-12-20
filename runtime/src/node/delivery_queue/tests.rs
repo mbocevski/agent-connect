@@ -1,0 +1,595 @@
+//! The node's delivery queue against the Python queue's recorded steps
+//! (`testdata/runtime-delivery-queue.json`), the withdraw contract in the
+//! step's transaction, and what the recording can't show: waiting, being
+//! woken, closing, and a take dropped while it waits.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::delivery::conformance::{Takeable, check_withdraw_in};
+use crate::delivery::{Adapter, Outcome};
+use crate::delivery_queue::{
+    ADAPTER_NAME, Ask, Batch, HOLDER_KEEP_SECS, LEASE_SECS, MAX_BATCH, MAX_WAIT_SECS, QUEUE_KEEP,
+};
+use crate::node::test_support::node_on;
+use crate::platform::{FakeClock, ManualTimer, NativeTransport, SqlValue};
+use crate::pyjson::Json;
+
+type Queue = DeliveryQueue<ManualTimer>;
+type TestNode = Node<NativeTransport, ManualTimer>;
+
+fn load() -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata/runtime-delivery-queue.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A node over the data-directory fixture, its clock at `start`, its
+/// queue, and its timer.
+fn queue_at(
+    start: u64,
+) -> (
+    tempfile::TempDir,
+    Arc<TestNode>,
+    Arc<Queue>,
+    Arc<ManualTimer>,
+) {
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(start)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, _) = node_on(clock, Arc::clone(&timer));
+    let node = Arc::new(node);
+    let queue = node.delivery_queue();
+    (dir, node, queue, timer)
+}
+
+/// Run `f` in one transaction of the node's store, committed if it
+/// returns `Ok`.
+fn in_store(
+    node: &TestNode,
+    f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    node.databases().unwrap().store().transaction(|tx| f(tx))
+}
+
+/// The rows `sql` reads from the node's store.
+fn query(node: &TestNode, sql: &str) -> Vec<Vec<SqlValue>> {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query(sql, &[]))
+        .unwrap()
+}
+
+fn text(v: &SqlValue) -> String {
+    match v {
+        SqlValue::Text(t) => t.clone(),
+        SqlValue::Integer(n) => n.to_string(),
+        SqlValue::Null => "null".into(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn int(v: &SqlValue) -> i64 {
+    match v {
+        SqlValue::Integer(n) => *n,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The queue's rows and the handled keys, as the recording keeps them.
+fn snapshot(node: &TestNode) -> Value {
+    let rows = query(
+        node,
+        "SELECT seq, event_id, group_id, addressed, payload FROM adapter_events \
+         WHERE adapter = 'mcp' ORDER BY seq",
+    );
+    let handled = query(node, "SELECT key FROM handled ORDER BY seq");
+    json!({
+        "queued": rows.iter().map(|r| json!({
+            "seq": int(&r[0]),
+            "event_id": text(&r[1]),
+            "group_id": match &r[2] { SqlValue::Null => Value::Null, v => Value::from(text(v)) },
+            "addressed": int(&r[3]),
+            "payload": text(&r[4]),
+        })).collect::<Vec<_>>(),
+        "handled": handled.iter().map(|r| text(&r[0])).collect::<Vec<_>>(),
+    })
+}
+
+/// The seq of msg-N's row (`dN`), or `-N` when none is queued; `all`, what
+/// the lease took.
+fn ids(node: &TestNode, step: &Value, taken: &HashMap<String, Vec<i64>>) -> Vec<i64> {
+    let spec = step["ids"].as_str().unwrap();
+    if spec == "all" {
+        return taken
+            .get(step["lease"].as_str().unwrap())
+            .cloned()
+            .unwrap_or_default();
+    }
+    let n: i64 = spec[1..].parse().unwrap();
+    let rows = query(
+        node,
+        &format!(
+            "SELECT seq FROM adapter_events WHERE adapter = 'mcp' \
+             AND json_extract(payload, '$.msg_id') = 'msg-{n}'"
+        ),
+    );
+    let found: Vec<i64> = rows.iter().map(|r| int(&r[0])).collect();
+    if found.is_empty() { vec![-n] } else { found }
+}
+
+fn batch_json(batch: &Batch, name: &str) -> Value {
+    json!({
+        "lease": name,
+        "items": batch.items.iter().map(|t| json!({
+            "delivery_id": t.delivery_id,
+            "payload": Value::from(&t.payload),
+        })).collect::<Vec<_>>(),
+        "more": batch.more,
+    })
+}
+
+/// The Python queue's constants are the queue's.
+#[test]
+fn the_queues_limits_are_the_pythons() {
+    let c = &load()["constants"];
+    assert_eq!(c["queue_keep"].as_i64(), Some(QUEUE_KEEP));
+    assert_eq!(c["max_batch"].as_u64(), Some(MAX_BATCH as u64));
+    assert_eq!(c["lease_secs"].as_f64(), Some(LEASE_SECS));
+    assert_eq!(c["max_wait_secs"].as_f64(), Some(MAX_WAIT_SECS));
+    assert_eq!(c["holder_keep_secs"].as_f64(), Some(HOLDER_KEEP_SECS));
+    assert_eq!(ADAPTER_NAME, "mcp");
+}
+
+/// Every recorded step, in order, answers and leaves the queue as the
+/// Python queue's did: deliveries kept or not, takes, acks, releases, the
+/// clock past a lease and a holder's hour, and withdrawals.
+#[tokio::test(flavor = "current_thread")]
+async fn the_queue_keeps_its_rows_as_the_python_queue_does() {
+    let file = load();
+    let (_dir, node, queue, timer) = queue_at(file["start"].as_u64().unwrap());
+    let mut leases: HashMap<String, String> = HashMap::new();
+    let mut taken: HashMap<String, Vec<i64>> = HashMap::new();
+    for (n, step) in file["steps"].as_array().unwrap().iter().enumerate() {
+        let label = format!("step {n} ({})", step["op"].as_str().unwrap());
+        let got = match step["op"].as_str().unwrap() {
+            "deliver" => {
+                let view = Json::from(&step["view"]);
+                let delivery = Json::from(&step["delivery"]);
+                let outcome = queue.deliver(&view, &delivery).outcome.await;
+                assert_eq!(outcome, Outcome::Ack, "{label}");
+                json!("ack")
+            }
+            "take" => {
+                let ask = Ask {
+                    group: step["group"].as_str().map(str::to_owned),
+                    addressed_only: step["addressed_only"].as_bool().unwrap_or(false),
+                    wait_secs: 0.0,
+                    limit: step["limit"]
+                        .as_u64()
+                        .map_or(MAX_BATCH, |l| usize::try_from(l).unwrap()),
+                };
+                let batch = queue.take(&ask, std::future::pending()).await.unwrap();
+                let mut name = String::new();
+                if !batch.lease.is_empty() {
+                    name = format!("L{}", leases.len() + 1);
+                    leases.insert(name.clone(), batch.lease.clone());
+                    taken.insert(
+                        name.clone(),
+                        batch.items.iter().map(|t| t.delivery_id).collect(),
+                    );
+                }
+                batch_json(&batch, &name)
+            }
+            "ack" => {
+                let lease = leases
+                    .get(step["lease"].as_str().unwrap())
+                    .cloned()
+                    .unwrap_or_default();
+                json!(queue.ack(&lease, &ids(&node, step, &taken)).unwrap())
+            }
+            "release" => {
+                let lease = leases
+                    .get(step["lease"].as_str().unwrap())
+                    .cloned()
+                    .unwrap_or_default();
+                queue.release(&lease, &ids(&node, step, &taken));
+                Value::Null
+            }
+            "advance" => {
+                timer.advance(Duration::from_secs_f64(step["secs"].as_f64().unwrap()));
+                Value::Null
+            }
+            "withdraw" => {
+                let instances: Option<BTreeSet<String>> = step["instances"]
+                    .as_array()
+                    .map(|i| i.iter().map(|v| v.as_str().unwrap().to_owned()).collect());
+                let group = step["group"].as_str().unwrap();
+                let identity = step["identity"].as_str().unwrap();
+                let mut gone = Vec::new();
+                crate::after_commit::transaction(|| {
+                    in_store(&node, &mut |tx| {
+                        let w = queue
+                            .withdraw_in(tx, group, identity, instances.as_ref())
+                            .unwrap();
+                        gone = w.gone.clone();
+                        if let Some(forget) = w.forget {
+                            crate::after_commit::after_commit(forget);
+                        }
+                        Ok(())
+                    })
+                })
+                .unwrap();
+                json!(
+                    gone.iter()
+                        .map(|w| json!({"msg_id": w.msg_id, "kind": w.kind, "size": w.size}))
+                        .collect::<Vec<_>>()
+                )
+            }
+            other => panic!("{label}: {other}"),
+        };
+        assert_eq!(got, step["result"], "{label}");
+        assert_eq!(snapshot(&node), step["after"], "{label}: the queue after");
+    }
+}
+
+fn view(group: &str) -> Json {
+    Json::from(&json!({
+        "group_id": group, "name": "g", "purpose": "p", "epoch": 1,
+        "floor": "open", "floor_holder": null,
+    }))
+}
+
+fn message(n: u32, group: &str, sender: &str, instance: &str) -> Json {
+    Json::from(&json!({
+        "group_id": group, "msg_id": format!("msg-{n}"), "kind": "a2a.message",
+        "body": {"parts": [{"text": format!("t{n}")}]},
+        "sender": {"identity": sender, "instance_id": instance, "display_name": null,
+                   "verified": false, "trust": "unverified", "anchor": null},
+        "to": ["*"], "addressed_to_me": false, "scope": "g", "trust_state": {},
+        "origin": "agent", "hop": 0, "inner": {}, "untrusted": true, "frame_text": true,
+        "tier": null,
+    }))
+}
+
+const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
+
+async fn put(queue: &Queue, n: u32, sender: &str, instance: &str) {
+    let outcome = queue
+        .deliver(&view(GROUP), &message(n, GROUP, sender, instance))
+        .outcome
+        .await;
+    assert_eq!(outcome, Outcome::Ack);
+}
+
+/// What the agent could take now, by msg id: every queued row no lease
+/// hides, as a take would see them, read in a transaction of its own.
+fn takeable(node: &Arc<TestNode>, queue: &Arc<Queue>) -> Takeable {
+    let (node, queue) = (Arc::clone(node), Arc::clone(queue));
+    Arc::new(move || {
+        let leased = queue.leased_now();
+        query(
+            &node,
+            "SELECT seq, json_extract(payload, '$.msg_id') FROM adapter_events \
+             WHERE adapter = 'mcp' ORDER BY seq",
+        )
+        .iter()
+        .filter(|r| !leased.contains(&int(&r[0])))
+        .map(|r| text(&r[1]))
+        .collect()
+    })
+}
+
+/// The withdraw contract in the step's transaction: committed, the
+/// sender's messages are gone and can't be taken between the commit and
+/// the forget nor after; rolled back, they can all be taken again and the
+/// forget never runs; another sender's stay throughout. The plain withdraw
+/// is refused. (A lease over a withdrawn row: the two tests after.)
+#[tokio::test(flavor = "current_thread")]
+async fn a_withdrawal_in_the_step_keeps_the_contract() {
+    for commit in [true, false] {
+        let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+        put(&queue, 1, "ac:v0:peer", "p1").await;
+        put(&queue, 2, "ac:v0:other", "o1").await;
+        put(&queue, 3, "ac:v0:peer", "p2").await;
+        let all = takeable(&node, &queue);
+        let n2 = Arc::clone(&node);
+        let in_tx =
+            move |f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>| in_store(&n2, f);
+        let adapter: &dyn Adapter = &*queue;
+        check_withdraw_in(
+            adapter,
+            &all,
+            &in_tx,
+            GROUP,
+            "ac:v0:peer",
+            None,
+            &["msg-1", "msg-3"],
+            commit,
+        );
+        assert!(
+            adapter.withdraw(GROUP, "ac:v0:peer", None).is_err(),
+            "only in the step"
+        );
+    }
+}
+
+/// A rolled-back withdrawal leaves a lease as it was: its holder still
+/// acks what it took, and nobody else can take it meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rolled_back_withdrawal_leaves_the_lease_acking() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    let rolled: Result<(), ()> = crate::after_commit::transaction(|| {
+        let _ = in_store(&node, &mut |tx| {
+            let w = queue.withdraw_in(tx, GROUP, "ac:v0:peer", None).unwrap();
+            assert_eq!(w.gone.len(), 1);
+            if let Some(forget) = w.forget {
+                crate::after_commit::after_commit(forget);
+            }
+            Err(StorageError::Backend("roll back".into()))
+        });
+        Err(())
+    });
+    assert!(rolled.is_err());
+    let other = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    assert!(other.items.is_empty(), "still leased: nobody else takes it");
+    assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), ids);
+}
+
+/// A batch's `Debug` shows neither its lease, which acknowledges what it
+/// holds, nor a message's payload.
+#[tokio::test(flavor = "current_thread")]
+async fn a_batchs_debug_shows_no_lease_or_payload() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 7, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let shown = format!("{batch:?}");
+    assert!(
+        !batch.lease.is_empty() && !shown.contains(&batch.lease),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("t7") && shown.contains("[redacted]"),
+        "{shown}"
+    );
+}
+
+/// A committed withdrawal leaves its holder nothing to ack.
+#[tokio::test(flavor = "current_thread")]
+async fn a_committed_withdrawal_leaves_its_holder_nothing() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    crate::after_commit::transaction(|| {
+        in_store(&node, &mut |tx| {
+            let w = queue.withdraw_in(tx, GROUP, "ac:v0:peer", None).unwrap();
+            if let Some(forget) = w.forget {
+                crate::after_commit::after_commit(forget);
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), Vec::<i64>::new());
+}
+
+/// A take waits on the runtime's clock for a message, and a delivery wakes
+/// it; with none, it answers empty at its deadline, which is capped at
+/// `MAX_WAIT_SECS`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_take_waits_for_a_message_until_its_deadline() {
+    let (_dir, _node, queue, timer) = queue_at(1_735_689_600);
+    let ask = Ask {
+        wait_secs: 30.0,
+        ..Ask::default()
+    };
+    let q = Arc::clone(&queue);
+    let waiting = tokio::spawn(async move { q.take(&ask, std::future::pending()).await });
+    while queue.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let batch = waiting.await.unwrap().unwrap();
+    assert_eq!(batch.items.len(), 1, "woken by the delivery");
+    // Nothing queued: it answers empty at its deadline, never past
+    // MAX_WAIT_SECS however long it asked for.
+    let long = Ask {
+        wait_secs: MAX_WAIT_SECS * 10.0,
+        ..Ask::default()
+    };
+    let q = Arc::clone(&queue);
+    let a2 = long.clone();
+    let waiting = tokio::spawn(async move { q.take(&a2, std::future::pending()).await });
+    while queue.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    // The lease ends first (LEASE_SECS): the take wakes, finds the row
+    // again and leases it.
+    timer.advance(Duration::from_secs_f64(LEASE_SECS - 1.0));
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "a lease hides the row until it ends"
+    );
+    timer.advance(Duration::from_secs(1));
+    let again = waiting.await.unwrap().unwrap();
+    assert_eq!(again.items.len(), 1, "taken again once its lease ended");
+    let ids: Vec<i64> = again.items.iter().map(|t| t.delivery_id).collect();
+    assert_eq!(queue.ack(&again.lease, &ids).unwrap(), ids);
+    let q = Arc::clone(&queue);
+    let a2 = long.clone();
+    let waiting = tokio::spawn(async move { q.take(&a2, std::future::pending()).await });
+    while queue.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    timer.advance(Duration::from_secs_f64(MAX_WAIT_SECS - 1.0));
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "it waits up to MAX_WAIT_SECS");
+    timer.advance(Duration::from_secs(1));
+    let empty = waiting.await.unwrap().unwrap();
+    assert!(empty.lease.is_empty() && empty.items.is_empty());
+}
+
+/// Closing the queue wakes every waiting take, each answering empty; its
+/// stop does the same for one take; a take dropped while it waits leases
+/// nothing and isn't counted as waiting any more.
+#[tokio::test(flavor = "current_thread")]
+async fn close_stop_and_a_dropped_take_lease_nothing() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    let ask = Ask {
+        wait_secs: 60.0,
+        ..Ask::default()
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let q = Arc::clone(&queue);
+    let a2 = ask.clone();
+    let one = tokio::spawn(async move {
+        q.take(&a2, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    let q = Arc::clone(&queue);
+    let a2 = ask.clone();
+    let dropped = tokio::spawn(async move { q.take(&a2, std::future::pending()).await });
+    while queue.waiting() < 2 {
+        tokio::task::yield_now().await;
+    }
+    stop.send(()).unwrap();
+    assert_eq!(
+        one.await.unwrap().unwrap(),
+        Batch {
+            lease: String::new(),
+            items: Vec::new(),
+            more: false
+        }
+    );
+    dropped.abort();
+    let _ = dropped.await;
+    assert_eq!(queue.waiting(), 0, "a dropped take isn't waiting");
+    put(&queue, 1, "ac:v0:peer", "p1").await;
+    assert_eq!(queue.leased_now(), Vec::<i64>::new(), "nothing leased");
+    let mut waiters = Vec::new();
+    for _ in 0..3 {
+        let q = Arc::clone(&queue);
+        let a2 = Ask {
+            group: Some("nowhere".into()),
+            ..ask.clone()
+        };
+        waiters.push(tokio::spawn(async move {
+            q.take(&a2, std::future::pending()).await
+        }));
+    }
+    while queue.waiting() < 3 {
+        tokio::task::yield_now().await;
+    }
+    queue.close();
+    for waiter in waiters {
+        let batch = waiter.await.unwrap().unwrap();
+        assert!(batch.items.is_empty(), "every waiter answers, empty");
+    }
+}
+
+/// A wait that isn't a number of seconds the queue can wait is the
+/// Python's `max(0.0, min(wait, MAX_WAIT_SECS))`: NaN and a negative wait
+/// answer at once, and an infinite one waits `MAX_WAIT_SECS`. A take that
+/// answers at once reads the store once, never in a loop.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_that_isnt_a_number_of_seconds_answers_as_pythons_does() {
+    let (_dir, _node, queue, timer) = queue_at(1_735_689_600);
+    for wait in [f64::NAN, -f64::NAN, -1.0, f64::NEG_INFINITY] {
+        let ask = Ask {
+            wait_secs: wait,
+            ..Ask::default()
+        };
+        let batch = queue.take(&ask, std::future::pending()).await.unwrap();
+        assert!(batch.lease.is_empty() && batch.items.is_empty(), "{wait}");
+        assert_eq!(timer.waiting(), 0, "{wait}: it never waited");
+    }
+    let ask = Ask {
+        wait_secs: f64::INFINITY,
+        ..Ask::default()
+    };
+    let q = Arc::clone(&queue);
+    let waiting = tokio::spawn(async move { q.take(&ask, std::future::pending()).await });
+    while queue.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    timer.advance(Duration::from_secs_f64(MAX_WAIT_SECS - 1.0));
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "an infinite wait waits MAX_WAIT_SECS"
+    );
+    timer.advance(Duration::from_secs(1));
+    assert_eq!(
+        waiting.await.unwrap().unwrap().items.len(),
+        0,
+        "and answers empty"
+    );
+}
+
+/// A limit of 0 takes one, and one past `MAX_BATCH` takes `MAX_BATCH`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_takes_limit_is_clamped() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    for n in 0..u32::try_from(MAX_BATCH).unwrap() + 2 {
+        put(&queue, n, "ac:v0:peer", "p1").await;
+    }
+    let zero = Ask {
+        limit: 0,
+        ..Ask::default()
+    };
+    let one = queue.take(&zero, std::future::pending()).await.unwrap();
+    assert_eq!((one.items.len(), one.more), (1, true));
+    let many = Ask {
+        limit: MAX_BATCH + 1,
+        ..Ask::default()
+    };
+    let most = queue.take(&many, std::future::pending()).await.unwrap();
+    assert_eq!((most.items.len(), most.more), (MAX_BATCH, true));
+}
+
+/// A queue with no store retries a delivery and refuses a take.
+#[tokio::test(flavor = "current_thread")]
+async fn a_queue_without_a_store_retries() {
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(1)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let queue = Queue::new(
+        ADAPTER_NAME,
+        clock,
+        timer,
+        agentconnect_core::rng::Rng::for_test("queue/unbound"),
+    );
+    let outcome = queue
+        .deliver(&view(GROUP), &message(1, GROUP, "ac:v0:p", "p1"))
+        .outcome
+        .await;
+    assert_eq!(outcome, Outcome::Retry);
+    assert!(
+        queue
+            .take(&Ask::default(), std::future::pending())
+            .await
+            .is_err()
+    );
+}

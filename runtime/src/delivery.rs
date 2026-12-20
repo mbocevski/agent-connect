@@ -174,6 +174,28 @@ pub trait Adapter: Send + Sync + 'static {
         identity: &str,
         instances: Option<&BTreeSet<String>>,
     ) -> Result<Withdrawal, WithdrawRefused>;
+
+    /// [`Adapter::withdraw`], given `tx`, the transaction of the step that
+    /// ends the connection: what the node calls. An adapter whose messages
+    /// are rows of the runtime's store (the delivery queue) takes them off
+    /// in `tx`, so the step's commit takes them away and its rollback puts
+    /// them back, and the agent can't take one in between (ADR-011,
+    /// amended). Every other adapter keeps them itself, and gives the plain
+    /// [`Adapter::withdraw`]: the default.
+    ///
+    /// # Errors
+    ///
+    /// [`WithdrawRefused`], as [`Adapter::withdraw`].
+    fn withdraw_in(
+        &self,
+        tx: &mut dyn crate::platform::Tx,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        let _ = tx;
+        self.withdraw(group, identity, instances)
+    }
 }
 
 /// What an adapter gives back of a sender's messages when its connection
@@ -517,6 +539,21 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         instances: Option<&BTreeSet<String>>,
     ) -> Result<Withdrawal, WithdrawRefused> {
         self.adapter.withdraw(group, identity, instances)
+    }
+
+    /// Its adapter's [`Adapter::withdraw_in`], in the step's `tx`.
+    ///
+    /// # Errors
+    ///
+    /// The adapter's [`WithdrawRefused`].
+    pub fn withdraw_in(
+        &self,
+        tx: &mut dyn crate::platform::Tx,
+        group: &str,
+        identity: &str,
+        instances: Option<&BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        self.adapter.withdraw_in(tx, group, identity, instances)
     }
 
     /// Hand `delivery` of `group` over: [`Handed::Ack`] or

@@ -239,7 +239,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `group` (only from its `instances`, when given), each one given back
     /// ([`Adapter::withdraw`], `Engine.drop_pending_from`), in the order
     /// they were registered; each adapter forgets them once the transaction
-    /// under way commits. Before the adapters start there are none.
+    /// under way commits. Each is asked in that transaction, `tx`
+    /// ([`Adapter::withdraw_in`]): one whose messages are the store's rows
+    /// takes them off there. Before the adapters start there are none.
     ///
     /// # Errors
     ///
@@ -247,6 +249,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// back.
     pub(super) fn withdraw(
         &self,
+        tx: &mut dyn crate::platform::Tx,
         group: &str,
         identity: &str,
         instances: Option<&BTreeSet<String>>,
@@ -258,7 +261,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // of them as they were.
         let mut asked = Vec::new();
         for handlers in &running.handlers {
-            asked.push(handlers.withdraw(group, identity, instances)?);
+            asked.push(handlers.withdraw_in(tx, group, identity, instances)?);
         }
         let mut withdrawn = Vec::new();
         for withdrawal in asked {

@@ -6,8 +6,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::{Adapter, Withdrawal};
+use super::{Adapter, WithdrawRefused, Withdrawal};
 use crate::after_commit;
+use crate::platform::{StorageError, Tx};
 
 /// What an adapter's agent could take from it now: every message it holds,
 /// by id.
@@ -41,6 +42,65 @@ pub fn check_withdraw(
     theirs: &[&str],
     commit: bool,
 ) {
+    check(takeable, theirs, commit, &mut |record| {
+        record(adapter.withdraw(group, identity, instances));
+        if commit { Ok(()) } else { Err(()) }
+    });
+}
+
+/// A store's transactions, as [`check_withdraw_in`] runs the step in one:
+/// it runs its argument in a transaction, committed if that returns `Ok`
+/// and rolled back otherwise.
+pub type InTx<'s> =
+    &'s dyn Fn(&mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>) -> Result<(), StorageError>;
+
+/// [`check_withdraw`] for an adapter whose messages are rows of the
+/// runtime's store: the step that ends the connection is a transaction of
+/// that store (`in_tx`), and the adapter withdraws in it
+/// ([`Adapter::withdraw_in`]). The same contract holds: committed, every
+/// one of `theirs` is given back and none can be taken between the commit
+/// and the forget, nor after; rolled back, every one can be taken again and
+/// the forget never runs. `takeable` reads the store in a transaction of
+/// its own.
+///
+/// # Panics
+///
+/// When the adapter breaks the contract, or refuses.
+#[allow(clippy::too_many_arguments)]
+pub fn check_withdraw_in(
+    adapter: &dyn Adapter,
+    takeable: &Takeable,
+    in_tx: InTx<'_>,
+    group: &str,
+    identity: &str,
+    instances: Option<&BTreeSet<String>>,
+    theirs: &[&str],
+    commit: bool,
+) {
+    check(takeable, theirs, commit, &mut |record| {
+        in_tx(&mut |tx| {
+            record(adapter.withdraw_in(tx, group, identity, instances));
+            if commit {
+                Ok(())
+            } else {
+                Err(StorageError::Backend("the step rolls back".into()))
+            }
+        })
+        .map_err(drop)
+    });
+}
+
+/// What a withdrawal step gives back, handed to the check as it happens.
+type Record<'r> = &'r mut dyn FnMut(Result<Withdrawal, WithdrawRefused>);
+
+/// The contract's check around `step`, which withdraws, hands the result
+/// to its argument, and says whether the step committed.
+fn check(
+    takeable: &Takeable,
+    theirs: &[&str],
+    commit: bool,
+    step: &mut dyn FnMut(Record<'_>) -> Result<(), ()>,
+) {
     let others: Vec<String> = takeable()
         .into_iter()
         .filter(|id| !theirs.contains(&id.as_str()))
@@ -54,30 +114,30 @@ pub fn check_withdraw(
     let window: Arc<std::sync::Mutex<Option<Vec<String>>>> = Arc::default();
     let forgot = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let outcome: Result<(), ()> = after_commit::transaction(|| {
-        let Withdrawal { gone, forget } = adapter
-            .withdraw(group, identity, instances)
-            .unwrap_or_else(|e| panic!("a keeping adapter refused to withdraw: {e}"));
-        let mut given: Vec<&str> = gone.iter().map(|w| w.msg_id.as_str()).collect();
-        given.sort_unstable();
-        let mut want = theirs.to_vec();
-        want.sort_unstable();
-        assert_eq!(given, want, "it gives back exactly the sender's messages");
-        // After the commit and before the forget, as the node orders them:
-        // what the agent could take in that window.
-        let (seen, take) = (Arc::clone(&window), Arc::clone(takeable));
-        after_commit::after_commit(Box::new(move || {
-            *seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(take());
-        }));
-        let flag = Arc::clone(&forgot);
-        if let Some(forget) = forget {
+        step(&mut |withdrawal| {
+            let Withdrawal { gone, forget } =
+                withdrawal.unwrap_or_else(|e| panic!("a keeping adapter refused to withdraw: {e}"));
+            let mut given: Vec<&str> = gone.iter().map(|w| w.msg_id.as_str()).collect();
+            given.sort_unstable();
+            let mut want = theirs.to_vec();
+            want.sort_unstable();
+            assert_eq!(given, want, "it gives back exactly the sender's messages");
+            // After the commit and before the forget, as the node orders
+            // them: what the agent could take in that window.
+            let (seen, take) = (Arc::clone(&window), Arc::clone(takeable));
             after_commit::after_commit(Box::new(move || {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                forget();
+                *seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(take());
             }));
-        }
-        if commit { Ok(()) } else { Err(()) }
+            let flag = Arc::clone(&forgot);
+            if let Some(forget) = forget {
+                after_commit::after_commit(Box::new(move || {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    forget();
+                }));
+            }
+        })
     });
     let now = takeable();
     if commit {

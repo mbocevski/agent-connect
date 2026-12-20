@@ -616,14 +616,17 @@ mod tests {
                 b.forgot.load(Ordering::SeqCst),
             )
         };
-        let rolled = node.transact(None, |_| {
-            node.withdraw(&group, "ac:v0:p", None).unwrap();
+        let rolled = node.transact(None, |t| {
+            node.withdraw(*t.lend(), &group, "ac:v0:p", None).unwrap();
             Err::<(), _>(crate::node::inbound::not_ported("roll back"))
         });
         assert!(rolled.is_err());
         assert_eq!(forgot(), (0, 0), "a rolled-back step forgets nothing");
-        node.transact(None, |_| {
-            assert_eq!(node.withdraw(&group, "ac:v0:p", None).unwrap(), Vec::new());
+        node.transact(None, |t| {
+            assert_eq!(
+                node.withdraw(*t.lend(), &group, "ac:v0:p", None).unwrap(),
+                Vec::new()
+            );
             Ok(())
         })
         .unwrap();

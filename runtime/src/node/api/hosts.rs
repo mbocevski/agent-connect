@@ -284,7 +284,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
         let withdrawn = self
             .t
             .node
-            .withdraw(group_id, identity, held)
+            .withdraw(tx, group_id, identity, held)
             .map_err(|e| StorageError::Backend(format!("withdraw refused: {e}")))?;
         for gone in withdrawn {
             self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
