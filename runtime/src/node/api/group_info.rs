@@ -447,6 +447,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 mod tests {
     use super::*;
     use crate::node::test_support::node;
+    use serde_json::Value;
 
     /// Before the host started its adapters the view can't say where the
     /// group delivers: a failure, never a view that leaves it out.
@@ -469,6 +470,124 @@ mod tests {
         assert_eq!(read(r#"{"joined_epoch": true}"#), Some(1));
         assert_eq!(read(r#"{"joined_epoch": "x"}"#), None);
         assert_eq!(read(r#"{"joined_epoch": [1]}"#), None);
+    }
+
+    fn exec(node: &crate::node::test_support::Native, sql: &str) {
+        node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    }
+
+    /// The view's reading of the store, in one transaction of it.
+    fn read<R>(
+        node: &crate::node::test_support::Native,
+        f: impl FnOnce(&dyn Tx) -> Result<R, Stop>,
+    ) -> Result<R, Stop> {
+        let mut out = None;
+        node.tx(|tx| {
+            out = Some(f(&*tx));
+            Ok(())
+        })
+        .unwrap();
+        out.unwrap()
+    }
+
+    /// A leave under way whose start time wasn't kept reads as started at
+    /// 0, as the Python's `int(... or 0)` reads it.
+    #[tokio::test]
+    async fn a_leave_without_its_start_reads_since_zero() {
+        let (_dir, node, group) = node();
+        exec(
+            &node,
+            &format!("INSERT INTO kv (key, value) VALUES ('leaving/{group}', '1')"),
+        );
+        let state = read(&node, |tx| leave_state(tx, &group)).ok().unwrap();
+        assert_eq!(
+            Value::from(&state),
+            serde_json::json!({"since": 0, "blocked": false})
+        );
+    }
+
+    /// A group the agent's knock was approved into, with no listed peer
+    /// kept, shows its origin as stored; with one, the peer's member entry
+    /// is marked as listed (an owner domain it hasn't got is `null`) and no
+    /// other member's is.
+    #[test]
+    fn a_groups_origin_and_listed_peer_are_shown_as_stored() {
+        let origin = Json::from(&serde_json::json!({"kind": "invite"}));
+        let mut info = vec![("members".to_owned(), Json::Array(Vec::new()))];
+        with_origin(&mut info, None, Some(origin.clone()));
+        assert_eq!(info.last(), Some(&("origin".to_owned(), origin)));
+        let member = |id: &str| Json::Object(vec![("identity".into(), Json::String(id.into()))]);
+        let mut info = vec![(
+            "members".to_owned(),
+            Json::Array(vec![member("ac:v0:me"), member("ac:v0:peer")]),
+        )];
+        let peer = ListedPeer {
+            identity: "ac:v0:peer".into(),
+            directory: "https://directory.example.org".into(),
+            name: "a listing".into(),
+            owner_domain: Json::Null,
+            owner_state: Json::String("none".into()),
+        };
+        with_origin(&mut info, Some(peer), None);
+        let shown = Value::from(&Json::Object(info));
+        assert_eq!(shown["members"][0].get("listed_as"), None);
+        assert_eq!(
+            shown["members"][1]["listed_as"],
+            serde_json::json!({
+                "directory": "https://directory.example.org", "name": "a listing",
+                "owner_domain": null, "owner_state": "none",
+            })
+        );
+        assert_eq!(shown["origin"]["kind"], "knock");
+    }
+
+    /// A row the store wouldn't write fails the view (500) rather than
+    /// being read as something it isn't, and so does the store's failure.
+    #[tokio::test]
+    async fn a_row_the_store_wouldnt_write_fails_the_view() {
+        let cases: [(&str, &str); 9] = [
+            ("policy", "UPDATE groups SET policy = X'00'"),
+            ("origin", "UPDATE groups SET origin = X'00'"),
+            ("instances blob", "UPDATE members SET instances = X'00'"),
+            ("instances object", "UPDATE members SET instances = '{}'"),
+            ("instance number", "UPDATE members SET instances = '[1]'"),
+            (
+                "instance without id",
+                "UPDATE members SET verified = 1, verified_epoch = 0, \
+                 instances = '[{\"joined_epoch\": 5}]'",
+            ),
+            (
+                "leaving_since",
+                "INSERT INTO kv (key, value) VALUES ('leaving_since/G', 'x')",
+            ),
+            (
+                "listed name",
+                "INSERT INTO listed_peers VALUES ('G', 'i', 'd', X'00', NULL, 's', 'h', 0)",
+            ),
+            ("members gone", "DROP TABLE members"),
+        ];
+        for (label, sql) in cases {
+            let (_dir, node, group) = node();
+            exec(
+                &node,
+                &sql.replace("'G'", &format!("'{group}'"))
+                    .replace("/G'", &format!("/{group}'")),
+            );
+            if label == "leaving_since" {
+                exec(
+                    &node,
+                    &format!("INSERT INTO kv (key, value) VALUES ('leaving/{group}', '1')"),
+                );
+            }
+            let me = node.me();
+            let failed = read(&node, |tx| {
+                stored_policy_and_origin(tx, &group)?;
+                leave_state(tx, &group)?;
+                listed_peer(tx, &group)?;
+                member_views(tx, &group, &me, "")
+            });
+            assert!(failed.is_err(), "{label}");
+        }
     }
 
     /// A key set as a Python dict sets it: in its place, else last.
