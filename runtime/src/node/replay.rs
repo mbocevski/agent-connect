@@ -9,9 +9,11 @@
 //!   ([`receive::finish`]), its event marked replayed, from the relay or
 //!   as an own commit confirmed at its ack (`confirm`, no ack), as its
 //!   context says: as `_finish` does for both.
-//! - A Welcome's entry, an invite's or a knock's, waits: finishing a join
-//!   is the joins' and the knocks' ports. It is never failed: the core has
-//!   joined the group, and the replay finishes it once those land.
+//! - A Welcome's entry finishes its join as the Welcome would have: an
+//!   invite's as the joiner's does (`_finish_welcome`), a knock's as the
+//!   knocker's does, under its Welcome-and-lapse lock
+//!   ([`Node::knock_replay`]). A node whose knocker didn't start leaves a
+//!   knock's waiting, never failed: the core has joined the group.
 //! - An entry whose message fails for a reason that would repeat fails
 //!   alone ([`Node::fail_message`]) and is consumed, so the others go on.
 //!
@@ -26,7 +28,7 @@ use agentconnect_core::journal::JournalEntry;
 use serde_json::Value;
 
 use super::Node;
-use super::inbound::{not_ported, storage};
+use super::inbound::storage;
 use crate::inbound::{BoxFuture, Cause, Counter, Failure, Kind};
 use crate::journal::{self, Journal, Step};
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
@@ -161,9 +163,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Node<T, M> {
                     self.finish_welcome(&env, &invite_id, &entry.group_id, &sender)
                 }
                 // Finishing a knock's join, under the knocker's Welcome and
-                // lapse lock: the knocks' port, once the groups' refresh is
-                // on the node.
-                Step::KnockWelcome { .. } => Err(not_ported("knock welcomes")),
+                // lapse lock (`KnockService.finish_welcome`).
+                Step::KnockWelcome {
+                    env,
+                    knock_id,
+                    sender,
+                } => {
+                    let kind = env.get("kind").and_then(Value::as_str).unwrap_or_default();
+                    let msg = crate::log::hid_str(env.get("msg_id").and_then(Value::as_str));
+                    tracing::info!(kind, msg = %msg, "journal_replay");
+                    let env = Value::Object(env);
+                    self.knock_replay(&env, &knock_id, &entry.group_id, &sender)
+                        .map(drop)
+                }
             }
         })
     }

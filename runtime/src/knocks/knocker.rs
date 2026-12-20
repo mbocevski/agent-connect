@@ -881,15 +881,37 @@ impl<H: KnockSender> Knocks<H> {
         Ok(())
     }
 
+    /// Finish a knock join the core journalled and nothing finished, from
+    /// the journal replay (`_replay_entry`): [`Knocks::finish_welcome`]
+    /// under the Welcome-and-lapse lock, which `on_welcome` holds for its
+    /// own, so a replayed join and a lapse never overlap. Waiting for the
+    /// lock hits the failpoint `knock_welcome.replay_waiting`. A join
+    /// finished already is recorded once: its entry is consumed and acked
+    /// again, nothing else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Knocks::finish_welcome`]: the entry stays pending.
+    pub fn replay_welcome(
+        &self,
+        env: &Value,
+        knock_id: &str,
+        gid: &[u8],
+        sender: Option<&str>,
+    ) -> Result<String, Failure> {
+        let host = self.host();
+        let _ends = self.ends(host, "knock_welcome.replay_waiting")?;
+        self.finish_welcome(env, knock_id, gid, sender)
+    }
+
     /// Record a journalled knock join once, consume its entry and ack it
     /// (`finish_welcome`, ADR-004; also from the journal replay after a
     /// crash). `sender` keys its row and entry, if not the envelope's own
     /// (an entry an older daemon journalled).
     ///
-    /// The caller holds the Welcome-and-lapse lock (`ends`):
-    /// `on_welcome` does. The journal replay must take it first too, or a
-    /// replayed join can race a lapse; it isn't taken here, as `on_welcome`
-    /// holds it already.
+    /// The caller holds the Welcome-and-lapse lock (`ends`): `on_welcome`
+    /// does, and the journal replay comes through
+    /// [`Knocks::replay_welcome`], which takes it.
     ///
     /// # Errors
     ///

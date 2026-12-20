@@ -155,19 +155,36 @@ struct Host {
     made: AtomicU8,
     ids: Mutex<u32>,
     rng: Rng,
-    /// Holds a join at its `knock_welcome.after_core` failpoint (says it is
-    /// there, then waits to be let go), and says when a lapse waits for the
-    /// join (`knock_lapse.waiting`).
+    /// Holds one thread where it is told to (a failpoint or a call of the
+    /// host's), and says when the other waits for it at a failpoint.
     gate: Option<Gate>,
 }
 
 struct Gate {
+    /// Where the first thread is held: it says it is there, then waits to
+    /// be let go.
+    hold: &'static str,
     there: std::sync::mpsc::SyncSender<()>,
     go: Mutex<std::sync::mpsc::Receiver<()>>,
-    lapse_waits: std::sync::mpsc::SyncSender<()>,
+    /// The failpoint the other thread hits when it waits for the first.
+    waits_at: &'static str,
+    waits: std::sync::mpsc::SyncSender<()>,
 }
 
 impl Host {
+    /// The gate, at `point`.
+    fn at(&self, point: &str) {
+        if let Some(gate) = &self.gate {
+            if point == gate.hold {
+                gate.there.send(()).unwrap();
+                gate.go.lock().unwrap().recv().unwrap();
+            }
+            if point == gate.waits_at {
+                gate.waits.send(()).unwrap();
+            }
+        }
+    }
+
     fn step(&self, key: &str) -> Value {
         self.step.lock().unwrap()[key].clone()
     }
@@ -374,16 +391,7 @@ impl KnockSender for Host {
         Ok(())
     }
     fn failpoint(&self, name: &str) -> Result<(), FailpointError> {
-        if let Some(gate) = &self.gate {
-            match name {
-                "knock_welcome.after_core" => {
-                    gate.there.send(()).unwrap();
-                    gate.go.lock().unwrap().recv().unwrap();
-                }
-                "knock_lapse.waiting" => gate.lapse_waits.send(()).unwrap(),
-                _ => {}
-            }
-        }
+        self.at(name);
         if self.step("failpoint") == name {
             self.call(json!(["failpoint", name]));
             return Err(FailpointError(name.to_owned()));
@@ -467,6 +475,7 @@ impl KnockSender for Host {
         }
     }
     fn group_meta(&self, _: &[u8]) -> Result<(String, String), CoreError> {
+        self.at("group_meta");
         let meta = &self.context["welcome"]["meta"];
         Ok((
             meta["name"].as_str().unwrap().to_owned(),
@@ -510,6 +519,7 @@ impl KnockSender for Host {
         self.call(json!(["ack", msg_id]));
     }
     fn journal_pending_knocks(&self) -> Result<Vec<String>, CoreError> {
+        self.at("journal_pending_knocks");
         Ok(self
             .step("journalled")
             .as_array()
@@ -687,8 +697,10 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
                     .on_welcome(&env, step["wrapped"].as_str().unwrap().as_bytes())
                     .map(|g| g.map_or(Json::Null, Json::String))
             } else {
+                // The journal replay's way in (`_replay_entry` calls
+                // `finish_welcome`): under the Welcome-and-lapse lock.
                 knocks
-                    .finish_welcome(
+                    .replay_welcome(
                         &env,
                         step["knock_id"].as_str().unwrap(),
                         &bytes_of(&step["gid"]),
@@ -812,9 +824,11 @@ async fn a_lapse_waits_for_a_welcome_being_joined() {
         ids: Mutex::new(0),
         rng: Rng::seeded([7; 32]),
         gate: Some(Gate {
+            hold: "knock_welcome.after_core",
             there,
             go: Mutex::new(released),
-            lapse_waits,
+            waits_at: "knock_lapse.waiting",
+            waits: lapse_waits,
         }),
     };
     let knocks = Knocks::new(Lookups::new(host));
@@ -867,4 +881,144 @@ async fn a_lapse_waits_for_a_welcome_being_joined() {
         .map(|(kind, _)| kind)
         .collect();
     assert!(!kinds.iter().any(|k| k == "knock_lapsed"), "{kinds:?}");
+}
+
+/// A replayed knock join (the journal replay's `finish_welcome`) and a lapse
+/// take the Welcome-and-lapse lock in turn, in either order: the join is
+/// recorded once, the knock never lapses, and its KeyPackage is forgotten
+/// once, after the join commits. Without the lock a lapse could read the
+/// journal after the replay consumed the entry and the knock before the
+/// join committed, and lapse a knock that joined.
+#[tokio::test]
+async fn a_replayed_join_and_a_lapse_take_turns() {
+    // (where the first is held, the failpoint the second waits at, the
+    // journal the lapse reads, whether the replay goes first)
+    for (hold, waits_at, journalled, replay_first) in [
+        ("group_meta", "knock_lapse.waiting", false, true),
+        (
+            "journal_pending_knocks",
+            "knock_welcome.replay_waiting",
+            true,
+            false,
+        ),
+    ] {
+        let (v, _) = vectors();
+        let mut context = v["context"].clone();
+        context["welcome"] = v["welcome"].clone();
+        let case = v["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "finished_again")
+            .unwrap();
+        let (knock, mut finish) = (case["steps"][0].clone(), case["steps"][2].clone());
+        let (_dir, store) = open();
+        let (there, at_hold) = std::sync::mpsc::sync_channel(1);
+        let (go, released) = std::sync::mpsc::sync_channel(1);
+        let (waits, waiting) = std::sync::mpsc::sync_channel(1);
+        let host = Host {
+            store,
+            directories: directories(&context),
+            context,
+            step: Mutex::new(Value::Null),
+            calls: Mutex::new(Vec::new()),
+            template: template(),
+            made: AtomicU8::new(0),
+            ids: Mutex::new(0),
+            rng: Rng::seeded([7; 32]),
+            gate: Some(Gate {
+                hold,
+                there,
+                go: Mutex::new(released),
+                waits_at,
+                waits,
+            }),
+        };
+        let knocks = Knocks::new(Lookups::new(host));
+        *knocks.lookups().host().step.lock().unwrap() = knock.clone();
+        run(&knocks, &knock).await.unwrap();
+        let knock_id = finish["knock_id"].as_str().unwrap().to_owned();
+        let gives_up_at = knocks
+            .lookups()
+            .host()
+            .store
+            .transaction(|tx| Ok(rows(tx, "SELECT gives_up_at FROM knocks")))
+            .unwrap()[0][0]
+            .as_i64()
+            .unwrap();
+        // Past the deadline, with the journal as the lapse reads it.
+        finish["at"] = json!(gives_up_at);
+        finish["journalled"] = if journalled {
+            json!([knock_id])
+        } else {
+            json!([])
+        };
+        *knocks.lookups().host().step.lock().unwrap() = finish.clone();
+        knocks.lookups().host().calls.lock().unwrap().clear();
+        let replay = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(run(&knocks, &finish))
+        };
+        std::thread::scope(|s| {
+            let bound = std::time::Duration::from_secs(10);
+            let (first, second) = if replay_first {
+                let first = s.spawn(|| replay().map(drop));
+                at_hold.recv_timeout(bound).expect("the replay is held");
+                (
+                    first,
+                    s.spawn(|| knocks.lapse_due().map_err(|f| json!(f.reason))),
+                )
+            } else {
+                let first = s.spawn(|| knocks.lapse_due().map_err(|f| json!(f.reason)));
+                at_hold.recv_timeout(bound).expect("the lapse is held");
+                (first, s.spawn(|| replay().map(drop)))
+            };
+            let waited = waiting.recv_timeout(bound);
+            go.send(()).unwrap();
+            assert!(waited.is_ok(), "{hold}: the two overlapped");
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        let host = knocks.lookups().host();
+        let kinds: Vec<String> = host
+            .store
+            .transaction(|tx| Ok(events_after(tx, 0)))
+            .unwrap()
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert!(
+            !kinds.iter().any(|k| k == "knock_lapsed"),
+            "{hold}: {kinds:?}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|k| *k == "joined").count(),
+            1,
+            "{hold}: {kinds:?}"
+        );
+        let status = host
+            .store
+            .transaction(|tx| Ok(rows(tx, "SELECT status FROM knocks")))
+            .unwrap();
+        assert_eq!(status, json!([["joined"]]), "{hold}");
+        let calls: Vec<String> = host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c[0].as_str().unwrap().to_owned())
+            .collect();
+        let at = |name: &str| calls.iter().position(|c| c == name);
+        assert_eq!(
+            calls.iter().filter(|c| *c == "forget_knock").count(),
+            1,
+            "{hold}: {calls:?}"
+        );
+        assert!(
+            at("notify") < at("forget_knock"),
+            "{hold}: after the commit: {calls:?}"
+        );
+    }
 }

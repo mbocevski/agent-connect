@@ -57,12 +57,12 @@ fn a_journalled_event_reads_as_core_py_gives_it() {
     assert_eq!(entry_event(&welcome), None);
 }
 
-/// A knock's Welcome entry waits for the knocks' port: it answers
-/// `not_ported`, is never failed, and stays in the journal, the core having
-/// joined the group. An invite's is finished, whether or not the store
-/// holds its group (a rejoin forgets the old membership).
+/// A knock's Welcome entry waits for the knocker, which this node didn't
+/// start (`unstarted`): it is never failed, and stays in the journal, the
+/// core having joined the group. An invite's is finished, whether or not
+/// the store holds its group (a rejoin forgets the old membership).
 #[tokio::test]
-async fn a_knocks_welcome_entry_waits_for_its_port() {
+async fn a_knocks_welcome_entry_waits_for_the_knocker() {
     let (_dir, node, group) = node();
     let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
     let entry = JournalEntry {
@@ -78,13 +78,118 @@ async fn a_knocks_welcome_entry_waits_for_its_port() {
     };
     let waits = Journal::finish(&node, &entry, step).await.unwrap_err();
     assert_eq!(waits.kind, Kind::NotServed);
-    assert_eq!(waits.reason, "not_ported:knock welcomes");
+    assert_eq!(waits.reason, "unstarted:knocker");
     let step = Step::Welcome {
         env,
         invite_id: "inv".into(),
         sender: "s".into(),
     };
     Journal::finish(&node, &entry, step).await.unwrap();
+}
+
+/// A replayed join as the knocker is given it: the envelope, the knock,
+/// the group and the sender.
+type Join = (Value, String, Vec<u8>, String);
+
+/// A knocker that records the replayed joins it is given.
+#[derive(Default)]
+struct Replayed(std::sync::Mutex<Vec<Join>>);
+
+impl crate::node::knocker::KnockerPort for Replayed {
+    fn send_frame<'a>(
+        &'a self,
+        _: &'a crate::pyjson::Json,
+    ) -> crate::send::BoxFuture<'a, Result<crate::send::Ran, crate::send::Stop>> {
+        unreachable!()
+    }
+    fn on_welcome(&self, _: &Value, _: &[u8]) -> Result<Option<String>, Failure> {
+        unreachable!()
+    }
+    fn replay_welcome(
+        &self,
+        env: &Value,
+        knock_id: &str,
+        gid: &[u8],
+        sender: &str,
+    ) -> Result<String, Failure> {
+        self.0.lock().unwrap().push((
+            env.clone(),
+            knock_id.to_owned(),
+            gid.to_vec(),
+            sender.to_owned(),
+        ));
+        Ok(agentconnect_core::encoding::b64(gid))
+    }
+    fn waiting(&self) -> Result<bool, crate::platform::StorageError> {
+        unreachable!()
+    }
+    fn search<'a>(
+        &'a self,
+        _: &'a crate::knocks::routes::Search,
+    ) -> crate::send::BoxFuture<'a, Result<Value, crate::knocks::LookupError>> {
+        unreachable!()
+    }
+    fn inspect<'a>(
+        &'a self,
+        _: &'a crate::knocks::routes::Inspect,
+    ) -> crate::send::BoxFuture<'a, Result<Value, crate::knocks::LookupError>> {
+        unreachable!()
+    }
+    fn knock<'a>(
+        &'a self,
+        _: Option<&'a crate::tokens::Human<'a>>,
+        _: &'a crate::knocks::routes::Knock,
+    ) -> crate::send::BoxFuture<'a, Result<crate::pyjson::Json, crate::knocks::LookupError>> {
+        unreachable!()
+    }
+    fn knocks(&self) -> Result<crate::pyjson::Json, crate::platform::StorageError> {
+        unreachable!()
+    }
+    fn claimed_domain(
+        &self,
+        _: &crate::tokens::Human<'_>,
+    ) -> Result<Value, crate::platform::StorageError> {
+        unreachable!()
+    }
+    fn claim_domain(
+        &self,
+        _: &crate::tokens::Human<'_>,
+        _: Option<&str>,
+    ) -> Result<Value, crate::knocks::LookupError> {
+        unreachable!()
+    }
+    fn lapse_due(&self) -> Result<(), Failure> {
+        unreachable!()
+    }
+}
+
+/// A knock's Welcome entry is finished by the node's knocker, as
+/// `_replay_entry` hands it to `KnockService.finish_welcome`: the
+/// envelope, the knock, the group the core joined and the sender its row
+/// and entry are keyed by.
+#[tokio::test]
+async fn a_knocks_welcome_entry_is_finished_by_the_knocker() {
+    let (_dir, node, group) = node();
+    let knocker = std::sync::Arc::new(Replayed::default());
+    let port: std::sync::Arc<dyn crate::node::knocker::KnockerPort> = knocker.clone();
+    assert!(node.knocking.knocker.set(port).is_ok());
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    let entry = JournalEntry {
+        welcome: true,
+        event: None,
+        ..application(&gid)
+    };
+    let env = json!({"v": 0, "kind": "welcome", "msg_id": "m-k"});
+    let step = Step::KnockWelcome {
+        env: env.as_object().unwrap().clone(),
+        knock_id: "k-1".into(),
+        sender: "OwnerMailbox".into(),
+    };
+    Journal::finish(&node, &entry, step).await.unwrap();
+    assert_eq!(
+        *knocker.0.lock().unwrap(),
+        [(env, "k-1".to_owned(), gid, "OwnerMailbox".to_owned())]
+    );
 }
 
 /// A Welcome's entry fails alone without its message's event, and its join
