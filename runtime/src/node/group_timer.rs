@@ -1,6 +1,7 @@
 //! The node's group timer (`GroupService.run`): each pass first drops the
 //! secrets of the invites a commit closed and revokes them at the relay
-//! ([`crate::groups::revoke_closed_invites`]), then the per-group checks.
+//! ([`crate::groups::revoke_closed_invites`]), then the per-group checks:
+//! for now the succession's ([`crate::succession::check`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -70,18 +71,46 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// One pass of the group timer; when the next is due (unix seconds).
-    /// The per-group checks (leaves, leave timeouts, successions) come with
-    /// their ports.
+    /// One pass of the group timer (`Groups.step`); when the next is due
+    /// (unix seconds). The invites a commit closed are revoked first; then
+    /// the succession's lapsed votes go and the next to lapse is a time to
+    /// come back; then each active group whose view is in sync is checked,
+    /// each in a transaction of its own, so one group's failure is logged
+    /// and keeps nothing of its own check, never another group's. The leave
+    /// checks come with their port.
     ///
     /// # Errors
     ///
     /// The store's, the keystore's list of kept secrets, or a revocation's.
+    #[allow(clippy::cast_precision_loss)] // unix seconds
     pub(super) async fn group_timer_step(
         &self,
         revoke: &mut (dyn Delay + Send),
     ) -> Result<Option<f64>, GroupError> {
-        crate::groups::revoke_closed_invites(&NodeInvites { node: self }, revoke).await
+        let revoke_again =
+            crate::groups::revoke_closed_invites(&NodeInvites { node: self }, revoke).await?;
+        let mut times: Vec<f64> = revoke_again.into_iter().collect();
+        let now = self.now_secs();
+        let expiry = self.stored(|tx| {
+            crate::succession::purge(tx, now)?;
+            crate::succession::next_expiry(tx)
+        })?;
+        times.extend(expiry.map(|at| at as f64));
+        for group in self.stored(|tx| groups::all(tx))? {
+            if group.status != "active" || group.out_of_sync {
+                continue; // an out-of-sync view decides nothing
+            }
+            match super::succession::check(self, &group.group_id) {
+                Ok(due) => times.extend(due.map(|at| at as f64)),
+                // One group's must not stop the others'.
+                Err(failure) => tracing::warn!(
+                    group = %crate::log::hid_str(Some(&group.group_id)),
+                    reason = ?failure.kind,
+                    "group_timer_failed"
+                ),
+            }
+        }
+        Ok(times.into_iter().reduce(f64::min))
     }
 
     fn timer_backoff(&self) -> Backoff {
@@ -242,7 +271,9 @@ mod tests {
     use super::*;
     use crate::node::groups::GroupsHost;
     use crate::node::test_support::{node, node_on_keys};
-    use crate::platform::{KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, SqlValue};
+    use crate::platform::{
+        KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, NativeTransport, SqlValue,
+    };
 
     /// A keystore whose deletions fail while `failing` is set, as a locked
     /// one's do.
@@ -402,6 +433,151 @@ mod tests {
             tx.query("SELECT COUNT(*) FROM join_ledger", &[])
         });
         assert_eq!(ledger, vec![vec![SqlValue::Integer(0)]]);
+        node.stop().await;
+    }
+
+    /// A peer that joins the group's core through an invite of this
+    /// instance's: its identity.
+    fn core_peer<M: Timer + 'static>(node: &Node<NativeTransport, M>, group: &str) -> String {
+        use agentconnect_core::group::Client;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+
+        let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node/timer peer");
+        let id = Identity::generate(&rng).unwrap();
+        let instance = id.create_instance(&rng, client.clock()).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node/timer peer client"),
+            instance,
+            Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(&gid).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        joiner.instance().identity().to_owned()
+    }
+
+    /// The pass checks each active group for a succession on its own: a
+    /// group whose check fails (one the core doesn't hold, first in the
+    /// list) is logged and the pass goes on, so another group whose pair
+    /// is at the quorum has its commit queued once that pair's delay is
+    /// over, and the outbox woken. Until then the delay's end is when the
+    /// pass is due again.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::cast_precision_loss)] // unix seconds
+    async fn one_groups_failed_check_never_stops_another_groups_succession() {
+        use agentconnect_core::policy::Succession as Quorum;
+        use agentconnect_core::succession::SuccessionVote;
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) =
+            node_on_keys(Arc::clone(&clock), timer, Arc::new(MemoryKeyStore::new()));
+        // This instance an admin, the peer the owner, a quorum of one.
+        let owner = core_peer(&node, &group);
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        let policy = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.owner.clone_from(&owner);
+            policy.admins = vec![node.me()];
+            policy.succession = Some(Quorum { quorum: 1 });
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            g.policy().unwrap()
+        };
+        // This instance's own vote for itself makes the quorum.
+        let gid16: [u8; 16] = gid.try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote =
+            SuccessionVote::sign(&node.identity, &policy, &gid16, &node.me(), now, 86_400).unwrap();
+        let int = |n: u64| i64::try_from(n).unwrap();
+        let row = crate::store::succession::VoteRow {
+            group_id: group.clone(),
+            voter: vote.voter.clone(),
+            old_owner: vote.old_owner.clone(),
+            new_owner: vote.new_owner.clone(),
+            round: int(vote.round),
+            seq: int(vote.seq),
+            expires_at: int(vote.expires_at),
+            vote: vote.to_json(),
+            received_at: node.now_secs(),
+        };
+        node.stored(|tx| crate::store::succession::put(tx, &row))
+            .unwrap();
+        // A group the core doesn't hold, ahead of it in the list.
+        node.stored(|tx| {
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, adapter, created_at, \
+                 last_own_commit_at) VALUES ('AAAAAAAAAAAAAAAAAAAAAA', 'x', 'p', 'a2a', 0, 0)",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let commits = |node: &Node<NativeTransport, ManualTimer>| {
+            sql(node, |tx| {
+                tx.query(
+                    "SELECT group_id, json_extract(payload, '$.intent.new_owner') \
+                     FROM outbox WHERE kind = 'commit'",
+                    &[],
+                )
+            })
+        };
+        let records = crate::node::test_support::log_records();
+        let failed = || {
+            let other = crate::log::hid_str(Some("AAAAAAAAAAAAAAAAAAAAAA"));
+            records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|r| r.event == "group_timer_failed")
+                .filter(|r| {
+                    r.fields
+                        .iter()
+                        .any(|(k, v)| k == "group" && v.as_str() == Some(&other))
+                })
+                .count()
+        };
+        let mut revoke = node.timer_backoff();
+        // The quorum is seen: its delay starts, and nothing is queued yet.
+        let due = node.group_timer_step(&mut revoke).await.unwrap().unwrap();
+        assert!(due > node.now_secs() as f64, "{due}");
+        assert_eq!(commits(&node), Vec::<Vec<SqlValue>>::new());
+        // Past the delay: the commit is queued, whatever the other group.
+        clock.set(UNIX_EPOCH + Duration::from_secs_f64(due + 1.0));
+        let wakes = node.outbox_wakes();
+        // Due again when the vote lapses.
+        assert_eq!(
+            node.group_timer_step(&mut revoke).await,
+            Ok(Some(vote.expires_at as f64))
+        );
+        assert_eq!(
+            commits(&node),
+            [vec![
+                SqlValue::Text(group.clone()),
+                SqlValue::Text(node.me())
+            ]]
+        );
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once it committed");
+        assert_eq!(failed(), 2, "the other group failed on each pass, logged");
         node.stop().await;
     }
 
