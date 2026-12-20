@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{Event, Group};
+use agentconnect_core::succession::SuccessionVote;
 use agentconnect_core::{Client, CommitOut, ErrorKind, SqliteStore};
 use serde_json::Value;
 
@@ -208,6 +209,26 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
     }
 
     /// The commit the core builds by itself for `intent`, if it is one.
+    /// A succession's commit (`Succession.build_commit`): the votes of the
+    /// pair its intent was queued for, if they make the quorum now, as
+    /// the commit's. With no quorum (another admin's landed, the owner
+    /// ended the round, votes were withdrawn or lapsed) nothing is built
+    /// and there is nothing to tell.
+    fn build_succession(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        let votes = super::succession::commit_votes(self.node, group_id, intent)
+            .map_err(|f| NotBuilt::Retry(super::outbox::stop_of(f)))?
+            .ok_or(NotBuilt::Benign)?;
+        self.core(group_id, move |c, g| {
+            let votes = votes
+                .iter()
+                .map(|v| SuccessionVote::from_json(v))
+                .collect::<agentconnect_core::Result<Vec<_>>>()?;
+            g.succession_commit(c, &votes)
+        })
+        .map(built)
+        .map_err(not_built)
+    }
+
     fn build_core(&self, group_id: &str, intent: &Json) -> Option<Result<CommitOut, Call>> {
         let built = match text(intent, "type").unwrap_or_default() {
             "update" => self.core(group_id, |c, g| g.update(c)),
@@ -358,12 +379,14 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                     };
                     return super::knocks::build_add(self.node, &gid, intent);
                 }
-                "succession" => Some("succession commits"),
                 _ => None,
             }
         };
         if let Some(port) = port {
             return Err(NotBuilt::Retry(seam(port)));
+        }
+        if kind == "succession" {
+            return self.build_succession(group_id, intent);
         }
         if kind == "add" {
             // An approved join's Add (`_build`, `add`): the joins' builder.
@@ -1219,6 +1242,171 @@ mod tests {
         );
     }
 
+    /// A succession's commit through the commit host (`build_commit`):
+    /// with no quorum for its pair when built, nothing is built and the
+    /// row ends benign; with one, those votes go to the core, which here
+    /// refuses it (only an admin commits a succession, and this daemon is
+    /// the owner), so the row ends not permitted; a store that can't read
+    /// the votes leaves the row queued. Nothing is sent.
+    #[tokio::test]
+    async fn a_succession_is_built_from_the_votes_at_its_quorum_when_built() {
+        use agentconnect_core::policy::Succession as Quorum;
+        use agentconnect_core::{Identity, Rng};
+
+        let (_dir, node, group, mut peer) = connected().await;
+        let voter = Identity::generate(&Rng::for_test("node-commit-succession")).unwrap();
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let policy = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut core = client.load_group(&gid).unwrap().unwrap();
+            let mut policy = core.policy().unwrap();
+            policy.admins = vec![voter.id()];
+            policy.succession = Some(Quorum { quorum: 1 });
+            let out = core.set_policy(&client, &policy).unwrap();
+            core.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            core.policy().unwrap()
+        };
+        let intent =
+            json!({"type": "succession", "old_owner": policy.owner, "new_owner": voter.id()})
+                .to_string();
+        // No vote yet: no quorum, nothing to tell.
+        let seq = queue_commit(&node, &group, &intent);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Failed("benign".into())));
+        assert!(sent.is_empty(), "{sent:?}");
+        // The voter's vote makes the quorum: the core is asked, and refuses.
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let gid16: [u8; 16] = gid.clone().try_into().unwrap();
+        let vote = SuccessionVote::sign(&voter, &policy, &gid16, &voter.id(), now, 3600).unwrap();
+        let int = |n: u64| i64::try_from(n).unwrap();
+        let row = crate::store::succession::VoteRow {
+            group_id: group.clone(),
+            voter: vote.voter.clone(),
+            old_owner: vote.old_owner.clone(),
+            new_owner: vote.new_owner.clone(),
+            round: int(vote.round),
+            seq: int(vote.seq),
+            expires_at: int(vote.expires_at),
+            vote: vote.to_json(),
+            received_at: node.now_secs(),
+        };
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::succession::put(tx, &row))
+            .unwrap();
+        let seq = queue_commit(&node, &group, &intent);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Failed("not_permitted".into())));
+        assert!(sent.is_empty(), "{sent:?}");
+        // The votes can't be read: not now, and the row waits.
+        super::super::outbox::tests::write(&node, "DROP TABLE succession_votes");
+        let seq = queue_commit(&node, &group, &intent);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Err(Stop::Transient));
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
+    }
+
+    /// A succession at its quorum, with this instance an admin and a
+    /// peer the owner: built from this instance's own vote, stored, sent
+    /// and merged, and the row is done; the core then has this instance as
+    /// the owner.
+    #[tokio::test]
+    async fn a_succession_at_its_quorum_is_built_and_sent() {
+        use agentconnect_core::group::Client;
+        use agentconnect_core::policy::Succession as Quorum;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+
+        let (_dir, node, group, mut peer) = connected().await;
+        let gid = b64_decode(&group, "group_id").unwrap();
+        // A peer joins the group's core, and is made its owner, with this
+        // instance an admin and a quorum of one.
+        let policy = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let rng = Rng::for_test("node-commit-succession-owner");
+            let id = Identity::generate(&rng).unwrap();
+            let joiner = Client::new(
+                MemoryStore::new(),
+                Rng::for_test("node-commit-succession-owner-client"),
+                id.create_instance(&rng, client.clock()).unwrap(),
+                std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
+                    std::time::Duration::from_hours(482_136),
+                )),
+            )
+            .unwrap();
+            let invite = Invite::create(
+                client.rng(),
+                client.clock(),
+                "relay.example.org",
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+            let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+            let verified = client
+                .verify_join_request(&request, &invite, &request.mailbox_id)
+                .unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.add_member(&client, &verified, &invite, true).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            let mut policy = g.policy().unwrap();
+            policy.owner = joiner.instance().identity().to_owned();
+            policy.admins = vec![node.me()];
+            policy.succession = Some(Quorum { quorum: 1 });
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            g.policy().unwrap()
+        };
+        let gid16: [u8; 16] = gid.clone().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote =
+            SuccessionVote::sign(&node.identity, &policy, &gid16, &node.me(), now, 3600).unwrap();
+        let int = |n: u64| i64::try_from(n).unwrap();
+        let row = crate::store::succession::VoteRow {
+            group_id: group.clone(),
+            voter: vote.voter.clone(),
+            old_owner: vote.old_owner.clone(),
+            new_owner: vote.new_owner.clone(),
+            round: int(vote.round),
+            seq: int(vote.seq),
+            expires_at: int(vote.expires_at),
+            vote: vote.to_json(),
+            received_at: node.now_secs(),
+        };
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::succession::put(tx, &row))
+            .unwrap();
+        let before = epoch(&node, &group);
+        let intent =
+            json!({"type": "succession", "old_owner": policy.owner, "new_owner": node.me()})
+                .to_string();
+        let seq = queue_commit(&node, &group, &intent);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done), "built, sent, merged and followed");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (&sent[0]["env"]["kind"], &sent[0]["env"]["epoch"]),
+            (&json!("commit"), &json!(before))
+        );
+        assert_eq!(epoch(&node, &group), before + 1, "merged");
+        let owner = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            client
+                .load_group(&gid)
+                .unwrap()
+                .unwrap()
+                .policy()
+                .unwrap()
+                .owner
+        };
+        assert_eq!(owner, node.me(), "this instance is the owner now");
+    }
+
     /// A commit another port builds waits for that port: nothing is built,
     /// stored or sent, and the row stays queued.
     #[tokio::test]
@@ -1229,7 +1417,6 @@ mod tests {
             r#"{"type": "owner"}"#,
             r#"{"type": "role"}"#,
             r#"{"type": "drop_roles"}"#,
-            r#"{"type": "succession"}"#,
         ] {
             let seq = queue_commit(&node, &group, intent);
             let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
