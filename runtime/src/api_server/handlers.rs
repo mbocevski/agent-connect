@@ -121,4 +121,41 @@ mod tests {
         bound.sort_unstable();
         assert_eq!(served, bound);
     }
+
+    /// A human-only route reached by the agent or the restricted tier's
+    /// agent (the router's admission refuses that first) is refused by its
+    /// handler too, `403 human_only`, before the node is asked anything.
+    #[tokio::test]
+    async fn a_human_only_handler_refuses_any_other_caller() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let human_only: Vec<_> = super::super::routes::table()
+            .iter()
+            .filter(|e| e.human && SERVED.contains(&e.handler.as_str()))
+            .collect();
+        assert_ne!(human_only.len(), 0, "a human-only route is served");
+        for entry in human_only {
+            let path: Vec<(String, String)> = entry
+                .path
+                .split('/')
+                .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+                .map(|name| (name.to_owned(), "x".to_owned()))
+                .collect();
+            for caller in [Caller::Agent, Caller::Restricted] {
+                let request = Request {
+                    caller,
+                    params: Params::new(&path, &[]),
+                    body: Json::Object(Vec::new()),
+                    accept: "",
+                };
+                let served = serve(&node, &entry.handler, &request).expect("bound");
+                let refused = served.await.expect_err(&entry.handler);
+                assert_eq!(
+                    (refused.status, refused.code.as_str()),
+                    (403, "human_only"),
+                    "{}",
+                    entry.handler
+                );
+            }
+        }
+    }
 }

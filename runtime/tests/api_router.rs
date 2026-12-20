@@ -25,7 +25,9 @@ use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
     Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, TokioTimer,
 };
-use agentconnect_runtime::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE};
+use agentconnect_runtime::tokens::{
+    API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -221,6 +223,20 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     assert_eq!(
         (answer.status, answer.payload.get("message").cloned()),
         (400, Some("body must be a JSON object".into()))
+    ); // Admitted again when it runs, from the token kept with it: a token
+    // that no longer admits is refused then, its handler never reached.
+    let mut routed = router
+        .route(
+            &head(&format!("GET /v0/status HTTP/1.1\r\n{agent}\r\n")),
+            &MAIN,
+        )
+        .map_err(|a| a.status)
+        .unwrap_or_else(|status| panic!("refused: {status}"));
+    routed.token = Presented::new("no longer a token".to_owned());
+    let answer = router.run(routed, Vec::new()).await;
+    assert_eq!(
+        (answer.status, answer.payload.get("code").cloned()),
+        (401, Some("auth_failed".into()))
     );
 }
 
