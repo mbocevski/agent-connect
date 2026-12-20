@@ -653,14 +653,17 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
 /// How the commit runner takes an Add that wasn't built
 /// ([`AddError::not_built`]): what isn't on the node yet waits for its
-/// port, and a store's or keystore's failure that may pass runs the row
-/// again, uncounted.
+/// port, uncounted; a store's or keystore's failure runs the row again,
+/// counted toward its tries, so one that never passes fails it.
 fn add_not_built(e: AddError) -> NotBuilt {
     e.not_built().unwrap_or_else(|| match e {
         AddError::Failed(why) if why.starts_with("not_ported") => {
             NotBuilt::Retry(seam(super::joins::CONNECTIONS))
         }
-        _ => NotBuilt::Retry(Stop::Transient),
+        // Counted toward the row's tries: one that recurs fails the row,
+        // not built, once they run out, rather than hold the group's later
+        // commits for ever.
+        _ => NotBuilt::Transient,
     })
 }
 
@@ -697,24 +700,16 @@ fn removal_queued(
     identity: &str,
     instance: &str,
 ) -> Result<bool, StorageError> {
-    let want = removal(identity, instance);
-    let want = want.get("intent");
+    let payload = removal(identity, instance);
+    let want = payload.get("intent").unwrap_or(&Json::Null);
     Ok(outbox::in_state(tx, "queued")?.iter().any(|r| {
         r.kind == "commit"
             && r.group_id.as_deref() == Some(group_id)
-            && same_json(r.payload.get("intent"), want)
+            && r.payload.get("intent").is_some_and(|i| same(i, want))
     }))
 }
 
 /// Python's `==` of two JSON values: objects compare as sets of members.
-fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => same(a, b),
-        _ => false,
-    }
-}
-
 fn same(a: &Json, b: &Json) -> bool {
     match (a, b) {
         (Json::Object(a), Json::Object(b)) => {
@@ -1204,14 +1199,16 @@ mod tests {
         let c = Committer::new(&node);
         let gone = pyjson::loads(br#"{"type": "add", "request_id": "gone"}"#, 4).unwrap();
         assert!(matches!(c.build(&group, &gone), Err(NotBuilt::Other)));
-        // A failure reported as it is: a seam waits for its port, anything
-        // else runs the row again.
-        for why in ["not_ported: rule connections", "keystore"] {
-            assert!(matches!(
-                add_not_built(AddError::Failed(why.into())),
-                NotBuilt::Retry(Stop::Transient)
-            ));
-        }
+        // A failure reported as it is: a seam waits for its port, uncounted;
+        // anything else runs the row again, counted toward its tries.
+        assert!(matches!(
+            add_not_built(AddError::Failed("not_ported: rule connections".into())),
+            NotBuilt::Retry(Stop::Transient)
+        ));
+        assert!(matches!(
+            add_not_built(AddError::Failed("keystore".into())),
+            NotBuilt::Transient
+        ));
         assert!(matches!(
             add_not_built(AddError::Corrupt("x".into())),
             NotBuilt::Other
@@ -1676,10 +1673,7 @@ mod tests {
                 ),
             )
             .iter()
-            .map(|r| match &r[0] {
-                SqlValue::Text(t) => serde_json::from_str(t).unwrap(),
-                other => panic!("{other:?}"),
-            })
+            .map(|r| serde_json::from_str(cell(&r[0]).as_str().unwrap()).unwrap())
             .collect();
             assert_eq!(
                 Value::Array(commits),
