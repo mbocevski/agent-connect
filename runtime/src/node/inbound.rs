@@ -33,7 +33,10 @@ pub(super) struct InboundState {
     /// Frames a handling queued to follow (`_followups`).
     followups: Mutex<VecDeque<Value>>,
     /// The journal entry the last replay stopped at.
-    stopped: Mutex<Option<JournalEntry>>,
+    pub(super) stopped: Mutex<Option<JournalEntry>>,
+    /// What the frame being handled has counted: the worker's counter and
+    /// the journal replay's share it ([`crate::inbound::Counter::sharing`]).
+    pub(super) counted: crate::inbound::Counted,
     /// The connection whose reconnect drain finished with nothing given up.
     caught_up: AtomicU64,
     /// The connection the last frame given up came on.
@@ -171,7 +174,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The core's pending journal entries.
-    fn journal_pending(&self) -> Result<Vec<JournalEntry>, String> {
+    pub(super) fn journal_pending(&self) -> Result<Vec<JournalEntry>, String> {
         let databases = self.databases().ok_or("stopped")?;
         let client = databases
             .client()
@@ -368,11 +371,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
         })
     }
 
-    /// Failing a journalled message alone needs its report (`_fail_entry`):
-    /// not on the node yet. Until then it isn't settled, and the entry is settled
-    /// bare.
-    fn fail_entry<'a>(&'a self, _: &'a JournalEntry, _: Failure) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
+    /// The journalled message fails alone with its report, and the entry
+    /// is consumed (`_fail_entry`).
+    fn fail_entry<'a>(&'a self, entry: &'a JournalEntry, failure: Failure) -> BoxFuture<'a, bool> {
+        let went = Node::fail_entry(self, entry, &failure);
+        Box::pin(async move { went })
     }
 
     fn fail_entry_bare<'a>(&'a self, entry: &'a JournalEntry) -> BoxFuture<'a, bool> {
@@ -430,8 +433,9 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameFailing for Node<T, M> {
         journal::joined(entry.welcome, &entry.group_id, &entry.context)
     }
 
+    /// As core-py's `event()` gives it (`entry["event"]`).
     fn event(&self, entry: &JournalEntry) -> Value {
-        serde_json::to_value(&entry.event).unwrap_or(Value::Null)
+        super::replay::entry_event(entry).unwrap_or(Value::Null)
     }
 
     /// A message failing alone is recorded (`_fail_message`).
@@ -585,9 +589,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
-    /// The journal replay finishes each entry's message.
+    /// The journal replay finishes each entry's message
+    /// (`node::replay`).
     fn replay_journal(&self) -> BoxFuture<'_, Result<(), Failure>> {
-        Box::pin(async { Err(not_ported("journal replay")) })
+        Box::pin(self.replay())
     }
 
     /// The adapters' events.

@@ -945,9 +945,8 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     node.processed(&json!({}));
     node.renotify().await.unwrap();
 
-    // Paths not ported yet fail closed: nothing is written.
-    let not_ported = |r: Result<(), Failure>| matches!(r, Err(f) if f.kind == Kind::NotServed);
-    assert!(not_ported(node.replay_journal().await));
+    // Nothing pending in the journal: the replay has nothing to finish.
+    node.replay_journal().await.unwrap();
     // An envelope that isn't one is dropped as malformed; with no msg_id,
     // there is nothing to ack.
     node.handle_env(&json!({})).await.unwrap();
@@ -1180,10 +1179,10 @@ async fn the_node_records_its_events_in_the_store() {
 }
 
 /// A started node whose frames nobody took runs the inbound worker on them:
-/// the journal's replay first, which waits for its port and is given up,
-/// then the relay's frames as they come. The relay serves only once the
-/// replay is given up, so the link's one connection drains after it, and
-/// its drain's end makes the node caught up as of that connection.
+/// the journal's replay first (nothing pending: it finishes nothing and
+/// gives nothing up), then the relay's frames as they come. The link's one
+/// connection drains, and its drain's end makes the node caught up as of
+/// that connection.
 #[tokio::test]
 async fn a_started_node_runs_its_inbound_worker() {
     let clock = clock();
@@ -1215,9 +1214,6 @@ async fn a_started_node_runs_its_inbound_worker() {
         .await
         .expect(what);
     };
-    let n = Arc::clone(&node);
-    within("the replay given up", Box::new(move || n.given_up() >= 1)).await;
-    assert_eq!(node.link().connections(), 0, "the relay isn't serving yet");
     tokio::spawn(
         Server::new(Arc::new(relay), ServerLimits::default())
             .serve(listener, std::future::pending()),
@@ -1225,6 +1221,7 @@ async fn a_started_node_runs_its_inbound_worker() {
     let n = Arc::clone(&node);
     within("the drain caught up", Box::new(move || n.drained() != 0)).await;
     assert_eq!(node.drained(), 1, "the one connection's drain");
+    assert_eq!(node.given_up(), 0, "the replay gave nothing up");
     node.stop().await;
     assert_eq!(node.acks_sent(), 0, "nothing to ack");
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
@@ -1268,10 +1265,9 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
         group_id: None,
         reason: "ValueError".into(),
     };
-    assert!(
-        !Frames::fail_entry(&node, &entry, failure).await,
-        "reported in N3b"
-    );
+    // It fails alone with its report (`_fail_entry`), and a bare settle
+    // after it finds it recorded.
+    assert!(Frames::fail_entry(&node, &entry, failure).await);
     assert!(Frames::fail_entry_bare(&node, &entry).await);
     let rows = node
         .databases()
@@ -2227,4 +2223,398 @@ async fn a_node_with_a_relay_it_cant_use_doesnt_open() {
     assert!(open(&config(dir.path(), Some("not a relay url")), &keys, &clock).is_err());
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     node.stop().await;
+}
+
+/// A peer, in memory, with a group the node's core joined, stored on the
+/// node as an active group with the default policy.
+struct Peer {
+    client: agentconnect_core::Client<agentconnect_core::MemoryStore>,
+    group: agentconnect_core::Group,
+    gid: Vec<u8>,
+    group_id: String,
+    epoch: u64,
+    sender: String,
+}
+
+impl Peer {
+    fn join(node: &Native, clock: &Arc<FakeClock>) -> Self {
+        Self::join_with(node, clock, None)
+    }
+
+    /// [`Peer::join`]; with `welcome`, the node's core journals its join
+    /// under that Welcome's msg id, as a Welcome whose bookkeeping never
+    /// finished leaves it.
+    fn join_with(node: &Native, clock: &Arc<FakeClock>, welcome: Option<&str>) -> Self {
+        use agentconnect_core::encoding::b64;
+        use agentconnect_core::{
+            Client, Identity, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Rng,
+        };
+        use agentconnect_runtime::platform::{SqlValue, Storage as _};
+
+        let databases = node.databases().unwrap();
+        let rng = Rng::for_test("replay-peer");
+        let identity = Identity::generate(&rng).unwrap();
+        let instance = identity.create_instance(&rng, clock.as_ref()).unwrap();
+        let client = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("replay-peer-client"),
+            instance,
+            clock.clone(),
+        )
+        .unwrap();
+        let mut group = client.create_group("Trip", "Plan").unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let link = InviteLink::parse(&invite.url()).unwrap();
+        let (gid, epoch) = {
+            let core = databases.client().lock().unwrap();
+            let request = core.create_join_request(link.secret(), "node").unwrap();
+            let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+            let verified = client
+                .verify_join_request(&request, &invite, &request.mailbox_id)
+                .unwrap();
+            let out = group.add_member(&client, &verified, &invite, true).unwrap();
+            group.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            let meta = InviteMeta::expected(invite.secret().id(), "Trip", "Plan");
+            let wrapped = out.welcome.as_ref().unwrap();
+            let joined = match welcome {
+                None => core
+                    .join_from_wrapped_welcome(link.secret(), &meta, wrapped)
+                    .unwrap(),
+                Some(msg_id) => {
+                    let sender = client.instance().mailbox_id();
+                    let env = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": msg_id,
+                        "sender": sender, "group_id": b64(group.group_id()),
+                        "ct": b64(wrapped)});
+                    let key = agentconnect_runtime::envelope::journal_key(
+                        &agentconnect_runtime::envelope::inbox_sender(&env),
+                        msg_id,
+                    );
+                    let invite_id = b64(invite.secret().id());
+                    let context =
+                        agentconnect_runtime::journal::context(&env, true, Some(&invite_id), None);
+                    core.join_journaled(link.secret(), &meta, wrapped, &key, &context)
+                        .unwrap()
+                        .value
+                }
+            };
+            (joined.group_id().to_vec(), joined.epoch())
+        };
+        let group_id = b64(&gid);
+        databases
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO groups (group_id, name, purpose, policy, adapter, epoch, \
+                     created_at, last_own_commit_at) \
+                     VALUES (?, 'Trip', 'Plan', '{}', 'a2a', ?, 0, 0)",
+                    &[
+                        SqlValue::Text(group_id.clone()),
+                        SqlValue::Integer(i64::try_from(epoch).unwrap()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let sender = client.instance().mailbox_id();
+        Self {
+            client,
+            group,
+            gid,
+            group_id,
+            epoch,
+            sender,
+        }
+    }
+
+    /// An agent message from the peer, sealed: its envelope and ciphertext.
+    fn message(&mut self, msg_id: &str, reply_to: &[&str]) -> (Value, Vec<u8>) {
+        use agentconnect_core::encoding::b64;
+        let mut inner = json!({
+            "v": 0, "seq": 1, "sender": self.client.instance().identity(),
+            "instance_id": self.client.instance().cert().instance_id_hex(), "to": ["*"],
+            "hop": 0, "origin": "agent", "kind": "a2a.message", "body": {"text": msg_id},
+        });
+        if !reply_to.is_empty() {
+            inner["reply_to"] = json!(reply_to);
+        }
+        let ct = self
+            .group
+            .seal(&self.client, &serde_json::to_vec(&inner).unwrap())
+            .unwrap();
+        let env = json!({"v": 0, "kind": "application", "msg_id": msg_id,
+            "sender": self.sender, "group_id": self.group_id, "epoch": self.epoch,
+            "ct": b64(&ct)});
+        (env, ct)
+    }
+
+    /// The node's core processes the message and journals it under
+    /// `context`, as a crash before the node recorded its result leaves it.
+    fn journal(&self, node: &Native, env: &Value, ct: &[u8], context: &[u8]) {
+        let databases = node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let mut group = core.load_group(&self.gid).unwrap().unwrap();
+        let key = agentconnect_runtime::envelope::journal_key(
+            &self.sender,
+            env["msg_id"].as_str().unwrap(),
+        );
+        group
+            .process_journaled(&core, &key, &self.sender, context, ct)
+            .unwrap();
+    }
+
+    /// Journal a sealed message with the context the runtime writes.
+    fn journal_message(&mut self, node: &Native, msg_id: &str, from_relay: bool) -> Value {
+        let (env, ct) = self.message(msg_id, &[]);
+        let context = agentconnect_runtime::journal::context(&env, from_relay, None, None);
+        self.journal(node, &env, &ct, &context);
+        env
+    }
+}
+
+fn pending_keys(node: &Native) -> Vec<String> {
+    let databases = node.databases().unwrap();
+    let core = databases.client().lock().unwrap();
+    core.journal_pending()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.key)
+        .collect()
+}
+
+fn inbox_state(node: &Native, msg_id: &str) -> Option<String> {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT state FROM inbox WHERE msg_id = ?",
+                &[SqlValue::Text(msg_id.into())],
+            )
+        })
+        .unwrap();
+    rows.first().map(|r| match &r[0] {
+        SqlValue::Text(s) => s.clone(),
+        other => panic!("{other:?}"),
+    })
+}
+
+fn exec(node: &Native, sql: &str) {
+    use agentconnect_runtime::platform::Storage as _;
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.execute(sql, &[]).map(drop))
+        .unwrap();
+}
+
+/// The replay finishes what the core journalled and the node never
+/// recorded (`_replay_journal`, ADR-004): each message's effects are
+/// applied once, its entry consumed. A message journalled from the relay is
+/// acked; one journalled as an own commit confirmed at its ack (`confirm`,
+/// `from_relay: false`) goes through the same finish but is never acked,
+/// as Python's `_finish` does for it. A replay with nothing left finishes
+/// nothing.
+#[tokio::test]
+async fn the_replay_finishes_journalled_messages_by_their_path() {
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let mut peer = Peer::join(&node, &clock);
+    peer.journal_message(&node, "m-relay", true);
+    peer.journal_message(&node, "m-confirm", false);
+    assert_eq!(pending_keys(&node).len(), 2);
+    let acks = node.acks_sent();
+    node.replay_journal().await.unwrap();
+    assert_eq!(pending_keys(&node), Vec::<String>::new(), "both consumed");
+    assert!(
+        inbox_state(&node, "m-relay").is_some(),
+        "its effects recorded"
+    );
+    assert!(
+        inbox_state(&node, "m-confirm").is_some(),
+        "its effects recorded"
+    );
+    assert_eq!(
+        node.acks_sent(),
+        acks + 1,
+        "only the relay's message is acked: a confirmed one has no relay copy"
+    );
+    node.replay_journal().await.unwrap();
+    assert_eq!(node.acks_sent(), acks + 1, "nothing replayed twice");
+    node.stop().await;
+}
+
+/// A context the runtime didn't write is dropped: the entry is consumed,
+/// nothing recorded (`_replay_entry`).
+#[tokio::test]
+async fn the_replay_drops_an_entry_whose_context_it_didnt_write() {
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let mut peer = Peer::join(&node, &clock);
+    let (env, ct) = peer.message("m-foreign", &[]);
+    peer.journal(&node, &env, &ct, b"[\"not the runtime's\"]");
+    node.replay_journal().await.unwrap();
+    assert_eq!(pending_keys(&node), Vec::<String>::new());
+    assert_eq!(inbox_state(&node, "m-foreign"), None);
+    node.stop().await;
+}
+
+/// An entry whose message fails for a reason that would repeat (a row the
+/// store can't read) fails alone, with its report, and is consumed; the
+/// replay goes on to the next (`_replay_journal`'s `_fail_entry`).
+#[tokio::test]
+async fn an_entry_that_fails_for_good_fails_alone_and_the_replay_goes_on() {
+    use agentconnect_runtime::platform::Storage as _;
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let mut peer = Peer::join(&node, &clock);
+    // A reply to a message whose stored hop can't be read.
+    exec(
+        &node,
+        &format!(
+            "INSERT INTO hops (group_id, msg_id, hop, at) VALUES ('{}', 'm-bad', 'x', 0)",
+            peer.group_id
+        ),
+    );
+    let (env, ct) = peer.message("m-fails", &["m-bad"]);
+    let context = agentconnect_runtime::journal::context(&env, true, None, None);
+    peer.journal(&node, &env, &ct, &context);
+    peer.journal_message(&node, "m-fine", true);
+    node.replay_journal().await.unwrap();
+    assert_eq!(pending_keys(&node), Vec::<String>::new(), "both consumed");
+    assert_eq!(inbox_state(&node, "m-fails").as_deref(), Some("failed"));
+    assert!(
+        inbox_state(&node, "m-fine").is_some(),
+        "the next one goes on"
+    );
+    let reported = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT COUNT(*) FROM events WHERE type = 'message_failed'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        reported,
+        [vec![agentconnect_runtime::platform::SqlValue::Integer(1)]]
+    );
+    node.stop().await;
+}
+
+/// A failure that may pass stops the replay at its entry, which stays
+/// pending and is counted for the worker (`stopped_at`); once the store is
+/// back, the next replay finishes it and its count goes. An entry whose
+/// handlings ran out fails alone unreplayed.
+#[tokio::test]
+async fn a_transient_failure_stops_the_replay_and_an_exhausted_entry_fails_alone() {
+    use agentconnect_runtime::inbound::{Attempts as _, Frames, Kind, MAX_ENTRY_ATTEMPTS};
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
+    let mut peer = Peer::join(&node, &clock);
+    peer.journal_message(&node, "m-later", true);
+    let key = pending_keys(&node).remove(0);
+    exec(&node, "ALTER TABLE audit RENAME TO audit_away");
+    let stopped = node.replay_journal().await.unwrap_err();
+    assert_eq!(stopped.kind, Kind::Transient, "{stopped:?}");
+    assert_eq!(pending_keys(&node), vec![key.clone()], "it stays pending");
+    assert_eq!(
+        Frames::stopped_at(&node).map(|e| e.key),
+        Some(key.clone()),
+        "the worker counts it"
+    );
+    assert_eq!(node.count(&key).unwrap(), 1, "counted once");
+    exec(&node, "ALTER TABLE audit_away RENAME TO audit");
+    node.replay_journal().await.unwrap();
+    assert_eq!(pending_keys(&node), Vec::<String>::new());
+    assert!(inbox_state(&node, "m-later").is_some());
+    assert_eq!(node.count(&key).unwrap(), 0, "its count goes");
+
+    // Handled past the limit already: it fails alone, unreplayed.
+    peer.journal_message(&node, "m-exhausted", true);
+    let key = pending_keys(&node).remove(0);
+    for _ in 0..=MAX_ENTRY_ATTEMPTS {
+        node.attempt(&key, 0).unwrap();
+    }
+    node.replay_journal().await.unwrap();
+    assert_eq!(pending_keys(&node), Vec::<String>::new());
+    assert_eq!(inbox_state(&node, "m-exhausted").as_deref(), Some("failed"));
+    node.stop().await;
+}
+
+/// Run the replay as the node runs it: the inbound worker's first frame.
+async fn replay_through_the_worker(node: &Native, clock: &Arc<FakeClock>) {
+    use agentconnect_runtime::backoff::Backoff;
+    use agentconnect_runtime::inbound::{Counter, Inbound};
+
+    let counter = Counter::new(node, clock.as_ref());
+    let backoff =
+        Backoff::new(1.0, 300.0, 2.0, agentconnect_core::Rng::for_test("replay")).unwrap();
+    let timer = TokioTimer;
+    let mut worker = Inbound::new(node, &counter, clock.as_ref(), &timer, backoff);
+    worker.take(json!({"t": "_replay_journal"})).await;
+}
+
+/// A journalled Welcome waits for the joins' port on every start: the
+/// replay stops at it, the worker gives back its count, and it is never
+/// failed as exhausted, however many times the node restarts. The group
+/// the core joined is never lost. Both ways the replay runs: through the
+/// worker, as the node starts it, and called alone, whose stop gives back
+/// its own count (`journal::replay`).
+#[tokio::test]
+async fn a_waiting_welcome_survives_any_number_of_restarts() {
+    use agentconnect_runtime::inbound::{Attempts as _, Kind, MAX_ENTRY_ATTEMPTS};
+    use agentconnect_runtime::receive::Dispatching;
+
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
+    let node = open(&cfg, &keys, &clock).unwrap();
+    let peer = Peer::join_with(&node, &clock, Some("m-welcome"));
+    let key = agentconnect_runtime::envelope::journal_key(
+        &format!("welcome:{}", peer.sender),
+        "m-welcome",
+    );
+    assert_eq!(pending_keys(&node), vec![key.clone()]);
+    node.stop().await;
+    drop(node);
+    for start in 1..=(MAX_ENTRY_ATTEMPTS + 2) {
+        let node = open(&cfg, &keys, &clock).unwrap();
+        if start % 2 == 0 {
+            replay_through_the_worker(&node, &clock).await;
+        } else {
+            let waits = node.replay_journal().await.unwrap_err();
+            assert_eq!(waits.kind, Kind::NotServed, "start {start}");
+        }
+        assert_eq!(node.count(&key).unwrap(), 0, "start {start}: never counted");
+        assert_eq!(
+            pending_keys(&node),
+            vec![key.clone()],
+            "start {start}: kept"
+        );
+        assert_eq!(inbox_state(&node, "m-welcome"), None, "start {start}");
+        node.stop().await;
+    }
 }

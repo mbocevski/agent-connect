@@ -94,6 +94,7 @@ mod mismatch;
 mod notify;
 mod outbox;
 mod refusals;
+mod replay;
 mod route;
 mod safety;
 mod sas;
@@ -825,7 +826,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the failure rules of [`crate::inbound::Inbound`].
     async fn inbound(&self, frames: &tokio::sync::Mutex<FrameReceiver>) {
         let clock = ClockRef(Arc::clone(&self.clock));
-        let counter = crate::inbound::Counter::new(self, &clock);
+        let counter =
+            crate::inbound::Counter::sharing(self, &clock, Arc::clone(&self.inbound.counted));
         let backoff = Backoff::new(
             1.0,
             300.0,

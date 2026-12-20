@@ -375,3 +375,46 @@ fn a_journalled_entry_settled_bare_keys_a_hostile_sender_by_its_digest() {
     assert_eq!((sender, row), (&keyed, &keyed));
     assert!(!sender.contains("forged"));
 }
+
+/// A stop that says nothing about its entry (nothing serves it yet, or the
+/// secret store is locked) gives back the handling the replay counted: the
+/// entry is replayed on every start and never fails as exhausted. Called
+/// alone, with no worker to give the count back. A transient stop stays
+/// counted, for the worker.
+#[test]
+fn a_stop_that_says_nothing_about_its_entry_is_never_counted() {
+    for kind in [Kind::NotServed, Kind::WaitsUnbounded] {
+        let journal = FakeJournal {
+            entries: vec![entry("e1", Err(kind))],
+            entry_goes: true,
+            ..FakeJournal::default()
+        };
+        let attempts = FakeAttempts::default();
+        for start in 1..=(MAX_ENTRY_ATTEMPTS + 2) {
+            let (stopped, at) = run(&journal, &attempts).unwrap_err();
+            assert_eq!(stopped.kind, kind, "{kind:?} start {start}");
+            assert_eq!(at.map(|e| e.key), Some("e1"));
+            assert_eq!(
+                attempts.0.borrow().get("e1"),
+                None,
+                "{kind:?} start {start}"
+            );
+        }
+        assert_eq!(
+            *journal.failed.lock().unwrap(),
+            [],
+            "{kind:?}: never failed"
+        );
+    }
+    let journal = FakeJournal {
+        entries: vec![entry("e1", Err(Kind::Transient))],
+        ..FakeJournal::default()
+    };
+    let attempts = FakeAttempts::default();
+    assert!(run(&journal, &attempts).is_err());
+    assert_eq!(
+        attempts.0.borrow()["e1"],
+        1,
+        "a transient stop stays counted"
+    );
+}

@@ -234,7 +234,11 @@ pub trait Journal {
 
 /// Finish every pending entry (`_replay_journal`). An error stops the
 /// replay at the entry it returns, for the inbound worker to retry and to
-/// count against that entry.
+/// count against that entry. A stop that says nothing about the entry
+/// (nothing on the node serves it yet, or the secret store is locked)
+/// gives back the handling it counted, as the worker does for a live
+/// frame: such an entry, a Welcome waiting for its port, never runs out of
+/// handlings however many times it is replayed, whoever calls the replay.
 ///
 /// # Errors
 ///
@@ -268,7 +272,11 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
             {
                 // Retried by the inbound worker, which counts its give-ups
                 // against this entry. A Welcome's entry stays whatever
-                // failed: the core has joined.
+                // failed: the core has joined. What says nothing about the
+                // entry is never counted.
+                if matches!(failure.kind, Kind::WaitsUnbounded | Kind::NotServed) {
+                    counter.uncount(Some(&key));
+                }
                 let failure = if welcome && failure.kind == Kind::Fails {
                     Failure {
                         kind: Kind::Kept,
