@@ -43,6 +43,23 @@ async def test_a_rust_node_joins_a_python_nodes_group_and_records_its_message(
     assert d.trust_state["members"] == 2
 
 
+async def test_a_rust_node_records_its_events_as_the_agent_reads_them(cluster: Cluster) -> None:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b")
+    c = await cluster.node("c", host="daemon")
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await cluster.invite(a, c, gid)
+    (joined,) = b.adapter.of_type("joined")
+    assert joined.group_id == gid
+    (member,) = b.adapter.of_type("member_joined")
+    assert member.data["identity"] == c.me
+    # Read again, nothing is recorded twice.
+    assert b.adapter.unique_events() == b.adapter.events
+    assert len({e.event_id for e in b.adapter.events}) == len(b.adapter.events)
+
+
 @pytest.mark.rust_pending("the node's router doesn't serve _send yet")
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     (a, b), gid = await cluster.group(2)

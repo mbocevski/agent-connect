@@ -128,12 +128,13 @@ takes from the queue, records each message in `node.adapter.deliveries` as
 the recording adapter would, and acks it, as an attached MCP session does.
 Of the inner message, the queue's payload keeps only the reply references
 and the addressees, so a recorded delivery's `inner` holds just those.
-Events aren't recorded. Its local API is
-served on its socket (`Node.serve`), and a scenario calls it with the
-human or agent token, as a client does (`node.api`). It has no change
-pulse, so its waits read the node again every millisecond, and on any frame
-through a relay proxy; so does a Python node's wait in a cluster that has a
-Rust node.
+Its events, in `node.adapter.events`, are read from its events route
+with the agent's token each time a scenario looks at them: the node has no
+adapter hook that hands them over. Its local API is served on its socket
+(`Node.serve`), and a scenario calls it with the human or agent token, as
+a client does (`node.api`). It has no change pulse, so its waits read the
+node again every millisecond, and on any frame through a relay proxy; so
+does a Python node's wait in a cluster that has a Rust node.
 
 A scenario and the cluster's helpers (`Cluster.group`, `invite`, `settle`)
 run on every host through what both nodes offer: `create_group`,
