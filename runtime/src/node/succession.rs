@@ -715,7 +715,7 @@ mod tests {
                 .unwrap();
             let stopped = after_commit_on(t, &group, &summary(None, PEER));
             assert!(matches!(stopped, Err(Stop::Store(_))), "{stopped:?}");
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("roll back"))
         });
         for done in [Ok(()), Err(StorageError::Backend("disk".into()))] {
             assert!(matches!(

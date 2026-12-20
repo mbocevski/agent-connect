@@ -933,8 +933,8 @@ mod tests {
             let failed = h.stopped(Stop::Store(StorageError::Backend("disk".into())));
             assert!(matches!(failed, GroupError::Failed(_)), "{failed:?}");
             assert_eq!(h.seam(), None);
-            let _ = h.stopped(Stop::Seam("x: port"));
-            assert_eq!(h.seam(), Some("x: port"));
+            let _ = h.stopped(Stop::Seam("some port"));
+            assert_eq!(h.seam(), Some("some port"));
             // The succession's follow-up failing through the store.
             t.lend()
                 .execute("DROP TABLE succession_votes", &[])
@@ -946,7 +946,7 @@ mod tests {
                 matches!(followed, Some(Err(GroupError::Failed(_)))),
                 "{followed:?}"
             );
-            Err::<(), _>(not_ported("test: roll back"))
+            Err::<(), _>(not_ported("roll back"))
         });
     }
 
