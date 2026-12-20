@@ -324,9 +324,11 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     // Rust's entry would wait on that prompt, so it isn't tried here.
     #[cfg(target_os = "macos")]
     {
+        // The Python's entry goes first, by the Python: the Rust can't
+        // delete it either, and it must go whatever the assertions find.
+        python(&format!("{open} k.delete('instance')"));
         let refused = read.unwrap_err().to_string();
         assert!(refused.contains("Always Allow"), "{refused}");
-        python(&format!("{open} k.delete('instance')"));
         // Its own entries it reads and deletes as ever.
         store.put("identity", &secret).unwrap();
         assert_eq!(
