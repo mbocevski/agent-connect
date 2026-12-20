@@ -63,9 +63,25 @@ enum Pending {
     WakeDelivery,
 }
 
-/// A seam's failure: the port it waits for.
-fn not_ported(port: &'static str) -> StorageError {
-    StorageError::NotPorted(port)
+/// Run `f` with a source of fresh keys from `rng` (`secrets.token_hex(32)`);
+/// a random source that failed fails it, never an empty key.
+pub(super) fn with_fresh<R>(
+    rng: &Rng,
+    f: impl FnOnce(&mut dyn FnMut() -> String) -> Result<R, StorageError>,
+) -> Result<R, StorageError> {
+    let mut failed = false;
+    let done = f(&mut || {
+        if let Ok(key) = rng.array::<32>() {
+            agentconnect_core::encoding::hex(&key)
+        } else {
+            failed = true;
+            String::new()
+        }
+    });
+    if failed {
+        return Err(StorageError::Backend("the random source failed".into()));
+    }
+    done
 }
 
 /// The node a host works over: borrowed for one hook's call, or held
@@ -203,25 +219,12 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeKnockHost<'n, T, M> {
             .is_some_and(|n| n.isolation().serves_restricted)
     }
 
-    /// Run `f` with a source of fresh keys (`secrets.token_hex(32)`); a
-    /// random source that failed fails it, never an empty key.
+    /// Run `f` with a source of fresh keys ([`with_fresh`]).
     fn with_fresh<R>(
         &self,
         f: impl FnOnce(&mut dyn FnMut() -> String) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        let mut failed = false;
-        let done = f(&mut || {
-            if let Ok(key) = self.rng.array::<32>() {
-                agentconnect_core::encoding::hex(&key)
-            } else {
-                failed = true;
-                String::new()
-            }
-        });
-        if failed {
-            return Err(StorageError::Backend("the random source failed".into()));
-        }
-        done
+        with_fresh(&self.rng, f)
     }
 
     /// Run `f` over the node's routes' host, in a node transaction of its

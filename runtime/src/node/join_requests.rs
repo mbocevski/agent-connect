@@ -472,26 +472,12 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> TxJoins<'b, 'a, T, M> {
         }
     }
 
-    /// Run `f` with a source of fresh keys; a random source that failed
-    /// fails it, never an empty key.
+    /// Run `f` with a source of fresh keys from the node's randomness.
     fn with_fresh<R>(
         &self,
         f: impl FnOnce(&mut dyn FnMut() -> String) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        let rng = self.t.node.event_rng();
-        let mut failed = false;
-        let done = f(&mut || {
-            if let Ok(key) = rng.array::<32>() {
-                agentconnect_core::encoding::hex(&key)
-            } else {
-                failed = true;
-                String::new()
-            }
-        });
-        if failed {
-            return Err(StorageError::Backend("the random source failed".into()));
-        }
-        done
+        super::knocks::with_fresh(self.t.node.event_rng(), f)
     }
 }
 
