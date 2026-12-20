@@ -258,7 +258,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
         let s = |k: &str| a[k].as_str().unwrap();
         let flag = |k: &str| a[k].as_bool().unwrap();
         let before = store_tables(&node);
-        let wakes = node.delivery_wakes();
+        let wakes = node.outbox_wakes();
         let got = match step["op"].as_str().unwrap() {
             "isolation" => {
                 // Off is where the node starts; on, once, as the start-up
@@ -398,14 +398,14 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             assert_eq!(digest(&now), tables, "step {i}: {}", step["op"]);
         }
         // A trust route that queued something for the relay wakes the
-        // sender once it commits (`Engine._enqueue`). A SAS step queues its
+        // outbox once it commits (`Engine._enqueue`). A SAS step queues its
         // ceremony message for the outbox worker, which the node's SAS host
         // doesn't wake: its wake lands with the outbox worker.
         let rows = |t: &Value| t["outbox"].as_array().unwrap().len();
         let queued = rows(&now) > rows(&before);
         if !checked_tables {
             assert_eq!(
-                node.delivery_wakes() > wakes,
+                node.outbox_wakes() > wakes,
                 queued,
                 "step {i}: {}",
                 step["op"]

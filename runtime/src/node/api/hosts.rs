@@ -218,7 +218,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
             .collect())
     }
 
-    /// `Engine._enqueue("commit", …)`: queued, and the sender woken once the
+    /// `Engine._enqueue("commit", …)`: queued, and the outbox woken once the
     /// route commits.
     fn enqueue_commit(
         &self,
@@ -228,7 +228,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
     ) -> Result<(), StorageError> {
         let payload = Json::Object(vec![("intent".into(), intent.clone())]);
         outbox::enqueue(tx, "commit", Some(group_id), &payload, self.t.now_secs())?;
-        self.t.wake_delivery();
+        self.t.wake_outbox();
         Ok(())
     }
 
@@ -1213,6 +1213,40 @@ mod tests {
             assert!(matches!(route_seam(host, SEND), floor::Error::Storage(_)));
             assert_eq!(host.seam(), Some(SEND));
         });
+    }
+
+    /// A commit a route queues (`Engine._enqueue("commit", …)`) wakes the
+    /// outbox once the route commits, as `_enqueue` sets `_outbox_wake`; a
+    /// route that rolls back keeps no row and wakes nothing.
+    #[tokio::test]
+    async fn a_routes_commit_wakes_the_outbox_once_committed() {
+        let (_dir, node, group) = node();
+        let intent = Json::Object(vec![("type".into(), Json::String("present".into()))]);
+        let rows = |node: &Native| {
+            crate::node::test_support::query(
+                node,
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'",
+            )
+        };
+        let before = rows(&node);
+        let wakes = node.outbox_wakes();
+        within(&node, |host| {
+            let mut tx = host.t.lend();
+            ConnectionsHost::enqueue_commit(host, &mut **tx, &group, &intent).unwrap();
+            drop(tx);
+            assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+        });
+        assert_eq!(rows(&node), before, "rolled back: no row");
+        assert_eq!(node.outbox_wakes(), wakes, "rolled back: not woken");
+        node.transact(None, |t| {
+            let host = ApiHost::new(t);
+            let mut tx = t.lend();
+            ConnectionsHost::enqueue_commit(&host, &mut **tx, &group, &intent).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(rows(&node), before, "queued");
+        assert_eq!(node.outbox_wakes(), wakes + 1, "woken once committed");
     }
 
     /// The succession's host wakes the group timer (`Groups.wake`) once the
