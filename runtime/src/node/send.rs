@@ -323,13 +323,12 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
         size: usize,
         _: &Cleared,
     ) -> Result<Vec<Json>, Stop> {
-        let text = |k: &str| match payload.get(k) {
-            Some(Json::String(v)) => v.clone(),
-            _ => String::new(),
-        };
+        // The send path made the payload: its `msg_id` is a string.
+        let msg_id =
+            crate::freshness::py_str(&Value::from(payload.get("msg_id").unwrap_or(&Json::Null)));
         let inner = payload.get("inner").cloned().unwrap_or(Json::Null);
         let (msg_id, instance) = (
-            text("msg_id"),
+            msg_id,
             format!("{:016x}", self.t.node.instance().instance_id()),
         );
         let item = crate::held::ToHold {
