@@ -546,3 +546,116 @@ async fn parked_frames_go_once_no_join_can_come() {
     }
     assert_eq!(followed, [json!("early")]);
 }
+
+/// A Welcome that opens under a pending join, on a store whose group ids
+/// don't read (a row no daemon wrote): the groups the core is guarded by
+/// can't be listed, so it fails alone before the core joins anything, and
+/// the join stays pending.
+#[tokio::test]
+async fn a_welcome_over_a_group_id_that_doesnt_read_fails_alone() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let invite = ann.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = ann.welcome(&w, &invite);
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, policy, adapter, created_at, \
+                 last_own_commit_at) VALUES ('not base64!', 'X', 'X', '{}', 'a2a', 0, 0)",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let failed = w
+        .node
+        .route_env(&ann.env("w-1", &wrapped))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.kind, Kind::Fails);
+    assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
+    assert_eq!(journal_pending(&w.node), 0, "the core joined nothing");
+}
+
+/// A journalled join whose pending join's stored metadata isn't an object
+/// (no inviter's name to read) is finished all the same by the replay.
+#[tokio::test]
+async fn a_join_whose_metadata_isnt_an_object_still_finishes() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let invite = ann.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = ann.welcome(&w, &invite);
+    let env = ann.env("w-1", &wrapped);
+    {
+        let joiner = NodeJoiner::new(&w.node).unwrap();
+        let link = InviteLink::parse(&invite.url()).unwrap();
+        let pending = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
+        let meta = crate::send::canonical(&pending[0].meta);
+        let key = crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), "w-1");
+        let context = crate::journal::context(&env, true, Some(&invite.secret().id_b64()), None);
+        joiner
+            .join(
+                &link,
+                &meta,
+                &b64_decode_ct(&env),
+                (&key, &context),
+                &[],
+                None,
+            )
+            .unwrap();
+    }
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE joins SET meta = '[]' WHERE invite_id = ?",
+                &[text(&invite.secret().id_b64())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    w.node.replay_journal().await.unwrap();
+    assert_eq!(join_of(&w, &invite)[0][0], text("joined"));
+    assert_eq!(events(&w.node, "joined").len(), 1);
+}
+
+/// A journalled join whose group the core no longer holds can't be
+/// recorded: it waits, retried, with nothing written, rather than record a
+/// group the core can't serve.
+#[tokio::test]
+async fn a_join_whose_group_the_core_lost_waits() {
+    let w = world();
+    let ann = inviter(&w, "ann");
+    let invite = ann.invite();
+    pending(&w, &invite, "Trip");
+    let env = ann.env("w-1", b"unread");
+    let gone = Rng::for_test("joiner/gone").array::<16>().unwrap();
+    let waits = w
+        .node
+        .finish_welcome(&env, &invite.secret().id_b64(), &gone, "welcome:ann")
+        .unwrap_err();
+    assert_eq!(waits.kind, Kind::Transient);
+    assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
+    assert_eq!(
+        one(&w.node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'w-1'"),
+        [[SqlValue::Integer(0)]]
+    );
+}
+
+/// A Welcome reaching a node that has stopped waits, unacked: nothing of
+/// the joiner's side runs without the node's databases.
+#[tokio::test]
+async fn a_welcome_on_a_stopped_node_waits() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let invite = ann.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = ann.welcome(&w, &invite);
+    let env = ann.env("w-1", &wrapped);
+    let acks = w.node.acks_sent();
+    w.node.stop().await;
+    let waits = w.node.on_welcome_env(&env).unwrap_err();
+    assert_eq!(waits.kind, Kind::Transient);
+    assert_eq!(w.node.acks_sent(), acks);
+}
