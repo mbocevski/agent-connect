@@ -45,7 +45,7 @@ pub enum Scope {
 }
 
 /// What the status says of the node itself.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Facts<'a> {
     /// The identity (`ac:v0:…`).
     pub identity: &'a str,
@@ -65,12 +65,6 @@ pub struct Facts<'a> {
     /// Now, in seconds.
     pub now: i64,
 }
-
-// The configured relay URL, as it is: it may carry a password or a token.
-crate::redact::redacting_debug!(Facts<'a> {
-    shown: [identity, fingerprint, instance_id, mailbox_id, keystore, connected, now],
-    hidden: [relay_url],
-});
 
 /// The status (`Engine.status`, `AgentApi.status`).
 ///

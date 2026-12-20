@@ -150,9 +150,9 @@ fn a_knock_groups_purpose_is_hidden() {
     hides(&format!("{decision:?}"));
 }
 
-/// A configured URL may carry a password or a token (the relay's userinfo
-/// or query, a callback's query): the configuration, and the status built
-/// from it, print none of it.
+/// A configured URL may carry a password, a token or a secret (the relay's
+/// userinfo or query, a callback's query): the configuration prints each
+/// URL as its origin only, and none of them.
 #[test]
 fn a_configured_urls_credentials_are_hidden() {
     use std::collections::BTreeMap;
@@ -184,5 +184,9 @@ fn a_configured_urls_credentials_are_hidden() {
     );
     let debug = format!("{config:?}");
     hides(&debug);
-    assert!(debug.contains("relay_url: [redacted]"), "{debug}");
+    // Each as its origin, where it has one a password can't hide in.
+    assert!(
+        debug.contains(r#"webhook_url: Some("http://127.0.0.1:9000")"#),
+        "{debug}"
+    );
 }

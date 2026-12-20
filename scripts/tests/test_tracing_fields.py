@@ -315,6 +315,9 @@ EXEMPT = {
     ("config.rs", "DirectoryConfig", "url"): (
         "a directory's scheme and host: the config refuses userinfo, query, fragment and path"
     ),
+    ("node/api/status.rs", "Facts", "relay_url"): (
+        "the relay's origin, which the status strips to scheme and host before it builds this"
+    ),
     ("deliver.rs", "Cursors", "inner"): "a mutex of the cursors' positions: numbers",
     ("errors.rs", "ApiError", "message"): (
         "text fixed in the code, or built from the caller's own input, config or error kinds: "

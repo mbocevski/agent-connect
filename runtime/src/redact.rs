@@ -20,6 +20,17 @@ impl fmt::Debug for Hidden {
     }
 }
 
+/// A URL as its origin: scheme, host and port only, never userinfo, a
+/// path, a query or a fragment, which may hold a password or a token
+/// ([`crate::platform::url_origin`]).
+pub(crate) struct Origin<'a>(pub(crate) &'a str);
+
+impl fmt::Debug for Origin<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&crate::platform::url_origin(self.0), f)
+    }
+}
+
 /// A `Debug` for a struct that shows its `shown` fields and prints
 /// `[redacted]` for its `hidden` ones. Every field is listed in one or the
 /// other.
