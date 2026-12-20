@@ -1,0 +1,374 @@
+//! The node's housekeeping pass (`Engine._housekeeping`, `Engine.expire`):
+//! [`crate::expire::expire`] over the node's store, keystore and core,
+//! before every inbound frame, as the Python's inbound worker runs it. A
+//! pass that fails fails no frame: it is logged by its failure, and the
+//! next frame's pass tries again.
+//!
+//! Each store call is its own short transaction, as the Python store
+//! commits each. What a pass costs every frame: the open invites and the
+//! pending joins are read (each a short query), the hops and the core
+//! journal's tombstones past the hop memory and the join ledger's expired
+//! entries are deleted, and the held messages past their window are
+//! looked at. The safety policy's retention and the tables' trimming run at
+//! most once a minute each ([`crate::violations::PURGE_EVERY_SECS`],
+//! [`crate::retention::RETENTION_EVERY_SECS`]): their time is marked before
+//! they run, so a burst of frames, or a store that fails, doesn't run them
+//! again within the minute. Every time is the node's clock's.
+//!
+//! The mailbox is noted as read (`last_online`) at most once a minute from
+//! here, and at once when a reconnect's drain completes
+//! ([`Node::note_online`]).
+//!
+//! The node parks no frame (a message for a group it doesn't hold is left
+//! unacked), so the parked step has nothing to drop.
+
+use std::sync::{Mutex, PoisonError};
+
+use serde_json::Value;
+
+use super::Node;
+use super::inbound::storage;
+use crate::config::Config;
+use crate::expire::{self, Expiring, Invite, PendingJoin, Undeleted};
+use crate::inbound::{BoxFuture, Failure};
+use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::retention::{self, Forgetting, Trimmed, Trimming};
+use crate::store::{attempts, events, inbox, invites, kv, policy, settled};
+use crate::violations::{self, Purging};
+
+/// How often, at most, a pass notes the mailbox as read
+/// (`ONLINE_NOTE_SECS`).
+pub(super) const ONLINE_NOTE_SECS: i64 = 60;
+
+/// Where the time the mailbox was last read is kept (`LAST_ONLINE`).
+const LAST_ONLINE: &str = super::api::status::LAST_ONLINE;
+
+/// A group's violation window its settings don't set.
+const DEFAULT_WINDOW: i64 = super::failed::DEFAULT_WINDOW;
+
+/// A group's transcript retention its settings don't set
+/// (`transcript_retention_days`).
+const DEFAULT_TRANSCRIPT_DAYS: i64 = 7;
+
+/// What the passes keep between them: when the tables were last trimmed,
+/// when the mailbox was last noted as read, and how long events are kept.
+pub(super) struct HousekeepingState {
+    trimmed: Mutex<Trimmed>,
+    online_noted: Mutex<i64>,
+    event_retention_days: i64,
+}
+
+impl HousekeepingState {
+    pub(super) fn of(config: &Config) -> Self {
+        Self {
+            trimmed: Mutex::new(Trimmed::default()),
+            online_noted: Mutex::new(0),
+            event_retention_days: config.event_retention_days,
+        }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// One housekeeping pass at the node's time (`_housekeeping`): a
+    /// failure is logged, never answered.
+    pub(super) async fn housekeep(&self) {
+        let now = self.now_secs();
+        if let Err(failure) = expire::expire(&Housekeeper(self), now).await {
+            tracing::warn!(kind = ?failure.kind, reason = %failure.reason, "housekeeping_failed");
+        }
+    }
+
+    /// Note the mailbox as read now (`_note_online`): at most once a
+    /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    pub(super) fn note_online(&self, force: bool) -> Result<(), Failure> {
+        let now = self.now_secs();
+        {
+            let mut noted = self
+                .housekeeping
+                .online_noted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !force && now - *noted < ONLINE_NOTE_SECS {
+                return Ok(());
+            }
+            *noted = now;
+        }
+        self.tx(|tx| kv::set(tx, LAST_ONLINE, &now.to_string()))
+    }
+}
+
+/// The pass's host over the node.
+struct Housekeeper<'n, T: Transport + 'static, M: Timer + 'static>(&'n Node<T, M>);
+
+impl<T: Transport + 'static, M: Timer + 'static> Housekeeper<'_, T, M> {
+    fn tx<R>(&self, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> Result<R, Failure> {
+        self.0.tx(f)
+    }
+
+    /// A setting of the group's safety policy, else `default`; the default
+    /// too for a group whose settings can't be read, so one group's can't
+    /// keep the others' retention from running.
+    fn knob(&self, group_id: &str, name: &str, default: i64) -> i64 {
+        self.0
+            .tx(|tx| {
+                self.0
+                    .safety
+                    .settings(tx, group_id)
+                    .map_err(|_| StorageError::Backend("settings".into()))
+            })
+            .map_or(default, |settings| {
+                super::failed::knob(&settings, name, default)
+            })
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T, M> {
+    fn connected(&self) -> bool {
+        self.0.link_connected()
+    }
+
+    fn note_online(&self) -> Result<(), Failure> {
+        self.0.note_online(false)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<String>, Failure> {
+        self.tx(|tx| kv::get(tx, key))
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), Failure> {
+        self.tx(|tx| kv::set(tx, key, value))
+    }
+
+    /// A name the keystore refuses is a bug; any other failure is its
+    /// state, and the secret is kept for a later pass
+    /// (`_deletion_deferred`).
+    fn delete_secret(&self, name: &str) -> Result<(), Undeleted> {
+        match self.0.keys().delete(name) {
+            Ok(_) => Ok(()),
+            Err(KeyStoreError::Name) => Err(Undeleted::Refused),
+            Err(KeyStoreError::Backend(_)) => Err(Undeleted::Deferred),
+        }
+    }
+
+    fn open_invites(&self) -> Result<Vec<Invite>, Failure> {
+        Ok(self
+            .tx(|tx| invites::invites(tx, "open"))?
+            .into_iter()
+            .map(|i| Invite {
+                invite_id: i.invite_id,
+                expires_at: i.expires_at,
+            })
+            .collect())
+    }
+
+    fn expire_invite(&self, invite_id: &str) -> Result<(), Failure> {
+        self.tx(|tx| invites::set_invite_status(tx, invite_id, "expired"))
+    }
+
+    /// Their rows go, then the ledger in memory is read again if any went
+    /// (`_forget_invite_requests`).
+    fn forget_invite_requests(&self, invite_ids: &[String]) -> Result<(), Failure> {
+        let mut forgotten = 0;
+        let mut failed = None;
+        for invite_id in invite_ids {
+            match self.tx(|tx| invites::join_ledger_forget(tx, invite_id)) {
+                Ok(n) => forgotten += n,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        // Even after a failure: what went before it is gone from the store.
+        if forgotten > 0 {
+            self.0.joins.reload();
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure> {
+        Ok(self
+            .tx(|tx| invites::pending_joins(tx))?
+            .into_iter()
+            .map(|j| PendingJoin {
+                expires_at: j.meta.get("expires_at").map(Value::from),
+                invite_id: j.invite_id,
+            })
+            .collect())
+    }
+
+    fn expire_join(&self, invite_id: &str) -> Result<(), Failure> {
+        self.tx(|tx| invites::finish_join(tx, invite_id, "expired", None))
+    }
+
+    fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
+        let data = Json::Object(vec![
+            ("invite_id".into(), Json::String(invite_id.to_owned())),
+            ("reason".into(), Json::String("expired".into())),
+        ]);
+        let told = self.0.emit_event(None, "join_failed", None, &data);
+        Box::pin(std::future::ready(told))
+    }
+
+    /// The node parks no frame.
+    fn parked(&self) -> bool {
+        false
+    }
+
+    fn may_join(&self) -> Result<bool, Failure> {
+        Ok(crate::receive::Lookups::may_join(self.0))
+    }
+
+    fn clear_parked(&self) {}
+
+    fn forget_old(&self, now: i64) -> Result<(), Failure> {
+        retention::forget(self, now)
+    }
+
+    /// The store's expired entries, and the ledger's in memory with them,
+    /// under its lock: no request sees one without the other.
+    fn purge_join_ledger(&self, now: i64) -> Result<(), Failure> {
+        self.tx(|tx| self.0.joins.purge(tx, now))
+    }
+
+    fn expire_held(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        Box::pin(std::future::ready(self.0.expire_held()))
+    }
+
+    /// At most once a minute (`SafetyPolicy.purge`).
+    fn purge_safety(&self) -> Result<(), Failure> {
+        let now = self.0.now_secs();
+        let days = self.0.kept.audit_retention_days;
+        // The counters' lock is never held across a store transaction: a
+        // message's transaction takes it inside its own (store, then lock).
+        // The groups' windows are read between the two holds; a group
+        // counted meanwhile is pruned by the default window, which keeps
+        // what it just counted.
+        let counters = self.0.violations();
+        let groups = {
+            let mut held = counters.lock().unwrap_or_else(PoisonError::into_inner);
+            if !held.purge_due(now) {
+                return Ok(());
+            }
+            held.groups()
+        };
+        let windows: std::collections::BTreeMap<String, i64> = groups
+            .into_iter()
+            .map(|g| {
+                let window = self.window(&g);
+                (g, window)
+            })
+            .collect();
+        counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prune(now, &|group| {
+                windows.get(group).copied().unwrap_or(DEFAULT_WINDOW)
+            });
+        violations::purge_stored(now, days, self)
+    }
+
+    /// At most once a minute (`_trim_tables`).
+    fn trim_tables(&self, now: i64) -> Result<(), Failure> {
+        let days = self.0.housekeeping.event_retention_days;
+        let mut trimmed = self
+            .0
+            .housekeeping
+            .trimmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        retention::trim(self, now, days, &mut trimmed).map(drop)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Forgetting for Housekeeper<'_, T, M> {
+    fn forget_hops(&self, before: i64) -> Result<(), Failure> {
+        self.tx(|tx| inbox::forget_hops(tx, before))
+    }
+
+    fn journal_purge(&self, before: i64) -> agentconnect_core::Result<u64> {
+        let databases = self
+            .0
+            .databases()
+            .ok_or(agentconnect_core::Error::Internal("stopped"))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        client.journal_purge(u64::try_from(before).unwrap_or(0))
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Trimming for Housekeeper<'_, T, M> {
+    fn events_purge(&self, before: i64, keep: i64) -> Result<(), Failure> {
+        self.tx(|tx| events::purge(tx, before, keep))
+    }
+
+    fn attempts_purge(&self, before: i64) -> Result<(), Failure> {
+        self.tx(|tx| attempts::purge(tx, before))
+    }
+
+    fn journal_keys(&self) -> Option<Vec<String>> {
+        let databases = self.0.databases()?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entries = client
+            .journal_pending()
+            .inspect_err(|e| tracing::warn!(error = e.kind().as_str(), "inbox_purge_skipped"))
+            .ok()?;
+        Some(entries.into_iter().map(|e| e.key).collect())
+    }
+
+    fn purge_settled_inbox(&self, before: i64, keep: &[String]) -> Result<(), Failure> {
+        self.tx(|tx| inbox::purge_settled(tx, before, keep).map(drop))
+    }
+
+    fn purge_settled(&self, before: i64) -> Result<(), Failure> {
+        self.tx(|tx| settled::purge(tx, before))
+    }
+
+    fn checkpoint(&self) -> Result<bool, Failure> {
+        let databases = self.0.databases().ok_or_else(|| storage("stopped"))?;
+        databases.store().checkpoint().map_err(storage)
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Purging for Housekeeper<'_, T, M> {
+    fn window(&self, group_id: &str) -> i64 {
+        self.knob(group_id, "violation_window_secs", DEFAULT_WINDOW)
+    }
+
+    fn transcript_retention_days(&self, group_id: &str) -> i64 {
+        self.knob(
+            group_id,
+            "transcript_retention_days",
+            DEFAULT_TRANSCRIPT_DAYS,
+        )
+    }
+
+    fn task_states_purge(&self, before: i64) -> Result<(), Failure> {
+        self.tx(|tx| policy::task_states_purge(tx, before))
+    }
+
+    fn audit_purge(&self, before: i64, keep: i64) -> Result<(), Failure> {
+        self.tx(|tx| policy::audit_purge(tx, before, keep))
+    }
+
+    fn transcript_groups(&self) -> Result<Vec<String>, Failure> {
+        self.tx(|tx| policy::transcript_groups(tx))
+    }
+
+    fn transcript_purge(&self, group_id: &str, before: i64) -> Result<(), Failure> {
+        self.tx(|tx| policy::transcript_purge(tx, group_id, before))
+    }
+}
+
+#[cfg(test)]
+mod tests;

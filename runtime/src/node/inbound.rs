@@ -405,9 +405,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
         })
     }
 
-    /// The housekeeping pass runs on its own timer.
+    /// Before each frame (`_housekeeping`): a failure is logged, and fails
+    /// no frame.
     fn housekeeping(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(self.housekeep())
     }
 
     fn followup(&self) -> Option<Value> {
@@ -604,7 +605,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         Box::pin(self.route_env(env))
     }
 
-    fn note_online(&self) {}
+    /// A reconnect's drain completed: noted at once (`force`).
+    fn note_online(&self) {
+        if let Err(failure) = Node::note_online(self, true) {
+            tracing::warn!(reason = %failure.reason, "note_online_failed");
+        }
+    }
 
     fn gave_up(&self) -> u64 {
         self.inbound.gave_up.load(Ordering::SeqCst)

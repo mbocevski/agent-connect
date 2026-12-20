@@ -110,13 +110,30 @@ pub fn purge(
         return Ok(false);
     }
     violations.prune(now, &|group| host.window(group));
+    purge_stored(now, audit_retention_days, host)?;
+    Ok(true)
+}
+
+/// The store's half of [`purge`], once [`Violations::purge_due`] said it
+/// is due and the counters were pruned: a caller that holds the counters'
+/// lock lets it go first, so the lock is never held across the store's
+/// transactions.
+///
+/// # Errors
+///
+/// The store's failure; what came before it stays done.
+pub fn purge_stored(
+    now: i64,
+    audit_retention_days: i64,
+    host: &dyn Purging,
+) -> Result<(), Failure> {
     host.task_states_purge(now - TASK_DECISION_DAYS * DAY_SECS)?;
     host.audit_purge(now - audit_retention_days * DAY_SECS, MAX_AUDIT_ROWS)?;
     for group in host.transcript_groups()? {
         let days = host.transcript_retention_days(&group);
         host.transcript_purge(&group, now - days * DAY_SECS)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// What a `repeated_violations` event says.
@@ -346,6 +363,13 @@ impl Violations {
         }
         self.purged_at = Some(now);
         true
+    }
+
+    /// The groups that have counters, to read their windows before
+    /// [`Violations::prune`].
+    #[must_use]
+    pub fn groups(&self) -> std::collections::BTreeSet<String> {
+        self.counters.keys().map(|key| key.0.clone()).collect()
     }
 
     /// Drop the times past each group's window (`window_of`), and a

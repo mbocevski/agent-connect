@@ -1,0 +1,511 @@
+//! The node's housekeeping pass: the Python engine's passes replayed
+//! (`testdata/runtime-housekeeping.json`), and what the pass holds to on
+//! its own: its gates, the last-online note, the join ledger in memory,
+//! and a failing step that fails no frame. The clock is fake; the
+//! keystore's secrets are generated from the run's seed.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::node::test_support::{Native, node_on_keys, query};
+use crate::platform::{
+    FakeClock, KeyStore, KeyStoreError, MemoryKeyStore, SqlValue, Storage as _, TokioTimer,
+};
+
+/// The fixture's clock (`gen.START`).
+const START: Duration = Duration::from_hours(482_136);
+
+/// A keystore that can't delete the names in `deferred` now, as a locked
+/// one can't.
+#[derive(Default)]
+struct Deferring {
+    keys: MemoryKeyStore,
+    deferred: Mutex<BTreeSet<String>>,
+    /// Names it refuses outright, as a bad name is refused.
+    refused: Mutex<BTreeSet<String>>,
+}
+
+impl KeyStore for Deferring {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.keys.get(name)
+    }
+    fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.keys.put(name, secret)
+    }
+    fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
+        self.keys.put_new(name, secret)
+    }
+    fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+        if self.deferred.lock().unwrap().contains(name) {
+            return Err(KeyStoreError::Backend("locked".into()));
+        }
+        if self.refused.lock().unwrap().contains(name) {
+            return Err(KeyStoreError::Name);
+        }
+        self.keys.delete(name)
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    node: Native,
+    group: String,
+    clock: Arc<FakeClock>,
+    keys: Arc<Deferring>,
+}
+
+fn world() -> World {
+    let clock = Arc::new(FakeClock::new(START));
+    let keys = Arc::new(Deferring::default());
+    let (dir, node, group) = node_on_keys(
+        Arc::clone(&clock),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+    );
+    World {
+        _dir: dir,
+        node,
+        group,
+        clock,
+        keys,
+    }
+}
+
+impl World {
+    /// The clock at `at`, in unix seconds.
+    fn at(&self, at: i64) {
+        self.clock
+            .set(UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap()));
+    }
+
+    fn execute(&self, sql: &str, args: &[SqlValue]) {
+        self.node.tx(|tx| tx.execute(sql, args).map(drop)).unwrap();
+    }
+
+    /// Every row of every table, to tell a pass that wrote nothing.
+    fn everything(&self) -> Vec<(String, Vec<Vec<SqlValue>>)> {
+        let tables: Vec<String> = query(
+            &self.node,
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY 1",
+        )
+        .into_iter()
+        .map(|r| match &r[0] {
+            SqlValue::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+        tables
+            .into_iter()
+            .map(|t| {
+                let rows = query(&self.node, &format!("SELECT * FROM \"{t}\""));
+                (t, rows)
+            })
+            .collect()
+    }
+}
+
+fn json_of(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => Value::from(*n),
+        SqlValue::Real(f) => Value::from(*f),
+        SqlValue::Text(t) => Value::from(t.as_str()),
+        SqlValue::Blob(b) => Value::from(b.clone()),
+    }
+}
+
+fn sql_of(v: &Value) -> SqlValue {
+    match v {
+        Value::Null => SqlValue::Null,
+        Value::Number(n) => SqlValue::Integer(n.as_i64().unwrap()),
+        Value::String(s) => SqlValue::Text(s.clone()),
+        other => panic!("{other}"),
+    }
+}
+
+fn seed(w: &World, statements: &Value) {
+    for statement in statements.as_array().unwrap() {
+        let args: Vec<SqlValue> = statement[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(sql_of)
+            .collect();
+        w.execute(statement[0].as_str().unwrap(), &args);
+    }
+}
+
+/// The Python engine's passes, replayed on the node over the same fixture,
+/// seed statements and clock: each pass reads back the same rows, leaves
+/// the same secrets, and writes nothing where the Python's wrote nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn the_passes_are_the_pythons() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-housekeeping.json");
+    let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in vectors["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let w = world();
+        assert_eq!(w.group, vectors["group"].as_str().unwrap());
+        let secrets: Vec<&str> = case["secrets"].as_array().map_or_else(Vec::new, |s| {
+            s.iter().map(|n| n.as_str().unwrap()).collect()
+        });
+        for secret in &secrets {
+            w.keys
+                .put(secret, &w.node.event_rng().array::<32>().unwrap())
+                .unwrap();
+        }
+        *w.keys.deferred.lock().unwrap() =
+            case["deferred"].as_array().map_or_else(BTreeSet::new, |d| {
+                d.iter().map(|n| n.as_str().unwrap().to_owned()).collect()
+            });
+        if let Some(statements) = case.get("seed") {
+            seed(&w, statements);
+        }
+        let recorded = &case["recorded"];
+        let passes = case["passes"].as_array().unwrap();
+        for (n, (pass, want)) in passes
+            .iter()
+            .zip(recorded["passes"].as_array().unwrap())
+            .enumerate()
+        {
+            w.at(pass["at"].as_i64().unwrap());
+            seed(&w, &pass["seed"]);
+            let before = w.everything();
+            w.node.housekeep().await;
+            let unchanged = before == w.everything();
+            assert_eq!(
+                unchanged,
+                want["unchanged"].as_bool().unwrap(),
+                "{name} pass {n}: wrote nothing"
+            );
+            for q in recorded["queries"].as_array().unwrap() {
+                let (table, sql) = (q[0].as_str().unwrap(), q[1].as_str().unwrap());
+                let got: Vec<Vec<Value>> = query(&w.node, sql)
+                    .iter()
+                    .map(|r| r.iter().map(json_of).collect())
+                    .collect();
+                assert_eq!(
+                    Value::from(got),
+                    want["read"][table],
+                    "{name} pass {n}: {table}"
+                );
+            }
+            let held: Vec<&str> = secrets
+                .iter()
+                .copied()
+                .filter(|s| w.keys.get(s).unwrap().is_some())
+                .collect();
+            assert_eq!(
+                Value::from(held),
+                want["secrets"],
+                "{name} pass {n}: secrets"
+            );
+        }
+        w.node.stop().await;
+    }
+}
+
+fn attempts(w: &World) -> Vec<Vec<SqlValue>> {
+    query(&w.node, "SELECT key FROM attempts WHERE key LIKE 'gate%'")
+}
+
+/// A burst of frames runs the trimming once a minute at most: a row past
+/// the horizon stays through every pass within the minute, and the first
+/// pass after it removes it. The ungated steps run every pass.
+#[tokio::test(flavor = "current_thread")]
+async fn a_burst_of_frames_trims_once_a_minute() {
+    let w = world();
+    let now = w.node.now_secs() + 30 * 86_400;
+    w.at(now);
+    w.node.housekeep().await;
+    let old = now - crate::retention::HOP_MEMORY_SECS;
+    w.execute(
+        "INSERT INTO attempts (key, n, at) VALUES ('gate-old', 1, ?)",
+        &[SqlValue::Integer(old - 1)],
+    );
+    w.execute(
+        "INSERT INTO hops (group_id, msg_id, hop, at) VALUES (?, 'gate-hop', 1, ?)",
+        &[SqlValue::Text(w.group.clone()), SqlValue::Integer(old)],
+    );
+    for second in 1..60 {
+        w.at(now + second);
+        w.node.housekeep().await;
+        assert_eq!(attempts(&w).len(), 1, "within the minute: {second}");
+    }
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT COUNT(*) FROM hops WHERE msg_id = 'gate-hop'"
+        ),
+        [[SqlValue::Integer(0)]],
+        "hops go every pass"
+    );
+    w.at(now + 60);
+    w.node.housekeep().await;
+    assert_eq!(attempts(&w), Vec::<Vec<SqlValue>>::new(), "a minute on");
+    w.node.stop().await;
+}
+
+/// A pass while the link is down doesn't note the mailbox as read; a
+/// reconnect's drain notes it at once, and passes then note it at most once
+/// a minute.
+#[tokio::test(flavor = "current_thread")]
+async fn the_mailbox_is_noted_as_read_at_most_once_a_minute() {
+    let w = world();
+    let last = || query(&w.node, "SELECT value FROM kv WHERE key = 'last_online'");
+    let before = last();
+    w.node.housekeep().await;
+    assert_eq!(last(), before, "offline: not noted");
+    let now = w.node.now_secs();
+    w.node.note_online(true).unwrap();
+    assert_eq!(last(), [[SqlValue::Text(now.to_string())]]);
+    w.at(now + 30);
+    w.node.note_online(false).unwrap();
+    assert_eq!(
+        last(),
+        [[SqlValue::Text(now.to_string())]],
+        "within the minute"
+    );
+    w.at(now + 60);
+    w.node.note_online(false).unwrap();
+    assert_eq!(last(), [[SqlValue::Text((now + 60).to_string())]]);
+    w.node.stop().await;
+}
+
+/// The join ledger's expired entries go from the ledger held in memory
+/// too, under its lock: a request id remembered until a time past no
+/// longer counts as seen.
+#[tokio::test(flavor = "current_thread")]
+async fn the_join_ledger_in_memory_is_purged_with_the_store() {
+    let w = world();
+    let now = w.node.now_secs();
+    let kp_ref = || {
+        SqlValue::Text(agentconnect_core::encoding::b64(
+            &w.node.event_rng().array::<32>().unwrap(),
+        ))
+    };
+    w.execute(
+        "INSERT INTO join_ledger (request_id, invite_id, kp_ref, forget_after) \
+         VALUES ('gone', 'inv', ?, ?), ('kept', 'inv', ?, ?)",
+        &[
+            kp_ref(),
+            SqlValue::Integer(now + 5),
+            kp_ref(),
+            SqlValue::Integer(now + 500),
+        ],
+    );
+    let seen = |id: &str| {
+        let databases = w.node.databases().unwrap();
+        databases
+            .store()
+            .transaction(|tx| {
+                w.node
+                    .joins
+                    .with_ledger(&*tx, |l| {
+                        agentconnect_core::ledger::ReplayLedger::seen(l, id.as_bytes(), b"none")
+                            .unwrap()
+                    })
+                    .map_err(|e| crate::platform::StorageError::Backend(format!("{e:?}")))
+            })
+            .unwrap()
+    };
+    assert!(seen("gone") && seen("kept"), "read from the store");
+    w.at(now + 10);
+    w.node.housekeep().await;
+    assert!(!seen("gone"), "purged in memory");
+    assert!(seen("kept"));
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT request_id FROM join_ledger WHERE invite_id = 'inv'"
+        ),
+        [[SqlValue::Text("kept".into())]]
+    );
+    w.node.stop().await;
+}
+
+/// The safety policy's retention prunes each group's violation counters by
+/// that group's own window, read from its settings: a violation an hour's
+/// window still holds stays past the default window, and goes past its
+/// own.
+#[tokio::test(flavor = "current_thread")]
+async fn violations_are_pruned_by_their_groups_window() {
+    let w = world();
+    let now = w.node.now_secs();
+    let mut hour = serde_json::Map::new();
+    hour.insert("violation_window_secs".into(), Value::from(3600));
+    let group = w.group.clone();
+    w.node
+        .tx(|tx| crate::store::policy::set_safety_overrides(tx, &group, &hour))
+        .unwrap();
+    w.node.violations().lock().unwrap().counted(
+        &w.group,
+        "ac:v0:peer",
+        "rate_limited",
+        now,
+        10,
+        3600,
+    );
+    let held = || w.node.violations().lock().unwrap().snapshot().len();
+    w.at(now + 700);
+    w.node.housekeep().await;
+    assert_eq!(held(), 1, "past the default window, inside the group's");
+    w.at(now + 3600);
+    w.node.housekeep().await;
+    assert_eq!(held(), 0, "past the group's window");
+    w.node.stop().await;
+}
+
+/// A step that fails holds up no other: with the kept secrets' list
+/// unreadable, an expired invite still expires, and the pass ends without
+/// a failure for its caller to meet.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failing_step_holds_up_no_other() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.execute(
+        "INSERT INTO kv (key, value) VALUES ('secrets/kept', 'not a list')",
+        &[],
+    );
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('gone', ?, ?, 1, ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - 1),
+            SqlValue::Integer(now - 100),
+        ],
+    );
+    w.node.housekeep().await;
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT status FROM invites WHERE invite_id = 'gone'"
+        ),
+        [[SqlValue::Text("expired".into())]]
+    );
+    w.node.stop().await;
+}
+
+/// A secret's name the keystore refuses is a bug: its invite doesn't end,
+/// and its secret isn't kept for a later pass, which would refuse it again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_secret_name_ends_nothing() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('refused', ?, ?, 1, ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - 1),
+            SqlValue::Integer(now - 100),
+        ],
+    );
+    w.keys
+        .refused
+        .lock()
+        .unwrap()
+        .insert("invite/refused".into());
+    w.node.housekeep().await;
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT status FROM invites WHERE invite_id = 'refused'"
+        ),
+        [[SqlValue::Text("open".into())]]
+    );
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT COUNT(*) FROM kv WHERE key = 'secrets/kept'"
+        ),
+        [[SqlValue::Integer(0)]]
+    );
+    w.node.stop().await;
+}
+
+/// An ended invite's requests that can't be forgotten fail the step: the
+/// invite has ended (its secret went), and the next pass forgets them.
+#[tokio::test(flavor = "current_thread")]
+async fn requests_that_cant_be_forgotten_fail_the_step_alone() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('ended', ?, ?, 1, ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - 1),
+            SqlValue::Integer(now - 100),
+        ],
+    );
+    w.execute("ALTER TABLE join_ledger RENAME TO join_ledger_away", &[]);
+    w.node.housekeep().await;
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT status FROM invites WHERE invite_id = 'ended'"
+        ),
+        [[SqlValue::Text("expired".into())]]
+    );
+    w.node.stop().await;
+}
+
+/// The node parks no frame: the parked step finds none, and dropping them
+/// changes nothing; whether a Welcome may still come is the node's answer.
+#[tokio::test(flavor = "current_thread")]
+async fn the_node_parks_nothing() {
+    use crate::expire::Expiring as _;
+
+    let w = world();
+    let host = super::Housekeeper(&w.node);
+    assert!(!host.parked());
+    host.clear_parked();
+    assert_eq!(
+        host.may_join().unwrap(),
+        crate::receive::Lookups::may_join(&w.node)
+    );
+    w.node.stop().await;
+}
+
+/// A group whose safety settings can't be read is pruned by the default
+/// window, and the others' retention runs.
+#[tokio::test(flavor = "current_thread")]
+async fn unreadable_settings_take_the_defaults() {
+    use crate::violations::Purging as _;
+
+    let w = world();
+    w.execute(
+        "INSERT INTO group_safety (group_id, settings) VALUES (?, 'not json')",
+        &[SqlValue::Text(w.group.clone())],
+    );
+    let host = super::Housekeeper(&w.node);
+    assert_eq!(host.window(&w.group), super::DEFAULT_WINDOW);
+    assert_eq!(
+        host.transcript_retention_days(&w.group),
+        super::DEFAULT_TRANSCRIPT_DAYS
+    );
+    w.node.stop().await;
+}
+
+/// A reconnect's drain notes the mailbox as read; one the store can't
+/// write is logged and holds up nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drains_online_note_that_cant_be_written_is_logged() {
+    let w = world();
+    w.execute("ALTER TABLE kv RENAME TO kv_away", &[]);
+    crate::receive::Dispatching::note_online(&w.node);
+    w.execute("ALTER TABLE kv_away RENAME TO kv", &[]);
+    crate::receive::Dispatching::note_online(&w.node);
+    assert_eq!(
+        query(&w.node, "SELECT COUNT(*) FROM kv WHERE key = 'last_online'"),
+        [[SqlValue::Integer(1)]]
+    );
+    w.node.stop().await;
+}

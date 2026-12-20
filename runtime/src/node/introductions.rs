@@ -300,3 +300,25 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
         crate::store::savepoint(&mut **tx, |tx| f(tx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::node::test_support::node;
+
+    /// The first seam the host reaches is the one it names: a later one
+    /// doesn't replace it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_first_seam_is_the_one_named() {
+        let (_dir, node, _group) = node();
+        let named = node
+            .transact(None, |t| {
+                let host = super::IntroHost::new(t);
+                let _ = host.hit("first");
+                let _ = host.hit("second");
+                Ok(host.seam())
+            })
+            .unwrap();
+        assert_eq!(named, Some("first"));
+        node.stop().await;
+    }
+}

@@ -99,7 +99,7 @@ impl JoinState {
     }
 
     /// `f` over the ledger, read through `tx` first if it isn't held.
-    fn with_ledger<R>(
+    pub(super) fn with_ledger<R>(
         &self,
         tx: &dyn Tx,
         f: impl FnOnce(&mut MemoryLedger) -> R,
@@ -115,6 +115,21 @@ impl JoinState {
     /// changed under it (a rollback, forgotten requests).
     pub(super) fn reload(&self) {
         *self.ledger.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Forget the entries past their `forget_after` at `now`, in the store
+    /// through `tx` and in the ledger held in memory, under its lock
+    /// (`replay.purge`); one not read yet is read from the store as purged.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    pub(super) fn purge(&self, tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
+        let mut held = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.as_mut() {
+            Some(ledger) => replay::purge(tx, Ledger::Join, ledger, now),
+            None => invites::ledger_purge(tx, now).map(drop),
+        }
     }
 }
 
