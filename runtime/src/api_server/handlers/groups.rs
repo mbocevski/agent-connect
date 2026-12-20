@@ -1,6 +1,7 @@
-//! The routes that make and change a group: `POST /v0/groups`, and a
+//! The routes that make, show and change a group: `POST /v0/groups`,
+//! `GET /v0/groups/{gid}`, and a
 //! group's `policy`, a member's `role`, its `owner`, a member's `remove`,
-//! `leave` and `stay` (`ApiServer._create_group`, `_policy`, `_role`,
+//! `leave` and `stay` (`ApiServer._create_group`, `_group_info`, `_policy`, `_role`,
 //! `_owner`, `_remove`, `_leave`, `_stay`). The node's methods read their
 //! bodies and keep the human's changes the human's, as the Python's
 //! handlers do.
@@ -16,6 +17,14 @@ pub(super) fn create<'a, T: Transport + 'static, M: Timer + 'static>(
     req: &'a Request<'a>,
 ) -> Served<'a> {
     ready(node.create_group(&req.caller, &req.body))
+}
+
+/// `GET /v0/groups/{gid}`.
+pub(super) fn info<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    ready(node.group_info(&req.caller, req.params.path("gid")))
 }
 
 /// `POST /v0/groups/{gid}/policy`.
