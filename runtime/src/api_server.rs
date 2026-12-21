@@ -704,7 +704,7 @@ mod tests {
             held.push(UnixStream::connect(up.server.path()).await.unwrap());
         }
         waiting(&up.timer, pending::MAX_PENDING).await;
-        // They have waited long enough to give way (on the node's clock).
+        // They have waited long enough to give way (on the timer's time).
         up.timer
             .advance(Duration::from_millis(pending::EVICT_AFTER_MS));
         let _newer = UnixStream::connect(up.server.path()).await.unwrap();
