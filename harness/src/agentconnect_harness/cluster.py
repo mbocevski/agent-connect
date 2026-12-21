@@ -438,6 +438,11 @@ class Node:
     def epoch(self, group_id: str) -> int:
         return int(self.daemon.group_info(group_id)["epoch"])
 
+    @property
+    def mailbox(self) -> str:
+        """This instance's mailbox id."""
+        return str(self.daemon.mailbox)
+
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
@@ -456,6 +461,12 @@ class Node:
 
     def has_group(self, group_id: str) -> bool:
         return self.daemon.store.group(group_id) is not None
+
+    def group_info(self, group_id: str) -> dict[str, Any] | None:
+        """The group as this node holds it, or ``None``."""
+        if not self.has_group(group_id):
+            return None
+        return self.daemon.group_info(group_id)
 
     def settled_at(self, group_id: str, epoch: int) -> bool:
         """At ``epoch`` or past it in the group, or no longer active in it."""
@@ -838,16 +849,40 @@ class Cluster:
             await n.wait(lambda n=n: n.settled_at(group_id, epoch))
             await n.idle()
 
+    @property
+    def sender_host(self) -> str | None:
+        """The host of a scenario's sending member: ``daemon`` on ``rust``,
+        where the node's router doesn't serve ``_send`` yet, so a Python
+        node sends and the Rust nodes receive; the cluster's own host
+        (``None``) elsewhere."""
+        return "daemon" if self.host == "rust" else None
+
+    @property
+    def python_host(self) -> str | None:
+        """The host of a member a scenario drives through the Python
+        daemon's own calls (an Update, an internal send): ``daemon`` on
+        ``rust``, the cluster's own host (``None``) elsewhere. Unlike
+        :attr:`sender_host`, it stays a Python node once the node sends."""
+        return "daemon" if self.host == "rust" else None
+
     async def group(
-        self, n: int, mode: str = "distinct", invite: str = "single"
+        self,
+        n: int,
+        mode: str = "distinct",
+        invite: str = "single",
+        *,
+        first_host: str | None = None,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
-        invite with ``max_uses = n - 1``, one after the other."""
+        invite with ``max_uses = n - 1``, one after the other.
+        ``first_host``: the host of the first member, which creates the
+        group and invites the others (:attr:`sender_host` for a scenario
+        whose first member sends)."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
-        first = await self.node()
+        first = await self.node(host=first_host)
         gid = await first.create_group("Harness", "Exercise the daemon")
         await first.idle()
         nodes = [first]

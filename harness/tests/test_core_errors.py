@@ -13,6 +13,12 @@ import agentconnect_core as ac
 from agentconnect.runtime.engine import MAX_TRANSIENT_RETRIES, _core_error
 from agentconnect_harness.cluster import Node, advance_until
 
+# These scenarios replace the Python daemon's core client with one that
+# fails on purpose, which goes with the Python runtime. The node's own
+# classification and retries are pinned by the runtime's receive and
+# refused-message vectors.
+pytestmark = pytest.mark.hosts("daemon", "embedded")
+
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
 

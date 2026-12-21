@@ -329,6 +329,15 @@ class RustNode:
         """The group as this node holds it, or ``None``."""
         return self.api_now("GET", f"/v0/groups/{group_id}")
 
+    @property
+    def mailbox(self) -> str:
+        """This instance's mailbox id, as the daemon's status gives it."""
+        status = self.api_now("GET", "/v0/status")
+        if status is None:
+            msg = "the node answered no status"
+            raise RuntimeError(msg)
+        return str(status["mailbox_id"])
+
     def epoch(self, group_id: str) -> int:
         info = self.group_info(group_id)
         if info is None:
