@@ -161,7 +161,13 @@ class Node:
         self, rules_active: bool, serves_restricted: bool, *, deliveries: bool = False
     ) -> None: ...
     def serve(self) -> None:
-        """Serve the local API on the node's socket, once it started."""
+        """Serve the local API on the node's socket, once it started; on
+        ``127.0.0.1:<api.tcp_port>`` over TLS with the pinned certificate
+        when the config sets a port."""
+    @property
+    def address(self) -> str | None:
+        """Where the local API is served: the socket's path, or
+        ``https://127.0.0.1:<port>``; ``None`` while it isn't served."""
     def stop(self) -> Awaitable[None]: ...
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(

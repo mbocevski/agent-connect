@@ -21,6 +21,7 @@ hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs", "process"], optional = true }
 rustls = { workspace = true, optional = true }
@@ -28,12 +29,14 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 sha2.workspace = true
 thiserror.workspace = true
+time = { workspace = true, optional = true }
 tracing.workspace = true
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"], optional = true }
 tower = { workspace = true, optional = true }
 unicode-properties.workspace = true
+x509-parser = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [features]
@@ -53,12 +56,15 @@ native = [
     "dep:keyring",
     "dep:libc",
     "dep:nix",
+    "dep:rcgen",
     "dep:rustix",
     "dep:rustls",
     "dep:security-framework",
     "dep:tokio-rustls",
+    "dep:time",
     "dep:tokio-tungstenite",
     "dep:tower",
+    "dep:x509-parser",
     "tokio/io-util",
     "tokio/net",
     "tokio/rt",
@@ -89,8 +95,10 @@ agentconnect-runtime = { path = ".", features = ["testing"] }
 # SasNonce::from_bytes, to replay recorded nonces (tests/sas_runs_vectors.rs).
 agentconnect-core = { workspace = true, features = ["test-hooks"] }
 agentconnect-relay = { path = "../relay" }
+# mkfifo, for a FIFO in a certificate file's place: on macOS too, where
+# rustix has no mkfifoat (api_server::tls's tests).
+nix = { workspace = true, features = ["fs"] }
 proptest.workspace = true
-rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

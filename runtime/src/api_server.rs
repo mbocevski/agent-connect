@@ -1,5 +1,6 @@
-//! The local API's server (`ApiServer`, ADR-011 §3): its Unix socket, one
-//! request per connection, read and answered as the Python server reads and
+//! The local API's server (`ApiServer`, ADR-011 §3): its Unix socket, or
+//! loopback TCP with a pinned certificate ([`tcp`], [`tls`]), one request
+//! per connection, read and answered as the Python server reads and
 //! answers it.
 //!
 //! A connection is counted as pending until its request line and headers
@@ -25,13 +26,15 @@ pub mod reply;
 pub mod router;
 pub mod routes;
 pub mod socket;
+pub mod tcp;
+pub mod tls;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 
@@ -141,6 +144,9 @@ struct Shared<R: Routes, M: Timer> {
     timer: Arc<M>,
     /// The socket a connection came on, touched as it is used.
     paths: [Option<PathBuf>; 2],
+    /// The port, on loopback TCP: its requests' `Host` must name it, and
+    /// none may carry an `Origin` ([`tcp::check_origin`]).
+    port: Option<u16>,
     pending: Mutex<Vec<Slot>>,
     next: AtomicU64,
     stop: watch::Receiver<bool>,
@@ -154,7 +160,10 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 
 /// The server, listening.
 pub struct Server {
+    /// Its socket; empty on loopback TCP.
     path: PathBuf,
+    /// `https://127.0.0.1:<port>` on loopback TCP.
+    tcp: Option<String>,
     restricted: Option<PathBuf>,
     stop: watch::Sender<bool>,
     active: watch::Receiver<usize>,
@@ -194,6 +203,7 @@ impl Server {
             gate,
             timer,
             paths: [Some(path.clone()), restricted.clone()],
+            port: None,
             pending: Mutex::new(Vec::new()),
             next: AtomicU64::new(0),
             stop: stopped,
@@ -206,6 +216,7 @@ impl Server {
         }
         Ok(Self {
             path,
+            tcp: None,
             restricted,
             stop,
             active: idle,
@@ -213,10 +224,19 @@ impl Server {
         })
     }
 
-    /// Where it listens.
+    /// Its socket: empty on loopback TCP ([`Server::address`]).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where it listens, as `ApiServer.address` says it: the socket's path,
+    /// or `https://127.0.0.1:<port>`.
+    #[must_use]
+    pub fn address(&self) -> String {
+        self.tcp
+            .clone()
+            .unwrap_or_else(|| self.path.display().to_string())
     }
 
     /// Stop accepting, close every connection, wait for their tasks, and
@@ -227,7 +247,9 @@ impl Server {
             let _ = accept.await;
         }
         let _ = self.active.wait_for(|n| *n == 0).await;
-        let _ = std::fs::remove_file(&self.path);
+        if self.tcp.is_none() {
+            let _ = std::fs::remove_file(&self.path);
+        }
         if let Some(tier) = &self.restricted {
             let _ = std::fs::remove_file(tier);
         }
@@ -304,7 +326,22 @@ async fn serve<R: Routes, M: Timer>(
     };
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     let started = shared.timer.now();
-    let mut evicted = admit(shared, id, conn.peer, started);
+    let evicted = admit(shared, id, conn.peer, started);
+    answer_on(shared, stream, conn, id, started, evicted).await;
+}
+
+/// A counted connection's request read and answered, or closed with
+/// nothing when the server stops (`_serve_one` past the gate). Both
+/// transports end here: the socket, and loopback TCP once its handshake
+/// is done.
+async fn answer_on<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
+    shared: &Shared<R, M>,
+    mut stream: S,
+    conn: Conn,
+    id: u64,
+    started: SystemTime,
+    mut evicted: oneshot::Receiver<()>,
+) {
     let served = request(shared, &mut stream, conn, id, started, &mut evicted);
     let stopped = async {
         let mut stop = shared.stop.clone();
@@ -382,9 +419,9 @@ fn mark_started<R: Routes, M: Timer>(shared: &Shared<R, M>, id: u64) {
 
 /// Read up to `want` more bytes into `buf`, within `deadline`, unless told
 /// to give way or to stop.
-async fn read_more<R: Routes, M: Timer>(
+async fn read_more<R: Routes, M: Timer, S: AsyncRead + Unpin>(
     shared: &Shared<R, M>,
-    stream: &mut UnixStream,
+    stream: &mut S,
     buf: &mut Vec<u8>,
     want: usize,
     deadline: SystemTime,
@@ -418,9 +455,9 @@ fn head_room(had: usize) -> usize {
 }
 
 /// Read, route and run one request (`_request`).
-async fn request<R: Routes, M: Timer>(
+async fn request<R: Routes, M: Timer, S: AsyncRead + Unpin>(
     shared: &Shared<R, M>,
-    stream: &mut UnixStream,
+    stream: &mut S,
     conn: Conn,
     id: u64,
     started: SystemTime,
@@ -451,7 +488,8 @@ async fn request<R: Routes, M: Timer>(
     // The head, a token among its headers, isn't kept past its parsing.
     zeroize::Zeroize::zeroize(&mut buf);
     let parsed = parsed.map_err(|bad| Cut::Answer(Answer::bad(bad)))?;
-    let routed = shared.routes.route(&parsed, &conn);
+    let routed =
+        tcp::check_origin(shared.port, &parsed).and_then(|()| shared.routes.route(&parsed, &conn));
     if routed.is_err() && parsed.length > 0 {
         // Refused before its body was read: read the body (so the answer
         // isn't lost to a reset) as an unfinished connection again.
@@ -724,6 +762,8 @@ mod tests {
     async fn stopping_closes_the_connections_and_removes_the_socket() {
         let up = up();
         let path = up.server.path().to_owned();
+        // Where it listens is its socket.
+        assert_eq!(up.server.address(), path.display().to_string());
         let mut open = UnixStream::connect(&path).await.unwrap();
         open.write_all(b"GET").await.unwrap();
         waiting(&up.timer, 1).await;
