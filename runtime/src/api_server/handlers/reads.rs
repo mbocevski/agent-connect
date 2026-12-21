@@ -129,7 +129,7 @@ fn stream<T: Transport + 'static, M: Timer + 'static>(
     if let Some(group) = group {
         node.stream_group(&req.caller, group)?;
     }
-    let slot = req.streams.open(&req.caller)?;
+    let slot = req.streams.open(&req.caller, req.peer_uid)?;
     let sub = hub
         .subscribe(group, req.last_event_id)
         .map_err(|_| refuse(500, "internal", "internal error"))?;
@@ -219,13 +219,24 @@ mod stream_tests {
         target: &str,
         token: &str,
     ) -> (Answer, Option<Streamed>) {
+        open_from(router, target, token, &MAIN).await
+    }
+
+    /// [`open`], the connection from `conn` (its peer's OS user, in the
+    /// separate-OS-user mode).
+    async fn open_from(
+        router: &Router<NativeTransport, ManualTimer>,
+        target: &str,
+        token: &str,
+        conn: &Conn,
+    ) -> (Answer, Option<Streamed>) {
         let text = format!(
             "GET {target} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\
              Accept: text/event-stream\r\n\r\n"
         );
         let n = end_of_head(text.as_bytes()).unwrap().unwrap();
         let head = parse(&text.as_bytes()[..n]).unwrap();
-        let found = router.route(&head, &MAIN).unwrap_or_else(|a| panic!("refused {}", a.status));
+        let found = router.route(&head, conn).unwrap_or_else(|a| panic!("refused {}", a.status));
         let watch = Watch::detached();
         let slot = Arc::clone(&watch.streamed);
         let answer = router.run(found, Vec::new(), watch).await.expect("answered");
@@ -262,6 +273,29 @@ mod stream_tests {
         drop(open_streams.pop());
         let (_, again) = open(&router, "/v0/events", &agent).await;
         assert!(again.is_some(), "one closed makes room");
+    }
+
+    /// In the separate-OS-user mode one OS user holds up to
+    /// `MAX_STREAMS_PER_PEER` of a token's streams: its next is refused,
+    /// and another user of the same token still opens one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_os_user_holds_up_to_its_cap_and_leaves_room_for_another() {
+        use crate::api_server::router::MAX_STREAMS_PER_PEER;
+        let (_dir, router, _group, agent, _) = served(false);
+        let from = |uid| Conn {
+            peer: Some(uid),
+            ..MAIN
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_STREAMS_PER_PEER {
+            let (_, streamed) = open_from(&router, "/v0/events", &agent, &from(1000)).await;
+            held.push(streamed.expect("a stream"));
+        }
+        let (refused, none) = open_from(&router, "/v0/events", &agent, &from(1000)).await;
+        assert_eq!(code(&refused), (503, "busy".into()));
+        assert!(none.is_none());
+        let (_, other) = open_from(&router, "/v0/events", &agent, &from(1001)).await;
+        assert!(other.is_some(), "another user of the token opens one");
     }
 
     /// Without the hub among the node's adapters the stream answers 409

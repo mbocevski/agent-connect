@@ -36,10 +36,13 @@ pub(super) struct Request<'r> {
     pub watch: &'r Watch,
     /// The long polls waiting per token, which a route that waits joins.
     pub polls: &'r Arc<Polls>,
-    /// The event streams open per token, which a stream joins.
+    /// The event streams open per token and per OS user, which a stream
+    /// joins.
     pub streams: &'r Arc<Streams>,
     /// Its `Last-Event-ID` header, if it has one.
     pub last_event_id: Option<&'r str>,
+    /// Its peer's OS user, in the separate-OS-user mode.
+    pub peer_uid: Option<u32>,
     /// Set by a route whose client left while it waited: it is answered
     /// nothing (`DeliveryPoll.run`'s `None`).
     pub departed: AtomicBool,
@@ -207,6 +210,7 @@ mod tests {
                 polls: &polls,
                 streams: &streams,
                 last_event_id: None,
+                peer_uid: None,
                 departed: AtomicBool::new(false),
             };
             let by = servers(&node, &entry.handler, &request);
@@ -285,6 +289,7 @@ mod tests {
                     polls: &polls,
                     streams: &streams,
                     last_event_id: None,
+                    peer_uid: None,
                     departed: AtomicBool::new(false),
                 };
                 let served = serve(&node, &entry.handler, &request).expect("bound");

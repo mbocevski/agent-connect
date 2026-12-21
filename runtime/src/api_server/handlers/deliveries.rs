@@ -293,6 +293,7 @@ mod tests {
                 polls: &self.polls,
                 streams: &self.streams,
                                 last_event_id: None,
+                peer_uid: None,
                 departed: AtomicBool::new(false),
             }
         }

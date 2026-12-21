@@ -64,6 +64,12 @@ pub const HEADER_TIMEOUT_MS: u64 = 2_000;
 /// How long a whole request may take, in ms (`READ_TIMEOUT`).
 pub const READ_TIMEOUT_MS: u64 = 10_000;
 
+/// How long one write of a stream's head or frame may take, in ms: a
+/// client that stops reading loses its stream then, and with it its place
+/// among its token's streams. The Python waits on the write for as long as
+/// the client lets it.
+pub const STREAM_WRITE_DEADLINE_MS: u64 = 30_000;
+
 /// How long a request being run may still take once the server stops, in
 /// ms: then it is dropped, so a route that never returns can't hold the
 /// node's stop.
@@ -521,8 +527,9 @@ async fn answer_on<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Write `streamed` on `stream` (`SseStream.run`): its head, then each
 /// frame as it comes, until the stream ends, the client sends a byte or
-/// leaves (at once when it had sent bytes past its request), a write fails,
-/// or the server stops, which also ends a write the client isn't reading.
+/// leaves (at once when it had sent bytes past its request), a write fails
+/// or takes past [`STREAM_WRITE_DEADLINE_MS`] (a client that stopped
+/// reading), or the server stops, which also ends a write in progress.
 /// The stream, and what was kept with it, is dropped however it ends.
 async fn stream_out<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
     shared: &Shared<R, M>,
@@ -539,8 +546,10 @@ async fn stream_out<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
+    let deadline = Duration::from_millis(STREAM_WRITE_DEADLINE_MS);
     let opened = tokio::select! {
         written = write.write_all(STREAM_HEAD) => written.is_ok(),
+        () = after(shared.timer.as_ref(), deadline) => false,
         () = stopping(shared) => false,
     };
     if opened && !past {
@@ -551,6 +560,7 @@ async fn stream_out<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
                     let Some(frame) = frame else { break };
                     let written = tokio::select! {
                         written = write.write_all(&frame) => written.is_ok(),
+                        () = after(shared.timer.as_ref(), deadline) => false,
                         () = stopping(shared) => false,
                     };
                     if !written {
@@ -565,6 +575,11 @@ async fn stream_out<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
     }
     drop(streamed);
     let _ = write.shutdown().await;
+}
+
+/// Resolves `wait` from now on `timer`.
+async fn after<M: Timer>(timer: &M, wait: Duration) {
+    timer.sleep_until(timer.now() + wait).await;
 }
 
 /// Count a new connection as pending, making one give way if the limits
@@ -1400,6 +1415,7 @@ mod tests {
     struct StreamUp {
         _dir: tempfile::TempDir,
         server: Server,
+        timer: Arc<ManualTimer>,
         tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         dropped: Arc<AtomicU64>,
     }
@@ -1417,12 +1433,13 @@ mod tests {
                 dropped: Arc::clone(&dropped),
             },
             Arc::new(gate::OpenGate),
-            timer,
+            Arc::clone(&timer),
         )
         .unwrap();
         StreamUp {
             _dir: dir,
             server,
+            timer,
             tx,
             dropped,
         }
@@ -1516,6 +1533,32 @@ mod tests {
         up.server.stop().await;
         until_dropped(&up.dropped).await;
         drop(s);
+    }
+
+    /// A client that stops reading loses its stream once a write has taken
+    /// `STREAM_WRITE_DEADLINE_MS`: the stream and what was kept with it
+    /// are dropped, the server still running.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_loses_its_stream_at_the_write_deadline() {
+        let up = stream_up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        s.write_all(STREAM_GET).await.unwrap();
+        read_exactly(&mut s, STREAM_HEAD.len()).await;
+        // Larger than the socket's buffers, and never read: the write waits.
+        up.tx.send(vec![b'x'; 4 << 20]).unwrap();
+        while up.timer.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            up.dropped.load(Ordering::SeqCst),
+            0,
+            "not before the deadline"
+        );
+        up.timer
+            .advance(Duration::from_millis(STREAM_WRITE_DEADLINE_MS));
+        until_dropped(&up.dropped).await;
+        drop(s);
+        up.server.stop().await;
     }
 
     /// Bytes past the request count as the client going: the stream ends

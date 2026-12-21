@@ -200,43 +200,77 @@ impl Drop for WaitSlot {
 
 /// The event streams one token may hold open at once, its own scope's
 /// (agent, human, restricted tier). The Python lets a token hold as many as
-/// its requests in flight, and an OS user 16 in the separate-OS-user mode;
-/// the node keeps a stream's subscriber, up to about 11 000 items each, so
-/// it caps them per scope as it caps the long polls. Three scopes of four
-/// is at most twelve streams in all, under the Python's sixteen per user,
-/// so no per-user count is kept.
+/// its requests in flight; the node keeps a stream's subscriber, up to
+/// about 11 000 items each, so it caps them per scope as it caps the long
+/// polls.
 pub const MAX_STREAMS: usize = 4;
 
-/// The event streams open, per token scope (`ApiServer._streams`): a
-/// stream takes a [`StreamSlot`] before it subscribes.
-#[derive(Debug, Default)]
-pub struct Streams(Caps);
+/// The event streams one OS user may hold open at once, in the
+/// separate-OS-user mode (the Python's `MAX_STREAMS_PER_PEER` is 16). Fewer
+/// than a scope's [`MAX_STREAMS`], so the restricted tier's users, who share
+/// its token, can't lock one another out.
+pub const MAX_STREAMS_PER_PEER: usize = 2;
 
-/// One event stream counted against its token's [`MAX_STREAMS`], until it
-/// is dropped, however it ends.
+/// The event streams open, per token scope and per OS user (`ApiServer`'s
+/// `_streams`): a stream takes a [`StreamSlot`] before it subscribes.
+#[derive(Debug, Default)]
+pub struct Streams {
+    scopes: Caps,
+    peers: std::sync::Mutex<std::collections::HashMap<u32, usize>>,
+}
+
+/// One event stream counted against its token's [`MAX_STREAMS`] and its OS
+/// user's [`MAX_STREAMS_PER_PEER`], until it is dropped, however it ends.
 #[derive(Debug)]
 pub struct StreamSlot {
     streams: Arc<Streams>,
     scope: Scope,
+    peer: Option<u32>,
 }
 
 impl Streams {
-    /// A place for one more stream of `caller`'s token, or 503 `busy` if
-    /// [`MAX_STREAMS`] of them are open already.
+    fn peers(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u32, usize>> {
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A place for one more stream of `caller`'s token, from the OS user
+    /// `peer` (in the separate-OS-user mode), or 503 `busy`: past
+    /// [`MAX_STREAMS_PER_PEER`] of the user's, as the Python answers it, or
+    /// past [`MAX_STREAMS`] of the token's.
     ///
     /// # Errors
     ///
     /// 503 `busy`.
-    pub fn open(self: &Arc<Self>, caller: &Caller<'_>) -> Result<StreamSlot, ApiError> {
+    pub fn open(
+        self: &Arc<Self>,
+        caller: &Caller<'_>,
+        peer: Option<u32>,
+    ) -> Result<StreamSlot, ApiError> {
+        if let Some(uid) = peer {
+            let mut peers = self.peers();
+            let n = peers.entry(uid).or_default();
+            if *n >= MAX_STREAMS_PER_PEER {
+                return Err(ApiError::new(
+                    503,
+                    "busy",
+                    "too many event streams from this user",
+                ));
+            }
+            *n += 1;
+        }
         let scope = Scope::of(caller);
         if self
-            .0
+            .scopes
             .of(scope)
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < MAX_STREAMS).then_some(n + 1)
             })
             .is_err()
         {
+            // The OS user's count goes back: the scope's was never taken.
+            self.release_peer(peer);
             return Err(ApiError::new(
                 503,
                 "busy",
@@ -246,13 +280,30 @@ impl Streams {
         Ok(StreamSlot {
             streams: Arc::clone(self),
             scope,
+            peer,
         })
+    }
+
+    fn release_peer(&self, peer: Option<u32>) {
+        if let Some(uid) = peer {
+            let mut peers = self.peers();
+            if let Some(n) = peers.get_mut(&uid) {
+                *n -= 1;
+                if *n == 0 {
+                    peers.remove(&uid);
+                }
+            }
+        }
     }
 }
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        self.streams.0.of(self.scope).fetch_sub(1, Ordering::SeqCst);
+        self.streams
+            .scopes
+            .of(self.scope)
+            .fetch_sub(1, Ordering::SeqCst);
+        self.streams.release_peer(self.peer);
     }
 }
 
@@ -289,6 +340,8 @@ pub struct Routed {
     pub accept: String,
     /// Its `Last-Event-ID` header.
     pub last_event_id: Option<String>,
+    /// Its peer's OS user, in the separate-OS-user mode.
+    pub peer_uid: Option<u32>,
     /// Its place among its token's requests in flight, given back when it
     /// is dropped: with its answer, or with the stream it opened.
     held: Held,
@@ -394,6 +447,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
             peer,
             accept: head.header("accept").unwrap_or_default().to_owned(),
             last_event_id: head.header("last-event-id").map(str::to_owned),
+            peer_uid: conn.peer,
             held: counted,
         })
     }
@@ -430,6 +484,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             polls: &self.shared.polls,
             streams: &self.shared.streams,
             last_event_id: routed.last_event_id.as_deref(),
+            peer_uid: routed.peer_uid,
             departed: AtomicBool::new(false),
         };
         let answer = match handlers::serve(&*self.shared.node, &routed.entry.handler, &request) {
