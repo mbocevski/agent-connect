@@ -37,7 +37,7 @@ pub const REJOIN_KEYS: [&str; 2] = ["group_creator", "group_roster"];
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 16] = [
+const GROUP_TABLES: [&str; 17] = [
     "members",
     "agent_cards",
     "group_safety",
@@ -50,6 +50,7 @@ const GROUP_TABLES: [&str; 16] = [
     "answered_tasks",
     "asked_requests",
     "a2a_agent_tasks",
+    "a2a_context",
     "sas_answered",
     "sas_sent",
     "sas_warnings",

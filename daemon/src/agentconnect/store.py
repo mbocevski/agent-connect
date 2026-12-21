@@ -1727,6 +1727,7 @@ class Store:
                 "answered_tasks",
                 "asked_requests",
                 "a2a_agent_tasks",
+                "a2a_context",
                 "sas_answered",
                 "sas_sent",
                 "sas_warnings",
