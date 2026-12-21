@@ -90,6 +90,9 @@ pub(super) struct Adapters<M: Timer> {
     config: Vec<String>,
     /// Listed adapters already warned about as not registered.
     warned: Mutex<HashSet<String>>,
+    /// The node's delivery queue is one of them (`ApiServer._queue`): the
+    /// deliveries routes take from it.
+    pub(super) queue: bool,
 }
 
 impl<M: Timer + 'static> Adapters<M> {
@@ -152,6 +155,7 @@ impl<M: Timer + 'static> Adapters<M> {
             entries: Vec::new(),
             config: config.iter().map(|s| (*s).to_owned()).collect(),
             warned: Mutex::new(HashSet::new()),
+            queue: false,
         })
     }
 
@@ -311,6 +315,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(withdrawn)
     }
 
+    /// Whether `adapter` is this node's delivery queue itself, not merely
+    /// one named as it.
+    fn is_delivery_queue(&self, adapter: &Arc<dyn Adapter>) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(adapter), Arc::as_ptr(&self.delivery_queue))
+    }
+
     /// Register the host's `adapters`, in the order given, and start the
     /// events worker (`Engine._events`) and the delivery workers
     /// (`Engine._start_deliveries`) over them, with the handlers' timeout
@@ -342,6 +352,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Arc::clone(&self.timer),
             settings,
         )?;
+        let queue = adapters.iter().any(|a| self.is_delivery_queue(a));
         let entries: Vec<Entry<M>> = adapters
             .into_iter()
             .map(|a| Entry {
@@ -356,6 +367,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             entries,
             config: config_adapters,
             warned: Mutex::new(HashSet::new()),
+            queue,
         });
         let events = Events::new(
             Arc::new(notify::Host::new(

@@ -1,0 +1,210 @@
+//! The MCP host's deliveries: `GET /v0/deliveries`, a long poll on the
+//! node's delivery queue, and `POST /v0/deliveries/ack` and `.../release`
+//! (`ApiServer._deliveries`, `DeliveryPoll`, `_deliveries_ack`,
+//! `_deliveries_release`). They answer 409 `no_deliveries` unless the queue
+//! is one of the node's adapters (`ApiServer._queue`).
+//!
+//! The poll waits for messages while watching its client and the server,
+//! as `DeliveryPoll.run` does: a client that leaves first leases nothing,
+//! one that leaves as its batch is taken has the batch released, and
+//! either gets no answer; a stopping server answers at once, empty. At
+//! most [`MAX_POLLS`](crate::api_server::router::MAX_POLLS) of one token's
+//! polls wait at once.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use super::{Request, Served, refuse};
+use crate::api_server::params::{query_int, str_field};
+use crate::delivery_queue::{Ask, Batch, DeliveryQueue, MAX_BATCH};
+use crate::errors::ApiError;
+use crate::node::Node;
+use crate::platform::{Timer, Transport};
+use crate::pyjson::Json;
+
+/// The handler names this group serves.
+pub(super) const NAMES: &[&str] = &["_deliveries", "_deliveries_ack", "_deliveries_release"];
+
+/// The files in testdata that record the Python's answers for this group's
+/// routes.
+#[cfg(test)]
+pub(super) const VECTORS: &[&str] = &["runtime-api-routes-deliveries.json"];
+
+/// This group's route `handler` on `node` for `req`; `None` for a name it
+/// doesn't serve.
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    handler: &str,
+    req: &'a Request<'a>,
+) -> Option<Served<'a>> {
+    Some(match handler {
+        "_deliveries" => poll(node, req),
+        "_deliveries_ack" => ack(node, req),
+        "_deliveries_release" => release(node, req),
+        _ => return None,
+    })
+}
+
+/// The longest one poll waits (`MAX_POLL_SECS`).
+const MAX_POLL_SECS: i64 = 60;
+
+fn bad(message: &str) -> ApiError {
+    refuse(400, "bad_request", message)
+}
+
+/// The node's queue, or 409 `no_deliveries` when it isn't an adapter.
+fn queue<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+) -> Result<Arc<DeliveryQueue<M>>, ApiError> {
+    node.served_queue()
+        .ok_or_else(|| refuse(409, "no_deliveries", "add \"mcp\" to daemon.adapters"))
+}
+
+/// The queue failed: an internal error, its reason in the log only.
+fn internal() -> ApiError {
+    tracing::warn!(reason = "deliveries", "api_internal");
+    refuse(500, "internal", "internal error")
+}
+
+/// `GET /v0/deliveries`: `group`, `addressed_only` (`0` or `1`) and
+/// `timeout` (seconds, `0..60`).
+fn poll<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    Box::pin(async move {
+        let addressed = req.params.non_empty("addressed_only").unwrap_or("0");
+        if addressed != "0" && addressed != "1" {
+            return Err(bad("addressed_only must be 0 or 1"));
+        }
+        let timeout = query_int(&req.params, "timeout")?;
+        if timeout > MAX_POLL_SECS {
+            return Err(bad(&format!("timeout must be 0..{MAX_POLL_SECS}")));
+        }
+        let queue = queue(node)?;
+        let _slot = req.polls.wait(&req.caller)?;
+        let ask = Ask {
+            group: req.params.non_empty("group").map(str::to_owned),
+            addressed_only: addressed == "1",
+            #[allow(clippy::cast_precision_loss, reason = "0..=60")]
+            wait_secs: timeout as f64,
+            limit: MAX_BATCH,
+        };
+        let taking = queue.take(&ask, req.watch.stopping());
+        tokio::pin!(taking);
+        let taken = tokio::select! {
+            // The batch first: one taken as its client leaves is released
+            // below rather than lost.
+            biased;
+            taken = &mut taking => taken,
+            () = req.watch.departed() => {
+                // A take cancelled before it leased leases nothing.
+                req.departed.store(true, Ordering::SeqCst);
+                return Ok(Json::Null);
+            }
+        };
+        let batch = taken.map_err(|_| internal())?;
+        if left(req).await {
+            let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+            queue.release(&batch.lease, &ids);
+            req.departed.store(true, Ordering::SeqCst);
+            return Ok(Json::Null);
+        }
+        Ok(answer(batch))
+    })
+}
+
+/// Whether the client has left already, without waiting for it.
+async fn left(req: &Request<'_>) -> bool {
+    tokio::select! {
+        biased;
+        () = req.watch.departed() => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+/// A poll's answer (`DeliveryPoll.run`), in the Python's key order.
+fn answer(batch: Batch) -> Json {
+    let deliveries = batch
+        .items
+        .into_iter()
+        .map(|t| {
+            Json::Object(vec![
+                ("delivery_id".into(), Json::String(t.delivery_id.to_string())),
+                ("message".into(), t.payload),
+            ])
+        })
+        .collect();
+    Json::Object(vec![
+        ("deliveries".into(), Json::Array(deliveries)),
+        ("lease".into(), Json::String(batch.lease)),
+        ("more".into(), Json::Bool(batch.more)),
+        ("untrusted".into(), Json::Bool(true)),
+    ])
+}
+
+/// The body's `lease` and `ids` (strings of digits), as the Python reads
+/// them: the ids as written, and as numbers. Only ASCII digits are ids
+/// here; the Python's `str.isdigit` also takes other scripts' digits.
+fn lease_and_ids(body: &Json) -> Result<(String, Vec<(String, i64)>), ApiError> {
+    let lease = str_field(body, "lease", None)?;
+    let refused = || bad("ids must be a list of delivery ids");
+    let Some(Json::Array(ids)) = body.get("ids") else {
+        return Err(refused());
+    };
+    let ids = ids
+        .iter()
+        .map(|id| match id {
+            Json::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<i64>().ok().map(|n| (s.clone(), n))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(refused)?;
+    Ok((lease, ids))
+}
+
+/// `POST /v0/deliveries/ack`: `{acked, refused}`. An id is refused unless
+/// it reads back as written (`"007"` is acked as 7 yet refused, as the
+/// Python compares the ids it was given with the acked ones' text).
+fn ack<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    Box::pin(async move {
+        let queue = queue(node)?;
+        let (lease, ids) = lease_and_ids(&req.body)?;
+        let numbers: Vec<i64> = ids.iter().map(|(_, n)| *n).collect();
+        let done: Vec<String> = queue
+            .ack(&lease, &numbers)
+            .map_err(|_| internal())?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let refused: Vec<Json> = ids
+            .into_iter()
+            .filter(|(written, _)| !done.contains(written))
+            .map(|(written, _)| Json::String(written))
+            .collect();
+        let acked = done.iter().collect::<std::collections::BTreeSet<_>>().len();
+        Ok(Json::Object(vec![
+            ("acked".into(), Json::Number(acked.into())),
+            ("refused".into(), Json::Array(refused)),
+        ]))
+    })
+}
+
+/// `POST /v0/deliveries/release`: `{released: true}`.
+fn release<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    Box::pin(async move {
+        let queue = queue(node)?;
+        let (lease, ids) = lease_and_ids(&req.body)?;
+        let numbers: Vec<i64> = ids.iter().map(|(_, n)| *n).collect();
+        queue.release(&lease, &numbers);
+        Ok(Json::Object(vec![("released".into(), Json::Bool(true))]))
+    })
+}

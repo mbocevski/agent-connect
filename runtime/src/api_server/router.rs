@@ -14,7 +14,7 @@
 //! the request.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::handlers::{self, Request};
 use super::head::Head;
@@ -238,6 +238,8 @@ pub struct Routed {
 pub struct Router<T: Transport + 'static, M: Timer + 'static> {
     node: Arc<Node<T, M>>,
     caps: Arc<Caps>,
+    /// The long polls waiting, per token.
+    polls: Arc<Polls>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
@@ -251,6 +253,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
         Self {
             node,
             caps: Arc::new(Caps::default()),
+            polls: Arc::new(Polls::default()),
         }
     }
 }
@@ -312,17 +315,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
         })
     }
 
-    fn run(&self, routed: Routed, body: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
-        Box::pin(async move { Some(self.answer(routed, body).await) })
+    fn run(&self, routed: Routed, body: Vec<u8>, watch: Watch) -> BoxFuture<'_, Option<Answer>> {
+        Box::pin(async move { self.answer(routed, body, &watch).await })
     }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
-    /// The answer to `routed`, its body read.
-    async fn answer(&self, routed: Routed, body: Vec<u8>) -> Answer {
+    /// The answer to `routed`, its body read; none for a route whose
+    /// client left while it waited.
+    async fn answer(&self, routed: Routed, body: Vec<u8>, watch: &Watch) -> Option<Answer> {
         let body = match read_body(&body) {
             Ok(body) => body,
-            Err(answer) => return answer,
+            Err(answer) => return Some(answer),
         };
         // Admitted again from the token kept with the request: the
         // proof borrows it, so it lives no longer than this request.
@@ -331,15 +335,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             .admit(Some(&routed.token), routed.access, routed.peer)
         {
             Ok(caller) => caller,
-            Err(e) => return e.into(),
+            Err(e) => return Some(e.into()),
         };
         let request = Request {
             caller,
             params: Params::new(&routed.params, &routed.query),
             body,
             accept: &routed.accept,
+            watch,
+            polls: &self.polls,
+            departed: AtomicBool::new(false),
         };
-        match handlers::serve(&*self.node, &routed.entry.handler, &request) {
+        let answer = match handlers::serve(&*self.node, &routed.entry.handler, &request) {
             Some(served) => match served.await {
                 Ok(payload) => Answer {
                     status: 200,
@@ -353,7 +360,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
                 "not_ported",
                 &format!("{} isn't served by the node yet", routed.entry.handler),
             ),
-        }
+        };
+        (!request.departed.load(Ordering::SeqCst)).then_some(answer)
     }
 }
 
