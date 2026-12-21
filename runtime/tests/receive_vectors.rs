@@ -250,6 +250,7 @@ impl Grouping for Grouper<'_> {
         match self.0["core_error"].as_str() {
             Some(kind) => Err(CoreRefusal {
                 kind: Some(kind.to_owned()),
+                detail: None,
             }),
             None => Ok(Value::Null),
         }

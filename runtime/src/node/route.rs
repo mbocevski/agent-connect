@@ -248,6 +248,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
                 self.send_ack(&msg_id);
                 return Ok(());
             }
+            // A commit for the current (or a later) epoch that this
+            // instance can't merge: the group moves on without it.
+            // (Replays of older commits are harmless and don't count.) The
+            // core's epoch is read before the ack: a refused message has no
+            // journal entry, so a read that may pass retries it rather than
+            // give it up.
+            let behind = meaning != "own_commit_lost"
+                && text(env, "kind") == Some("commit")
+                && match env.get("epoch").and_then(Value::as_u64) {
+                    Some(epoch) => {
+                        let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+                        epoch >= self.core_epoch(&gid)?
+                    }
+                    None => false,
+                };
+            // Refused, so its sender is unchecked: no inbox row takes the
+            // key (SPEC 7.1). A redelivery is refused again.
             self.send_ack(&msg_id);
             let (group, kind) = (
                 crate::log::hid_str(Some(group_id)),
@@ -255,6 +272,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
             );
             let error = refusal.kind.as_deref().unwrap_or("other");
             tracing::info!(group = %group, kind, reason = meaning, error, "message_rejected");
+            // Once per group and epoch, never per message: the relay
+            // chooses msg_id, and can send a refused commit again under new
+            // ones.
+            let epoch = self.group_row(group_id)?.map_or(0, |g| g.epoch);
+            if meaning == "own_commit_lost" {
+                let cause = format!("out_of_sync/{group_id}/own_commit_lost/{epoch}");
+                return Node::out_of_sync(self, group_id, meaning, Some(&cause), Vec::new());
+            }
+            if meaning == "unauthorized_commit" {
+                let detail = refusal.detail.clone().unwrap_or_default();
+                let data = Json::Object(vec![("detail".into(), Json::String(detail))]);
+                let cause = format!("unauthorized_commit/{group_id}/{epoch}");
+                self.emit_event(Some(group_id), meaning, Some(&cause), &data)?;
+            }
+            if behind {
+                let cause = format!("out_of_sync/{group_id}/commit_rejected/{epoch}");
+                let data = vec![("error".into(), Json::String(meaning.into()))];
+                Node::out_of_sync(self, group_id, "commit_rejected", Some(&cause), data)?;
+            }
             Ok(())
         })
     }
@@ -312,6 +348,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
     ) -> Result<Value, CoreRefusal> {
         let transient = || CoreRefusal {
             kind: Some("transient".into()),
+            detail: None,
         };
         let databases = self.databases().ok_or_else(transient)?;
         let key = envelope::journal_key(sender, &envelope::msg_id(env));
@@ -343,10 +380,27 @@ fn guarded(call: impl FnOnce() -> agentconnect_core::Result<Value>) -> Result<Va
         Ok(Ok(event)) => Ok(event),
         Ok(Err(e)) => Err(CoreRefusal {
             kind: Some(e.kind().as_str().to_owned()),
+            detail: unauthorized_detail(&e),
         }),
         Err(_) => Err(CoreRefusal {
             kind: Some("transient".into()),
+            detail: None,
         }),
+    }
+}
+
+/// An unauthorized commit's `detail` (`str(e)` in the Python): built from
+/// the variant's own rule alone, a `&'static str` of the core's, so it
+/// never carries what a peer sent. Never from a formatted or wrapped error.
+fn unauthorized_detail(e: &agentconnect_core::Error) -> Option<String> {
+    match e {
+        agentconnect_core::Error::Unauthorized(rule) => {
+            // Stops compiling if the variant ever holds anything but a
+            // static text.
+            let rule: &'static str = rule;
+            Some(format!("unauthorized commit: {rule}"))
+        }
+        _ => None,
     }
 }
 
@@ -647,14 +701,16 @@ mod tests {
         assert_eq!(
             panicked,
             Err(CoreRefusal {
-                kind: Some("transient".into())
+                kind: Some("transient".into()),
+                detail: None,
             })
         );
         let refused = guarded(|| Err(agentconnect_core::Error::SenderMismatch));
         assert_eq!(
             refused,
             Err(CoreRefusal {
-                kind: Some("sender_mismatch".into())
+                kind: Some("sender_mismatch".into()),
+                detail: None,
             })
         );
     }
@@ -676,6 +732,179 @@ mod tests {
         }
         let panicked = strict_epoch(|| panic!("in the core")).unwrap_err();
         assert_eq!(panicked.kind(), agentconnect_core::ErrorKind::Transient);
+    }
+
+    /// An unauthorized commit's detail is the core's static rule, as the
+    /// Python's `str(e)` reads it; any other refusal has none. Matching on
+    /// `Unauthorized(&'static str)` keeps it a static text: were the variant
+    /// to hold a `String` (anything a peer could put there), this stops
+    /// compiling.
+    #[test]
+    fn only_an_unauthorized_commits_static_rule_is_its_detail() {
+        use agentconnect_core::Error;
+        let refused = Error::Unauthorized("committer may not remove members");
+        let Error::Unauthorized(rule) = refused else {
+            unreachable!()
+        };
+        let rule: &'static str = rule;
+        assert_eq!(
+            unauthorized_detail(&refused).as_deref(),
+            Some("unauthorized commit: committer may not remove members")
+        );
+        assert_eq!(unauthorized_detail(&refused), Some(refused.to_string()));
+        assert!(unauthorized_detail(&refused).unwrap().ends_with(rule));
+        for other in [
+            Error::Malformed("x"),
+            Error::NotPermitted("x"),
+            Error::Storage("x".into()),
+        ] {
+            assert_eq!(unauthorized_detail(&other), None);
+        }
+    }
+
+    fn rejected_vectors() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/runtime-group-rejected.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn cell(v: &SqlValue) -> Value {
+        match v {
+            SqlValue::Null => Value::Null,
+            SqlValue::Integer(n) => json!(n),
+            SqlValue::Text(s) => json!(s),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The events written after `before`, as the generator records them
+    /// (an event id only as `<id>`: the Python draws ids from the OS).
+    fn events_after(node: &Native, before: i64) -> Value {
+        let events: Vec<Value> = query(
+            node,
+            &format!(
+                "SELECT group_id, type, data, at, event_id FROM events WHERE seq > {before} \
+                 ORDER BY seq"
+            ),
+        )
+        .iter()
+        .map(|r| {
+            let data: Value = match &r[2] {
+                SqlValue::Text(s) => serde_json::from_str(s).unwrap(),
+                other => panic!("{other:?}"),
+            };
+            let id = match &r[4] {
+                SqlValue::Null => Value::Null,
+                _ => json!("<id>"),
+            };
+            json!([cell(&r[0]), cell(&r[1]), data, cell(&r[3]), id])
+        })
+        .collect();
+        json!(events)
+    }
+
+    /// A group message the core refused (`Grouping::rejected`) does what
+    /// the Python's `_rejected` recorded, on the same fixture, seed and
+    /// clock: a failure that may pass retried unacked, a duplicate recorded
+    /// done, an own commit lost marking the group, an unauthorized commit's
+    /// event once per group and epoch, and a refused commit at or past the
+    /// core's epoch marking the group out of sync. The core's epoch is read
+    /// strictly and before the ack: a read that fails as the core's store
+    /// does retries the message, acked never and with nothing written.
+    #[tokio::test]
+    async fn a_refused_message_does_what_the_python_records() {
+        use std::sync::Arc;
+
+        use crate::platform::{FakeClock, MemoryKeyStore, TokioTimer};
+
+        let v = rejected_vectors();
+        let group = v["group"].as_str().unwrap();
+        let messages = &v["messages"];
+        for case in v["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let keys = Arc::new(MemoryKeyStore::new());
+            let clock = Arc::new(FakeClock::new(std::time::Duration::from_secs(
+                v["start"].as_u64().unwrap(),
+            )));
+            let (dir, node, fixture_group) =
+                crate::node::test_support::node_on_keys(clock, Arc::new(TokioTimer), keys.clone());
+            assert_eq!(fixture_group, group);
+            let store = |sql: &str| {
+                node.databases()
+                    .unwrap()
+                    .store()
+                    .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                    .unwrap();
+            };
+            match case["setup"].as_str() {
+                None => {}
+                Some("out_of_sync") => {
+                    store("UPDATE groups SET out_of_sync = 1, out_of_sync_reason = 'earlier'");
+                }
+                Some("row_epoch_3") => store("UPDATE groups SET epoch = 3"),
+                Some(other) => panic!("{other}"),
+            }
+            match case["read"].as_str() {
+                None | Some("ok") => {}
+                Some("transient") => {
+                    crate::node::test_support::fail_core_store(dir.path(), keys.as_ref());
+                }
+                Some(other) => panic!("{other}"),
+            }
+            let before = match &query(&node, "SELECT COALESCE(MAX(seq), 0) FROM events")[0][0] {
+                SqlValue::Integer(n) => *n,
+                other => panic!("{other:?}"),
+            };
+            let acks = node.acks_sent();
+            let mut raised = Vec::new();
+            for call in case["calls"].as_array().unwrap() {
+                let kind = call["refusal"].as_str();
+                let refusal = CoreRefusal {
+                    kind: kind.map(str::to_owned),
+                    detail: (kind == Some("unauthorized"))
+                        .then(|| messages["unauthorized"].as_str().unwrap().to_owned()),
+                };
+                raised.push(
+                    match Grouping::rejected(&node, group, &call["env"], &refusal).await {
+                        Ok(()) => Value::Null,
+                        Err(failure) => {
+                            assert_eq!(failure.kind, Kind::Transient, "{name}");
+                            json!("transient")
+                        }
+                    },
+                );
+            }
+            let recorded = &case["recorded"];
+            assert_eq!(json!(raised), recorded["raised"], "{name}");
+            assert_eq!(
+                node.acks_sent() - acks,
+                recorded["acks"].as_array().unwrap().len() as u64,
+                "{name}"
+            );
+            let rows = |sql: &str| -> Vec<Value> {
+                query(&node, sql)
+                    .iter()
+                    .map(|r| Value::Array(r.iter().map(cell).collect()))
+                    .collect()
+            };
+            assert_eq!(
+                json!(rows(
+                    "SELECT sender, msg_id, group_id, state, received_at FROM inbox \
+                     WHERE msg_id LIKE 'm-%' ORDER BY msg_id"
+                )),
+                recorded["inbox"],
+                "{name}"
+            );
+            assert_eq!(
+                rows("SELECT status, out_of_sync, out_of_sync_reason FROM groups")[0],
+                recorded["group"],
+                "{name}"
+            );
+            assert_eq!(events_after(&node, before), recorded["events"], "{name}");
+            node.stop().await;
+        }
     }
 
     /// A group message the core processed that fails alone is recorded as

@@ -383,6 +383,10 @@ pub fn core_error(kind: Option<&str>) -> &'static str {
 pub struct CoreRefusal {
     /// The refusal's kind, if the core gave one (`sender_mismatch`, ...).
     pub kind: Option<String>,
+    /// The core's own text for an unauthorized commit (`str(e)` in the
+    /// Python), the `unauthorized_commit` event's `detail`: the policy
+    /// rule it broke, never what the peer sent. `None` for any other kind.
+    pub detail: Option<String>,
 }
 
 /// What a group message's way to the core needs from the runtime: the
@@ -493,7 +497,17 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
         || g.core_epoch(&gid),
     )? {
         BeforeCore::Malformed => g.malformed(env, "ct").await,
-        BeforeCore::Rejected => g.rejected(group_id, env, &CoreRefusal { kind: None }).await,
+        BeforeCore::Rejected => {
+            g.rejected(
+                group_id,
+                env,
+                &CoreRefusal {
+                    kind: None,
+                    detail: None,
+                },
+            )
+            .await
+        }
         BeforeCore::Dropped {
             reason,
             out_of_sync,

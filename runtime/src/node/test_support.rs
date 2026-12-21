@@ -204,3 +204,28 @@ pub(crate) fn log_records() -> &'static std::sync::Mutex<Vec<crate::log::Record>
         std::sync::Mutex::new(Vec::new())
     })
 }
+
+/// Drop the core's group tables under the open node in `dir`, so its reads
+/// fail as the core's store does: the transient kind, which may pass.
+pub(crate) fn fail_core_store(dir: &Path, keys: &dyn KeyStore) {
+    let key = keys.get(DB_KEY).unwrap().unwrap();
+    let key = agentconnect_core::DbKey::from_bytes(&key).unwrap();
+    let mls = agentconnect_core::provider::open_keyed(
+        &dir.join(MLS_DB),
+        &key,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    let tables: Vec<String> = mls
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'openmls%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_ne!(tables, Vec::<String>::new());
+    for table in tables {
+        mls.execute_batch(&format!("DROP TABLE \"{table}\""))
+            .unwrap();
+    }
+}
