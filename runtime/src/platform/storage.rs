@@ -304,7 +304,61 @@ impl Sql {
             tracing::error!("store_transaction_nested");
             return Err(StorageError::LockOrder(NESTED.into()));
         }
-        let mut conn = self.lock();
+        let conn = self.lock();
+        Self::run(conn, f)
+    }
+
+    /// [`Sql::transaction`], waiting at most `limit` for the connection's
+    /// lock, which another thread may hold for its own transaction; past
+    /// it, refused as the store being busy, a failure that may pass. SQLite
+    /// still waits for another connection only up to its busy timeout.
+    ///
+    /// The limit is the system's time (`Instant`), on purpose, not the
+    /// node's clock or timer: it bounds threads waiting on a lock, not a
+    /// protocol deadline, and a test's manual timer would never let it run
+    /// out.
+    #[cfg(feature = "native")]
+    fn transaction_within<R>(
+        &self,
+        limit: std::time::Duration,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        debug_assert!(!core_client_held(), "{UNDER_CORE_LOCK}");
+        if core_client_held() {
+            return Err(StorageError::LockOrder(UNDER_CORE_LOCK.into()));
+        }
+        debug_assert!(!in_transaction(), "{NESTED}");
+        if in_transaction() {
+            tracing::error!("store_transaction_nested");
+            return Err(StorageError::LockOrder(NESTED.into()));
+        }
+        let deadline = std::time::Instant::now() + limit;
+        let mut pause = std::time::Duration::from_millis(1);
+        let conn = loop {
+            match self.conn.try_lock() {
+                Ok(conn) => break conn,
+                // As `lock` takes a poisoned one: rolled back as it unwound.
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(StorageError::Backend(format!(
+                            "the store stayed busy for {limit:?}"
+                        )));
+                    }
+                    std::thread::sleep(pause.min(deadline - now));
+                    pause = (pause * 2).min(std::time::Duration::from_millis(10));
+                }
+            }
+        };
+        Self::run(conn, f)
+    }
+
+    /// Run `f` in one transaction on `conn`, the connection's lock held.
+    fn run<R>(
+        mut conn: MutexGuard<'_, Connection>,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
         let _open = Open::enter();
         // IMMEDIATE: the write lock is taken at the start, so a transaction
         // never fails half-way for want of it. Dropped without a commit (an
@@ -605,6 +659,25 @@ impl SqlCipherStorage {
             .lock()
             .query_row("PRAGMA user_version", (), |r| r.get(0))
             .map_err(backend)
+    }
+}
+
+#[cfg(all(feature = "sqlite", feature = "native"))]
+impl SqlCipherStorage {
+    /// [`Storage::transaction`], waiting at most `limit` of the system's
+    /// time for the store, which another thread may be using: for a caller
+    /// that mustn't block long, such as a check a host calls on its event
+    /// loop. Past the limit, refused as busy ([`StorageError::Backend`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Storage::transaction`]'s, and the store staying busy.
+    pub fn transaction_within<R>(
+        &self,
+        limit: std::time::Duration,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        self.sql.transaction_within(limit, f)
     }
 }
 

@@ -887,6 +887,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }));
     }
 
+    /// Count a piece of work a host runs on the node outside its workers
+    /// (an adapter's check or send through the binding) among its running
+    /// ones, so [`Node::stop`] waits for it before letting go of the
+    /// databases. `None` once the node is stopping: the work isn't run.
+    /// The guard takes it off the count however it ends.
+    #[must_use]
+    pub fn track(self: &Arc<Self>) -> Option<Tracked<T, M>> {
+        if *self.stop.borrow() {
+            return None;
+        }
+        self.running.send_modify(|n| *n += 1);
+        let tracked = Tracked(Arc::downgrade(self));
+        // Counted first, then the stop read again: a stop that began in
+        // between either sees this count and waits for it, or is seen here.
+        if *self.stop.borrow() {
+            return None; // dropped: off the count
+        }
+        Some(tracked)
+    }
+
     /// Stop the workers and the relay link, wait for the workers to end,
     /// then let go of the databases (`Engine.stop`): they close, and then
     /// the data directory is released, unless something still holds them;
@@ -901,6 +921,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let _ = running.wait_for(|n| *n == 0).await;
         drop(lock(&self.databases).take());
         tracing::info!("daemon_stopped");
+    }
+}
+
+/// A piece of work counted among a node's running ones ([`Node::track`]):
+/// taken off the count when dropped, however the work ends (done,
+/// panicked, or dropped unfinished).
+pub struct Tracked<T: Transport + 'static, M: Timer + 'static>(std::sync::Weak<Node<T, M>>);
+
+impl<T: Transport + 'static, M: Timer + 'static> Drop for Tracked<T, M> {
+    fn drop(&mut self) {
+        if let Some(node) = self.0.upgrade() {
+            node.running.send_modify(|n| *n -= 1);
+        }
     }
 }
 
@@ -1221,5 +1254,43 @@ mod tests {
     fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
         let waker = std::task::Waker::noop();
         f.poll(&mut std::task::Context::from_waker(waker))
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use std::sync::Arc;
+
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Work tracked on a node holds its stop until the guard goes, however
+    /// it goes; once the node is stopping, nothing more is tracked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn tracked_work_holds_the_stop_and_none_starts_once_it_stops() {
+        let (_dir, node, _group) = crate::node::test_support::node();
+        let node = Arc::new(node);
+        let tracked = node.track().expect("a running node tracks work");
+        assert_eq!(*node.running.borrow(), 1);
+        let stopping = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.stop().await }
+        });
+        settle().await;
+        assert!(!stopping.is_finished(), "the stop waits for the work");
+        assert!(node.track().is_none(), "nothing new once it stops");
+        assert_eq!(*node.running.borrow(), 1, "the refused one isn't counted");
+        // A panic while the work runs still takes it off the count.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = tracked;
+            panic!("the work's bug");
+        }));
+        assert!(unwound.is_err());
+        settle().await;
+        assert!(stopping.is_finished(), "the stop returns once it is gone");
+        assert!(node.databases().is_none(), "and lets go of the databases");
     }
 }
