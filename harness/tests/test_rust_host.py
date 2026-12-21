@@ -10,7 +10,7 @@ from typing import cast, override
 import pytest
 
 from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
-from agentconnect_harness.cluster import Cluster, Node, advance_until, verify
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -254,6 +254,20 @@ async def test_a_stop_from_the_host_loop_cancels_a_delivery_that_never_returns(
     await adapter.wait_for(lambda: adapter.entered == 1)
     await _stop_advancing(b)
     assert (adapter.cancelled, adapter.ignored) == (1, [])
+    assert adapter.texts(gid) == []
+
+
+async def test_a_test_nodes_own_stop_cancels_a_delivery_that_never_returns(
+    cluster: Cluster,
+) -> None:
+    """Nothing advances the clock here: the test node's stop drives its own
+    timer through the adapters' grace."""
+    adapter = Hangs()
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    await asyncio.wait_for(b.stop(), WAIT)
+    assert adapter.cancelled == 1
     assert adapter.texts(gid) == []
 
 
