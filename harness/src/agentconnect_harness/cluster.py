@@ -856,9 +856,23 @@ class Cluster:
     @property
     def python_host(self) -> str | None:
         """The host of a member a scenario drives through the Python
-        daemon's own calls (an Update, an internal send), which no local API
-        route offers: ``daemon`` on ``rust``, the cluster's own host
-        (``None``) elsewhere."""
+        daemon's own calls, which no local API route offers: ``daemon`` on
+        ``rust``, the cluster's own host (``None``) elsewhere.
+
+        None of those calls is behaviour a node lacks; each is test plumbing
+        or waits for a harness helper:
+
+        - an Update or a beacon sent now (``daemon.update``, an internal
+          ``send_message``): a node sends both on its own timers (the
+          cadence Update, freshness's beacons), which a scenario drives
+          with ``advance`` once the test node's timers follow the test
+          clock; Python has no route for either, so the call goes with the
+          Python runtime;
+        - a policy change (``daemon.set_policy``): the local API's policy
+          route, once both node kinds have a helper for it;
+        - standing rules set up through the daemon: a node started with its
+          rules on, once the rust host starts one.
+        """
         return "daemon" if self.host == "rust" else None
 
     async def group(
