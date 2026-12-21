@@ -13,7 +13,7 @@ use std::time::Duration;
 use agentconnect_runtime::api_server::gate::OpenGate;
 use agentconnect_runtime::api_server::head::Head;
 use agentconnect_runtime::api_server::tls::FINGERPRINT_FILE;
-use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server};
+use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server, Watch};
 use agentconnect_runtime::platform::{FakeClock, ManualTimer};
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::send::BoxFuture;
@@ -36,12 +36,12 @@ impl Routes for Teapot {
         Ok(())
     }
 
-    fn run(&self, (): (), _: Vec<u8>) -> BoxFuture<'_, Answer> {
+    fn run(&self, (): (), _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
         Box::pin(async {
-            Answer {
+            Some(Answer {
                 status: 418,
                 payload: Json::Null,
-            }
+            })
         })
     }
 }
