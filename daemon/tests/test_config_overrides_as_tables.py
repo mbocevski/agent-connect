@@ -10,7 +10,13 @@ from typing import Any
 
 import pytest
 
-from agentconnect.config import OVERRIDE_KEYS, config_from_tables, tables_with_overrides
+from agentconnect.config import (
+    OVERRIDE_KEYS,
+    config_from_tables,
+    load_config,
+    load_source,
+    tables_with_overrides,
+)
 
 FILE = {
     "relay": {"url": "wss://relay.example.org/v0/ws"},
@@ -75,6 +81,45 @@ def test_every_override_names_its_table_and_only_its_variable_goes() -> None:
     assert env == {**ENV, "AC_CONFIG": "/etc/x.toml"}
     _, env = tables_with_overrides({}, ENV, data_dir=Path("/srv/x"))
     assert env == {k: v for k, v in ENV.items() if k != "AC_DATA_DIR"}
+
+
+def test_a_relative_directory_is_taken_from_where_the_command_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the tables a relative path means the file's own directory (and is
+    refused in a root-owned file): the override means the working one."""
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    tables, env = tables_with_overrides({}, {}, data_dir=Path("state"))
+    for root_owned in (False, True):
+        read = config_from_tables(tables, root_owned, tmp_path / "conf" / "config.toml", env)
+        assert read.data_dir == here / "state"
+
+
+def test_the_source_of_a_config_makes_it_again(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[relay]\nurl = "wss://user:pw@relay.example.org/v0/ws"\n'
+        '[daemon]\ndisplay_name = "from-file"\n',
+        encoding="utf-8",
+    )
+    overrides: dict[str, Any] = {
+        "data_dir": tmp_path / "data",
+        "default_adapter": "mcp",
+        "adapters": (),
+    }
+    config, source = load_source(path, ENV, **overrides)
+    assert config == load_config(path, ENV, **overrides)
+    again = config_from_tables(source.tables, source.root_owned, source.path, source.environ)
+    assert again == config
+    # A URL may carry a password, and a variable anything: neither is shown.
+    assert "pw" not in repr(source)
+    assert "env.example.org" not in repr(source)
+    # With no file read, the path is still the one relative values are from.
+    _, unread = load_source(path, ENV, use_file=False, **overrides)
+    assert "relay" not in unread.tables
+    assert unread.path == path
 
 
 def test_an_override_no_table_says_is_refused() -> None:

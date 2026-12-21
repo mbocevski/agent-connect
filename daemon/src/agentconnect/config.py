@@ -79,7 +79,7 @@ import re
 import stat
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
@@ -1477,11 +1477,45 @@ def load_config(
     """Read the TOML file (if present), then apply env and keyword overrides.
     ``use_file=False`` reads no file at all (the embedded SDK, which never
     picks up the separate daemon's ``config.toml`` by accident)."""
-    if path is None:
-        env_path = environ.get("AC_CONFIG", "")
-        path = Path(env_path) if env_path else default_config_path(environ)
+    path = _config_path(path, environ)
     data, root_owned = _read_file(path) if use_file else ({}, False)
     return config_from_tables(data, root_owned, path, environ, **overrides)
+
+
+def _config_path(path: Path | None, environ: Mapping[str, str]) -> Path:
+    if path is not None:
+        return path
+    env_path = environ.get("AC_CONFIG", "")
+    return Path(env_path) if env_path else default_config_path(environ)
+
+
+@dataclass(frozen=True)
+class ConfigSource:
+    """What a host's config was made from, its overrides written in
+    (:func:`tables_with_overrides`): what the Rust node reads the same
+    config from. The values stay out of ``repr``: a URL among them may carry
+    a password."""
+
+    tables: Mapping[str, Any] = field(repr=False)
+    path: Path
+    root_owned: bool
+    environ: Mapping[str, str] = field(repr=False)
+
+
+def load_source(
+    path: Path | None = None,
+    environ: Mapping[str, str] = os.environ,
+    *,
+    use_file: bool = True,
+    **overrides: Any,
+) -> tuple[Config, ConfigSource]:
+    """:func:`load_config`, and the source that makes the same config. The
+    file is read once, for both."""
+    path = _config_path(path, environ)
+    data, root_owned = _read_file(path) if use_file else ({}, False)
+    config = config_from_tables(data, root_owned, path, environ, **overrides)
+    tables, env = tables_with_overrides(data, environ, **overrides)
+    return config, ConfigSource(tables, path, root_owned, env)
 
 
 def config_from_tables(
@@ -1611,7 +1645,8 @@ def tables_with_overrides(
         elif name == "adapters":
             table[key] = list(value)
         else:
-            table[key] = str(value) if isinstance(value, Path) else value
+            # A relative path in the tables is taken from the file's directory.
+            table[key] = os.path.abspath(value) if isinstance(value, Path) else value
         if variable is not None:
             env.pop(variable, None)
     return tables, env
