@@ -14,6 +14,10 @@
 //!   and nothing is lost while nobody listens. With a listener it is
 //!   appended to the feed and acknowledged; a consumer that dies before
 //!   handling it resumes and gets it again. Events are appended either way.
+//!   A message is appended only while it may still reach the agent
+//!   ([`crate::node::deliverable_in`]), checked in the append's own
+//!   transaction: one the worker checked before a revoke committed, and
+//!   hands over after it, is acknowledged and not streamed.
 //! - **Deduplicated.** A message or event handed over again after a crash
 //!   has the same key (its `msg_id` or `event_id`), and is in the feed
 //!   once.
@@ -280,13 +284,29 @@ impl SseHub {
 
     /// Append `payload` under `key` (purging first), and queue it for the
     /// subscribers that want it, dropping each that has its cap unread
-    /// (`_publish`). Nothing when the key is in the feed already.
-    fn publish(&self, key: &str, group: Option<&str>, payload: Json) -> Result<(), StorageError> {
+    /// (`_publish`). Nothing when the key is in the feed already, or when
+    /// `from` (a delivery's sender, its instance and its `msg_id`) says a
+    /// message may no longer reach the agent: checked in the append's own
+    /// transaction, so a revoke that committed since the worker's check,
+    /// and withdrew nothing of it, leaves nothing to stream.
+    fn publish(
+        &self,
+        key: &str,
+        group: Option<&str>,
+        payload: Json,
+        from: Option<(&str, &str, &str)>,
+    ) -> Result<(), StorageError> {
         let _writer = lock(&self.writer);
         let now = self.now();
         let before = now - self.retention;
         let added = self.tx(|tx| {
             queue::feed_purge(tx, self.audience, before)?;
+            if let Some((identity, instance, msg_id)) = from {
+                let group = group.unwrap_or_default();
+                if !crate::node::deliverable_in(&*tx, group, identity, instance, msg_id)? {
+                    return Ok(None);
+                }
+            }
             queue::feed_add(tx, self.audience, key, group, &payload, now, FEED_KEEP)
         })?;
         let Some(seq) = added else {
@@ -412,6 +432,14 @@ fn gap(after: i64, purged: i64) -> Item {
     }
 }
 
+/// A JSON string's text, or `""` for anything else.
+fn text(of: Option<&Json>) -> &str {
+    match of {
+        Some(Json::String(s)) => s,
+        _ => "",
+    }
+}
+
 fn ready(outcome: Outcome) -> Handover {
     Handover {
         outcome: Box::pin(std::future::ready(outcome)),
@@ -438,11 +466,15 @@ impl Adapter for SseHub {
         if !self.has_listener(group) {
             return ready(Outcome::Retry);
         }
-        let key = match delivery.get("msg_id") {
-            Some(Json::String(id)) => id.as_str(),
-            _ => "",
-        };
-        match self.publish(key, Some(group), payloads::message_payload(view, delivery)) {
+        let key = text(delivery.get("msg_id"));
+        let sender = delivery.get("sender");
+        let from = (
+            text(sender.and_then(|s| s.get("identity"))),
+            text(sender.and_then(|s| s.get("instance_id"))),
+            key,
+        );
+        let payload = payloads::message_payload(view, delivery);
+        match self.publish(key, Some(group), payload, Some(from)) {
             Ok(()) => ready(Outcome::Ack),
             Err(e) => {
                 tracing::warn!(error = %e, "sse_publish_failed");
@@ -454,7 +486,7 @@ impl Adapter for SseHub {
     /// Appended whether anyone listens or not.
     fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
         let payload = payloads::event_payload(view, event);
-        match self.publish(&event.event_id, event.group_id.as_deref(), payload) {
+        match self.publish(&event.event_id, event.group_id.as_deref(), payload, None) {
             Ok(()) => ready(Outcome::Ack),
             Err(e) => {
                 tracing::warn!(error = %e, "sse_publish_failed");

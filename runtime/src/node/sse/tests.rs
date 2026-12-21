@@ -51,6 +51,33 @@ fn in_store(
     node.databases().unwrap().store().transaction(|tx| f(tx))
 }
 
+/// The pending inbox row a worker hands `delivery` over from: the hub
+/// appends a message only while its row is pending and its sender's
+/// connection isn't ending (`deliverable_in`).
+fn pending_row(node: &TestNode, delivery: &Json) {
+    let text = |v: Option<&Json>| match v {
+        Some(Json::String(s)) => SqlValue::Text(s.clone()),
+        _ => SqlValue::Null,
+    };
+    let sender = delivery.get("sender");
+    let row = [
+        text(sender.and_then(|s| s.get("identity"))),
+        text(delivery.get("msg_id")),
+        text(delivery.get("group_id")),
+        SqlValue::Text(crate::pyjson::dumps(delivery)),
+    ];
+    in_store(node, &mut |tx| {
+        tx.execute(
+            "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+             VALUES (?, ?, ?, ?, 'pending', 0) \
+             ON CONFLICT (sender, msg_id) DO UPDATE SET state = 'pending'",
+            &row,
+        )
+        .map(drop)
+    })
+    .unwrap();
+}
+
 fn query(node: &TestNode, sql: &str) -> Vec<Vec<SqlValue>> {
     node.databases()
         .unwrap()
@@ -170,6 +197,7 @@ async fn the_hubs_keep_their_feeds_as_the_python_hub_does() {
             "deliver" => {
                 let view = Json::from(&step["view"]);
                 let delivery = Json::from(&step["delivery"]);
+                pending_row(&node, &delivery);
                 match hub_of(step).deliver(&view, &delivery).outcome.await {
                     Outcome::Ack => json!("ack"),
                     Outcome::Retry => json!("retry"),
@@ -271,11 +299,10 @@ fn message(n: u32, group: &str, sender: &str, instance: &str) -> Json {
 
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 
-async fn put(hub: &SseHub, n: u32, sender: &str, instance: &str) {
-    let outcome = hub
-        .deliver(&view(GROUP), &message(n, GROUP, sender, instance))
-        .outcome
-        .await;
+async fn put(node: &TestNode, hub: &SseHub, n: u32, sender: &str, instance: &str) {
+    let delivery = message(n, GROUP, sender, instance);
+    pending_row(node, &delivery);
+    let outcome = hub.deliver(&view(GROUP), &delivery).outcome.await;
     assert_eq!(outcome, Outcome::Ack);
 }
 
@@ -314,9 +341,9 @@ async fn a_withdrawal_in_the_step_keeps_the_contract() {
         let (_dir, node, _clock, _timer) = node_at(1_735_689_600);
         let hub = node.sse_hub(false);
         let sub = hub.subscribe(None, None).unwrap();
-        put(&hub, 1, "ac:v0:peer", "p1").await;
-        put(&hub, 2, "ac:v0:other", "o1").await;
-        put(&hub, 3, "ac:v0:peer", "p2").await;
+        put(&node, &hub, 1, "ac:v0:peer", "p1").await;
+        put(&node, &hub, 2, "ac:v0:other", "o1").await;
+        put(&node, &hub, 3, "ac:v0:peer", "p2").await;
         let all = readable(&node, vec![Arc::clone(&sub)]);
         let n2 = Arc::clone(&node);
         let in_tx =
