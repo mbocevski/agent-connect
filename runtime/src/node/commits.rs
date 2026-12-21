@@ -1809,6 +1809,157 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
     }
 
+    /// The reads a policy build makes come from the core and the store, in
+    /// the build's transaction: this identity, the stored group, the policy
+    /// in force, the present identities (sorted, once each) and the
+    /// members. A build queues no commit.
+    #[tokio::test]
+    async fn a_policy_builds_reads_come_from_the_core_and_the_store() {
+        use crate::groups::PolicyHost as _;
+        let (_dir, node, group, _peer) = connected().await;
+        let committer = Committer::new(&node);
+        node.transact(None, |t| {
+            let reads = PolicyReads {
+                committer: &committer,
+                t,
+                me: node.me(),
+                cause: std::cell::RefCell::new(None),
+            };
+            assert_eq!(reads.me(), node.me());
+            let row = reads.group(&group).unwrap().expect("the group is stored");
+            assert_eq!(row.group_id, group);
+            assert!(reads.group("AAAAAAAAAAAAAAAAAAAAAA").unwrap().is_none());
+            let policy = reads.policy(&group).unwrap();
+            let in_core = reads.core(&group, |_, g| g.policy()?.to_json()).unwrap();
+            assert_eq!(policy, pyjson::loads(&in_core, crate::limits::MAX_DEPTH).unwrap());
+            let identities = reads.identities(&group).unwrap();
+            let mut sorted = identities.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(identities, sorted, "sorted, once each");
+            assert!(identities.iter().any(|i| i.as_str() == node.me()), "{identities:?}");
+            let members: Vec<_> = reads
+                .members(&group)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.identity)
+                .collect();
+            assert!(members.iter().any(|i| i.as_str() == node.me()), "{members:?}");
+            assert_eq!(reads.kv("no-such-key").unwrap(), None);
+            let queued = reads.enqueue_commit(&group, &Json::Object(vec![]));
+            assert!(
+                matches!(&queued, Err(GroupError::Corrupt(why)) if why.contains("queues no commit")),
+                "{queued:?}"
+            );
+            assert!(reads.cause.borrow().is_none(), "nothing failed");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A read of a policy build that fails keeps what failed, as it came
+    /// and the first one only: the build's answer follows the core's call
+    /// or the store's failure, never a text.
+    #[tokio::test]
+    async fn a_failed_read_of_a_policy_build_keeps_the_first_cause() {
+        use crate::groups::PolicyHost as _;
+        let (_dir, node, group, _peer) = connected().await;
+        let committer = Committer::new(&node);
+        node.transact(None, |t| {
+            let reads = PolicyReads {
+                committer: &committer,
+                t,
+                me: node.me(),
+                cause: std::cell::RefCell::new(None),
+            };
+            assert!(matches!(
+                reads.policy("not b64!"),
+                Err(GroupError::Failed(_))
+            ));
+            assert!(matches!(
+                reads.policy("AAAAAAAAAAAAAAAAAAAAAA"),
+                Err(GroupError::Failed(_))
+            ));
+            assert!(
+                matches!(reads.cause.take(), Some(Cause::Core(Call::BadId))),
+                "the first failure stays"
+            );
+            assert!(matches!(
+                reads.identities("AAAAAAAAAAAAAAAAAAAAAA"),
+                Err(GroupError::Failed(_))
+            ));
+            assert!(
+                matches!(reads.cause.take(), Some(Cause::Core(Call::NoGroup))),
+                "a group the core doesn't have"
+            );
+            Ok(())
+        })
+        .unwrap();
+        // A group the store has and the core hasn't is not built, whatever
+        // the intent says.
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE groups SET group_id = ? WHERE group_id = ?",
+                    &[
+                        SqlValue::Text("AAAAAAAAAAAAAAAAAAAAAA".into()),
+                        SqlValue::Text(group.clone()),
+                    ],
+                )
+            })
+            .unwrap();
+        let intent = pyjson::loads(
+            br#"{"type": "policy", "changes": {"floor": "moderated"}}"#,
+            16,
+        )
+        .unwrap();
+        let planned = committer.build_policy("AAAAAAAAAAAAAAAAAAAAAA", &intent);
+        assert_eq!(planned.err(), Some(NotBuilt::Other));
+    }
+
+    /// A route checks a policy change with the core before it queues it: the
+    /// core's refusal comes back with its kind and its message, for a text
+    /// that isn't a policy, a group id that isn't one and a group the core
+    /// doesn't have; a change the core would make passes.
+    #[tokio::test]
+    async fn a_policy_change_is_checked_with_the_core_before_it_is_queued() {
+        use crate::groups::PolicyHost as _;
+        let (_dir, node, group, _peer) = connected().await;
+        let committer = Committer::new(&node);
+        node.transact(None, |t| {
+            let reads = PolicyReads {
+                committer: &committer,
+                t,
+                me: node.me(),
+                cause: std::cell::RefCell::new(None),
+            };
+            let mut policy = reads.core(&group, |_, g| g.policy()).unwrap();
+            policy.floor = agentconnect_core::policy::Floor::Moderated;
+            let text = policy.to_json().unwrap();
+            assert_eq!(reads.check_policy_change(&group, &text), Ok(()));
+
+            let broken = agentconnect_core::GroupPolicy::from_json(b"{").unwrap_err();
+            let refused = reads.check_policy_change(&group, b"{").unwrap_err();
+            assert_eq!(refused.kind, broken.kind().as_str());
+            assert_eq!(refused.message, broken.to_string());
+
+            let bad_id = b64_decode("not b64!", "group_id").unwrap_err();
+            let refused = reads.check_policy_change("not b64!", &text).unwrap_err();
+            assert_eq!(refused.kind, bad_id.kind().as_str());
+
+            let unknown = agentconnect_core::Error::Malformed("unknown group id");
+            let refused = reads
+                .check_policy_change("AAAAAAAAAAAAAAAAAAAAAA", &text)
+                .unwrap_err();
+            assert_eq!(refused.kind, unknown.kind().as_str());
+            assert_eq!(refused.message, unknown.to_string());
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// How the groups' builder's answer ends a policy commit's row, as
     /// `_build_commit` takes it: a change the policy already has is benign,
     /// one this member may not make refused, any other refusal or a row
@@ -1829,6 +1980,12 @@ mod tests {
             policy_not_built(GroupError::Corrupt("policy".into())),
             NotBuilt::Other
         );
+        // A failure no read caused is the builder's own and would repeat.
+        assert_eq!(
+            policy_not_built(GroupError::Failed("x".into())),
+            NotBuilt::Other
+        );
+        assert_eq!(policy_not_built(GroupError::Locked), NotBuilt::Other);
         // A read's failure, by its kind: the core's as any build's
         // (`not_built`), and the store's: a row it can't read or a broken
         // lock order not built, anything else uncounted.
