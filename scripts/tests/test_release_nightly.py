@@ -595,6 +595,16 @@ RELEASED_CHANGELOG = (
 )
 
 
+# A repository that is copied while its tests run must have nothing that works in
+# the background: a git command ends by starting an automatic gc or maintenance,
+# which makes and removes files (`maintenance.lock`) under the copy's source.
+QUIET_GIT = {
+    "gc.auto": "0",
+    "maintenance.auto": "false",
+    "receive.autogc": "false",
+}
+
+
 class Checkout:
     """A repository with a bare origin, the release scripts and a signer that
     signs nothing. main is at a base at 1.0.0.dev0, and `release/1.0.0`, which
@@ -657,8 +667,12 @@ class Checkout:
             "gpg.format": "openpgp",
             "gpg.program": str(signer),
             "core.hooksPath": "/dev/null",
+            **QUIET_GIT,
         }.items():
             self.git("config", key, value)
+        # The bare origin receives pushes: it must not collect garbage either.
+        for key, value in QUIET_GIT.items():
+            self.git("config", key, value, cwd=self.origin)
         for rel, text in _tree("1.0.0.dev0", "1.0.0-dev.0", "0.9.0").items():
             self.write(rel, text)
         self.base = self.commit("feat: before")

@@ -108,6 +108,16 @@ class Pushed:
         return ran
 
 
+# A repository that is copied while its tests run must have nothing that works in
+# the background: a git command ends by starting an automatic gc or maintenance,
+# which makes and removes files (`maintenance.lock`) under the copy's source.
+QUIET_GIT = {
+    "gc.auto": "0",
+    "maintenance.auto": "false",
+    "receive.autogc": "false",
+}
+
+
 def build_pushed(tmp_path: Path) -> Pushed:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -127,8 +137,14 @@ def build_pushed(tmp_path: Path) -> Pushed:
         "user.email": "test@example.test",
         "commit.gpgsign": "false",
         "core.hooksPath": os.devnull,
+        **QUIET_GIT,
     }.items():
         repo.git("config", key, value)
+    # The bare origin receives pushes: it must not collect garbage either.
+    for key, value in QUIET_GIT.items():
+        subprocess.run(
+            ["git", "-C", str(tmp_path / "origin.git"), "config", key, value], check=True
+        )
     repo.commit("base.txt", "base\n", "chore: base")
     repo.git("remote", "add", "origin", str(tmp_path / "origin.git"))
     repo.git("push", "-q", "origin", "main")
@@ -164,6 +180,20 @@ def pushed(tmp_path: Path) -> Pushed:
     # The one absolute path the copy still names is its own now.
     repo.git("remote", "set-url", "origin", str(tmp_path / "origin.git"))
     return repo
+
+
+def test_the_template_repository_and_its_origin_run_no_background_maintenance(
+    pushed: Pushed,
+) -> None:
+    for key, value in QUIET_GIT.items():
+        assert pushed.git("config", "--get", key).strip() == value
+        got = subprocess.run(
+            ["git", "-C", str(pushed.tmp / "origin.git"), "config", "--get", key],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert got.stdout.strip() == value
 
 
 # -- where the tests build ---------------------------------------------------------------
