@@ -834,6 +834,14 @@ async def converged(nodes: list[Node], group_id: str) -> None:
     await nodes[0].wait(same)
 
 
+# The config overrides a node on the Rust runtime takes, each the entry of
+# its config table that the Python config's override sets.
+RUST_CONFIG: dict[str, tuple[str, str]] = {
+    "groups_leave_timeout_secs": ("groups", "leave_timeout_secs"),
+    "sdk_handler_timeout": ("sdk", "handler_timeout_secs"),
+}
+
+
 class Cluster:
     def __init__(  # noqa: PLR0913
         self,
@@ -894,20 +902,21 @@ class Cluster:
                 or identity_of is not None
                 or make_adapters
                 or options is not None
-                or overrides.keys() - {"directories", "sdk_handler_timeout"}
+                or set(overrides) - {"directories", *RUST_CONFIG}
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, extra adapters, Options seams and other config.
-                # It always serves its local API, so ``serve_api`` asks for
-                # nothing more there.
+                # replicas, extra adapters, Options seams and config it doesn't
+                # take yet. It always serves its local API, so ``serve_api``
+                # asks for nothing more there.
                 raise RustRuntimeMissingError
             return await self._rust_node(
                 name,
                 auto_approve,
                 default_adapter,
                 data_dir,
+                overrides,
                 python_adapter=python_adapter,
-                **overrides,
+                directories=overrides.pop("directories", ()),
             )
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
@@ -953,10 +962,10 @@ class Cluster:
         auto_approve: bool,
         default_adapter: str,
         data_dir: Path | None,
+        overrides: dict[str, Any],
         *,
         python_adapter: bool | RecordingAdapter = False,
         directories: Sequence[DirectoryConfig] = (),
-        sdk_handler_timeout: int = 120,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -985,8 +994,10 @@ class Cluster:
                 {"host": d.host, "keys": [b64(k) for k in d.keys], "url": d.url}
                 for d in directories
             ],
-            "sdk": {"handler_timeout_secs": sdk_handler_timeout},
         }
+        for key, value in overrides.items():
+            table, field = RUST_CONFIG[key]
+            tables.setdefault(table, {})[field] = value
         node = RustNode(
             name,
             tables,
