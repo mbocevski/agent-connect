@@ -17,6 +17,7 @@ human-only commands against it. Neither :class:`Runtime` nor its
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -36,25 +37,39 @@ from agentconnect.store import HANDLED_KEEP
 STOP_FLUSH_SECS = 3.0  # how long stop() lets queued sends go out
 
 
+#: The binding only the test-hooks build exports. scripts/check_wheel_hooks.py
+#: fails a wheel that has it, and scripts/tests/test_check_wheel_hooks.py
+#: keeps this name on that list, so a rename can't pass a release build off
+#: as a test one.
+TEST_BUILD_MARKER = "_open_for_testing"
+#: The ``Options`` fields any host may set: every other one is a test seam.
+HOST_OPTIONS = frozenset({"lock_owner", "backoff_rng"})
+
+
 def test_hooks_build() -> bool:
     """Whether ``agentconnect_core`` is the test-hooks build (the one the
-    test suites build; a release wheel never is: scripts/check_wheel_hooks.py)."""
-    return hasattr(ac.Node, "_open_for_testing")
+    test suites build; a release wheel never is)."""
+    return hasattr(ac.Node, TEST_BUILD_MARKER)
 
 
 def host_options(options: Options | None) -> Options:
-    """A host's ``options``, refused when they would choose the runtime's
-    keys: ``testing`` derives the identity, instance and MLS keys from a
-    seed, and ``keyring_backend`` hands in the key storage. Both are for
-    tests, so only the test-hooks build takes them. Raises ``ValueError``."""
+    """A host's ``options``, refused when they set a test seam outside the
+    test-hooks build: ``testing`` derives the identity, instance and MLS keys
+    from a seed, ``keyring_backend`` hands in the key storage,
+    ``owner_fetcher`` decides what an owner-domain check sees (and so a
+    rule's automatic approvals), and the transports and the door lifetime
+    replace what the config sets. Only ``lock_owner`` and ``backoff_rng``
+    are a host's to set. Raises ``ValueError`` naming the fields."""
     options = options or Options()
-    if (options.testing is not None or options.keyring_backend is not None) and (
-        not test_hooks_build()
-    ):
-        msg = (
-            "Options.testing and Options.keyring_backend are for tests only: they "
-            "need the test-hooks build of agentconnect-core"
-        )
+    plain = Options()
+    seams = sorted(
+        f.name
+        for f in dataclasses.fields(Options)
+        if f.name not in HOST_OPTIONS and getattr(options, f.name) != getattr(plain, f.name)
+    )
+    if seams and not test_hooks_build():
+        named = ", ".join(f"Options.{name}" for name in seams)
+        msg = f"{named}: for tests only: they need the test-hooks build of agentconnect-core"
         raise ValueError(msg)
     return options
 

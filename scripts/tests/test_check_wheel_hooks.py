@@ -7,6 +7,7 @@ from types import ModuleType
 import pytest
 
 import agentconnect_core as ac
+from agentconnect.runtime.runtime import TEST_BUILD_MARKER
 
 
 def _load() -> ModuleType:
@@ -124,3 +125,13 @@ def test_the_development_build_has_the_hooks() -> None:
         name = hook.decode()
         owners = (ac.Client, ac.DirectoryKey, ac.Node, ac._native)
         assert any(hasattr(owner, name) for owner in owners), name
+
+
+def test_the_hosts_test_build_marker_is_a_hook_no_wheel_may_have(tmp_path: Path) -> None:
+    """The hosts tell the test build by this binding (``host_options``): it
+    must stay one this check keeps out of a wheel, and one the test build
+    has, so a rename fails here rather than passing a build off as the other."""
+    assert TEST_BUILD_MARKER.encode() in check.TEST_HOOKS
+    assert hasattr(ac.Node, TEST_BUILD_MARKER)
+    hooked = _wheel(tmp_path, "marker.whl", b"\x7fELF " + TEST_BUILD_MARKER.encode())
+    assert check.hooks_in(hooked) == [TEST_BUILD_MARKER]
