@@ -197,10 +197,6 @@ async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockd
         await server.stop()
 
 
-@pytest.mark.rust_pending(
-    "the rust host records deliveries through the node's MCP queue, which acknowledges "
-    "control.* without queueing it, so the peer's adapter never shows the human's resume"
-)
 async def test_api_drives_the_one_to_one_lifecycle(cluster: Cluster) -> None:  # noqa: PLR0915
     alice = await served(cluster, "alice", auto_approve=False)
     bob = await served(cluster, "bob", auto_approve=True)
@@ -302,7 +298,7 @@ async def test_api_drives_the_one_to_one_lifecycle(cluster: Cluster) -> None:  #
         "POST", f"/v0/groups/{gid}/messages", {"kind": "control.resume", "body": {}}
     )
     assert (status, err["code"]) == (403, "human_only")
-    status, _ = await alice.call(
+    status, resumed = await alice.call(
         "POST",
         f"/v0/groups/{gid}/messages",
         {"kind": "control.resume", "body": {}},
@@ -310,11 +306,24 @@ async def test_api_drives_the_one_to_one_lifecycle(cluster: Cluster) -> None:  #
     )
     assert status == 200
     await bob.node.wait_texts(gid, 2)
-    await bob.node.adapter.wait_for(
-        lambda: any(d.kind == "control.resume" for d in bob.node.adapter.deliveries)
+    # It reaches the peer on every host: its audit log keeps it, inbound.
+    await bob.node.wait(
+        lambda: any(
+            r["msg_id"] == resumed["msg_id"] and r["direction"] == "in" for r in bob.node.audit()
+        )
     )
-    resume = next(d for d in bob.node.adapter.deliveries if d.kind == "control.resume")
-    assert (resume.origin, resume.hop) == ("human", 0)
+    if bob.node.host != "rust":
+        # A control reaches the agent as context. The rust host's recorder
+        # reads the node's MCP queue, which acknowledges a control without
+        # queueing it (runtime/src/delivery_queue.rs), so only a recording
+        # adapter shows its origin and hop; the node's own handling of a
+        # received human resume is pinned by runtime/src/make.rs's loop
+        # guard reset.
+        await bob.node.adapter.wait_for(
+            lambda: any(d.kind == "control.resume" for d in bob.node.adapter.deliveries)
+        )
+        resume = next(d for d in bob.node.adapter.deliveries if d.kind == "control.resume")
+        assert (resume.origin, resume.hop) == ("human", 0)
     assert [d.origin for d in bob.node.adapter.deliveries if d.kind == "a2a.message"] == [
         "agent",
         "agent",
