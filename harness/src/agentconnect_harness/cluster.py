@@ -438,6 +438,15 @@ class Node:
     def epoch(self, group_id: str) -> int:
         return int(self.daemon.group_info(group_id)["epoch"])
 
+    @property
+    def mailbox(self) -> str:
+        """This instance's mailbox id."""
+        return str(self.daemon.mailbox)
+
+    def inbox_state(self, sender: str, msg_id: str) -> str | None:
+        """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
+        return self.daemon.store.inbox_state(sender, msg_id)
+
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
@@ -456,6 +465,12 @@ class Node:
 
     def has_group(self, group_id: str) -> bool:
         return self.daemon.store.group(group_id) is not None
+
+    def group_info(self, group_id: str) -> dict[str, Any] | None:
+        """The group as this node holds it, or ``None``."""
+        if not self.has_group(group_id):
+            return None
+        return self.daemon.group_info(group_id)
 
     def settled_at(self, group_id: str, epoch: int) -> bool:
         """At ``epoch`` or past it in the group, or no longer active in it."""
@@ -838,16 +853,46 @@ class Cluster:
             await n.wait(lambda n=n: n.settled_at(group_id, epoch))
             await n.idle()
 
+    @property
+    def python_host(self) -> str | None:
+        """The host of a member a scenario drives through the Python
+        daemon's own calls, which no local API route offers: ``daemon`` on
+        ``rust``, the cluster's own host (``None``) elsewhere.
+
+        None of those calls is behaviour a node lacks; each is test plumbing
+        or waits for a harness helper:
+
+        - an Update or a beacon sent now (``daemon.update``, an internal
+          ``send_message``): a node sends both on its own timers (the
+          cadence Update, freshness's beacons), which a scenario drives
+          with ``advance`` once the test node's timers follow the test
+          clock; Python has no route for either, so the call goes with the
+          Python runtime;
+        - a policy change (``daemon.set_policy``): the local API's policy
+          route, once both node kinds have a helper for it;
+        - standing rules set up through the daemon: a node started with its
+          rules on, once the rust host starts one.
+        """
+        return "daemon" if self.host == "rust" else None
+
     async def group(
-        self, n: int, mode: str = "distinct", invite: str = "single"
+        self,
+        n: int,
+        mode: str = "distinct",
+        invite: str = "single",
+        *,
+        first_host: str | None = None,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
-        invite with ``max_uses = n - 1``, one after the other."""
+        invite with ``max_uses = n - 1``, one after the other.
+        ``first_host``: the host of the first member, which creates the
+        group and invites the others (:attr:`python_host` for one the
+        scenario drives through the Python daemon)."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
-        first = await self.node()
+        first = await self.node(host=first_host)
         gid = await first.create_group("Harness", "Exercise the daemon")
         await first.idle()
         nodes = [first]

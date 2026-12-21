@@ -78,6 +78,22 @@ async def test_a_wait_on_a_rust_nodes_events_sees_one_that_lands_later(cluster: 
     await asyncio.wait_for(joined, 2)
 
 
+async def test_a_group_whose_first_member_is_on_another_host(cluster: Cluster) -> None:
+    """``group(first_host=cluster.python_host)``: the first member, which
+    creates the group and invites the others, is a Python node, and the
+    others are on the Rust node. Each node's mailbox is its status's
+    ``mailbox_id``."""
+    assert cluster.python_host == "daemon"
+    (a, b), gid = await cluster.group(2, first_host=cluster.python_host)
+    assert not isinstance(a, RustNode)
+    assert isinstance(b, RustNode)
+    assert a.mailbox == a.daemon.status()["mailbox_id"]
+    assert b.mailbox == (await b.status())["mailbox_id"]
+    assert a.mailbox != b.mailbox
+    await a.send(gid, {"text": "hi b"})
+    assert await b.wait_texts(gid, 1) == ["hi b"]
+
+
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     (a, b), gid = await cluster.group(2)
     await a.send(gid, {"text": "hi b"})

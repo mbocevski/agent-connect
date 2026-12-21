@@ -153,6 +153,9 @@ class Node:
         URL is a proxy that doesn't pass REST on."""
     def _advance_for_testing(self, seconds: float) -> None:
         """**Tests only**: move a test node's clock forward."""
+    def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
+        """**Tests only**: the state of the inbox row recorded under
+        ``(sender, msg_id)``, or ``None``. A read only."""
     @property
     def me(self) -> str: ...
     @property
