@@ -457,10 +457,13 @@ fn arm(ms: f64) -> oneshot::Receiver<()> {
 }
 
 impl Timer for BrowserTimer {
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs_f64(js_sys::Date::now() / 1000.0)
+    }
+
     async fn sleep_until(&self, at: SystemTime) {
         loop {
-            let now = UNIX_EPOCH + Duration::from_secs_f64(js_sys::Date::now() / 1000.0);
-            let Ok(left) = at.duration_since(now) else {
+            let Ok(left) = at.duration_since(self.now()) else {
                 return;
             };
             if left.is_zero() {

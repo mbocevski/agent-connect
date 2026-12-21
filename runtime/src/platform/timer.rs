@@ -12,6 +12,10 @@ use tokio::sync::oneshot;
 
 /// Sleeps until a time on the runtime's [`Clock`].
 pub trait Timer: Send + Sync {
+    /// The time it sleeps against: a deadline for [`Timer::sleep_until`]
+    /// taken from any other clock could disagree with it.
+    fn now(&self) -> SystemTime;
+
     /// Resolve once the clock reads `at` or later.
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send;
 }
@@ -23,6 +27,10 @@ pub struct TokioTimer;
 
 #[cfg(feature = "native")]
 impl Timer for TokioTimer {
+    fn now(&self) -> SystemTime {
+        SystemClock.now()
+    }
+
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         let left = at
             .duration_since(SystemClock.now())
@@ -82,12 +90,20 @@ impl ManualTimer {
 }
 
 impl<T: Timer> Timer for Arc<T> {
+    fn now(&self) -> SystemTime {
+        (**self).now()
+    }
+
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         (**self).sleep_until(at)
     }
 }
 
 impl Timer for ManualTimer {
+    fn now(&self) -> SystemTime {
+        self.clock.now()
+    }
+
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         let (tx, rx) = oneshot::channel();
         if at <= self.clock.now() {

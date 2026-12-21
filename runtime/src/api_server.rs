@@ -38,7 +38,7 @@ use tokio::sync::{oneshot, watch};
 use self::gate::{Gate, PeerCred};
 use self::head::{Bad, Head, MAX_BODY, MAX_HEADER};
 use self::pending::Entry;
-use crate::platform::{Clock, Timer};
+use crate::platform::Timer;
 use crate::pyjson::Json;
 use crate::send::BoxFuture;
 
@@ -137,7 +137,7 @@ struct Slot {
 struct Shared<R: Routes, M: Timer> {
     routes: R,
     gate: Arc<dyn Gate>,
-    clock: Arc<dyn Clock>,
+    /// What it sleeps on, and the time every deadline is taken from.
     timer: Arc<M>,
     /// The socket a connection came on, touched as it is used.
     paths: [Option<PathBuf>; 2],
@@ -164,7 +164,8 @@ pub struct Server {
 impl Server {
     /// Bind the socket configured at `configured`, and the restricted
     /// tier's if `gate` names one, open them as `gate` says, and serve
-    /// them (`ApiServer.start`).
+    /// them (`ApiServer.start`). Its deadlines are taken from `timer`'s
+    /// own time, the time it sleeps against.
     ///
     /// # Errors
     ///
@@ -173,7 +174,6 @@ impl Server {
         configured: &Path,
         routes: R,
         gate: Arc<dyn Gate>,
-        clock: Arc<dyn Clock>,
         timer: Arc<M>,
     ) -> std::io::Result<Self> {
         let (listener, path) = socket::bind(configured)?;
@@ -192,7 +192,6 @@ impl Server {
         let shared = Arc::new(Shared {
             routes,
             gate,
-            clock,
             timer,
             paths: [Some(path.clone()), restricted.clone()],
             pending: Mutex::new(Vec::new()),
@@ -257,8 +256,8 @@ async fn accept<R: Routes, M: Timer + 'static>(
     }
 }
 
-fn now_ms(clock: &dyn Clock) -> u64 {
-    clock
+fn now_ms(timer: &impl Timer) -> u64 {
+    timer
         .now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -304,13 +303,13 @@ async fn serve<R: Routes, M: Timer>(
         restricted_allowed: admitted.restricted_allowed,
     };
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
-    let started = shared.clock.now();
+    let started = shared.timer.now();
     let mut evicted = admit(shared, id, conn.peer, started);
     let served = request(shared, &mut stream, conn, id, started, &mut evicted);
     let stopped = async {
         let mut stop = shared.stop.clone();
         let _ = stop.wait_for(|s| *s).await;
-        let grace = shared.clock.now() + Duration::from_millis(STOP_GRACE_MS);
+        let grace = shared.timer.now() + Duration::from_millis(STOP_GRACE_MS);
         shared.timer.sleep_until(grace).await;
     };
     let finished = tokio::select! {
@@ -342,7 +341,7 @@ fn admit<R: Routes, M: Timer>(
     peer: Option<u32>,
     at: SystemTime,
 ) -> oneshot::Receiver<()> {
-    let now = now_ms(shared.clock.as_ref());
+    let now = now_ms(shared.timer.as_ref());
     let mut pending = lock(&shared.pending);
     let entries: Vec<Entry> = pending.iter().map(|s| s.entry.clone()).collect();
     if let Some(victim) = pending::give_way(&entries, peer, now)
@@ -520,7 +519,6 @@ mod tests {
             &dir.path().join("agentconnectd.sock"),
             Echo,
             Arc::new(gate::OpenGate),
-            clock,
             Arc::clone(&timer),
         )
         .unwrap();
@@ -668,6 +666,34 @@ mod tests {
         up.server.stop().await;
     }
 
+    /// A request's deadlines are on the time its timer sleeps against: a
+    /// slow head is waited for until the timer reaches the head's
+    /// deadline, not answered at once.
+    #[tokio::test]
+    async fn a_request_is_timed_on_its_timers_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let server = Server::start(
+            &dir.path().join("agentconnectd.sock"),
+            Echo,
+            Arc::new(gate::OpenGate),
+            Arc::clone(&timer),
+        )
+        .unwrap();
+        let mut slow = UnixStream::connect(server.path()).await.unwrap();
+        slow.write_all(b"GET / HT").await.unwrap();
+        tokio::select! {
+            () = waiting(&timer, 1) => {}
+            _ = slow.readable() => panic!("answered before its head's deadline"),
+        }
+        timer.advance(Duration::from_millis(HEADER_TIMEOUT_MS));
+        let mut answer = String::new();
+        slow.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        server.stop().await;
+    }
+
     /// Past `MAX_PENDING` unfinished connections, one that waited and sent
     /// nothing gives way, answered 503 busy.
     #[tokio::test]
@@ -678,7 +704,7 @@ mod tests {
             held.push(UnixStream::connect(up.server.path()).await.unwrap());
         }
         waiting(&up.timer, pending::MAX_PENDING).await;
-        // They have waited long enough to give way (on the node's clock).
+        // They have waited long enough to give way (on the timer's time).
         up.timer
             .advance(Duration::from_millis(pending::EVICT_AFTER_MS));
         let _newer = UnixStream::connect(up.server.path()).await.unwrap();
@@ -814,14 +840,8 @@ mod tests {
             published: Mutex::new(Vec::new()),
         });
         let main = dir.path().join("agentconnectd.sock");
-        let server = Server::start(
-            &main,
-            Who,
-            Arc::clone(&gate) as Arc<dyn gate::Gate>,
-            clock,
-            timer,
-        )
-        .unwrap();
+        let server =
+            Server::start(&main, Who, Arc::clone(&gate) as Arc<dyn gate::Gate>, timer).unwrap();
         assert_eq!(
             *lock(&gate.published),
             [main.clone(), dir.path().join("agentconnect.sock")]
@@ -852,8 +872,7 @@ mod tests {
         });
         let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-        let server =
-            Server::start(&main, Who, refusing as Arc<dyn gate::Gate>, clock, timer).unwrap();
+        let server = Server::start(&main, Who, refusing as Arc<dyn gate::Gate>, timer).unwrap();
         let mut s = UnixStream::connect(&main).await.unwrap();
         let mut answer = String::new();
         s.read_to_string(&mut answer).await.unwrap();
@@ -917,7 +936,6 @@ mod tests {
             &dir.path().join("s.sock"),
             Stuck,
             Arc::new(gate::OpenGate),
-            clock,
             Arc::clone(&timer),
         )
         .unwrap();
@@ -954,7 +972,6 @@ mod tests {
             &dir.path().join("s.sock"),
             Echo,
             refusing as Arc<dyn gate::Gate>,
-            clock,
             Arc::clone(&timer),
         )
         .unwrap();
