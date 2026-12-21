@@ -195,8 +195,8 @@ impl Host for RealHost<'_> {
         &self.instance
     }
 
-    fn random_id(&mut self) -> String {
-        b64(&self.side.ids.array::<16>().unwrap())
+    fn random_id(&mut self) -> Result<String, Error> {
+        Ok(b64(&self.side.ids.array::<16>().unwrap()))
     }
 
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {

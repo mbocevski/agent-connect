@@ -156,18 +156,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         &self.instance
     }
 
-    fn random_id(&mut self) -> String {
-        // A failing random source leaves no id to use: the transaction fails.
-        if let Ok(bytes) = self.t.node.sas_ids.array::<16>() {
-            b64(&bytes)
-        } else {
-            self.fail(Failure {
-                kind: Kind::Transient,
-                group_id: None,
-                reason: "RngError".into(),
-            });
-            String::new()
-        }
+    fn random_id(&mut self) -> Result<String, Error> {
+        // A failing random source ends the step here, with no id to use.
+        self.t
+            .node
+            .sas_ids
+            .array::<16>()
+            .map(|bytes| b64(&bytes))
+            .map_err(|_| Error::Transient("the random source failed".into()))
     }
 
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
@@ -725,6 +721,60 @@ pub(super) mod tests {
             let id = payload.get("msg_id").and_then(Value::as_str);
             assert!(id.is_some_and(|id| !id.is_empty()), "a message id: {id:?}");
         }
+    }
+
+    /// A random source that fails ends the step at the call that asked for the
+    /// id: not even inside the step's transaction is a run, a queued message
+    /// or a ceremony row made of it, and no message holds an empty id.
+    #[tokio::test]
+    async fn a_failing_random_source_ends_the_step_at_the_call() {
+        let (_dir, mut node, group) = node();
+        with_peer(&node, &group);
+        node.sas_ids = agentconnect_core::rng::Rng::failing_for_test();
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let outbox = |t: &InTx<'_, NativeTransport, TokioTimer>| {
+            let rows = t.lend().query("SELECT payload FROM outbox", &[]).unwrap();
+            rows.into_iter()
+                .map(|row| match &row[0] {
+                    SqlValue::Text(payload) => serde_json::from_str::<Value>(payload).unwrap(),
+                    other => panic!("a payload is text: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut looked = false;
+        let out = node.transact(None, |t| {
+            let queued = outbox(t).len();
+            let step = node.with_runs(t, Some(&group), |h, runs| {
+                run::start(&human, h, runs, &group, &peer(), None, false)
+                    .map(drop)
+                    .map_err(|e| match e {
+                        RunError::Failed(e) => e,
+                        RunError::Refused(r) => panic!("refused: {}", r.message),
+                    })
+            });
+            // Inside the transaction still, before anything rolls back.
+            assert!(step.is_err(), "the step failed");
+            assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run");
+            let after = outbox(t);
+            assert_eq!(after.len(), queued, "no message was queued");
+            for payload in after {
+                let id = payload.get("msg_id").and_then(Value::as_str);
+                assert!(id.is_some_and(|id| !id.is_empty()), "a message id: {id:?}");
+            }
+            for table in ["sas_answered", "sas_sent", "sas_warnings"] {
+                let rows = t
+                    .lend()
+                    .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                    .unwrap();
+                assert_eq!(rows[0][0], SqlValue::Integer(0), "{table} has no row");
+            }
+            looked = true;
+            step
+        });
+        assert!(looked, "the step was looked at inside its transaction");
+        assert!(out.is_err());
     }
 
     /// A run started in a step that then fails is put back with the step

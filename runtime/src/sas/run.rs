@@ -122,7 +122,12 @@ pub trait Host {
     /// This instance's id (hex).
     fn instance(&self) -> &str;
     /// A fresh random id: 16 bytes, unpadded base64url.
-    fn random_id(&mut self) -> String;
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transient`] when the random source fails: the step ends at the
+    /// call, so nothing is ever made of an id that doesn't exist.
+    fn random_id(&mut self) -> Result<String, Error>;
     /// The group's status, if the store has the group.
     ///
     /// # Errors
@@ -662,7 +667,7 @@ fn send(
     to: Vec<String>,
 ) -> Result<(), Error> {
     let run = &runs.all[i];
-    let msg_id = h.random_id();
+    let msg_id = h.random_id()?;
     let meta = Json::Object(vec![
         ("run".into(), text(&run.id)),
         ("kind".into(), text(kind)),
@@ -1025,10 +1030,10 @@ fn start_run(
         return Err(refused("sas_stopped", text_));
     }
     let now = h.now();
-    let run_id = h.random_id();
+    let run_id = h.random_id()?;
     let command = match after {
         Some(a) => runs.all[a].command.clone(),
-        None => h.random_id(),
+        None => h.random_id()?,
     };
     // SPEC §11.5: a new run ends the "same" window of earlier ones.
     close_same(runs, group_id, peer);
@@ -2020,7 +2025,7 @@ pub fn recover(h: &mut dyn Host) -> Result<(), Error> {
                 ("kind".into(), text(SAS_CANCEL)),
                 ("epoch".into(), Json::Number(row.epoch.into())),
             ]);
-            let msg_id = h.random_id();
+            let msg_id = h.random_id()?;
             h.enqueue(
                 &row.group_id,
                 SAS_CANCEL,
@@ -2125,7 +2130,7 @@ mod tests {
         fn instance(&self) -> &str {
             unreachable!("the instance")
         }
-        fn random_id(&mut self) -> String {
+        fn random_id(&mut self) -> Result<String, Error> {
             unreachable!("an id")
         }
         fn group_status(&mut self, _: &str) -> Result<Option<String>, Error> {

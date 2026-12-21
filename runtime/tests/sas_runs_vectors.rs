@@ -156,7 +156,7 @@ impl Host for StandIn<'_> {
         self.start["instance"].as_str().unwrap()
     }
 
-    fn random_id(&mut self) -> String {
+    fn random_id(&mut self) -> Result<String, Error> {
         let next = self
             .script
             .pop_front()
@@ -167,7 +167,7 @@ impl Host for StandIn<'_> {
             self.at
         );
         self.calls.push(next.clone());
-        next[1].as_str().unwrap().to_owned()
+        Ok(next[1].as_str().unwrap().to_owned())
     }
 
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error> {
