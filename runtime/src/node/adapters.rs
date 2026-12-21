@@ -62,24 +62,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Spawn for Counted<T, M> {
             return; // the node is gone: nothing to run for
         };
         node.running.send_modify(|n| *n += 1);
-        let done = Done(Arc::downgrade(&node));
+        let done = super::Tracked(Arc::downgrade(&node));
         self.inner.spawn(Box::pin(async move {
             // Taken off the count however the task ends: done, panicked,
             // or dropped unfinished.
             let _done = done;
             task.await;
         }));
-    }
-}
-
-/// Takes a [`Counted`] task off its node's running count when dropped.
-struct Done<T: Transport + 'static, M: Timer + 'static>(std::sync::Weak<Node<T, M>>);
-
-impl<T: Transport + 'static, M: Timer + 'static> Drop for Done<T, M> {
-    fn drop(&mut self) {
-        if let Some(node) = self.0.upgrade() {
-            node.running.send_modify(|n| *n -= 1);
-        }
     }
 }
 

@@ -27,6 +27,81 @@ use crate::pyjson::{self, Json, truthy};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{groups, inbox, kv, members, membership, tasks};
 
+/// The longest a waiting adapter's check waits for the store
+/// ([`Node::deliverable`]): it is called on the host's event loop, so its
+/// wait is bounded, as SQLite's busy timeout bounds a wait for another
+/// connection.
+pub const DELIVERABLE_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether `identity`'s message `msg_id` in `group_id`, from its instance
+/// `instance`, may still reach the agent (`Engine._deliverable`): the store
+/// still has it pending (not dropped meanwhile), and its sender's
+/// connection isn't ending or ended for that instance.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], or a connection row no reader can interpret.
+pub fn deliverable_in(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    instance: &str,
+    msg_id: &str,
+) -> Result<bool, StorageError> {
+    if !inbox::delivery_pending(tx, group_id, identity, msg_id)? {
+        return Ok(false);
+    }
+    Ok(!decide::ending(tx, group_id, identity, instance)?)
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// [`deliverable_in`] on the node, for a host adapter that waits before
+    /// it hands a delivery to its agent (`bind_deliverable`): tracked, so
+    /// the node's stop waits for it, and waiting at most
+    /// [`DELIVERABLE_WAIT`] for the store.
+    ///
+    /// A node that is stopping, or stopped, answers with an error, never
+    /// `false`: an adapter takes `false` as dropped and acknowledges the
+    /// delivery without handing it over, so a check that raced the stop
+    /// would lose a message still due. On an error the adapter tries again
+    /// later, and the delivery stays pending for the next start.
+    ///
+    /// # Errors
+    ///
+    /// [`deliverable_in`]'s, the store staying busy past the wait, and a
+    /// node that is stopping or stopped (all may pass).
+    pub fn deliverable(
+        self: &Arc<Self>,
+        group_id: &str,
+        identity: &str,
+        instance: &str,
+        msg_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.deliverable_within(DELIVERABLE_WAIT, group_id, identity, instance, msg_id)
+    }
+
+    /// [`Node::deliverable`], waiting at most `limit` for the store.
+    pub(crate) fn deliverable_within(
+        self: &Arc<Self>,
+        limit: Duration,
+        group_id: &str,
+        identity: &str,
+        instance: &str,
+        msg_id: &str,
+    ) -> Result<bool, StorageError> {
+        // Tracked first: a stop that hasn't begun waits for it, one that has
+        // is answered here, before the databases are read.
+        let tracked = self.track();
+        let databases = tracked
+            .as_ref()
+            .and_then(|_| self.databases())
+            .ok_or_else(|| StorageError::Backend("the node is stopping".into()))?;
+        databases.store().transaction_within(limit, |tx| {
+            deliverable_in(&*tx, group_id, identity, instance, msg_id)
+        })
+    }
+}
+
 /// The delivery workers' host over the node.
 pub(super) struct Host<T: Transport, M: Timer> {
     node: Weak<Node<T, M>>,

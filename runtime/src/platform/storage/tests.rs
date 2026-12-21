@@ -551,3 +551,36 @@ fn a_seam_is_a_store_errors_kind_never_its_text() {
     }
     assert!(found.is_empty(), "use StorageError::NotPorted: {found:#?}");
 }
+
+/// A transaction with a time limit gives up once another thread has held
+/// the store past it, as busy, and runs once the store is free.
+#[test]
+#[cfg(feature = "native")]
+fn a_transaction_with_a_limit_gives_up_on_a_store_held_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("busy");
+    let s = std::sync::Arc::new(SqlCipherStorage::open(&made(&dir, &k), &k).unwrap());
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let s = std::sync::Arc::clone(&s);
+        move || {
+            let _conn = s.sql.lock();
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        }
+    });
+    holding.recv().unwrap();
+    let short = std::time::Duration::from_millis(20);
+    let busy = s.transaction_within(short, |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(&busy, StorageError::Backend(m) if m.contains("busy")),
+        "{busy}"
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let wrote = s.transaction_within(short, |tx| {
+        tx.execute("CREATE TABLE busy_t (k TEXT)", &[]).map(drop)
+    });
+    wrote.unwrap();
+}

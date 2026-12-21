@@ -10,7 +10,7 @@ use crate::delivery::{Adapter, Handover, Outcome, Settings, View};
 use crate::emit::Event;
 use crate::node::lock;
 use crate::node::test_support::node_on;
-use crate::platform::{ManualTimer, NativeTransport, Spawn, SqlValue, TokioSpawn};
+use crate::platform::{ManualTimer, NativeTransport, Spawn, SqlValue, Storage as _, TokioSpawn};
 use crate::pyjson::{self, Json};
 use crate::store::{inbox, trust};
 
@@ -629,6 +629,82 @@ async fn a_driven_stop_ends_with_a_handler_that_never_answers() {
         "undriven, the stop waits on the test clock"
     );
     timer.drive(node.stop(), Duration::from_millis(10)).await;
+}
+
+/// A waiting adapter's check on the node: a pending delivery is due; once
+/// the node stops, the check answers with an error (one that may pass),
+/// never "not due", which the adapter would take as dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_delivery_is_due_until_the_node_stops() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    assert!(node.deliverable(&group, PEER, "00", "m-0").unwrap());
+    assert!(!node.deliverable(&group, PEER, "00", "never").unwrap());
+    assert!(
+        !node
+            .deliverable(&group, "ac:v0:other", "00", "m-0")
+            .unwrap()
+    );
+    node.stop().await;
+    let stopped = node.deliverable(&group, PEER, "00", "m-0").unwrap_err();
+    assert!(stopped.to_string().contains("stopping"), "{stopped}");
+}
+
+/// A check while the node is stopping, its databases still open, answers
+/// with the error too, never "not due": the adapter would take that as
+/// dropped and acknowledge a message still due.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_during_the_stop_answers_with_an_error_never_not_due() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    // Other work the stop waits for keeps it under way.
+    let other = node.track().unwrap();
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.stop().await }
+    });
+    settle().await;
+    assert!(!stopping.is_finished(), "the stop is under way");
+    assert!(node.databases().is_some(), "with the databases still open");
+    let during = node.deliverable(&group, PEER, "00", "m-0").unwrap_err();
+    assert!(during.to_string().contains("stopping"), "{during}");
+    drop(other);
+    stopping.await.unwrap();
+}
+
+/// The check waits for a store another thread holds at most its limit,
+/// then is refused as busy instead of blocking the host's loop.
+#[tokio::test(flavor = "current_thread")]
+async fn the_check_gives_up_on_a_store_held_past_its_limit() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let databases = node.databases().unwrap();
+        move || {
+            databases
+                .store()
+                .transaction(|_| {
+                    held.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        }
+    });
+    holding.recv().unwrap();
+    let short = Duration::from_millis(20);
+    let busy = node
+        .deliverable_within(short, &group, PEER, "00", "m-0")
+        .unwrap_err();
+    assert!(busy.to_string().contains("busy"), "{busy}");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(
+        node.deliverable_within(short, &group, PEER, "00", "m-0")
+            .unwrap()
+    );
 }
 
 /// The core's `require_verified` as Python's `_gated` reads it: its
