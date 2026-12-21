@@ -28,7 +28,10 @@ pub(super) const NAMES: &[&str] = &["_deliveries", "_deliveries_ack", "_deliveri
 /// The files in testdata that record the Python's answers for this group's
 /// routes.
 #[cfg(test)]
-pub(super) const VECTORS: &[&str] = &["runtime-api-routes-deliveries.json"];
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-deliveries.json",
+    "runtime-api-routes-deliveries-none.json",
+];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.

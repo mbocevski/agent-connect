@@ -50,11 +50,12 @@ from typing import Any
 
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
+from agentconnect.deliveries import DeliveryQueue
 from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Runtime
-from agentconnect.runtime.api import ApiServer, Connection
+from agentconnect.runtime.api import ApiServer, Connection, DeliveryPoll
 from agentconnect.runtime.engine import Options
 from agentconnect.runtime.errors import error_reply
 from agentconnect.tokens import (
@@ -166,7 +167,12 @@ async def _answer(server: ApiServer, c: dict[str, Any], tokens: dict[str, str]) 
     conn = Connection(restricted=c["socket"] == "restricted")
     try:
         route, args = server._route(c["method"], c["target"], headers, conn)
-        return await server._run(route, args, c["body"].encode())
+        status, payload = await server._run(route, args, c["body"].encode())
+        if isinstance(payload, DeliveryPoll):
+            # A long poll, as the server runs it: its client stays (a reader
+            # never fed), and no case waits.
+            payload = await payload.run(asyncio.StreamReader())
+        return status, payload
     except ValueError:
         return 400, {"code": "bad_request", "message": "malformed request"}
     except Exception as e:
@@ -187,12 +193,14 @@ class _Adapter:
         self.name, self.restricted = name, restricted
 
 
-async def _run(
+async def _run(  # noqa: PLR0913 - the file's every setting, named
     root: Path,
     setup: list[list[Any]],
     cases: list[dict[str, Any]],
     adapters: list[tuple[str, bool]],
+    *,
     rules_active: bool,
+    delivery_queue: bool,
 ) -> list[str]:
     seed = json.loads((root / "testdata" / "data-dir.json").read_text())["seed"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -207,15 +215,23 @@ async def _run(
             keystore="file",
             api_socket=Path(tmp) / "s.sock",
         )
+        clock = FakeClock(datetime.fromtimestamp(START, UTC))
+        named: list[Any] = [_Adapter(n, r) for n, r in adapters]
+        queue = DeliveryQueue(clock) if delivery_queue else None
+        if queue is not None:
+            named.append(queue)
         rt = Runtime(
             config,
-            adapters=[_Adapter(n, r) for n, r in adapters],  # ty: ignore[invalid-argument-type]
-            clock=FakeClock(datetime.fromtimestamp(START, UTC)),
+            adapters=named,
+            clock=clock,
             keystore=keystore,
             options=Options(testing=Seeded(seed)),
             serve_api=False,
         )
         engine = rt._engine
+        if queue is not None:
+            # As the runtime's start binds it; this runtime isn't started.
+            queue.bind_store(engine.store)
         if rules_active:
             # Standing rules count, as the separate-OS-user mode's start-up
             # check finds them with a config file root owns.
@@ -251,16 +267,27 @@ def record(  # noqa: PLR0913 - the file's every setting, named
     adapters: list[tuple[str, bool]] | None = None,
     *,
     rules_active: bool = False,
+    delivery_queue: bool = False,
 ) -> dict[str, Any]:
     """The file: the runtime's adapters (each name, and whether it is a
     restricted tier's endpoint) and the config's, whether standing rules
-    count, the setup's rows, then each case with what the Python
-    answered."""
+    count, whether the delivery queue is an adapter (``mcp``, the
+    deliveries routes'), the setup's rows, then each case with what the
+    Python answered."""
     names = [c["name"] for c in cases]
     if len(set(names)) != len(names):
         raise RuntimeError("two cases share a name")
     adapters = adapters or []
-    config_adapters = asyncio.run(_run(root, setup, cases, adapters, rules_active))
+    config_adapters = asyncio.run(
+        _run(
+            root,
+            setup,
+            cases,
+            adapters,
+            rules_active=rules_active,
+            delivery_queue=delivery_queue,
+        )
+    )
     return {
         "about": about,
         "start": START,
@@ -269,6 +296,7 @@ def record(  # noqa: PLR0913 - the file's every setting, named
         "adapters": [{"name": n, "restricted": r} for n, r in adapters],
         "config_adapters": config_adapters,
         "rules_active": rules_active,
+        "delivery_queue": delivery_queue,
         "setup": setup,
         "cases": cases,
     }

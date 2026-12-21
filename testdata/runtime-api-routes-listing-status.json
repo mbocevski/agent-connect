@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": false,
+"delivery_queue": false,
 "setup": [
 ["INSERT INTO listings (directory, name, state, content, token, token_expires_at, seq, max_signed_seq, published_at, created_at, updated_at) VALUES (?, 'alice', 'published', '{}', 'tok', ?, 1, 1, ?, ?, ?)",["directory.example.org",1735776000,1735689600,1735689600,1735689600]],
 ["INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, state) VALUES (?, ?, ?, NULL, ?, ?, 'published')",["d-alice","directory.example.org","alice",1735693200,1735689600]],

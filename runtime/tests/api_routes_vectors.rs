@@ -204,7 +204,7 @@ fn node(
         })
         .unwrap();
     let node = Arc::new(node);
-    let adapters: Vec<Arc<dyn Adapter>> = file["adapters"]
+    let mut adapters: Vec<Arc<dyn Adapter>> = file["adapters"]
         .as_array()
         .unwrap()
         .iter()
@@ -215,6 +215,10 @@ fn node(
             }) as Arc<dyn Adapter>
         })
         .collect();
+    // The deliveries routes' queue, the `mcp` adapter, as the Python's was.
+    if file["delivery_queue"].as_bool().unwrap_or(false) {
+        adapters.push(node.delivery_queue());
+    }
     if file["rules_active"].as_bool().unwrap() {
         // As the separate-OS-user mode's start-up check sets it.
         node.set_isolation(Isolation {

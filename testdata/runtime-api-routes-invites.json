@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": false,
+"delivery_queue": false,
 "setup": [
 ["INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, last_own_commit_at, hidden, tier) VALUES (?, ?, 'p', 'a', ?, ?, ?, ?, ?)",["BBBBBBBBBBBBBBBBBBBBBA","tier","active",1735689600,1735689600,0,1]],
 ["INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, last_own_commit_at, hidden, tier) VALUES (?, ?, 'p', 'a', ?, ?, ?, ?, ?)",["CCCCCCCCCCCCCCCCCCCCCA","hidden","active",1735689600,1735689600,1,0]],

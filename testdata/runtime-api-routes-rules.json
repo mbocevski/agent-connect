@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": true,
+"delivery_queue": false,
 "setup": [
 ["INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, purpose, fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",["domains","owner_domain",0,1735689510,1735689510,"{\"lifetime_secs\": 3600, \"new_per_hour\": 4}","standard",null,"{\"domains\": [\"example.org\"]}"]]
 ],
