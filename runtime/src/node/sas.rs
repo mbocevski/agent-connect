@@ -666,6 +666,45 @@ pub(super) mod tests {
         n
     }
 
+    /// A random source that fails stops a SAS start for good: the route
+    /// answers an error, and nothing is left of the run, in memory or in the
+    /// store (no run, no queued ceremony message, no event), so no id made
+    /// of nothing is ever kept or sent.
+    #[tokio::test]
+    async fn a_failing_random_source_leaves_no_run_and_queues_nothing() {
+        let (_dir, mut node, group) = node();
+        with_peer(&node, &group);
+        node.sas_ids = agentconnect_core::rng::Rng::failing_for_test();
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let before = (
+            count(&node, "SELECT COUNT(*) FROM outbox"),
+            count(&node, "SELECT COUNT(*) FROM events"),
+        );
+        let e = node
+            .sas_start(&human, &group, &peer(), None, false)
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run is kept");
+        assert_eq!(
+            (
+                count(&node, "SELECT COUNT(*) FROM outbox"),
+                count(&node, "SELECT COUNT(*) FROM events"),
+            ),
+            before,
+            "nothing is queued or recorded"
+        );
+        assert_eq!(
+            count(
+                &node,
+                "SELECT COUNT(*) FROM outbox WHERE payload LIKE '%\"msg_id\":\"\"%'"
+            ),
+            0,
+            "no message has an empty id"
+        );
+    }
+
     /// A run started in a step that then fails is put back with the step
     /// ([`InTx::step`]), even though the transaction around it commits; the
     /// transaction is left as if it never touched the runs. Nested: an inner
