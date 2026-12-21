@@ -786,6 +786,32 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::worker::RowFailedHost
     }
 }
 
+/// Whether this instance's view is current (`Engine.caught_up`): the link
+/// drained, and then the core's journal read with nothing pending. A
+/// journal that can't be read is not current: nothing ends on a view the
+/// node can't check.
+fn current(drained: bool, pending: impl FnOnce() -> Result<usize, String>) -> bool {
+    drained && pending().is_ok_and(|n| n == 0)
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> crate::groups::LeaveTimeoutHost
+    for GroupsHost<'_, '_, T, M>
+{
+    /// `Engine.caught_up`: connected, the reconnect drain handled with
+    /// nothing given up, and the core's journal replayed. A journal that
+    /// can't be read isn't caught up: nothing ends on a view it can't
+    /// check.
+    fn caught_up(&self) -> bool {
+        current(self.t.node.link_drained(), || {
+            self.t.node.journal_pending().map(|p| p.len())
+        })
+    }
+
+    fn leave_timeout_secs(&self) -> i64 {
+        self.t.node.leave_timeout_secs
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '_, T, M> {
     fn row_failed<'r>(
         &'r self,
@@ -1687,6 +1713,23 @@ mod tests {
         .unwrap();
         assert_ne!(rows(&node), before, "queued");
         assert_eq!(node.outbox_wakes(), wakes + 1, "woken once committed");
+    }
+
+    /// A view is current only with the link drained and the core's journal
+    /// read with nothing pending; one that can't be read is never current,
+    /// and with the link not drained the journal isn't read at all.
+    #[test]
+    fn a_view_is_current_only_drained_with_the_journal_read_and_empty() {
+        assert!(super::current(true, || Ok(0)));
+        assert!(!super::current(true, || Ok(1)), "an entry pending");
+        assert!(
+            !super::current(true, || Err("unreadable".into())),
+            "a journal that can't be read"
+        );
+        assert!(
+            !super::current(false, || panic!("not read when not drained")),
+            "not drained"
+        );
     }
 
     /// The hook wakes the timer only once its transaction commits.

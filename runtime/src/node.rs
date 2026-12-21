@@ -340,6 +340,9 @@ pub struct Node<T: Transport, M: Timer> {
     violations: Arc<Mutex<crate::violations::Violations>>,
     /// `groups.cleanup_departed_roles`.
     cleanup_departed_roles: bool,
+    /// `groups.leave_timeout_secs`: how long a leave waits for a commit
+    /// before it ends here.
+    leave_timeout_secs: i64,
     /// The listing manager, once started ([`Node::start_listings`]).
     listings: std::sync::OnceLock<Arc<dyn listing::ListingPort>>,
     /// The name this runtime shows its peers (`Config::display_name`), in a
@@ -579,6 +582,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             failed: Arc::new(Mutex::new(crate::failed::Reports::default())),
             violations: Arc::new(Mutex::new(crate::violations::Violations::default())),
             cleanup_departed_roles: config.groups_cleanup_departed_roles,
+            leave_timeout_secs: config.groups_leave_timeout_secs,
             listings: std::sync::OnceLock::new(),
             display_name: config.display_name.clone(),
             default_adapter: config.default_adapter.clone(),
