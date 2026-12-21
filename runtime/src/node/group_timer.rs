@@ -842,6 +842,93 @@ mod tests {
         node.stop().await;
     }
 
+    /// A group this instance left keeps none of its invites: with the link
+    /// up, an open one is revoked at the relay with its secret already gone
+    /// and its row still there, and once the relay took it the row goes and
+    /// its join requests leave the store and the ledger held in memory.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gone_groups_invite_is_revoked_then_forgotten() {
+        use crate::node::outbox::tests::{next, say};
+        use crate::platform::{HttpRequest, HttpResponse, MemoryTransport};
+
+        let keys = Arc::new(MemoryKeyStore::new());
+        let seen: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Arc::default();
+        let (transport, mut incoming) = {
+            let (keys, seen) = (Arc::clone(&keys), Arc::clone(&seen));
+            MemoryTransport::new(move |r: &HttpRequest| {
+                let gone = keys.get("invite/inv-g").unwrap().is_none();
+                seen.lock()
+                    .unwrap()
+                    .push((format!("{} {}", r.method, r.url), gone));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                })
+            })
+        };
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, _group) = crate::node::test_support::node_over(
+            clock,
+            timer,
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+            Arc::new(transport),
+        );
+        let now = node.now_secs();
+        closed(&node, keys.as_ref(), "inv-g", "gone", now + 600);
+        // A KeyPackage reference the ledger in memory can read.
+        let kp = agentconnect_core::encoding::b64(&Sha256::digest(b"inv-g"));
+        node.stored(|tx| {
+            tx.execute(
+                "UPDATE join_ledger SET kp_ref = ?",
+                &[SqlValue::Text(kp.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        node.joins.reload();
+        let held = || {
+            node.stored(|tx| Ok(node.joins.with_ledger(tx, |l| l.len())))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(held(), 1);
+        let link = Arc::clone(&node.link);
+        tokio::spawn(async move { link.run().await });
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        let nonce = agentconnect_core::Rng::for_test("gone-group-relay")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        say(
+            &peer,
+            &serde_json::json!({"t": "challenge", "nonce": agentconnect_core::encoding::b64(&nonce)}),
+        );
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(
+            &peer,
+            &serde_json::json!({"t": "ready", "mailbox_id": node.mailbox()}),
+        );
+        node.link.wait_connected().await;
+        let mut revoke = node.timer_backoff();
+        assert_eq!(node.group_timer_step(&mut revoke).await, Ok(None));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].0.starts_with("DELETE ") && seen[0].0.ends_with("/invites/inv-g"));
+        assert!(seen[0].1, "its secret went before the relay was asked");
+        assert_eq!(
+            status(&node, "inv-g"),
+            None,
+            "forgotten once the relay took it"
+        );
+        let ledger = sql(&node, |tx| {
+            tx.query("SELECT COUNT(*) FROM join_ledger", &[])
+        });
+        assert_eq!(ledger, vec![vec![SqlValue::Integer(0)]]);
+        assert_eq!(held(), 0, "and from the ledger in memory");
+        node.stop().await;
+    }
+
     /// A secret the keystore can't delete now is kept for later, with the
     /// names kept before, sorted and once each, as the Python's json.dumps
     /// writes them; a kept list that isn't one fails the pass, and the
