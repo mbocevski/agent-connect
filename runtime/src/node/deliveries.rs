@@ -89,13 +89,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         instance: &str,
         msg_id: &str,
     ) -> Result<bool, StorageError> {
-        let stopping = || StorageError::Backend("the node is stopping".into());
-        let Some(_tracked) = self.track() else {
-            return Err(stopping());
-        };
-        let Some(databases) = self.databases() else {
-            return Err(stopping());
-        };
+        // Tracked first: a stop that hasn't begun waits for it, one that has
+        // is answered here, before the databases are read.
+        let tracked = self.track();
+        let databases = tracked
+            .as_ref()
+            .and_then(|_| self.databases())
+            .ok_or_else(|| StorageError::Backend("the node is stopping".into()))?;
         databases.store().transaction_within(limit, |tx| {
             deliverable_in(&*tx, group_id, identity, instance, msg_id)
         })

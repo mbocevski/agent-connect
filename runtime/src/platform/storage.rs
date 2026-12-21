@@ -290,6 +290,13 @@ impl Sql {
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
+        Self::may_open()?;
+        let conn = self.lock();
+        Self::run(conn, f)
+    }
+
+    /// Whether a transaction may open on this thread now.
+    fn may_open() -> Result<(), StorageError> {
         // A debug build panics, so the regression fails its tests; a release
         // build refuses it as a lock-order bug, which fails what asked for
         // it alone instead of being retried.
@@ -304,8 +311,7 @@ impl Sql {
             tracing::error!("store_transaction_nested");
             return Err(StorageError::LockOrder(NESTED.into()));
         }
-        let conn = self.lock();
-        Self::run(conn, f)
+        Ok(())
     }
 
     /// [`Sql::transaction`], waiting at most `limit` for the connection's
@@ -323,21 +329,13 @@ impl Sql {
         limit: std::time::Duration,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        debug_assert!(!core_client_held(), "{UNDER_CORE_LOCK}");
-        if core_client_held() {
-            return Err(StorageError::LockOrder(UNDER_CORE_LOCK.into()));
-        }
-        debug_assert!(!in_transaction(), "{NESTED}");
-        if in_transaction() {
-            tracing::error!("store_transaction_nested");
-            return Err(StorageError::LockOrder(NESTED.into()));
-        }
+        Self::may_open()?;
         let deadline = std::time::Instant::now() + limit;
         let mut pause = std::time::Duration::from_millis(1);
         let conn = loop {
             match self.conn.try_lock() {
-                Ok(conn) => break conn,
                 // As `lock` takes a poisoned one: rolled back as it unwound.
+                Ok(conn) => break conn,
                 Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) => {
                     let now = std::time::Instant::now();
