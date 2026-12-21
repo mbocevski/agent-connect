@@ -823,8 +823,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The inbound worker (`Engine._inbound`): the processing journal's
-    /// replay first, then each frame the link delivers, in order, under
-    /// the failure rules of [`crate::inbound::Inbound`].
+    /// replay first, then each frame the link delivers, in order, and the
+    /// replay again on each (re)connect, under the failure rules of
+    /// [`crate::inbound::Inbound`].
     async fn inbound(&self, frames: &tokio::sync::Mutex<FrameReceiver>) {
         let clock = ClockRef(Arc::clone(&self.clock));
         let counter =
@@ -842,12 +843,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .take(serde_json::json!({"t": crate::inbound::REPLAY_JOURNAL}))
             .await;
         let mut frames = frames.lock().await;
-        while let Some(frame) = frames.recv().await {
-            worker.take(frame).await;
-            // Counted however it ended, so an own commit's wait for the
-            // frames before its answer never waits for one no longer being
-            // handled.
-            self.frame_done();
+        // Each (re)connect replays the journal too (`_on_connected`): an
+        // entry this run left unfinished, whose message the relay won't
+        // deliver again, would otherwise wait for the next start.
+        let mut link = self.link.connected_changes();
+        loop {
+            tokio::select! {
+                // The link lives as long as the node: it never ends.
+                Ok(()) = link.changed() => {
+                    if *link.borrow_and_update() {
+                        worker
+                            .take(serde_json::json!({"t": crate::inbound::REPLAY_JOURNAL}))
+                            .await;
+                    }
+                }
+                frame = frames.recv() => {
+                    let Some(frame) = frame else { break };
+                    worker.take(frame).await;
+                    // Counted however it ended, so an own commit's wait for
+                    // the frames before its answer never waits for one no
+                    // longer being handled.
+                    self.frame_done();
+                }
+            }
         }
     }
 

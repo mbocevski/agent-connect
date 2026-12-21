@@ -846,6 +846,14 @@ pub(super) mod tests {
     /// handshake answered), past the wait for the reconnect's drain, its
     /// group's cadence Update not due; the relay's end.
     pub(in crate::node) async fn connected() -> (tempfile::TempDir, Memory, String, Peer) {
+        connected_holding(false).await
+    }
+
+    /// [`connected`], with its application messages still held for the
+    /// drain when `held` (the clock not moved past `APP_HOLD_SECS`).
+    pub(in crate::node) async fn connected_holding(
+        held: bool,
+    ) -> (tempfile::TempDir, Memory, String, Peer) {
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let (transport, mut incoming) =
             MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
@@ -870,7 +878,9 @@ pub(super) mod tests {
         // after `APP_HOLD_SECS`.
         let (now, connections) = (node.now_f64(), node.link.connections());
         lock(&node.outbox.sched).app_messages_held(now, connections, node.drained());
-        clock.advance(Duration::from_secs(61));
+        if !held {
+            clock.advance(Duration::from_secs(61));
+        }
         let now = node.now_secs();
         write(
             &node,
@@ -2094,5 +2104,46 @@ pub(super) mod tests {
             matches!(peer.from_runtime.try_recv(), Err(TryRecvError::Empty)),
             "nothing sent"
         );
+    }
+
+    /// Application messages held for a reconnect's drain go once the drain
+    /// is handled, with no other wake and the clock not moved: its
+    /// `caught_up` wakes the outbox (the Python's `_outbox_wake.set()`
+    /// there). Regression: the worker slept to the hold's end, up to
+    /// `APP_HOLD_SECS` after every reconnect.
+    #[tokio::test]
+    async fn a_held_message_goes_once_the_drain_is_handled() {
+        let (_dir, node, group, mut peer) = connected_holding(true).await;
+        let worker = node.outbox_worker();
+        let body = async {
+            let msg_id = queue(&node, &group);
+            // Held: the worker idles to the hold's end, nothing sent.
+            for _ in 0..1_000 {
+                tokio::task::yield_now().await;
+            }
+            assert!(peer.from_runtime.try_recv().is_err(), "held for the drain");
+            let connection = node.link.connections();
+            crate::receive::dispatch_frame(
+                &node,
+                &json!({"t": crate::relay::CAUGHT_UP, "connection": connection}),
+            )
+            .await
+            .unwrap();
+            let mut sent = None;
+            for _ in 0..10_000 {
+                if let Ok(raw) = peer.from_runtime.try_recv() {
+                    sent = Some(serde_json::from_str::<Value>(&raw).unwrap());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let frame = sent.expect("sent once the drain was handled");
+            assert_eq!(frame["t"], "send");
+            assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+        };
+        tokio::select! {
+            () = worker => panic!("the worker stopped"),
+            () = body => {}
+        }
     }
 }

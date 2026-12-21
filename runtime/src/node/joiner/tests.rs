@@ -935,3 +935,159 @@ async fn a_sweep_never_deletes_the_secret_of_a_join_being_started() {
         [[text("joined"), text(&inviter.group_id())]]
     );
 }
+
+/// Each (re)connect replays the journal, as `Engine._on_connected` queues
+/// `REPLAY_JOURNAL`: a join the core journalled mid-run, whose Welcome the
+/// relay won't deliver again (its copy expired meanwhile), is finished
+/// after a reconnect, with no restart. Regression: the node replayed only
+/// at its start, so such an entry waited for the next one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reconnect_replays_what_the_journal_holds() {
+    use crate::node::outbox::tests::{next, say};
+    use crate::platform::{ManualTimer, MemoryTransport, Peer, TransportError};
+
+    async fn handshake(
+        incoming: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Peer)>,
+        mailbox: &str,
+    ) -> Peer {
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        let nonce = Rng::for_test("joiner-reconnect")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        say(&peer, &json!({"t": "challenge", "nonce": b64(&nonce)}));
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(&peer, &json!({"t": "ready", "mailbox_id": mailbox}));
+        peer
+    }
+
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let keys = Arc::new(Lockable::default());
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _) = crate::node::test_support::node_over(
+        Arc::clone(&clock),
+        Arc::clone(&timer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        Arc::new(transport),
+    );
+    let node = Arc::new(node);
+    let link = Arc::clone(&node.link);
+    tokio::spawn(async move { link.run().await });
+    let frames = tokio::sync::Mutex::new(node.take_frames().unwrap());
+    let inbound = {
+        let node = Arc::clone(&node);
+        tokio::spawn(async move { node.inbound(&frames).await })
+    };
+    let peer = handshake(&mut incoming, &node.mailbox()).await;
+    node.link.wait_connected().await;
+    // The start's replay and the connect's are done before the entry is.
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+
+    let (id, group_id) = journalled_join(&node, &keys, &clock);
+    let in_journal = || {
+        let databases = node.databases().unwrap();
+        let pending = databases
+            .client()
+            .lock()
+            .unwrap()
+            .journal_pending()
+            .unwrap();
+        pending.len()
+    };
+    assert_eq!(in_journal(), 1);
+
+    // The relay goes, and comes back after the backoff.
+    drop(peer);
+    while timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    timer.advance(Duration::from_secs(1));
+    let _peer = handshake(&mut incoming, &node.mailbox()).await;
+    for _ in 0..10_000 {
+        if in_journal() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(in_journal(), 0, "replayed on the reconnect");
+    let joined = crate::node::outbox::tests::query(
+        &node,
+        &format!("SELECT status, group_id FROM joins WHERE invite_id = '{id}'"),
+    );
+    assert_eq!(joined, [[text("joined"), text(&group_id)]]);
+    inbound.abort();
+    node.link.stop();
+}
+
+/// What `on_welcome` does before a failure in this run, on `node`: the
+/// core's journalled join through an inviter's invite, nothing recorded.
+/// The invite's id and the group's.
+fn journalled_join<T: crate::platform::Transport + 'static, M: crate::platform::Timer + 'static>(
+    node: &Node<T, M>,
+    keys: &Lockable,
+    clock: &Arc<FakeClock>,
+) -> (String, String) {
+    let mut ann = {
+        let rng = Rng::for_test("joiner/reconnect");
+        let identity = Identity::generate(&rng).unwrap();
+        let instance = identity.create_instance(&rng, clock.as_ref()).unwrap();
+        let client = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("joiner/reconnect/client"),
+            instance,
+            Arc::clone(clock) as Arc<dyn agentconnect_core::clock::Clock>,
+        )
+        .unwrap();
+        let group = client.create_group("Trip", "Plan").unwrap();
+        Inviter { client, group }
+    };
+    let invite = ann.invite();
+    let id = invite.secret().id_b64();
+    let meta = crate::pyjson::loads(
+        json!({"invite_id": id, "group_name": "Trip", "purpose": "Plan",
+            "inviter_name": "Ann", "protocol": 0})
+        .to_string()
+        .as_bytes(),
+        8,
+    )
+    .unwrap();
+    let now = node.now_secs();
+    node.tx(|tx| invites::add_join(tx, &id, &meta, "Bob", now))
+        .unwrap();
+    keys.put(&format!("join/{id}"), invite.url().as_bytes())
+        .unwrap();
+    let request = {
+        let databases = node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        core.create_join_request(invite.secret(), "Bob").unwrap()
+    };
+    let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+    let verified = ann
+        .client
+        .verify_join_request(&request, &invite, &request.mailbox_id)
+        .unwrap();
+    let out = ann
+        .group
+        .add_member(&ann.client, &verified, &invite, true)
+        .unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    let env = ann.env("w-1", &out.welcome.unwrap());
+    {
+        let joiner = NodeJoiner::new(node).unwrap();
+        let link = InviteLink::parse(&invite.url()).unwrap();
+        let pending = node.tx(|tx| invites::pending_joins(tx)).unwrap();
+        let meta = crate::send::canonical(&pending[0].meta);
+        let key = crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), "w-1");
+        let context = crate::journal::context(&env, true, Some(&id), None);
+        let ct = b64_decode_ct(&env);
+        joiner
+            .join(&link, &meta, &ct, (&key, &context), &[], None)
+            .unwrap();
+    }
+    (id, ann.group_id())
+}
