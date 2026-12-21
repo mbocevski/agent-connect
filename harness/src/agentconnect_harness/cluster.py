@@ -820,7 +820,7 @@ class Cluster:
         serve_api: bool = False,
         data_dir: Path | None = None,
         options: dict[str, Any] | None = None,
-        python_adapter: bool = False,
+        python_adapter: bool | RecordingAdapter = False,
         **overrides: Any,
     ) -> Node:
         """A started node. ``identity_of`` makes it a replica (another
@@ -829,9 +829,9 @@ class Cluster:
         ``serve_api`` serves the local API on the node's socket, in
         ``data_dir`` (default ``<tmp>/<name>``) unless ``api_socket`` says
         otherwise. ``options`` adds Options seams to each start.
-        ``python_adapter`` registers a rust node's recording adapter on the
-        node as a Python adapter, in place of its delivery queue; a Python
-        host registers it so anyway."""
+        ``python_adapter`` registers a rust node's recording adapter (this
+        one, when given one) on the node as a Python adapter, in place of its
+        delivery queue; a Python host registers it so anyway."""
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
@@ -896,7 +896,7 @@ class Cluster:
         default_adapter: str,
         data_dir: Path | None,
         *,
-        python_adapter: bool = False,
+        python_adapter: bool | RecordingAdapter = False,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -906,7 +906,7 @@ class Cluster:
         data_dir = data_dir or self.tmp / name
         if default_adapter != "recording":
             listed = default_adapter
-        elif python_adapter:
+        elif python_adapter is not False:
             # None listed: a group delivers to the one adapter registered.
             listed = "none"
         else:
@@ -931,7 +931,8 @@ class Cluster:
             self.rng.getrandbits(63),
             rest_url=self.relay.http_url,
             peers=self.nodes,
-            python_adapter=python_adapter,
+            recording=None if isinstance(python_adapter, bool) else python_adapter,
+            python_adapter=python_adapter is not False,
         )
         await node.start()
         self.nodes.append(cast("Node", node))

@@ -198,6 +198,11 @@ class Receiving:
     async def on_event(self, group: GroupView | None, event: Event) -> None:
         await self._recording.on_event(group, event)
 
+    def ignored_cancel(self, group: str) -> None:
+        hook = getattr(self._recording, "ignored_cancel", None)
+        if hook is not None:
+            hook(group)
+
 
 @dataclass
 class RustNode:
