@@ -3570,6 +3570,70 @@ def _domain_edges(
     return steps
 
 
+def _domain_negatives(
+    checks: Any, store: Any, listings: list[tuple[str, str, str]], at: int
+) -> list[dict[str, Any]]:
+    """After a fetch that revokes the identity, or one that stops vouching
+    for it, failed fetches change nothing, however long they go on, and only
+    a later fetch that vouches clears it; and a failed fetch after a vouch,
+    within the grace, leaves the vouch standing."""
+    identity, directory, name = listings[0]
+    vouching = {"v": 0, "identities": [{"identity": identity}]}
+    negatives = {
+        "revoking.example": {
+            "v": 0,
+            "identities": [],
+            "revoked": [{"identity": identity, "revoked_at": at, "reason": "x"}],
+        },
+        "silent.example": {"v": 0, "identities": []},
+    }
+    steps: list[dict[str, Any]] = []
+    for domain, negative in negatives.items():
+        key = (domain, identity, directory, name)
+        listing = {"domain": domain, "identity": identity, "directory": directory, "name": name}
+
+        def fetch(when: int, doc: dict[str, Any] | None, domain: str = domain) -> None:
+            data = None if doc is None else json.dumps(doc).encode()
+            failure = None if doc is not None else "timeout"
+            store.put_owner_domain_fetch(domain, when, data, failure)
+            args = {"domain": domain, "at": when, "data": None if data is None else data.decode()}
+            steps.append({"op": "put_fetch", "args": args | {"failure": failure}, "result": None})
+
+        def call(op: str, now: int, key: Any = key, listing: Any = listing) -> None:
+            result = checks.revoked(key, now) if op == "revoked" else getattr(checks, op)(*key, now)
+            steps.append({"op": op, "args": listing | {"now": now}, "result": result})
+
+        for when, doc in ((at, vouching), (at + 60, negative)):
+            fetch(when, doc)
+            call("check", when)
+            call("standing", when)
+            call("revoked", when)
+        for later in (120, 3600, 86_400):
+            fetch(at + later, None)
+            call("check", at + later)
+            call("standing", at + later)
+            call("revoked", at + later)
+        fetch(at + 86_460, vouching)
+        call("check", at + 86_460)
+        call("standing", at + 86_460)
+        call("revoked", at + 86_460)
+    # A vouch, then a fetch that fails within the grace: still standing.
+    domain = "flaky.example"
+    key = (domain, identity, directory, name)
+    listing = {"domain": domain, "identity": identity, "directory": directory, "name": name}
+    for when, data in ((at, json.dumps(vouching).encode()), (at + 300, None)):
+        failure = None if data is not None else "timeout"
+        store.put_owner_domain_fetch(domain, when, data, failure)
+        args = {"domain": domain, "at": when, "data": None if data is None else data.decode()}
+        steps.append({"op": "put_fetch", "args": args | {"failure": failure}, "result": None})
+        for op in ("check", "standing", "revoked"):
+            result = (
+                checks.revoked(key, when) if op == "revoked" else getattr(checks, op)(*key, when)
+            )
+            steps.append({"op": op, "args": listing | {"now": when}, "result": result})
+    return steps
+
+
 # -- which owner domains are fetched, and when ----------------------------------
 
 SCHEDULE_DOMAINS = ("a.example", "b.example", "c.example", "d.example")
@@ -4976,6 +5040,7 @@ def owner_domain_vectors() -> dict[str, Any]:
                 if i % 25 == 24:
                     step["tables"] = _domain_tables(store)
                 steps.append(step)
+            steps += _domain_negatives(checks, store, listings, now + 86_400)
             steps.append({"op": "end", "args": {}, "result": None, "tables": _domain_tables(store)})
         finally:
             store.close()
