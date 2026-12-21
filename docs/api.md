@@ -2126,7 +2126,7 @@ Response:
 
 ### `POST /v0/deliveries/ack`
 
-Acknowledge deliveries of a `lease`: they leave the queue, and a repeat of one (after a crash) is not queued again. Only the lease that took them may: also after its 120 seconds ran out, unless another caller took them since. `acked` counts those acknowledged; `refused` lists the ids the lease doesn't hold (never leased, leased again, or already acknowledged).
+Acknowledge deliveries of a `lease`: they leave the queue, and a repeat of one (after a crash) is not queued again. Only the lease that took them may: also after its 120 seconds ran out, unless another caller took them since. `acked` counts those acknowledged; `refused` lists the ids the lease doesn't hold (never leased, leased again, or already acknowledged), as given. Ids are compared as numbers: `007` is delivery 7.
 
 Accepts the api token or the human token.
 
