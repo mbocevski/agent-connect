@@ -329,6 +329,14 @@ class RustNode:
         """The group as this node holds it, or ``None``."""
         return self.api_now("GET", f"/v0/groups/{group_id}")
 
+    def inbox_state(self, sender: str, msg_id: str) -> str | None:
+        """The state of the inbox row under ``(sender, msg_id)``, or ``None``
+        (a read through the test-hooks build's hook)."""
+        if self.native is None:
+            msg = "the node is stopped"
+            raise RuntimeError(msg)
+        return self.native._inbox_state_for_testing(sender, msg_id)
+
     @property
     def mailbox(self) -> str:
         """This instance's mailbox id, as the daemon's status gives it."""

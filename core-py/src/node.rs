@@ -50,6 +50,8 @@ use crate::{DataDirLockedError, SchemaTooNewError};
 mod queue;
 mod routes;
 mod timer;
+#[cfg(feature = "test-hooks")]
+mod testing;
 
 pub use queue::DeliveryQueue;
 use timer::NodeTimer;
@@ -389,6 +391,14 @@ impl Node {
         // waits on Python.
         py.detach(|| manual.advance(by));
         Ok(())
+    }
+
+    /// **Tests only** (the `test-hooks` build): the state of the inbox row
+    /// recorded under `(sender, msg_id)`, or `None`. A read only.
+    #[cfg(feature = "test-hooks")]
+    fn _inbox_state_for_testing(&self, sender: &str, msg_id: &str) -> PyResult<Option<String>> {
+        let node = self.running()?;
+        testing::inbox_state(&node, sender, msg_id)
     }
 
     /// This node's identity.

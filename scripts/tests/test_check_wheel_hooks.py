@@ -97,6 +97,12 @@ def test_the_test_nodes_seed_and_clock_fail_a_wheel(tmp_path: Path, name: str) -
     assert check.main([str(hooked)]) == 1
 
 
+def test_the_node_inbox_read_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "inbox.whl", b"\x7fELF _inbox_state_for_testing")
+    assert check.hooks_in(hooked) == ["_inbox_state_for_testing"]
+    assert check.main([str(hooked)]) == 1
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""

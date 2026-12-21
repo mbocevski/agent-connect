@@ -7,27 +7,24 @@ another's nor take a key the real message needs."""
 from __future__ import annotations
 
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from agentconnect.runtime import engine as engine_mod
-from agentconnect_harness.cluster import Node
+from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import RelayProxy
 
-GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
+pytestmark = pytest.mark.rust_wired
+
 Proxy = Callable[[Node], RelayProxy]
 
 
-def raw(gid: str) -> bytes:
-    return bytes(base64.urlsafe_b64decode(gid + "=="))
-
-
 async def test_a_relabelled_application_message_is_refused_and_the_real_one_delivered(
-    group: GroupFixture, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy
 ) -> None:
-    (a, b, c), gid = await group(3)
+    (a, b, c), gid = await cluster.group(3, first_host=cluster.sender_host)
     relabelled: list[str] = []
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -36,35 +33,36 @@ async def test_a_relabelled_application_message_is_refused_and_the_real_one_deli
             return [frame]
         # B's name on A's message first, then the message as A sent it.
         relabelled.append(env["msg_id"])
-        return [{**frame, "env": {**env, "sender": b.daemon.mailbox}}, frame]
+        return [{**frame, "env": {**env, "sender": b.mailbox}}, frame]
 
     malicious_relay(c).server_filters.append(relabel)
-    a.daemon.send_message(gid, {"text": "from a"})
+    await a.send(gid, {"text": "from a"})
     await c.adapter.wait_for(lambda: c.adapter.texts(gid) == ["from a"])
     await c.idle()
     (alert,) = c.adapter.of_type("relay_misbehaviour")
     assert alert.data["reason"] == "sender_mismatch"
     (msg_id,) = relabelled
-    assert c.daemon.store.inbox_state(b.daemon.mailbox, msg_id) is None
-    assert c.daemon.store.inbox_state(a.daemon.mailbox, msg_id) is not None
+    assert c.inbox_state(b.mailbox, msg_id) is None
+    assert c.inbox_state(a.mailbox, msg_id) is not None
     assert c.adapter.texts(gid) == ["from a"]
 
 
 async def test_a_relabelled_commit_is_refused_unmerged_and_the_real_one_merged(
-    group: GroupFixture, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy
 ) -> None:
-    (a, b, c), gid = await group(3)
-    epoch = c.daemon.client.epoch(raw(gid))
+    # The policy change is committed through the Python daemon's own call.
+    (a, b, c), gid = await cluster.group(3, first_host=cluster.python_host)
+    epoch = c.epoch(gid)
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
         env = frame.get("env") or {}
         if frame.get("t") != "deliver" or env.get("kind") != "commit":
             return [frame]
-        return [{**frame, "env": {**env, "sender": b.daemon.mailbox}}, frame]
+        return [{**frame, "env": {**env, "sender": b.mailbox}}, frame]
 
     malicious_relay(c).server_filters.append(relabel)
     a.daemon.set_policy(gid, require_verified=True)
-    await c.adapter.wait_for(lambda: c.daemon.client.epoch(raw(gid)) == epoch + 1)
+    await c.wait(lambda: c.epoch(gid) == epoch + 1)
     await c.idle()
     (alert,) = c.adapter.of_type("relay_misbehaviour")
     assert alert.data["reason"] == "sender_mismatch"
@@ -102,14 +100,14 @@ def b64(data: bytes) -> str:
 
 @pytest.mark.parametrize("how", ["epoch", "group", "ct", "welcome", "join", "knock"])
 async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
-    group: GroupFixture, malicious_relay: Proxy, how: str
+    cluster: Cluster, malicious_relay: Proxy, how: str
 ) -> None:
     """The occupancy attack: the relay delivers a frame under the key of
     B's message that the receiver drops before checking its sender (another
     epoch, a group it isn't in, bytes the core refuses, or another kind:
     a Welcome, a join request or a knock), then B's real message. Nothing
     is recorded under the member's key, so the real message is delivered."""
-    (a, b), gid = await group(2)
+    (b, a), gid = await cluster.group(2, first_host=cluster.sender_host)
     planted: list[str] = []
 
     def plant(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -120,7 +118,7 @@ async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
         return [{**frame, "env": _plant(env, how)}, frame]
 
     malicious_relay(a).server_filters.append(plant)
-    b.daemon.send_message(gid, {"text": "from b"})
+    await b.send(gid, {"text": "from b"})
     await a.adapter.wait_for(lambda: a.adapter.texts(gid) == ["from b"])
     await a.idle()
     assert planted
@@ -128,20 +126,20 @@ async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
 
 
 async def test_a_message_relabelled_as_the_receivers_own_is_refused(
-    group: GroupFixture, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     """Under the receiver's own mailbox, another member's message would look
     like the fan-out copy of one it sent: refused, and the real one delivered."""
-    (a, b), gid = await group(2)
+    (a, b), gid = await cluster.group(2, first_host=cluster.sender_host)
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
         env = frame.get("env") or {}
         if frame.get("t") != "deliver" or env.get("kind") != "application":
             return [frame]
-        return [{**frame, "env": {**env, "sender": b.daemon.mailbox}}, frame]
+        return [{**frame, "env": {**env, "sender": b.mailbox}}, frame]
 
     malicious_relay(b).server_filters.append(relabel)
-    a.daemon.send_message(gid, {"text": "from a"})
+    await a.send(gid, {"text": "from a"})
     await b.adapter.wait_for(lambda: b.adapter.texts(gid) == ["from a"])
     await b.idle()
     (alert,) = b.adapter.of_type("relay_misbehaviour")
@@ -149,13 +147,13 @@ async def test_a_message_relabelled_as_the_receivers_own_is_refused(
 
 
 async def test_a_flood_of_relabelled_copies_raises_one_alert(
-    group: GroupFixture, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     """One ciphertext under many forged senders and msg_ids: the alert's id
     comes from the group and epoch, never from the relay's labels (SPEC
     7.1), so the flood raises one alert, and the real message still comes."""
-    (a, b, c), gid = await group(3)
-    forged = [b.daemon.mailbox, c.daemon.mailbox, "x" * 22, "y" * 22]
+    (a, b, c), gid = await cluster.group(3, first_host=cluster.sender_host)
+    forged = [b.mailbox, c.mailbox, "x" * 22, "y" * 22]
 
     def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:
         env = frame.get("env") or {}
@@ -168,20 +166,24 @@ async def test_a_flood_of_relabelled_copies_raises_one_alert(
         return [*copies, frame]
 
     malicious_relay(c).server_filters.append(flood)
-    a.daemon.send_message(gid, {"text": "from a"})
+    await a.send(gid, {"text": "from a"})
     await c.adapter.wait_for(lambda: c.adapter.texts(gid) == ["from a"])
     await c.idle()
     alerts = [e for e in c.adapter.unique_events() if e.type == "relay_misbehaviour"]
     assert [e.data["reason"] for e in alerts] == ["sender_mismatch"]
 
 
+# It makes the Python engine's header check fail on purpose, which goes with
+# the Python runtime; the node's unchecked key space is pinned by the
+# runtime's failed-message vectors.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_copy_failing_before_the_core_takes_no_key_from_the_real_message(
-    group: GroupFixture, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
+    cluster: Cluster, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The last resort: a copy under B's key that fails alone before the
     core checked its sender (here a bug in the header check) is recorded in
     the ``unchecked:`` key space, so B's real message is still delivered."""
-    (a, b), gid = await group(2)
+    (a, b), gid = await cluster.group(2)
     doubled: set[str] = set()
     failed_once: set[str] = set()
     mismatch = engine_mod._header_mismatch
@@ -202,9 +204,9 @@ async def test_a_copy_failing_before_the_core_takes_no_key_from_the_real_message
 
     monkeypatch.setattr(engine_mod, "_header_mismatch", failing)
     malicious_relay(a).server_filters.append(twice)
-    b.daemon.send_message(gid, {"text": "from b"})
+    await b.send(gid, {"text": "from b"})
     await a.adapter.wait_for(lambda: a.adapter.texts(gid) == ["from b"])
     assert failed_once
     for msg_id in failed_once:
-        assert a.daemon.store.inbox_state(f"unchecked:{b.daemon.mailbox}", msg_id) == "failed"
-        assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "done"
+        assert a.inbox_state(f"unchecked:{b.mailbox}", msg_id) == "failed"
+        assert a.inbox_state(b.mailbox, msg_id) == "done"

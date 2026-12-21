@@ -7,7 +7,8 @@ The core's ``test-hooks`` cargo feature adds bindings that only tests may use
 the module function ``_authorize_for_testing``, the node's drop gate,
 ``_arm_drop_gate_for_testing``, ``_drop_gate_for_testing`` and
 ``_open_drop_gate_for_testing``, ``_set_isolation_for_testing``,
-``_in_the_runtime_for_testing``, ``_BUILT_FROM_FOR_TESTING``, the directory
+``_in_the_runtime_for_testing``, the node's inbox read,
+``Node._inbox_state_for_testing``, ``_BUILT_FROM_FOR_TESTING``, the directory
 the extension was built from, which a release wheel must not carry, and a
 test node's seed and clock, ``Node._open_for_testing`` and
 ``Node._advance_for_testing``). Release and reproducible builds leave the
@@ -39,6 +40,7 @@ TEST_HOOKS = (
     b"_BUILT_FROM_FOR_TESTING",
     b"_open_for_testing",
     b"_advance_for_testing",
+    b"_inbox_state_for_testing",
 )
 
 

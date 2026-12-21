@@ -443,6 +443,10 @@ class Node:
         """This instance's mailbox id."""
         return str(self.daemon.mailbox)
 
+    def inbox_state(self, sender: str, msg_id: str) -> str | None:
+        """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
+        return self.daemon.store.inbox_state(sender, msg_id)
+
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
