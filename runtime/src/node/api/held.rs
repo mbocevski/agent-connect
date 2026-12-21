@@ -91,6 +91,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .map(|approved| approved.answer)
     }
 
+    /// An adapter takes back its held send by its hold's id (`withdraw_send`,
+    /// `SendReceipt.withdraw`): dropped as `cancelled` if it is still a
+    /// pending send, nothing otherwise. Tracked: the node's stop waits for
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// `503 busy` once the node is stopping, or `500 internal`.
+    pub fn withdraw_send(self: &std::sync::Arc<Self>, hold_id: &str) -> Result<(), ApiError> {
+        let Some(_tracked) = self.track() else {
+            return Err(super::refuse(503, "busy", "the node is stopping"));
+        };
+        self.held_route(|h| held::withdraw_send(h, hold_id).map_err(RouteError::from))
+            .map(drop)
+    }
+
     /// `POST /v0/approvals/messages/{hid}/reject` (`reject_message`): the
     /// held message is dropped, and the peer isn't told; a rejected send
     /// raises `send_failed`.

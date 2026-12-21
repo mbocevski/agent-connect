@@ -178,6 +178,27 @@ pub fn sent_via(tx: &dyn Tx, group_id: &str, msg_id: &str) -> Result<Option<Stri
         .transpose()
 }
 
+/// Remember that this instance's message `msg_id` in the group went out
+/// through `adapter` (`record_sent_via`), so a reply to it triggers that
+/// adapter; kept if already recorded.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn record_sent_via(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+    adapter: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO sent_via (group_id, msg_id, adapter, at) VALUES (?, ?, ?, ?)",
+        &[t(group_id), t(msg_id), t(adapter), SqlValue::Integer(now)],
+    )
+    .map(drop)
+}
+
 /// The request among `refs` that granted `task_id` to `responder`
 /// (`granting_request`).
 ///

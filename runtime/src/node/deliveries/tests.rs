@@ -800,6 +800,182 @@ async fn a_reply_triggers_the_adapter_that_sent_what_it_answers() {
     assert_eq!(c.calls.load(Ordering::SeqCst), 0, "not the group's");
 }
 
+/// An adapter's send records that adapter in the send's own transaction,
+/// so a reply to its message triggers it, not the first that answers.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_to_an_adapters_send_triggers_that_adapter() {
+    let (_dir, node, group, _timer) = opened();
+    let receipt = node
+        .adapter_send(
+            "b",
+            false,
+            &group,
+            crate::json_object! {"text": "from b"},
+            None,
+            "a2a.message",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!receipt.held);
+    assert_eq!(receipt.hold_id, None);
+    let via = query(
+        &node,
+        &format!(
+            "SELECT adapter FROM sent_via WHERE group_id = '{group}' AND msg_id = '{}'",
+            receipt.msg_id
+        ),
+    );
+    assert_eq!(via, [[text("b")]]);
+    received(
+        &node,
+        &group,
+        "m-0",
+        "a2a.message",
+        "{}",
+        &[&receipt.msg_id],
+    );
+    let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    start(&node, &[&a, &b], &["a", "b"]);
+    settle().await;
+    assert_eq!(addressed(&a), [false]);
+    assert_eq!(addressed(&b), [true], "the adapter that sent it");
+}
+
+/// An adapter's send goes through the agent's policy: a group that holds
+/// the agent's sends for the human holds it too, and the receipt names the
+/// hold, which the adapter can withdraw (cancelled, once).
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapters_send_is_held_as_the_agents_and_can_be_withdrawn() {
+    let (_dir, node, group, _timer) = opened();
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            crate::store::policy::set_safety_overrides(
+                tx,
+                &group,
+                serde_json::json!({"require_approval": "outbound"})
+                    .as_object()
+                    .unwrap(),
+            )
+        })
+        .unwrap();
+    let receipt = node
+        .adapter_send(
+            "a",
+            false,
+            &group,
+            crate::json_object! {"text": "needs the human"},
+            None,
+            "a2a.message",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(receipt.held, "held as the agent's own send is");
+    let hold_id = receipt.hold_id.unwrap();
+    let status = |node: &Native| {
+        query(
+            node,
+            &format!("SELECT status FROM held WHERE hold_id = '{hold_id}'"),
+        )
+    };
+    assert_eq!(status(&node), [[text("pending")]]);
+    node.withdraw_send(&hold_id).unwrap();
+    assert_eq!(status(&node), [[text("cancelled")]]);
+    // Again, or a hold that isn't a pending send: nothing.
+    node.withdraw_send(&hold_id).unwrap();
+    node.withdraw_send("no-such-hold").unwrap();
+    assert_eq!(status(&node), [[text("cancelled")]]);
+}
+
+/// A restricted tier's endpoint sends to its tier's groups only: another
+/// group, as one the agent alone sees, is no such group, and nothing is
+/// queued or recorded.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restricted_adapter_sends_to_its_tiers_groups_only() {
+    let (_dir, node, group, _timer) = opened();
+    let refused = node
+        .adapter_send(
+            "r1",
+            true,
+            &group,
+            crate::json_object! {"text": "out of my tier"},
+            None,
+            "a2a.message",
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+    assert_eq!(
+        query(&node, "SELECT 1 FROM sent_via"),
+        Vec::<Vec<SqlValue>>::new()
+    );
+    write(
+        &node,
+        "UPDATE groups SET tier = 1 WHERE group_id = ?",
+        &[text(&group)],
+    );
+    node.adapter_send(
+        "r1",
+        true,
+        &group,
+        crate::json_object! {"text": "in my tier"},
+        None,
+        "a2a.message",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let hidden = node
+        .adapter_send(
+            "a",
+            false,
+            &group,
+            crate::json_object! {"text": "the agent's"},
+            None,
+            "a2a.message",
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        hidden.code, "not_found",
+        "a tier's group, hidden from the agent"
+    );
+}
+
+/// Once the node is stopping, an adapter's send and withdrawal answer busy
+/// and touch nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapters_send_after_the_stop_answers_busy() {
+    let (_dir, node, group, _timer) = opened();
+    node.stop().await;
+    let late = node
+        .adapter_send(
+            "a",
+            false,
+            &group,
+            crate::json_object! {"text": "late"},
+            None,
+            "a2a.message",
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!((late.status, late.code.as_str()), (503, "busy"));
+    let withdrawn = node.withdraw_send("any").unwrap_err();
+    assert_eq!(withdrawn.code, "busy");
+}
+
 /// An adapter whose agent doesn't answer is never the one triggered by a
 /// message that replies to nothing: the first that answers is.
 #[tokio::test(flavor = "current_thread")]

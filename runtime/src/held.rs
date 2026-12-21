@@ -1024,6 +1024,26 @@ pub fn reject_message<H: HeldRoutes + ?Sized>(
     })
 }
 
+/// An adapter takes back its held send (`withdraw_send`), its request
+/// cancelled: the hold is dropped as `cancelled`, audited, and the send
+/// fails with `cancelled`. Nothing happens to one that isn't a pending
+/// send, or to one the human already decided. The events to notify.
+///
+/// # Errors
+///
+/// The store's failure; the transaction rolls back.
+pub fn withdraw_send<H: HeldRoutes + ?Sized>(
+    host: &H,
+    hold_id: &str,
+) -> Result<Vec<Json>, Failure> {
+    match host.held_row(hold_id)? {
+        Some(row) if row.status == "pending" && row.direction == "out" => {
+            drop_hold(host, &held_of(&row), "cancelled", "cancelled")
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// The group ended (`_drop_group_holds`): its held messages are dropped,
 /// and the agent's own held sends fail with `group_gone`. The events to
 /// notify.

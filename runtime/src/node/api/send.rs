@@ -128,6 +128,34 @@ pub(crate) fn request(
     })
 }
 
+/// What an adapter's send answers (`SendReceipt`): the message's id, and
+/// whether the group's `require_approval` holds it for the human, with the
+/// hold's id to withdraw it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// The message's id.
+    pub msg_id: String,
+    /// Held for the human's approval.
+    pub held: bool,
+    /// The hold's id, when held.
+    pub hold_id: Option<String>,
+}
+
+impl Receipt {
+    /// The receipt of a send the queue answered with `status` (`queued`
+    /// or `held`): a held one names its hold (`_hold_id`).
+    #[must_use]
+    pub fn of(group_id: &str, msg_id: String, status: &str) -> Self {
+        let held = status == "held";
+        let hold_id = held.then(|| crate::held::hold_id(group_id, "out", &msg_id));
+        Self {
+            msg_id,
+            held,
+            hold_id,
+        }
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `POST /v0/groups/{gid}/messages` (`_send`): queue a message in the
     /// group, as the human for the human token and as the agent otherwise.
@@ -184,6 +212,88 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Ok(Queued::Done(msg_id, status)) => self
                     .send_result(t, &message, msg_id, status)
                     .map_err(Stop::Storage),
+                Ok(Queued::Refused(e)) => Err(Stop::Refused(e)),
+                Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
+            };
+            (answer, seam)
+        })
+    }
+
+    /// An adapter's send (`Engine._outbound_for`, `adapter_send`): the
+    /// agent's send of `body`, through the same queue and policy as the
+    /// agent's own (safety, holds, the floor, mentions), to a group the
+    /// adapter sees (a restricted tier's endpoint, its tier's groups only;
+    /// any other, the groups the agent sees), recording in the send's own
+    /// transaction that `adapter` sent it (`sent_via`), so a reply to it
+    /// triggers that adapter. Tracked: the node's stop waits for it.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for a group the adapter doesn't see; the queue's
+    /// refusals, as the agent's send meets them; `503 busy` once the
+    /// node is stopping; `500 internal`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adapter_send(
+        self: &std::sync::Arc<Self>,
+        adapter: &str,
+        restricted: bool,
+        group_id: &str,
+        body: Json,
+        to: Option<Vec<String>>,
+        kind: &str,
+        reply_to: Option<Vec<String>>,
+        addressee: Option<Vec<String>>,
+        instance: Option<String>,
+    ) -> Result<Receipt, ApiError> {
+        let Some(_tracked) = self.track() else {
+            return Err(refuse(503, "busy", "the node is stopping"));
+        };
+        let message = Message {
+            group_id: group_id.to_owned(),
+            body,
+            to,
+            kind: kind.to_owned(),
+            origin: "agent".to_owned(),
+            reply_to,
+            internal: false,
+            addressee,
+            floor_grant: false,
+            daemon_control: false,
+            instance,
+        };
+        self.route(|t| {
+            let seen = t
+                .stored(|tx| groups::flags(&*tx, group_id))
+                .map(|flags| {
+                    if restricted {
+                        groups::restricted(flags)
+                    } else {
+                        !groups::hidden(flags)
+                    }
+                })
+                .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)));
+            match seen {
+                Ok(true) => {}
+                Ok(false) => {
+                    let gone = refuse(404, "not_found", "no such active group");
+                    return (Err(Stop::Refused(gone)), None);
+                }
+                Err(e) => return (Err(e), None),
+            }
+            let (queued, seam) = t.queue_message_seamed(&message);
+            let answer = match queued {
+                Ok(Queued::Done(msg_id, status)) => t
+                    .stored(|tx| {
+                        crate::store::tasks::record_sent_via(
+                            tx,
+                            group_id,
+                            &msg_id,
+                            adapter,
+                            t.now_secs(),
+                        )
+                    })
+                    .map(|()| Receipt::of(group_id, msg_id, status))
+                    .map_err(|f| Stop::Storage(StorageError::Backend(f.reason))),
                 Ok(Queued::Refused(e)) => Err(Stop::Refused(e)),
                 Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
             };
