@@ -553,7 +553,11 @@ withdraw that forgets it must happen inside the step that ends the
 connection, for the reason the previous amendment gives for the queue: a
 Python adapter's withdraw comes after the commit and leaves a window in
 which the agent can still be shown a withdrawn message. The context is the
-only part of A2A's state that withdraw touches.
+only part of A2A's state that withdraw touches. The other way round, a keep
+checks in its own transaction that the message may still reach the agent
+(its inbox row pending, its sender's connection not ending): a keep that
+races a revoke either commits first, and the revoke withdraws it, or finds
+the revoke committed, and keeps nothing.
 
 Rejected: keeping the context in Python with its withdraw after the commit,
 which adds that window to the security model.
