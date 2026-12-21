@@ -1,0 +1,5 @@
+{
+  "description": "What an adapter's send answers and records, as the Python engine does it (Engine._outbound_for over adapter_send), over seeded worlds of a plain, a hidden, a restricted tier's and a hidden tier's group and adapters plain and restricted: each send's receipt (its id, whether held, the hold's id) or refusal, and the sent_via rows after it. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/adapter_send.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/adapter_send_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
