@@ -235,13 +235,7 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     // list is empty, and that pins every route as served.
     assert_eq!(
         not_ported(),
-        [
-            "_deliveries",
-            "_deliveries_ack",
-            "_deliveries_release",
-            "_floor",
-            "_send"
-        ]
+        ["_deliveries", "_deliveries_ack", "_deliveries_release"]
     );
     for entry in routes::table()
         .iter()
