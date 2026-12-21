@@ -11,6 +11,7 @@
 //! cross into the host, so a proof never outlives the request that gave it.
 
 mod adapters;
+mod approvals;
 mod events;
 mod group_admin;
 mod group_create;
