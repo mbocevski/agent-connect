@@ -476,6 +476,27 @@ def test_a_test_build_writes_its_nodes_records_to_stderr_when_asked(
     assert re.fullmatch(r"[0-9a-f]{8}", str(started["identity"]))
 
 
+def test_a_nodes_records_to_a_stderr_nobody_reads_never_stop_it(tmp_path: Path) -> None:
+    """A record that can't be written (stderr a pipe whose reader is gone,
+    so each write fails) is dropped: the node starts, logs and stops as it
+    would, and nothing unwinds through the code that logged it."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _EXIT_WITH_A_TEST_NODE_OPEN, str(tmp_path / "data")],
+            stdout=subprocess.PIPE,
+            stderr=write,
+            text=True,
+            timeout=60,
+            check=False,
+            env={**os.environ, "AC_TEST_NODE_LOG": "1"},
+        )
+    finally:
+        os.close(write)
+    assert (done.returncode, done.stdout.strip()) == (0, "started")
+
+
 async def test_a_test_nodes_stop_ends_on_its_test_clock(tmp_path: Path) -> None:
     """A test node's stop ends without the test moving its clock: the stop
     drives the node's timer while it is under way."""

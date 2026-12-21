@@ -2284,15 +2284,20 @@ fn supports_protocol(v: u32) -> bool {
 /// stderr as one JSON line, redacted as the runtime redacts it
 /// (`agentconnect_runtime::log`: identifiers as hid tags, content fields
 /// replaced). Unstamped: a test node's time is the clock its test drives,
-/// and the lines are in the order they were written. Without the feature
-/// neither this nor the variable's name is in the extension
+/// and the lines are in the order they were written. A line that can't be
+/// written (stderr closed, a pipe nobody reads) is dropped: a logger never
+/// panics through the node code that logged. Without the feature neither
+/// this nor the variable's name is in the extension
 /// (scripts/check_wheel_hooks.py fails a wheel that has it).
 #[cfg(feature = "test-hooks")]
 fn log_nodes_to_stderr_if_asked() {
+    use std::io::Write;
     if std::env::var_os("AC_TEST_NODE_LOG").is_some_and(|v| v == "1") {
         let collector = agentconnect_runtime::log::Collector::new(
             tracing::Level::INFO,
-            |record: agentconnect_runtime::log::Record| eprintln!("{}", record.line("")),
+            |record: agentconnect_runtime::log::Record| {
+                let _ = writeln!(std::io::stderr().lock(), "{}", record.line(""));
+            },
         );
         // Already set in this process (a second load): the first one stays.
         let _ = tracing::subscriber::set_global_default(collector);

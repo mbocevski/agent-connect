@@ -644,9 +644,12 @@ scenarios are in `harness/tests/`.
   fails a wheel that does. Off by default. The records are the runtime's
   redacted ones (identifiers as hid tags), with an empty `timestamp`: a
   test node's time is the test clock, and the lines are in the order
-  written. Every Rust node in the run writes to the same stderr; tell them
-  apart by the `identity` of each one's `daemon_started`, which is
-  `agentconnect.log.hid(node.me)`. For example:
+  written. An error's text is logged as it reads, and any dependency that
+  logs through `tracing` at info or above is included: the stream is for
+  test runs, on test data, never for a node with real keys. A line that
+  can't be written is dropped. Every Rust node in the run writes to the
+  same stderr; tell them apart by the `identity` of each one's
+  `daemon_started`, which is `agentconnect.log.hid(node.me)`. For example:
   `AC_TEST_NODE_LOG=1 scripts/ram-tmp.sh uv run pytest harness/tests/test_succession.py`.
 - **Fakes for days-long behaviour.** The daemon tier runs a listing's whole
   life (renewal at half-life, key deletion, token expiry) on the fake clock
