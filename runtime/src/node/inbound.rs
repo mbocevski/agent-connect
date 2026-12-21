@@ -647,8 +647,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         self.inbound.gave_up.load(Ordering::SeqCst)
     }
 
+    /// The application messages held for this drain may go: the outbox is
+    /// woken (`_outbox_wake.set()`), not left asleep to the hold's end.
     fn caught_up(&self, connection: u64) {
         self.inbound.caught_up.store(connection, Ordering::SeqCst);
+        self.wake_outbox();
     }
 
     fn wake_groups(&self) {
