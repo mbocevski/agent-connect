@@ -2850,6 +2850,39 @@ def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - o
     sql(history, OWNER_DOMAIN, ids["erin"], now - 400 * 86_400)
     sql(history, OWNER_DOMAIN, ids["frank"], now - 400 * 86_400)
     step("purge")
+    # The introductions' purge alone is due: the next pass wakes for the
+    # first to go (its expiry plus 300 s), the purge takes it, and the next
+    # pass is due for the other.
+    for table in (
+        "knock_requests",
+        "knocks",
+        "knock_ledger",
+        "owner_domain_fetches",
+        "auto_connections",
+        "owner_domain_history",
+    ):
+        sql(f"DELETE FROM {table}")  # noqa: S608 - the fixture's own tables
+    intro = (
+        "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, introduced, "
+        "issued_at, expires_at, origin, object, sig_key, received_at, status) "
+        "VALUES (?, 'g-intro', ?, '0000000000000001', ?, ?, ?, 'human', ?, ?, ?, 'unused')"
+    )
+    for intro_id, expires in (("intro-gone", now - 400), ("intro-later", now + 100)):
+        sql(
+            intro,
+            intro_id,
+            ids["alice"],
+            ids["bob"],
+            expires - 3_600,
+            expires,
+            {"blob": _b64(b"{}")},
+            # One seeded byte, repeated, as the knocks' blobs above.
+            {"blob": _b64(bytes([9]) * 32)},
+            expires - 3_600,
+        )
+    step("next_due")
+    step("purge")
+    step("next_due")
     return cases
 
 
