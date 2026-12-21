@@ -2836,6 +2836,20 @@ def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - o
     seed(17, "grace", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
     step("pass", stands=True)
     step("pass", stands=True)
+    # The owner domains' history a live connection rests on stays however
+    # old it is, and so does the connection; a stranger's row as old goes.
+    sql(
+        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+        "rule_hash, approved_at, owner_domain, directory, name) VALUES ('g-live', ?, 'od', "
+        "'owner_domain', 'knock', 'kn-live', 'h-od', ?, ?, 'directory.example.org', "
+        "'old-listing')",
+        ids["erin"],
+        now - 500 * 86_400,
+        OWNER_DOMAIN,
+    )
+    sql(history, OWNER_DOMAIN, ids["erin"], now - 400 * 86_400)
+    sql(history, OWNER_DOMAIN, ids["frank"], now - 400 * 86_400)
+    step("purge")
     return cases
 
 
