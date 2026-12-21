@@ -2251,6 +2251,23 @@ def _svc_widening_outside_the_mode(s: ServiceScenario) -> None:
     s.commit({**wider, "hash": s.preview(wider)})
 
 
+def _svc_door_then_pin(s: ServiceScenario) -> None:
+    """A pin covering X was disabled when X knocked, so an open door's rule
+    connected it. Enabling the pin moves that connection (it widens, so
+    only in the mode); unpinning Y from the disabled pin narrows: it moves
+    nothing, even outside the mode, and X's connection stays as it was."""
+    _s_group(s, S_GROUPS[0])
+    s.create("pinned", "pinned", fields=_pins(S_X, S_Y))
+    s.disable("pinned")
+    _s_auto(s, S_GROUPS[0], S_X, "door", "open", request_id="k1", expires_at=S_NOW + 600)
+    enable = {"action": "enable", "name": "pinned"}
+    s.preview(enable)
+    s.gate(active=False)
+    s.preview(enable)
+    narrow = {"action": "change", "name": "pinned", "fields": _pins(S_X)}
+    s.commit({**narrow, "hash": s.preview(narrow)})
+
+
 S_STORIES = (
     _svc_create_and_checks,
     _svc_hash_binding,
@@ -2262,6 +2279,7 @@ S_STORIES = (
     _svc_one_hop_elsewhere,
     _svc_accept_agent,
     _svc_widening_outside_the_mode,
+    _svc_door_then_pin,
 )
 
 
