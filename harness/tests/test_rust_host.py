@@ -4,6 +4,7 @@ when the cluster's does."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 
 import pytest
@@ -41,6 +42,40 @@ async def test_a_rust_node_joins_a_python_nodes_group_and_records_its_message(
     assert d.addressed_to_me
     assert d.scope == "Plan the offsite"
     assert d.trust_state["members"] == 2
+
+
+async def test_a_rust_node_records_its_events_as_the_agent_reads_them(cluster: Cluster) -> None:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b")
+    c = await cluster.node("c", host="daemon")
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await cluster.invite(a, c, gid)
+    (joined,) = b.adapter.of_type("joined")
+    assert joined.group_id == gid
+    (member,) = b.adapter.of_type("member_joined")
+    assert member.data["identity"] == c.me
+    # Read again, nothing is recorded twice.
+    assert b.adapter.unique_events() == b.adapter.events
+    assert len({e.event_id for e in b.adapter.events}) == len(b.adapter.events)
+
+
+async def test_a_wait_on_a_rust_nodes_events_sees_one_that_lands_later(cluster: Cluster) -> None:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b")
+    c = await cluster.node("c", host="daemon")
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    # The wait starts before c joins: no delivery wakes it, only the event.
+    joined = asyncio.ensure_future(
+        b.adapter.wait_for(lambda: bool(b.adapter.of_type("member_joined")))
+    )
+    await asyncio.sleep(0)
+    assert not joined.done()
+    await cluster.invite(a, c, gid)
+    await asyncio.wait_for(joined, 2)
 
 
 @pytest.mark.rust_pending("the node's router doesn't serve _send yet")

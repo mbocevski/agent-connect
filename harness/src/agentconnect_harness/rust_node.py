@@ -21,16 +21,19 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import agentconnect_core as ac
-from agentconnect.adapter import Delivery, RecordingAdapter
+from agentconnect.adapter import Delivery, Event, RecordingAdapter
 from agentconnect.clock import FakeClock
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
 
-#: How often a wait reads the node again: it has no pulse to wait on.
-POLL = 0.001
+#: How often a wait reads the node again: it has no pulse to wait on. Each
+#: read is a request to the node, and a wait also wakes on a frame through a
+#: relay proxy or a recorded delivery: often enough to keep a scenario
+#: moving, seldom enough not to load the machine with requests.
+POLL = 0.02
 
 #: How long one take from the delivery queue waits before the recorder
 #: takes again: short, so nothing of a test's node waits long after it.
@@ -97,6 +100,50 @@ def delivery_of(payload: dict[str, Any]) -> Delivery:
     )
 
 
+class RustRecording(RecordingAdapter):
+    """A recording adapter for the Rust node: ``deliveries`` from its
+    delivery queue (:meth:`RustNode._record`), and ``events`` read from its
+    events route as the agent reads them, each time they are looked at: the
+    node has no adapter hook to hand them over."""
+
+    def __init__(self, read: Callable[[int], list[dict[str, Any]]]) -> None:
+        self._read = read
+        self._events: list[Event] = []
+        self._after = 0
+        super().__init__()
+
+    @property
+    @override
+    def events(self) -> list[Event]:
+        for row in self._read(self._after):
+            self._after = int(row["seq"])
+            self._events.append(
+                Event(row["type"], row["group_id"], dict(row["data"]), row["event_id"])
+            )
+        return self._events
+
+    @events.setter
+    @override
+    def events(self, value: list[Event]) -> None:
+        self._events = value
+
+    @override
+    async def wait_for(self, predicate: Callable[[], bool], within: float = 5.0) -> None:
+        """Wait until ``predicate`` holds: read again on a recorded delivery
+        and every :data:`POLL` seconds, as a new event on the node pokes
+        nothing here (TESTING.md: polled, under a limit)."""
+
+        async def loop() -> None:
+            while True:
+                self._changed.clear()  # before checking: no poke is lost
+                if predicate():
+                    return
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._changed.wait(), POLL)
+
+        await asyncio.wait_for(loop(), within)
+
+
 class ApiCallError(Exception):
     """A local-API call answered with an error: its status and body."""
 
@@ -121,12 +168,28 @@ class RustNode:
     host: str = "rust"
     peers: list[Any] = field(default_factory=list, repr=False, compare=False)
     native: ac.Node | None = None
-    #: What the node's delivery queue handed over, as a Python host's
-    #: recording adapter records it (only ``deliveries``: no events).
-    adapter: RecordingAdapter = field(default_factory=RecordingAdapter)
+    #: What the node handed over, as a Python host's recording adapter
+    #: records it: its delivery queue's messages and its events.
+    adapter: RustRecording = field(init=False, repr=False)
     _recording: asyncio.Task[None] | None = field(default=None, repr=False)
     # A short directory for the API socket: pytest's paths can be too long.
     _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
+
+    def __post_init__(self) -> None:
+        self.adapter = RustRecording(self._events_after)
+
+    def _events_after(self, after: int) -> list[dict[str, Any]]:
+        """The events past ``after``, every page of them, as the agent reads
+        them; none while the node is stopped."""
+        rows: list[dict[str, Any]] = []
+        while self.native is not None:
+            page = self.api_now("GET", f"/v0/events?after={after}", scope="agent")
+            batch = [] if page is None else list(page["events"])
+            if not batch:
+                break
+            rows += batch
+            after = int(batch[-1]["seq"])
+        return rows
 
     @property
     def socket(self) -> Path:
