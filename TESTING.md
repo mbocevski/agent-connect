@@ -455,6 +455,17 @@ runtime runtime.lcov` lists, by file, the lines no test ran, counted as the
 ratchet counts them; with `--since origin/main` only the lines a branch changed
 or added. So a failing ratchet needs no coverage run of your own.
 
+**What a pull request adds.** The ratchet lets each pull request spend a little
+of the margin, so a pull request's run also runs `scripts/cov_diff.py`: of the
+lines the pull request adds or changes in a Rust crate's code that a test could
+run, it fails when more than 8 are uncovered and they are more than 2% of those
+lines. Test code isn't counted (files under `tests/`, `tests.rs`, and everything
+from a file's first `#[cfg(test)]` module on). It lists the uncovered lines as
+`file:line`, so the fix is a test over that behaviour. There is no exemption:
+a pull request with real defensive code adds a test or restructures. Only a
+pull request's run has a base to compare with; trains and `main` don't run it.
+The ratchet stays as the backstop.
+
 The one reset so far: the `runtime` baseline went from 99.55% to the measured 99.33% on
 2026-12-20, by the owner's decision. The runtime had been ported in many pull requests
 that each added untested lines (defensive arms their callers rule out, arguments of

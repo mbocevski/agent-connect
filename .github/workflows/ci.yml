@@ -211,6 +211,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The merge commit of a pull request and its first parent, the base
+          # the coverage of what the change adds is measured against.
+          fetch-depth: 2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -221,6 +224,10 @@ jobs:
           tool: just,cargo-nextest,cargo-llvm-cov,cargo-deny
       - run: just deny
       - run: just cov-rust
+        env:
+          # Only a pull request has a base to measure against: a train, a
+          # merge group and a push to `main` hold what it already passed.
+          AC_COV_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
       # The reports the ratchet read, kept whether it passed or not: they say
       # which lines of a branch no test ran, without a coverage run of its own.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

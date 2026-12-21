@@ -220,9 +220,16 @@ cov-rust-branch:
 # Coverage with gates
 cov: cov-rust cov-py
 
-# Coverage floors and the ratchet against coverage-baseline.json (the Rust components by source line, scripts/cov_ratchet.py)
+# Coverage floors and the ratchet against coverage-baseline.json (the Rust components by source line, scripts/cov_ratchet.py); with AC_COV_BASE set (a pull request's run: HEAD^1 of the merge commit) also what the change adds that no test ran (scripts/cov_diff.py). Both run, and either fails the recipe.
 cov-rust: _cov-rust-run
-    uv run --no-project python scripts/cov_ratchet.py check --old core={{out}}/cov/core.json --old runtime={{out}}/cov/runtime.json --old relay={{out}}/cov/relay.json --old directory={{out}}/cov/directory.json core={{out}}/cov/core.lcov runtime={{out}}/cov/runtime.lcov relay={{out}}/cov/relay.lcov directory={{out}}/cov/directory.lcov
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    uv run --no-project python scripts/cov_ratchet.py check --old core={{out}}/cov/core.json --old runtime={{out}}/cov/runtime.json --old relay={{out}}/cov/relay.json --old directory={{out}}/cov/directory.json core={{out}}/cov/core.lcov runtime={{out}}/cov/runtime.lcov relay={{out}}/cov/relay.lcov directory={{out}}/cov/directory.lcov || status=$?
+    if [[ -n "${AC_COV_BASE:-}" ]]; then
+        uv run --no-project python scripts/cov_diff.py --base "$AC_COV_BASE" core={{out}}/cov/core.lcov runtime={{out}}/cov/runtime.lcov relay={{out}}/cov/relay.lcov directory={{out}}/cov/directory.lcov || status=$?
+    fi
+    exit "$status"
 
 cov-py: _cov-py-run
     uv run --no-project python scripts/cov_ratchet.py check python={{out}}/cov/python.json
