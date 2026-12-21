@@ -354,7 +354,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(registry) = self.adapters.registry().cloned() else {
             return Err(super::internal("adapters_not_started"));
         };
-        let until = self.clock.now() + Duration::from_secs(VIEW_BEHIND_WAIT_SECS);
+        let until = self.timer.now() + Duration::from_secs(VIEW_BEHIND_WAIT_SECS);
         loop {
             let pulsed = self.pulsed();
             tokio::pin!(pulsed);
@@ -636,14 +636,28 @@ mod tests {
         std::sync::Arc<crate::platform::ManualTimer>,
         String,
     ) {
+        removed_in_the_core_only_at(key, std::time::Duration::ZERO)
+    }
+
+    /// [`removed_in_the_core_only`], the node's clock `behind` its timer's.
+    fn removed_in_the_core_only_at(
+        key: &str,
+        behind: std::time::Duration,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
+        std::sync::Arc<crate::platform::ManualTimer>,
+        String,
+    ) {
         use crate::platform::{FakeClock, ManualTimer, MemoryKeyStore, Spawn, TokioSpawn};
         use agentconnect_core::group::Client;
         use agentconnect_core::invite::InviteMeta;
         use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
         use std::sync::Arc;
 
-        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
-        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let start = Duration::from_hours(482_136);
+        let clock = Arc::new(FakeClock::new(start.checked_sub(behind).unwrap()));
+        let timer = Arc::new(ManualTimer::new(Arc::new(FakeClock::new(start))));
         let (dir, node, group) = crate::node::test_support::node_on_keys(
             clock,
             Arc::clone(&timer),
@@ -768,6 +782,18 @@ mod tests {
         timer.advance(Duration::from_secs(VIEW_BEHIND_WAIT_SECS));
         let e = view.await.unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (500, "internal"));
+    }
+
+    /// The wait's deadline is the timer's own time, whatever the node's
+    /// clock says: a node whose clock is behind its timer's (a test node on
+    /// a fake clock and the system's timer) still waits for the row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_view_waits_by_the_timers_time() {
+        let (_dir, node, _timer, group) =
+            removed_in_the_core_only_at("view/behind", Duration::from_hours(24));
+        let view = node.group_info(&Caller::Agent, &group);
+        tokio::pin!(view);
+        assert!(waiting(&mut view).await);
     }
 
     /// A group the store holds and the core doesn't, with nothing of it
