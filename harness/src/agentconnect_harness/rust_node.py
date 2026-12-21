@@ -558,6 +558,11 @@ class RustNode:
         return int(info["epoch"]) >= epoch or str(info["status"]) != "active"
 
     @property
+    def link_connected(self) -> bool:
+        """Whether the relay link is up, as the node's status says it."""
+        return bool((self.api_now("GET", "/v0/status") or {})["relay"]["connected"])
+
+    @property
     def outbox_queued(self) -> int:
         """How many outbox rows wait to go, as the node's status counts them."""
         return int((self.api_now("GET", "/v0/status") or {})["outbox_queued"])

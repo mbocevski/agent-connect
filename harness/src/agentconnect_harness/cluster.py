@@ -568,6 +568,11 @@ class Node:
         return self.daemon.group_info(group_id)
 
     @property
+    def link_connected(self) -> bool:
+        """Whether the relay link is up, as the daemon's status says it."""
+        return bool(self.daemon.link.connected)
+
+    @property
     def outbox_queued(self) -> int:
         """How many outbox rows wait to go, as the daemon's status counts them."""
         return len(self.daemon.store.outbox())

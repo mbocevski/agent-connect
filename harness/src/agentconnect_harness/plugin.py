@@ -215,7 +215,7 @@ def advance(cluster: Cluster) -> Callable[[float], Awaitable[None]]:
 def partition() -> Callable[[Node], Awaitable[None]]:
     async def cut(node: Node) -> None:
         await node.proxy.cut()
-        await node.wait(lambda: not node.daemon.link.connected)
+        await node.wait(lambda: not node.link_connected)
 
     return cut
 
@@ -226,9 +226,9 @@ def heal(advance: Callable[[float], Awaitable[None]]) -> Callable[[Node], Awaita
         node.proxy.heal()
         # The daemon waits out its reconnect backoff on the fake clock.
         for _ in range(20):
-            if node.daemon.link.connected:
+            if node.link_connected:
                 return
-            await node.wait(lambda: node.daemon.link.connected or node.clock.sleepers > 0)
+            await node.wait(lambda: node.link_connected or node.clock.sleepers > 0)
             await advance(60)
         await node.connected()
 

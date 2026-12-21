@@ -32,8 +32,10 @@ TIMERS = "the test node's timers don't follow the test clock yet"
 UNCHECKED = "an unchecked succession commit is built only by a Python node's core client"
 RAW_VOTE = "a member's signed vote is read only from a Python node's store"
 NO_UPDATE = "an admin's own Update can't be asked for through the node's local API"
-SENT_INNER = "a hand-made group message is sent only through a Python node's outbox"
 API_SERVER = "the scenario serves a Python daemon's API and calls it with its client"
+RESTART = "the harness can't restart a node on the Rust runtime yet"
+MARKER = "the succession's queued and due markers are kept only in a Python node's store"
+SIGNED = "a vote is signed by hand only with a Python node's identity"
 
 
 def raw(gid: str) -> bytes:
@@ -62,6 +64,11 @@ def human(node: Node, gid: str, kind: str) -> list[dict[str, Any]]:
 
 def agent(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
+
+
+def now(cluster: Cluster) -> int:
+    """The cluster's time, every node's, in unix seconds."""
+    return cluster.clock.unix_millis() // 1000
 
 
 def kept(node: Node, gid: str) -> list[tuple[str, str]]:
@@ -215,7 +222,7 @@ async def test_old_votes_dont_apply_after_ownership_returns(cluster: Cluster) ->
     assert policy(c, gid)["owner"] == o.me
 
 
-@pytest.mark.rust_pending(TIMERS)
+@pytest.mark.rust_pending(RESTART)
 async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
 ) -> None:
@@ -236,7 +243,7 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     assert len(b.daemon.store.outbox()) == queued
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     due = c.succession(gid)["commit_due"]
-    assert 30 <= due - c.daemon.now() <= 120
+    assert 30 <= due - now(cluster) <= 120
     for _ in range(5):
         if policy(c, gid)["owner"] == c.me:
             break
@@ -245,7 +252,7 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     assert policy(a, gid)["owner"] == c.me
 
 
-@pytest.mark.rust_pending(TIMERS)
+@pytest.mark.rust_pending(MARKER)
 async def test_a_vote_for_another_candidate_waits_out_the_delay(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
 ) -> None:
@@ -328,7 +335,7 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     await b.succession_vote(gid, d.me)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     due = c.succession(gid)["commit_due"]
-    await advance(due - c.daemon.now() - 10)
+    await advance(due - now(cluster) - 10)
     # Ten seconds before it, o -> d loses its quorum (a votes again) and
     # o -> c reaches one (d and a).
     await d.succession_vote(gid, c.me)
@@ -374,7 +381,7 @@ async def commits_after_its_delay(nodes: list[Node], gid: str, advance: Advance)
 
 
 @pytest.mark.parametrize("pair", [False, True], ids=["pairless", "pair_without_quorum"])
-@pytest.mark.rust_pending(TIMERS)
+@pytest.mark.rust_pending(MARKER)
 async def test_a_queued_commit_with_nothing_to_commit_frees_the_round(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut, pair: bool
 ) -> None:
@@ -396,7 +403,7 @@ async def test_a_queued_commit_with_nothing_to_commit_frees_the_round(
     await commits_after_its_delay(nodes, gid, advance)
 
 
-@pytest.mark.rust_pending(TIMERS)
+@pytest.mark.rust_pending(MARKER)
 async def test_a_due_row_an_older_daemon_kept_reads_as_none(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
 ) -> None:
@@ -405,7 +412,7 @@ async def test_a_due_row_an_older_daemon_kept_reads_as_none(
     # One due time for the whole group, as an older daemon kept it: read as
     # no row, so the timer starts the pair's delay again, and it commits.
     round_ = int(policy(c, gid).get("succession_round", 0))
-    row = {"round": round_, "due": c.daemon.now() + 60}
+    row = {"round": round_, "due": now(cluster) + 60}
     c.daemon.store.kv_set(f"succession/due/{gid}", json.dumps(row))
     assert c.succession(gid)["commit_due"] is None
     assert c.daemon.succession.check(gid) is not None
@@ -512,7 +519,7 @@ async def test_the_human_api_votes_withdraws_and_shows_votes(
             await server.stop()
 
 
-@pytest.mark.rust_pending(SENT_INNER)
+@pytest.mark.rust_pending(RAW_VOTE)
 async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
     cluster: Cluster, advance: Advance
 ) -> None:
@@ -589,7 +596,7 @@ async def test_two_votes_in_one_second_keep_the_second_everywhere(cluster: Clust
     await b.wait(lambda: kept(b, gid) == [(a.me, b.me)])
 
 
-@pytest.mark.rust_pending(SENT_INNER)
+@pytest.mark.rust_pending(SIGNED)
 async def test_two_instances_votes_in_one_second_keep_the_same_one_everywhere(
     cluster: Cluster,
 ) -> None:
