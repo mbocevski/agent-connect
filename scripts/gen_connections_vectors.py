@@ -1246,6 +1246,34 @@ class RevokeScenario(Scenario):
         self.run("sql", folded, lambda: self.exec_sql(folded))
         self.fetched(org, None)
         self.recheck([org])
+        # One identity connected on two listings by two rules of the same
+        # domain; the file then vouches for it on one listing only. The
+        # re-check ends the other connection, and only that one, and says
+        # so with does_not_vouch.
+        self.engine.clock += 1000
+        identity, directory, kept = listing
+        dropped = f"{kept}-two"
+        second: list[Any] = [
+            "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, "
+            "profile, purpose, fields) VALUES ('domains-two', 'owner_domain', 1, 0, 0, '{}', "
+            "'standard', NULL, ?)",
+            [json.dumps({"domains": [org], "on_revoke": "remove"})],
+        ]
+        self.run("sql", second, lambda: self.exec_sql(second))
+        self.owned("g0", "domains", (identity, directory, kept), member=True)
+        self.owned("g1", "domains-two", (identity, directory, dropped), member=True)
+        moved: list[Any] = [
+            "UPDATE auto_connections SET owner_domain = ? "
+            "WHERE rule = 'domains-two' AND ended_at IS NULL",
+            [org],
+        ]
+        self.run("sql", moved, lambda: self.exec_sql(moved))
+        narrowed = {
+            "v": 0,
+            "identities": [{"identity": identity, "listings": [f"{directory}/a/{kept}"]}],
+        }
+        self.fetched(org, json.dumps(narrowed).encode())
+        self.recheck([org])
 
 
 def revoke_vectors() -> dict[str, Any]:
