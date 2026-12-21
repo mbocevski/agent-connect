@@ -1,0 +1,5 @@
+{
+  "description": "What the Python's local API answers the knocker's routes and the human's owner-domain claim (POST /v0/knocks/inspect, POST /v0/knocks, GET /v0/knocks, GET and POST /v0/trust/claim-domain), routed, admitted and run by agentconnect.runtime.api.ApiServer on a copy of testdata/data-dir with no directory reachable, one case after another: each case's token by kind only, its socket, the separate-OS-user gate's verdicts and its body, and the status and JSON answered; the Rust node, its listing manager and knocker started, answers each alike. No case reaches a directory: the admission cases of a route that would carry a body refused past admission. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_routes_knocks.py, with _api_routes.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its router (runtime/tests/api_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
