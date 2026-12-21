@@ -13,7 +13,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::super::gate::OpenGate;
+use super::super::gate::{OpenGate, PeerCred};
 use super::super::pending::{EVICT_AFTER_MS, MAX_PENDING};
 use super::*;
 use crate::platform::{FakeClock, ManualTimer};
@@ -107,13 +107,26 @@ struct Up {
 }
 
 fn up() -> Up {
+    up_with(Arc::new(OpenGate))
+}
+
+fn data_dir() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir(&data).unwrap();
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, data)
+}
+
+fn timer() -> Arc<ManualTimer> {
     let clock = Arc::new(FakeClock::new(Duration::from_secs(1_766_000_000)));
-    let timer = Arc::new(ManualTimer::new(clock));
-    let server = Server::start_tcp(0, &data, Echo, Arc::new(OpenGate), Arc::clone(&timer)).unwrap();
+    Arc::new(ManualTimer::new(clock))
+}
+
+fn up_with(gate: Arc<dyn Gate>) -> Up {
+    let (dir, data) = data_dir();
+    let timer = timer();
+    let server = Server::start_tcp(0, &data, Echo, gate, Arc::clone(&timer)).unwrap();
     let port = server
         .address()
         .rsplit(':')
@@ -146,8 +159,17 @@ async fn connect(
     port: u16,
     pin: Vec<u8>,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    connect_with(port, pin, rustls::DEFAULT_VERSIONS).await
+}
+
+/// [`connect`], offering only `versions`.
+async fn connect_with(
+    port: u16,
+    pin: Vec<u8>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Pinned { pin }))
@@ -366,4 +388,126 @@ async fn the_stop_ends_the_renewal_and_keeps_the_files() {
             .collect::<Vec<_>>()
     );
     let _ = UNIX_EPOCH;
+}
+
+/// A client that offers TLS 1.2 only is served: 1.2 or later, as the
+/// Python server's context allows.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tls12_client_is_served() {
+    let up = up();
+    let mut tls = connect_with(up.port, pin(&up.data), &[&rustls::version::TLS12])
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
+    let head = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", up.port);
+    tls.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tls.read_to_end(&mut answer).await;
+    assert_eq!(status(&String::from_utf8(answer).unwrap()), "200");
+    up.server.stop().await;
+}
+
+/// Refuses every connection.
+struct Closed;
+
+impl Gate for Closed {
+    fn admit(&self, _: Option<PeerCred>, _: bool) -> Option<super::super::gate::Admitted> {
+        None
+    }
+
+    fn restricted_socket(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn publish(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn publish_restricted(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection the gate refuses is closed with nothing written: no
+/// plaintext refusal on the TLS port.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_connection_is_closed_silently() {
+    let up = up_with(Arc::new(Closed));
+    let mut raw = TcpStream::connect((HOST, up.port)).await.unwrap();
+    let mut got = Vec::new();
+    let _ = raw.read_to_end(&mut got).await;
+    assert!(got.is_empty(), "{got:?}");
+    up.server.stop().await;
+}
+
+/// A certificate file that isn't private stops the start, as the
+/// permission it is: nothing listens.
+#[tokio::test(flavor = "current_thread")]
+async fn a_loose_certificate_file_stops_the_start() {
+    let (_dir, data) = data_dir();
+    tls::ensure(&data, timer().now()).unwrap();
+    let key = data.join(tls::KEY_FILE);
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let e = Server::start_tcp(0, &data, Echo, Arc::new(OpenGate), timer())
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+}
+
+/// A certificate that can't be written (a data directory it can't write
+/// in) fails the start as the write's error.
+#[tokio::test(flavor = "current_thread")]
+async fn a_certificate_that_cant_be_written_stops_the_start() {
+    let (_dir, data) = data_dir();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let e = Server::start_tcp(0, &data, Echo, Arc::new(OpenGate), timer()).err();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Root writes anyway: nothing to check then.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let e = e.unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+}
+
+/// A port another listener holds fails the start.
+#[tokio::test(flavor = "current_thread")]
+async fn a_port_in_use_stops_the_start() {
+    let held = std::net::TcpListener::bind((HOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let (_dir, data) = data_dir();
+    let e = Server::start_tcp(port, &data, Echo, Arc::new(OpenGate), timer())
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+}
+
+/// A renewal whose files can't be written keeps the old certificate and
+/// is tried again an hour later, as for any other failure.
+#[tokio::test(flavor = "current_thread")]
+async fn a_renewal_that_cant_write_is_tried_again() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let up = up();
+    let before = pin(&up.data);
+    let renew_at = tls::ensure(&up.data, up.timer.now()).unwrap().0.renew_at();
+    std::fs::set_permissions(&up.data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    up.timer
+        .advance(renew_at.duration_since(up.timer.now()).unwrap());
+    let retry_at = up.timer.now() + RENEW_RETRY;
+    while up.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pin(&up.data), before);
+    std::fs::set_permissions(&up.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    up.timer
+        .advance(retry_at.duration_since(up.timer.now()).unwrap());
+    while pin(&up.data) == before {
+        tokio::task::yield_now().await;
+    }
+    up.server.stop().await;
 }

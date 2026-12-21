@@ -215,6 +215,25 @@ fn a_certificate_whose_signature_fails_is_replaced() {
     assert_ne!(made.fingerprint, first.fingerprint);
 }
 
+/// A certificate followed by anything more in its DER is unreadable: what
+/// is served is exactly what is pinned.
+#[test]
+fn a_certificate_with_bytes_past_its_der_is_replaced() {
+    let d = dir();
+    let (first, _) = ensure(d.path(), start()).unwrap();
+    let mut der = first.cert_der.clone();
+    der.push(0);
+    write(d.path(), CERT_FILE, pem("CERTIFICATE", &der).as_bytes());
+    write(
+        d.path(),
+        FINGERPRINT_FILE,
+        format!("{}\n", hex(&Sha256::digest(&der))).as_bytes(),
+    );
+    let (made, why) = ensure(d.path(), start()).unwrap();
+    assert_eq!(why, Some(Made::Unreadable));
+    assert_ne!(made.fingerprint, first.fingerprint);
+}
+
 /// A file with any group or other bit, or a link, stops the start: it is
 /// neither served nor replaced.
 #[test]

@@ -762,6 +762,8 @@ mod tests {
     async fn stopping_closes_the_connections_and_removes_the_socket() {
         let up = up();
         let path = up.server.path().to_owned();
+        // Where it listens is its socket.
+        assert_eq!(up.server.address(), path.display().to_string());
         let mut open = UnixStream::connect(&path).await.unwrap();
         open.write_all(b"GET").await.unwrap();
         waiting(&up.timer, 1).await;
