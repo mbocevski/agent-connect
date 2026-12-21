@@ -15,10 +15,11 @@ crate-type = ["cdylib"]
 [features]
 # The test-only bindings (Client._add_knock_unchecked_for_testing,
 # Client._commit_unchecked_for_testing, _authorize_for_testing,
-# Node._open_for_testing with its seeded keys and driven clock). Off in the
-# release wheel; the development environment (uv sync) turns it on, see
+# Node._open_for_testing with its seeded keys and driven clock, and a node's
+# log records on stderr with AC_TEST_NODE_LOG=1). Off in the release wheel;
+# the development environment (uv sync) turns it on, see
 # [tool.uv.config-settings-package] in the root pyproject.toml.
-test-hooks = ["agentconnect-core/test-hooks", "agentconnect-runtime/testing"]
+test-hooks = ["agentconnect-core/test-hooks", "agentconnect-runtime/testing", "dep:tracing"]
 
 [dependencies]
 agentconnect-core = { workspace = true, features = ["sqlite"] }
@@ -27,6 +28,7 @@ pyo3.workspace = true
 pyo3-async-runtimes.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "time"] }
+tracing = { workspace = true, optional = true }
 zeroize.workspace = true
 
 # PyO3's macros expand to unsafe code, so this crate can't inherit

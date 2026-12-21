@@ -636,6 +636,21 @@ scenarios are in `harness/tests/`.
   (`[tool.uv.config-settings-package]` in `pyproject.toml`); the release
   and reproducible wheels are built with maturin without it, and
   `scripts/check_wheel_hooks.py` fails a wheel that exports one.
+- **A Rust node's log records.** With `AC_TEST_NODE_LOG=1` in the
+  environment of a test run, every record a Rust node logs at info or
+  above goes to stderr as one JSON line, which pytest shows for a failed
+  test. The development build reads it when the extension loads; a
+  release wheel has no such switch, and `scripts/check_wheel_hooks.py`
+  fails a wheel that does. Off by default. The records are the runtime's
+  redacted ones (identifiers as hid tags), with an empty `timestamp`: a
+  test node's time is the test clock, and the lines are in the order
+  written. An error's text is logged as it reads, and any dependency that
+  logs through `tracing` at info or above is included: the stream is for
+  test runs, on test data, never for a node with real keys. A line that
+  can't be written is dropped. Every Rust node in the run writes to the
+  same stderr; tell them apart by the `identity` of each one's
+  `daemon_started`, which is `agentconnect.log.hid(node.me)`. For example:
+  `AC_TEST_NODE_LOG=1 scripts/ram-tmp.sh uv run pytest harness/tests/test_succession.py`.
 - **Fakes for days-long behaviour.** The daemon tier runs a listing's whole
   life (renewal at half-life, key deletion, token expiry) on the fake clock
   against `agentconnect_harness.fake_directory`: `FakeDirectory` checks

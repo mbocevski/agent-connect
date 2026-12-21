@@ -16,6 +16,7 @@ import gc
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -483,6 +484,70 @@ def test_python_exiting_with_a_test_node_open_stops_it_cleanly(tmp_path: Path) -
     assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
     with pytest.raises(ValueError, match="database key"):
         _open(data)
+
+
+def _runtime_records(stderr: str) -> list[dict[str, object]]:
+    """The runtime's log records among ``stderr``'s lines, one JSON object
+    each."""
+    records: list[dict[str, object]] = []
+    for line in stderr.splitlines():
+        if not line.startswith("{"):
+            continue
+        record = json.loads(line)
+        assert isinstance(record, dict), line
+        if str(record.get("logger", "")).startswith("agentconnect_runtime"):
+            records.append(record)
+    return records
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_test_build_writes_its_nodes_records_to_stderr_when_asked(
+    tmp_path: Path, on: bool
+) -> None:
+    """With ``AC_TEST_NODE_LOG=1`` when the extension loads, a test-hooks
+    build writes each record its nodes log to stderr, one JSON line each, as
+    the runtime redacts it: the node's identity only as a hid tag. Without
+    it, nothing."""
+    env = {k: v for k, v in os.environ.items() if k != "AC_TEST_NODE_LOG"}
+    if on:
+        env["AC_TEST_NODE_LOG"] = "1"
+    done = subprocess.run(
+        [sys.executable, "-c", _EXIT_WITH_A_TEST_NODE_OPEN, str(tmp_path / "data")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=env,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
+    records = _runtime_records(done.stderr)
+    if not on:
+        assert records == []
+        return
+    (started,) = [r for r in records if r["event"] == "daemon_started"]
+    assert started["level"] == "info"
+    assert re.fullmatch(r"[0-9a-f]{8}", str(started["identity"]))
+
+
+def test_a_nodes_records_to_a_stderr_nobody_reads_never_stop_it(tmp_path: Path) -> None:
+    """A record that can't be written (stderr a pipe whose reader is gone,
+    so each write fails) is dropped: the node starts, logs and stops as it
+    would, and nothing unwinds through the code that logged it."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _EXIT_WITH_A_TEST_NODE_OPEN, str(tmp_path / "data")],
+            stdout=subprocess.PIPE,
+            stderr=write,
+            text=True,
+            timeout=60,
+            check=False,
+            env={**os.environ, "AC_TEST_NODE_LOG": "1"},
+        )
+    finally:
+        os.close(write)
+    assert (done.returncode, done.stdout.strip()) == (0, "started")
 
 
 async def test_a_test_nodes_stop_ends_on_its_test_clock(tmp_path: Path) -> None:

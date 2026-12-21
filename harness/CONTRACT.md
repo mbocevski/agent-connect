@@ -180,6 +180,13 @@ inbox row, which no route gives, through a hook only the `test-hooks`
 build has (`Node._inbox_state_for_testing`), and that
 `scripts/check_wheel_hooks.py` keeps out of release wheels.
 
+A Rust node's own log records are off by default. With
+`AC_TEST_NODE_LOG=1` set for the run, the `test-hooks` build writes each
+record a node logs to stderr, one redacted JSON line each, which pytest
+shows for a failed scenario. Every node in the run writes to the same
+stderr: a node's `daemon_started` names its identity as
+`agentconnect.log.hid(node.me)` (`TESTING.md`, the multi-node harness).
+
 A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
 on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
 plugin marks it as it marks a file not yet wired.
