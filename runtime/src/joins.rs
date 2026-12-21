@@ -2,8 +2,10 @@
 //! verifying one ([`receive`]) and recording it ([`record`]), and building
 //! the Add of an approved one ([`add`]), and telling the human of a
 //! malformed one ([`malformed`]). Approving one is `crate::approvals`'.
+//! The joiner's check of its pending joins on each connect is [`check`].
 
 pub mod add;
+pub mod check;
 pub mod malformed;
 pub mod receive;
 pub mod record;

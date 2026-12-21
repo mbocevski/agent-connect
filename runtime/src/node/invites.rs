@@ -372,6 +372,8 @@ mod tests {
     use crate::pyjson::Json;
     use crate::tokens::HumanDigest;
 
+    use super::{NewInvite, kv};
+
     type Answers = Arc<Mutex<Vec<(u16, Value)>>>;
 
     struct World {
@@ -1245,5 +1247,124 @@ mod tests {
             .transaction(|tx| tx.query("SELECT 1 FROM invites", &[]))
             .unwrap();
         assert_eq!(rows.len(), 0);
+    }
+
+    /// A pending join whose invite was seen closed past the grace, a
+    /// registering invite an earlier run left, and an open invite past its
+    /// expiry, on the node's store and keystore.
+    fn connect_world(w: &World, seen: &str) -> (String, String) {
+        let now = w.node.now_secs();
+        let meta = Json::Object(Vec::new());
+        w.node
+            .tx(|tx| {
+                crate::store::invites::add_join(tx, "joining", &meta, "Me", now)?;
+                kv::set(tx, "join_closed/joining", seen)?;
+                for (id, status, expires) in
+                    [("left", "registering", now + 600), ("old", "open", now - 1)]
+                {
+                    crate::store::invites::add_invite(
+                        tx,
+                        &NewInvite {
+                            invite_id: id,
+                            group_id: &w.group,
+                            expires_at: expires,
+                            max_uses: 1,
+                            status,
+                            replica: false,
+                            instance: None,
+                            pinned_only: false,
+                            no_fallback: false,
+                            or_introduced: false,
+                        },
+                        now - 3600,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let secret = || w.node.event_rng().array::<32>().unwrap();
+        w.keys.put("join/joining", &secret()).unwrap();
+        w.keys.put("invite/left", &secret()).unwrap();
+        ("joining".into(), "left".into())
+    }
+
+    /// On a (re)connect the node runs a housekeeping pass (the open invite
+    /// past its expiry closes), then checks its pending joins at the relay
+    /// (a join whose invite was seen closed past the grace fails, its
+    /// secret goes, and the human is warned), then abandons an invite an
+    /// earlier run left registering (revoked at the relay, its secret
+    /// gone), in that order of requests.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_checks_the_joins_then_abandons_unregistered_invites() {
+        let w = world();
+        let seen = (w.node.now_secs() - 120).to_string();
+        let (join, left) = connect_world(&w, &seen);
+        answer(&w, 200, json!({"status": "revoked"}));
+        answer(&w, 200, json!({}));
+        w.node.on_connected().await;
+        assert_eq!(
+            status(&w, "old").as_deref(),
+            Some("expired"),
+            "housekeeping ran"
+        );
+        assert_eq!(
+            column(
+                &w,
+                &format!("SELECT status FROM joins WHERE invite_id = '{join}'")
+            ),
+            "failed"
+        );
+        assert!(
+            w.keys.get(&format!("join/{join}")).unwrap().is_none(),
+            "its secret went"
+        );
+        let told = column(&w, "SELECT data FROM events WHERE type = 'join_failed'");
+        let told: Value = serde_json::from_str(&told).unwrap();
+        assert_eq!(
+            (told["invite_id"].as_str(), told["reason"].as_str()),
+            (Some(join.as_str()), Some("invite_used"))
+        );
+        assert_eq!(told["warning"], crate::invites::INVITE_WARNING);
+        assert_eq!(status(&w, &left).as_deref(), Some("revoked"));
+        assert!(
+            !secret_kept(&w, &left),
+            "the abandoned invite's secret went"
+        );
+        let asked: Vec<(String, String)> = requests(&w);
+        assert_eq!(
+            asked,
+            [
+                ("GET".to_owned(), format!("invites/{join}")),
+                ("DELETE".to_owned(), format!("invites/{left}"))
+            ]
+        );
+    }
+
+    /// A check of the joins that fails (here a kept time that isn't one)
+    /// is logged and holds up nothing after it: the invite an earlier run
+    /// left registering is still abandoned, its secret gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_check_that_fails_still_lets_the_abandoning_run() {
+        let w = world();
+        let (join, left) = connect_world(&w, "soon");
+        answer(&w, 200, json!({"status": "revoked"}));
+        answer(&w, 200, json!({}));
+        w.node.on_connected().await;
+        assert_eq!(
+            column(
+                &w,
+                &format!("SELECT status FROM joins WHERE invite_id = '{join}'")
+            ),
+            "pending"
+        );
+        assert_eq!(status(&w, &left).as_deref(), Some("revoked"));
+        assert!(!secret_kept(&w, &left), "its secret went");
+        assert_eq!(
+            requests(&w),
+            [
+                ("GET".to_owned(), format!("invites/{join}")),
+                ("DELETE".to_owned(), format!("invites/{left}"))
+            ]
+        );
     }
 }

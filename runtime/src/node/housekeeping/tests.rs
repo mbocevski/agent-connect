@@ -594,3 +594,46 @@ async fn an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later() {
     assert_eq!(kept_secrets(&w), [[SqlValue::Text("[]".into())]]);
     w.node.stop().await;
 }
+
+/// The connect worker runs what follows a connect once the link is up:
+/// here its housekeeping pass, which closes an open invite past its
+/// expiry. Its relay answers no REST call, so the joins' check and the
+/// abandoning ask and change nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn the_connect_worker_runs_once_the_link_is_up() {
+    let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+    let now = node.now_secs();
+    node.tx(|tx| {
+        tx.execute(
+            "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+             VALUES ('old', ?, ?, 1, ?)",
+            &[
+                SqlValue::Text(group.clone()),
+                SqlValue::Integer(now - 1),
+                SqlValue::Integer(now - 100),
+            ],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    let node = std::sync::Arc::new(node);
+    let worker = {
+        let node = std::sync::Arc::clone(&node);
+        tokio::spawn(async move { node.connect_worker().await })
+    };
+    let expired = || {
+        crate::node::outbox::tests::query(
+            &node,
+            "SELECT status FROM invites WHERE invite_id = 'old'",
+        ) == [[SqlValue::Text("expired".into())]]
+    };
+    // The worker runs on this thread: each yield lets it go on.
+    for _ in 0..1000 {
+        if expired() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(expired(), "the connect's housekeeping ran");
+    worker.abort();
+}

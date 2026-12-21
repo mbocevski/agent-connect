@@ -795,6 +795,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let node = Arc::clone(&node);
             Box::pin(async move { node.sas_worker().await })
         });
+        // On each (re)connect: housekeeping, the pending joins checked at the
+        // relay and the invites an earlier run left registering abandoned.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "connect", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.connect_worker().await })
+        });
         // The membership timer: the invites closed meanwhile revoked first.
         let node = Arc::clone(self);
         self.spawn_worker(spawn, "group_timer", move || {
