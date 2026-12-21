@@ -18,9 +18,11 @@ mod file_keystore;
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 mod keyring_keystore;
 mod keystore;
+#[cfg(all(feature = "native", unix))]
+pub(crate) mod keystore_record;
 #[cfg(feature = "native")]
 mod native;
-mod open_keystore;
+pub(crate) mod open_keystore;
 mod pinned;
 #[cfg(feature = "native")]
 pub mod proxy;
@@ -42,7 +44,11 @@ pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
 pub use native::{NativeConnection, NativeTransport};
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 pub use open_keystore::open_keystore;
-pub use open_keystore::{FILE as FILE_KEYSTORE, KEYRING as KEYRING_KEYSTORE, pick_keystore};
+pub use open_keystore::{
+    FILE as FILE_KEYSTORE, KEYRING as KEYRING_KEYSTORE, pick_keystore, resolve_keystore,
+};
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub(crate) use open_keystore::{OpenKeyring, open_keystore_with};
 pub use pinned::{MemoryPinnedTransport, PinnedRequest, PinnedTransport};
 #[cfg(feature = "native")]
 pub use spawn::TokioSpawn;
