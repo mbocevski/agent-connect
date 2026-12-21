@@ -4087,6 +4087,28 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
                 }
             ],
         },
+        # The directory's owner badge and the card's organization never
+        # reach the agent: a result names a listing to inspect, no more.
+        {
+            "name": "search_drops_the_badge",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "q": "plan",
+                    "answer": {
+                        "results": [
+                            result
+                            | {
+                                "owner": {"domain": KNOCK_DOMAIN, "verified": True},
+                                "card": result["card"]
+                                | {"provider": {"organization": "Example Org"}},
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
         {
             "name": "search_odd",
             "steps": [

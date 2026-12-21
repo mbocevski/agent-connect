@@ -191,6 +191,23 @@ fn a_welcome_under_another_knock_does_not_open() {
         .unwrap();
 }
 
+/// An ended knock's KeyPackage keys are gone: a Welcome the owner builds for
+/// it afterwards doesn't join, even with the knock's secret.
+#[test]
+fn a_forgotten_knocks_welcome_does_not_join() {
+    let s = setup("forgotten");
+    let (k, v) = s.knock();
+    s.knocker.forget_knock(&k).unwrap();
+    let (_, out) = s.approve(&v);
+    let wrapped = out.welcome.unwrap();
+    assert!(k.secret().unwrap_welcome(&wrapped).is_ok());
+    assert!(
+        s.knocker
+            .join_from_knock_welcome(&k, &s.expect(), &wrapped)
+            .is_err()
+    );
+}
+
 /// Review L7: the deadlines are the client's clock, not the caller's.
 #[test]
 fn add_knocker_refuses_a_lapsed_knock_and_changes_nothing() {
