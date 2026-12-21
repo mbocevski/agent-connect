@@ -2826,6 +2826,16 @@ def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - o
     # A rule's approval that fails in the pass: its knock goes to the human.
     seed(14, "carol", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
     step("pass", stands=True, failpoint="knock_approve.after_group")
+    # Two rules' approvals that fail in one pass: one failure doesn't stop
+    # the pass, and both knocks go to the human.
+    for n, who in ((15, "erin"), (16, "frank")):
+        seed(n, who, status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
+    step("pass", stands=True, failpoint="knock_approve.after_group")
+    # A rule's decision a crash left, or one whose approval failed for now:
+    # the next pass carries it out, and a pass after that does nothing more.
+    seed(17, "grace", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
+    step("pass", stands=True)
+    step("pass", stands=True)
     return cases
 
 
