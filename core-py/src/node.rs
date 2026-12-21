@@ -49,9 +49,9 @@ use crate::{DataDirLockedError, SchemaTooNewError};
 
 mod queue;
 mod routes;
-mod timer;
 #[cfg(feature = "test-hooks")]
 mod testing;
+mod timer;
 
 pub use queue::DeliveryQueue;
 use timer::NodeTimer;
