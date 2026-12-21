@@ -200,6 +200,27 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// The store's.
     fn add_join(&self, invite_id: &str, meta: &Json, display_name: &str) -> Result<(), GroupError>;
 
+    /// Keep `url` as the join's secret (`join/<invite_id>`), then start the
+    /// join ([`InviteApiHost::add_join`]), as `accept_invite` does. A host
+    /// that deletes the secrets of ended joins from another thread makes
+    /// the two one step that no such deletion falls between, or it would
+    /// delete the secret of an invite accepted again while its old join
+    /// still reads as ended.
+    ///
+    /// # Errors
+    ///
+    /// The keystore's or the store's.
+    fn start_join(
+        &self,
+        invite_id: &str,
+        url: &str,
+        meta: &Json,
+        display_name: &str,
+    ) -> Result<(), GroupError> {
+        self.put_secret(&format!("join/{invite_id}"), url.as_bytes())?;
+        self.add_join(invite_id, meta, display_name)
+    }
+
     /// A fresh message id.
     fn new_msg_id(&self) -> String;
 
@@ -908,8 +929,7 @@ async fn accept<H: InviteApiHost + ?Sized>(
         .create_join_request(&link, &name)
         .map_err(|e| refused("bad_request", e))?;
     let invite_id = link.secret().id_b64();
-    host.put_secret(&format!("join/{invite_id}"), url.as_bytes())?;
-    host.add_join(&invite_id, &meta, &name)?;
+    host.start_join(&invite_id, url, &meta, &name)?;
     if let Some(target) = &target {
         host.kv_set(
             &format!("{REJOIN_KEY}/{invite_id}"),

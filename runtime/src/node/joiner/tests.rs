@@ -864,3 +864,74 @@ async fn a_welcome_matching_none_at_the_bound_writes_only_its_row() {
     );
     assert_eq!(w.node.acks_sent(), acks + 1);
 }
+
+/// An invite accepted again while its old join reads as ended keeps its
+/// fresh secret, though a sweep of the ended joins' secrets runs right
+/// between the secret being kept and the join being started (from another
+/// thread, as the inbound worker settles a Welcome while an API request
+/// accepts): the sweep waits for the join, then reads it as pending. Its
+/// Welcome then joins the group. Regression: the sweep deleted the fresh
+/// secret, and the Welcome matched no pending join.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sweep_never_deletes_the_secret_of_a_join_being_started() {
+    use crate::invites::InviteApiHost as _;
+
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    let id = invite.secret().id_b64();
+    // The same link's earlier join ended, and its secret went with it.
+    pending(&w, &invite, "Trip");
+    w.node
+        .tx(|tx| invites::finish_join(tx, &id, "failed", None))
+        .unwrap();
+    w.keys.delete(&format!("join/{id}")).unwrap();
+    let meta = crate::pyjson::loads(
+        json!({"invite_id": id, "group_name": "Trip", "purpose": "Plan",
+            "inviter_name": "Ann", "protocol": 0})
+        .to_string()
+        .as_bytes(),
+        8,
+    )
+    .unwrap();
+    let (heard, hear) = std::sync::mpsc::channel::<&'static str>();
+    *crate::node::lock(&w.node.invites.hooks.blocked) = Some(heard.clone());
+    let (go, start) = std::sync::mpsc::channel::<()>();
+    let (told, tell) = std::sync::mpsc::channel::<&'static str>();
+    *crate::node::lock(&w.node.invites.hooks.between) = Some(Box::new(move || {
+        // The sweep starts now, and this waits until it either finished
+        // or waits for the join being started.
+        go.send(()).unwrap();
+        told.send(hear.recv().unwrap()).unwrap();
+    }));
+    std::thread::scope(|s| {
+        let node = &w.node;
+        let sweep = s.spawn(move || {
+            start.recv().unwrap();
+            let swept = node.forget_join_secrets();
+            // Heard by the hook only when the sweep didn't wait.
+            let _ = heard.send("swept");
+            swept
+        });
+        w.node
+            .invites_host()
+            .start_join(&id, &invite.url(), &meta, "Bob")
+            .unwrap();
+        assert_eq!(tell.recv().unwrap(), "blocked", "the sweep waited");
+        sweep.join().unwrap().unwrap();
+    });
+    assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
+    assert!(
+        w.keys.get(&format!("join/{id}")).unwrap().is_some(),
+        "the fresh secret is kept"
+    );
+    let wrapped = inviter.welcome(&w, &invite);
+    w.node
+        .route_env(&inviter.env("w-1", &wrapped))
+        .await
+        .unwrap();
+    assert_eq!(
+        join_of(&w, &invite),
+        [[text("joined"), text(&inviter.group_id())]]
+    );
+}

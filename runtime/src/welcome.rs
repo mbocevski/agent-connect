@@ -330,7 +330,10 @@ pub trait JoinTx {
     /// The store's or the groups'.
     fn refresh(&self, group_id: &str) -> Result<(), Failure>;
     /// Delete a secret once the transaction commits, keeping its name for
-    /// housekeeping if that fails (`_defer(_forget_secret)`).
+    /// housekeeping if that fails (`_defer(_forget_secret)`). Not under the
+    /// join secrets' lock: it is only the invite whose own Welcome just
+    /// joined or failed, and an accept of that invite racing it is either
+    /// redundant (joined) or made again by the human after it (failed).
     fn forget_secret_later(&self, name: &str);
     /// Wake the freshness timer once the transaction commits: a joiner
     /// starts stale and beacons from now on (`_defer(freshness.wake)`).

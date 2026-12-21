@@ -82,13 +82,27 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Delete the secrets of joins that ended (`_forget_join_secrets`,
     /// SPEC §6.3): each joined, failed or expired join's `join/<invite_id>`;
     /// a pending join's stays. One the keystore can't delete now is kept
-    /// for a later pass ([`expire::forget_secret`]).
+    /// for a later pass ([`expire::forget_secret`]). The ended joins are
+    /// read and their secrets deleted under the join secrets' lock, so a
+    /// join being started meanwhile (an invite accepted again while its old
+    /// join reads as ended) waits, or is waited for, and keeps its secret.
     ///
     /// # Errors
     ///
     /// The store's, or a name the keystore refuses (a bug): the secrets
     /// after it wait for the next call.
     pub(super) fn forget_join_secrets(&self) -> Result<(), Failure> {
+        let _sweeping = match self.invites.join_secrets.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(blocked) = super::lock(&self.invites.hooks.blocked).as_ref() {
+                    let _ = blocked.send("blocked");
+                }
+                super::lock(&self.invites.join_secrets)
+            }
+        };
         let host = Housekeeper(self);
         for invite_id in host.tx(|tx| invites::joined_invites(tx))? {
             expire::forget_secret(&host, &format!("join/{invite_id}"))?;

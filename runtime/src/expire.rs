@@ -314,6 +314,9 @@ async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fa
                 continue;
             };
             if now >= expires + JOIN_CLOSED_GRACE_SECS {
+                // Not under the join secrets' lock: past its expiry and the
+                // grace, the relay no longer answers the invite as open,
+                // so no accept of it again reaches the join's start.
                 let done = match forget_secret(host, &format!("join/{}", join.invite_id))
                     .and_then(|()| host.expire_join(&join.invite_id))
                 {
