@@ -7,12 +7,12 @@ it reads the node's JSON into the objects the adapter takes, as the Python
 runtime builds them, and answers in JSON text again.
 
 Only an adapter that keeps nothing runs on the node. An adapter that keeps
-what it acknowledged (``withdraw``, ``bind_store``, ``bind_clock``), waits
-before handing a delivery over (``bind_deliverable``) or sends
+what it acknowledged (``withdraw``, ``bind_store``, ``bind_clock``) or sends
 (``on_outbound``) is refused here, with an error naming it and the hook: the
 node can't yet take back what a Python adapter keeps inside the step that
-ends a connection, check a delivery is still due after an adapter's wait,
-or send for an adapter. The binding refuses the same hooks on the face.
+ends a connection, or send for an adapter. The binding refuses the same
+hooks on the face. An adapter that waits before handing a delivery over
+(``bind_deliverable``) gets the node's check of whether it is still due.
 
 The refusal goes by hook name only: an adapter that keeps deliveries some
 other way (a list of its own, say) has none of those hooks and is taken.
@@ -23,6 +23,7 @@ the node never asks it to give anything back.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from .adapter import Capabilities, Delivery, DeliveryResult, Event, GroupView, Sender
@@ -33,8 +34,6 @@ REFUSED: dict[str, str] = {
     "which the node can't take back from a Python adapter",
     "bind_store": "keeps a durable feed, which the node can't take back from a Python adapter",
     "bind_clock": "stamps what it keeps, which the node can't take back from a Python adapter",
-    "bind_deliverable": "waits before handing a delivery over, "
-    "and the node has no check of whether it is still due",
     "on_outbound": "sends messages, and the node has no adapter send",
 }
 
@@ -103,6 +102,16 @@ class NodeAdapter:
                 event_id=str(raw.get("event_id", "")),
             ),
         )
+
+    def _bind_deliverable(self, check: Callable[[str, str, str, str], bool]) -> None:
+        """The node's check of whether a delivery is still due, which an
+        adapter that waits before handing one over asks after its wait
+        (``bind_deliverable``): by the delivery's group, sender, instance
+        and message id. It raises when the node can't answer, never answers
+        ``False`` for that."""
+        hook = getattr(self._adapter, "bind_deliverable", None)
+        if hook is not None:
+            hook(lambda d: check(d.group_id, d.sender.identity, d.sender.instance_id, d.msg_id))
 
     def ignored_cancel(self, group: str) -> None:
         """The node gave up waiting for a cancelled handler of ``group``."""

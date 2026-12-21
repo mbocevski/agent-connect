@@ -50,11 +50,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{DataDirLockedError, SchemaTooNewError};
 
 pub(crate) mod adapters;
+mod deliverable;
 mod queue;
 #[cfg(feature = "test-hooks")]
 mod testing;
 mod timer;
 
+pub use deliverable::DeliverableCheck;
 pub use queue::DeliveryQueue;
 use timer::NodeTimer;
 
@@ -536,22 +538,24 @@ impl Node {
                 });
             let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
-                adapters::register_all(py, &adapters, &boundary).and_then(|registered| {
-                    let mut names = std::collections::HashSet::new();
-                    if deliveries {
-                        names.insert(ADAPTER_NAME.to_owned());
-                    }
-                    match registered
-                        .iter()
-                        .find(|a| !names.insert(a.name().to_owned()))
-                    {
-                        Some(twice) => Err(PyValueError::new_err(format!(
-                            "two adapters are named {}",
-                            py_repr(twice.name())
-                        ))),
-                        None => Ok(registered),
-                    }
-                });
+                adapters::register_all(py, &adapters, &boundary, &Arc::downgrade(&node)).and_then(
+                    |registered| {
+                        let mut names = std::collections::HashSet::new();
+                        if deliveries {
+                            names.insert(ADAPTER_NAME.to_owned());
+                        }
+                        match registered
+                            .iter()
+                            .find(|a| !names.insert(a.name().to_owned()))
+                        {
+                            Some(twice) => Err(PyValueError::new_err(format!(
+                                "two adapters are named {}",
+                                py_repr(twice.name())
+                            ))),
+                            None => Ok(registered),
+                        }
+                    },
+                );
             match registered {
                 Ok(registered) => Some((boundary, registered)),
                 Err(e) => {

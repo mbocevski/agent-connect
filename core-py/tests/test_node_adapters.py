@@ -13,7 +13,7 @@ import pytest
 
 import agentconnect_core as ac
 
-HOOKS = ["withdraw", "bind_store", "bind_clock", "bind_deliverable", "on_outbound"]
+HOOKS = ["withdraw", "bind_store", "bind_clock", "on_outbound"]
 
 
 def _open(data: Path) -> ac.Node:
@@ -44,6 +44,9 @@ class Face:
 
     async def event_json(self, view: str | None, event: str) -> None:
         return None
+
+    def _bind_deliverable(self, check: Any) -> None:
+        self.check = check
 
 
 def _dispatchers() -> int:
@@ -86,7 +89,9 @@ async def test_an_adapter_with_a_hook_the_node_cant_honour_is_refused_by_name(
     assert _dispatchers() == 0
 
 
-@pytest.mark.parametrize("missing", ["capabilities_json", "deliver_json", "event_json"])
+@pytest.mark.parametrize(
+    "missing", ["capabilities_json", "deliver_json", "event_json", "_bind_deliverable"]
+)
 async def test_an_adapter_without_its_node_face_is_refused(tmp_path: Path, missing: str) -> None:
     class Partial(Face):
         @override
@@ -99,6 +104,22 @@ async def test_an_adapter_without_its_node_face_is_refused(tmp_path: Path, missi
     with pytest.raises(ValueError, match=f"has no {missing}"):
         _start(node, Partial())
     await node.stop()
+
+
+async def test_a_registered_adapter_gets_the_nodes_delivery_check(tmp_path: Path) -> None:
+    """The face of each adapter gets the node's check of whether a delivery is
+    still due: it answers from the node while it runs, and once the node has
+    stopped it raises, never answering False (which an adapter takes as
+    dropped)."""
+    face = Face()
+    node = _open(tmp_path / "data")
+    _start(node, face)
+    check = face.check
+    assert repr(check) == "DeliverableCheck"
+    assert check("Z3JvdXAtb25lLXRlc3Q", "ac:v0:peer", "00", "never-received") is False
+    await node.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        check("Z3JvdXAtb25lLXRlc3Q", "ac:v0:peer", "00", "never-received")
 
 
 @pytest.mark.parametrize(

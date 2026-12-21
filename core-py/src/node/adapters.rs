@@ -19,10 +19,11 @@
 //!
 //! **What registers.** Only an adapter that keeps nothing: the node can't
 //! take back what a Python adapter keeps after acknowledging it inside the
-//! step that ends a connection (ADR-011's 2026-12-20 amendment), can't
-//! check a delivery is still due after an adapter's own wait, and has no
+//! step that ends a connection (ADR-011's 2026-12-20 amendment), and has no
 //! adapter send. An adapter with any hook for those ([`REFUSED`]) is refused
-//! with a `ValueError` naming it and the hook.
+//! with a `ValueError` naming it and the hook. An adapter that waits before
+//! it hands a delivery over gets the node's check of whether it is still due
+//! ([`super::deliverable`]), through its face's `_bind_deliverable`.
 //!
 //! The refusal goes by hook name only. An adapter that keeps deliveries some
 //! other way (a list of its own, say) has none of those hooks and registers:
@@ -58,8 +59,8 @@ use tokio::sync::{Notify, oneshot};
 
 const BRIDGE: &str = include_str!("../bridge.py");
 
-/// The hooks of an adapter that keeps what it acknowledged, waits before
-/// handing a delivery over, or sends: none can run on the node yet. Each
+/// The hooks of an adapter that keeps what it acknowledged, or sends: none
+/// can run on the node yet. Each
 /// with why, for the refusal.
 pub(super) const REFUSED: &[(&str, &str)] = &[
     (
@@ -75,17 +76,19 @@ pub(super) const REFUSED: &[(&str, &str)] = &[
         "stamps what it keeps, which the node can't take back from a Python adapter",
     ),
     (
-        "bind_deliverable",
-        "waits before handing a delivery over, and the node has no check of whether it is still due",
-    ),
-    (
         "on_outbound",
         "sends messages, and the node has no adapter send",
     ),
 ];
 
 /// What the host's face of an adapter must have.
-const REQUIRED: &[&str] = &["name", "capabilities_json", "deliver_json", "event_json"];
+const REQUIRED: &[&str] = &[
+    "name",
+    "capabilities_json",
+    "deliver_json",
+    "event_json",
+    "_bind_deliverable",
+];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -293,6 +296,7 @@ impl PyNodeAdapter {
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
         boundary: &Arc<Boundary>,
+        node: &Weak<super::Native>,
     ) -> PyResult<Self> {
         let name: String = obj
             .getattr("name")
@@ -314,6 +318,12 @@ impl PyNodeAdapter {
                 )));
             }
         }
+        // A waiting adapter's check of whether a delivery is still due, on
+        // this node: the face hands it to the adapter, if it waits.
+        obj.call_method1(
+            "_bind_deliverable",
+            (super::deliverable::DeliverableCheck { node: node.clone() },),
+        )?;
         let restricted = match obj.getattr("restricted") {
             Ok(r) => r.is_truthy()?,
             Err(_) => false,
@@ -686,10 +696,11 @@ pub(super) fn register_all(
     py: Python<'_>,
     objs: &[Py<PyAny>],
     boundary: &Arc<Boundary>,
+    node: &Weak<super::Native>,
 ) -> PyResult<Vec<Arc<dyn Adapter>>> {
     objs.iter()
         .map(|o| {
-            PyNodeAdapter::register(py, o.bind(py), boundary)
+            PyNodeAdapter::register(py, o.bind(py), boundary, node)
                 .map(|a| Arc::new(a) as Arc<dyn Adapter>)
         })
         .collect()
