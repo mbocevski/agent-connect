@@ -198,7 +198,7 @@ async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockd
 
 
 @pytest.mark.rust_pending(
-    "the approvals list, the SAS routes and sending aren't on the rust node yet"
+    "a human's control.resume is queued on the rust node but never reaches the peer's adapter"
 )
 async def test_api_drives_the_one_to_one_lifecycle(cluster: Cluster) -> None:  # noqa: PLR0915
     alice = await served(cluster, "alice", auto_approve=False)
@@ -340,29 +340,6 @@ async def test_api_drives_the_one_to_one_lifecycle(cluster: Cluster) -> None:  #
     assert status == 404
 
 
-# What the rust node doesn't serve yet, by the route an error row takes: the
-# row waits on it there.
-UNPORTED = (
-    ("/v0/approvals/", "approve"),
-    ("/messages", "sending"),
-    ("/sas", "the SAS routes"),
-    ("/verify", "the SAS routes"),
-    ("/v0/listing/", "the listing routes"),
-)
-
-
-def _row(*row: Any) -> Any:
-    """An error row, waiting on the rust node where it takes a route that
-    isn't served there yet."""
-    path = row[1]
-    for part, what in UNPORTED:
-        if part in path:
-            return pytest.param(
-                *row, marks=pytest.mark.rust_pending(f"{what} isn't on the rust node yet")
-            )
-    return row
-
-
 ERRORS = [
     ("GET", "/v0/status", None, None, 401, "auth_failed"),
     ("GET", "/v0/status", None, "wrong", 401, "auth_failed"),
@@ -436,9 +413,7 @@ ERRORS = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "body", "token", "status", "code"), [_row(*r) for r in ERRORS]
-)
+@pytest.mark.parametrize(("method", "path", "body", "token", "status", "code"), ERRORS)
 async def test_api_errors(  # noqa: PLR0913, PLR0917
     cluster: Cluster,
     method: str,
@@ -479,7 +454,6 @@ async def test_the_human_pins_a_groups_adapters(cluster: Cluster) -> None:
     assert (status, out["adapters"], out["delivers_to"]) == (200, None, [own])
 
 
-@pytest.mark.rust_pending("sending isn't on the rust node yet")
 async def test_api_checks_the_instance_hint(cluster: Cluster) -> None:
     """SPEC 9.4: an instance id, 16 lowercase hex, on a kind that triggers;
     either token. An id the group doesn't have is sent anyway."""

@@ -81,9 +81,6 @@ async def until(check: Callable[[], Awaitable[bool]]) -> None:
     await asyncio.wait_for(loop(), WAIT)
 
 
-@pytest.mark.rust_pending(
-    "the approvals list, the SAS routes and sending aren't on the rust node yet"
-)
 async def test_responses_and_requests_match_the_declared_shapes(cluster: Cluster) -> None:
     alice = await serve(cluster, "alice", auto_approve=False)
     bob = await serve(cluster, "bob", auto_approve=True)
@@ -143,7 +140,6 @@ async def test_responses_and_requests_match_the_declared_shapes(cluster: Cluster
     assert len(alice.seen | bob.seen) >= 13
 
 
-@pytest.mark.rust_pending("sending and the held messages' routes aren't on the rust node yet")
 async def test_safety_routes_match_the_declared_shapes(cluster: Cluster) -> None:
     alice = await serve(cluster, "alice", auto_approve=True)
     bob = await serve(cluster, "bob", auto_approve=True)
@@ -293,7 +289,6 @@ async def test_role_and_policy_routes_match_the_declared_shapes(cluster: Cluster
     )
 
 
-@pytest.mark.rust_pending("the floor route isn't on the rust node yet")
 async def test_the_floor_route_matches_the_declared_shapes(cluster: Cluster) -> None:
     """`POST /v0/groups/{gid}/floor`: either token grants, only the effective
     moderator or the owner, only in a moderated group, only to a member."""
