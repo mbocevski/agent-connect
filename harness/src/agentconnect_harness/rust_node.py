@@ -186,6 +186,11 @@ class Receiving:
     def __init__(self, recording: RecordingAdapter) -> None:
         self.name = recording.name
         self._recording = recording
+        # A recording adapter that waits before handing a delivery over
+        # gets the node's check of whether it is still due.
+        bind = getattr(recording, "bind_deliverable", None)
+        if bind is not None:
+            self.bind_deliverable = bind
 
     def capabilities(self) -> Capabilities:
         return self._recording.capabilities()

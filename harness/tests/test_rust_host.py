@@ -260,6 +260,53 @@ async def test_a_stop_from_the_host_loop_cancels_a_delivery_that_never_returns(
     assert adapter.texts(gid) == []
 
 
+class Checks(Hangs):
+    """A hanging adapter that waits before handing a delivery over: it asks
+    the node's check as its delivery starts and again once it is cancelled,
+    keeping each answer or the error's text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deliverable: Callable[[Delivery], bool] | None = None
+        self.answers: list[bool | str] = []
+
+    def bind_deliverable(self, check: Callable[[Delivery], bool]) -> None:
+        self.deliverable = check
+
+    def _ask(self, inner: Delivery) -> None:
+        assert self.deliverable is not None
+        try:
+            self.answers.append(self.deliverable(inner))
+        except RuntimeError as e:
+            self.answers.append(str(e))
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        self._ask(inner)
+        try:
+            return await super().deliver(group, sender, to, inner)
+        except asyncio.CancelledError:
+            self._ask(inner)
+            raise
+
+
+async def test_a_waiting_adapters_check_is_due_until_the_stop_and_then_raises(
+    cluster: Cluster,
+) -> None:
+    """The node's check answers a delivery in hand as due, and once the
+    node stops it raises, never answering False: an adapter takes False as
+    dropped and acknowledges a delivery that is still due."""
+    adapter = Checks()
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    await asyncio.wait_for(b.stop(), WAIT)
+    assert adapter.answers == [True, "the delivery check failed: storage: the node is stopping"]
+    assert adapter.texts(gid) == []
+
+
 async def test_a_test_nodes_own_stop_cancels_a_delivery_that_never_returns(
     cluster: Cluster,
 ) -> None:
