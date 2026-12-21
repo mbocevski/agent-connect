@@ -540,6 +540,13 @@ class Node:
     async def status(self) -> dict[str, Any]:
         return await self.api("GET", "/v0/status")
 
+    def group_info(self, group_id: str) -> dict[str, Any] | None:
+        """The group as this node holds it, or ``None``: read from the
+        daemon, so a wait's predicate can read it."""
+        if self.daemon.store.group(group_id) is None:
+            return None
+        return self.daemon.group_info(group_id)
+
     async def create_group(self, name: str, purpose: str = "") -> str:
         return self.daemon.create_group(name, purpose)
 
