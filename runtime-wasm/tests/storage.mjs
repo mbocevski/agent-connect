@@ -20,14 +20,14 @@ let n = 0;
 const fresh = () => `storage-test-${n++}`;
 
 assert.deepEqual(JSON.parse(await wasm.storageMemory(fresh())), {
-  version: 2,
+  version: 3,
   kept: true,
   wrong_key: "the database key doesn't open this file",
   newer:
-    "the database was written by a newer AgentConnect (database schema 3; this " +
-    "version knows 2): run the newer version, or restore the data directory from " +
+    "the database was written by a newer AgentConnect (database schema 4; this " +
+    "version knows 3): run the newer version, or restore the data directory from " +
     "before the upgrade",
-  left_at: 3,
+  left_at: 4,
   still_kept: true,
 });
 

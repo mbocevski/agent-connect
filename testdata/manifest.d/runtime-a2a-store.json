@@ -1,0 +1,5 @@
+{
+  "description": "The A2A adapter's task map and seen set as the Python store keeps them (agentconnect.store a2a_task_put, a2a_task, a2a_seen_has, a2a_seen_last, a2a_seen_add, a2a_seen_prune): seeded runs on a copy of testdata/data-dir/daemon.sqlite3 and a scripted run of the edges, each call with its arguments, what it answered and a digest of the two tables after it, with the tables in full at the end. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/a2a_store.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it on store::a2a (runtime/tests/a2a_store_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

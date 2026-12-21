@@ -26,6 +26,7 @@ from typing import Any, ClassVar
 import pytest
 from playwright.async_api import Page, async_playwright
 
+from agentconnect.store import SCHEMA_VERSION
 from agentconnect_harness.relay import RelayProcess
 
 REPO = Path(__file__).resolve().parents[3]
@@ -267,7 +268,7 @@ async def test_both_databases_live_on_opfs_encrypted_and_reopen(page: Page) -> N
     the worker ends, no OPFS byte holds the marker written into both, and a
     new worker opens them again."""
     made = await in_worker(page, "opfsMember", "member")
-    assert made["daemon_version"] == 2
+    assert made["daemon_version"] == SCHEMA_VERSION
     assert made["group"]
     scanned = await scan_opfs(page, MARKER)
     assert scanned["bytes"] > 8192, "both databases are on OPFS"
@@ -288,8 +289,8 @@ async def test_a_newer_daemon_database_is_refused_untouched(page: Page) -> None:
     said = await in_worker(page, "opfsNewer", "member")
     assert said == {
         "refused": (
-            "the database was written by a newer AgentConnect (database schema 3; this "
-            "version knows 2): run the newer version, or restore the data directory from "
+            "the database was written by a newer AgentConnect (database schema 4; this "
+            "version knows 3): run the newer version, or restore the data directory from "
             "before the upgrade"
         ),
         "unchanged": True,
@@ -313,7 +314,11 @@ async def test_the_python_made_data_directory_opens_on_opfs(page: Page) -> None:
             db_key,
         ],
     )
-    assert opened == {"daemon_version": 2, "group": meta["group_id"], "copy_left": False}
+    assert opened == {
+        "daemon_version": meta["schema_version"],
+        "group": meta["group_id"],
+        "copy_left": False,
+    }
 
 
 async def test_a_journal_left_beside_a_database_doesnt_wedge_the_storage(page: Page) -> None:

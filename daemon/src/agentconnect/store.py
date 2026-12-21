@@ -184,7 +184,7 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
 # column's new type or JSON shape), with no change to the tables: the Rust
 # runtime fails a message on a row it can't read rather than retrying it,
 # so such a value must only ever meet a reader that knows it.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class SchemaTooNewError(Exception):
@@ -479,6 +479,15 @@ CREATE TABLE IF NOT EXISTS a2a_seen (
     n INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS a2a_seen_n ON a2a_seen (n);
+CREATE TABLE IF NOT EXISTS a2a_context (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    entry TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS a2a_context_group ON a2a_context (group_id, seq);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -1718,6 +1727,7 @@ class Store:
                 "answered_tasks",
                 "asked_requests",
                 "a2a_agent_tasks",
+                "a2a_context",
                 "sas_answered",
                 "sas_sent",
                 "sas_warnings",

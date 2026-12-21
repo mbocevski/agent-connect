@@ -1,0 +1,5 @@
+{
+  "description": "The A2A adapter's context: what agentconnect.a2a_adapter.adapter.A2AAdapter._remember keeps for the local agent (each entry's JSON text, json.dumps(entry), as the node is given it) and what A2AAdapter.withdraw forgets and answers (msg_id, kind, size), by case, context_messages cap and step, with every group's context after each step. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/a2a_context.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it on its store (runtime/tests/a2a_context_vectors.rs, runtime/src/store/a2a_context.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}

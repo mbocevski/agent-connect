@@ -186,7 +186,7 @@ fn any_storage_is_made_and_migrated_the_same() {
 #[test]
 fn the_schema_splits_into_its_statements() {
     let statements: Vec<&str> = schema::statements().collect();
-    assert_eq!(statements.len(), 72);
+    assert_eq!(statements.len(), 74);
     assert!(
         statements
             .iter()
@@ -232,4 +232,35 @@ fn a_new_file_is_private() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     drop(SqlCipherStorage::create(&path, &key).unwrap());
     assert_eq!(mode(&path), 0o600);
+}
+
+/// A file at version 2, from before the A2A context's table, gains the
+/// table when it is opened and is stamped at the current version: the
+/// schema's `CREATE TABLE IF NOT EXISTS` makes it, and there is nothing
+/// to migrate.
+#[test]
+fn a_version_2_file_gains_the_a2a_context_table_on_open() {
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE a2a_context", &[])?;
+        tx.execute("PRAGMA user_version = 2", &[])
+    })
+    .unwrap();
+    assert!(
+        query(
+            &db,
+            "SELECT name FROM sqlite_master WHERE name = 'a2a_context'"
+        )
+        .is_empty()
+    );
+    schema::prepare(&db).unwrap();
+    assert_eq!(
+        query(
+            &db,
+            "SELECT name FROM sqlite_master WHERE name = 'a2a_context'"
+        ),
+        vec![vec![json!("a2a_context")]]
+    );
+    assert_eq!(schema::version(&db).unwrap(), 3);
 }

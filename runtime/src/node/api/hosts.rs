@@ -29,6 +29,7 @@ use crate::rules::connections::{
     self, Audit, ConnectionsHost, Instance, JoinApproval, Leaf, Member,
 };
 use crate::rules::revoke::{QueuedRemoval, RevokeHost};
+use crate::store::a2a_context;
 use crate::store::introductions::{self as intro_store, Void};
 use crate::store::policy::{self, AuditRow};
 use crate::store::trust::AutoConnection;
@@ -292,6 +293,11 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
             .map_err(|e| StorageError::Backend(format!("withdraw refused: {e}")))?;
         for gone in withdrawn {
             self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
+        }
+        // And the A2A adapter's context, which the node keeps for it.
+        for gone in a2a_context::withdraw(tx, group_id, identity, held)? {
+            let size = usize::try_from(gone.size).unwrap_or_default();
+            self.ending_audit(tx, group_id, identity, &gone.msg_id, gone.kind, size)?;
         }
         Ok(())
     }
