@@ -11,7 +11,7 @@ import pytest
 
 from agentconnect.runtime.api import ApiError, ApiServer
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
-from agentconnect_harness.cluster import Cluster, Node, api_token, status
+from agentconnect_harness.cluster import Cluster, Node, advance_until, api_token, status
 from agentconnect_harness.proxy import RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -51,11 +51,12 @@ async def test_a_mismatch_leaves_and_alerts(group: GroupFixture, malicious_relay
         c.daemon.send_message(gid, {"text": "gone"})
 
 
-async def test_a_non_owner_mismatch_removes_its_leaf(group: GroupFixture) -> None:
+async def test_a_non_owner_mismatch_removes_its_leaf(cluster: Cluster, group: GroupFixture) -> None:
     (a, b, _c), gid = await group(3)
     assert await b.sas_mismatch(gid) == {"status": "left"}
-    # The leave proposal went out; the remaining members commit it.
-    await a.wait(lambda: b.me not in _members(a, gid))
+    # The leave proposal went out; the remaining members commit it from
+    # their group timer, on the test clock.
+    await advance_until(cluster.advance, 1, lambda: b.me not in _members(a, gid))
     assert _info(b, gid)["status"] == "left"
 
 
@@ -64,7 +65,7 @@ def owner(node: Node, gid: str) -> str | None:
     return None if info is None else str(info["policy"].get("owner"))
 
 
-async def test_the_owner_hands_over_then_deletes(group: GroupFixture) -> None:
+async def test_the_owner_hands_over_then_deletes(cluster: Cluster, group: GroupFixture) -> None:
     (a, b, c), gid = await group(3)
     assert await a.sas_mismatch(gid) == {"status": "left"}
     assert _info(a, gid)["status"] == "left"
@@ -77,7 +78,7 @@ async def test_the_owner_hands_over_then_deletes(group: GroupFixture) -> None:
     # No longer the owner, the old leaf is removed under the normal rules
     # (here through the leave proposal it sent after the transfer).
     for n in (b, c):
-        await n.wait(lambda n=n: a.me not in _members(n, gid))
+        await advance_until(cluster.advance, 1, lambda n=n: a.me not in _members(n, gid))
     assert _info(b, gid)["status"] == _info(c, gid)["status"] == "active"
 
 

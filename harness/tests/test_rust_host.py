@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, verify
+from agentconnect_harness.cluster import Cluster, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -102,7 +102,13 @@ async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> N
     (a, b), gid = await cluster.group(2, first_host="daemon")
     assert await b.leave(gid) == {"status": "leaving"}
     await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] != "active")
-    await a.wait(lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me])
+    # The leave is committed from the group timer, which sleeps on the
+    # test clock.
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me],
+    )
     with pytest.raises(ApiCallError) as refused:
         await a.leave("AAAAAAAAAAAAAAAAAAAAAA")
     assert refused.value.status == 404
@@ -122,8 +128,17 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
     assert verified(cast("RustNode", a), b.me)
     assert await a.remove_member(gid, b.me) == {"status": "removing"}
     await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "removed")
+    # c proposes its leave in the epoch it is in: once it has merged b's
+    # removal, as a has, or the proposal is another epoch's and dropped.
+    await cluster.settle(gid, a.epoch(gid))
     assert await c.sas_mismatch(gid) == {"status": "left"}
-    await a.wait(lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me])
+    # The leave is committed from the group timer, which sleeps on the
+    # test clock.
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me],
+    )
     with pytest.raises(ApiCallError) as refused:
         await a.remove_member(gid, "ac:v0:nobody")
     assert refused.value.status == 404
