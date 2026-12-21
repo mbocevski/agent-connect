@@ -563,6 +563,25 @@ mod tests {
         assert!(failures.count(JOIN_FAILURES, "inv2", 1, 1));
     }
 
+    /// One failed request a minute for three hours under a limit of three:
+    /// the human is told at 2, 12, 32, 72 and 152 minutes, and only the
+    /// newest three failure times are kept, however many arrive (a relay
+    /// can send any number).
+    #[test]
+    fn a_long_flood_keeps_only_the_newest_failure_times() {
+        let mut failures = JoinFailures::default();
+        let key = (JOIN_FAILURES.to_owned(), "inv1".to_owned());
+        let mut told = Vec::new();
+        for minute in 0..180 {
+            if failures.count(JOIN_FAILURES, "inv1", minute * 60, 3) {
+                told.push(minute);
+            }
+            assert!(failures.times[&key].1.len() <= 3, "minute {minute}");
+        }
+        assert_eq!(told, [2, 12, 32, 72, 152]);
+        assert_eq!(failures.told[&key].1, 16 * JOIN_FAILURE_WINDOW_SECS);
+    }
+
     #[test]
     fn the_ledgers_event_names_no_invite_and_comes_once_a_day() {
         let (group, kind, data) = flood_event(Some("g"), None, "join_ledger_full", None, 86_401, 3);

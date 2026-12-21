@@ -20,7 +20,7 @@ use crate::store::invites::{self, NewInvite};
 const START: std::time::Duration = std::time::Duration::from_hours(482_136);
 
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Native,
     group: String,
     clock: Arc<FakeClock>,
@@ -33,7 +33,7 @@ fn world(label: &str, configure: impl FnOnce(&mut crate::config::Config)) -> Wor
     let clock = Arc::new(FakeClock::new(START));
     let (dir, node, group) = node_configured(Arc::clone(&clock), Arc::new(TokioTimer), configure);
     World {
-        _dir: dir,
+        dir,
         node,
         group,
         joiner: joiner(&clock, &format!("node-join-request/{label}/joiner")),
@@ -783,9 +783,7 @@ async fn a_rules_approval_wakes_the_knock_timer() {
     let secret = invite_pinned(&w, 1, true);
     let (raw, mailbox) = request(&w.joiner, &secret);
     let env = envelope(&w, &mailbox, &raw);
-    let World {
-        _dir: dir, node, ..
-    } = w;
+    let World { dir, node, .. } = w;
     let node = Arc::new(node);
     node.start_knocks();
     assert!(node.owner_knocks().is_some(), "the knock timer runs");
@@ -899,7 +897,7 @@ async fn a_request_waits_for_a_locked_keystore() {
         Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
     );
     let w = World {
-        _dir: dir,
+        dir,
         node,
         group,
         joiner: joiner(&clock, "node-join-request/locked/joiner"),
@@ -928,5 +926,373 @@ async fn a_request_waits_for_a_locked_keystore() {
         query(&w.node, "SELECT status FROM approvals"),
         [[text("pending")]]
     );
+    w.node.stop().await;
+}
+
+/// Past the ledger (its rows purged on a clock that ran ahead while the
+/// invite is still open), a request whose KeyPackage a pending approval
+/// holds is still a replay: dropped as `join_replay`, no second approval.
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_package_a_pending_approval_holds_is_a_replay_past_the_ledger() {
+    let w = world("kp-held", |_| {});
+    let secret = invite(&w, 2);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+    w.node
+        .tx(|tx| tx.execute("DELETE FROM join_ledger", &[]).map(drop))
+        .unwrap();
+    w.node.joins.reload();
+    let again = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&again).await.unwrap();
+    assert_eq!(
+        count(&w, "SELECT COUNT(*) FROM approvals"),
+        1,
+        "no second one"
+    );
+    assert_eq!(inbox_state(&w, &again).as_deref(), Some("dropped"));
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT decision, reason FROM audit WHERE kind = 'join_request'"
+        ),
+        [[text("drop"), text("join_replay")]]
+    );
+    w.node.stop().await;
+}
+
+/// The ledger entries held in memory, read through the node's store.
+fn held(w: &World) -> usize {
+    w.node
+        .stored(|tx| Ok(w.node.joins.with_ledger(tx, |l| l.len())))
+        .unwrap()
+        .unwrap()
+}
+
+/// Once its invite expires, the join ledger holds none of its requests: the
+/// expiry pass forgets them in the store and in the ledger held in memory,
+/// not a second before.
+#[tokio::test(flavor = "current_thread")]
+async fn an_expired_invites_requests_leave_the_ledger_in_memory_too() {
+    let w = world("expired-forgets", |_| {});
+    let secret = invite(&w, 2);
+    let expires = w.node.now_secs() + 600;
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE invites SET expires_at = ? WHERE invite_id = ?",
+                &[SqlValue::Integer(expires), text(&secret.id_b64())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w)),
+        (1, 1)
+    );
+    w.clock.advance(std::time::Duration::from_secs(599));
+    w.node.housekeep().await;
+    assert_eq!(
+        (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w)),
+        (1, 1)
+    );
+    w.clock.advance(std::time::Duration::from_secs(1));
+    w.node.housekeep().await;
+    assert_eq!(
+        query(&w.node, "SELECT status FROM invites"),
+        [[text("expired")]]
+    );
+    assert_eq!(
+        (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w)),
+        (0, 0)
+    );
+    w.node.stop().await;
+}
+
+/// The ledger is read at start without a purge: only the expiry pass
+/// purges, once it has marked the expired invites. So a clock that was a
+/// day ahead when the node started, and is put right before the first
+/// frame, can't reopen a request the human rejected: its replay is dropped
+/// as `join_replay`, and no approval comes back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_clock_ahead_at_start_forgets_nothing() {
+    let mut w = world("clock-ahead", |_| {});
+    let secret = invite(&w, 2);
+    let expires = w.node.now_secs() + 600;
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE invites SET expires_at = ? WHERE invite_id = ?",
+                &[SqlValue::Integer(expires), text(&secret.id_b64())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    let request_id = match &query(&w.node, "SELECT request_id FROM approvals")[0][0] {
+        SqlValue::Text(t) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    w.node
+        .reject(&digest.admit("t").unwrap(), &request_id)
+        .unwrap();
+    assert_eq!(
+        count(
+            &w,
+            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"
+        ),
+        0
+    );
+    w.node.stop().await;
+
+    let start = std::time::UNIX_EPOCH + START;
+    w.clock.advance(std::time::Duration::from_hours(24));
+    w.node = crate::node::test_support::open_at(
+        w.dir.path(),
+        Arc::clone(&w.clock),
+        Arc::new(TokioTimer),
+    )
+    .unwrap();
+    // The fixture's keystore is the process's own: the invite's secret is
+    // put back, as a keystore that outlives the node keeps it.
+    w.node
+        .keys()
+        .put(&format!("invite/{}", secret.id_b64()), secret.secret())
+        .unwrap();
+    assert_eq!(held(&w), 1, "read without a purge");
+    w.clock.set(start);
+    let again = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&again).await.unwrap();
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT decision, reason FROM audit WHERE kind = 'join_request'"
+        ),
+        [[text("drop"), text("join_replay")]]
+    );
+    assert_eq!(
+        count(
+            &w,
+            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"
+        ),
+        0
+    );
+    w.node.stop().await;
+}
+
+/// A `pinned` rule `name` pinning `identities`, with `caps`.
+fn rule_row(w: &World, name: &str, identities: &[&str], caps: &Value) {
+    let entries: Vec<Value> = identities.iter().map(|i| json!({"identity": i})).collect();
+    let fields = json!({ "entries": entries }).to_string();
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules VALUES (?, 'pinned', 1, 0, 0, ?, 'standard', NULL, ?)",
+                &[text(name), text(&caps.to_string()), text(&fields)],
+            )
+            .map(drop)
+        })
+        .unwrap();
+}
+
+/// Two joins under a rule's cap of one (per hour, or open at once) get one
+/// rule approval: the decision, the use and the approval are one step, so
+/// the second waits for the human. A rule earlier in the order, already at
+/// its cap, is passed on the way, and the human hears of both caps.
+#[tokio::test(flavor = "current_thread")]
+async fn two_joins_under_a_cap_of_one_get_one_approval() {
+    for cap in ["new_per_hour", "open_at_once"] {
+        let w = world(&format!("cap-one/{cap}"), |_| {});
+        let carol = joiner(&w.clock, &format!("node-join-request/cap-one/{cap}/carol"));
+        let ids = [
+            w.joiner.instance().identity().to_owned(),
+            carol.instance().identity().to_owned(),
+        ];
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        pin(&w, ids[0]);
+        w.node
+            .tx(|tx| tx.execute("DELETE FROM trust_rules", &[]).map(drop))
+            .unwrap();
+        let wide = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+        let mut full = wide.clone();
+        full["new_per_hour"] = json!(1);
+        rule_row(&w, "a-full", &ids, &full);
+        let now = w.node.now_secs();
+        w.node
+            .tx(|tx| crate::store::trust::add_use(tx, "a-full", now))
+            .unwrap();
+        let mut one = wide.clone();
+        one[cap] = json!(1);
+        rule_row(&w, "b-one", &ids, &one);
+        let secret = invite_pinned(&w, 2, true);
+        for client in [&w.joiner, &carol] {
+            let (raw, mailbox) = request(client, &secret);
+            w.node
+                .route_env(&envelope(&w, &mailbox, &raw))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query(&w.node, "SELECT status FROM approvals ORDER BY status"),
+            [[text("approving")], [text("pending")]],
+            "{cap}"
+        );
+        let mut told: Vec<(String, String)> = events(&w, "rule_cap_reached")
+            .iter()
+            .map(|e| {
+                (
+                    e["rule"].as_str().unwrap().to_owned(),
+                    e["cap"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        told.sort();
+        told.dedup();
+        assert_eq!(
+            told,
+            [
+                ("a-full".to_owned(), "new_per_hour".to_owned()),
+                ("b-one".to_owned(), cap.to_owned())
+            ],
+            "{cap}"
+        );
+        w.node.stop().await;
+    }
+}
+
+/// Outside the mode (the standing rules don't count), the pinned rule that
+/// would approve a join on a `--pinned-only` invite approves nothing: the
+/// join waits for the human, and no connection is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn outside_the_mode_a_rule_approves_no_join() {
+    let w = world("outside-mode", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    w.node
+        .set_isolation(crate::node::api::Isolation {
+            rules_active: false,
+            serves_restricted: false,
+        })
+        .unwrap();
+    let caps = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+    rule_row(&w, "pinned", &[&identity], &caps);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("pending")]]
+    );
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
+    w.node.stop().await;
+}
+
+/// Disabling a rule with `withdraw` ends only the approvals that rule made:
+/// the rule's own join (its Add not built yet) goes back, while a join the
+/// human approved (not the rule's, no connection of it) stays `approving`,
+/// its Add still to come.
+#[tokio::test(flavor = "current_thread")]
+async fn withdraw_leaves_the_humans_own_approvals() {
+    let w = world("withdraw-human", |_| {});
+    let carol = joiner(&w.clock, "node-join-request/withdraw-human/carol");
+    pin(&w, w.joiner.instance().identity());
+    // The rule's: the pinned joiner on a --pinned-only invite.
+    let pinned = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &pinned);
+    let rules = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&rules).await.unwrap();
+    // The human's: another joiner, approved by hand.
+    let secret = invite(&w, 2);
+    let (raw, mailbox) = request(&carol, &secret);
+    let humans = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&humans).await.unwrap();
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let humans = humans["msg_id"].as_str().unwrap();
+    w.node.approve(&human, humans, None).unwrap();
+    let status = |id: &str| {
+        query(
+            &w.node,
+            &format!("SELECT status FROM approvals WHERE request_id = '{id}'"),
+        )
+    };
+    let rules = rules["msg_id"].as_str().unwrap();
+    assert_eq!(status(rules), [[text("approving")]], "the rule's");
+    assert_eq!(status(humans), [[text("approving")]], "the human's");
+    w.node
+        .trust_rule_disable(
+            &human,
+            "pinned",
+            crate::rules::DisableOptions {
+                end_connections: false,
+                withdraw_listing: false,
+                withdraw: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(status(rules), [[text("approving")]], "the rule's goes back");
+    assert_eq!(
+        status(humans),
+        [[text("approving")]],
+        "the human's own approval stays"
+    );
+    w.node.stop().await;
+}
+
+/// Removing a rule ends the join approvals it made that aren't carried out
+/// yet, at removal: the approval expires, the invite's use goes back, and
+/// its queued Add fails. The same rule made again under its name doesn't
+/// revive it.
+#[tokio::test(flavor = "current_thread")]
+async fn removing_a_rule_expires_its_join_though_it_is_made_again() {
+    let w = world("rule-removed", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("approving")]]
+    );
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    w.node
+        .trust_rule_remove(&digest.admit("t").unwrap(), "pinned")
+        .unwrap();
+    let caps = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+    rule_row(&w, "pinned", &[&identity], &caps);
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("expired")]]
+    );
+    assert_eq!(
+        query(&w.node, "SELECT state FROM outbox WHERE kind = 'commit'"),
+        [[text("failed")]],
+        "its Add can't be built"
+    );
+    let taken = w
+        .node
+        .tx(|tx| invites::uses_taken(&*tx, &secret.id_b64()))
+        .unwrap();
+    assert_eq!(taken, 0, "the invite's use went back");
     w.node.stop().await;
 }

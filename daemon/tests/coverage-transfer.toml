@@ -2327,14 +2327,14 @@ note = ""
 ["test_join_ledger.py::test_a_clock_ahead_at_boot_forgets_nothing"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/join_requests/tests.rs::a_clock_ahead_at_start_forgets_nothing"]
 candidates = [
     "harness/tests/test_join_replay.py::test_a_used_up_invite_forgets_its_requests",
     "runtime/tests/join_add.rs::a_store_or_keystore_failure_is_reported_as_it_is_and_nothing_is_added",
     "harness/tests/test_join_replay.py::test_a_forward_clock_jump_doesnt_purge_live_entries",
 ]
-note = "Loading the ledger without a clock is pinned by the ledger vectors; missing: the node's start-up loads the join ledger without purging, so with the clock ahead at start and put right before the first frame, a rejected request's replay is still dropped as join_replay."
+note = "The node reads the ledger at start without a purge: with the clock a day ahead at start and put right before the first frame, a rejected request's replay is dropped as join_replay."
 
 ["test_join_ledger.py::test_a_clock_that_jumped_ahead_doesnt_keep_purging_the_ledger"]
 area = "join_ledger"
@@ -2427,14 +2427,14 @@ note = ""
 ["test_join_ledger.py::test_a_gone_groups_invite_is_revoked_then_forgotten"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/group_timer.rs::a_gone_groups_invite_is_revoked_then_forgotten"]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_an_invite_for_a_group_left_while_it_registered_is_revoked",
     "testdata/runtime-group-invites.json",
     "harness/tests/test_crash_consistency.py::test_an_invite_whose_registration_crashed_is_revoked",
 ]
-note = "a node test must show, for a gone group's unexpired invite, the relay's revocation before its requests are forgotten (the ledger rows, and the join ledger in memory once the node keeps one), then the invite row removed; the node keeps no join ledger in memory yet"
+note = "With the link up, a gone group's open invite is revoked at the relay with its secret already gone, then its row goes and its requests leave the store and the ledger held in memory."
 
 ["test_join_ledger.py::test_a_gone_groups_invite_the_relay_keeps_refusing_goes_at_its_expiry"]
 area = "join_ledger"
@@ -2630,10 +2630,10 @@ note = ""
 ["test_join_ledger.py::test_a_long_flood_is_told_less_and_less_often"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/joins/receive.rs::a_long_flood_keeps_only_the_newest_failure_times"]
 candidates = ["harness/tests/test_a2a_inbound.py::test_a_long_stream_is_not_cut_off_but_a_flood_is"]
-note = "The notice schedule (twice the last wait, up to a day) is pinned by the receive unit test; missing: the failure times kept per invite and reason stay at most the limit however many failed requests arrive."
+note = "One failed request a minute for three hours under a limit of three: notices at 2, 12, 32, 72 and 152 minutes, and only the newest three failure times are kept."
 
 ["test_join_ledger.py::test_a_notice_time_ahead_of_the_clock_doesnt_hold_notices"]
 area = "join_ledger"
@@ -2758,14 +2758,16 @@ note = ""
 ["test_join_ledger.py::test_a_request_id_or_key_package_taken_is_dropped_past_the_ledger"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::a_key_package_a_pending_approval_holds_is_a_replay_past_the_ledger",
+]
 candidates = [
     "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
     "harness/tests/test_join_replay.py::test_a_lapsed_request_replayed_is_dropped",
     "core/tests/join_request_sig.rs::a_stolen_key_package_cant_be_signed_for",
 ]
-note = "A request id an approval holds is pinned by the record vectors; missing: past the ledger, a request whose KeyPackage a pending approval holds is dropped as join_replay (the record vectors never answer that lookup with an approval)."
+note = "Past the ledger (its rows purged and the ledger in memory read again), a request whose KeyPackage a pending approval holds is dropped as join_replay with no second approval."
 
 ["test_join_ledger.py::test_a_request_id_taken_from_the_holders_own_mailbox_is_a_replay"]
 area = "join_ledger"
@@ -2952,14 +2954,14 @@ note = ""
 ["test_join_ledger.py::test_a_transaction_body_that_suspends_fails_and_commits_nothing"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
+status = "obsolete"
 covered_by = []
 candidates = [
     "core/src/healthcheck.rs::nothing_listening_fails",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/src/store/budgets.rs::a_take_that_fails_midway_takes_nothing_even_if_the_caller_commits",
 ]
-note = "The rollback of a body that would suspend is pinned by the node's apply test; missing: such a failure leaves an audit row (drop, processing_failed) for its kind."
+note = "The node's transaction bodies are synchronous closures (Node::transact, InTx), so a body can't suspend mid-transaction and there is no such failure to record; the rollback of a failing body is pinned by the node's apply tests."
 
 ["test_join_ledger.py::test_an_approval_an_older_daemon_stored_from_another_sender_is_refused"]
 area = "join_ledger"
@@ -3262,26 +3264,28 @@ note = ""
 ["test_join_ledger.py::test_outside_the_mode_a_rule_approves_no_join"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/join_requests/tests.rs::outside_the_mode_a_rule_approves_no_join"]
 candidates = [
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "harness/tests/test_daemon_flows.py::test_join_approval_rules",
 ]
-note = "Rules approving nothing while they don't count is pinned by the trust evaluation vectors; missing: a join recorded while rules don't count asks the decision with them off and waits for the human (the record vectors always run with rules on)."
+note = "While the standing rules don't count, the pinned rule approves no join on a --pinned-only invite: it waits for the human, with no connection kept."
 
 ["test_join_ledger.py::test_removing_a_rule_expires_its_join_though_it_is_made_again"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::removing_a_rule_expires_its_join_though_it_is_made_again",
+]
 candidates = [
     "runtime/tests/join_add.rs::an_approved_join_is_verified_again_and_added",
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "testdata/join-requests.json",
 ]
-note = "A re-made rule not standing for the old approval is pinned by the trust evaluation still scenario; missing: removing a rule expires the join approvals it made whose Add isn't built (use given back, queued Add failed), and the Add can't be built after the rule is made again."
+note = "Removing a rule expires the join it approved, gives the invite's use back and fails its queued Add; the rule made again under its name revives nothing."
 
 ["test_join_ledger.py::test_replayed_key_packages_that_fill_an_identitys_share_are_named"]
 area = "join_ledger"
@@ -3301,14 +3305,17 @@ note = ""
 ["test_join_ledger.py::test_revoking_or_expiring_an_invite_frees_its_entries"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/invites.rs::a_revoked_invites_requests_leave_the_ledger_in_memory_too",
+    "runtime/src/node/join_requests/tests.rs::an_expired_invites_requests_leave_the_ledger_in_memory_too",
+]
 candidates = [
     "core/src/ledger.rs::entries_restore_a_ledger",
     "core/tests/join_request_sig.rs::a_signature_for_another_invite_fails",
     "harness/tests/test_join_replay.py::test_a_flooded_invite_tells_the_human_and_not_the_agent",
 ]
-note = "The forget calls on revoke and expiry and the store's forget are pinned by the invite API, expire and invites vectors; missing: forgetting a revoked or expired invite's requests frees room in the in-memory join ledger, so another invite's request is no longer dropped as join_ledger_full."
+note = "Revoking or expiring an invite drops its entries from the store and the ledger held in memory, freeing their room; another invite's entries stay."
 
 ["test_join_ledger.py::test_the_agent_hears_nothing_of_a_rule_when_a_join_is_undone"]
 area = "join_ledger"
@@ -3325,14 +3332,16 @@ note = "undoing a rule's join must tell the agent nothing of the rule, end to en
 ["test_join_ledger.py::test_the_join_ledger_forgets_an_invites_requests_when_it_expires"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::an_expired_invites_requests_leave_the_ledger_in_memory_too",
+]
 candidates = [
     "testdata/join-requests.json",
     "harness/tests/test_join_replay.py::test_a_used_up_invite_forgets_its_requests",
     "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
 ]
-note = "Forget-after as the invite's expiry plus the grace, the expire pass and the store's forget are pinned by the harness and the expire and invites vectors; missing: once the invite expires the in-memory join ledger holds none of its requests."
+note = "The expiry pass forgets an expired invite's requests in the store and in the ledger held in memory, and not a second before its expiry."
 
 ["test_join_ledger.py::test_the_request_id_is_a_16_byte_msg_id"]
 area = "join_ledger"
@@ -3368,14 +3377,16 @@ note = ""
 ["test_join_ledger.py::test_two_joins_at_once_under_a_cap_of_one_get_one_approval"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::two_joins_under_a_cap_of_one_get_one_approval",
+]
 candidates = [
     "harness/tests/test_crash_consistency.py::test_a_welcome_joins_once",
     "harness/tests/test_daemon_flows.py::test_join_approval_rules",
     "testdata/join-requests.json",
 ]
-note = "The caps are pinned by the trust evaluation vectors; missing: two join requests recorded at once under a rule's cap of one (per hour or open at once) give one rule approval, the other waits for the human, and both rules at their caps are told."
+note = "Under a rule's cap of one (per hour, or open at once) two joins get one rule approval, the other waits for the human, and both rules at their caps are told."
 
 ["test_join_ledger.py::test_unpinning_stops_the_next_approval"]
 area = "join_ledger"
@@ -3437,14 +3448,14 @@ note = "A built Add whose connection ended or approval isn't approving: the chec
 ["test_join_ledger.py::test_withdraw_leaves_the_humans_own_approvals"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/join_requests/tests.rs::withdraw_leaves_the_humans_own_approvals"]
 candidates = [
     "core/src/group/group_mode_tests.rs::only_an_admin_withdraws_and_only_its_own_counter_by_one",
     "harness/tests/test_deliveries_api.py::test_agent_requests_leave_room_for_the_human",
     "harness/tests/test_join_replay.py::test_a_flooded_invite_tells_the_human_and_not_the_agent",
 ]
-note = "Missing: disabling a rule with withdraw leaves a join the human approved (approving, no connection of that rule) as it is."
+note = "Disabling a rule with withdraw sends back the rule's own approval and leaves a join the human approved approving."
 
 ["test_knocks.py::test_32_knocks_wait_on_a_door_at_most"]
 area = "knocks"

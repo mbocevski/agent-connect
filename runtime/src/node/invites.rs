@@ -620,6 +620,59 @@ mod tests {
         );
     }
 
+    /// Revoking an invite frees its requests' room in the join ledger: its
+    /// rows leave the store and the ledger held in memory is read again, so
+    /// another invite's request finds the room they took. The other
+    /// invite's entries stay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revoked_invites_requests_leave_the_ledger_in_memory_too() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let id = made["invite_id"].as_str().unwrap();
+        let rng = agentconnect_core::Rng::for_test("node-revoke-frees");
+        let row = |invite: &str| {
+            let (request, kp) = (rng.array::<16>().unwrap(), rng.array::<32>().unwrap());
+            let (request, kp) = (
+                agentconnect_core::encoding::b64(&request),
+                agentconnect_core::encoding::b64(&kp),
+            );
+            let invite = invite.to_owned();
+            w.node
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO join_ledger (request_id, invite_id, kp_ref, forget_after) \
+                         VALUES (?, ?, ?, ?)",
+                        &[
+                            SqlValue::Text(request),
+                            SqlValue::Text(invite),
+                            SqlValue::Text(kp),
+                            SqlValue::Integer(i64::MAX / 2),
+                        ],
+                    )
+                    .map(drop)
+                })
+                .unwrap();
+        };
+        row(id);
+        row(id);
+        row("another");
+        w.node.joins.reload();
+        let held = || {
+            w.node
+                .stored(|tx| Ok(w.node.joins.with_ledger(tx, |l| l.len())))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(held(), 3);
+        w.node.revoke_invite(&Caller::Agent, id).await.unwrap();
+        assert_eq!(held(), 1, "the room its requests took is free");
+        let left = w
+            .node
+            .tx(|tx| tx.query("SELECT invite_id FROM join_ledger", &[]))
+            .unwrap();
+        assert_eq!(left, [[SqlValue::Text("another".into())]]);
+    }
+
     /// Inspecting a link asks the relay for its public metadata, marked
     /// untrusted, with a warning for one closed; a link for another relay
     /// is refused before anything is asked, and one the relay calls closed
