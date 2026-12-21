@@ -543,3 +543,125 @@ async fn a_stop_closes_a_connection_in_its_handshake_silently() {
     let _ = raw.read_to_end(&mut got).await;
     assert!(got.is_empty(), "{} bytes answered", got.len());
 }
+
+/// Hands every request a stream of four 8 MiB frames: more than a client
+/// that stops reading lets through, so a write is always waiting.
+struct Flood;
+
+struct Big(u32);
+
+impl super::super::Frames for Big {
+    fn next(&mut self) -> BoxFuture<'_, Option<Vec<u8>>> {
+        Box::pin(async move {
+            if self.0 == 0 {
+                std::future::pending::<()>().await;
+            }
+            self.0 -= 1;
+            Some(vec![b'x'; 8 << 20])
+        })
+    }
+}
+
+impl Routes for Flood {
+    type Route = ();
+
+    fn route(&self, _: &Head, _: &Conn) -> Result<Self::Route, Answer> {
+        Ok(())
+    }
+
+    fn run(&self, (): (), _: Vec<u8>, watch: Watch) -> BoxFuture<'_, Option<Answer>> {
+        Box::pin(async move {
+            watch.stream(Box::new(Big(4)));
+            Some(Answer {
+                status: 500,
+                payload: Json::Null,
+            })
+        })
+    }
+}
+
+/// Answers every request 16 MiB of JSON: more than a client that stops
+/// reading lets through, so the reply's write is always waiting.
+struct Huge;
+
+impl Routes for Huge {
+    type Route = ();
+
+    fn route(&self, _: &Head, _: &Conn) -> Result<Self::Route, Answer> {
+        Ok(())
+    }
+
+    fn run(&self, (): (), _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
+        Box::pin(async move {
+            Some(Answer {
+                status: 200,
+                payload: Json::String("x".repeat(16 << 20)),
+            })
+        })
+    }
+}
+
+/// A pinned client that sends `request`, reads 64 bytes of the answer and
+/// then stops reading, its connection kept open.
+async fn stalled(
+    server: &Server,
+    data: &Path,
+    request: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let port: u16 = server
+        .address()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut tls = connect(port, pin(data)).await.unwrap();
+    tls.write_all(request.replace("{port}", &port.to_string()).as_bytes())
+        .await
+        .unwrap();
+    let mut first = [0u8; 64];
+    tls.read_exact(&mut first).await.unwrap();
+    tls
+}
+
+/// The server's stop completes while a TLS stream's client isn't reading:
+/// it ends the frame's write, and the TLS close that follows, which can't
+/// flush to that client, doesn't hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stop_completes_with_a_tls_stream_its_client_isnt_reading() {
+    let (_dir, data) = data_dir();
+    let timer = timer();
+    let server =
+        Server::start_tcp(0, &data, Flood, Arc::new(OpenGate), Arc::clone(&timer)).unwrap();
+    let request = format!("GET /v0/events HTTP/1.1\r\nHost: {HOST}:{{port}}\r\n\r\n");
+    let client = stalled(&server, &data, &request).await;
+    // A frame's write is under way: its deadline waits on the timer.
+    while timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    server.stop().await;
+    drop(client);
+}
+
+/// The server's stop completes while an ordinary answer's client over TLS
+/// isn't reading it: past the stop's grace its write and close are
+/// given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stop_completes_with_a_tls_answer_its_client_isnt_reading() {
+    let (_dir, data) = data_dir();
+    let timer = timer();
+    let server = Server::start_tcp(0, &data, Huge, Arc::new(OpenGate), Arc::clone(&timer)).unwrap();
+    let request = format!("GET /v0/x HTTP/1.1\r\nHost: {HOST}:{{port}}\r\n\r\n");
+    let client = stalled(&server, &data, &request).await;
+    let grace = Duration::from_millis(super::super::STOP_GRACE_MS);
+    let stopping = tokio::spawn(server.stop());
+    // Once the connection has seen the stop, its grace is the earliest wait
+    // on the timer (the certificate's renewal is days away): one jump past
+    // it, and the answer is given up.
+    while timer.next_due().is_none_or(|due| due > timer.now() + grace) {
+        tokio::task::yield_now().await;
+    }
+    timer.advance(grace);
+    stopping.await.unwrap();
+    drop(client);
+}

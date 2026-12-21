@@ -493,15 +493,9 @@ async fn answer_on<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
     mut evicted: oneshot::Receiver<()>,
 ) {
     let served = request(shared, &mut stream, conn, id, started, &mut evicted);
-    let stopped = async {
-        let mut stop = shared.stop.clone();
-        let _ = stop.wait_for(|s| *s).await;
-        let grace = shared.timer.now() + Duration::from_millis(STOP_GRACE_MS);
-        shared.timer.sleep_until(grace).await;
-    };
     let finished = tokio::select! {
         finished = served => finished,
-        () = stopped => Err(Cut::Closed),
+        () = stopped_past_grace(shared) => Err(Cut::Closed),
     };
     let answer = match finished {
         Ok(Reply::Stream(streamed, past)) => {
@@ -518,11 +512,28 @@ async fn answer_on<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
     };
     unpend(shared, id);
     if let Some(answer) = answer {
-        let _ = stream
-            .write_all(&reply::reply(answer.status, &answer.payload))
-            .await;
-        let _ = stream.shutdown().await;
+        // Given up past the stop's grace: a client that isn't reading can't
+        // hold the server's stop, its TLS close included, which can't flush
+        // to it.
+        let bytes = reply::reply(answer.status, &answer.payload);
+        let written = async {
+            let _ = stream.write_all(&bytes).await;
+            let _ = stream.shutdown().await;
+        };
+        tokio::select! {
+            () = written => {}
+            () = stopped_past_grace(shared) => {}
+        }
     }
+}
+
+/// Resolves once the server has stopped and `STOP_GRACE_MS` has passed
+/// since: what a connection still does then is given up.
+async fn stopped_past_grace<R: Routes, M: Timer>(shared: &Shared<R, M>) {
+    let mut stop = shared.stop.clone();
+    let _ = stop.wait_for(|s| *s).await;
+    let grace = shared.timer.now() + Duration::from_millis(STOP_GRACE_MS);
+    shared.timer.sleep_until(grace).await;
 }
 
 /// Write `streamed` on `stream` (`SseStream.run`): its head, then each
@@ -574,7 +585,13 @@ async fn stream_out<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     drop(streamed);
-    let _ = write.shutdown().await;
+    // The close, a TLS close_notify on loopback TCP, can't flush to a client
+    // that isn't reading: bounded as a write is, and by the stop.
+    tokio::select! {
+        _ = write.shutdown() => {}
+        () = after(shared.timer.as_ref(), deadline) => {}
+        () = stopping(shared) => {}
+    }
 }
 
 /// Resolves `wait` from now on `timer`.

@@ -329,4 +329,33 @@ mod stream_tests {
         assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
         node.stream_group(&Caller::Agent, &group).unwrap();
     }
+
+    /// Once the stream the route handed the connection to is gone, however
+    /// it ended, the hub no longer counts its subscriber as listening.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_that_ended_leaves_no_subscriber_in_the_hub() {
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_on(clock, timer);
+        let node: Arc<Native> = Arc::new(node);
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let hub = node.sse_hub(false);
+        node.start_adapters(
+            vec![Arc::clone(&hub) as Arc<dyn Adapter>],
+            Settings::default(),
+            vec!["sse".into()],
+            &spawn,
+        )
+        .unwrap();
+        let agent = std::fs::read_to_string(dir.path().join(API_TOKEN_FILE))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let router = Router::new(Arc::clone(&node));
+        let (_, streamed) = open(&router, &format!("/v0/events?group={group}"), &agent).await;
+        assert!(streamed.is_some());
+        assert!(hub.has_listener(&group), "listening while it is open");
+        drop(streamed);
+        assert!(!hub.has_listener(&group), "a closed stream's subscriber stays in the hub");
+    }
 }
