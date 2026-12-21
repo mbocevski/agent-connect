@@ -221,6 +221,15 @@ jobs:
           tool: just,cargo-nextest,cargo-llvm-cov,cargo-deny
       - run: just deny
       - run: just cov-rust
+      # The reports the ratchet read, kept whether it passed or not: they say
+      # which lines of a branch no test ran, without a coverage run of its own.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-rust-lcov
+          path: target/cov/*.lcov
+          retention-days: 7
+          if-no-files-found: ignore
 
   python:
     needs: changes

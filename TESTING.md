@@ -448,6 +448,13 @@ updated `coverage-baseline.json` with the change. (`main` only changes through
 PRs, so there is no separate baseline step after merging.) Never lower the
 baseline to make a failure pass; add tests instead.
 
+**Which lines.** The Rust job keeps its lcov reports as the `coverage-rust-lcov`
+artifact of the run, for a week, whether the ratchet passed or not (`gh run
+download <run> -n coverage-rust-lcov`). `scripts/cov_missed.py --component
+runtime runtime.lcov` lists, by file, the lines no test ran, counted as the
+ratchet counts them; with `--since origin/main` only the lines a branch changed
+or added. So a failing ratchet needs no coverage run of your own.
+
 The one reset so far: the `runtime` baseline went from 99.55% to the measured 99.33% on
 2026-12-20, by the owner's decision. The runtime had been ported in many pull requests
 that each added untested lines (defensive arms their callers rule out, arguments of
