@@ -514,8 +514,12 @@ What changes:
   and withdrawals).
 - The adapter trait gains a withdraw that is given the step's transaction;
   every other adapter keeps the plain one, unchanged.
-- The SSE feed's retention, also kept in the runtime's store, follows the
-  same rule when it is ported.
+- The SSE adapter (`sse.py`'s `SseAdapter`, `sse` and the restricted
+  tier's `restricted-sse`) follows the same rule: its feed is rows of the
+  runtime's store, and its withdraw takes a sender's items out of the feed
+  and out of what connected consumers haven't read, inside the step that
+  ends the connection. The node keeps the hub and serves the event stream
+  (`GET /v0/events` as `text/event-stream`) from it.
 
 Rejected: keeping the queue in Python behind an internal call from the
 node, which keeps the window above; and serving the MCP host's deliveries

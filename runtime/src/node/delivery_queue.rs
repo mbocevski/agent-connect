@@ -8,8 +8,11 @@ use crate::delivery_queue::{DeliveryQueue, QueueStore};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 
 /// The node's store as the queue reaches it: each call one transaction of
-/// the runtime database, failing once the node is gone or stopped.
-struct NodeStore<T: Transport + 'static, M: Timer + 'static>(Weak<Node<T, M>>);
+/// the runtime database, failing once the node is gone or stopped. The SSE
+/// hubs reach it so too.
+pub(super) struct NodeStore<T: Transport + 'static, M: Timer + 'static>(
+    pub(super) Weak<Node<T, M>>,
+);
 
 impl<T: Transport + 'static, M: Timer + 'static> QueueStore for NodeStore<T, M> {
     fn tx(

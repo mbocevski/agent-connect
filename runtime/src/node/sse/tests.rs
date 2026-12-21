@@ -1,0 +1,345 @@
+//! The node's SSE hubs against the Python hub's recorded steps
+//! (`testdata/runtime-sse-hub.json`), and the withdraw contract in the
+//! step's transaction, for the feed and what subscribers haven't read.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::delivery::conformance::{Takeable, check_withdraw_in};
+use crate::delivery::{Adapter, Outcome};
+use crate::emit::Event;
+use crate::node::Node;
+use crate::node::delivery_queue::NodeStore;
+use crate::node::test_support::node_on;
+use crate::platform::{
+    FakeClock, ManualTimer, NativeTransport, SqlValue, Storage as _, StorageError, Tx,
+};
+use crate::pyjson::Json;
+use crate::sse::{Item, SseHub, Subscription};
+
+type TestNode = Node<NativeTransport, ManualTimer>;
+
+fn load() -> Value {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-sse-hub.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A node over the data-directory fixture, its clock at `start`, and its
+/// timer.
+fn node_at(
+    start: u64,
+) -> (
+    tempfile::TempDir,
+    Arc<TestNode>,
+    Arc<FakeClock>,
+    Arc<ManualTimer>,
+) {
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(start)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+    (dir, Arc::new(node), clock, timer)
+}
+
+fn in_store(
+    node: &TestNode,
+    f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    node.databases().unwrap().store().transaction(|tx| f(tx))
+}
+
+fn query(node: &TestNode, sql: &str) -> Vec<Vec<SqlValue>> {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query(sql, &[]))
+        .unwrap()
+}
+
+fn cell(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(n) => json!(n),
+        SqlValue::Text(t) => json!(t),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Both feeds' rows, their purge marks, and each subscription's unread
+/// items, as the recording keeps them.
+fn snapshot(
+    node: &TestNode,
+    hubs: &[Arc<SseHub>; 2],
+    subs: &[(String, Arc<Subscription>)],
+) -> Value {
+    let mut feeds = serde_json::Map::new();
+    for table in ["feed", "feed_restricted"] {
+        let rows = query(
+            node,
+            &format!("SELECT seq, key, group_id, payload, at FROM {table} ORDER BY seq"),
+        );
+        feeds.insert(
+            table.into(),
+            rows.iter()
+                .map(|r| Value::Array(r.iter().map(cell).collect()))
+                .collect(),
+        );
+    }
+    let mark = |key: &str| {
+        query(node, &format!("SELECT value FROM kv WHERE key = '{key}'"))
+            .first()
+            .map_or(Value::Null, |r| cell(&r[0]))
+    };
+    let subs: serde_json::Map<String, Value> = subs
+        .iter()
+        .map(|(name, sub)| {
+            (
+                name.clone(),
+                json!({
+                    "unread": sub.unread(),
+                    "listening": hubs.iter().any(|h| h.is_listening(sub)),
+                    "overflowed": sub.overflowed(),
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "feeds": feeds,
+        "purged": {
+            "feed_purged": mark("feed_purged"),
+            "feed_purged_restricted": mark("feed_purged_restricted"),
+        },
+        "subs": subs,
+    })
+}
+
+/// The subscription a step names (`S1` for the first made).
+fn by_name(subs: &[(String, Arc<Subscription>)], name: &str) -> Arc<Subscription> {
+    Arc::clone(&subs.iter().find(|(n, _)| n == name).unwrap().1)
+}
+
+fn item_json(item: &Item) -> Value {
+    json!({
+        "id": item.seq.to_string(),
+        "group_id": item.group_id,
+        "payload": Value::from(&item.payload),
+    })
+}
+
+fn event(e: &Value) -> Event {
+    Event {
+        kind: e["type"].as_str().unwrap().into(),
+        group_id: e["group_id"].as_str().map(str::to_owned),
+        data: Json::from(&e["data"]),
+        event_id: e["event_id"].as_str().unwrap().into(),
+    }
+}
+
+/// The recorded steps, one after another: deliveries with and without a
+/// listener, events, repeats, subscriptions and their resumes, reads, a
+/// subscriber too slow, the clock past the retention, purges, and
+/// withdrawals, on both audiences' hubs.
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::too_many_lines)] // one arm per recorded op
+async fn the_hubs_keep_their_feeds_as_the_python_hub_does() {
+    let file = load();
+    let constants = &file["constants"];
+    let (_dir, node, clock, timer) = node_at(file["start"].as_u64().unwrap());
+    let retention = constants["retention_secs"].as_i64().unwrap();
+    let queue = usize::try_from(constants["subscriber_queue"].as_u64().unwrap()).unwrap();
+    // Hubs as the node makes them, with the recording's retention and
+    // queue size, bound to the node's store as the node binds its own.
+    let hubs: [Arc<SseHub>; 2] = [false, true].map(|restricted| {
+        let clock: Arc<dyn agentconnect_core::clock::Clock> = clock.clone();
+        let hub = Arc::new(SseHub::new(restricted, clock, retention).with_subscriber_queue(queue));
+        hub.bind_store(Arc::new(NodeStore(Arc::downgrade(&node))));
+        hub
+    });
+    let hub_of = |step: &Value| match step["hub"].as_str().unwrap() {
+        "main" => &hubs[0],
+        "restricted" => &hubs[1],
+        other => panic!("{other}"),
+    };
+    let mut subs: Vec<(String, Arc<Subscription>)> = Vec::new();
+    for (n, step) in file["steps"].as_array().unwrap().iter().enumerate() {
+        let label = format!("step {n} ({})", step["op"].as_str().unwrap());
+        let got = match step["op"].as_str().unwrap() {
+            "deliver" => {
+                let view = Json::from(&step["view"]);
+                let delivery = Json::from(&step["delivery"]);
+                match hub_of(step).deliver(&view, &delivery).outcome.await {
+                    Outcome::Ack => json!("ack"),
+                    Outcome::Retry => json!("retry"),
+                }
+            }
+            "event" => {
+                let view = (!step["view"].is_null()).then(|| Json::from(&step["view"]));
+                let outcome = hub_of(step)
+                    .on_event(view.as_ref(), &event(&step["event"]))
+                    .outcome
+                    .await;
+                assert_eq!(outcome, Outcome::Ack, "{label}");
+                Value::Null
+            }
+            "subscribe" => {
+                let sub = hub_of(step)
+                    .subscribe(step["group"].as_str(), step["last_event_id"].as_str())
+                    .unwrap();
+                let name = format!("S{}", subs.len() + 1);
+                subs.push((name.clone(), sub));
+                json!(name)
+            }
+            "read" => {
+                let sub = by_name(&subs, step["sub"].as_str().unwrap());
+                let items: Vec<Value> = sub.drain().iter().map(item_json).collect();
+                json!({"items": items, "overflowed": sub.overflowed()})
+            }
+            "unsubscribe" => {
+                let sub = by_name(&subs, step["sub"].as_str().unwrap());
+                for hub in &hubs {
+                    hub.unsubscribe(&sub);
+                }
+                Value::Null
+            }
+            "withdraw" => {
+                let instances: Option<BTreeSet<String>> = step["instances"]
+                    .as_array()
+                    .map(|i| i.iter().map(|v| v.as_str().unwrap().to_owned()).collect());
+                let (group, identity) = (
+                    step["group"].as_str().unwrap(),
+                    step["identity"].as_str().unwrap(),
+                );
+                let hub = hub_of(step);
+                let mut gone = Vec::new();
+                crate::after_commit::transaction(|| {
+                    in_store(&node, &mut |tx| {
+                        let w = hub
+                            .withdraw_in(tx, group, identity, instances.as_ref())
+                            .unwrap();
+                        assert!(
+                            w.forget.is_none(),
+                            "nothing left to forget after the commit"
+                        );
+                        gone = w.gone;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+                json!(
+                    gone.iter()
+                        .map(|w| json!({"msg_id": w.msg_id, "kind": w.kind, "size": w.size}))
+                        .collect::<Vec<_>>()
+                )
+            }
+            "advance" => {
+                timer.advance(Duration::from_secs_f64(step["secs"].as_f64().unwrap()));
+                Value::Null
+            }
+            "purge" => json!(hub_of(step).purge().unwrap()),
+            other => panic!("{label}: {other}"),
+        };
+        assert_eq!(got, step["result"], "{label}");
+        assert_eq!(
+            snapshot(&node, &hubs, &subs),
+            step["after"],
+            "{label}: after"
+        );
+    }
+}
+
+fn view(group: &str) -> Json {
+    Json::from(&json!({
+        "group_id": group, "name": "g", "purpose": "p", "epoch": 1,
+        "floor": "open", "floor_holder": null,
+    }))
+}
+
+fn message(n: u32, group: &str, sender: &str, instance: &str) -> Json {
+    Json::from(&json!({
+        "group_id": group, "msg_id": format!("msg-{n}"), "kind": "a2a.message",
+        "body": {"parts": [{"text": format!("t{n}")}]},
+        "sender": {"identity": sender, "instance_id": instance, "display_name": null,
+                   "verified": false, "trust": "unverified", "anchor": null},
+        "to": ["*"], "addressed_to_me": false, "scope": "g", "trust_state": {},
+        "origin": "agent", "hop": 0, "inner": {}, "untrusted": true, "frame_text": true,
+        "tier": null,
+    }))
+}
+
+const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
+
+async fn put(hub: &SseHub, n: u32, sender: &str, instance: &str) {
+    let outcome = hub
+        .deliver(&view(GROUP), &message(n, GROUP, sender, instance))
+        .outcome
+        .await;
+    assert_eq!(outcome, Outcome::Ack);
+}
+
+/// What a consumer could read now, by msg id: what a resume from the
+/// start would replay, and what each subscriber has unread.
+fn readable(node: &Arc<TestNode>, subs: Vec<Arc<Subscription>>) -> Takeable {
+    let node = Arc::clone(node);
+    Arc::new(move || {
+        let id = |payload: &Json| match payload.get("msg_id") {
+            Some(Json::String(id)) => id.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut ids: Vec<String> =
+            query(&node, "SELECT json_extract(payload, '$.msg_id') FROM feed")
+                .iter()
+                .map(|r| match &r[0] {
+                    SqlValue::Text(t) => t.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+        ids.extend(subs.iter().flat_map(|s| s.peek()).map(|i| id(&i.payload)));
+        ids.sort();
+        ids.dedup();
+        ids
+    })
+}
+
+/// The withdraw contract in the step's transaction, for the feed and a
+/// subscriber's unread items alike: committed, the sender's items are gone
+/// from both and can't be read between the commit and the forget nor
+/// after; rolled back, all of them can be read again; another sender's stay
+/// throughout. The plain withdraw is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_withdrawal_in_the_step_keeps_the_contract() {
+    for commit in [true, false] {
+        let (_dir, node, _clock, _timer) = node_at(1_735_689_600);
+        let hub = node.sse_hub(false);
+        let sub = hub.subscribe(None, None).unwrap();
+        put(&hub, 1, "ac:v0:peer", "p1").await;
+        put(&hub, 2, "ac:v0:other", "o1").await;
+        put(&hub, 3, "ac:v0:peer", "p2").await;
+        let all = readable(&node, vec![Arc::clone(&sub)]);
+        let n2 = Arc::clone(&node);
+        let in_tx =
+            move |f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>| in_store(&n2, f);
+        let adapter: &dyn Adapter = &*hub;
+        check_withdraw_in(
+            adapter,
+            &all,
+            &in_tx,
+            GROUP,
+            "ac:v0:peer",
+            None,
+            &["msg-1", "msg-3"],
+            commit,
+        );
+        // What the subscriber reads matches: the other sender's always, the
+        // peer's back in order after a rollback.
+        let left: Vec<i64> = sub.unread();
+        assert_eq!(left.len(), if commit { 1 } else { 3 }, "commit {commit}");
+        assert!(left.windows(2).all(|w| w[0] < w[1]), "in order: {left:?}");
+        assert!(
+            adapter.withdraw(GROUP, "ac:v0:peer", None).is_err(),
+            "only in the step"
+        );
+    }
+}

@@ -122,6 +122,8 @@ pub mod sas;
 pub mod schemas;
 pub mod send;
 pub mod settle;
+#[cfg(feature = "native")]
+pub mod sse;
 pub mod store;
 pub mod succession;
 pub mod targets;

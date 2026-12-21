@@ -2,11 +2,13 @@
 //! (`agentconnect.payloads`): a delivery as the webhook's payload
 //! ([`message_payload`]), with its SPEC 10.1 framing, the key that names it
 //! across repeats ([`delivery_key`]), and what the audit log keeps of one an
-//! adapter gave back ([`withdrawn`]).
+//! adapter gave back ([`withdrawn`]); and an event as the webhook and SSE
+//! adapters hand it over ([`event_payload`]).
 
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::delivery::Withdrawn;
+use crate::emit::Event;
 use crate::pyjson::{self, Json};
 
 /// The longest sender name the notice quotes (`MAX_NOTICE_NAME`).
@@ -106,6 +108,19 @@ fn py_str(v: &Json) -> String {
 /// are written.
 fn strings(list: &[Json]) -> Json {
     Json::Array(list.iter().map(|v| Json::String(py_str(v))).collect())
+}
+
+/// An event (about the group `view` describes, if any) as the webhook and
+/// SSE adapters' payload (`event_payload`).
+#[must_use]
+pub fn event_payload(view: Option<&Json>, event: &Event) -> Json {
+    Json::Object(vec![
+        ("event".into(), Json::String(event.kind.clone())),
+        ("event_id".into(), Json::String(event.event_id.clone())),
+        ("group".into(), view.map_or(Json::Null, group_json)),
+        ("untrusted".into(), Json::Bool(true)),
+        ("data".into(), event.data.clone()),
+    ])
 }
 
 /// A delivery (`Delivery.to_json`'s shape) in the group `view` describes, as
