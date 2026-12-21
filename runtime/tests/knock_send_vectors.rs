@@ -237,7 +237,15 @@ impl KnockerHost for Host {
         name: &str,
     ) -> Result<Vec<u8>, DirectoryError> {
         self.call(json!(["fetch_listing", directory.host, name]));
-        let served = self.step("served");
+        let mut served = self.step("served");
+        if served.is_object() {
+            // Knocks started together: a listing each, by name.
+            served = served[name].clone();
+        }
+        if self.step("together") == true {
+            // Every knock gets this far before any is counted.
+            tokio::task::yield_now().await;
+        }
         if let Some(e) = error(&served) {
             return Err(e);
         }
@@ -284,7 +292,9 @@ impl KnockSender for Host {
             .unwrap_or_else(|| self.context["config"]["max_outgoing"].as_i64().unwrap())
     }
     fn per_hour(&self) -> i64 {
-        self.context["config"]["per_hour"].as_i64().unwrap()
+        self.step("per_hour")
+            .as_i64()
+            .unwrap_or_else(|| self.context["config"]["per_hour"].as_i64().unwrap())
     }
     fn display_name(&self) -> String {
         self.context["config"]["display_name"]
@@ -535,6 +545,40 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
                 .knock(who, step["ref"].as_str().unwrap(), &options)
                 .await
                 .map_err(lookup_error)
+        }
+        "knock_all" => {
+            // Knocks the human started together, each on its own listing:
+            // what each answered, in the order they were started.
+            let options = KnockOptions {
+                listing_sha256: None,
+                display_name: None,
+                note: None,
+                domain_check: None,
+                owner_domain: None,
+            };
+            let refs: Vec<&str> = step["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap())
+                .collect();
+            let answers = futures_util::future::join_all(
+                refs.iter().map(|r| knocks.knock(Some(&human), r, &options)),
+            )
+            .await;
+            Ok(Json::Array(
+                answers
+                    .into_iter()
+                    .map(|answer| match answer {
+                        Ok(queued) => queued,
+                        Err(LookupError::Api(e)) => Json::Object(vec![
+                            ("status".into(), Json::Number(e.status.into())),
+                            ("code".into(), Json::String(e.code)),
+                        ]),
+                        Err(other) => panic!("{other:?}"),
+                    })
+                    .collect(),
+            ))
         }
         "claim" => knocks
             .claim_domain(&human, step["domain"].as_str())

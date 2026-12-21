@@ -3792,6 +3792,28 @@ class _KnockWorld:
                 token=drafts.token(issued_at=now - 2 * day, expires_at=now - 10),
             ).bytes,
         }
+        # Listings knocked on together: each its own name, owner and door,
+        # drawn from seeds of their own so nothing else drawn here moves.
+        for i in range(9):
+            name = f"listing-{i}"
+            owner = ac.Identity._generate_for_testing(SEED + 900 + i)
+            seed = hashlib.sha256(f"together/{i}".encode()).digest()
+            own_door = ac.Door._derive_for_testing(seed[:16], seed, now + 3 * day)
+            token = drafts.key._issue_token_for_testing(
+                SEED + 900 + i,
+                directory=DRAFT_DIRECTORY,
+                name=name,
+                identity=owner.id,
+                issued_at=DRAFT_NOW - 86_400,
+                expires_at=DRAFT_NOW + 60 * 86_400,
+            )
+            self.listings[name] = sign(
+                seq=now - 20,
+                issued_at=now - 20,
+                identity=owner,
+                token=json.loads(token),
+                door=own_door,
+            ).bytes
         plain = self.listings["plain"]
         if b"Release planner" not in plain:  # the tamper below must change the signed text
             raise ValueError("the card text moved")
@@ -3830,6 +3852,12 @@ class _KnockWorld:
             async def fetch_listing(self, name: str) -> bytes:
                 step["calls"].append(["fetch_listing", self.entry.host, name])
                 served = step["served"]
+                if isinstance(served, dict):
+                    # Knocks started together: a listing each, by name.
+                    served = served[name]
+                if step.get("together"):
+                    # Every knock gets this far before any is counted.
+                    await asyncio.sleep(0)
                 if isinstance(served, list):
                     raise DirectoryError(served[0], served[1], served[2])
                 return world.listings[served]
@@ -4358,7 +4386,20 @@ def _send_tables(store: Any) -> dict[str, Any]:
     }
 
 
-def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and clock
+def _knock_together(s: Any, refs: list[str]) -> list[Any]:
+    """Knocks the human started together, each on its own listing: what
+    each answered, in the order they were started."""
+
+    async def together() -> list[Any]:
+        return await asyncio.gather(*(s.knock(r, human=True) for r in refs), return_exceptions=True)
+
+    return [
+        {"status": r.status, "code": r.code} if isinstance(r, ApiError) else r
+        for r in asyncio.run(together())
+    ]
+
+
+def _send_step(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917 - one branch per op; the case's world, service, store and clock
     world: _SendWorld,
     s: Any,
     store: Any,
@@ -4375,6 +4416,7 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
     cur.update({"calls": []} | step)
     s._engine.config.knock_agent_may_knock = step.get("agent_may_knock", False)
     s._engine.config.knock_max_outgoing = step.get("max_outgoing", SEND_CONFIG["max_outgoing"])
+    s._engine.config.knock_per_hour = step.get("per_hour", SEND_CONFIG["per_hour"])
     s._engine.me = step.get("me", world.knocker.id)
     real = (knocks.DirectoryClient, knocks.new_msg_id)
     ids = [0]
@@ -4407,6 +4449,8 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
             out["result"] = s.claimed_domain()
         elif op == "knocks":
             out["result"] = s.knocks()
+        elif op == "knock_all":
+            out["result"] = _knock_together(s, step["refs"])
         elif op == "end":
             # The newest knock ends (as a lapse, say) before its frame runs.
             (row,) = store._all("SELECT knock_id FROM knocks ORDER BY created_at DESC LIMIT 1")
@@ -4597,6 +4641,27 @@ def _send_cases(world: _SendWorld) -> list[dict[str, Any]]:
                 {"op": "send", "seq": 3, "refuse": ["rate_limited", ""], "at": now + 2},
             ],
         },
+        # Knocks started together count against each other: the waiting
+        # limit, the hourly limit, and never a ninth waiting.
+        *[
+            {
+                "name": name,
+                "steps": [
+                    {
+                        "op": "knock_all",
+                        "refs": [f"{PLAN_DIRECTORY}/a/listing-{i}" for i in range(n)],
+                        "served": {f"listing-{i}": f"listing-{i}" for i in range(n)},
+                        "together": True,
+                    }
+                    | limits
+                ],
+            }
+            for name, n, limits in (
+                ("together_outgoing", 5, {"max_outgoing": 2, "per_hour": 10}),
+                ("together_hourly", 5, {"max_outgoing": 8, "per_hour": 3}),
+                ("together_ninth", 9, {"max_outgoing": 8, "per_hour": 20}),
+            )
+        ],
         # A knock that ended (lapsed) before its frame ran: the frame fails
         # and nothing is sent.
         {
