@@ -108,6 +108,7 @@ mod send;
 mod storage;
 mod succession;
 pub use capabilities::CapabilitiesError;
+pub use deliveries::{DELIVERABLE_WAIT, deliverable_in};
 pub use send::Queued;
 #[cfg(test)]
 pub(crate) mod test_support;

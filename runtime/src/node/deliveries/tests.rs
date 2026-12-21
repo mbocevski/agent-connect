@@ -10,7 +10,7 @@ use crate::delivery::{Adapter, Handover, Outcome, Settings, View};
 use crate::emit::Event;
 use crate::node::lock;
 use crate::node::test_support::node_on;
-use crate::platform::{ManualTimer, NativeTransport, Spawn, SqlValue, TokioSpawn};
+use crate::platform::{ManualTimer, NativeTransport, Spawn, SqlValue, Storage as _, TokioSpawn};
 use crate::pyjson::{self, Json};
 use crate::store::{inbox, trust};
 
@@ -629,6 +629,58 @@ async fn a_driven_stop_ends_with_a_handler_that_never_answers() {
         "undriven, the stop waits on the test clock"
     );
     timer.drive(node.stop(), Duration::from_millis(10)).await;
+}
+
+/// A waiting adapter's check on the node: a pending delivery is due; once
+/// the node stops, nothing is, and the check reads nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_delivery_is_due_until_the_node_stops() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    assert!(node.deliverable(&group, PEER, "00", "m-0").unwrap());
+    assert!(!node.deliverable(&group, PEER, "00", "never").unwrap());
+    assert!(
+        !node
+            .deliverable(&group, "ac:v0:other", "00", "m-0")
+            .unwrap()
+    );
+    node.stop().await;
+    assert!(!node.deliverable(&group, PEER, "00", "m-0").unwrap());
+}
+
+/// The check waits for a store another thread holds at most its limit,
+/// then is refused as busy instead of blocking the host's loop.
+#[tokio::test(flavor = "current_thread")]
+async fn the_check_gives_up_on_a_store_held_past_its_limit() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let databases = node.databases().unwrap();
+        move || {
+            databases
+                .store()
+                .transaction(|_| {
+                    held.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        }
+    });
+    holding.recv().unwrap();
+    let short = Duration::from_millis(20);
+    let busy = node
+        .deliverable_within(short, &group, PEER, "00", "m-0")
+        .unwrap_err();
+    assert!(busy.to_string().contains("busy"), "{busy}");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(
+        node.deliverable_within(short, &group, PEER, "00", "m-0")
+            .unwrap()
+    );
 }
 
 /// The core's `require_verified` as Python's `_gated` reads it: its
