@@ -160,6 +160,31 @@ async def test_a_timestamped_route_follows_the_test_clock(short: Path, relay: Re
         await node.stop()
 
 
+async def test_a_test_nodes_timers_wait_for_its_clock(tmp_path: Path) -> None:
+    """A test node sleeps on its test clock: a take that waits 5 s on the
+    node's delivery queue answers only once the test has advanced the clock
+    5 s, and at once then."""
+    node = _open(tmp_path / "data")
+    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    try:
+        queue = node.delivery_queue()
+        taking = asyncio.ensure_future(queue.take(wait_secs=5.0))
+
+        async def waiting() -> None:
+            # The queue has no pulse to wait on: polled, as TESTING.md says.
+            while queue.waiting == 0:  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(waiting(), 5)
+        node._advance_for_testing(4.5)
+        assert queue.waiting == 1
+        assert not taking.done()
+        node._advance_for_testing(0.5)
+        assert await asyncio.wait_for(taking, 5) == ("", [], False)
+    finally:
+        await node.stop()
+
+
 async def test_a_seed_makes_the_same_identity(tmp_path: Path) -> None:
     """The same seed, the same identity; another seed, another. A node on
     the system clock can't be advanced."""

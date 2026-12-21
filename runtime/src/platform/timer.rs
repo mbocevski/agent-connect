@@ -75,6 +75,35 @@ impl ManualTimer {
             .count()
     }
 
+    /// The earliest time a waiting sleeper is due, if any waits.
+    #[must_use]
+    pub fn next_due(&self) -> Option<SystemTime> {
+        self.sleepers()
+            .iter()
+            .filter(|(_, tx)| !tx.is_closed())
+            .map(|(at, _)| *at)
+            .min()
+    }
+
+    /// Run `fut` to its end, moving the clock to the next sleeper due
+    /// whenever `fut` has made no progress for `tick` of the system's time:
+    /// for a test's teardown, so a wait on this clock (a stop's grace for a
+    /// handler that never returns) ends instead of holding it for good.
+    #[cfg(feature = "native")]
+    pub async fn drive<F: Future>(&self, fut: F, tick: Duration) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                () = tokio::time::sleep(tick) => {
+                    if let Some(at) = self.next_due() {
+                        self.advance(at.duration_since(self.clock.now()).unwrap_or(Duration::ZERO));
+                    }
+                }
+            }
+        }
+    }
+
     /// Move the clock forward by `by` and wake every sleeper now due.
     pub fn advance(&self, by: Duration) {
         self.clock.advance(by);

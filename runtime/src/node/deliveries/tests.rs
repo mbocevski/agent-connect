@@ -612,6 +612,25 @@ async fn the_nodes_stop_ends_with_a_runner_stuck_mid_hand_over() {
     stopping.await.unwrap();
 }
 
+/// On a manual timer, a stop with a hand-over that never answers waits for
+/// the test to move the clock past the graces; driven by the timer, as a
+/// test's teardown stops a node, it ends without anyone moving it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_driven_stop_ends_with_a_handler_that_never_answers() {
+    let (_dir, node, group, timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let stuck = Recorder::new("stuck", Mode::Never);
+    start(&node, &[&stuck], &["stuck"]);
+    settle().await;
+    assert_eq!(stuck.calls.load(Ordering::SeqCst), 1);
+    let undriven = tokio::time::timeout(Duration::from_secs(3600), node.stop()).await;
+    assert!(
+        undriven.is_err(),
+        "undriven, the stop waits on the test clock"
+    );
+    timer.drive(node.stop(), Duration::from_millis(10)).await;
+}
+
 /// The core's `require_verified` as Python's `_gated` reads it: its
 /// truthiness, and `None` (the gate holds) where Python's read raises.
 #[test]

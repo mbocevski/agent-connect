@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use agentconnect_runtime::delivery_queue::{Ask, Batch, DeliveryQueue as RustQueue, MAX_BATCH};
-use agentconnect_runtime::platform::TokioTimer;
 use agentconnect_runtime::pyjson::dumps;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -23,7 +22,7 @@ type Item = (i64, String);
 /// sessions take from it. It answers only while its node runs.
 #[pyclass(frozen, module = "agentconnect_core")]
 pub struct DeliveryQueue {
-    pub(super) queue: Arc<RustQueue<TokioTimer>>,
+    pub(super) queue: Arc<RustQueue<super::NodeTimer>>,
 }
 
 fn failed(e: &dyn std::fmt::Display) -> PyErr {

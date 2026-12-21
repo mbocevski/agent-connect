@@ -7,10 +7,12 @@ The core's ``test-hooks`` cargo feature adds bindings that only tests may use
 the module function ``_authorize_for_testing``, the node's drop gate,
 ``_arm_drop_gate_for_testing``, ``_drop_gate_for_testing`` and
 ``_open_drop_gate_for_testing``, ``_set_isolation_for_testing``,
-``_in_the_runtime_for_testing`` and ``_BUILT_FROM_FOR_TESTING``, the directory
-the extension was built from, which a release wheel must not carry). Release and
-reproducible builds leave the feature off; this checks the built extension, which
-names every binding it exports.
+``_in_the_runtime_for_testing``, ``_BUILT_FROM_FOR_TESTING``, the directory
+the extension was built from, which a release wheel must not carry, and a
+test node's seed and clock, ``Node._open_for_testing`` and
+``Node._advance_for_testing``). Release and reproducible builds leave the
+feature off; this checks the built extension, which names every binding it
+exports.
 
 usage: scripts/check_wheel_hooks.py WHEEL [WHEEL ...]
 """
@@ -35,6 +37,8 @@ TEST_HOOKS = (
     # The path the extension was built from, which names the builder's home
     # directory: it is exported under this name only with the feature.
     b"_BUILT_FROM_FOR_TESTING",
+    b"_open_for_testing",
+    b"_advance_for_testing",
 )
 
 

@@ -400,6 +400,60 @@ print("started", flush=True)
 """
 
 
+#: The same, on a test node: its timer runs on a clock the test drives, and
+#: the drop's stop drives it, so a wait on that clock in the stop ends.
+_EXIT_WITH_A_TEST_NODE_OPEN = """
+import json, sys
+import agentconnect_core as ac
+data = sys.argv[1]
+tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+          "daemon": {"data_dir": data}}
+node = ac.Node._open_for_testing(json.dumps(tables), config_path=data + "-config.toml",
+                    root_owned=False, environ={}, volatile_keys={},
+                    seed=7, now_secs=1_000_000_000)
+node.start(rules_active=False, serves_restricted=False, deliveries=True)
+print("started", flush=True)
+"""
+
+
+def test_python_exiting_with_a_test_node_open_stops_it_cleanly(tmp_path: Path) -> None:
+    """A test node dropped at the interpreter's exit stops as any node does,
+    its stop driven on its test clock."""
+    data = tmp_path / "data"
+    done = subprocess.run(
+        [sys.executable, "-c", _EXIT_WITH_A_TEST_NODE_OPEN, str(data)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
+    with pytest.raises(ValueError, match="database key"):
+        _open(data)
+
+
+async def test_a_test_nodes_stop_ends_on_its_test_clock(tmp_path: Path) -> None:
+    """A test node's stop ends without the test moving its clock: the stop
+    drives the node's timer while it is under way."""
+    node = ac.Node._open_for_testing(
+        json.dumps(
+            {
+                "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+                "daemon": {"data_dir": str(tmp_path / "data")},
+            }
+        ),
+        config_path=tmp_path / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={},
+        seed=7,
+        now_secs=1_000_000_000,
+    )
+    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    await asyncio.wait_for(node.stop(), 10)
+    assert not node.is_open
+
+
 def test_python_exiting_with_a_node_open_stops_it_cleanly(tmp_path: Path) -> None:
     """An interpreter that exits with a node still running drops it while
     it finalises: the drop's stop, waiting without the GIL, neither hangs nor
