@@ -277,7 +277,7 @@ async fn a_handshake_that_never_comes_is_closed_silently() {
     up.timer.advance(Duration::from_millis(HEADER_TIMEOUT_MS));
     let mut got = Vec::new();
     let _ = raw.read_to_end(&mut got).await;
-    assert!(got.is_empty(), "{got:?}");
+    assert!(got.is_empty(), "{} bytes answered", got.len());
     up.server.stop().await;
 }
 
@@ -304,7 +304,7 @@ async fn a_connection_evicted_in_its_handshake_is_closed_silently() {
     let mut oldest = held.remove(0);
     let mut got = Vec::new();
     let _ = oldest.read_to_end(&mut got).await;
-    assert!(got.is_empty(), "{got:?}");
+    assert!(got.is_empty(), "{} bytes answered", got.len());
     drop(held);
     up.server.stop().await;
 }
@@ -439,7 +439,7 @@ async fn a_refused_connection_is_closed_silently() {
     let mut raw = TcpStream::connect((HOST, up.port)).await.unwrap();
     let mut got = Vec::new();
     let _ = raw.read_to_end(&mut got).await;
-    assert!(got.is_empty(), "{got:?}");
+    assert!(got.is_empty(), "{} bytes answered", got.len());
     up.server.stop().await;
 }
 
