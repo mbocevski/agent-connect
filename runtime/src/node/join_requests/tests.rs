@@ -1241,3 +1241,45 @@ async fn withdraw_leaves_the_humans_own_approvals() {
     );
     w.node.stop().await;
 }
+
+/// Removing a rule ends the join approvals it made that aren't carried out
+/// yet, at removal: the approval expires, the invite's use goes back, and
+/// its queued Add fails. The same rule made again under its name doesn't
+/// revive it.
+#[tokio::test(flavor = "current_thread")]
+async fn removing_a_rule_expires_its_join_though_it_is_made_again() {
+    let w = world("rule-removed", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("approving")]]
+    );
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    w.node
+        .trust_rule_remove(&digest.admit("t").unwrap(), "pinned")
+        .unwrap();
+    let caps = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+    rule_row(&w, "pinned", &[&identity], &caps);
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("expired")]]
+    );
+    assert_eq!(
+        query(&w.node, "SELECT state FROM outbox WHERE kind = 'commit'"),
+        [[text("failed")]],
+        "its Add can't be built"
+    );
+    let taken = w
+        .node
+        .tx(|tx| invites::uses_taken(&*tx, &secret.id_b64()))
+        .unwrap();
+    assert_eq!(taken, 0, "the invite's use went back");
+    w.node.stop().await;
+}
