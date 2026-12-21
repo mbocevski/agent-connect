@@ -129,12 +129,12 @@ class Node:
         config_path: str | os.PathLike[str],
         root_owned: bool,
         environ: dict[str, str],
-        volatile_keys: dict[str, bytes],
         holder: str = "daemon",
     ) -> Node:
-        """``volatile_keys`` are held in memory only: a secret the node
-        writes while it runs is lost when it stops. For tests until the
-        persistent keystores; no host starts a node with them."""
+        """Its keys are in the keystore the config names (``daemon.keystore``),
+        opened once the data directory's lock is held; a keystore that can't
+        be opened raises ``RuntimeError``, and nothing else is opened in its
+        place."""
     @staticmethod
     def _open_for_testing(
         tables_json: str,
@@ -142,15 +142,17 @@ class Node:
         config_path: str | os.PathLike[str],
         root_owned: bool,
         environ: dict[str, str],
-        volatile_keys: dict[str, bytes],
         seed: int,
         now_secs: float,
+        volatile_keys: dict[str, bytes] | None = None,
         holder: str = "daemon",
         relay_rest_url: str | None = None,
     ) -> Node:
         """**Tests only** (the test-hooks build): seeded randomness, a
         clock the test drives, and the relay's REST URL when the WebSocket
-        URL is a proxy that doesn't pass REST on."""
+        URL is a proxy that doesn't pass REST on. ``volatile_keys``, if
+        given, are held in memory only; without them it opens the keystore
+        the config names, as ``open`` does."""
     def _advance_for_testing(self, seconds: float) -> None:
         """**Tests only**: move a test node's clock forward."""
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:

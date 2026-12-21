@@ -178,6 +178,10 @@ pub enum NodeError {
     /// as the Python runtime doesn't start on it.
     #[error(transparent)]
     CardKeys(#[from] crate::card_keys::KeysError),
+    /// The keystore the config names can't be opened
+    /// ([`crate::platform::open_keystore`]): its kind, never a key.
+    #[error(transparent)]
+    Keystore(#[from] crate::platform::KeyStoreError),
 }
 
 /// A data directory's open databases, and its lock: the lock is released
@@ -421,6 +425,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Released by its drop if the rest fails: after what was opened,
         // which `open_locked` dropped as it failed.
         let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
+        Self::open_locked(config, keys, clock, timer, transport, options, held)
+    }
+
+    /// Open the node on `config`'s data directory, its keys in the keystore
+    /// the config names (`daemon.keystore`, [`crate::platform::open_keystore`]),
+    /// as a production host opens it. The data directory's lock is taken
+    /// first, before any key is touched, as the Python's `Engine` takes it.
+    /// `options.keystore_kind` becomes the kind that was opened. A keystore
+    /// that can't be opened is the error: nothing else is opened in its
+    /// place.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError`], [`NodeError::Keystore`] among them; the data
+    /// directory is released.
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    pub fn open_configured(
+        config: &Config,
+        clock: Arc<dyn Clock>,
+        timer: Arc<M>,
+        transport: Arc<T>,
+        mut options: Options,
+    ) -> Result<Self, NodeError> {
+        let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
+        let (keys, kind) = crate::platform::open_keystore(&config.keystore, &config.data_dir)?;
+        options.keystore_kind = kind;
         Self::open_locked(config, keys, clock, timer, transport, options, held)
     }
 
