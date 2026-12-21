@@ -31,8 +31,10 @@ use super::inbound::storage;
 use crate::config::Config;
 use crate::expire::{self, Expiring, Invite, PendingJoin, Undeleted};
 use crate::inbound::{BoxFuture, Failure};
+use crate::joins::check::{CheckJoinsHost, check_joins};
 use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
+use crate::relay::RelayError;
 use crate::retention::{self, Forgetting, Trimmed, Trimming};
 use crate::store::{attempts, events, inbox, invites, kv, policy, settled};
 use crate::violations::{self, Purging};
@@ -76,6 +78,45 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let now = self.now_secs();
         if let Err(failure) = expire::expire(&Housekeeper(self), now).await {
             tracing::warn!(kind = ?failure.kind, reason = %failure.reason, "housekeeping_failed");
+        }
+    }
+
+    /// What follows each (re)connect (`Engine._on_connected`): a
+    /// housekeeping pass, then the pending joins checked at the relay
+    /// ([`check_joins`]), then the invites an earlier run left registering
+    /// abandoned ([`crate::invites::abandon_unregistered_invites`]). Each
+    /// logs its own failure by its kind and holds up nothing after it, so a
+    /// check that fails never keeps an unregistered invite's secret to the
+    /// next connect (where the Python's one `try` around the two does).
+    pub(super) async fn on_connected(&self) {
+        self.housekeep().await;
+        if let Err(failure) = check_joins(&Housekeeper(self)).await {
+            tracing::warn!(kind = ?failure.kind, "check_joins_failed");
+        }
+        if let Err(e) = crate::invites::abandon_unregistered_invites(&self.invites_host()).await {
+            // By its kind alone: its text may carry a relay's detail.
+            let kind = match e {
+                crate::groups::GroupError::Refused(_) => "Refused",
+                crate::groups::GroupError::Failed(_) => "Failed",
+                crate::groups::GroupError::Corrupt(_) => "Corrupt",
+                crate::groups::GroupError::Locked => "Locked",
+            };
+            tracing::warn!(error = kind, "abandon_unregistered_failed");
+        }
+    }
+
+    /// The connect worker: [`Node::on_connected`] once the link is up, and
+    /// again each time it comes back.
+    pub(super) async fn connect_worker(&self) {
+        let mut link = self.link.connected_changes();
+        loop {
+            if *link.borrow_and_update() {
+                self.on_connected().await;
+            }
+            // The link lives as long as the node: it never ends.
+            if link.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -158,6 +199,54 @@ impl<T: Transport + 'static, M: Timer + 'static> Housekeeper<'_, T, M> {
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> CheckJoinsHost for Housekeeper<'_, T, M> {
+    fn now(&self) -> i64 {
+        self.0.now_secs()
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<String>, Failure> {
+        self.tx(|tx| kv::get(tx, key))
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), Failure> {
+        self.tx(|tx| kv::set(tx, key, value))
+    }
+
+    fn pending_joins(&self) -> Result<Vec<String>, Failure> {
+        Ok(self
+            .tx(|tx| invites::pending_joins(tx))?
+            .into_iter()
+            .map(|j| j.invite_id)
+            .collect())
+    }
+
+    fn invite_meta<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<Json, RelayError>> {
+        Box::pin(async move {
+            let meta = self.0.rest().invite_meta(invite_id).await?;
+            Ok(Json::from(&meta))
+        })
+    }
+
+    fn join_status(&self, invite_id: &str) -> Result<Option<(String, Option<String>)>, Failure> {
+        self.tx(|tx| invites::join_status(tx, invite_id))
+    }
+
+    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure> {
+        self.tx(|tx| invites::end_pending_join(tx, invite_id, "failed"))
+    }
+
+    /// Not under the join secrets' lock: the relay answers this invite as
+    /// closed, so no accept of it again reaches the join's start.
+    fn forget_secret(&self, name: &str) -> Result<(), Failure> {
+        expire::forget_secret(self, name)
+    }
+
+    fn emit_join_failed(&self, data: Json) -> BoxFuture<'_, Result<(), Failure>> {
+        let told = self.0.emit_event(None, "join_failed", None, &data);
+        Box::pin(std::future::ready(told))
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T, M> {
     fn connected(&self) -> bool {
         self.0.link_connected()
@@ -233,8 +322,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
             .collect())
     }
 
-    fn expire_join(&self, invite_id: &str) -> Result<(), Failure> {
-        self.tx(|tx| invites::finish_join(tx, invite_id, "expired", None))
+    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure> {
+        self.tx(|tx| invites::end_pending_join(tx, invite_id, "expired"))
     }
 
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {

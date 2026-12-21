@@ -139,12 +139,13 @@ pub trait Expiring {
     /// The store's failure.
     fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure>;
 
-    /// Mark a pending join expired.
+    /// Mark a join expired if it is still pending: whether it was (a
+    /// Welcome on another worker may have joined it since it was listed).
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn expire_join(&self, invite_id: &str) -> Result<(), Failure>;
+    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure>;
 
     /// Tell the human the join failed (`join_failed`, `expired`).
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>>;
@@ -320,7 +321,9 @@ async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fa
                 let done = match forget_secret(host, &format!("join/{}", join.invite_id))
                     .and_then(|()| host.expire_join(&join.invite_id))
                 {
-                    Ok(()) => host.join_failed(&join.invite_id).await,
+                    Ok(true) => host.join_failed(&join.invite_id).await,
+                    // Joined meanwhile: nothing failed to tell of.
+                    Ok(false) => Ok(()),
                     Err(e) => Err(e),
                 };
                 if let Err(e) = done {
