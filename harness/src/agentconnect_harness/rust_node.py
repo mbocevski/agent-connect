@@ -459,6 +459,20 @@ class RustNode:
         answer = await self.api("POST", f"/v0/groups/{group_id}/succession/present")
         return str(answer["status"])
 
+    def state(self, group_id: str) -> str:
+        """A fingerprint of this node's view of the group (its epoch
+        authenticator, through the test-hooks build's hook): equal on two
+        nodes that share a view, as the Python node's :meth:`state` is.
+        Never a short code."""
+        if self.native is None:
+            msg = "the node is stopped"
+            raise RuntimeError(msg)
+        fingerprint = self.native._state_fingerprint_for_testing(group_id)
+        if fingerprint is None:
+            msg = f"the core holds no group {group_id}"
+            raise LookupError(msg)
+        return bytes(fingerprint).hex()
+
     def inbox_state(self, sender: str, msg_id: str) -> str | None:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``
         (a read through the test-hooks build's hook)."""

@@ -461,6 +461,20 @@ impl Node {
         })
     }
 
+    /// **Tests only** (the `test-hooks` build): the group's state
+    /// fingerprint, its epoch authenticator, as the Python client's
+    /// `_state_fingerprint_for_testing` gives it; `None` for a group the
+    /// core doesn't hold. A read only.
+    #[cfg(feature = "test-hooks")]
+    fn _state_fingerprint_for_testing<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let node = self.running()?;
+        Ok(testing::state_fingerprint(&node, group_id)?.map(|f| PyBytes::new(py, &f)))
+    }
+
     /// This node's identity.
     #[getter]
     fn me(&self) -> PyResult<String> {
