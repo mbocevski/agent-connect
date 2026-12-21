@@ -613,6 +613,25 @@ pub fn finish_join(
     .map(drop)
 }
 
+/// End a join that is still pending as `status` (`failed`, `expired`), with
+/// no group, in one statement: a Welcome that joined it meanwhile, on
+/// another worker, is never overwritten. Whether it was still pending.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn end_pending_join(
+    tx: &mut dyn Tx,
+    invite_id: &str,
+    status: &str,
+) -> Result<bool, StorageError> {
+    let done = tx.execute(
+        "UPDATE joins SET status = ?, group_id = NULL WHERE invite_id = ? AND status = 'pending'",
+        &[t(status), t(invite_id)],
+    )?;
+    Ok(done.changes > 0)
+}
+
 /// The invite ids of joins that ended (joined, failed or expired).
 ///
 /// # Errors

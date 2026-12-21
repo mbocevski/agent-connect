@@ -60,12 +60,14 @@ pub trait CheckJoinsHost {
     /// The store's.
     fn join_status(&self, invite_id: &str) -> Result<Option<(String, Option<String>)>, Failure>;
 
-    /// End the join as `failed`, with no group.
+    /// End the join as `failed`, with no group, if it is still pending:
+    /// whether it was (a Welcome on another worker may have joined it since
+    /// [`CheckJoinsHost::join_status`] read it).
     ///
     /// # Errors
     ///
     /// The store's.
-    fn fail_join(&self, invite_id: &str) -> Result<(), Failure>;
+    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure>;
 
     /// Delete a secret whose join ended (`_forget_secret`): one the keystore
     /// can't delete now is kept for a later housekeeping pass.
@@ -105,11 +107,15 @@ fn welcome_waiting<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<bool, Failure
 
 /// Check each pending join's invite at the relay (`check_joins`).
 ///
+/// A relay that can't answer for an invite skips that join, and so does a
+/// join whose kept first sight isn't a number (logged by its kind), where
+/// the Python raises and leaves every join after it to the next connect.
+/// A join a Welcome ended meanwhile is left as it ended: its secret stays
+/// and nothing is told.
+///
 /// # Errors
 ///
-/// The store's, or a kept time that isn't a number: the joins after it wait
-/// for the next connect. A relay that can't answer for an invite skips that
-/// join.
+/// The store's, or a kept Welcome-waiting time that isn't a number.
 pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<(), Failure> {
     if welcome_waiting(host)? {
         return Ok(());
@@ -131,13 +137,22 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<(), Fai
             host.kv_set(&key, &host.now().to_string())?;
             continue;
         };
-        if host.now() - seconds(&seen)? < JOIN_CLOSED_GRACE_SECS {
+        let seen = match seconds(&seen) {
+            Ok(seen) => seen,
+            Err(failure) => {
+                tracing::warn!(kind = ?failure.kind, "check_joins_skipped");
+                continue;
+            }
+        };
+        if host.now() - seen < JOIN_CLOSED_GRACE_SECS {
             continue;
         }
         if host.join_status(&invite_id)? != Some(("pending".to_owned(), None)) {
             continue; // the Welcome arrived meanwhile
         }
-        host.fail_join(&invite_id)?;
+        if !host.fail_join(&invite_id)? {
+            continue; // and since the read, on another worker
+        }
         host.forget_secret(&format!("join/{invite_id}"))?;
         let text = |s: &str| Json::String(s.to_owned());
         host.emit_join_failed(Json::Object(vec![

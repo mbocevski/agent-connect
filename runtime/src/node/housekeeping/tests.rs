@@ -637,3 +637,206 @@ async fn the_connect_worker_runs_once_the_link_is_up() {
     assert!(expired(), "the connect's housekeeping ran");
     worker.abort();
 }
+
+/// The relay answers every invite `exhausted`, seen closed long ago; the
+/// rest is the node's own, except that `join_status` lets a Welcome commit
+/// the join (on the inbound worker, as on a reconnect's drain) right after
+/// it read it, when `racing`.
+struct Closed<'a> {
+    host: super::Housekeeper<'a, crate::platform::NativeTransport, TokioTimer>,
+    seen: &'a str,
+    racing: bool,
+}
+
+impl crate::joins::check::CheckJoinsHost for Closed<'_> {
+    fn now(&self) -> i64 {
+        self.host.now()
+    }
+    fn kv_get(&self, key: &str) -> Result<Option<String>, crate::inbound::Failure> {
+        if let Some(id) = key.strip_prefix("join_closed/") {
+            return Ok(Some(if id == "bad" { "soon" } else { self.seen }.into()));
+        }
+        self.host.kv_get(key)
+    }
+    fn kv_set(&self, key: &str, value: &str) -> Result<(), crate::inbound::Failure> {
+        self.host.kv_set(key, value)
+    }
+    fn pending_joins(&self) -> Result<Vec<String>, crate::inbound::Failure> {
+        self.host.pending_joins()
+    }
+    fn invite_meta<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> crate::inbound::BoxFuture<'a, Result<crate::pyjson::Json, crate::relay::RelayError>> {
+        let closed = crate::pyjson::Json::Object(vec![(
+            "status".into(),
+            crate::pyjson::Json::String("exhausted".into()),
+        )]);
+        Box::pin(async move { Ok(closed) })
+    }
+    fn join_status(
+        &self,
+        invite_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, crate::inbound::Failure> {
+        let read = self.host.join_status(invite_id);
+        if self.racing {
+            self.host
+                .0
+                .tx(|tx| crate::store::invites::finish_join(tx, invite_id, "joined", Some("g-1")))
+                .unwrap();
+        }
+        read
+    }
+    fn fail_join(&self, invite_id: &str) -> Result<bool, crate::inbound::Failure> {
+        self.host.fail_join(invite_id)
+    }
+    fn forget_secret(&self, name: &str) -> Result<(), crate::inbound::Failure> {
+        self.host.forget_secret(name)
+    }
+    fn emit_join_failed(
+        &self,
+        data: crate::pyjson::Json,
+    ) -> crate::inbound::BoxFuture<'_, Result<(), crate::inbound::Failure>> {
+        self.host.emit_join_failed(data)
+    }
+}
+
+fn pending_join(node: &Native, keys: &MemoryKeyStore, id: &str) {
+    node.tx(|tx| crate::store::invites::add_join(tx, id, &crate::pyjson::Json::Null, "me", 1))
+        .unwrap();
+    let secret = agentconnect_core::rng::Rng::for_test(&format!("join-secret/{id}"))
+        .array::<32>()
+        .unwrap();
+    keys.put(&format!("join/{id}"), &secret).unwrap();
+}
+
+/// A Welcome that joins the group between the check's read of the join and
+/// its fail (the inbound worker draining it on the same reconnect) wins:
+/// the join stays joined with its group, its secret isn't forgotten by the
+/// check, and the human isn't told it failed. Regression: the fail was an
+/// unconditional update, so a joined join became failed with no group and
+/// the human got the already-used warning about a group they are in.
+#[tokio::test(flavor = "current_thread")]
+async fn a_welcome_between_the_checks_read_and_its_fail_wins() {
+    let keys = Arc::new(MemoryKeyStore::new());
+    let (_dir, node, _) = node_on_keys(
+        Arc::new(FakeClock::new(START)),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+    );
+    pending_join(&node, &keys, "inv-x");
+    let racing = Closed {
+        host: super::Housekeeper(&node),
+        seen: "0",
+        racing: true,
+    };
+    crate::joins::check::check_joins(&racing).await.unwrap();
+    assert_eq!(
+        query(
+            &node,
+            "SELECT status, group_id FROM joins WHERE invite_id = 'inv-x'"
+        ),
+        [[
+            SqlValue::Text("joined".into()),
+            SqlValue::Text("g-1".into())
+        ]]
+    );
+    assert_eq!(
+        query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'join_failed'"
+        ),
+        [[SqlValue::Integer(0)]]
+    );
+    assert!(
+        keys.get("join/inv-x").unwrap().is_some(),
+        "not the check's to forget"
+    );
+}
+
+/// A join whose kept first sight isn't a number (store damage) is skipped,
+/// logged by its kind, and the joins after it are still checked: the next
+/// one, closed past the grace, fails as it should. The Python raises there
+/// and leaves every later join to the next connect.
+#[tokio::test(flavor = "current_thread")]
+async fn a_join_with_a_bad_kept_time_is_skipped_and_the_rest_are_checked() {
+    let keys = Arc::new(MemoryKeyStore::new());
+    let (_dir, node, _) = node_on_keys(
+        Arc::new(FakeClock::new(START)),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+    );
+    pending_join(&node, &keys, "bad");
+    pending_join(&node, &keys, "good");
+    let host = Closed {
+        host: super::Housekeeper(&node),
+        seen: "0",
+        racing: false,
+    };
+    crate::joins::check::check_joins(&host).await.unwrap();
+    assert_eq!(
+        query(
+            &node,
+            "SELECT invite_id, status FROM joins ORDER BY invite_id"
+        ),
+        [
+            [
+                SqlValue::Text("bad".into()),
+                SqlValue::Text("pending".into())
+            ],
+            [
+                SqlValue::Text("good".into()),
+                SqlValue::Text("failed".into())
+            ]
+        ]
+    );
+    assert!(keys.get("join/bad").unwrap().is_some());
+    assert!(keys.get("join/good").unwrap().is_none(), "its secret went");
+    assert_eq!(
+        query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'join_failed'"
+        ),
+        [[SqlValue::Integer(1)]]
+    );
+}
+
+/// The expiry pass ends a join only while it is still pending: one a
+/// Welcome joined after the pass listed it (on the inbound worker, now that
+/// a connect runs the pass on its own worker) keeps its status and group,
+/// and nothing failed is told of it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_expiry_pass_leaves_a_join_a_welcome_ended_meanwhile() {
+    use crate::expire::Expiring as _;
+    let keys = Arc::new(MemoryKeyStore::new());
+    let (_dir, node, _) = node_on_keys(
+        Arc::new(FakeClock::new(START)),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+    );
+    pending_join(&node, &keys, "inv-x");
+    pending_join(&node, &keys, "inv-y");
+    node.tx(|tx| crate::store::invites::finish_join(tx, "inv-x", "joined", Some("g-1")))
+        .unwrap();
+    let host = super::Housekeeper(&node);
+    assert!(!host.expire_join("inv-x").unwrap(), "joined meanwhile");
+    assert!(host.expire_join("inv-y").unwrap());
+    assert_eq!(
+        query(
+            &node,
+            "SELECT invite_id, status, group_id FROM joins ORDER BY invite_id"
+        ),
+        [
+            [
+                SqlValue::Text("inv-x".into()),
+                SqlValue::Text("joined".into()),
+                SqlValue::Text("g-1".into())
+            ],
+            [
+                SqlValue::Text("inv-y".into()),
+                SqlValue::Text("expired".into()),
+                SqlValue::Null
+            ]
+        ]
+    );
+}

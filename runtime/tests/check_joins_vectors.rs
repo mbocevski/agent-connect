@@ -111,9 +111,9 @@ impl CheckJoinsHost for Host<'_> {
         }))
     }
 
-    fn fail_join(&self, invite_id: &str) -> Result<(), Failure> {
+    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure> {
         self.call(json!(["finish_join", invite_id, "failed", null]));
-        Ok(())
+        Ok(true)
     }
 
     fn forget_secret(&self, name: &str) -> Result<(), Failure> {
@@ -140,17 +140,30 @@ fn the_pending_joins_are_checked_as_the_python_checks_them() {
     let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let now = vectors["now"].as_i64().unwrap();
     let cases = vectors["cases"].as_array().unwrap();
+    let mut skipped = 0;
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let host = Host::new(now, case);
         let answer = block_on(check_joins(&host));
-        assert_eq!(
-            Value::Array(host.calls.into_inner().unwrap()),
-            case["calls"],
-            "{name}: the calls"
-        );
-        assert_eq!(answer.is_err(), !case["raised"].is_null(), "{name}: raised");
+        let calls = host.calls.into_inner().unwrap();
+        let expected = case["calls"].as_array().unwrap();
+        let waiting_bad = case["waiting"]
+            .as_str()
+            .is_some_and(|w| !w.is_empty() && w.trim().parse::<i64>().is_err());
+        if case["raised"].is_null() || waiting_bad {
+            assert_eq!(&calls, expected, "{name}: the calls");
+            assert_eq!(answer.is_err(), !case["raised"].is_null(), "{name}: raised");
+        } else {
+            // Deliberately unlike the Python, which raises at a join whose
+            // kept first sight isn't a number and leaves every join after it
+            // to the next connect: that join alone is skipped. Up to it, the
+            // same calls.
+            assert!(calls.starts_with(expected), "{name}: the calls up to it");
+            assert!(answer.is_ok(), "{name}: the joins after it go on");
+        }
+        skipped += usize::from(!case["raised"].is_null() && !waiting_bad);
     }
+    assert!(skipped > 0, "a bad first sight is drawn");
     // Every path is in the file: a join failed, one first seen closed, one
     // left alone, one skipped for the relay, and a raise.
     let all = Value::Array(

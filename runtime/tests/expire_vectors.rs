@@ -104,8 +104,9 @@ impl Expiring for Engine<'_> {
             .collect())
     }
 
-    fn expire_join(&self, invite_id: &str) -> Result<(), Failure> {
+    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure> {
         self.call(format!("finish_join:{invite_id}:expired"))
+            .map(|()| true)
     }
 
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {

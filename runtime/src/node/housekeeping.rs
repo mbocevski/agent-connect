@@ -231,8 +231,8 @@ impl<T: Transport + 'static, M: Timer + 'static> CheckJoinsHost for Housekeeper<
         self.tx(|tx| invites::join_status(tx, invite_id))
     }
 
-    fn fail_join(&self, invite_id: &str) -> Result<(), Failure> {
-        self.tx(|tx| invites::finish_join(tx, invite_id, "failed", None))
+    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure> {
+        self.tx(|tx| invites::end_pending_join(tx, invite_id, "failed"))
     }
 
     /// Not under the join secrets' lock: the relay answers this invite as
@@ -322,8 +322,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
             .collect())
     }
 
-    fn expire_join(&self, invite_id: &str) -> Result<(), Failure> {
-        self.tx(|tx| invites::finish_join(tx, invite_id, "expired", None))
+    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure> {
+        self.tx(|tx| invites::end_pending_join(tx, invite_id, "expired"))
     }
 
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
