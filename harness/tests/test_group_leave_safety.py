@@ -31,6 +31,8 @@ TIMERS = "the test node's timers don't follow the test clock yet"
 CADENCE = "an Update's cadence is set only in a Python node's store"
 JOURNAL = "a journalled summary is replayed only through a Python node's groups service"
 NO_UPDATE = "an Update can't be asked for through the node's local API"
+FAILPOINT = "a received frame is made to fail only through a Python node's failpoints"
+CAUGHT_UP = "whether a node has caught up is read only from a Python node's engine"
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -100,7 +102,11 @@ async def build(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node],
     return nodes, gid
 
 
-@pytest.mark.rust_pending(TIMERS)
+# On the rust host its leave's timeout runs on the node's own timer, whose
+# deadline isn't the test clock's yet: it passes or not by that, not by
+# what it checks, so it stays off the rust host until the test node's
+# timers follow the test clock.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_an_offline_leaver_handed_ownership_keeps_its_state(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
 ) -> None:
@@ -174,7 +180,6 @@ async def test_an_offline_kept_owner_instance_never_times_out(
     assert view(a1, gid)["leaving"]["blocked"] is True
 
 
-@pytest.mark.rust_pending(TIMERS)
 async def test_a_sleeping_leaver_times_out_only_once_it_caught_up(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
 ) -> None:
@@ -317,7 +322,7 @@ def give_up_next_frame(node: Node) -> None:
     node.daemon.failpoints.arm("receive.before_core", "raise", times=MAX_TRANSIENT_RETRIES)
 
 
-@pytest.mark.rust_pending(TIMERS)
+@pytest.mark.rust_pending(FAILPOINT)
 async def test_a_frame_given_up_in_the_drain_is_not_caught_up(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
 ) -> None:
@@ -343,7 +348,7 @@ async def test_a_frame_given_up_in_the_drain_is_not_caught_up(
     assert data(b, "left") == []
 
 
-@pytest.mark.rust_pending(TIMERS)
+@pytest.mark.rust_pending(CAUGHT_UP)
 async def test_a_live_frame_given_up_after_catching_up_is_not_caught_up(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:
