@@ -19,14 +19,13 @@ HOOKS = ["withdraw", "bind_store", "bind_clock", "bind_deliverable", "on_outboun
 def _open(data: Path) -> ac.Node:
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data)},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
     }
     return ac.Node.open(
         json.dumps(tables),
         config_path=data.parent / "config.toml",
         root_owned=False,
         environ={},
-        volatile_keys={},
     )
 
 

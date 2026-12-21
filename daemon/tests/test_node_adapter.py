@@ -173,14 +173,13 @@ async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: 
     data = tmp_path / "data"
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data)},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
     }
     node = ac.Node.open(
         json.dumps(tables),
         config_path=tmp_path / "config.toml",
         root_owned=False,
         environ={},
-        volatile_keys={},
     )
     with pytest.raises(ValueError, match="has no capabilities_json"):
         node.start(False, False, adapters=cast("Any", [Receiver()]))
