@@ -76,6 +76,15 @@ pub fn read(data_dir: &Path) -> Result<Option<&'static str>, KeyStoreError> {
 pub fn write(data_dir: &Path, kind: &'static str) -> Result<(), KeyStoreError> {
     let failed = |_| KeyStoreError::Backend("the keystore record couldn't be written".into());
     let tmp = data_dir.join(format!(".{RECORD}.{}.tmp", std::process::id()));
+    // One a crash left under this pid (in a container the daemon is the
+    // same small pid at every start) would block every write: under the
+    // lock nothing else writes it, so it goes. A symlink is removed, not
+    // followed.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -114,6 +123,28 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         write(dir.path(), FILE).unwrap();
         assert_eq!(read(dir.path()), Ok(Some(FILE)));
+    }
+
+    /// A temporary file a crash left under this process's name (in a
+    /// container the daemon is the same small pid at every start) doesn't
+    /// stop the record being written: it is replaced. A symlink there is
+    /// removed, never followed.
+    #[test]
+    fn a_leftover_temporary_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir
+            .path()
+            .join(format!(".{RECORD}.{}.tmp", std::process::id()));
+        fs::write(&tmp, "left by a crash").unwrap();
+        write(dir.path(), FILE).unwrap();
+        assert_eq!(read(dir.path()), Ok(Some(FILE)));
+        assert!(!tmp.exists());
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, "untouched").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+        write(dir.path(), KEYRING).unwrap();
+        assert_eq!(read(dir.path()), Ok(Some(KEYRING)));
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "untouched");
     }
 
     /// A record that isn't a private regular file saying file or keyring
