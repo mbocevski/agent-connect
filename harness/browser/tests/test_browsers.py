@@ -288,8 +288,8 @@ async def test_a_newer_daemon_database_is_refused_untouched(page: Page) -> None:
     said = await in_worker(page, "opfsNewer", "member")
     assert said == {
         "refused": (
-            "the database was written by a newer AgentConnect (database schema 3; this "
-            "version knows 2): run the newer version, or restore the data directory from "
+            "the database was written by a newer AgentConnect (database schema 4; this "
+            "version knows 3): run the newer version, or restore the data directory from "
             "before the upgrade"
         ),
         "unchanged": True,

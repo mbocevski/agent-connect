@@ -568,7 +568,10 @@ pub async fn storage_memory(name: String) -> Result<String, JsError> {
     let version = again.schema_version().map_err(js)?;
     let kept = kv(&again)? == [vec![SqlValue::Text("kept".into())]];
     again
-        .transaction(|tx| tx.execute("PRAGMA user_version = 3", &[]).map(drop))
+        .transaction(|tx| {
+            let newer = format!("PRAGMA user_version = {}", schema::SCHEMA_VERSION + 1);
+            tx.execute(&newer, &[]).map(drop)
+        })
         .map_err(js)?;
     drop(again);
     let wrong_key = SqlCipherStorage::open_in(MEMORY_VFS, &name, &other)
@@ -789,7 +792,13 @@ pub async fn opfs_newer(name: String) -> Result<String, JsError> {
         .await
         .map_err(js)?;
     dir.daemon
-        .transaction(|tx| tx.execute("PRAGMA user_version = 3", &[]).map(drop))
+        .transaction(|tx| {
+            let newer = format!(
+                "PRAGMA user_version = {}",
+                agentconnect_runtime::store::schema::SCHEMA_VERSION + 1
+            );
+            tx.execute(&newer, &[]).map(drop)
+        })
         .map_err(js)?;
     drop(dir);
     let before = snapshot(files)?;
