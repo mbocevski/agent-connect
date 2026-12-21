@@ -1355,6 +1355,35 @@ pub(super) mod tests {
         )
     }
 
+    /// `method` on `target` through `router` with `token` and `body`: the
+    /// answer's status and JSON. A refusal before the route names its
+    /// status only.
+    async fn route_call(
+        router: &crate::api_server::router::Router<NativeTransport, TokioTimer>,
+        conn: &crate::api_server::Conn,
+        token: &str,
+        method: &str,
+        target: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        use crate::api_server::Routes as _;
+        use crate::api_server::head::{end_of_head, parse};
+
+        let body = body.to_string();
+        let text = format!(
+            "{method} {target} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let n = end_of_head(text.as_bytes()).unwrap().unwrap();
+        let head = parse(&text.as_bytes()[..n]).unwrap();
+        let found = router
+            .route(&head, conn)
+            .unwrap_or_else(|a| panic!("{target}: refused {}", a.status));
+        let answer = router.run(found, body.into_bytes()).await;
+        (answer.status, Value::from(&answer.payload))
+    }
+
     /// A whole comparison driven through the local API's router, as the
     /// human's client drives it: the run started by the route (its id the
     /// one the answer gives), the peer's start said, the exchange done, the
@@ -1368,9 +1397,8 @@ pub(super) mod tests {
 
         use agentconnect_core::rng::Rng;
 
-        use crate::api_server::head::{end_of_head, parse};
+        use crate::api_server::Conn;
         use crate::api_server::router::Router;
-        use crate::api_server::{Conn, Routes};
         use crate::tokens::HUMAN_TOKEN_FILE;
 
         let (dir, node, group) = node();
@@ -1390,23 +1418,6 @@ pub(super) mod tests {
             human_allowed: true,
             restricted_allowed: false,
         };
-        let call = async |method: &str, target: String, body: Value| {
-            let body = body.to_string();
-            let text = format!(
-                "{method} {target} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\
-                 Content-Length: {}\r\n\r\n",
-                body.len()
-            );
-            let n = end_of_head(text.as_bytes()).unwrap().unwrap();
-            let head = parse(&text.as_bytes()[..n]).unwrap();
-            let Ok(found) = router.route(&head, &conn) else {
-                panic!("{target}: refused")
-            };
-            let answer = router.run(found, body.into_bytes()).await;
-            let payload = Value::from(&answer.payload);
-            assert_eq!(answer.status, 200, "{target}: {payload}");
-            payload
-        };
         let g = format!("/v0/groups/{group}");
         // The peer's commitment first, so the run pairs at once.
         let theirs = Rng::for_test("node/sas route member nonce")
@@ -1421,15 +1432,18 @@ pub(super) mod tests {
             "control.sas_commit",
             &json!({"commitment": b64(&commitment), "epoch": 1, "peer": node.me()}),
         );
-        let started = call("POST", format!("{g}/members/{them}/sas"), json!({})).await;
+        let target = format!("{g}/members/{them}/sas");
+        let (status, started) =
+            route_call(&router, &conn, &token, "POST", &target, &json!({})).await;
+        assert_eq!(status, 200, "{started}");
         let run = started["run"].as_str().unwrap().to_owned();
-        let said = call(
-            "POST",
-            format!("{g}/sas/runs/{run}/peer-started"),
-            json!({}),
-        )
-        .await;
-        assert_eq!(said["peer_started"], true, "{said}");
+        let target = format!("{g}/sas/runs/{run}/peer-started");
+        let (status, said) = route_call(&router, &conn, &token, "POST", &target, &json!({})).await;
+        assert_eq!(
+            (status, &said["peer_started"]),
+            (200, &json!(true)),
+            "{said}"
+        );
         // The relay takes this instance's commitment, its reveal is sealed,
         // and the peer's reveal completes the exchange.
         let (meta, body) = queued(&node, "control.sas_commit");
@@ -1444,15 +1458,13 @@ pub(super) mod tests {
             "control.sas_reveal",
             &json!({"answers": body["commitment"], "epoch": 1, "nonce": b64(&theirs)}),
         );
-        let shown = call("GET", format!("{g}/sas/runs/{run}"), json!({})).await;
-        assert_eq!(shown["state"], "done", "{shown}");
-        let marked = call(
-            "POST",
-            format!("{g}/members/{them}/verify"),
-            json!({"run": run}),
-        )
-        .await;
-        assert_eq!(marked, json!({"verified": true}));
+        let target = format!("{g}/sas/runs/{run}");
+        let (status, shown) = route_call(&router, &conn, &token, "GET", &target, &json!({})).await;
+        assert_eq!((status, &shown["state"]), (200, &json!("done")), "{shown}");
+        let target = format!("{g}/members/{them}/verify");
+        let body = json!({"run": run});
+        let (status, marked) = route_call(&router, &conn, &token, "POST", &target, &body).await;
+        assert_eq!((status, marked), (200, json!({"verified": true})));
         let member = node
             .databases()
             .unwrap()
