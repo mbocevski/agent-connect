@@ -178,6 +178,20 @@ impl Watch {
         }
     }
 
+    /// A watch a test drives: `true` on the first sender has the client
+    /// leave, on the second stops the server.
+    #[cfg(test)]
+    pub(crate) fn driven() -> (Self, watch::Sender<bool>, watch::Sender<bool>) {
+        let (left, gone) = watch::channel(false);
+        let (stopping, stop) = watch::channel(false);
+        let watch = Self {
+            ask: Mutex::new(None),
+            gone,
+            stop,
+        };
+        (watch, left, stopping)
+    }
+
     /// A watch whose client never leaves and whose server never stops: for
     /// a route run without a connection.
     #[must_use]

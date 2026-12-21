@@ -208,3 +208,232 @@ fn release<'a, T: Transport + 'static, M: Timer + 'static>(
         Ok(Json::Object(vec![("released".into(), Json::Bool(true))]))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    //! The routes over a node whose queue is its adapter: what the recorded
+    //! cases can't hold, a lease being drawn at random and a poll waiting.
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::api_server::Watch;
+    use crate::api_server::params::Params;
+    use crate::api_server::router::Polls;
+    use crate::delivery::{Adapter, Settings};
+    use crate::delivery_queue::{ADAPTER_NAME, QUEUE_KEEP};
+    use crate::node::api::Caller;
+    use crate::node::test_support::node_on;
+    use crate::platform::{
+        FakeClock, ManualTimer, NativeTransport, Spawn, Storage as _, TokioSpawn,
+    };
+
+    type TestNode = Node<NativeTransport, ManualTimer>;
+
+    /// A node whose delivery queue is one of its adapters, with
+    /// `with_queue`; with no adapter otherwise.
+    fn node(with_queue: bool) -> (tempfile::TempDir, Arc<TestNode>) {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, _) = node_on(clock, timer);
+        let node = Arc::new(node);
+        let adapters: Vec<Arc<dyn Adapter>> = if with_queue {
+            vec![node.delivery_queue()]
+        } else {
+            Vec::new()
+        };
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        node.start_adapters(adapters, Settings::default(), Vec::new(), &spawn)
+            .unwrap();
+        (dir, node)
+    }
+
+    /// A message queued for the agent, as the delivery workers queue one.
+    fn queued(node: &TestNode, event_id: &str) {
+        let payload = Json::Object(vec![("event".into(), Json::String("message".into()))]);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::queue::add(tx, ADAPTER_NAME, event_id, &payload, QUEUE_KEEP, true)
+                    .map(drop)
+            })
+            .unwrap();
+    }
+
+    struct Call {
+        query: Vec<(String, String)>,
+        body: Json,
+        watch: Watch,
+        polls: Arc<Polls>,
+    }
+
+    impl Call {
+        fn new(query: &[(&str, &str)], body: Json, watch: Watch, polls: &Arc<Polls>) -> Self {
+            Self {
+                query: query.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+                body,
+                watch,
+                polls: Arc::clone(polls),
+            }
+        }
+
+        fn request(&self) -> Request<'_> {
+            Request {
+                caller: Caller::Agent,
+                params: Params::new(&[], &self.query),
+                body: self.body.clone(),
+                accept: "",
+                watch: &self.watch,
+                polls: &self.polls,
+                departed: AtomicBool::new(false),
+            }
+        }
+    }
+
+    fn body(lease: &str, ids: &[&str]) -> Json {
+        Json::Object(vec![
+            ("lease".into(), Json::String(lease.to_owned())),
+            (
+                "ids".into(),
+                Json::Array(ids.iter().map(|i| Json::String((*i).to_owned())).collect()),
+            ),
+        ])
+    }
+
+    fn field<'a>(json: &'a Json, key: &str) -> &'a Json {
+        json.get(key).unwrap_or_else(|| panic!("no {key}"))
+    }
+
+    fn ids(answer: &Json) -> Vec<String> {
+        match field(answer, "deliveries") {
+            Json::Array(items) => items
+                .iter()
+                .map(|d| match field(d, "delivery_id") {
+                    Json::String(s) => s.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn text(json: &Json) -> String {
+        match json {
+            Json::String(s) => s.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_queue_as_an_adapter_every_route_answers_no_deliveries() {
+        let (_dir, node) = node(false);
+        let polls = Arc::new(Polls::default());
+        for (handler, json) in [
+            ("_deliveries", Json::Object(Vec::new())),
+            ("_deliveries_ack", body("l", &["1"])),
+            ("_deliveries_release", body("l", &["1"])),
+        ] {
+            let call = Call::new(&[], json, Watch::detached(), &polls);
+            let req = call.request();
+            let refused = serve(&*node, handler, &req).unwrap().await.unwrap_err();
+            assert_eq!((refused.status, refused.code.as_str()), (409, "no_deliveries"), "{handler}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_takes_what_is_queued_and_its_lease_acks_it() {
+        let (_dir, node) = node(true);
+        queued(&node, "e1");
+        let polls = Arc::new(Polls::default());
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let taken = ids(&answer);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(field(&answer, "more"), &Json::Bool(false));
+        assert_eq!(field(&answer, "untrusted"), &Json::Bool(true));
+        let lease = text(field(&answer, "lease"));
+        assert_ne!(lease, "");
+        // Written otherwise, the id is acked as a number yet refused as
+        // written, as the Python compares the text.
+        let padded = format!("00{}", taken[0]);
+        let call = Call::new(&[], body(&lease, &[&padded]), Watch::detached(), &polls);
+        let acked = serve(&*node, "_deliveries_ack", &call.request()).unwrap().await.unwrap();
+        assert_eq!(field(&acked, "acked"), &Json::Number(1.into()));
+        assert_eq!(field(&acked, "refused"), &Json::Array(vec![Json::String(padded)]));
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let after = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        assert_eq!(ids(&after), Vec::<String>::new(), "acked: gone from the queue");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_its_poll_waits_leases_nothing_and_is_answered_nothing() {
+        let (_dir, node) = node(true);
+        let polls = Arc::new(Polls::default());
+        let (watch, left, _stopping) = Watch::driven();
+        let call = Call::new(&[("timeout", "30")], Json::Null, watch, &polls);
+        let req = call.request();
+        let mut waiting = serve(&*node, "_deliveries", &req).unwrap();
+        tokio::select! {
+            _ = &mut waiting => panic!("answered while nothing is queued"),
+            () = tokio::task::yield_now() => {}
+        }
+        left.send_replace(true);
+        assert_eq!(waiting.await.unwrap(), Json::Null);
+        assert!(req.departed.load(Ordering::SeqCst), "answered nothing");
+        queued(&node, "e1");
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        assert_eq!(ids(&answer).len(), 1, "nothing was leased");
+    }
+
+    #[tokio::test]
+    async fn a_client_gone_as_its_batch_is_taken_has_the_batch_released() {
+        let (_dir, node) = node(true);
+        queued(&node, "e1");
+        let polls = Arc::new(Polls::default());
+        let (watch, left, _stopping) = Watch::driven();
+        left.send_replace(true);
+        let call = Call::new(&[("timeout", "0")], Json::Null, watch, &polls);
+        let req = call.request();
+        assert_eq!(serve(&*node, "_deliveries", &req).unwrap().await.unwrap(), Json::Null);
+        assert!(req.departed.load(Ordering::SeqCst));
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        assert_eq!(ids(&answer).len(), 1, "released, so taken again");
+    }
+
+    #[tokio::test]
+    async fn a_stopping_server_answers_a_waiting_poll_at_once_and_empty() {
+        let (_dir, node) = node(true);
+        let polls = Arc::new(Polls::default());
+        let (watch, _left, stopping) = Watch::driven();
+        let call = Call::new(&[("timeout", "30")], Json::Null, watch, &polls);
+        let req = call.request();
+        let mut waiting = serve(&*node, "_deliveries", &req).unwrap();
+        tokio::select! {
+            _ = &mut waiting => panic!("answered while nothing is queued"),
+            () = tokio::task::yield_now() => {}
+        }
+        stopping.send_replace(true);
+        let answer = waiting.await.unwrap();
+        assert_eq!(ids(&answer), Vec::<String>::new());
+        assert_eq!(field(&answer, "lease"), &Json::String(String::new()));
+        assert!(!req.departed.load(Ordering::SeqCst), "answered");
+    }
+
+    #[tokio::test]
+    async fn a_fifth_poll_of_one_token_is_busy() {
+        let (_dir, node) = node(true);
+        let polls = Arc::new(Polls::default());
+        let _held: Vec<_> = (0..4).map(|_| polls.wait(&Caller::Agent).unwrap()).collect();
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let refused = serve(&*node, "_deliveries", &call.request())
+            .unwrap()
+            .await
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (429, "busy"));
+    }
+}
