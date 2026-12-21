@@ -173,7 +173,9 @@ internal send), which no local API route offers, and the cluster's own
 host elsewhere.
 
 Both node kinds offer what a scenario checks through their public
-surfaces: `mailbox` and `group_info`. `inbox_state` reads an
+surfaces: `mailbox`, `group_info`, `audit`, `introduce` and `leave`. A
+refusal raises the same `ApiCallError` on both: a Python daemon's is
+turned into what the local API would answer. `inbox_state` reads an
 inbox row, which no route gives, through a hook only the `test-hooks`
 build has (`Node._inbox_state_for_testing`), and that
 `scripts/check_wheel_hooks.py` keeps out of release wheels.

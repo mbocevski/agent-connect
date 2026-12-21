@@ -50,13 +50,14 @@ from agentconnect.relay import RelayError, b64, unb64
 from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
+from agentconnect.runtime.errors import error_reply
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, on_free_port
 from agentconnect_harness.rust_node import POLL as RUST_POLL
-from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -443,6 +444,62 @@ class Node:
         """This instance's mailbox id."""
         return str(self.daemon.mailbox)
 
+    def audit(self) -> list[dict[str, Any]]:
+        """The audit log's rows, as the human reads them."""
+        return self.daemon.store.audit(limit=10_000)
+
+    async def introduce(
+        self, group_id: str, identity: str, *, scope: str = "human"
+    ) -> dict[str, Any]:
+        """Introduce ``identity`` to the other member of this group of two,
+        as the human or the agent; a refusal raises :class:`ApiCallError`,
+        as the rust host's node does."""
+        try:
+            return self.daemon.introductions.introduce(group_id, identity, origin=scope)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
+    async def remove_member(self, group_id: str, identity: str) -> dict[str, Any]:
+        """The human removes another member, as the local API's route does;
+        a refusal raises :class:`ApiCallError`."""
+        members = {m.identity for m in self.daemon.store.members(group_id)}
+        if identity not in members or identity == self.daemon.me:
+            raise ApiCallError(404, {"code": "not_found", "message": "no such other member"})
+        try:
+            self.daemon.remove_member(group_id, identity)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return {"status": "removing"}
+
+    # SAS is the human's (SPEC 11): these are the human's calls, as the
+    # local API's human routes make them.
+
+    async def sas_start(self, group_id: str, identity: str) -> dict[str, Any]:
+        """The human starts a SAS run with ``identity``."""
+        return self.daemon.sas_start(group_id, identity)
+
+    def sas_run(self, group_id: str, run: str) -> dict[str, Any]:
+        """The human's view of a SAS run."""
+        return self.daemon.sas_run(group_id, run)
+
+    async def mark_verified(self, group_id: str, identity: str, run: str) -> dict[str, Any]:
+        """The human answers "same" for the run it compared."""
+        self.daemon.mark_verified(group_id, identity, True, run)
+        return {"verified": True}
+
+    async def sas_mismatch(self, group_id: str, run: str | None = None) -> dict[str, Any]:
+        """The human says the codes differ."""
+        return {"status": await self.daemon.sas_mismatch(group_id, run)}
+
+    async def leave(self, group_id: str, *, scope: str = "human") -> dict[str, Any]:
+        """Leave the group as the human or the agent, as the local API's route
+        does; a refusal raises :class:`ApiCallError`, as the rust host's node
+        does."""
+        try:
+            return await self.runtime.agent.leave(group_id, human=scope == "human")
+        except Exception as e:
+            raise _api_call_error(e) from e
+
     def inbox_state(self, sender: str, msg_id: str) -> str | None:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
         return self.daemon.store.inbox_state(sender, msg_id)
@@ -560,6 +617,17 @@ def api_token(server: ApiServer, scope: str) -> str:
     return path.read_text(encoding="ascii").strip()
 
 
+def _api_call_error(e: Exception) -> Exception:
+    """A Python daemon's refusal as the local API would answer it
+    (:class:`ApiCallError`), so a scenario reads a refusal the same way on
+    every host; an unexpected error as it is."""
+    reply = error_reply(e)
+    if reply is None:
+        return e
+    status, code, message = reply
+    return ApiCallError(status, {"code": code, "message": message})
+
+
 def recorder(host: str, card: dict[str, Any] | None = None) -> RecordingAdapter:
     return EmbeddedTap(card=card) if host == "embedded" else RecordingAdapter(card=card)
 
@@ -603,18 +671,26 @@ def group_state(node: Node, group_id: str) -> tuple[Any, ...]:
     )
 
 
+def _inbox_pending(node: Node) -> int:
+    """How many inbound messages ``node`` holds for later, as its status
+    says (a read a wait's predicate may make)."""
+    if isinstance(node, RustNode):
+        return int((node.api_now("GET", "/v0/status") or {})["inbox_pending"])
+    return int(node.daemon.status()["inbox_pending"])
+
+
 async def unpaired(a: Node, b: Node, group_id: str) -> tuple[str, str]:
     """Both humans start a SAS run and every commitment went out, yet
     neither run paired: how a fork shows when the views differ in their
     epoch (SPEC 12). Returns the two run ids."""
-    run_a = str(a.daemon.sas_start(group_id, b.me)["run"])
-    run_b = str(b.daemon.sas_start(group_id, a.me)["run"])
+    run_a = str((await a.sas_start(group_id, b.me))["run"])
+    run_b = str((await b.sas_start(group_id, a.me))["run"])
     await a.idle()
     await b.idle()
-    await a.wait(lambda: not a.daemon.status()["inbox_pending"])
-    await b.wait(lambda: not b.daemon.status()["inbox_pending"])
+    await a.wait(lambda: not _inbox_pending(a))
+    await b.wait(lambda: not _inbox_pending(b))
     for node, run in ((a, run_a), (b, run_b)):
-        view = node.daemon.sas_run(group_id, run)
+        view = node.sas_run(group_id, run)
         # Still waiting, or ended without pairing (an out-of-sync group sends nothing).
         if view["state"] not in ("waiting", "aborted") or "peer_instance" in view:
             raise AssertionError(view)
@@ -625,14 +701,14 @@ async def compare(a: Node, b: Node, group_id: str) -> tuple[dict[str, Any], dict
     """A SAS run between ``a`` and ``b`` (SPEC 11.3), both humans starting
     their side through the human API at once; returns both final views
     (``done`` with a code, or ``aborted``)."""
-    run_a = a.daemon.sas_start(group_id, b.me)["run"]
-    run_b = b.daemon.sas_start(group_id, a.me)["run"]
+    run_a = (await a.sas_start(group_id, b.me))["run"]
+    run_b = (await b.sas_start(group_id, a.me))["run"]
 
     def ended(node: Node, run: str) -> bool:
-        return node.daemon.sas_run(group_id, run)["state"] in ("done", "aborted")
+        return node.sas_run(group_id, run)["state"] in ("done", "aborted")
 
     await a.wait(lambda: ended(a, run_a) and ended(b, run_b))
-    return a.daemon.sas_run(group_id, run_a), b.daemon.sas_run(group_id, run_b)
+    return a.sas_run(group_id, run_a), b.sas_run(group_id, run_b)
 
 
 async def verify(a: Node, b: Node, group_id: str) -> dict[str, Any]:
@@ -650,7 +726,7 @@ async def verify(a: Node, b: Node, group_id: str) -> dict[str, Any]:
         and run_a["labels"] == mirrored
     ):
         raise AssertionError((run_a, run_b))
-    a.daemon.mark_verified(group_id, b.me, True, run_a["run"])
+    await a.mark_verified(group_id, b.me, run_a["run"])
     return run_a
 
 

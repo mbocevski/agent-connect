@@ -10,22 +10,27 @@ import pytest
 from agentconnect.isolation import PeerGate
 from agentconnect.runtime.errors import ApiError
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.rust_node import ApiCallError
+
+pytestmark = pytest.mark.rust_wired
 
 
 def _status(n: Node, gid: str) -> str | None:
-    g = n.daemon.store.group(gid)
-    return None if g is None else g.status
+    g = n.group_info(gid)
+    return None if g is None else str(g["status"])
 
 
 async def _pair(cluster: Cluster) -> tuple[Node, Node, str]:
-    """Alice and Bob in a group of two, Alice's rules on, Bob listed."""
-    a = await cluster.node("alice", auto_approve=True)
+    """Alice and Bob in a group of two, Alice's rules on, Bob listed.
+    Alice is a Python node, whose standing rules the scenario sets up
+    through the daemon; Bob is on the cluster's host."""
+    a = await cluster.node("alice", auto_approve=True, host=cluster.python_host)
     a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
     b = await cluster.node("bob")
     gid = a.daemon.create_group("Pair", "")
     await a.idle()
     url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url)
+    await b.accept_invite(url)
     await b.wait(lambda: _status(b, gid) == "active")
     await cluster.settle(gid, a.epoch(gid))
     a.daemon.store.put_trust_rule(
@@ -52,7 +57,7 @@ async def _pair(cluster: Cluster) -> tuple[Node, Node, str]:
 async def test_an_introduced_peer_joins_without_asking(cluster: Cluster) -> None:
     a, b, pair = await _pair(cluster)
     c = await cluster.node("carol")
-    sent = b.daemon.introductions.introduce(pair, c.me, origin="human")
+    sent = await b.introduce(pair, c.me)
     assert (sent["recipient"], sent["introduced"]) == (a.me, c.me)
     await a.wait(lambda: any(e["type"] == "introduction_received" for e in a.daemon.store.events()))
     # The introduction never reached Alice's agent.
@@ -60,7 +65,7 @@ async def test_an_introduced_peer_joins_without_asking(cluster: Cluster) -> None
     gid = a.daemon.create_group("Ops", "")
     await a.idle()
     url = (await a.daemon.create_invite(gid, pinned_only=True, or_introduced=True))["url"]
-    await c.daemon.accept_invite(url)
+    await c.accept_invite(url)
     await c.wait(lambda: _status(c, gid) == "active")
     connection = a.daemon.store.auto_connections(gid)[c.me]
     assert (connection["anchor"], connection["introducer"]) == ("introduction", b.me)
@@ -73,15 +78,18 @@ async def test_an_introduction_in_a_group_of_three_is_refused_at_the_sender(
     a, b, pair = await _pair(cluster)
     c = await cluster.node("carol")
     url = (await a.daemon.create_invite(pair))["url"]
-    await c.daemon.accept_invite(url)
+    await c.accept_invite(url)
     await c.wait(lambda: _status(c, pair) == "active")
     await cluster.settle(pair, a.epoch(pair))
     d = await cluster.node("dave")
-    with pytest.raises(ApiError) as e:
-        b.daemon.introductions.introduce(pair, d.me, origin="human")
-    assert e.value.code == "not_a_pair"
+    with pytest.raises(ApiCallError) as e:
+        await b.introduce(pair, d.me)
+    assert e.value.body["code"] == "not_a_pair"
 
 
+# Bob's standing rules are on, which a node on the rust host doesn't start
+# with yet.
+@pytest.mark.rust_pending("the rust host doesn't start a node with its rules on yet")
 async def test_the_agent_introduces_four_a_day_where_its_human_allowed_it(
     cluster: Cluster,
 ) -> None:

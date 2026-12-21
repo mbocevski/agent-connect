@@ -6,33 +6,51 @@ from __future__ import annotations
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, Node, released
+from agentconnect_harness.cluster import Cluster, Node, advance_until, released
+from agentconnect_harness.rust_node import RustNode
+
+pytestmark = pytest.mark.rust_wired
+
+
+def _queued(node: Node) -> int:
+    """How many rows ``node``'s outbox holds, as its idle reads them."""
+    if isinstance(node, RustNode):
+        return int((node.api_now("GET", "/v0/status") or {})["outbox_queued"])
+    return len(node.daemon.store.outbox())
+
+
+async def _probe(cluster: Cluster) -> Node:
+    """A node that asks the relay whether it still holds a group
+    (:func:`released`): it registers the id over its own relay link, which
+    only a Python node gives, so it is one on every host."""
+    return await cluster.node("probe", host="daemon")
 
 
 async def test_a_sole_members_leave_releases_the_group_at_once(cluster: Cluster) -> None:
     a = await cluster.node("a")
-    b = await cluster.node("b")
-    gid = a.daemon.create_group("Alone", "Nobody else")
+    probe = await _probe(cluster)
+    gid = await a.create_group("Alone", "Nobody else")
     await a.idle()
-    assert not await released(b, gid), "the relay has the group"
-    assert await a.daemon.leave(gid) == "left"
+    assert not await released(probe, gid), "the relay has the group"
+    assert await a.leave(gid) == {"status": "left"}
     await a.idle()
-    assert await released(b, gid)
+    assert await released(probe, gid)
 
 
 async def test_a_leave_that_leaves_others_keeps_the_group(cluster: Cluster) -> None:
     a = await cluster.node("a")
     b = await cluster.node("b")
-    gid = a.daemon.create_group("Pair", "Two of us")
+    probe = await _probe(cluster)
+    gid = await a.create_group("Pair", "Two of us")
     await a.idle()
     await cluster.invite(a, b, gid)
     await cluster.settle(gid, 1)
-    assert await b.daemon.leave(gid) == "leaving"
-    await b.wait(lambda: (g := b.daemon.store.group(gid)) is not None and g.status == "left")
+    assert await b.leave(gid) == {"status": "leaving"}
+    await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "left")
     await a.idle()
     await b.idle()
-    assert not await released(b, gid), "a is still in it"
-    a.daemon.send_message(gid, {"text": "still here"})
+    assert not await released(probe, gid), "a is still in it"
+    await a.send(gid, {"text": "still here"})
     await a.idle()
 
 
@@ -49,6 +67,9 @@ def _releases(node: Node, gid: str) -> list[str]:
     ]
 
 
+# It calls the Python groups service's release directly and reads its outbox
+# rows: no route offers either, and both go with the Python runtime.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_the_relays_answers_to_a_release(cluster: Cluster) -> None:
     """Whatever the relay answers, the release isn't left queued: accepted,
     already gone or never a member there, and refused while others remain,
@@ -79,6 +100,8 @@ async def test_the_relays_answers_to_a_release(cluster: Cluster) -> None:
     assert not await released(c, pair)
 
 
+# The Python runtime's failpoints, which go with it.
+@pytest.mark.hosts("daemon", "embedded")
 @pytest.mark.parametrize("point", ["leave.in_tx", "leave.after_tx"])
 async def test_a_crash_in_a_sole_members_leave_releases_with_the_leave(
     cluster: Cluster, point: str
@@ -102,13 +125,13 @@ async def test_a_crash_in_a_sole_members_leave_releases_with_the_leave(
 
 async def test_a_release_the_relay_cant_take_now_is_tried_again(cluster: Cluster) -> None:
     a = await cluster.node("a")
-    b = await cluster.node("b")
-    gid = a.daemon.create_group("Alone", "Nobody else")
+    probe = await _probe(cluster)
+    gid = await a.create_group("Alone", "Nobody else")
     await a.idle()
     a.proxy.fail_next("group.delete", "internal")
-    assert await a.daemon.leave(gid) == "left"
-    await a.wait(lambda: a.clock.sleepers > 0)  # its backoff
-    assert not await released(b, gid)
-    await cluster.advance(60)
-    await a.idle()
-    assert await released(b, gid)
+    assert await a.leave(gid) == {"status": "left"}
+    assert not await released(probe, gid)
+    # Its backoff runs on the test clock: a minute at a time, until the
+    # release is tried again and leaves the outbox, taken by the relay.
+    await advance_until(cluster.advance, 60, lambda: _queued(a) == 0)
+    assert await released(probe, gid)

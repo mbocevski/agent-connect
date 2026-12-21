@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster
+from agentconnect_harness.cluster import Cluster, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -92,6 +92,56 @@ async def test_a_group_whose_first_member_is_on_another_host(cluster: Cluster) -
     assert a.mailbox != b.mailbox
     await a.send(gid, {"text": "hi b"})
     assert await b.wait_texts(gid, 1) == ["hi b"]
+
+
+async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> None:
+    """``leave`` on the rust host's node: the route answers ``leaving``, the
+    Python member commits the leave, and the node's group ends as left.
+    The Python node's ``leave`` answers the same way: a Python first
+    member, so the one scenario covers both node kinds."""
+    (a, b), gid = await cluster.group(2, first_host="daemon")
+    assert await b.leave(gid) == {"status": "leaving"}
+    await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] != "active")
+    # The leave is committed from the group timer, which sleeps on the
+    # test clock.
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me],
+    )
+    with pytest.raises(ApiCallError) as refused:
+        await a.leave("AAAAAAAAAAAAAAAAAAAAAA")
+    assert refused.value.status == 404
+
+
+async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) -> None:
+    """The human's SAS calls on the rust host's node, with the human token:
+    both humans compare codes and a's answers "same" (``verify``), a
+    removes b, and c, whose human says the codes differ, leaves."""
+    (a, b, c), gid = await cluster.group(3)
+    await verify(a, b, gid)
+
+    def verified(node: RustNode, identity: str) -> bool:
+        info = node.group_info(gid) or {"members": []}
+        return any(m["identity"] == identity and m["verified"] for m in info["members"])
+
+    assert verified(cast("RustNode", a), b.me)
+    assert await a.remove_member(gid, b.me) == {"status": "removing"}
+    await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "removed")
+    # c proposes its leave in the epoch it is in: once it has merged b's
+    # removal, as a has, or the proposal is another epoch's and dropped.
+    await cluster.settle(gid, a.epoch(gid))
+    assert await c.sas_mismatch(gid) == {"status": "left"}
+    # The leave is committed from the group timer, which sleeps on the
+    # test clock.
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me],
+    )
+    with pytest.raises(ApiCallError) as refused:
+        await a.remove_member(gid, "ac:v0:nobody")
+    assert refused.value.status == 404
 
 
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
