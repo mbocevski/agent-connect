@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use agentconnect_core::clock::{Clock, FakeClock, SystemClock};
+#[cfg(feature = "test-hooks")]
+use agentconnect_core::clock::FakeClock;
+use agentconnect_core::clock::{Clock, SystemClock};
 use agentconnect_runtime::api_server::Server;
 use agentconnect_runtime::api_server::router::Router;
 use agentconnect_runtime::card_keys::KeysError;
@@ -47,10 +49,12 @@ use crate::{DataDirLockedError, SchemaTooNewError};
 
 mod queue;
 mod routes;
+mod timer;
 
 pub use queue::DeliveryQueue;
+use timer::NodeTimer;
 
-type Native = RustNode<NativeTransport, TokioTimer>;
+type Native = RustNode<NativeTransport, NodeTimer>;
 
 fn rt() -> &'static tokio::runtime::Runtime {
     pyo3_async_runtimes::tokio::get_runtime()
@@ -196,13 +200,10 @@ pub struct Node {
     started: Mutex<bool>,
     /// The local API's server, once [`Node::serve`] started it.
     server: Mutex<Option<Server>>,
-    /// The clock a test drives (`_open_for_testing`); `None` on the
-    /// system clock.
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        expect(dead_code, reason = "only the test hooks drive it")
-    )]
-    clock: Option<Arc<FakeClock>>,
+    /// The timer, on the clock a test drives (`_open_for_testing`);
+    /// `None` on the system's time.
+    #[cfg(feature = "test-hooks")]
+    manual: Option<Arc<agentconnect_runtime::platform::ManualTimer>>,
 }
 
 /// What [`Node::open`] reads the config from, as the host gave it.
@@ -218,12 +219,14 @@ struct Opening<'a> {
 }
 
 impl Opening<'_> {
-    /// Open the node on `clock`, with `testing`'s seeded randomness if any.
+    /// Open the node on `clock` and `timer`, with `testing`'s seeded
+    /// randomness if any.
     fn open(
         self,
         py: Python<'_>,
         volatile_keys: &Bound<'_, PyDict>,
         clock: Arc<dyn Clock>,
+        timer: NodeTimer,
         testing: Option<agentconnect_runtime::identity::Seeded>,
     ) -> PyResult<Node> {
         let tables: serde_json::Map<String, serde_json::Value> =
@@ -251,7 +254,7 @@ impl Opening<'_> {
                 &config,
                 keys,
                 clock,
-                Arc::new(TokioTimer),
+                Arc::new(timer),
                 Arc::new(transport),
                 options,
             )
@@ -267,7 +270,8 @@ impl Opening<'_> {
             config,
             started: Mutex::new(false),
             server: Mutex::new(None),
-            clock: None,
+            #[cfg(feature = "test-hooks")]
+            manual: None,
         })
     }
 }
@@ -310,7 +314,13 @@ impl Node {
             holder,
             rest_url: None,
         };
-        opening.open(py, volatile_keys, Arc::new(SystemClock), None)
+        opening.open(
+            py,
+            volatile_keys,
+            Arc::new(SystemClock),
+            NodeTimer::System(TokioTimer),
+            None,
+        )
     }
 
     /// **Tests only** (the `test-hooks` build): [`Node::open`] with seeded
@@ -339,6 +349,9 @@ impl Node {
         let start = std::time::Duration::try_from_secs_f64(now_secs)
             .map_err(|_| PyValueError::new_err("now_secs is a time after the Unix epoch"))?;
         let clock = Arc::new(FakeClock::new(start));
+        let manual = Arc::new(agentconnect_runtime::platform::ManualTimer::new(
+            Arc::clone(&clock),
+        ));
         let opening = Opening {
             tables_json,
             config_path,
@@ -351,9 +364,10 @@ impl Node {
             py,
             volatile_keys,
             Arc::clone(&clock) as Arc<dyn Clock>,
+            NodeTimer::Test(Arc::clone(&manual)),
             Some(agentconnect_runtime::identity::Seeded::new(seed)),
         )?;
-        node.clock = Some(clock);
+        node.manual = Some(manual);
         Ok(node)
     }
 
@@ -364,13 +378,14 @@ impl Node {
     /// for a negative or unreadable `seconds`.
     #[cfg(feature = "test-hooks")]
     fn _advance_for_testing(&self, seconds: f64) -> PyResult<()> {
-        let clock = self
-            .clock
+        let manual = self
+            .manual
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("the node runs on the system clock"))?;
         let by = std::time::Duration::try_from_secs_f64(seconds)
             .map_err(|_| PyValueError::new_err("seconds is a duration"))?;
-        clock.advance(by);
+        // The clock moves and every sleeper now due wakes.
+        manual.advance(by);
         Ok(())
     }
 
