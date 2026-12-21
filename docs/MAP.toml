@@ -84,6 +84,7 @@ code = [
     "daemon/src/agentconnect/cli_support.py",
     "daemon/src/agentconnect/entry.py",
     "daemon/src/agentconnect/provision.py",
+    "daemon/src/agentconnect/rule_kinds.py",
 ]
 docs = ["docs/cli.md"]
 
@@ -164,6 +165,7 @@ code = [
     "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
+    "daemon/src/agentconnect/succession_notices.py",
 ]
 docs = ["docs/groups.md"]
 
@@ -305,6 +307,7 @@ paths = [
     "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
+    "daemon/src/agentconnect/succession_notices.py",
     "core/src/policy.rs",
 ]
 doc = "docs/groups.md"
@@ -321,6 +324,7 @@ paths = [
     "daemon/src/agentconnect/apiclient.py",
     "daemon/src/agentconnect/entry.py",
     "daemon/src/agentconnect/provision.py",
+    "daemon/src/agentconnect/rule_kinds.py",
 ]
 doc = "docs/cli.md"
 

@@ -41,7 +41,6 @@ from agentconnect.runtime import (
     Config,
     ConfigError,
     IsolationError,
-    Keystore,
     Options,
     SystemClock,
     load_config,
@@ -325,17 +324,16 @@ class McpServer:
     """One MCP session over two file descriptors (the CLI passes its
     claimed stdin and stdout; tests pass pipes)."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         config: Config,
         *,
         clock: Clock | None = None,
-        keystore: Keystore | None = None,
         options: Options | None = None,
         stdin: int = 0,
         stdout: int = 1,
     ) -> None:
-        self.session = Session(config, clock or SystemClock(), keystore=keystore, options=options)
+        self.session = Session(config, clock or SystemClock(), options=options)
         self._stdin, self._stdout = stdin, stdout
         self._reader = LineReader(stdin)
 

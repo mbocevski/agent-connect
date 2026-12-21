@@ -38,7 +38,7 @@ from typing import Annotated, Any, Literal
 import typer
 
 import agentconnect_core
-from agentconnect import __version__, cli_support, entry, log, provision
+from agentconnect import __version__, cli_support, entry, log, provision, rule_kinds
 from agentconnect import daemon as daemon_host
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.cli_support import (
@@ -73,8 +73,8 @@ from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLockedError, KeystoreError
 from agentconnect.relay import unb64
-from agentconnect.runtime.succession import QUORUM_ONE_WARNING, VOTE_NOTICE
 from agentconnect.store import SchemaTooNewError
+from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
 app = typer.Typer(
@@ -2678,13 +2678,11 @@ def trust_rule_add_owner_domain(  # noqa: PLR0913, PLR0917 - one option per sett
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    from agentconnect.runtime.trust import OWNER_DOMAIN  # noqa: PLC0415 - only here
-
     with guard(as_json):
         body: dict[str, Any] = {
             "action": "create",
             "name": name,
-            "kind": OWNER_DOMAIN.name,
+            "kind": rule_kinds.OWNER_DOMAIN,
             "fields": {"domains": list(domain), "on_revoke": on_revoke},
         }
         given = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
@@ -2694,7 +2692,7 @@ def trust_rule_add_owner_domain(  # noqa: PLR0913, PLR0917 - one option per sett
         if life != "keep":
             caps["lifetime_secs"] = life
         if caps:
-            defaults = OWNER_DOMAIN.default_caps
+            defaults = rule_kinds.DEFAULT_CAPS[rule_kinds.OWNER_DOMAIN]
             body["caps"] = {
                 "new_per_hour": defaults.new_per_hour,
                 "new_per_day": defaults.new_per_day,
@@ -2750,13 +2748,11 @@ def trust_rule_add_introductions(  # noqa: PLR0913, PLR0917 - one option per set
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    from agentconnect.runtime.trust import INTRODUCTIONS  # noqa: PLC0415 - only here
-
     with guard(as_json):
         body: dict[str, Any] = {
             "action": "create",
             "name": name,
-            "kind": INTRODUCTIONS.name,
+            "kind": rule_kinds.INTRODUCTIONS,
             "fields": {
                 "from": list(introducer),
                 "require_verified": not unverified_introducer,
@@ -2770,7 +2766,7 @@ def trust_rule_add_introductions(  # noqa: PLR0913, PLR0917 - one option per set
         if life != "keep":
             caps["lifetime_secs"] = life
         if caps:
-            defaults = INTRODUCTIONS.default_caps
+            defaults = rule_kinds.DEFAULT_CAPS[rule_kinds.INTRODUCTIONS]
             body["caps"] = {
                 "new_per_hour": defaults.new_per_hour,
                 "new_per_day": defaults.new_per_day,
@@ -2876,8 +2872,6 @@ def trust_rule_add_open(  # noqa: PLR0913, PLR0917 - one option per setting
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    from agentconnect.runtime.trust import OPEN  # noqa: PLC0415 - only here
-
     with guard(as_json):
         api = connect(config, human=True)
         if listing is None:
@@ -2891,13 +2885,13 @@ def trust_rule_add_open(  # noqa: PLR0913, PLR0917 - one option per setting
             if not sep or not host or not rest:
                 raise CliError("bad_request", "--listing is <host>/a/<name>", EXIT_USAGE)
             fields = {"directory": host, "name": rest}
-        body: dict[str, Any] = {"action": "create", "name": name, "kind": OPEN.name}
+        body: dict[str, Any] = {"action": "create", "name": name, "kind": rule_kinds.OPEN}
         body["fields"] = fields
         given = {"new_per_hour": new_per_hour, "new_per_day": new_per_day}
         given |= {"open_at_once": open_at_once, "lifetime_secs": lifetime}
         caps = {k: v for k, v in given.items() if v is not None}
         if caps:
-            body["caps"] = {**dataclasses.asdict(OPEN.default_caps), **caps}
+            body["caps"] = {**dataclasses.asdict(rule_kinds.DEFAULT_CAPS[rule_kinds.OPEN]), **caps}
         if purpose is not None:
             body["purpose"] = purpose
         # The probing warning is in the JSON too, for a script to log.

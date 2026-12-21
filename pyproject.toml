@@ -38,16 +38,31 @@ known-first-party = [
     "agentconnect_sdk",
 ]
 
-# ADR-005: hosts (the CLI, agentconnectd, the SDK) use the runtime through
-# its package root only. The runtime itself, tests, the harness and the
-# reference generator may reach into it.
+# ADR-005: everything outside the runtime (the CLI, agentconnectd, the SDK,
+# the MCP host, the safety policy) uses it through its package root only.
+# The runtime itself, tests, the harness and the reference generator may
+# reach into it.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "agentconnect.runtime.agent".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.api".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.engine".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.errors".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.evaluation".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.floor".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.forkwatch".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.freshness".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.groups".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.introductions".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.knocks".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.ledger".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.listing".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.owner_domains".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.registry".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.runtime".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.sas".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.succession".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.tier".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.runtime.trust".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S101", "S603", "S607", "PLR2004", "TID251"]

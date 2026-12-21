@@ -45,7 +45,7 @@ from agentconnect.mcp.backend import (
     Pulled,
     ToolError,
 )
-from agentconnect.runtime import Clock, Config, DataDirLockedError, Keystore, Options
+from agentconnect.runtime import Clock, Config, DataDirLockedError, Options
 from agentconnect.store import SchemaTooNewError
 
 LOG = log.get("agentconnect.mcp")
@@ -93,12 +93,11 @@ class Session:
         config: Config,
         clock: Clock,
         *,
-        keystore: Keystore | None = None,
         options: Options | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.config, self._clock = config, clock
-        self._keystore, self._options, self._transport = keystore, options, transport
+        self._options, self._transport = options, transport
         self.backend: Backend | None = None
         self._opened = False
         self._switch = asyncio.Lock()
@@ -140,9 +139,7 @@ class Session:
                 )
                 raise ToolError("bad_config", msg)
             try:
-                return await HostBackend.start(
-                    self.config, self._clock, keystore=self._keystore, options=self._options
-                )
+                return await HostBackend.start(self.config, self._clock, options=self._options)
             except DataDirLockedError as e:
                 holder = e.holder  # another session won the lock meanwhile
             except SchemaTooNewError as e:

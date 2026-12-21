@@ -47,11 +47,11 @@ import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from agentconnect.policy import Settings, check_changes
+from agentconnect.policy import Settings, check_changes, clamp_settings
 from agentconnect.relay import b64
 from agentconnect.runtime import evaluation, trust
 from agentconnect.runtime.errors import ApiError
-from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
+from agentconnect.runtime.tier import LIMITS, restricted_limits
 from agentconnect.store import OpenConnectionError
 
 if TYPE_CHECKING:
