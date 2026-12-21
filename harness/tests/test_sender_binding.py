@@ -24,7 +24,7 @@ Proxy = Callable[[Node], RelayProxy]
 async def test_a_relabelled_application_message_is_refused_and_the_real_one_delivered(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
-    (a, b, c), gid = await cluster.group(3, first_host=cluster.sender_host)
+    (a, b, c), gid = await cluster.group(3)
     relabelled: list[str] = []
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -107,7 +107,7 @@ async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
     epoch, a group it isn't in, bytes the core refuses, or another kind:
     a Welcome, a join request or a knock), then B's real message. Nothing
     is recorded under the member's key, so the real message is delivered."""
-    (b, a), gid = await cluster.group(2, first_host=cluster.sender_host)
+    (a, b), gid = await cluster.group(2)
     planted: list[str] = []
 
     def plant(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -130,7 +130,7 @@ async def test_a_message_relabelled_as_the_receivers_own_is_refused(
 ) -> None:
     """Under the receiver's own mailbox, another member's message would look
     like the fan-out copy of one it sent: refused, and the real one delivered."""
-    (a, b), gid = await cluster.group(2, first_host=cluster.sender_host)
+    (a, b), gid = await cluster.group(2)
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
         env = frame.get("env") or {}
@@ -152,7 +152,7 @@ async def test_a_flood_of_relabelled_copies_raises_one_alert(
     """One ciphertext under many forged senders and msg_ids: the alert's id
     comes from the group and epoch, never from the relay's labels (SPEC
     7.1), so the flood raises one alert, and the real message still comes."""
-    (a, b, c), gid = await cluster.group(3, first_host=cluster.sender_host)
+    (a, b, c), gid = await cluster.group(3)
     forged = [b.mailbox, c.mailbox, "x" * 22, "y" * 22]
 
     def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:

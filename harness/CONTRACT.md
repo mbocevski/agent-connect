@@ -167,15 +167,10 @@ Scenario files are wired to the `rust` host one by one:
 
 A scenario may mix the hosts. `Cluster.group(n, first_host=...)` puts
 the first member, which creates the group and invites the others, on
-another host:
-
-- `cluster.sender_host` is `daemon` on `rust` while the node's router
-  doesn't serve `_send`, so a Python member sends and the Rust nodes
-  receive; elsewhere it is the cluster's own host.
-- `cluster.python_host` is `daemon` on `rust` for a member the scenario
-  drives through the Python daemon's own calls (an Update, an internal
-  send), which no local API route offers; it stays `daemon` once the
-  node sends.
+another host. `cluster.python_host` is `daemon` on `rust` for a member
+the scenario drives through the Python daemon's own calls (an Update, an
+internal send), which no local API route offers, and the cluster's own
+host elsewhere.
 
 Both node kinds offer what a scenario checks through their public
 surfaces: `mailbox` and `group_info`. `inbox_state` reads an

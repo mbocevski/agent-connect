@@ -854,19 +854,11 @@ class Cluster:
             await n.idle()
 
     @property
-    def sender_host(self) -> str | None:
-        """The host of a scenario's sending member: ``daemon`` on ``rust``,
-        where the node's router doesn't serve ``_send`` yet, so a Python
-        node sends and the Rust nodes receive; the cluster's own host
-        (``None``) elsewhere."""
-        return "daemon" if self.host == "rust" else None
-
-    @property
     def python_host(self) -> str | None:
         """The host of a member a scenario drives through the Python
-        daemon's own calls (an Update, an internal send): ``daemon`` on
-        ``rust``, the cluster's own host (``None``) elsewhere. Unlike
-        :attr:`sender_host`, it stays a Python node once the node sends."""
+        daemon's own calls (an Update, an internal send), which no local API
+        route offers: ``daemon`` on ``rust``, the cluster's own host
+        (``None``) elsewhere."""
         return "daemon" if self.host == "rust" else None
 
     async def group(
@@ -881,8 +873,8 @@ class Cluster:
         instance of one identity. ``invite="multi"``: they all redeem one
         invite with ``max_uses = n - 1``, one after the other.
         ``first_host``: the host of the first member, which creates the
-        group and invites the others (:attr:`sender_host` for a scenario
-        whose first member sends)."""
+        group and invites the others (:attr:`python_host` for one the
+        scenario drives through the Python daemon)."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
