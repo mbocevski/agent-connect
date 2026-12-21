@@ -420,12 +420,19 @@ class RustNode:
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
         """The data of the human's events of ``kind`` in the group, as
         ``GET /v0/events?group=`` reads them with the human token: a read
-        by group never marks them read, so retention is left as it was."""
+        by group never marks them read, so retention is left as it was. A
+        group with no events reads as an empty list, whether or not the node
+        still holds it, as the Python runtime's store reads it; a 404 raises,
+        as :meth:`succession` does, so a check that an event is absent never
+        passes on an answer that wasn't the events."""
         rows: list[dict[str, Any]] = []
         after = 0
         while True:
             page = self.api_now("GET", f"/v0/events?group={group_id}&after={after}")
-            batch = [] if page is None else list(page["events"])
+            if page is None:
+                msg = f"no such group: {group_id}"
+                raise LookupError(msg)
+            batch = list(page["events"])
             if not batch:
                 break
             rows += batch
