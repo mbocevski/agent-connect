@@ -29,8 +29,11 @@ from agentconnect.clock import FakeClock
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
 
-#: How often a wait reads the node again: it has no pulse to wait on.
-POLL = 0.001
+#: How often a wait reads the node again: it has no pulse to wait on. Each
+#: read is a request to the node, and a wait also wakes on a frame through a
+#: relay proxy or a recorded delivery: often enough to keep a scenario
+#: moving, seldom enough not to load the machine with requests.
+POLL = 0.02
 
 #: How long one take from the delivery queue waits before the recorder
 #: takes again: short, so nothing of a test's node waits long after it.

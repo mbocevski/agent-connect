@@ -131,10 +131,10 @@ and the addressees, so a recorded delivery's `inner` holds just those.
 Its events, in `node.adapter.events`, are read from its events route
 with the agent's token each time a scenario looks at them: the node has no
 adapter hook that hands them over, so `node.adapter.wait_for` reads again
-every millisecond as well as on a recorded delivery. Its local API is
+every 20 ms as well as on a recorded delivery. Its local API is
 served on its socket (`Node.serve`), and a scenario calls it with the
 human or agent token, as a client does (`node.api`). It has no change
-pulse, so its waits read the node again every millisecond, and on any
+pulse, so its waits read the node again every 20 ms, and on any
 frame through a relay proxy; so does a Python node's wait in a cluster
 that has a Rust node.
 
