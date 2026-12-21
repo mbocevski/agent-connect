@@ -65,7 +65,7 @@ pub(super) fn info<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,
     req: &'a Request<'a>,
 ) -> Served<'a> {
-    ready(node.group_info(&req.caller, req.params.path("gid")))
+    Box::pin(node.group_info(&req.caller, req.params.path("gid")))
 }
 
 /// `POST /v0/groups/{gid}/policy`.
