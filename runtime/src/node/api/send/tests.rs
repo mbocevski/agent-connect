@@ -214,6 +214,28 @@ async fn a_moderated_groups_message_is_queued_and_a_bad_body_refused() {
     assert_eq!(queued(&node), before + 1, "refused before anything");
 }
 
+/// An introduction is signed by the node for `POST .../introductions`, never
+/// sent raw: a `control.introduction` the agent or the human asks to send
+/// is an unknown kind, and nothing is queued.
+#[tokio::test(flavor = "current_thread")]
+async fn nobody_sends_a_raw_introduction() {
+    let (_dir, node, group) = node();
+    let before = queued(&node);
+    let digest = HumanDigest::for_tests("human token");
+    let human = Caller::Human(digest.admit("human token").unwrap());
+    let raw = json!({"body": {"introduction": {}}, "kind": "control.introduction"});
+    for caller in [Caller::Agent, human] {
+        let e = node
+            .send_message(&caller, &group, &Json::from(&raw))
+            .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str(), e.message.as_str()),
+            (400, "bad_request", "unknown message kind")
+        );
+    }
+    assert_eq!(queued(&node), before);
+}
+
 /// A send whose queueing the store fails answers `500 internal`, and
 /// nothing of it is kept.
 #[tokio::test(flavor = "current_thread")]

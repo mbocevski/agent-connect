@@ -237,7 +237,15 @@ impl KnockerHost for Host {
         name: &str,
     ) -> Result<Vec<u8>, DirectoryError> {
         self.call(json!(["fetch_listing", directory.host, name]));
-        let served = self.step("served");
+        let mut served = self.step("served");
+        if served.is_object() {
+            // Knocks started together: a listing each, by name.
+            served = served[name].clone();
+        }
+        if self.step("together") == true {
+            // Every knock gets this far before any is counted.
+            tokio::task::yield_now().await;
+        }
         if let Some(e) = error(&served) {
             return Err(e);
         }
@@ -284,7 +292,9 @@ impl KnockSender for Host {
             .unwrap_or_else(|| self.context["config"]["max_outgoing"].as_i64().unwrap())
     }
     fn per_hour(&self) -> i64 {
-        self.context["config"]["per_hour"].as_i64().unwrap()
+        self.step("per_hour")
+            .as_i64()
+            .unwrap_or_else(|| self.context["config"]["per_hour"].as_i64().unwrap())
     }
     fn display_name(&self) -> String {
         self.context["config"]["display_name"]
@@ -372,6 +382,10 @@ impl KnockSender for Host {
         on_sent: Box<dyn FnOnce() + Send + 'a>,
     ) -> BoxFuture<'a, Result<(), RelayError>> {
         self.call(json!(["request", frame, msg_id]));
+        if self.step("down") == true {
+            // The link went down before the frame reached the socket.
+            return Box::pin(async { Err(RelayError::NotConnected("down".into())) });
+        }
         if self.step("unsent") != true {
             on_sent();
         }
@@ -532,12 +546,69 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
                 .await
                 .map_err(lookup_error)
         }
+        "knock_all" => {
+            // Knocks the human started together, each on its own listing:
+            // what each answered, in the order they were started.
+            let options = KnockOptions {
+                listing_sha256: None,
+                display_name: None,
+                note: None,
+                domain_check: None,
+                owner_domain: None,
+            };
+            let refs: Vec<&str> = step["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap())
+                .collect();
+            let answers = futures_util::future::join_all(
+                refs.iter().map(|r| knocks.knock(Some(&human), r, &options)),
+            )
+            .await;
+            Ok(Json::Array(
+                answers
+                    .into_iter()
+                    .map(|answer| match answer {
+                        Ok(queued) => queued,
+                        Err(LookupError::Api(e)) => Json::Object(vec![
+                            ("status".into(), Json::Number(e.status.into())),
+                            ("code".into(), Json::String(e.code)),
+                        ]),
+                        Err(other) => panic!("{other:?}"),
+                    })
+                    .collect(),
+            ))
+        }
         "claim" => knocks
             .claim_domain(&human, step["domain"].as_str())
             .map(|v| Json::from(&v))
             .map_err(lookup_error),
         "claimed" => Ok(Json::from(&knocks.claimed_domain(&human).unwrap())),
         "knocks" => Ok(knocks.knocks().unwrap()),
+        "end" => {
+            // The newest knock ends (as a lapse, say) before its frame runs.
+            host.store
+                .transaction(|tx| {
+                    let rows = tx.query(
+                        "SELECT knock_id FROM knocks ORDER BY created_at DESC LIMIT 1",
+                        &[],
+                    )?;
+                    let SqlValue::Text(knock_id) = &rows[0][0] else {
+                        panic!("{:?}", rows[0][0]);
+                    };
+                    agentconnect_runtime::store::sent::end(
+                        tx,
+                        knock_id,
+                        step["status"].as_str().unwrap(),
+                        step["at"].as_i64().unwrap(),
+                        None,
+                        None,
+                    )
+                })
+                .unwrap();
+            Ok(Json::Null)
+        }
         "send" => {
             let seq = step["seq"].as_i64().unwrap();
             let payload = host
@@ -558,6 +629,7 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
                 Ok(Sent::Done) => Ok(Json::String("done".into())),
                 Ok(Sent::Failed) => Ok(Json::String("failed".into())),
                 Err(Stop::RateLimited) => Err(json!({"stop": "RateLimitedError"})),
+                Err(Stop::NotConnected) => Err(json!({"stop": "NotConnectedError"})),
                 Err(other) => panic!("{other:?}"),
             }
         }

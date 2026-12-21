@@ -2291,6 +2291,9 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
     step("approve", 2, name="approve_listing_purpose_two_lines")
     step("approve", 2, name="approve_purpose_too_long", purpose="x" * 501)
     step("approve", 2, name="approve_purpose_line_separator", purpose="Line\u2028two")
+    step("approve", 2, name="approve_purpose_bidi", purpose="bidi \u202e")
+    # An id that names no knock request at all.
+    step("approve", name="approve_not_a_knock", request_id="not-a-knock", purpose="Plans")
     # The core refuses the group; a failure after the group is made deletes
     # it again, and nothing is kept.
     step(
@@ -2823,6 +2826,63 @@ def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - o
     # A rule's approval that fails in the pass: its knock goes to the human.
     seed(14, "carol", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
     step("pass", stands=True, failpoint="knock_approve.after_group")
+    # Two rules' approvals that fail in one pass: one failure doesn't stop
+    # the pass, and both knocks go to the human.
+    for n, who in ((15, "erin"), (16, "frank")):
+        seed(n, who, status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
+    step("pass", stands=True, failpoint="knock_approve.after_group")
+    # A rule's decision a crash left, or one whose approval failed for now:
+    # the next pass carries it out, and a pass after that does nothing more.
+    seed(17, "grace", status="auto", rule="od", anchor="owner_domain", rule_hash="h-od")
+    step("pass", stands=True)
+    step("pass", stands=True)
+    # The owner domains' history a live connection rests on stays however
+    # old it is, and so does the connection; a stranger's row as old goes.
+    sql(
+        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+        "rule_hash, approved_at, owner_domain, directory, name) VALUES ('g-live', ?, 'od', "
+        "'owner_domain', 'knock', 'kn-live', 'h-od', ?, ?, 'directory.example.org', "
+        "'old-listing')",
+        ids["erin"],
+        now - 500 * 86_400,
+        OWNER_DOMAIN,
+    )
+    sql(history, OWNER_DOMAIN, ids["erin"], now - 400 * 86_400)
+    sql(history, OWNER_DOMAIN, ids["frank"], now - 400 * 86_400)
+    step("purge")
+    # The introductions' purge alone is due: the next pass wakes for the
+    # first to go (its expiry plus 300 s), the purge takes it, and the next
+    # pass is due for the other.
+    for table in (
+        "knock_requests",
+        "knocks",
+        "knock_ledger",
+        "owner_domain_fetches",
+        "auto_connections",
+        "owner_domain_history",
+    ):
+        sql(f"DELETE FROM {table}")  # noqa: S608 - the fixture's own tables
+    intro = (
+        "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, introduced, "
+        "issued_at, expires_at, origin, object, sig_key, received_at, status) "
+        "VALUES (?, 'g-intro', ?, '0000000000000001', ?, ?, ?, 'human', ?, ?, ?, 'unused')"
+    )
+    for intro_id, expires in (("intro-gone", now - 400), ("intro-later", now + 100)):
+        sql(
+            intro,
+            intro_id,
+            ids["alice"],
+            ids["bob"],
+            expires - 3_600,
+            expires,
+            {"blob": _b64(b"{}")},
+            # One seeded byte, repeated, as the knocks' blobs above.
+            {"blob": _b64(bytes([9]) * 32)},
+            expires - 3_600,
+        )
+    step("next_due")
+    step("purge")
+    step("next_due")
     return cases
 
 
@@ -3784,7 +3844,36 @@ class _KnockWorld:
                 directory=OTHER_DIRECTORY,
                 token=drafts.token(directory=OTHER_DIRECTORY, key=drafts.stranger),
             ).bytes,
+            # The directory's token for the name ran out before the listing
+            # is read.
+            "token_expired": sign(
+                seq=now - 30,
+                issued_at=now - 30,
+                token=drafts.token(issued_at=now - 2 * day, expires_at=now - 10),
+            ).bytes,
         }
+        # Listings knocked on together: each its own name, owner and door,
+        # drawn from seeds of their own so nothing else drawn here moves.
+        for i in range(9):
+            name = f"listing-{i}"
+            owner = ac.Identity._generate_for_testing(SEED + 900 + i)
+            seed = hashlib.sha256(f"together/{i}".encode()).digest()
+            own_door = ac.Door._derive_for_testing(seed[:16], seed, now + 3 * day)
+            token = drafts.key._issue_token_for_testing(
+                SEED + 900 + i,
+                directory=DRAFT_DIRECTORY,
+                name=name,
+                identity=owner.id,
+                issued_at=DRAFT_NOW - 86_400,
+                expires_at=DRAFT_NOW + 60 * 86_400,
+            )
+            self.listings[name] = sign(
+                seq=now - 20,
+                issued_at=now - 20,
+                identity=owner,
+                token=json.loads(token),
+                door=own_door,
+            ).bytes
         plain = self.listings["plain"]
         if b"Release planner" not in plain:  # the tamper below must change the signed text
             raise ValueError("the card text moved")
@@ -3823,6 +3912,12 @@ class _KnockWorld:
             async def fetch_listing(self, name: str) -> bytes:
                 step["calls"].append(["fetch_listing", self.entry.host, name])
                 served = step["served"]
+                if isinstance(served, dict):
+                    # Knocks started together: a listing each, by name.
+                    served = served[name]
+                if step.get("together"):
+                    # Every knock gets this far before any is counted.
+                    await asyncio.sleep(0)
                 if isinstance(served, list):
                     raise DirectoryError(served[0], served[1], served[2])
                 return world.listings[served]
@@ -3950,6 +4045,15 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
         "[zz]/a/planner",
         "a:b:c/a/planner",
         "directory.example.org:443/a/planner",
+        # Nothing but a host, /a/ and a name: a query, a fragment, userinfo,
+        # a trailing slash, another path or a port out of range is refused
+        # before any directory is asked.
+        f"{ref}?x=1",
+        f"{ref}#top",
+        f"user:pass@{ref}",
+        f"{ref}/",
+        f"{PLAN_DIRECTORY}/b/{PLAN_NAME}",
+        f"{PLAN_DIRECTORY}:99999/a/{PLAN_NAME}",
     ]
     cases: list[dict[str, Any]] = [
         {"name": f"ref_{i}", "steps": [{"op": "ref", "ref": r}]} for i, r in enumerate(refs)
@@ -3969,6 +4073,7 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
         },
         {"name": "mismatch_directory", "steps": [inspect("elsewhere")]},
         {"name": "token_invalid", "steps": [inspect("stranger_token")]},
+        {"name": "token_expired", "steps": [inspect("token_expired")]},
         {"name": "wrong_relay", "steps": [inspect("wrong_relay")]},
         {"name": "self_knock", "steps": [inspect("plain", me=world.owner.id)]},
         {"name": "door_expired", "steps": [inspect("door_expired")]},
@@ -4042,6 +4147,28 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
                 }
             ],
         },
+        # The directory's owner badge and the card's organization never
+        # reach the agent: a result names a listing to inspect, no more.
+        {
+            "name": "search_drops_the_badge",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY,
+                    "q": "plan",
+                    "answer": {
+                        "results": [
+                            result
+                            | {
+                                "owner": {"domain": KNOCK_DOMAIN, "verified": True},
+                                "card": result["card"]
+                                | {"provider": {"organization": "Example Org"}},
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
         {
             "name": "search_odd",
             "steps": [
@@ -4106,6 +4233,18 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
         {
             "name": "search_named",
             "steps": [{"op": "search", "directory": OTHER_DIRECTORY, "answer": {"results": []}}],
+        },
+        # A pinned directory named in another case is the same directory.
+        {
+            "name": "search_named_upper",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY.upper(),
+                    "skill": "planning",
+                    "answer": {"results": [result]},
+                }
+            ],
         },
         {
             "name": "search_unknown",
@@ -4226,7 +4365,7 @@ class _SendWorld(_KnockWorld):
     case, so the inspected listings carry from step to step."""
 
     def send_service(self, store: Any, cur: dict[str, Any], clock: list[int]) -> Any:  # noqa: PLR0915 - one stand-in per call
-        from agentconnect.relay import RelayError  # noqa: PLC0415
+        from agentconnect.relay import NotConnectedError, RelayError  # noqa: PLC0415
 
         knocks = knocks_module()
         s = self.service(store, cur, clock)
@@ -4274,6 +4413,9 @@ class _SendWorld(_KnockWorld):
 
         async def request(frame: dict[str, Any], msg_id: str, on_sent: Any = None) -> None:
             cur["calls"].append(["request", json.loads(json.dumps(frame)), msg_id])
+            if cur.get("down"):
+                # The link went down before the frame reached the socket.
+                raise NotConnectedError("down")
             if not cur.get("unsent") and on_sent is not None:
                 on_sent()
             refused = cur.get("refuse")
@@ -4338,7 +4480,20 @@ def _send_tables(store: Any) -> dict[str, Any]:
     }
 
 
-def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and clock
+def _knock_together(s: Any, refs: list[str]) -> list[Any]:
+    """Knocks the human started together, each on its own listing: what
+    each answered, in the order they were started."""
+
+    async def together() -> list[Any]:
+        return await asyncio.gather(*(s.knock(r, human=True) for r in refs), return_exceptions=True)
+
+    return [
+        {"status": r.status, "code": r.code} if isinstance(r, ApiError) else r
+        for r in asyncio.run(together())
+    ]
+
+
+def _send_step(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917 - one branch per op; the case's world, service, store and clock
     world: _SendWorld,
     s: Any,
     store: Any,
@@ -4346,6 +4501,7 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
     step: dict[str, Any],
     clock: list[int],
 ) -> dict[str, Any]:
+    from agentconnect.relay import NotConnectedError  # noqa: PLC0415
     from agentconnect.runtime.engine import RateLimitedError  # noqa: PLC0415
 
     knocks = knocks_module()
@@ -4354,6 +4510,7 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
     cur.update({"calls": []} | step)
     s._engine.config.knock_agent_may_knock = step.get("agent_may_knock", False)
     s._engine.config.knock_max_outgoing = step.get("max_outgoing", SEND_CONFIG["max_outgoing"])
+    s._engine.config.knock_per_hour = step.get("per_hour", SEND_CONFIG["per_hour"])
     s._engine.me = step.get("me", world.knocker.id)
     real = (knocks.DirectoryClient, knocks.new_msg_id)
     ids = [0]
@@ -4386,6 +4543,13 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
             out["result"] = s.claimed_domain()
         elif op == "knocks":
             out["result"] = s.knocks()
+        elif op == "knock_all":
+            out["result"] = _knock_together(s, step["refs"])
+        elif op == "end":
+            # The newest knock ends (as a lapse, say) before its frame runs.
+            (row,) = store._all("SELECT knock_id FROM knocks ORDER BY created_at DESC LIMIT 1")
+            store.end_knock(row[0], step["status"], clock[0])
+            out["result"] = None
         elif op == "send":
             payload = store.outbox_row(step["seq"]).payload
             out["result"] = asyncio.run(s.send_frame(payload))
@@ -4393,7 +4557,7 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
             out["result"] = s.waiting()
     except ApiError as e:
         out["error"] = {"status": e.status, "code": e.code, "message": str(e)}
-    except RateLimitedError as e:
+    except (RateLimitedError, NotConnectedError) as e:
         out["error"] = {"stop": type(e).__name__}
     except RuntimeError as e:
         out["error"] = {"raised": type(e).__name__}
@@ -4454,6 +4618,23 @@ def _send_cases(world: _SendWorld) -> list[dict[str, Any]]:
         },
         {"name": "changed", "steps": [knock(sha="0" * 64)]},
         {"name": "no_door", "steps": [knock(served="no_door")]},
+        # A lying directory gets nothing sent: knock refuses each listing
+        # inspect refuses, with the same answer, nothing built, kept or
+        # queued.
+        *[
+            {"name": f"lying_{served}", "steps": [knock(served=served)]}
+            for served in (
+                "tampered",
+                "stranger_token",
+                "token_expired",
+                "wrong_relay",
+                "door_expired",
+            )
+        ],
+        {
+            "name": "lying_mismatch",
+            "steps": [knock(ref=f"{PLAN_DIRECTORY}/a/someone", served="plain")],
+        },
         # One waits already; one per door in ten minutes; the limits.
         {"name": "already_pending", "steps": [knock(), knock(at=now + 10)]},
         {
@@ -4529,6 +4710,72 @@ def _send_cases(world: _SendWorld) -> list[dict[str, Any]]:
         {
             "name": "stale",
             "steps": [knock(), {"op": "send", "seq": 3, "at": now + 3_300}],
+        },
+        # Each refusal that ends a knock: failed, its keys forgotten and its
+        # secret deleted, the human told with the code.
+        *[
+            {
+                "name": f"refused_{code}",
+                "steps": [
+                    knock(),
+                    {"op": "send", "seq": 3, "refuse": [code, ""], "at": now + 1},
+                    {"op": "knocks", "at": now + 2},
+                ],
+            }
+            for code in ("door_not_open", "too_large", "bad_request")
+        ],
+        # The link went down before the frame reached the socket: never
+        # taken as maybe delivered, so the relay's rate_limited to the next
+        # send fails it rather than counting it sent.
+        {
+            "name": "never_left",
+            "steps": [
+                knock(),
+                {"op": "send", "seq": 3, "down": True, "at": now + 1},
+                {"op": "send", "seq": 3, "refuse": ["rate_limited", ""], "at": now + 2},
+            ],
+        },
+        # Knocks started together count against each other: the waiting
+        # limit, the hourly limit, and never a ninth waiting.
+        *[
+            {
+                "name": name,
+                "steps": [
+                    {
+                        "op": "knock_all",
+                        "refs": [f"{PLAN_DIRECTORY}/a/listing-{i}" for i in range(n)],
+                        "served": {f"listing-{i}": f"listing-{i}" for i in range(n)},
+                        "together": True,
+                    }
+                    | limits
+                ],
+            }
+            for name, n, limits in (
+                ("together_outgoing", 5, {"max_outgoing": 2, "per_hour": 10}),
+                ("together_hourly", 5, {"max_outgoing": 8, "per_hour": 3}),
+                ("together_ninth", 9, {"max_outgoing": 8, "per_hour": 20}),
+            )
+        ],
+        # A knock that ended (lapsed) before its frame ran: the frame fails
+        # and nothing is sent.
+        {
+            "name": "ended_before_its_frame",
+            "steps": [
+                knock(),
+                {"op": "end", "status": "lapsed", "at": now + 1},
+                {"op": "send", "seq": 3, "at": now + 2},
+            ],
+        },
+        # Refused for the relay's frame rate before it was read: kept
+        # queued, and the next send that goes through marks it sent.
+        {
+            "name": "paused_frame_rate",
+            "steps": [
+                knock(),
+                {"op": "send", "seq": 3, "refuse": ["rate_limited", "frame rate exceeded"]},
+                {"op": "send", "seq": 3, "at": now + 1},
+                {"op": "knocks", "at": now + 2},
+            ],
         },
         # The limits: as many waiting as the config lets (here one), and
         # three an hour.

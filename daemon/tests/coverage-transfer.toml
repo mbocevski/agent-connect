@@ -3495,14 +3495,14 @@ note = "The core refuses an empty note, a note over 500 characters and a name wi
 ["test_knocks.py::test_a_bad_row_doesnt_stop_the_timer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does"]
 candidates = [
     "harness/tests/test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass",
     "runtime/tests/knock_owner_vectors.rs::an_unreadable_ledger_stops_the_start",
     "core/src/knock.rs::the_owner_checks_stop_at_their_bounds",
 ]
-note = "When a rule's approval of a knock raises during the timer's pass, the pass must not stop: every such knock goes to the human's approvals."
+note = "runtime-knock-pass.json: a pass whose approvals of two rules' knocks both fail tries both, and sends both to the human (pending)"
 
 ["test_knocks.py::test_a_card_held_while_a_connection_ended_goes_out_once_it_has"]
 area = "knocks"
@@ -3685,26 +3685,29 @@ note = ""
 ["test_knocks.py::test_a_decision_left_by_a_crash_is_carried_out_by_the_timer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
     "core/src/provider.rs::a_backup_left_by_a_crash_is_restored",
     "runtime/src/platform/timer.rs::the_native_timer_sleeps_for_what_is_left",
 ]
-note = "A knock a rule decided (status auto) that was never carried out must stay out of the human's approvals, and the timer's next pass must move it to approving."
+note = "runtime-knock-pass.json: a knock left auto is approving after the next pass, one group made; an auto knock is not pending, so not in the human's approvals"
 
 ["test_knocks.py::test_a_decision_left_by_a_crash_is_carried_out_exactly_once"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
     "core/src/provider.rs::a_backup_left_by_a_crash_is_restored",
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
 ]
-note = "approve_auto of a request no longer auto is pinned by the approve vectors. Repeated timer passes after a crash, with approve_auto called each time, must make exactly one group, one knock Add and one knock_approved event."
+note = "runtime-knock-pass.json: a second pass after the one that carried it out makes no group and approves nothing; the approve vectors' approve_auto of a request no longer auto"
 
 ["test_knocks.py::test_a_directory_at_its_live_mark_limit_gets_no_new_listing_recorded"]
 area = "knocks"
@@ -4076,26 +4079,26 @@ note = "A knock still queued 3300 s after it was made isn't sent: knock_failed c
 ["test_knocks.py::test_a_knock_refused_unprocessed_is_sent_again"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
 ]
-note = "A knock the relay refuses as rate_limited for its frame rate or send rate, before processing it, must stay queued with its secret and no knock_failed, the outbox pauses, and the next send that succeeds marks it sent."
+note = "runtime-knock-send.json 'paused_frame_rate' and the send-rate case: the knock stays queued with its secret, the outbox pauses, the next send marks it sent"
 
 ["test_knocks.py::test_a_knock_that_never_left_isnt_taken_as_maybe_delivered"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_with_a_floor_or_roles_add_knocker_never_builds_is_refused",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = "A send that fails before the frame reaches the socket must leave sent_once at 0, so a later rate_limited answer fails the knock (knock_failed code rate_limited) instead of counting it as sent."
+note = "runtime-knock-send.json 'never_left': a send that never reached the relay, then rate_limited, fails the knock"
 
 ["test_knocks.py::test_a_knock_with_no_answer_lapses"]
 area = "knocks"
@@ -4212,14 +4215,14 @@ note = "a rule change lowering lifetime_secs must end a live connection at appro
 ["test_knocks.py::test_a_lying_directory_gets_nothing_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
 ]
-note = "inspect's refusals are pinned by runtime-knock-lookups.json (bad_signature, mismatch, token_invalid, door_expired, no_door, wrong_relay). An expired token must also answer token_invalid, and knock() must refuse each case with the same status and code, with nothing built (no create_knock call) and nothing stored or queued."
+note = "runtime-knock-send.json 'lying_*' cases: a bad signature, another name, a stranger's or an expired token, another relay, a closed door; only the listing is fetched, no knock is built, kept or queued"
 
 ["test_knocks.py::test_a_malformed_knock_envelope_is_dropped_without_an_event"]
 area = "knocks"
@@ -4349,14 +4352,14 @@ note = ""
 ["test_knocks.py::test_a_refused_knock_ends_and_its_keys_go"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
 ]
-note = "Each of door_not_open, rate_limited, too_large and bad_request from the relay must end the knock as failed, delete its secret and emit knock_failed with that code."
+note = "runtime-knock-send.json 'refused_*' cases (door_not_open, too_large, bad_request) and 'never_left' (rate_limited): each ends the knock failed with that code, forget_knock, the secret dropped, knock_failed"
 
 ["test_knocks.py::test_a_relay_quota_on_a_rules_group_counts_as_a_cap"]
 area = "knocks"
@@ -4767,14 +4770,16 @@ note = ""
 ["test_knocks.py::test_a_search_names_listings_to_inspect_and_drops_the_badge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+]
 candidates = [
     "core/src/listing/mod.rs::listing_names_are_ascii_slugs",
     "runtime/src/policy/tests.rs::drops",
     "testdata/listings.json",
 ]
-note = "a search result carrying the directory's owner badge and organization must reach the agent without either, and the directory may be named in any case; the result's fields are pinned by runtime-knock-lookups.json 'search'"
+note = "runtime-knock-lookups.json 'search' and 'search_drops_the_badge': the result fields, and no owner badge or organization; 'search_named' the directory by name"
 
 ["test_knocks.py::test_a_search_result_is_cut_to_a_listings_caps"]
 area = "knocks"
@@ -5077,14 +5082,17 @@ note = ""
 ["test_knocks.py::test_an_approval_that_fails_for_now_is_retried_by_the_timer"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
 ]
-note = "A rule's approval that fails for now (a transient error) must leave the knock auto, not in the human's approvals, and the timer's next pass must approve it (approving)."
+note = "runtime-knock-approve.json 'auto_failure_deletes_group' and 'approve_soon_absorbs_failure': a failure leaves the knock auto and wakes the timer; runtime-knock-pass.json: the next pass approves it"
 
 ["test_knocks.py::test_an_approved_knock_that_never_got_its_welcome_fails_at_the_deadline"]
 area = "knocks"
@@ -5141,26 +5149,29 @@ note = "an enable's preview must name the move (widens) and need isolation outsi
 ["test_knocks.py::test_an_ended_knocks_frame_isnt_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = "the send frame of a knock that ended (lapsed) before it ran must answer failed and send nothing; no send vector step has a knock ended before its frame"
+note = "runtime-knock-send.json 'ended_before_its_frame': the frame of a knock that lapsed answers failed and sends nothing"
 
 ["test_knocks.py::test_an_ended_knocks_keypackage_keys_are_gone_from_the_core"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
+    "runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
     "testdata/knocks.json",
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
 ]
-note = "After a knock lapses or the relay refuses it (door_not_open), its KeyPackage private keys must be gone from the core: a Welcome built for that knock can't be joined, even with the knock's secret."
+note = "the core: a forgotten knock's Welcome doesn't join; the send vectors record forget_knock on each way a knock ends"
 
 ["test_knocks.py::test_an_introduced_identity_is_approved_when_it_knocks"]
 area = "knocks"
@@ -5336,14 +5347,14 @@ note = ""
 ["test_knocks.py::test_an_unmatched_welcome_is_ignored"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/knocker.rs::a_welcome_reaches_the_knocks_when_no_join_is_pending"]
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
 ]
-note = "A Welcome that matches no waiting knock must be marked done under welcome:<sender> only, without a group, and leave the queued knock as it was."
+note = "a Welcome no waiting knock opens is done under the sender's welcome: key, with no group, the knock unchanged; runtime-knock-welcome.json 'not_ours' pins the knocks' side"
 
 ["test_knocks.py::test_an_unpinned_identitys_knock_waits_for_the_human"]
 area = "knocks"
@@ -5425,26 +5436,26 @@ note = "approve vectors: the group, its frame, the knock_add row and event; add 
 ["test_knocks.py::test_concurrent_knocks_keep_the_hourly_limit"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = "Knocks started together must count against each other for the hourly limit: of five concurrent knocks with a limit of 3, three queue and the rest answer rate_limited."
+note = "runtime-knock-send.json 'together_hourly': five knocks started together, three pass, two rate_limited"
 
 ["test_knocks.py::test_concurrent_knocks_keep_the_outgoing_limit"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = "Knocks started together must count against each other for the outgoing limit: of five concurrent knocks with a limit of 2, two queue and the rest answer too_many_knocks."
+note = "runtime-knock-send.json 'together_outgoing': five knocks started together, two wait, three too_many_knocks"
 
 ["test_knocks.py::test_events_of_the_hidden_window_reach_the_agent_once_the_knocker_is_in"]
 area = "knocks"
@@ -5481,14 +5492,17 @@ note = ""
 ["test_knocks.py::test_expired_introductions_dont_count_and_the_timer_purges_them"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/introductions.json",
     "runtime/tests/knock_approve_vectors.rs::a_rules_decision_carried_out_soon_needs_no_timer",
     "harness/tests/test_freshness.py::test_hoarded_beacons_released_late_dont_count",
 ]
-note = "Rows past expiry plus 300 s counting for nothing is pinned by introductions_vectors.rs. The knock timer's next_due must also fall no later than the next introduction's expiry plus 300 s, so it wakes to purge them."
+note = "runtime-knock-pass.json: with only introductions due, next_due is the first's expiry plus 301 s, the purge takes it, and next_due moves to the other's; not counting past expiry is the introductions vectors'"
 
 ["test_knocks.py::test_frames_for_an_unknown_group_are_parked_while_a_knock_waits"]
 area = "knocks"
@@ -5508,14 +5522,14 @@ note = "While a knock waits (queued or sent) a frame for an unknown group may be
 ["test_knocks.py::test_history_a_connection_rests_on_is_kept_however_old_it_is"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does"]
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
     "harness/tests/test_knocks.py::test_a_knock_on_the_old_door_lands_after_a_renewal",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
 ]
-note = "The timer's purge of the owner domains' history must keep a row a live auto connection rests on however old it is, and that connection, while a stranger's row of the same age goes."
+note = "runtime-knock-pass.json: the purge keeps a 400-day-old history row a live connection rests on, and the connection, while a stranger's row as old goes"
 
 ["test_knocks.py::test_history_rows_of_strangers_the_domain_doesnt_vouch_for_are_purged"]
 area = "knocks"
@@ -5652,14 +5666,16 @@ note = ""
 ["test_knocks.py::test_listing_references"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+]
 candidates = [
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
 ]
-note = "refs with a query, a fragment, userinfo, a trailing slash or a path other than /a/ must be bad_listing_ref without a directory call; the ref_* lookup cases pin http://, bad slugs, hosts and an unknown directory only"
+note = "runtime-knock-lookups.json 'ref_*' cases: every accepted form and every refused one, a query, fragment, userinfo, trailing slash and other path included, refused with no call"
 
 ["test_knocks.py::test_local_knock_limits"]
 area = "knocks"
@@ -5697,22 +5713,24 @@ note = ""
 ["test_knocks.py::test_more_bad_references"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_lookups_vectors.rs::the_knockers_lookups_answer_as_the_pythons_do",
+]
 candidates = ["core/src/operator.rs::bad_terms_are_errors"]
-note = "a port out of range (host:99999) must be bad_listing_ref; a slug starting with '-' is pinned by runtime-knock-lookups.json 'ref_12'"
+note = "runtime-knock-lookups.json 'ref_12' (a slug starting with '-') and 'ref_23' (host:99999): bad_listing_ref, with no directory call"
 
 ["test_knocks.py::test_no_ninth_knock_can_wait_so_every_welcome_is_tried"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
 candidates = [
     "core/src/knock.rs::knock_welcome_wrap",
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "testdata/knocks.json",
 ]
-note = "The default of 8 is pinned by config_vectors.rs. Nine knocks started together must queue exactly eight."
+note = "runtime-knock-send.json 'together_ninth': nine started together, eight wait, the ninth too_many_knocks"
 
 ["test_knocks.py::test_one_introducer_cant_fill_the_ledger_for_the_others"]
 area = "knocks"
@@ -5912,14 +5930,17 @@ note = ""
 ["test_knocks.py::test_purpose_is_one_line_and_for_knocks_only"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/runtime-api-routes-approvals.json#approve/purpose_for_a_join",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::knock_text_rejects_line_format_and_private_characters",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = "a purpose of two lines is refused in the approve vectors; approve must also refuse one over 500 characters, one with a bidi control (U+202E), and an unknown request id, each with bad_request"
+note = "runtime-knock-approve.json: two lines, a line separator, over 500 characters and a bidi control refused bad_request; the routes vectors refuse a purpose for an id that names no knock"
 
 ["test_knocks.py::test_reject_drops_the_secret_and_tells_nobody_else"]
 area = "knocks"
@@ -6027,14 +6048,14 @@ note = ""
 ["test_knocks.py::test_the_agent_cant_send_a_raw_introduction"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/api/send/tests.rs::nobody_sends_a_raw_introduction"]
 candidates = [
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
     "testdata/introductions.json",
 ]
-note = "a send of kind control.introduction must be refused, naming the kind"
+note = "control.introduction is an unknown kind to send, for the agent and the human"
 
 ["test_knocks.py::test_the_agent_may_be_kept_from_knocking"]
 area = "knocks"
