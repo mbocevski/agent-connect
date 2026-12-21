@@ -483,7 +483,8 @@ This narrows "the adapter interface becomes a trait the runtime calls,
 implemented by Python objects" (section 3). An adapter whose state is the
 runtime's own lives in the runtime, in Rust: today the MCP delivery queue
 (`deliveries.py`'s `DeliveryQueue`, the `mcp` adapter). The others
-(webhook, callback, A2A) stay Python objects behind the trait.
+(webhook, callback, A2A) stay Python objects behind the trait; A2A's kept
+context is the exception the next amendment makes.
 
 Why the queue:
 
@@ -524,3 +525,35 @@ What changes:
 Rejected: keeping the queue in Python behind an internal call from the
 node, which keeps the window above; and serving the MCP host's deliveries
 through the SSE feed, which changes the MCP host's contract.
+
+## Amendment (2026-12-21): the A2A adapter's kept context
+
+Decision: the context the A2A adapter keeps for its local agent moves into
+the runtime's store, and the node withdraws it in the transaction of the
+step that ends a sender's connection. The rest of the A2A adapter stays a
+Python object behind the trait.
+
+What A2A keeps, and where each part goes:
+
+- **Its context**: the messages not addressed to this member, which it
+  shows the local agent alongside the next one addressed to it. Python
+  keeps them in memory, per group, up to `a2a.context_messages`. On the
+  node they become rows of the runtime's store, written and read by the
+  node, and cleared at the node's start, so that, as in Python, none
+  outlives a restart.
+- **Its task map and seen set**: already tables of the shared store
+  (`a2a_agent_tasks`, `a2a_seen`). They hold references and hashes, not
+  message content, and the Python side reaches them through node methods.
+- **Its protocol**: the client to the local agent, its card, the facade's
+  server, and the mapping between messages and A2A tasks. These stay in
+  Python.
+
+Why: the context is message content a withdrawn sender sent, and the
+withdraw that forgets it must happen inside the step that ends the
+connection, for the reason the previous amendment gives for the queue: a
+Python adapter's withdraw comes after the commit and leaves a window in
+which the agent can still be shown a withdrawn message. The context is the
+only part of A2A's state that withdraw touches.
+
+Rejected: keeping the context in Python with its withdraw after the commit,
+which adds that window to the security model.
