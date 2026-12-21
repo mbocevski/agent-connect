@@ -394,11 +394,17 @@ impl Node {
     }
 
     /// **Tests only** (the `test-hooks` build): the state of the inbox row
-    /// recorded under `(sender, msg_id)`, or `None`. A read only.
+    /// recorded under `(sender, msg_id)`, or `None`. A read only, with the
+    /// GIL released while it waits for the node's store.
     #[cfg(feature = "test-hooks")]
-    fn _inbox_state_for_testing(&self, sender: &str, msg_id: &str) -> PyResult<Option<String>> {
+    fn _inbox_state_for_testing(
+        &self,
+        py: Python<'_>,
+        sender: &str,
+        msg_id: &str,
+    ) -> PyResult<Option<String>> {
         let node = self.running()?;
-        testing::inbox_state(&node, sender, msg_id)
+        py.detach(|| testing::inbox_state(&node, sender, msg_id))
     }
 
     /// This node's identity.
