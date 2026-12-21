@@ -421,6 +421,23 @@ impl Runs {
         Self::default()
     }
 
+    /// **Tests only**: a run of `peer` that showed a code and was forgotten
+    /// at `at`, as a pass leaves it (`forget`): the labels a human reports
+    /// for it are acted on as codes that differ.
+    #[cfg(test)]
+    pub(crate) fn forgotten_for_tests(
+        &mut self,
+        group_id: &str,
+        run_id: &str,
+        peer: &str,
+        at: i64,
+    ) {
+        self.ended.insert(
+            (group_id.to_owned(), run_id.to_owned()),
+            (peer.to_owned(), at),
+        );
+    }
+
     /// How many runs there are, ended ones included.
     #[must_use]
     pub fn len(&self) -> usize {
