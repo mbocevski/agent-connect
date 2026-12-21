@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": false,
+"delivery_queue": false,
 "setup": [
 ["INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) VALUES (?, ?, ?, ?, ?, ?)",["inv-open","fIdXQ_h9VnIUKzSKeIp6xw",1735693200,5,1735686000,"open"]],
 ["INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) VALUES (?, ?, ?, ?, ?, ?)",["inv-closed","fIdXQ_h9VnIUKzSKeIp6xw",1735689599,5,1735686000,"open"]],
