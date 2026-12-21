@@ -255,7 +255,7 @@ async def test_a_removal_racing_a_leave_is_a_removal_for_the_leaver_too(
         malicious_relay(n).drop_deliveries(proposal)
     await c.leave(gid)
     await c.idle()
-    a.daemon.remove_member(gid, c.me)
+    await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
     assert data(c, "removed") == [{"by": a.me}]
     assert data(c, "left") == []
