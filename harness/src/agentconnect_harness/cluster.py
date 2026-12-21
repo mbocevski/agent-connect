@@ -443,6 +443,10 @@ class Node:
         """This instance's mailbox id."""
         return str(self.daemon.mailbox)
 
+    def audit(self) -> list[dict[str, Any]]:
+        """The audit log's rows, as the human reads them."""
+        return self.daemon.store.audit(limit=10_000)
+
     def inbox_state(self, sender: str, msg_id: str) -> str | None:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
         return self.daemon.store.inbox_state(sender, msg_id)

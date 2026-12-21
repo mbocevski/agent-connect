@@ -337,6 +337,11 @@ class RustNode:
             raise RuntimeError(msg)
         return self.native._inbox_state_for_testing(sender, msg_id)
 
+    def audit(self) -> list[dict[str, Any]]:
+        """The audit log's rows, as the human reads them."""
+        answer = self.api_now("GET", "/v0/audit") or {}
+        return list(answer.get("audit", []))
+
     @property
     def mailbox(self) -> str:
         """This instance's mailbox id, as the daemon's status gives it."""
