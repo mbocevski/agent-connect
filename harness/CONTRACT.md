@@ -165,6 +165,24 @@ Scenario files are wired to the `rust` host one by one:
   only on a scenario in a wired file, never on a differential one: the
   plugin refuses it elsewhere.
 
+A scenario may mix the hosts. `Cluster.group(n, first_host=...)` puts
+the first member, which creates the group and invites the others, on
+another host:
+
+- `cluster.sender_host` is `daemon` on `rust` while the node's router
+  doesn't serve `_send`, so a Python member sends and the Rust nodes
+  receive; elsewhere it is the cluster's own host.
+- `cluster.python_host` is `daemon` on `rust` for a member the scenario
+  drives through the Python daemon's own calls (an Update, an internal
+  send), which no local API route offers; it stays `daemon` once the
+  node sends.
+
+Both node kinds offer what a scenario checks through their public
+surfaces: `mailbox` and `group_info`. `inbox_state` reads an
+inbox row, which no route gives, through a hook only the `test-hooks`
+build has (`Node._inbox_state_for_testing`), and that
+`scripts/check_wheel_hooks.py` keeps out of release wheels.
+
 A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
 on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
 plugin marks it as it marks a file not yet wired.
