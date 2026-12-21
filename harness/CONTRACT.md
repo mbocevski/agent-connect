@@ -195,7 +195,9 @@ one group (`human_events`, by group, so nothing is marked read) and the
 outbox's queued rows (`outbox_queued`). So `converged` and `group_state`
 compare both kinds through the group view. `state`, the view's fingerprint
 (the epoch authenticator), reads through another `test-hooks` hook
-(`Node._state_fingerprint_for_testing`).
+(`Node._state_fingerprint_for_testing`). A node on `rust` takes one config
+override, the groups' leave timeout (`groups_leave_timeout_secs`); any other
+raises `RustRuntimeMissingError`.
 A group's events read the same whether or not the node still holds it,
 so a test that asserts an event is absent first checks the node holds, or
 held, the group.
