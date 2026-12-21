@@ -4174,6 +4174,18 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
             "name": "search_named",
             "steps": [{"op": "search", "directory": OTHER_DIRECTORY, "answer": {"results": []}}],
         },
+        # A pinned directory named in another case is the same directory.
+        {
+            "name": "search_named_upper",
+            "steps": [
+                {
+                    "op": "search",
+                    "directory": PLAN_DIRECTORY.upper(),
+                    "skill": "planning",
+                    "answer": {"results": [result]},
+                }
+            ],
+        },
         {
             "name": "search_unknown",
             "steps": [{"op": "search", "directory": "gone.example.org", "answer": {"results": []}}],
