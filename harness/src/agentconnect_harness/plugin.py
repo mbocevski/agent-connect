@@ -42,10 +42,12 @@ from agentconnect_harness.cluster import (
     Cluster,
     Node,
     RustRuntimeMissingError,
+    advance_until,
 )
 from agentconnect_harness.directory import DirectoryProcess, run_directory
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, run_relay
+from agentconnect_harness.rust_node import RustNode
 from agentconnect_harness.twin import Twin
 
 # Harness tests start and stop a real relay process and several daemons, so
@@ -224,6 +226,11 @@ def partition() -> Callable[[Node], Awaitable[None]]:
 def heal(advance: Callable[[float], Awaitable[None]]) -> Callable[[Node], Awaitable[None]]:
     async def fix(node: Node) -> None:
         node.proxy.heal()
+        if isinstance(node, RustNode):
+            # A rust node's backoff sleeps on its own test timer, which the
+            # shared clock's sleepers don't count: advance until it is back.
+            await advance_until(advance, 60, lambda: node.link_connected)
+            return
         # The daemon waits out its reconnect backoff on the fake clock.
         for _ in range(20):
             if node.link_connected:
