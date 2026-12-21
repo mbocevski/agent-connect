@@ -351,6 +351,37 @@ class RustNode:
         :class:`ApiCallError`."""
         return await self.api("POST", f"/v0/groups/{group_id}/leave", {}, scope=scope)
 
+    async def remove_member(self, group_id: str, identity: str) -> dict[str, Any]:
+        """The human removes another member; a refusal raises
+        :class:`ApiCallError`."""
+        return await self.api("POST", f"/v0/groups/{group_id}/members/{identity}/remove", {})
+
+    # SAS is the human's (SPEC 11): every one of these calls goes through the
+    # human's routes with the human token, as a person would.
+
+    async def sas_start(self, group_id: str, identity: str) -> dict[str, Any]:
+        """The human starts a SAS run with ``identity``."""
+        return await self.api("POST", f"/v0/groups/{group_id}/members/{identity}/sas", {})
+
+    def sas_run(self, group_id: str, run: str) -> dict[str, Any]:
+        """The human's view of a SAS run (a read a wait's predicate may make)."""
+        view = self.api_now("GET", f"/v0/groups/{group_id}/sas/runs/{run}")
+        if view is None:
+            msg = f"no SAS run {run}"
+            raise KeyError(msg)
+        return view
+
+    async def mark_verified(self, group_id: str, identity: str, run: str) -> dict[str, Any]:
+        """The human answers "same" for the run it compared."""
+        return await self.api(
+            "POST", f"/v0/groups/{group_id}/members/{identity}/verify", {"run": run}
+        )
+
+    async def sas_mismatch(self, group_id: str, run: str | None = None) -> dict[str, Any]:
+        """The human says the codes differ."""
+        body = {} if run is None else {"run": run}
+        return await self.api("POST", f"/v0/groups/{group_id}/sas/mismatch", body)
+
     def audit(self) -> list[dict[str, Any]]:
         """The audit log's rows, as the human reads them."""
         answer = self.api_now("GET", "/v0/audit") or {}

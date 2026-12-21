@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster
+from agentconnect_harness.cluster import Cluster, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -105,6 +105,27 @@ async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> N
     await a.wait(lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me])
     with pytest.raises(ApiCallError) as refused:
         await a.leave("AAAAAAAAAAAAAAAAAAAAAA")
+    assert refused.value.status == 404
+
+
+async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) -> None:
+    """The human's SAS calls on the rust host's node, with the human token:
+    both humans compare codes and a's answers "same" (``verify``), a
+    removes b, and c, whose human says the codes differ, leaves."""
+    (a, b, c), gid = await cluster.group(3)
+    await verify(a, b, gid)
+
+    def verified(node: RustNode, identity: str) -> bool:
+        info = node.group_info(gid) or {"members": []}
+        return any(m["identity"] == identity and m["verified"] for m in info["members"])
+
+    assert verified(cast("RustNode", a), b.me)
+    assert await a.remove_member(gid, b.me) == {"status": "removing"}
+    await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "removed")
+    assert await c.sas_mismatch(gid) == {"status": "left"}
+    await a.wait(lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me])
+    with pytest.raises(ApiCallError) as refused:
+        await a.remove_member(gid, "ac:v0:nobody")
     assert refused.value.status == 404
 
 
