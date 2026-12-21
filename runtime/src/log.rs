@@ -215,44 +215,28 @@ pub fn install_panic_hook() {
     agentconnect_core::panic::install_hook(report_panic);
 }
 
-/// Where this thread's panic report stands while the hook reports it:
-/// [`Reporting::Asked`] while the record goes to the subscriber, then
-/// [`Reporting::Taken`] once a [`Collector`]'s sink took it, or
-/// [`Reporting::Refused`] by a [`Forwarder`] whose queue was held.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reporting {
-    No,
-    Asked,
-    Taken,
-    Refused,
-}
-
 thread_local! {
-    static REPORTING: std::cell::Cell<Reporting> = const { std::cell::Cell::new(Reporting::No) };
+    /// Whether this thread is reporting a panic: the [`Forwarder`] then
+    /// only tries its queue, never waits for it.
+    static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn reporting() -> Reporting {
+fn reporting() -> bool {
     REPORTING.with(std::cell::Cell::get)
 }
 
-fn set_reporting(state: Reporting) {
-    REPORTING.with(|r| r.set(state));
-}
-
-/// The panic, through the log seam if a subscriber takes it, else as core's
-/// stderr line: a subscriber that filters it out, a forwarder whose queue
-/// is held (perhaps by the very thread that panicked: it is never waited
-/// for) or a subscriber that can't say it took it leaves the stderr line,
-/// so a panic is never unseen.
+/// The panic, always as core's stderr line, and also through the log seam
+/// when a global subscriber is set: a record handed to a subscriber or a
+/// forwarder may never be written (filtered out, a queue nobody drains at
+/// shutdown, evicted from a full one), so it is never taken for the report.
+/// Panics are rare; a second copy of one is fine.
 fn report_panic(thread: &str, file: &str, line: u32) {
-    if tracing::dispatcher::has_been_set() {
-        set_reporting(Reporting::Asked);
-        tracing::error!(thread, file, line, "panic");
-        if REPORTING.with(|r| r.replace(Reporting::No)) == Reporting::Taken {
-            return;
-        }
-    }
     agentconnect_core::panic::report_to_stderr(thread, file, line);
+    if tracing::dispatcher::has_been_set() {
+        REPORTING.with(|r| r.set(true));
+        tracing::error!(thread, file, line, "panic");
+        REPORTING.with(|r| r.set(false));
+    }
 }
 
 /// A [`Subscriber`] that hands each event at or above `level` to `sink` as
@@ -292,9 +276,6 @@ impl<F: Fn(Record) + Send + Sync + 'static> Subscriber for Collector<F> {
             event: fields.event.unwrap_or_default(),
             fields: fields.fields,
         });
-        if reporting() == Reporting::Asked {
-            set_reporting(Reporting::Taken);
-        }
     }
 
     fn enter(&self, _span: &Id) {}
@@ -340,17 +321,15 @@ impl Forwarder {
     /// Hand `record` over: never waits for the writer; the oldest record
     /// goes, counted, when the queue is full.
     /// While this thread reports a panic, the queue is only tried, never
-    /// waited for: the panicking thread may hold it, and the report falls
-    /// back to stderr.
+    /// waited for: the panicking thread may hold it, and the report is on
+    /// stderr already.
     pub fn push(&self, record: Record) {
-        let mut q = if reporting() == Reporting::Asked {
+        let mut q = if reporting() {
             match self.queue.try_lock() {
                 Ok(q) => q,
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    set_reporting(Reporting::Refused);
-                    return;
-                }
+                // Held, perhaps by the panicking thread: stderr has it.
+                Err(std::sync::TryLockError::WouldBlock) => return,
             }
         } else {
             self.queue()
@@ -512,6 +491,58 @@ mod tests {
                 .unwrap_or_else(|| panic!("{mode}: no panic record in {reported}"));
             assert!(line.contains("log.rs"), "{mode}: its location: {line}");
         }
+    }
+
+    /// A panic reported while the global subscriber is a forwarder nobody
+    /// drains (the host's writer has exited at interpreter shutdown, or is
+    /// stuck in a sink that blocks) is still on stderr: a record in a queue
+    /// is never taken for a report seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_is_on_stderr_though_the_forwarder_is_never_drained() {
+        const CHILD: &str = "AC_TEST_PANIC_UNDRAINED";
+        if std::env::var_os(CHILD).is_some() {
+            install_panic_hook();
+            let forwarder = Forwarder::new(FORWARD_QUEUE);
+            tracing::subscriber::set_global_default(forwarding(
+                Level::INFO,
+                Arc::clone(&forwarder),
+            ))
+            .unwrap();
+            // No writer takes from `forwarder`.
+            let worker = std::thread::Builder::new()
+                .name("node-worker".into())
+                .spawn(|| panic!("in a worker"))
+                .unwrap();
+            let _ = worker.join();
+            println!("queued={}", forwarder.queue().records.len());
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "log::tests::a_panic_is_on_stderr_though_the_forwarder_is_never_drained",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(out.status.success(), "{stdout} {stderr}");
+        assert!(
+            stdout.contains("queued=1"),
+            "the forwarder has it too: {stdout}"
+        );
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.contains("\"panic\"") && l.contains("node-worker")),
+            "on stderr: {stderr}"
+        );
     }
 
     /// A flood the writer can't keep up with (it holds the host's lock,
