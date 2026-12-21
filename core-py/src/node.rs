@@ -380,6 +380,14 @@ impl Node {
         Ok(self.running()?.me())
     }
 
+    /// Where the local API is served (`ApiServer.address`): the socket's
+    /// path, or `https://127.0.0.1:<port>` on loopback TCP; `None` while it
+    /// isn't served.
+    #[getter]
+    fn address(&self) -> Option<String> {
+        lock(&self.server).as_ref().map(Server::address)
+    }
+
     /// Whether the node is open: started or not, and not yet stopped.
     #[getter]
     fn is_open(&self) -> bool {
@@ -443,6 +451,10 @@ impl Node {
     /// runtime's own server and route table over this node, on the socket
     /// the config names (`api.socket`, or `agentconnectd.sock` in the data
     /// directory, or the agents' directory in the separate-OS-user mode).
+    /// With `api.tcp_port` set it serves `127.0.0.1:<port>` instead, over
+    /// TLS with the certificate kept in the data directory, which clients
+    /// pin (`api-tls.crt`, `api-tls.key`, `api-tls.sha256`), renewed while
+    /// it runs; `address` says where.
     /// The socket is bound as the Python daemon binds it: mode 0600, in a
     /// private directory where its path is too long, never over a file
     /// that isn't a socket; with the mode on, each connection is let in by
@@ -452,7 +464,7 @@ impl Node {
     /// Raises `RuntimeError` before the node started, after it stopped, or
     /// when it serves already; `OSError` for a socket it can't bind; and
     /// `ValueError` for a separate-OS-user setup that isn't safe.
-    fn serve(&self) -> PyResult<()> {
+    fn serve(&self, py: Python<'_>) -> PyResult<()> {
         // The server's lock first, as `stop` takes it: a stop can't slip in
         // between reading the node and keeping the server it starts.
         let mut server = lock(&self.server);
@@ -465,16 +477,25 @@ impl Node {
         }
         let gate = isolation::gate(&self.config, isolation::euid(), &SystemAccounts)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let _entered = rt().enter();
-        let started = Server::start(
-            &self.config.socket_path(),
-            Router::new(node),
-            gate,
-            // Its deadlines on the system's time, as `TokioTimer` sleeps,
-            // whatever clock a test node's routes read.
-            Arc::new(TokioTimer),
-        )
-        .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+        let tcp_port = u16::try_from(self.config.api_tcp_port)
+            .map_err(|_| PyValueError::new_err("api.tcp_port must be 0..65535"))?;
+        let (socket, data_dir) = (self.config.socket_path(), self.config.data_dir.clone());
+        // The bind, and on loopback TCP the certificate (a key made, files
+        // written), without the GIL.
+        let started = py
+            .detach(|| {
+                let _entered = rt().enter();
+                // Its deadlines, and the certificate's dates, on the system's
+                // time, as `TokioTimer` sleeps, whatever clock a test node's
+                // routes read.
+                let timer = Arc::new(TokioTimer);
+                if tcp_port == 0 {
+                    Server::start(&socket, Router::new(node), gate, timer)
+                } else {
+                    Server::start_tcp(tcp_port, &data_dir, Router::new(node), gate, timer)
+                }
+            })
+            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
         *server = Some(started);
         Ok(())
     }

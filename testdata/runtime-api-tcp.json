@@ -1,0 +1,18 @@
+{
+"about": "What the Python local API's server answers on loopback TCP, over TLS with its pinned certificate, before any route runs: a request with an Origin, or a Host that doesn't name the listener, is refused 403; one naming it is routed. {port} in the bytes is the listener's port.",
+"cases": [
+{"name":"origin","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://example.org\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 69\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"browser requests are not accepted\"}"},
+{"name":"origin_empty","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: \r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 69\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"browser requests are not accepted\"}"},
+{"name":"origin_and_another_host","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: evil.example.org\r\nOrigin: null\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 69\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"browser requests are not accepted\"}"},
+{"name":"no_host","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"host_another_name","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: evil.example.org\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"host_without_port","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"host_another_port","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"host_upper_case","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: LOCALHOST:{port}\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"host_ipv6","kind":"same","bytes":"GET /v0/status HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"refused_with_a_body","kind":"same","bytes":"POST /v0/groups HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}","answer":"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 58\r\nconnection: close\r\n\r\n{\"code\": \"forbidden\", \"message\": \"unexpected Host header\"}"},
+{"name":"host_address","kind":"routed","bytes":"GET /v0/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n","answer":"HTTP/1.1 401 Unauthorized"},
+{"name":"host_localhost","kind":"routed","bytes":"GET /v0/status HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n","answer":"HTTP/1.1 401 Unauthorized"},
+{"name":"host_spaced","kind":"routed","bytes":"GET /v0/status HTTP/1.1\r\nHost:   localhost:{port}  \r\n\r\n","answer":"HTTP/1.1 401 Unauthorized"}
+]
+}

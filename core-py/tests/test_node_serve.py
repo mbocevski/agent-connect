@@ -13,17 +13,21 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import socket
 import stat
 import tempfile
 import time
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.sockets import bind_path
+from agentconnect.api_tls import CERT_FILE, FINGERPRINT_FILE, KEY_FILE, ensure_certificate
+from agentconnect.sockets import bind_path, local_async_tcp_transport, tcp_base_url
 from agentconnect_harness.relay import RelayProcess
 
 START = 1_800_000_000
@@ -260,3 +264,87 @@ async def test_a_node_started_without_the_queue_shows_a_group(
     code, view = await _request(sock, "GET", f"/v0/groups/{group['group_id']}", human)
     assert code == 200, view
     assert view["delivers_to"] == []
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+async def _open_tcp(data: Path) -> tuple[ac.Node, int]:
+    """A test node configured for loopback TCP, started and serving on a
+    free port (tried again if another process took it meanwhile)."""
+    for _ in range(5):
+        port = _free_port()
+        tables = json.loads(_tables(data)) | {"api": {"tcp_port": port}}
+        node = ac.Node._open_for_testing(
+            json.dumps(tables),
+            config_path=data.parent / "config.toml",
+            root_owned=False,
+            environ={},
+            volatile_keys={},
+            seed=7,
+            now_secs=START,
+        )
+        node.start(rules_active=False, serves_restricted=False)
+        try:
+            node.serve()
+        except OSError:
+            await node.stop()  # the port was taken meanwhile: another
+            continue
+        return node, port
+    raise AssertionError("no free port")
+
+
+async def _tcp_get(port: int, data: Path, path: str, **headers: str) -> httpx.Response:
+    """A GET as the CLI sends it on loopback TCP: TLS verified against the
+    certificate pinned in ``data`` before a byte is written."""
+    async with httpx.AsyncClient(
+        transport=local_async_tcp_transport(port, data), base_url=tcp_base_url(port)
+    ) as client:
+        return await client.get(path, headers=headers)
+
+
+async def test_the_node_serves_loopback_tcp_to_a_pinning_client(short: Path) -> None:
+    """With ``api.tcp_port`` set the node serves ``127.0.0.1:<port>`` over
+    TLS, with no socket; the Python client, which trusts only the pinned
+    certificate, is answered, and a browser's request is refused."""
+    data = short / "data"
+    node, port = await _open_tcp(data)
+    try:
+        assert node.address == f"https://127.0.0.1:{port}"
+        assert not bind_path(data / "agentconnectd.sock").exists()
+        for name in (CERT_FILE, KEY_FILE, FINGERPRINT_FILE):
+            assert stat.S_IMODE((data / name).stat().st_mode) == 0o600, name
+        human = (data / "human-token").read_text().strip()
+        answer = await _tcp_get(port, data, "/v0/status", Authorization=f"Bearer {human}")
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["identity"].startswith("ac:v0:")
+        refused = await _tcp_get(
+            port, data, "/v0/status", Authorization=f"Bearer {human}", Origin="https://x.test"
+        )
+        assert refused.status_code == 403
+        assert refused.json() == {
+            "code": "forbidden",
+            "message": "browser requests are not accepted",
+        }
+    finally:
+        await node.stop()
+    assert node.address is None
+
+
+async def test_a_certificate_the_python_daemon_made_is_served_unchanged(short: Path) -> None:
+    """The Python daemon's certificate, still valid, is the one the node
+    serves: no rotation at the cut-over, and clients keep their pin."""
+    data = short / "data"
+    data.mkdir(mode=0o700)
+    made = ensure_certificate(data, datetime.now(UTC))
+    node, port = await _open_tcp(data)
+    try:
+        assert (data / FINGERPRINT_FILE).read_text().strip() == made.fingerprint
+        human = (data / "human-token").read_text().strip()
+        answer = await _tcp_get(port, data, "/v0/status", Authorization=f"Bearer {human}")
+        assert answer.status_code == 200, answer.text
+    finally:
+        await node.stop()

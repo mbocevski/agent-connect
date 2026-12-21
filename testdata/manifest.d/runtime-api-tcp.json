@@ -1,0 +1,5 @@
+{
+  "description": "What the Python local API server answers on loopback TCP, over TLS with its pinned certificate, before any route runs (ApiServer._check_origin after _handshake): a request with an Origin, or a Host that does not name the listener, is refused 403 forbidden, its body read; one naming 127.0.0.1:<port> or localhost:<port> is routed. Each case is sent on a new connection by a client that trusts only the pinned certificate (api_tls.read_pin, check_peer), {port} in its bytes replaced by the listener port. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_tcp.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its TCP listener (runtime/tests/api_tcp_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
