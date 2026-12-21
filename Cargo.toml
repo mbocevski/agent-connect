@@ -123,8 +123,25 @@ all = { level = "deny", priority = -1 }
 # dependencies are optimised, once; the workspace's own crates stay at the
 # default level, so their debug info, coverage and incremental builds are as
 # they were. (The `mutants` profile below does the same.)
+#
+# The dependencies carry no debug information: the runtime has 145
+# integration-test files, each linked into an executable of its own, and the
+# dependencies' debug information (their Rust and the C of SQLCipher and
+# aws-lc, which `cc` builds with `-g` when the package's `debug` is on) was
+# about half of each: 167 MB for one, 86 MB without. Our own crates keep line
+# tables, so a backtrace of ours has its lines; the frames of a dependency
+# keep their names. The Rust coverage job instruments our crates and doesn't
+# read DWARF, so it is not affected, whatever its `debug`.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
+
+# Line tables only for our own crates, as the justfile and CI's test-build-profile
+# set by environment (which wins over this: the Rust coverage job keeps `true`).
+# This is for the `cargo` that is run directly, so that it builds the same units as
+# `just` does and leaves no second set beside them.
+[profile.dev]
+debug = "line-tables-only"
 
 # runtime-wasm's release build (scripts/wasm.sh), as spike B measured it.
 [profile.wasm]
