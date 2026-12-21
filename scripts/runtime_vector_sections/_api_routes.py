@@ -23,6 +23,12 @@ A case's ``kind``:
   the event stream): it answers ``501 not_ported``, and the case turns
   ``same`` with the port that serves it.
 
+A case's ``drawn`` names the answer's keys whose values are fresh random
+draws (a message's ``msg_id``), which no two runs share: the recorded
+answer holds ``DRAWN`` there (an answer without them, a refusal, is kept
+whole), and the replay puts it in the node's answer at the same keys, once
+it has checked each is a 16-byte id in base64url.
+
 ``matrix`` gives a route its admission cases, which every bound route has:
 no token, another, the agent's, the human's (also from a user the gate
 refuses it from), and the restricted tier's on its socket (also from a user
@@ -65,6 +71,7 @@ RELAY_HOST = "127.0.0.1:1"
 SAME = "same"
 RUST_DIFFERS = "rust_differs"
 NOT_PORTED = "not_ported"
+DRAWN = "<drawn>"
 
 
 def case(  # noqa: PLR0913 - a request's every part, named
@@ -80,6 +87,7 @@ def case(  # noqa: PLR0913 - a request's every part, named
     accept: str = "",
     kind: str = SAME,
     rust: dict[str, Any] | None = None,
+    drawn: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """A request: its route's method and target, the kind of token it
     presents (``who``), the socket it comes on and the gate's verdicts, its body and
@@ -98,6 +106,8 @@ def case(  # noqa: PLR0913 - a request's every part, named
     }
     if rust is not None:
         out["rust"] = rust
+    if drawn:
+        out["drawn"] = list(drawn)
     return out
 
 
@@ -225,6 +235,9 @@ async def _run(
         for c in cases:
             gate.human, gate.restricted = c["human_allowed"], c["restricted_allowed"]
             status, payload = await _answer(server, c, tokens)
+            for key in c.get("drawn", []):
+                if isinstance(payload, dict) and isinstance(payload.get(key), str):
+                    payload[key] = DRAWN
             c["answer"] = {"status": status, "body": json.dumps(payload)}
         await rt.stop(flush=0)
         return list(config.adapter_names)

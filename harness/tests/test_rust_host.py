@@ -78,7 +78,6 @@ async def test_a_wait_on_a_rust_nodes_events_sees_one_that_lands_later(cluster: 
     await asyncio.wait_for(joined, 2)
 
 
-@pytest.mark.rust_pending("the node's router doesn't serve _send yet")
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     (a, b), gid = await cluster.group(2)
     await a.send(gid, {"text": "hi b"})

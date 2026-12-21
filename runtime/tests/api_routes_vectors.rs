@@ -292,6 +292,33 @@ async fn answer(router: &Router<NativeTransport, TokioTimer>, case: &Value, text
     }
 }
 
+/// The answer's values at the case's `drawn` keys, fresh random draws
+/// that no two runs share, as the recording holds them: each checked first
+/// to be a 16-byte id in base64url, as a message's `msg_id` is. An answer
+/// without them (a refusal) is left whole, as the recording keeps it.
+fn undraw(payload: &mut Json, case: &Value, label: &str) {
+    let Some(keys) = case["drawn"].as_array() else {
+        return;
+    };
+    // A refusal has none: it is compared whole.
+    let Json::Object(fields) = payload else {
+        return;
+    };
+    for key in keys {
+        let key = key.as_str().unwrap();
+        let Some((_, value)) = fields.iter_mut().find(|(k, _)| k == key) else {
+            continue;
+        };
+        let Json::String(drawn) = value else {
+            continue;
+        };
+        let bytes = agentconnect_core::encoding::b64_decode(drawn, "msg_id")
+            .unwrap_or_else(|e| panic!("{label}: {key}: {e}"));
+        assert_eq!(bytes.len(), 16, "{label}: {key}");
+        *value = Json::String("<drawn>".into());
+    }
+}
+
 /// Every case of every file, against the node.
 #[tokio::test]
 async fn the_node_answers_each_bound_route_as_the_python_does() {
@@ -302,7 +329,8 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
         let router = Router::new(node);
         for case in file["cases"].as_array().unwrap() {
             let label = format!("{name}: {}", case["name"].as_str().unwrap());
-            let got = answer(&router, case, &head_text(case, &tokens)).await;
+            let mut got = answer(&router, case, &head_text(case, &tokens)).await;
+            undraw(&mut got.payload, case, &label);
             let body = pyjson::dumps(&got.payload);
             match case["kind"].as_str().unwrap() {
                 "same" => {
