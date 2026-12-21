@@ -125,7 +125,11 @@ async def test_an_offline_leaver_handed_ownership_keeps_its_state(
     await converged([a, b, c], gid)
 
 
-@pytest.mark.rust_pending(TIMERS)
+# Its only member that isn't leaving is the rust host's node, which commits
+# the leaves from its group timer on real time: it passes or not by load, so
+# it stays off the rust host until the test node's timers follow the test
+# clock.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_an_offline_kept_owner_instance_never_times_out(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
 ) -> None:
