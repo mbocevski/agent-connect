@@ -1201,3 +1201,43 @@ async fn outside_the_mode_a_rule_approves_no_join() {
     assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
     w.node.stop().await;
 }
+
+/// Disabling a rule with `withdraw` ends only the approvals that rule made:
+/// a join the human approved (not the rule's, no connection of it) stays
+/// `approving`, its Add still to come.
+#[tokio::test(flavor = "current_thread")]
+async fn withdraw_leaves_the_humans_own_approvals() {
+    let w = world("withdraw-human", |_| {});
+    let carol = joiner(&w.clock, "node-join-request/withdraw-human/carol");
+    pin(&w, w.joiner.instance().identity());
+    let secret = invite(&w, 2);
+    let (raw, mailbox) = request(&carol, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let request_id = env["msg_id"].as_str().unwrap();
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    w.node.approve(&human, request_id, None).unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("approving")]]
+    );
+    w.node
+        .trust_rule_disable(
+            &human,
+            "pinned",
+            crate::rules::DisableOptions {
+                end_connections: false,
+                withdraw_listing: false,
+                withdraw: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("approving")]],
+        "the human's own approval stays"
+    );
+    w.node.stop().await;
+}
