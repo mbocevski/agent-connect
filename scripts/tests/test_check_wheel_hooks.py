@@ -90,10 +90,17 @@ def test_the_build_directory_fails_a_wheel(tmp_path: Path) -> None:
     assert check.main([str(hooked)]) == 1
 
 
+@pytest.mark.parametrize("name", ["_open_for_testing", "_advance_for_testing"])
+def test_the_test_nodes_seed_and_clock_fail_a_wheel(tmp_path: Path, name: str) -> None:
+    hooked = _wheel(tmp_path, "node.whl", b"ELF " + name.encode())
+    assert check.hooks_in(hooked) == [name]
+    assert check.main([str(hooked)]) == 1
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""
     for hook in check.TEST_HOOKS:
         name = hook.decode()
-        owners = (ac.Client, ac.DirectoryKey, ac._native)
+        owners = (ac.Client, ac.DirectoryKey, ac.Node, ac._native)
         assert any(hasattr(owner, name) for owner in owners), name
