@@ -22,14 +22,18 @@ use super::super::tx::InTx;
 use super::{ApiError, Caller, Stop};
 use crate::floor::register;
 use crate::freshness;
-use crate::groups::FollowupHost as _;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::{groups, kv, members, membership};
 use crate::trust::identity_fingerprint;
+use std::time::Duration;
 
 /// How deep a stored policy, origin or instance list may nest.
 const STORED_DEPTH: usize = 64;
+
+/// How long a view waits for the store's row to catch up with the core,
+/// while a removal or a leave the core applied is being recorded.
+const VIEW_BEHIND_WAIT_SECS: u64 = 5;
 
 fn missing() -> Stop {
     Stop::Refused(ApiError::new(404, "not_found", "no such active group"))
@@ -340,11 +344,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `404 not_found` for a group this instance has no row for, or that
     /// the caller doesn't see; `500 internal` for the store's or the
     /// core's failure, also before the host started its adapters.
-    pub fn group_info(&self, caller: &Caller<'_>, group_id: &str) -> Result<Json, ApiError> {
+    ///
+    /// A view is never read with the row behind the core: while the core
+    /// has dropped the group by a message the store hasn't recorded yet
+    /// (a removal or a leave being applied), it is read again after each
+    /// frame handled, holding nothing meanwhile, until the row caught up or
+    /// a few seconds: then `500 internal`.
+    pub async fn group_info(&self, caller: &Caller<'_>, group_id: &str) -> Result<Json, ApiError> {
         let Some(registry) = self.adapters.registry().cloned() else {
             return Err(super::internal("adapters_not_started"));
         };
-        self.route(|t| (self.group_info_on(t, &registry, caller, group_id), None))
+        let until = self.timer.now() + Duration::from_secs(VIEW_BEHIND_WAIT_SECS);
+        loop {
+            let pulsed = self.pulsed();
+            tokio::pin!(pulsed);
+            pulsed.as_mut().enable();
+            let view =
+                self.route(|t| (self.group_info_on(t, &registry, caller, group_id), None))?;
+            if let Some(view) = view {
+                return Ok(view);
+            }
+            tokio::select! {
+                // A frame handled is looked at before the deadline.
+                biased;
+                () = &mut pulsed => {}
+                () = self.timer.sleep_until(until) => {
+                    return Err(super::internal("group_view_behind_core"));
+                }
+            }
+        }
     }
 
     fn group_info_on(
@@ -353,7 +381,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         registry: &std::sync::Arc<super::super::adapters::Adapters<M>>,
         caller: &Caller<'_>,
         group_id: &str,
-    ) -> Result<Json, Stop> {
+    ) -> Result<Option<Json>, Stop> {
         let tx = t.lend();
         let group = groups::get(&**tx, group_id)
             .map_err(stored)?
@@ -387,9 +415,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let peer = listed_peer(&**tx, group_id)?;
         drop(tx);
         let pending = if active {
-            GroupsHost::new(t)
-                .pending_leaves(group_id)
+            let Some(leaves) = GroupsHost::new(t)
+                .pending_leaves_or_applying(group_id)
                 .map_err(|e| corrupt(&format!("{e:?}")))?
+            else {
+                // The row is behind the core: read again once it caught up.
+                return Ok(None);
+            };
+            leaves
                 .iter()
                 .map(|l| {
                     Json::Object(vec![
@@ -439,7 +472,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("agent_cards".into(), card_views(cards)),
         ];
         with_origin(&mut info, peer, origin);
-        Ok(Json::Object(info))
+        Ok(Some(Json::Object(info)))
     }
 }
 
@@ -454,7 +487,7 @@ mod tests {
     #[tokio::test]
     async fn the_view_waits_for_the_adapters() {
         let (_dir, node, group) = node();
-        let e = node.group_info(&Caller::Agent, &group).unwrap_err();
+        let e = node.group_info(&Caller::Agent, &group).await.unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (500, "internal"));
     }
 
@@ -588,6 +621,205 @@ mod tests {
             });
             assert!(failed.is_err(), "{label}");
         }
+    }
+
+    /// A node on the manual timer, its adapters started (none), whose
+    /// group's core has dropped it by a peer's commit of this instance's
+    /// leave, processed journalled under `key` and not yet finished: the
+    /// store's row still says `active`, as between `process` and
+    /// `finish`.
+    fn removed_in_the_core_only(
+        key: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
+        std::sync::Arc<crate::platform::ManualTimer>,
+        String,
+    ) {
+        removed_in_the_core_only_at(key, std::time::Duration::ZERO)
+    }
+
+    /// [`removed_in_the_core_only`], the node's clock `behind` its timer's.
+    fn removed_in_the_core_only_at(
+        key: &str,
+        behind: std::time::Duration,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
+        std::sync::Arc<crate::platform::ManualTimer>,
+        String,
+    ) {
+        use crate::platform::{FakeClock, ManualTimer, MemoryKeyStore, Spawn, TokioSpawn};
+        use agentconnect_core::group::Client;
+        use agentconnect_core::invite::InviteMeta;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+        use std::sync::Arc;
+
+        let start = Duration::from_hours(482_136);
+        let clock = Arc::new(FakeClock::new(start.checked_sub(behind).unwrap()));
+        let timer = Arc::new(ManualTimer::new(Arc::new(FakeClock::new(start))));
+        let (dir, node, group) = crate::node::test_support::node_on_keys(
+            clock,
+            Arc::clone(&timer),
+            Arc::new(MemoryKeyStore::new()),
+        );
+        let node = Arc::new(node);
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        let settings = crate::delivery::Settings {
+            timeout: Duration::from_secs(10),
+            retry_base: Duration::from_secs(1),
+            retry_cap: Duration::from_secs(4),
+            cancel_grace: Duration::from_secs(5),
+        };
+        node.start_adapters(Vec::new(), settings, Vec::new(), &spawn)
+            .unwrap();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let rng = Rng::for_test("node/view peer");
+            let peer = Client::new(
+                MemoryStore::new(),
+                Rng::for_test("node/view peer client"),
+                Identity::generate(&rng)
+                    .unwrap()
+                    .create_instance(&rng, client.clock())
+                    .unwrap(),
+                Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+            )
+            .unwrap();
+            let invite = Invite::create(
+                client.rng(),
+                client.clock(),
+                "relay.example.org",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            let request = peer.create_join_request(invite.secret(), "j").unwrap();
+            let verified = client
+                .verify_join_request(&request, &invite, &request.mailbox_id)
+                .unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.add_member(&client, &verified, &invite, true).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            let meta = g.meta().unwrap();
+            let expected = InviteMeta::expected(invite.secret().id(), &meta.name, &meta.purpose);
+            let mut theirs = peer
+                .join_from_wrapped_welcome(
+                    invite.secret(),
+                    &expected,
+                    out.welcome.as_ref().unwrap(),
+                )
+                .unwrap();
+            // The owner can't leave: the peer is the owner first.
+            let mut policy = g.policy().unwrap();
+            policy.owner = peer.instance().identity().to_owned();
+            policy.admins = Vec::new();
+            let handed = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &handed.msg_id).unwrap();
+            theirs.process(&peer, &handed.commit).unwrap();
+            let leave = g.propose_leave(&client).unwrap();
+            theirs.process(&peer, &leave).unwrap();
+            let commit = theirs.commit_pending_proposals(&peer).unwrap();
+            g.process_journaled(
+                &client,
+                key,
+                &peer.instance().mailbox_id(),
+                b"{}",
+                &commit.commit,
+            )
+            .unwrap();
+            let left = client.load_group(&gid).unwrap().unwrap();
+            assert!(!left.is_active());
+            assert!(left.pending_leaves().is_err());
+        }
+        (dir, node, timer, group)
+    }
+
+    /// Whether `view` is still waiting.
+    async fn waiting(view: &mut std::pin::Pin<&mut impl std::future::Future>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(view.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// A view asked for while a removal is applied (the core has dropped
+    /// the group, the store's row still says `active`) waits, holding
+    /// nothing, and once the row is recorded and the frame handled answers
+    /// what it says: never the core's failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_view_during_a_removal_waits_for_the_row() {
+        let (_dir, node, _timer, group) = removed_in_the_core_only("view/removal");
+        let view = node.group_info(&Caller::Agent, &group);
+        tokio::pin!(view);
+        assert!(waiting(&mut view).await);
+        // What `finish` does: the row recorded, then the entry consumed.
+        let sql = format!("UPDATE groups SET status = 'left' WHERE group_id = '{group}'");
+        node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        assert!(
+            databases
+                .client()
+                .lock()
+                .unwrap()
+                .journal_consume(Some(&gid), "view/removal")
+                .unwrap()
+        );
+        node.frame_done();
+        let shown = Value::from(&view.await.unwrap());
+        assert_eq!(shown["status"], "left");
+        assert_eq!(shown["pending_leaves"], serde_json::json!([]));
+    }
+
+    /// A removal whose recording never comes is the core's failure once
+    /// the wait is over: `500 internal`, as a view of a row behind the
+    /// core can't be read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_view_behind_the_core_past_its_wait_fails() {
+        let (_dir, node, timer, group) = removed_in_the_core_only("view/stuck");
+        let view = node.group_info(&Caller::Agent, &group);
+        tokio::pin!(view);
+        assert!(waiting(&mut view).await);
+        timer.advance(Duration::from_secs(VIEW_BEHIND_WAIT_SECS));
+        let e = view.await.unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"));
+    }
+
+    /// The wait's deadline is the timer's own time, whatever the node's
+    /// clock says: a node whose clock is behind its timer's (a test node on
+    /// a fake clock and the system's timer) still waits for the row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_view_waits_by_the_timers_time() {
+        let (_dir, node, _timer, group) =
+            removed_in_the_core_only_at("view/behind", Duration::from_hours(24));
+        let view = node.group_info(&Caller::Agent, &group);
+        tokio::pin!(view);
+        assert!(waiting(&mut view).await);
+    }
+
+    /// A group the store holds and the core doesn't, with nothing of it
+    /// pending in the journal (store and core out of step), fails the view
+    /// at once: it isn't waited out or read as having no pending leaves.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_group_only_the_store_holds_fails_the_view_at_once() {
+        let (_dir, node, _timer, group) = removed_in_the_core_only("view/mismatch");
+        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .journal_consume(Some(&gid), "view/mismatch")
+            .unwrap();
+        drop(databases);
+        let view = node.group_info(&Caller::Agent, &group);
+        tokio::pin!(view);
+        // Answered on the first poll: nothing is waited for.
+        let answered =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(view.as_mut().poll(cx))).await;
+        let std::task::Poll::Ready(Err(e)) = answered else {
+            panic!("the view waited");
+        };
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"));
     }
 
     /// A key set as a Python dict sets it: in its place, else last.

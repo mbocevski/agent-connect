@@ -241,6 +241,50 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         f(&mut group, &client)
     }
 
+    /// The group's pending leaves as the core holds them, read for a view
+    /// whose store row says the group is active. `None` for a group the
+    /// core no longer has this instance in (inactive, or gone) by a message
+    /// the store hasn't recorded yet (its journal entry pending, between
+    /// `process` and `finish`): the row is behind the core. Such a group
+    /// with nothing pending for it is the core's failure: store and core
+    /// out of step.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    pub(super) fn pending_leaves_or_applying(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<Vec<Json>>, GroupError> {
+        let read = || -> agentconnect_core::Result<Option<Vec<Json>>> {
+            let gid = b64_decode(group_id, "group_id")?;
+            let databases = self
+                .t
+                .node
+                .databases()
+                .ok_or(agentconnect_core::Error::Internal("stopped"))?;
+            let client = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // One read under the client's lock: `process` drops the group
+            // and writes its journal entry under it too.
+            let group = client.load_group(&gid)?;
+            if let Some(group) = group.as_ref().filter(|g| g.is_active()) {
+                return Ok(Some(group.pending_leaves()?.iter().map(leaf).collect()));
+            }
+            if client
+                .journal_pending()?
+                .iter()
+                .any(|e| !e.welcome && e.group_id == gid)
+            {
+                return Ok(None);
+            }
+            Err(agentconnect_core::Error::Malformed("unknown group id"))
+        };
+        read().map_err(|e| Self::core(&e))
+    }
+
     fn forks<R>(
         &self,
         f: impl FnOnce(&mut Forks<'_, 'a, T, M>) -> Result<R, forkwatch::Error>,
