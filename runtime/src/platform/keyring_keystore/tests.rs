@@ -387,3 +387,64 @@ fn a_keyring_failure_carries_none_of_the_entry() {
         "keystore: keyring: the keyring refused the request"
     );
 }
+
+/// Where no OS keyring can be used (a server with no Secret Service), each
+/// call of the OS keystore says so, by its kind and with nothing of the
+/// entry, and none of them keeps or finds anything: a read isn't "no entry",
+/// so the daemon never goes on to make a second identity beside one it
+/// couldn't look for.
+///
+/// The Secret Service is found through the session bus, so the calls run in
+/// a copy of this test binary whose bus is an address nothing listens on:
+/// whatever keyring the machine has, the test makes no entry in it and
+/// always runs the failing path. (Where a keyring can be used, the
+/// cross-runtime test above runs the same calls against it.)
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_usable_keyring_every_call_fails_by_its_kind() {
+    let name = module_path!()
+        .split_once("::")
+        .map(|(_, path)| format!("{path}::the_calls_with_no_session_bus"))
+        .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", &name])
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agentconnect-no-bus",
+        )
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("1 passed"), "the calls didn't run: {said}");
+}
+
+/// What runs in the copy: not for a run of its own (it is ignored, and the
+/// test above starts it with the bus unreachable).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by without_a_usable_keyring_every_call_fails_by_its_kind, with no session bus"]
+fn the_calls_with_no_session_bus() {
+    assert!(!keyring_usable(), "the copy must have no keyring");
+    let dir = tempfile::tempdir().unwrap();
+    let store = KeyringKeyStore::open(dir.path()).unwrap();
+    let secret = agentconnect_core::rng::Rng::for_test("keyring-unusable")
+        .array::<32>()
+        .unwrap();
+    let told = [
+        store.get("identity").map(drop),
+        store.put("identity", &secret),
+        store.put_new("identity", &secret).map(drop),
+        store.delete("identity").map(drop),
+    ];
+    for answer in told {
+        let text = answer.unwrap_err().to_string();
+        assert!(text.starts_with("keystore: keyring: "), "{text}");
+        assert!(!text.contains("identity"), "{text}");
+        assert!(!text.contains(&scope_of(dir.path()).unwrap()), "{text}");
+    }
+}
