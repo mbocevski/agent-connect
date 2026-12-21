@@ -337,6 +337,15 @@ class RustNode:
             raise RuntimeError(msg)
         return self.native._inbox_state_for_testing(sender, msg_id)
 
+    async def introduce(
+        self, group_id: str, identity: str, *, scope: str = "human"
+    ) -> dict[str, Any]:
+        """Introduce ``identity`` to the other member of this group of two,
+        as the human or the agent; a refusal raises :class:`ApiCallError`."""
+        return await self.api(
+            "POST", f"/v0/groups/{group_id}/introductions", {"identity": identity}, scope=scope
+        )
+
     def audit(self) -> list[dict[str, Any]]:
         """The audit log's rows, as the human reads them."""
         answer = self.api_now("GET", "/v0/audit") or {}

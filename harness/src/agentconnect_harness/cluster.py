@@ -50,13 +50,14 @@ from agentconnect.relay import RelayError, b64, unb64
 from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
+from agentconnect.runtime.errors import ApiError
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, on_free_port
 from agentconnect_harness.rust_node import POLL as RUST_POLL
-from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -446,6 +447,17 @@ class Node:
     def audit(self) -> list[dict[str, Any]]:
         """The audit log's rows, as the human reads them."""
         return self.daemon.store.audit(limit=10_000)
+
+    async def introduce(
+        self, group_id: str, identity: str, *, scope: str = "human"
+    ) -> dict[str, Any]:
+        """Introduce ``identity`` to the other member of this group of two,
+        as the human or the agent; a refusal raises :class:`ApiCallError`,
+        as the rust host's node does."""
+        try:
+            return self.daemon.introductions.introduce(group_id, identity, origin=scope)
+        except ApiError as e:
+            raise ApiCallError(e.status, {"code": e.code, "message": str(e)}) from e
 
     def inbox_state(self, sender: str, msg_id: str) -> str | None:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
