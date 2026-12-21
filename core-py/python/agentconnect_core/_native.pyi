@@ -10,6 +10,7 @@ DB_KEY_LEN: int
 MAX_IDENTITY_EXPORT_LEN: int
 DEFAULT_LEDGER_CAPACITY: int
 LEDGER_GRACE_SECS: int
+_BUILT_FROM_FOR_TESTING: str  # only with the test-hooks build
 
 class AgentConnectError(ValueError):
     kind: str
