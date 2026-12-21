@@ -13,6 +13,7 @@ import asyncio
 import base64
 import gc
 import json
+import os
 import random
 import subprocess
 import sys
@@ -404,14 +405,19 @@ def test_python_exiting_with_a_node_open_stops_it_cleanly(tmp_path: Path) -> Non
     it finalises: the drop's stop, waiting without the GIL, neither hangs nor
     crashes the exit, and the data directory's lock is released."""
     data = tmp_path / "data"
+    # A crash at exit says where it was: Python's stacks on a fatal signal,
+    # and a Rust panic's backtrace.
     done = subprocess.run(
-        [sys.executable, "-c", _EXIT_WITH_A_NODE_OPEN, str(data)],
+        [sys.executable, "-X", "faulthandler", "-c", _EXIT_WITH_A_NODE_OPEN, str(data)],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
+        env={**os.environ, "RUST_BACKTRACE": "1"},
     )
-    assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
+    assert (done.returncode, done.stdout.strip()) == (0, "started"), (
+        f"exit status {done.returncode}, stderr:\n{done.stderr}"
+    )
     # The lock is free: the next open gets as far as the database, whose
     # key went with the volatile keys.
     with pytest.raises(ValueError, match="database key"):
