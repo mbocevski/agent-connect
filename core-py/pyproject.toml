@@ -25,14 +25,20 @@ manifest-path = "Cargo.toml"
 # release wheel (.github/actions/core-wheel) and the development build (the
 # root pyproject.toml) pass --locked themselves.
 
-# Rebuild the extension when any Rust input changes, not only pyproject.toml.
+# Rebuild the extension when any input of it changes, not only pyproject.toml:
+# every crate it is built from (the workspace crates it depends on, which
+# scripts/tests/test_core_py_cache_keys.py reads from cargo), with the files
+# their sources include (`include_str!` of a schema, a route table), so a plain
+# `uv sync` never leaves the binding of an older checkout of them installed.
 [tool.uv]
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "Cargo.toml" },
-    { file = "src/**/*.rs" },
+    { file = "src/**/*" },
     { file = "../core/Cargo.toml" },
-    { file = "../core/src/**/*.rs" },
+    { file = "../core/src/**/*" },
+    { file = "../runtime/Cargo.toml" },
+    { file = "../runtime/src/**/*" },
     { file = "../Cargo.toml" },
     { file = "../Cargo.lock" },
 ]
