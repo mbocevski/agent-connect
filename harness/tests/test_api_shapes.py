@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.api import ROUTE_SPECS, RouteSpec
+from agentconnect.runtime.api import ROUTE_SPECS, ApiServer, RouteSpec
 from agentconnect.shapes import conforms
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.rust_node import POLL
@@ -54,6 +54,17 @@ class Recorder:
         return data
 
 
+def assert_the_python_server_serves_the_specs(node: Node) -> None:
+    """The Python server's routes are ``ROUTE_SPECS``, one each, in order:
+    a route it serves that the table doesn't declare would go unchecked."""
+    server = ApiServer(node.daemon)
+    for route, spec in zip(server.routes, ROUTE_SPECS, strict=True):
+        assert (route.method, route.regex.pattern) == (
+            spec.method,
+            next(r for sp, r in ROUTES if sp is spec).pattern,
+        )
+
+
 async def serve(cluster: Cluster, name: str, auto_approve: bool) -> Recorder:
     return Recorder(await cluster.node(name, auto_approve=auto_approve, serve_api=True))
 
@@ -76,6 +87,8 @@ async def until(check: Callable[[], Awaitable[bool]]) -> None:
 async def test_responses_and_requests_match_the_declared_shapes(cluster: Cluster) -> None:
     alice = await serve(cluster, "alice", auto_approve=False)
     bob = await serve(cluster, "bob", auto_approve=True)
+    if alice.node.host != "rust":
+        assert_the_python_server_serves_the_specs(alice.node)
     await alice.call("GET", "/v0/status")
     gid = (await alice.call("POST", "/v0/groups", {"name": "Ops", "purpose": "Deploys"}))[
         "group_id"
