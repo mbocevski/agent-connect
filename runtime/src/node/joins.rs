@@ -29,10 +29,13 @@ use super::introductions::IntroHost;
 use super::tx::InTx;
 use crate::approvals::ApproveHost;
 use crate::commit::Built;
+use crate::errors::ApiError;
 use crate::groups::GroupError;
 use crate::joins::add::{AddError, AddHost, build_add};
 use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
 use crate::store::invites::{self, InviteRow};
+use crate::tokens::Human;
 use crate::trust::Introduced;
 
 /// A group's size (SPEC §8.3, `MAX_INSTANCES`): what a policy without
@@ -200,6 +203,31 @@ pub(super) fn join_withdrawn<T: Transport + 'static, M: Timer + 'static>(
             .and_then(|profile| profile.get("lifetime_secs").copied());
         crate::approvals::join_withdrawn(&host, &**tx, group_id, approval, tier).map_err(storage)
     })
+}
+
+/// The human's approval of join request `request_id`
+/// ([`crate::approvals::approve`]) in the route's transaction `t`, with
+/// the first seam its host hit. A refusal is answered with the
+/// transaction kept, as the Python's store keeps what `_approve_join`
+/// marked before it raised (a request past its hour, or whose invite
+/// closed); any other failure stops the route, which rolls back.
+pub(super) fn human_approve<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    human: &Human<'_>,
+    request_id: &str,
+    purpose: Option<&str>,
+) -> (
+    Result<Result<Json, ApiError>, super::api::Stop>,
+    Option<&'static str>,
+) {
+    let host = JoinAddHost::new(t);
+    let approved = crate::approvals::approve(&host, &mut **t.lend(), request_id, purpose, human);
+    let answer = match approved {
+        Ok(done) => Ok(Ok(done)),
+        Err(GroupError::Refused(e)) => Ok(Err(e)),
+        Err(e) => Err(super::api::Stop::from(e)),
+    };
+    (answer, host.seam())
 }
 
 /// The Add's host over a node transaction.

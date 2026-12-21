@@ -150,6 +150,14 @@ fn every_handler_in_the_table_is_bound_or_not_ported() {
     }
 }
 
+/// A route's path with each parameter given a value.
+fn target_of(path: &str) -> String {
+    path.split('/')
+        .map(|part| if part.starts_with('{') { "x" } else { part })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[tokio::test]
 async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     let (_dir, node, tokens) = node();
@@ -190,42 +198,69 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
         )),
         (401, "invalid token".into())
     );
-    let human_only = routes::table()
-        .iter()
-        .find(|e| e.human && not_ported().contains(&e.handler.as_str()))
-        .unwrap();
-    // Its path, each parameter given a value.
-    let target: String = human_only
-        .path
-        .split('/')
-        .map(|part| if part.starts_with('{') { "x" } else { part })
-        .collect::<Vec<_>>()
-        .join("/");
+    // A route only the human may call: the agent's token is refused there.
+    let human_only = routes::table().iter().find(|e| e.human).unwrap();
     let agent = format!("Authorization: bEaReR {}\r\n", tokens.agent);
     assert_eq!(
         refused(router.route(
             &head(&format!(
-                "{} {target} HTTP/1.1\r\n{agent}\r\n",
-                human_only.method
+                "{} {} HTTP/1.1\r\n{agent}\r\n",
+                human_only.method,
+                target_of(&human_only.path)
             )),
             &MAIN
         )),
         (403, "this operation needs the human token".into())
     );
+    // A handler no route group serves answers 501, after its body is read,
+    // whichever routes the node serves: here a route whose handler is renamed.
     let human = format!("Authorization: Bearer {}\r\n", tokens.human);
-    let routed = router
+    let mut routed = router
         .route(
-            &head(&format!(
-                "{} {target} HTTP/1.1\r\n{human}\r\n",
-                human_only.method
-            )),
+            &head(&format!("GET /v0/status HTTP/1.1\r\n{human}\r\n")),
             &MAIN,
         )
         .map_err(|a| a.status)
-        .unwrap_or_else(|status| panic!("the human reaches a human route: {status}"));
-    // Not on the node yet: 501, after its body is read.
+        .unwrap_or_else(|status| panic!("refused: {status}"));
+    let mut nobodys = routed.entry.clone();
+    nobodys.handler = "_nobodys".into();
+    routed.entry = Box::leak(Box::new(nobodys));
     let answer = router.run(routed, b"{}".to_vec()).await;
-    assert_eq!(answer.status, 501);
+    assert_eq!(
+        (answer.status, answer.payload.get("code").cloned()),
+        (501, Some("not_ported".into()))
+    );
+    // The routes the node doesn't serve yet, each answering so through the
+    // router. A port takes its name off this list; once none is left the
+    // list is empty, and that pins every route as served.
+    assert_eq!(
+        not_ported(),
+        [
+            "_deliveries",
+            "_deliveries_ack",
+            "_deliveries_release",
+            "_floor",
+            "_send"
+        ]
+    );
+    for entry in routes::table()
+        .iter()
+        .filter(|e| not_ported().contains(&e.handler.as_str()))
+    {
+        let routed = router
+            .route(
+                &head(&format!(
+                    "{} {} HTTP/1.1\r\n{human}\r\n",
+                    entry.method,
+                    target_of(&entry.path)
+                )),
+                &MAIN,
+            )
+            .map_err(|a| a.status)
+            .unwrap_or_else(|status| panic!("{}: refused {status}", entry.handler));
+        let answer = router.run(routed, b"{}".to_vec()).await;
+        assert_eq!(answer.status, 501, "{}", entry.handler);
+    }
     let routed = router
         .route(
             &head(&format!("GET /v0/status?x=1 HTTP/1.1\r\n{agent}\r\n")),

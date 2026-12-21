@@ -12,6 +12,7 @@
 
 mod adapters;
 mod approvals;
+pub mod decisions;
 mod events;
 mod group_admin;
 mod group_create;
