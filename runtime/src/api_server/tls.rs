@@ -150,11 +150,9 @@ pub fn ensure(data_dir: &Path, now: SystemTime) -> Result<(ServerCert, Option<Ma
         Err(why) => why,
     };
     let made = create(data_dir, now)?;
-    tracing::info!(
-        reason = why.as_str(),
-        not_after = unix(made.not_after),
-        "api_tls_certificate"
-    );
+    // One of `Made`'s fixed names, and a time.
+    let (reason, not_after) = (why.as_str(), unix(made.not_after));
+    tracing::info!(reason, not_after, "api_tls_certificate");
     Ok((made, Some(why)))
 }
 

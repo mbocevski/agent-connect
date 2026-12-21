@@ -61,6 +61,8 @@ CODE_FIELDS = {
     "kind",
     "length",
     "max",
+    # The local API's TCP certificate's expiry, unix seconds: a time.
+    "not_after",
     "owner",
     "path",
     "pid",
