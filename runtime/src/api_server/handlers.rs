@@ -87,6 +87,8 @@ macro_rules! route_groups {
 
 // Each `// name` slot is filled by its route group's change, with the blank lines kept.
 route_groups! {
+    approvals,
+
     connections,
 
     // deliveries
