@@ -697,7 +697,7 @@ candidates = [
     "harness/tests/test_task_requests.py::test_a_follow_up_after_the_peer_restarted_continues_its_task",
     "testdata/runtime-tasks.json",
 ]
-note = "The A2A adapter stays in Python: its task map keeps each requesting instance's newest TASKS_PER_PEER entries in a2a_agent_tasks. Rewrite it over the binding's adapter store handle."
+note = "The node keeps the A2A task map (a2a_agent_tasks) behind methods the adapter binds; the adapter keeps only its protocol handling. Pin that each requesting instance keeps its newest TASKS_PER_PEER entries in a Rust test of the node's task map, and run the adapter's side over its bindable store, in memory by default."
 
 ["test_a2a_task_map.py::test_the_adapter_keeps_its_tasks_on_the_runtime_clock_across_a_restart"]
 area = "a2a_task_map"
@@ -709,7 +709,7 @@ candidates = [
     "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
     "harness/tests/test_sdk_task_followup.py::test_which_replies_name_a_task",
 ]
-note = "The A2A adapter stays in Python: its task map is stamped with the runtime's clock and read back after a restart. Rewrite it over the binding's adapter store handle and clock."
+note = "The node keeps the A2A task map and stamps it on its own clock: pin the stamp and the read-back after a restart in a Rust test of the node's task map methods."
 
 ["test_backoff.py::test_delays_grow_with_jitter_and_cap"]
 area = "backoff"
@@ -925,13 +925,16 @@ note = "A task cancel with the id \"Task 7/\u00dcn\u00efcode\" and the tenant \"
 ["test_control_words.py::test_a_word_a_peer_would_refuse_is_left_out_of_the_capabilities"]
 area = "control_words"
 reaches = "uses normalize from agentconnect.schemas"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/capabilities_vectors.rs::the_capabilities_and_the_card_go_as_the_python_sends_them",
+    "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
+]
 candidates = [
     "runtime/src/schemas/tests.rs::capabilities_keep_sixteen_words_of_each",
     "harness/tests/test_sas_runs.py::test_labels_after_the_peer_left_still_count_and_leave",
 ]
-note = "Waits for the node's control.capabilities announcement. Its test must show an adapter accepting text and Image/PNG announces adapters [] and accepts [text], a body the schema keeps."
+note = "The capabilities vector's adapter accepts uppercase, two-word, over-long and empty words; only control words are sent, capability_word_dropped logged."
 
 ["test_control_words.py::test_anything_else_makes_the_body_malformed"]
 area = "control_words"
@@ -954,7 +957,7 @@ candidates = [
     "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
     "runtime/src/errors.rs::an_unknown_code_is_409",
 ]
-note = "Waits for the node's control.capabilities announcement. Its test must show the words it sends (the adapters' accepted part kinds) and the loop guard's pause reason loop_guard each match [a-z0-9._/-]{1,64}."
+note = "The capabilities vectors show only control words are sent; missing: a test that every word the node itself sends (loop_guard among them) is a control word the schema accepts."
 
 ["test_deliveries.py::test_a_cancelled_take_leases_nothing"]
 area = "deliveries"
@@ -1276,24 +1279,24 @@ note = "It checks that the Python vector generator puts the Python knock module'
 ["test_failure_labels.py::test_a_hostile_sender_is_never_recorded_as_it_came"]
 area = "failure_labels"
 reaches = "uses _failed_env from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/failed.rs::a_hostile_sender_is_never_recorded_as_it_came"]
 candidates = [
     "harness/tests/test_fail_alone_paths.py::test_a_hostile_sender_is_recorded_by_its_digest_only",
     "runtime/tests/node.rs::a_recorded_message_is_never_recorded_again_as_unchecked",
     "harness/tests/test_floor.py::test_a_copy_never_carries_a_grant_the_sender_takes_back",
 ]
-note = ""
+note = "Empty, over-long, NUL, line-break and bidi senders are recorded as invalid:<digest>, never as they came."
 
 ["test_failure_labels.py::test_a_sound_sender_is_recorded_as_it_came"]
 area = "failure_labels"
 reaches = "uses _failed_env from agentconnect.runtime.engine"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/failed.rs::a_hostile_sender_is_never_recorded_as_it_came"]
 candidates = [
     "harness/tests/test_fail_alone_paths.py::test_a_hostile_sender_is_recorded_by_its_digest_only",
 ]
-note = ""
+note = "A valid mailbox sender is recorded as it came (mailbox:...), a number sender as unknown."
 
 ["test_failure_labels.py::test_placeholders_and_values"]
 area = "failure_labels"
@@ -1678,14 +1681,14 @@ note = ""
 ["test_groups.py::test_the_update_threshold_is_spread_per_instance_and_epoch"]
 area = "groups"
 reaches = "uses UPDATE_AFTER_MESSAGES from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/update_due_vectors.rs::the_update_threshold_is_the_pythons"]
 candidates = [
     "harness/tests/test_group_membership.py::test_the_update_threshold_is_drawn_per_instance_and_epoch",
     "core/src/group/group_mode_tests.rs::an_update_may_not_change_its_instance_certificate",
     "core/src/group/group_mode_tests.rs::remove_instances_removes_only_the_named_leaves",
 ]
-note = "A test must show the self-update threshold drawn in [UPDATE_AFTER_MESSAGES - jitter, UPDATE_AFTER_MESSAGES], different between instances, the same for the same group, epoch and instance (a restart), and changing with the epoch; ideally against Python-recorded draws."
+note = "36 Python-recorded draws over groups, epochs and instances, each threshold in 900..1000 and pure."
 
 ["test_groups.py::test_who_may_invite"]
 area = "groups"
@@ -1835,7 +1838,7 @@ candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/src/ownerfile.rs::the_first_check_that_fails_answers",
 ]
-note = "a node test of the agent's approvals route must show that it still lists the agent's own held sends when the expiry pass before it fails, the failure logged as held_expiry_failed; the node has no agent approvals route on this branch"
+note = "The node's approvals route for the agent logs held_expiry_failed and goes on (node/api/held.rs held_route); a test must make expiry fail and read the agent's list."
 
 ["test_held_set_aside.py::test_the_held_routes_answer_when_expiry_fails"]
 area = "held_set_aside"
@@ -1888,7 +1891,7 @@ candidates = [
     "harness/tests/test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass",
     "runtime/src/node/inbound.rs::a_frame_that_keeps_failing_reconnects_at_a_backoff_never_in_a_loop",
 ]
-note = "a node test must show that a housekeeping pass failing on (re)connect still runs the pending joins' check and the unregistered invites' abandonment; the node doesn't run housekeeping on connect yet"
+note = "Missing on the node: (re)connect doesn't run check_joins or abandon unregistered invites: a test must show, after a failing housekeeping pass on reconnect, a pending join whose invite the relay shows used or revoked failed with the warning, and an unregistered invite abandoned."
 
 ["test_housekeeping.py::test_a_step_failing_for_good_holds_up_none_after_it"]
 area = "housekeeping"
@@ -1926,7 +1929,7 @@ candidates = [
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
 ]
-note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer, and the Python AgentApi. Rewrite it against the route table and the binding's agent surface once the local API runs over the node."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_human_only_routes.py::test_provisioning_a_replica_is_the_clis_alone"]
 area = "human_only_routes"
@@ -1934,7 +1937,7 @@ reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
 status = "rewrite"
 covered_by = []
 candidates = ["harness/tests/test_scenarios.py::test_replicas_of_one_identity"]
-note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer, and the Python AgentApi. Rewrite it against the route table and the binding's agent surface once the local API runs over the node. It also lists the SDK's and the MCP tools' methods, which stay in Python."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_human_only_routes.py::test_rejoining_a_group_is_the_humans"]
 area = "human_only_routes"
@@ -1946,7 +1949,7 @@ candidates = [
     "harness/tests/test_freshness.py::test_the_human_confirms_an_introduction_into_a_stale_group",
     "harness/tests/test_relay_limits.py::test_not_member_for_a_group_this_instance_is_in_tells_the_human",
 ]
-note = "The accept route takes rejoin from the human token alone, and no agent method, SDK call or MCP tool passes it. Rewrite it against the Python HTTP layer and the binding's agent surface; the node's accept takes rejoin only from a human caller."
+note = "The accept route takes rejoin from the human token alone, and no agent method, SDK call or MCP tool passes it. The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_human_only_routes.py::test_role_and_ownership_routes_need_the_human_token"]
 area = "human_only_routes"
@@ -1958,7 +1961,7 @@ candidates = [
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
 ]
-note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer, and the Python AgentApi. Rewrite it against the route table and the binding's agent surface once the local API runs over the node."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_identity.py::test_addressee_names_who_is_triggered"]
 area = "identity"
@@ -2236,10 +2239,12 @@ note = ""
 ["test_introductions.py::test_at_most_sixteen_introducers"]
 area = "introductions"
 reaches = "uses MAX_INTRODUCERS from agentconnect.runtime.trust"
-status = "gap"
-covered_by = ["runtime/tests/trust_rules_vectors.rs::the_constants_are_the_pythons"]
+status = "covered"
+covered_by = [
+    "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
+]
 candidates = ["runtime/src/introductions.rs::fields_not_of_the_kinds_shape_list_no_introducer"]
-note = "MAX_INTRODUCERS is checked as a constant, but no validate case lists 17 introducers (refused) or 16 (kept); the drawn lists stop at 4. Add both as fixed validate cases."
+note = "The validate vectors keep 16 introducers and refuse 17 with 400 bad_request \"from is a list of 1 to 16 identities\"."
 
 ["test_introductions.py::test_narrowing_drops_introducers_or_requires_verification"]
 area = "introductions"
@@ -2537,26 +2542,26 @@ note = "a join whose rule is withdrawn before its Add is built must go back to t
 ["test_join_ledger.py::test_a_join_undone_twice_queues_one_removal"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does"]
 candidates = [
     "testdata/join-requests.json",
     "testdata/runtime-join-receive.json",
     "testdata/runtime-join-record.json",
 ]
-note = "The follow-ups calling the undo are pinned by the send commit vectors with a stand-in; missing: undoing a rule's join whose Add the relay took, run twice (a crash between), queues one remove_instances of the joiner's instance, not two."
+note = "Cases with a removal already queued for the joiner undo the join again: exactly one removal stays queued."
 
 ["test_join_ledger.py::test_a_join_undone_without_its_instance_removes_no_other"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does"]
 candidates = [
     "core/src/group/group_mode_tests.rs::remove_instances_of_others_needs_the_remove_permission",
     "core/tests/join_ledger.rs::a_full_join_ledger_refuses_without_evicting",
     "testdata/join-requests.json",
 ]
-note = "Missing: undoing a rule's join whose approval recorded no instance queues no removal, so the identity's instances the human approved stay."
+note = "Cases with no recorded instance undo the join and queue no removal."
 
 ["test_join_ledger.py::test_a_join_whose_lifetime_passes_before_its_add_adds_nobody"]
 area = "join_ledger"
@@ -2878,14 +2883,17 @@ note = ""
 ["test_join_ledger.py::test_a_sent_add_confirmed_after_its_rule_stopped_approving_is_undone"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does",
+    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+]
 candidates = [
     "runtime/tests/join_add.rs::only_an_approving_request_with_its_invites_secret_builds",
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "runtime/tests/join_record_vectors.rs::every_store_or_rules_failure_fails_the_request_and_rebuilds_the_ledger",
 ]
-note = "The follow-ups are pinned by the send commit vectors with the join check and the undo as stand-ins; missing: a rule's join whose Add was sent, then its lifetime passed or its rule was disabled or narrowed, is undone when the relay takes it: no Welcome, approval expired or failed, the use given back, one removal of the joiner queued, its connection ended."
+note = "A lifetime passed, a rule disabled or narrowed: the approval fails, the connection ends and one removal is queued; the send path undoes the join and ends not_built."
 
 ["test_join_ledger.py::test_a_sent_add_is_left_to_the_relay_when_its_join_is_handed_back"]
 area = "join_ledger"
@@ -2971,14 +2979,17 @@ note = ""
 ["test_join_ledger.py::test_an_approval_for_a_group_already_left_is_not_held_back"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/joins.rs::a_groups_room_follows_its_policy_and_a_tier_group_has_room_for_one",
+    "runtime/tests/approvals_vectors.rs::the_join_approvals_are_the_pythons_call_by_call",
+]
 candidates = [
     "runtime/src/policy/tests.rs::a_changed_card_is_held_only_while_approval_is_on",
     "harness/tests/test_a2a_inbound.py::test_a_task_cancel_is_held_with_require_approval",
     "harness/tests/test_rule_group_close.py::test_a_group_whose_removal_failed_stays_held",
 ]
-note = "Approving with no room answer is pinned by the approvals vectors; missing: the group service gives no room for a group this instance left, so the approval goes on (approving) and only its Add fails later."
+note = "A left group has no room answer, and approving with no room answer goes on to approving."
 
 ["test_join_ledger.py::test_an_introduced_joiner_is_approved_on_an_or_introduced_invite"]
 area = "join_ledger"
@@ -3052,14 +3063,14 @@ note = "A narrowing change working outside the mode is pinned by the trust servi
 ["test_join_ledger.py::test_an_unsigned_approval_an_older_daemon_stored_fails_at_start"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/tests/ledger_vectors.rs::a_stored_knock_id_the_ledger_cant_hold_fails_the_load",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "core/tests/join_request_sig.rs::a_flipped_bit_fails_as_authentication",
 ]
-note = "Missing: at start, a stored pending approval whose request has no valid sig (or can't be read) is failed with a join_check:sig audit row and leaves the list, a signed one stays, and a second start fails nothing more."
+note = "The node never stores an unsigned join request: it is refused at receipt with a join_check:sig audit row (runtime/src/node/join_requests/tests.rs), and approving one anyway can't admit it, since the Add's verification refuses it (core/tests/join_request_sig.rs::a_request_without_a_signature_is_refused). Only a pre-signature Python daemon could have stored one, and there's no upgrade path from Python-written state."
 
 ["test_join_ledger.py::test_an_unsigned_request_is_dropped_with_an_audit_row_on_any_invite"]
 area = "join_ledger"
@@ -3079,14 +3090,16 @@ note = ""
 ["test_join_ledger.py::test_approved_requests_dont_use_up_the_invites_quota"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
+]
 candidates = [
     "harness/tests/test_join_replay.py::test_a_used_up_invite_forgets_its_requests",
     "runtime/tests/join_add.rs::only_an_approving_request_with_its_invites_secret_builds",
     "harness/tests/test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped",
 ]
-note = "approving and approved requests must not count against an invite's quota; no drawn case has them on the same invite"
+note = "Approving, approved, rejected and unapproved ledger rows on one invite: the quota counts two."
 
 ["test_join_ledger.py::test_auto_approve_doesnt_approve_on_a_pinned_only_invite"]
 area = "join_ledger"
@@ -3412,14 +3425,14 @@ note = ""
 ["test_join_ledger.py::test_withdraw_leaves_a_built_join_add_to_the_check_after_it"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does"]
 candidates = [
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "testdata/join-requests.json",
     "testdata/runtime-join-receive.json",
 ]
-note = "Leaving a built Add queued is pinned by the outbox vectors; missing: after the withdraw the join check that runs once the relay takes the Add finds the join withdrawn, so the joiner is removed."
+note = "A built Add whose connection ended or approval isn't approving: the check after it finds the join withdrawn and queues one removal."
 
 ["test_join_ledger.py::test_withdraw_leaves_the_humans_own_approvals"]
 area = "join_ledger"
@@ -3467,14 +3480,17 @@ note = ""
 ["test_knocks.py::test_a_bad_name_or_note_leaves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "core/src/knock.rs::knocks_need_a_well_formed_door_key_and_text",
+    "testdata/runtime-knock-send.json#bad_note",
+]
 candidates = [
     "core/src/knock.rs::a_door_key_that_does_not_seal_leaves_nothing_behind",
     "runtime/tests/pinned_transport.rs::a_name_that_resolves_to_loopback_leaves_nothing_to_dial",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
 ]
-note = "knock() must refuse with bad_request a display name of two lines, an empty note and a note over 500 characters, and leave no knock stored."
+note = "The core refuses an empty note, a note over 500 characters and a name with a control character; the knock answers 400 bad_request with no knock or outbox row stored."
 
 ["test_knocks.py::test_a_bad_row_doesnt_stop_the_timer"]
 area = "knocks"
@@ -3515,14 +3531,18 @@ note = "a change to a disabled pinned rule, even outside the mode, must preview 
 ["test_knocks.py::test_a_claim_that_isnt_vouched_goes_to_the_human_not_to_open"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-trust-evaluation.json#walk",
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+    "runtime/tests/owner_domain_schedule_vectors.rs::fetching_what_is_due_stores_and_tells_as_the_python_does",
+]
 candidates = [
     "core/src/knock.rs::no_claim_is_no_field",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
 ]
-note = "A claimed knock whose owner-domain fetch doesn't vouch (unlisted, revoked, another listing) or fails must settle as pending for the human with that check result, carry the domain and result in knock_received, not be tried against an open door, and emit owner_domain_check_failed (unreachable) only when the fetch failed."
+note = "A failed owner check approves nothing even with an open rule matching; the pass settles the knock pending for the human with the domain and check result in knock_received."
 
 ["test_knocks.py::test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it"]
 area = "knocks"
@@ -3749,14 +3769,14 @@ note = ""
 ["test_knocks.py::test_a_door_key_the_core_refuses_leaves_nothing"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-knock-send.json#bad_door_key"]
 candidates = [
     "core/src/knock.rs::a_door_key_that_does_not_seal_leaves_nothing_behind",
     "core/src/group/knock_tests.rs::add_knocker_refuses_a_used_key_package",
     "core/src/knock.rs::doors_round_trip_and_hide_their_key",
 ]
-note = "When the core refuses the listing's door key (bad_door_key) while building the knock, knock() must answer listing_invalid and leave no knock stored."
+note = "The core refusing the door key answers 422 listing_invalid with no knock, outbox or claim row."
 
 ["test_knocks.py::test_a_doors_32_count_knocks_a_rule_decided"]
 area = "knocks"
@@ -3971,14 +3991,14 @@ note = ""
 ["test_knocks.py::test_a_knock_is_queued_with_its_secret"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-knock-send.json#knocked"]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_verified_knock_restores_from_its_secret_bytes",
     "core/src/knock.rs::doors_knocks_and_secrets_print_their_ids_only",
 ]
-note = "knock() must queue one outbox frame (t knock, the door id, a knock envelope with exactly v, kind, door_id, msg_id, sender and ct), store the knock's secret with ts now, answer queued with gives_up_at now + 3900 and the listing's identity, emit knock_sent, and list the knock as queued with no group."
+note = "One knock frame with exactly v, kind, door_id, msg_id, sender and ct; the secret stored with ts now; queued with gives_up_at now + 3900."
 
 ["test_knocks.py::test_a_knock_older_than_the_introduction_doesnt_match"]
 area = "knocks"
@@ -4044,14 +4064,14 @@ note = ""
 ["test_knocks.py::test_a_knock_queued_too_long_isnt_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-knock-send.json#stale"]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_known_group_id_is_refused_without_a_journal_too",
 ]
-note = "A knock still queued 3300 s after it was made must not be sent: the frame fails and knock_failed carries code stale."
+note = "A knock still queued 3300 s after it was made isn't sent: knock_failed code stale."
 
 ["test_knocks.py::test_a_knock_refused_unprocessed_is_sent_again"]
 area = "knocks"
@@ -4080,26 +4100,33 @@ note = "A send that fails before the frame reaches the socket must leave sent_on
 ["test_knocks.py::test_a_knock_with_no_answer_lapses"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-welcome.json#lapsed",
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_rejected_knock_sends_nothing_and_lapses_as_no_answer",
     "testdata/knocks.json",
     "runtime/tests/knock_requests_vectors.rs::knock_requests_answer_and_store_what_the_python_does",
 ]
-note = "The timer must be due at the knock's gives_up_at; once that passes with no Welcome, the knock lapses with knock_lapsed (knock id, directory, name), its secret is deleted and nothing is waiting any more."
+note = "At gives_up_at with no Welcome the knock lapses: knock_lapsed with id, directory and name, its secret deleted; the timer is due at that time."
 
 ["test_knocks.py::test_a_knock_without_a_fresh_fetch_keeps_waiting"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/owner_domains_vectors.rs::owner_domain_checks_answer_and_store_what_the_python_does",
+    "testdata/runtime-trust-evaluation.json#walk",
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_known_group_id_is_refused_without_a_journal_too",
 ]
-note = "A knock waiting for its owner-domain check, with only an owner-file fetch older than the knock, must stay checking when settled, not be decided on the stale fetch."
+note = "A fetch older than the knock gives no check, the evaluation waits (pending), and the settled row stays checking."
 
 ["test_knocks.py::test_a_knocker_added_already_is_removed_when_the_approval_fails"]
 area = "knocks"
@@ -4240,14 +4267,14 @@ note = ""
 ["test_knocks.py::test_a_pin_moves_a_knock_connection_older_than_its_knock_row"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-trust-service.json#moves"]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = "a pin must move a live knock connection whose knock row was purged"
+note = "A knock connection with no knock row left is among the pin preview's moves."
 
 ["test_knocks.py::test_a_pinned_identity_is_approved_before_any_domain_fetch"]
 area = "knocks"
@@ -4351,14 +4378,17 @@ note = ""
 ["test_knocks.py::test_a_relays_own_words_never_reach_an_event"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#refused_for_good",
+    "runtime/tests/knock_lookups_vectors.rs::the_helpers_answer_as_the_pythons_do",
+]
 candidates = [
     "core/src/group/knock_tests.rs::joining_refuses_a_listing_of_its_own_identity",
     "harness/tests/test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through",
     "runtime/tests/knock_owner_vectors.rs::a_failed_event_rolls_the_decision_back",
 ]
-note = "The code mapping alone is pinned by knock_lookups_vectors.rs::the_helpers_answer_as_the_pythons_do (relay_codes). A relay error with an unknown code must fail the knock with knock_failed code relay, never the relay's own text."
+note = "An unknown relay code fails the knock with knock_failed code relay, never the relay's own text."
 
 ["test_knocks.py::test_a_removed_knockers_group_stays_hidden_and_keeps_its_origin"]
 area = "knocks"
@@ -4417,14 +4447,14 @@ note = ""
 ["test_knocks.py::test_a_resend_answered_rate_limited_counts_as_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-knock-send.json#rate_limited_after_sent"]
 candidates = [
     "harness/tests/test_knocks.py::test_a_rate_limited_welcome_pauses_every_group",
     "harness/tests/test_daemon_failures.py::test_a_rate_limited_frame_is_sent_again",
     "harness/tests/test_fail_alone.py::test_failures_count_against_the_sender_after_its_rate",
 ]
-note = "A resend of a knock whose earlier send may have arrived (sent_once set), answered rate_limited, must count as sent and keep the knock's secret."
+note = "A resend of a knock sent once, answered rate_limited, counts as sent and keeps its secret."
 
 ["test_knocks.py::test_a_restricted_pin_moves_the_connection_but_keeps_its_group_in_the_tier"]
 area = "knocks"
@@ -4444,14 +4474,17 @@ note = ""
 ["test_knocks.py::test_a_revocation_counts_after_the_knock_row_is_purged"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = "past the knock row's purge, the connection's own domain and listing must drive its detail and its re-check's revocation"
+note = "With no knock row left, the connection's own domain drives its detail and its re-check tells owner_domain_revoked."
 
 ["test_knocks.py::test_a_revocation_is_told_once_through_a_failed_fetch_and_a_second_revocation"]
 area = "knocks"
@@ -4484,14 +4517,16 @@ note = ""
 ["test_knocks.py::test_a_revoke_after_the_knock_row_is_purged_removes_the_knocks_instance"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_revokes_rechecks_and_caps_are_the_pythons_step_by_step",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = "past the knock row's purge, a revoke must remove exactly the instance of the connection's own kept mailbox"
+note = "With no knock row left, a revoke removes the instance of the connection's own kept mailbox (remove_instances)."
 
 ["test_knocks.py::test_a_revoked_knock_connection_removes_only_its_own_instances"]
 area = "knocks"
@@ -4625,14 +4660,17 @@ note = "add vectors: the after_add whose rule no longer stands (stands false) re
 ["test_knocks.py::test_a_rule_replaced_under_its_name_during_a_crash_sends_the_knock_to_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-approve.json#auto_rule_no_longer_approves",
+    "testdata/runtime-trust-evaluation.json#remade",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
 ]
-note = "The replaced rule is pinned by runtime-trust-evaluation.json scenario remade. A knock a rule decided before a crash, whose rule was replaced under the same name by an owner_domain or open rule, must go to the human on the next timer pass (pending, no rule, no anchor) with no group made."
+note = "A decided knock whose rule no longer stands goes to the human (hold_for_approval, knock_received), no group made."
 
 ["test_knocks.py::test_a_rule_whose_approval_cant_be_made_leaves_the_knock_to_the_human"]
 area = "knocks"
@@ -4667,14 +4705,16 @@ note = ""
 ["test_knocks.py::test_a_rules_knock_approval_is_told_and_audited_for_the_human"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
 ]
-note = "a rule's knock approval must record auto_approved (rule, anchor, source, ids, fingerprint, expires_at; no name or note) and an audit row, both human events"
+note = "A rule's knock approval writes an auto_approved audit row and tells auto_approved with rule, anchor, source, ids, fingerprint and expiry, no name or note."
 
 ["test_knocks.py::test_a_rules_uses_count_even_when_its_approval_fails"]
 area = "knocks"
@@ -4804,14 +4844,16 @@ note = ""
 ["test_knocks.py::test_a_verified_member_is_removed_at_its_lifetime_too"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
 candidates = [
     "harness/tests/test_group_roles.py::test_a_removed_member_closes_its_invites",
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
     "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
 ]
-note = "end_due must remove a member the human verified once its rule's lifetime passes"
+note = "end_due removes a member the human verified once its rule's lifetime passes."
 
 ["test_knocks.py::test_a_waiting_knock_counts_toward_the_door_and_lapses"]
 area = "knocks"
@@ -4832,26 +4874,32 @@ note = ""
 ["test_knocks.py::test_a_waiting_knock_left_to_a_full_open_door_is_dropped"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+    "testdata/runtime-trust-evaluation.json#open_capped",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
 ]
-note = "A knock waiting for its owner-domain check whose domain rule is disabled meanwhile, leaving only an open door at its cap, must be dropped (expired) on the next pass, with no knock_received."
+note = "A checking knock left to an open door at its cap is dropped (expired) on the pass, with no knock_received."
 
 ["test_knocks.py::test_a_welcome_from_a_broken_owner_is_refused"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-welcome.json#mismatch",
+    "testdata/runtime-knock-welcome.json#known_group",
+]
 candidates = [
     "core/src/group/knock_tests.rs::a_welcome_whose_owner_is_not_the_listing_identity_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
 ]
-note = "The wrong-group Welcome is pinned by harness test_a_welcome_for_the_wrong_group_ends_the_knock. A Welcome that doesn't match the knock (three leaves, a later epoch, another owner, another admin) must fail it with knock_failed welcome_invalid and relay_misbehaviour knock_welcome_mismatch, join no group and delete the knock's secret."
+note = "A Welcome that doesn't match the knock is refused: relay_misbehaviour, the knock failed welcome_invalid, nothing joined."
 
 ["test_knocks.py::test_a_welcome_the_relay_can_take_later_is_retried"]
 area = "knocks"
@@ -4922,14 +4970,14 @@ note = ""
 ["test_knocks.py::test_an_accepted_knock_is_sent"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-knock-send.json#sent"]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = "A knock frame the relay accepts must mark the knock sent and leave it waiting for a Welcome."
+note = "An accepted knock frame ends done and the knock sent."
 
 ["test_knocks.py::test_an_add_is_built_only_for_its_own_waiting_group"]
 area = "knocks"
@@ -4990,14 +5038,14 @@ note = ""
 ["test_knocks.py::test_an_agents_own_capabilities_never_leave_while_a_connection_ends"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own",
     "harness/tests/test_rules_auto.py::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent",
     "harness/tests/test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone",
 ]
-note = "an agent's own control.capabilities must be refused while a connection ends, through the engine and the agent API, queueing nothing"
+note = "The agent's own control.capabilities while a connection ends is refused not_sent."
 
 ["test_knocks.py::test_an_approval_isnt_carried_out_after_a_revocation_and_a_failed_fetch"]
 area = "knocks"
@@ -5347,14 +5395,17 @@ note = ""
 ["test_knocks.py::test_approvals_list_the_automatic_ones_for_the_human_only"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-held.json#list_approvals/human",
+    "testdata/runtime-api-routes-held.json#list_approvals/agent",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
 ]
-note = "the local API's port: GET /v0/approvals gives the human the automatic entries, the agent none"
+note = "The human's approvals list carries the automatic ones; the agent's has no automatic key."
 
 ["test_knocks.py::test_approve_creates_the_group_and_queues_the_add"]
 area = "knocks"
@@ -5442,14 +5493,17 @@ note = "Rows past expiry plus 300 s counting for nothing is pinned by introducti
 ["test_knocks.py::test_frames_for_an_unknown_group_are_parked_while_a_knock_waits"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocker.rs::a_join_may_come_while_the_knocks_cant_be_read",
+    "testdata/runtime-knock-send.json#knocked",
+]
 candidates = [
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
 ]
-note = "The park itself is pinned by receive_vectors.rs (may_join). A knock that is queued or sent must make may_join true, and with no knock waiting it must be false."
+note = "While a knock waits (queued or sent) a frame for an unknown group may be a join's, so it waits; with none waiting it doesn't."
 
 ["test_knocks.py::test_history_a_connection_rests_on_is_kept_however_old_it_is"]
 area = "knocks"
@@ -5466,14 +5520,14 @@ note = "The timer's purge of the owner domains' history must keep a row a live a
 ["test_knocks.py::test_history_rows_of_strangers_the_domain_doesnt_vouch_for_are_purged"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does"]
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
 ]
-note = "The timer's purge of the owner domains' history must keep the rows of knockers the domain doesn't vouch for until the retention time has passed, then delete them all."
+note = "The pass's purge drops a stranger's old owner-domain history row and keeps a recent one (the tables compared after every step)."
 
 ["test_knocks.py::test_inspect_shows_the_listing_as_untrusted"]
 area = "knocks"
@@ -5610,14 +5664,18 @@ note = "refs with a query, a fragment, userinfo, a trailing slash or a path othe
 ["test_knocks.py::test_local_knock_limits"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#already_pending",
+    "testdata/runtime-knock-send.json#door_repeat",
+    "testdata/runtime-knock-send.json#limits",
+]
 candidates = [
     "testdata/knocks.json",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "core/src/knock.rs::a_knock_seen_before_is_a_replay",
 ]
-note = "knock() must refuse a second knock on the same listing (already_pending), a knock past the outgoing limit (429 too_many_knocks), a repeat on the same door within 10 minutes (429 rate_limited) and a knock past the hourly limit (429 rate_limited)."
+note = "409 already_pending, 429 rate_limited one knock per door in 10 minutes, 429 too_many_knocks, and the per-hour cap."
 
 ["test_knocks.py::test_missing_and_withdrawn_listings"]
 area = "knocks"
@@ -5727,14 +5785,18 @@ note = "while a connection ends, the daemon's own capabilities and leave notice 
 ["test_knocks.py::test_only_the_human_names_a_claim_on_one_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#agent_claims",
+    "testdata/runtime-knock-send.json#claim_bad",
+    "testdata/runtime-knock-send.json#claim_named",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
     "core/src/knock.rs::no_claim_is_no_field",
 ]
-note = "Only the human may name an owner domain on one knock: the agent can't (human_only), a malformed domain answers bad_request, and a valid one is carried on the knock."
+note = "The agent's claim is 403 human_only, a bad domain 400 bad_request, and a named claim rides on that knock."
 
 ["test_knocks.py::test_outside_the_mode_a_claim_is_never_fetched"]
 area = "knocks"
@@ -5923,14 +5985,14 @@ note = ""
 ["test_knocks.py::test_rule_uses_no_window_counts_are_purged"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_owner_vectors.rs::a_stored_identity_that_is_not_one_stays_the_rules",
     "core/src/knock.rs::create_knock_at_uses_the_given_ts",
 ]
-note = "The timer's pass must keep a rule use for a day and purge it once it is more than a day old."
+note = "The pass's purge drops a rule use older than a day and keeps an hour-old one."
 
 ["test_knocks.py::test_rules_are_tried_from_the_most_specific_anchor"]
 area = "knocks"
@@ -5977,14 +6039,17 @@ note = "a send of kind control.introduction must be refused, naming the kind"
 ["test_knocks.py::test_the_agent_may_be_kept_from_knocking"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#agent_not_allowed",
+    "runtime/tests/node_api_knocks.rs::the_agent_knocks_only_where_python_lets_it",
+]
 candidates = [
     "harness/tests/test_mcp.py::test_knocks_follow_agent_may_knock",
     "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
     "core/src/knock.rs::a_knock_ts_may_be_the_largest_safe_integer",
 ]
-note = "With the agent not allowed to knock, the agent's knock must answer 403 human_only, and the human's knock must still queue."
+note = "With agent_may_knock off the agent's knock is 403 human_only; the human's is queued."
 
 ["test_knocks.py::test_the_agents_event_sequence_has_no_gaps_for_the_humans_events"]
 area = "knocks"
@@ -6019,14 +6084,17 @@ note = ""
 ["test_knocks.py::test_the_claim_is_the_humans_and_rides_on_every_knock"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#claimed",
+    "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
+]
 candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
     "core/src/knock.rs::no_claim_is_no_field",
 ]
-note = "The human's claimed owner domain (none at first, a malformed one refused with bad_request, cleared with none) must ride on every knock, in the answer and in the sealed knock on the wire."
+note = "The human's claim is stored, rides on each knock and is sealed by the core; a bad domain is refused and null clears it."
 
 ["test_knocks.py::test_the_daily_ceiling_holds_the_pinned_rule_too"]
 area = "knocks"
@@ -6046,26 +6114,32 @@ note = ""
 ["test_knocks.py::test_the_disable_route_takes_only_end_connections"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-rules.json#rule_disable/human",
+    "testdata/runtime-api-routes-connections.json#trust_revoke/group_number",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_rules_auto.py::test_leaving_isnt_held_by_a_connection_that_cant_end",
     "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
 ]
-note = "the local API's port: the disable and revoke routes refuse bodies with other fields or types"
+note = "Unknown or non-boolean disable flags and non-string revoke fields answer 400 bad_request."
 
 ["test_knocks.py::test_the_human_can_read_what_an_agent_knocked_on"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#limits",
+    "testdata/runtime-api-routes-knocks.json#knocks/agent",
+]
 candidates = [
     "harness/tests/test_embedded.py::test_the_human_names_the_embedded_agent_with_agent",
     "harness/tests/test_knocks.py::test_the_human_chooses_the_purpose",
     "runtime/tests/knock_owner_vectors.rs::a_verified_knock_reads_as_the_core_has_it",
 ]
-note = "The agent's knocks list must be marked untrusted and give each knock's listing fingerprint, owner state, name and description."
+note = "The human's knocks list carries the listing's fingerprint, owner state, name and description."
 
 ["test_knocks.py::test_the_human_ends_an_introducers_connections_after_seeing_them"]
 area = "knocks"
@@ -6084,14 +6158,17 @@ note = ""
 ["test_knocks.py::test_the_human_lists_live_connections_and_the_agent_cant"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-connections.json#trust_connections/agent",
+    "testdata/runtime-api-routes-connections.json#trust_connections/human",
+]
 candidates = [
     "harness/tests/test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user",
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_envelope_validation.py::test_the_agent_cant_leave_while_a_close_waits_for_the_human",
 ]
-note = "the local API's port: GET /v0/trust/connections is the human's only, and lists live then ending connections"
+note = "The agent is 403 human_only; the human lists the live connections, ending after a revoke."
 
 ["test_knocks.py::test_the_human_sees_the_pins_label_and_the_agent_doesnt"]
 area = "knocks"
@@ -6108,14 +6185,17 @@ note = "a pin's label must be the auto_approved event's and the automatic list's
 ["test_knocks.py::test_the_humans_listing_status_counts_knocks"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-listing-status.json#listing_status/published/human",
+    "runtime/tests/knock_routes_vectors.rs::the_listing_route_answers_each_token_as_the_python_does",
+]
 candidates = [
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "testdata/knocks.json",
 ]
-note = "the local API's port: GET /v0/listing gives the human pending_knocks and knocks_dropped, the agent neither"
+note = "The human's listing status counts pending and dropped knocks; the agent's leaves them out."
 
 ["test_knocks.py::test_the_knockers_claimed_name_doesnt_reach_the_owners_agent"]
 area = "knocks"
@@ -6149,38 +6229,44 @@ note = ""
 ["test_knocks.py::test_the_listing_must_be_the_one_shown"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-knock-send.json#changed",
+    "testdata/runtime-knock-send.json#inspected_too_long_ago",
+]
 candidates = [
     "runtime/src/listing/manager/tests.rs::a_listing_that_must_exist_and_does_not_is_an_error",
     "testdata/listings.json",
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
 ]
-note = "A knock whose listing changed since it was inspected (after the inspection cache) must answer listing_changed and leave no knock stored."
+note = "A listing changed since it was shown is 409 listing_changed with no knock stored; an old inspection is fetched again."
 
 ["test_knocks.py::test_the_local_api_routes_knocks_by_token"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_routes_vectors.rs::the_knock_routes_read_a_request_as_the_python_does",
+    "testdata/runtime-api-routes-knocks.json#knock/agent/note_number",
+]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = "the local API's port: the search, inspect and knock routes by token, their body checks, and GET /v0/listing"
+note = "Search, inspect, knock and knocks under each token reach the right call; malformed fields are 400."
 
 ["test_knocks.py::test_the_open_anchor_is_never_the_agents"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/decide.rs::the_senders_trust_is_its_verification_or_its_rule"]
 candidates = [
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "harness/tests/test_sas_runs.py::test_agents_never_see_a_run_or_a_code",
 ]
-note = "the agent's group_info must show anchor None for an open-rule member while the human's automatic list says open"
+note = "An open door's anchor reads as the human's: trust auto with no rule shown."
 
 ["test_knocks.py::test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked"]
 area = "knocks"
@@ -6229,14 +6315,17 @@ note = ""
 ["test_knocks.py::test_the_timer_lapses_approvals_and_purges"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+    "runtime/tests/ledger_vectors.rs::the_ledgers_remember_load_and_purge_as_the_pythons_do",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_after_the_lapse_is_refused",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
 ]
-note = "Lapsing is pinned by the approve vectors' expire_due. The timer's pass must also be due at the request's lapse time, purge the ledger once knocks give up, and delete requests a week old."
+note = "The pass expires a lapsed request (knock_expired), answers the next lapse time, and purges decided requests past their week."
 
 ["test_knocks.py::test_the_vector_knock_waits_for_the_human"]
 area = "knocks"
@@ -6337,14 +6426,14 @@ note = "add vectors: refused_after_add of the withdrawn knock, then its after_ad
 ["test_knocks.py::test_without_a_claim_a_knock_carries_none"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-knock-send.json#knocked", "core/src/knock.rs::no_claim_is_no_field"]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "testdata/knocks.json",
     "core/src/knock.rs::no_claim_is_no_field",
 ]
-note = "Without a claimed owner domain, a knock must carry none, in the answer and in the sealed knock on the wire."
+note = "No claim: the knock carries owner_domain null and the sealed knock has no such field."
 
 ["test_knocks.py::test_without_a_restricted_endpoint_an_agents_introduction_waits"]
 area = "knocks"
@@ -6396,22 +6485,27 @@ note = ""
 ["test_lenient_b64.py::test_any_spelling_of_the_same_bytes_decodes"]
 area = "lenient_b64"
 reaches = "uses b64 from agentconnect.relay"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/malformed_join_vectors.rs::a_ct_is_read_leniently_as_the_python_reads_it",
+]
 candidates = []
-note = "Waits for the node's malformed-join report, which names the invite from a malformed envelope's ct (route.rs's malformed_join answers not ported). Its test must show ct decodes however it is spelled: canonical, padded, with a space or a stray character."
+note = "Padded, unpadded, spaced, newline and stray-character spellings decode to the same bytes."
 
 ["test_lenient_b64.py::test_what_isnt_base64url_is_no_bytes"]
 area = "lenient_b64"
 reaches = "uses _lenient_b64 from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/malformed_join_vectors.rs::a_ct_is_read_leniently_as_the_python_reads_it",
+    "runtime/tests/malformed_join_vectors.rs::a_malformed_join_is_told_as_the_python_tells_it",
+]
 candidates = [
     "testdata/base64url.json",
     "runtime/src/trust.rs::a_canonical_key_that_isnt_32_bytes_has_no_fingerprint",
     "runtime/src/joins/receive.rs::a_request_id_is_canonical_base64url_of_sixteen_bytes",
 ]
-note = "Waits for the node's malformed-join report, which names the invite from a malformed envelope's ct. Its test must show a ct of null, a number, a list, one character or non-ASCII text names no invite and doesn't fail the report."
+note = "Numbers, null, lists, a leftover character and non-ASCII digits give no bytes; the report is malformed with no failure."
 
 ["test_limits.py::test_a_kind_that_isnt_a_string_is_malformed"]
 area = "limits"
@@ -7809,7 +7903,7 @@ candidates = [
     "harness/tests/test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again",
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
 ]
-note = "It reads the Python route table (ROUTE_SPECS), which stays in the Python HTTP layer. Rewrite it against the route table once the local API runs over the node."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_no_auto_approve.py::test_the_agent_token_cant_introduce_or_govern_introductions"]
 area = "no_auto_approve"
@@ -7821,7 +7915,7 @@ candidates = [
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_headless.py::test_after_a_close_the_agent_token_cant_leave_until_the_human_answers",
 ]
-note = "It tests the local API's HTTP layer (the route table, the agent and human tokens), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_no_auto_approve.py::test_the_agent_token_cant_list_read_or_decide_knocks"]
 area = "no_auto_approve"
@@ -7833,7 +7927,7 @@ candidates = [
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
 ]
-note = "It tests the local API's HTTP layer (the route table, the agent and human tokens), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_no_auto_approve.py::test_the_agent_token_cant_touch_owner_domain_rules_or_the_claim"]
 area = "no_auto_approve"
@@ -7845,7 +7939,7 @@ candidates = [
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
 ]
-note = "It tests the local API's HTTP layer (the route table, the agent and human tokens), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_no_auto_approve.py::test_the_knock_policy_holds_or_drops_and_nothing_else"]
 area = "no_auto_approve"
@@ -8516,16 +8610,16 @@ note = ""
 ["test_policy.py::test_transcript_only_when_on"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
+status = "covered"
 covered_by = [
-    "runtime/tests/transcript_vectors.rs::the_transcript_is_the_pythons_after_every_entry",
+    "runtime/src/node/decide.rs::a_delivered_message_is_transcribed_when_the_group_keeps_a_transcript",
 ]
 candidates = [
     "testdata/runtime-transcript.json",
     "harness/tests/test_safety_policy.py::test_the_opt_in_transcript_is_kept_encrypted",
     "runtime/tests/store_savepoints.rs::a_transcript_entry_is_all_or_nothing",
 ]
-note = "The store's transcript is pinned; a test must show that the node transcribes a group's message only once its transcript setting is on."
+note = "No transcript row until the group's transcript setting is on, then the delivered message's row."
 
 ["test_policy.py::test_verification_gate"]
 area = "policy"
@@ -8578,37 +8672,37 @@ note = ""
 ["test_policy_regressions.py::test_a_flood_of_drops_keeps_the_injections_deliver_row"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = ["runtime/tests/audit_floods.rs::a_flood_of_drops_keeps_the_injections_deliver_row"]
 candidates = [
     "runtime/src/policy/tests.rs::drops",
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
 ]
-note = "The audit runs replay floods of drops and compare every table with the Python's, but no case asserts this regression: a delivered injection and a hold stay after 2100 rate_limited drops from the same sender. Add it as a scripted audit run."
+note = "2100 rate_limited drops leave the injection's deliver and held rows; the drops keep their newest."
 
 ["test_policy_regressions.py::test_a_flood_of_routine_rows_keeps_every_other_row"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = ["runtime/tests/audit_floods.rs::a_flood_of_routine_rows_keeps_every_other_row"]
 candidates = [
     "core/src/provider.rs::deleting_a_group_keeps_the_others",
     "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
 ]
-note = "Routine rows (unchanged cards, leave notices, capabilities) flooding a group push out only the flooder's own routine rows, never a delivery, a hold, a human decision or a state-changing control. The random runs don't pin it: add a scripted audit run."
+note = "Routine rows push out only the flooder's own; deliveries, holds and decisions stay."
 
 ["test_policy_regressions.py::test_a_flooder_cant_erase_its_own_injection"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = ["runtime/tests/audit_floods.rs::a_flooder_cant_erase_its_own_injection"]
 candidates = [
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
 ]
-note = "Ten members with 100 rows each, then Mallory's delivered injection and a flood past the group's cap: the injection and every other member's rows stay, Mallory keeps its oldest and newest half shares and the rest is counted. Add it as a scripted audit run."
+note = "Ten members x 100, the injection and a flood past the cap: the injection and every member's rows stay."
 
 ["test_policy_regressions.py::test_a_flooding_sender_keeps_only_its_own_audit_rows"]
 area = "policy_regressions"
@@ -8730,25 +8824,25 @@ note = "Forty one-byte holds shrink the byte share below a first message, which 
 ["test_policy_regressions.py::test_a_senders_flood_keeps_its_own_content_delivery"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = ["runtime/tests/audit_floods.rs::a_senders_flood_keeps_its_own_content_delivery"]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "harness/tests/test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap",
 ]
-note = "At the default caps, a flood of the sender's own task updates or controls, as many as its share, doesn't erase its delivered task artifact or changed card. Add a scripted audit run."
+note = "Task updates or controls up to the share don't erase the task artifact or changed card."
 
 ["test_policy_regressions.py::test_a_senders_security_rows_past_its_share_are_counted"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = ["runtime/tests/audit_floods.rs::a_senders_security_rows_past_its_share_are_counted"]
 candidates = [
     "core/src/policy.rs::an_anchor_isnt_counted_against_the_group_and_isnt_the_group",
     "runtime/tests/store_savepoints.rs::a_security_rows_trim_and_its_count_are_all_or_nothing",
 ]
-note = "A sender keeps the oldest half of its share of security rows per decision and a rolling newest half, the rows between counted, and one decision's share doesn't use up another's. Add a scripted audit run that crosses two decisions."
+note = "The oldest half and rolling newest half kept, the rows between counted, one decision's share apart from another's."
 
 ["test_policy_regressions.py::test_a_tasks_trigger_is_never_lost_to_its_budget"]
 area = "policy_regressions"
@@ -8826,14 +8920,16 @@ note = "Every outbound update of a task is held, never task_pending."
 ["test_policy_regressions.py::test_filler_before_an_injection_doesnt_keep_it_out_of_the_log"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = [
+    "runtime/tests/audit_floods.rs::filler_before_an_injection_doesnt_keep_it_out_of_the_log",
+]
 candidates = [
     "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
     "core/src/provider.rs::the_mls_store_keeps_no_write_ahead_log",
     "testdata/runtime-log.json",
 ]
-note = "A sender filling its whole share with harmless rows first still has its injection stored (the newest half rolls). Add a scripted audit run."
+note = "Harmless rows first, then the injection: it is stored, the earliest stay."
 
 ["test_policy_regressions.py::test_holds_are_capped_per_sender_group_and_bytes"]
 area = "policy_regressions"
@@ -8979,14 +9075,14 @@ note = ""
 ["test_policy_regressions.py::test_sybils_cant_push_out_another_members_approval"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
-status = "gap"
-covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
+status = "covered"
+covered_by = ["runtime/tests/audit_floods.rs::sybils_cant_push_out_another_members_approval"]
 candidates = [
     "harness/tests/test_sas_runs.py::test_another_member_cant_use_up_a_peers_budget",
     "core/src/group/tests.rs::member_removing_another_member_is_rejected",
     "core/src/policy.rs::admins_and_members_may_not_widen_permissions",
 ]
-note = "A group at its cap of 1000: an honest member's 120 rows, the oldest the human's approval of its held message, then nine sybils sending far more than the group holds: the approval stays. Add it as a scripted audit run."
+note = "At the group cap of 1000, nine sybils can't push out the honest member's approval."
 
 ["test_policy_regressions.py::test_task_approval_covers_inbound_updates_until_the_window_closes"]
 area = "policy_regressions"
@@ -9804,14 +9900,14 @@ note = ""
 ["test_restricted_endpoints.py::test_a_tier_groups_adapters_cant_be_pinned"]
 area = "restricted_endpoints"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/api/adapters/tests.rs::the_route_answers_and_stores_as_the_pythons"]
 candidates = [
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "harness/tests/test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list",
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
 ]
-note = "Pinning a tier group's adapters is refused, whatever the list. The adapters route isn't on the node yet (the node API routes); pin it there."
+note = "A tier group's adapters, pinned to any list, answer 409 tier_group and change nothing."
 
 ["test_restricted_endpoints.py::test_an_event_for_a_group_with_no_row_is_the_humans_only"]
 area = "restricted_endpoints"
@@ -9831,10 +9927,10 @@ note = ""
 ["test_restricted_endpoints.py::test_an_ordinary_group_cant_pin_a_restricted_endpoint"]
 area = "restricted_endpoints"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/api/adapters/tests.rs::the_route_answers_and_stores_as_the_pythons"]
 candidates = []
-note = "Pinning a restricted endpoint to an ordinary group is 400 bad_request. The adapters route isn't on the node yet (the node API routes); pin it there."
+note = "Pinning a restricted endpoint to an ordinary group answers 400 bad_request."
 
 ["test_restricted_endpoints.py::test_each_adapter_sends_only_in_its_audiences_groups"]
 area = "restricted_endpoints"
@@ -9846,7 +9942,7 @@ candidates = [
     "harness/tests/test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list",
     "harness/tests/test_daemon_failures.py::test_a_joiner_sends_its_capabilities_whatever_its_adapter",
 ]
-note = "An adapter's outbound handle sends only in its audience's groups: the restricted endpoint in tier groups, the others never there. Pin it with the adapters' outbound hook on the binding."
+note = "Missing on the node: an adapter's own outbound send; a test must show each adapter sends only in its audience's groups. The audience split is pinned at the routes by token only."
 
 ["test_restricted_endpoints.py::test_the_main_agents_card_never_speaks_for_a_tier_group"]
 area = "restricted_endpoints"
@@ -9858,7 +9954,7 @@ candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
 ]
-note = "A tier group's card and capabilities come from its restricted endpoints, never the main agent's card. Pin it with the node's card sending (the groups port)."
+note = "Implemented (capabilities::queue_card over targets::adapter_names, which gives a tier group its restricted endpoints only, runtime/tests/targets_vectors.rs::a_groups_adapters_are_the_pythons); a node test must show a tier group's queued card is its restricted endpoint's."
 
 ["test_restricted_endpoints.py::test_the_restricted_a2a_agents_tasks_are_apart"]
 area = "restricted_endpoints"
@@ -9927,14 +10023,16 @@ note = ""
 ["test_restricted_profile.py::test_a_tier_group_has_room_for_its_stranger_only"]
 area = "restricted_profile"
 reaches = "reads private runtime._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/joins.rs::a_groups_room_follows_its_policy_and_a_tier_group_has_room_for_one",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_tier_group_is_clamped_to_its_profile",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
 ]
-note = "A tier group has room for one member beside this daemon (max_members 2), whatever its policy says: a node test must show room() answering 1 for a tier group, and its policy's room for any other."
+note = "A tier group's room is one, whatever its policy."
 
 ["test_restricted_profile.py::test_a_tier_group_with_no_rule_or_a_bad_one_gets_the_defaults"]
 area = "restricted_profile"
@@ -10124,19 +10222,23 @@ candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/owner-files.json",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_a_tier_group_is_invisible_to_the_main_agent"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-reads.json#groups/agent",
+    "testdata/runtime-api-routes-group-info.json#group_info/agent/tier",
+    "testdata/runtime-api-routes-messages.json#send/agent/tier",
+]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
     "testdata/runtime-tier-budget.json",
 ]
-note = "The agent token's groups list, group info and send leave a tier group out (not_found). Those routes aren't on the node yet (the node API routes); pin it there."
+note = "The agent's groups list leaves the tier group out; its info and send answer 404 not_found."
 
 ["test_restricted_tier.py::test_a_tier_groups_events_leave_no_trace_for_the_main_agent"]
 area = "restricted_tier"
@@ -10163,7 +10265,7 @@ candidates = [
     "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_each_token_streams_its_own_feed"]
 area = "restricted_tier"
@@ -10175,7 +10277,7 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
     "testdata/listing-tokens.json",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_outside_the_mode_the_restricted_token_is_refused"]
 area = "restricted_tier"
@@ -10187,7 +10289,7 @@ candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/src/tokens.rs::a_token_off_by_one_character_anywhere_is_refused",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_stopping_doesnt_wait_out_an_idle_restricted_connection"]
 area = "restricted_tier"
@@ -10199,31 +10301,31 @@ candidates = [
     "harness/tests/test_rules_auto.py::test_an_attached_session_doesnt_get_a_message_whose_connection_ended",
     "harness/tests/test_commit_wedge.py::test_a_wait_spent_cut_off_from_the_relay_doesnt_count",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_the_main_agents_approvals_list_no_held_send_of_a_group_it_doesnt_see"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["testdata/runtime-api-routes-held.json#list_approvals/agent"]
 candidates = [
     "harness/tests/test_headless.py::test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams",
     "harness/tests/test_safety_policy.py::test_require_approval_holds_the_agents_own_sends",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
 ]
-note = "The agent's approvals list holds no held send of a tier or hidden group. The approvals route isn't on the node yet (the node API routes); pin it there with a tier group's and a hidden group's held sends in the agent's list."
+note = "With a tier and a hidden group's held sends seeded, the agent lists only its visible group's."
 
 ["test_restricted_tier.py::test_the_main_agents_status_counts_no_held_send_of_a_tier_group"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/status_vectors.rs::the_agents_status_counts_nothing_it_cant_see"]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
     "harness/tests/test_floor.py::test_an_agents_grants_count_against_its_send_rate",
 ]
-note = "The agent's status counts no held send of a tier group. The status route isn't on the node yet (the node API routes); pin it there."
+note = "The agent's held_messages counts 1 where the human's counts 4 (hidden and tier groups' left out)."
 
 ["test_restricted_tier.py::test_the_restricted_socket_is_served_and_published"]
 area = "restricted_tier"
@@ -10231,7 +10333,7 @@ reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
 status = "rewrite"
 covered_by = []
 candidates = ["runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons"]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_the_restricted_token_has_its_own_request_cap"]
 area = "restricted_tier"
@@ -10243,7 +10345,7 @@ candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_the_restricted_token_is_created_private"]
 area = "restricted_tier"
@@ -10268,31 +10370,37 @@ candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/listing-tokens.json",
 ]
-note = "It tests the local API's HTTP layer (sockets, tokens per socket, the peer gate, SSE feeds), which stays in Python; it reaches the Python runtime only to set up. Rewrite it against the Python HTTP layer over the node once the local API runs on it."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_restricted_tier.py::test_the_restricted_token_reads_the_tiers_events_by_its_own_sequence"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = ["runtime/tests/emit_vectors.rs::events_are_recorded_as_the_python_records_them"]
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-reads.json#events/restricted",
+    "testdata/runtime-api-routes-reads.json#events/agent",
+]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/runtime-tier-budget.json",
 ]
-note = "The restricted token reads the tier's events by their own sequence, numbered apart from the agent's. The events are recorded so (emit vectors); the events route isn't on the node yet (the node API routes): pin the restricted token's answer there."
+note = "The restricted token's events are numbered from 1 apart from the agent's own sequence."
 
 ["test_restricted_tier.py::test_the_restricted_token_sees_only_tier_groups"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-reads.json#groups/restricted",
+    "testdata/runtime-api-routes-group-info.json#group_info/restricted/own",
+]
 candidates = [
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "runtime/tests/trust_tier_vectors.rs::a_tier_groups_settings_are_clamped_as_the_python_clamps_them",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
 ]
-note = "The restricted token lists only tier groups and gets not_found for the others. The groups routes aren't on the node yet (the node API routes); pin it there."
+note = "The restricted token lists only the tier group and gets not_found for the others."
 
 ["test_rule_evaluation.py::test_a_capped_trusted_anchor_waits_for_the_human"]
 area = "rule_evaluation"
@@ -10369,26 +10477,26 @@ note = "It patches the Python's kind registry with a kind that has no anchor che
 ["test_rule_evaluation.py::test_a_knock_only_a_capped_open_door_matched_is_dropped"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "gap"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+status = "covered"
+covered_by = ["testdata/runtime-trust-evaluation.json#open_capped"]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_a_replayed_knock_is_dropped",
 ]
-note = "The scenarios drop a knock only at an open door's per_identity cap. Add steps: an open door at its new_per_hour cap drops a knock it alone matched, and a join it matched isn't dropped (it waits for the human)."
+note = "A knock only a capped open door matched is dropped; a join in the same place isn't."
 
 ["test_rule_evaluation.py::test_a_peer_a_rule_already_connected_isnt_dropped_at_a_capped_door"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
-status = "gap"
-covered_by = ["runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do"]
+status = "covered"
+covered_by = ["testdata/runtime-trust-evaluation.json#connected_at_a_capped_door"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_message_from_before_a_rules_removal_isnt_delivered_after_it",
     "harness/tests/test_rule_group_close.py::test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it",
     "harness/tests/test_rules_auto.py::test_a_late_message_from_the_removed_rule_instance_is_dropped",
 ]
-note = "The per_identity scenario has a capped pinned rule keeping a knock from being dropped at a full door. Missing: the pinned rule skipped because it holds a live connection to the peer, with the door full: the knock waits for the human, not dropped. Add it as steps."
+note = "A peer another rule already connected isn't dropped at a capped open door."
 
 ["test_rule_evaluation.py::test_a_relay_quota_reached_caps_every_rule_for_a_while"]
 area = "rule_evaluation"
@@ -10588,29 +10696,28 @@ note = ""
 ["test_runtime.py::test_a_create_whose_records_fail_leaves_no_core_group"]
 area = "runtime"
 reaches = "reads private rt._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/api/group_create/tests.rs::a_create_whose_records_fail_leaves_no_core_group",
+]
 candidates = [
     "testdata/runtime-group-leaves.json",
     "harness/tests/test_fail_alone.py::test_a_commit_that_fails_before_the_core_puts_the_group_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_lost_group_create_reply_leaves_the_group_in_sync",
 ]
-note = "The node's create helper deletes the core group the same way, with its own test (POST /v0/groups on the node)."
+note = "The outbox dropped, a create answers 500 and leaves no core group and no row."
 
 ["test_runtime.py::test_errors_map_to_one_answer_in_every_host"]
 area = "runtime"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
 status = "gap"
-covered_by = [
-    "runtime/src/errors.rs::an_unknown_code_is_409",
-    "runtime/src/errors.rs::an_api_error_shows_its_message",
-]
+covered_by = []
 candidates = [
     "runtime/src/node/sas.rs::the_host_answers_for_the_node",
     "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
     "harness/tests/test_api.py::test_api_errors",
 ]
-note = "An unknown code answers 409 and an ApiError keeps its status, code and message. error_reply has no Rust home: its test must show a runtime error answers ERROR_STATUS (not_found 404), a relay error 502 with \"code: detail\", and any other error none."
+note = "Partly pinned (runtime/src/errors.rs status_for, a relay refusal answering 502 relay); missing: one mapping of the runtime's own errors to a status and code, with the \"code: detail\" text and none for other errors."
 
 ["test_sse.py::test_a_gap_is_signalled_when_the_count_limit_dropped_items"]
 area = "sse"
@@ -11254,14 +11361,17 @@ note = ""
 ["test_store_discovery.py::test_a_listed_peer_goes_with_its_group"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_welcome_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do",
+    "runtime/tests/groups_vectors.rs::a_groups_records_are_written_as_the_python_writes_them",
+]
 candidates = [
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
     "runtime/tests/tls_post_quantum.rs::a_peer_without_the_hybrid_group_gets_x25519",
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
 ]
-note = "the row is pinned deleted with its group; writing a listed peer and reading it back is unpinned"
+note = "A listed peer is written with its knock's group (welcome tables), shown as listed_as, and deleted with the group (groups vectors' listed_peers emptied)."
 
 ["test_store_discovery.py::test_a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days"]
 area = "store_discovery"
@@ -11402,14 +11512,16 @@ note = "Between them the two development files lack every rule column (knock_req
 ["test_store_pragmas.py::test_a_commit_survives_a_power_loss_so_the_store_syncs_in_full_mode"]
 area = "store_pragmas"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/platform/storage/tests.rs::it_runs_as_the_python_store_does_and_writes_no_plaintext",
+]
 candidates = [
     "testdata/store-schema.json",
     "runtime/tests/store_schema_vectors.rs::the_schema_is_the_python_stores",
     "testdata/runtime-floor-store.json",
 ]
-note = "a test must show the Rust store commits in FULL synchronous mode with WAL (ADR-004): nothing pins it on either runtime but this one"
+note = "The store's pragmas are WAL, synchronous=FULL and secure_delete."
 
 ["test_store_retention.py::test_a_groups_rows_and_keys_go_with_it"]
 area = "store_retention"
@@ -11725,7 +11837,7 @@ note = "cancel_and_wait is a helper of the Python adapters (webhook, SSE, A2A, c
 ["test_trust_rules.py::test_a_bad_pin_is_refused"]
 area = "trust_rules"
 reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "gap"
+status = "covered"
 covered_by = [
     "runtime/tests/trust_rules_vectors.rs::each_kinds_fields_are_kept_or_refused_as_the_python_does",
 ]
@@ -11734,7 +11846,7 @@ candidates = [
     "runtime/tests/rule_connections_vectors.rs::caps_that_arent_an_object_are_refused",
     "runtime/tests/trust_anchors_vectors.rs::fields_not_of_the_kinds_shape_are_refused",
 ]
-note = "The validate vectors draw every other shape (no entries, not a list, both keys, neither, odd and short identities, short fingerprints, two-line and 65-character labels, unknown keys, duplicates). Missing: a list of MAX_PINS + 1 pins is refused and one of MAX_PINS is kept; the drawn lists stop at 4. Add it as a fixed validate case."
+note = "257 pins are refused 400 bad_request, 256 kept, with every other bad shape drawn."
 
 ["test_trust_rules.py::test_a_bad_pinned_only_invite_is_refused"]
 area = "trust_rules"
@@ -11934,58 +12046,53 @@ note = ""
 ["test_trust_rules.py::test_a_rule_cant_list_an_introducer_only_one_hop_away"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = [
-    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
-]
+status = "covered"
+covered_by = ["testdata/runtime-trust-service.json#one_hop_elsewhere"]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
     "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
 ]
-note = "The one_hop_and_open scenario has the refusal and the human's own connection lifting it. Missing: a group the peer left, or one it isn't in, says nothing about it (the refusal stands). Add both as steps of that scenario."
+note = "An introducer held only in a left group is refused 409 one_hop at preview and commit; a real group lifts it."
 
 ["test_trust_rules.py::test_a_standard_rule_cant_start_accepting_agents"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = [
-    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
-]
+status = "covered"
+covered_by = ["testdata/runtime-trust-service.json#accept_agent"]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "harness/tests/test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
 ]
-note = "Creating with accept_agent and the standard profile is a step; changing a standard rule's fields to accept_agent (409 needs_restricted_profile, its message about the restricted tier), then the same change with the restricted profile succeeding, isn't. Add it as steps."
+note = "Turning a standard rule to accept agents is 409 needs_restricted_profile; with the restricted profile it's taken."
 
 ["test_trust_rules.py::test_accept_agent_takes_the_restricted_profile_and_its_endpoint"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = [
-    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
-]
+status = "covered"
+covered_by = ["testdata/runtime-trust-service.json#accept_agent"]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/tests/trust_rules_vectors.rs::a_rules_lifetime_notes_and_profile_are_the_pythons",
     "runtime/tests/trust_rules_vectors.rs::profiles_purposes_and_kinds_are_checked_as_the_python_does",
 ]
-note = "Covered: needs_restricted_profile on create, no_restricted_endpoint. Missing: the restricted profile as accept_agent's default on create, and a change that takes the profile away from a rule accepting agents refused (409 needs_restricted_profile). Add both as steps."
+note = "A rule accepting agents is created with the restricted profile, and a change back to standard is refused."
 
 ["test_trust_rules.py::test_an_introduction_goes_only_to_a_group_of_two"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
+status = "covered"
 covered_by = [
-    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+    "testdata/runtime-api-routes-connections.json#introduce/human/identity_bad",
 ]
 candidates = [
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes",
     "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
     "testdata/introductions.json",
 ]
-note = "A test must show the node's introduce route answering 409 not_a_pair for a group that isn't of two and 400 for an identity that isn't a string, as steps of the trust vectors."
+note = "An introduction in a group of three is 409 not_a_pair; a malformed identity is 400."
 
 ["test_trust_rules.py::test_an_owner_domain_preview_says_what_the_domain_sees_and_the_windows"]
 area = "trust_rules"
@@ -12033,14 +12140,17 @@ note = ""
 ["test_trust_rules.py::test_disable_takes_withdraw_and_nothing_else"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-rules.json#rule_disable/flag_text",
+    "testdata/runtime-api-routes-rules.json#rule_disable/human",
+]
 candidates = [
     "core/src/build.rs::the_gauge_names_the_build_and_nothing_else",
     "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
 ]
-note = "The node's disable takes typed DisableOptions, and the agent can't call it (compile_fail doctest in node/api/trust.rs). Nothing yet parses a disable body: a non-bool withdraw and an unknown key (withdraw_all) are 400 bad_request. Pin it where the binding's dispatch parses route bodies."
+note = "A non-boolean withdraw and an unknown key are 400 bad_request."
 
 ["test_trust_rules.py::test_every_change_raises_a_human_event_and_an_audit_row"]
 area = "trust_rules"
@@ -12066,7 +12176,7 @@ candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-trust-anchors.json",
 ]
-note = "It reads the Python route table (TRUST_ROUTES), which stays in the Python HTTP layer. Rewrite it as a host test against that table once the local API runs over the node."
+note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
 ["test_trust_rules.py::test_introduction_routes_check_their_bodies"]
 area = "trust_rules"
@@ -12157,17 +12267,14 @@ note = ""
 ["test_trust_rules.py::test_outside_the_mode_nothing_creates_or_widens"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = [
-    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
-    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
-]
+status = "covered"
+covered_by = ["testdata/runtime-trust-service.json#widening_outside_the_mode"]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "harness/tests/test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends",
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
 ]
-note = "The gate scenario refuses a create and an enable outside the mode. Missing: a change that widens caps, and one that widens fields, refused outside the mode (409 needs_isolation, for both preview and commit). Add them as steps."
+note = "Outside the mode a caps change and a widening change are 409 needs_isolation at preview and commit."
 
 ["test_trust_rules.py::test_rules_count_with_the_mode_on_and_a_config_root_owns"]
 area = "trust_rules"
@@ -12208,27 +12315,29 @@ note = ""
 ["test_trust_rules.py::test_strangers_knocks_dont_trim_the_rule_changes_audit_rows"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = [
-    "runtime/tests/audit_vectors.rs::the_per_group_trim_cuts_each_sender_as_the_python_does",
-]
+status = "covered"
+covered_by = ["runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]
-note = "The trim is ported with vectors, but nothing pins this case: 300 strangers' knock holds (group \"\", one row each) past the group's share don't trim the human's rule_changed rows. Add it as an audit vector case."
+note = "300 strangers' knock holds after 3 rule_changed rows leave all 3 rule_changed rows."
 
 ["test_trust_rules.py::test_the_agent_cant_introduce_in_a_group_it_doesnt_see"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-connections.json#introduce/agent/hidden",
+    "testdata/runtime-api-routes-connections.json#introduce/agent/tier",
+    "testdata/runtime-api-routes-connections.json#introduce/agent/nowhere",
+]
 candidates = [
     "harness/tests/test_headless.py::test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams",
     "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
 ]
-note = "The agent's introduction into a hidden or tier group is refused as an unknown group is. The introductions route isn't on the node yet (the node API routes); pin it there with a hidden and a tier group in the recorded route vectors."
+note = "The agent's introduction in a hidden, tier or unknown group is 404 not_found."
 
 ["test_trust_rules.py::test_the_agent_token_cant_introduce_unless_its_human_allowed_it"]
 area = "trust_rules"
@@ -12247,26 +12356,33 @@ note = ""
 ["test_trust_rules.py::test_the_agent_token_cant_read_or_change_a_rule"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-rules.json#rules/agent",
+    "testdata/runtime-api-routes-rules.json#rule_commit/agent",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
     "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
 ]
-note = "The node's rule methods take &Human, so the agent can't call them (compile_fail doctests in node/api/trust.rs); the HTTP answer, 403 human_only, comes from the Python layer. Pin it in the local API's tests once it runs over the node."
+note = "Every standing-rule route answers the agent 403 human_only."
 
 ["test_trust_rules.py::test_the_claim_is_set_and_cleared_with_the_human_token"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "testdata/runtime-api-routes-knocks.json#claim_domain/good",
+    "testdata/runtime-api-routes-knocks.json#claim_domain/clear",
+    "runtime/tests/knock_lookups_vectors.rs::the_helpers_answer_as_the_pythons_do",
+]
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "harness/tests/test_rule_group_close.py::test_a_group_the_human_rejoined_isnt_closed_for_a_connection_from_before",
     "harness/tests/test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again",
 ]
-note = "The claim-domain routes aren't on the node yet (the node API routes, discovery slice). Port them with vectors: get, set, clear, and 400 for a non-string, a missing, an extra or an uppercase domain."
+note = "The human sets and clears the claim; a number, a missing domain and an extra key are 400; an uppercase domain is refused by check_claim."
 
 ["test_trust_rules.py::test_the_pinned_kind_is_only_the_rule_named_pinned"]
 area = "trust_rules"
