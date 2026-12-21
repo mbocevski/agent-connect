@@ -44,6 +44,9 @@ pub struct Rng(Source);
 enum Source {
     Os(Box<CryptoProvider>),
     Seeded(Box<Mutex<ChaCha20Rng>>),
+    /// Fails every call. **Tests only.**
+    #[cfg(any(test, feature = "test-hooks"))]
+    Failing,
 }
 
 impl Rng {
@@ -75,6 +78,16 @@ impl Rng {
         Self::seeded(full)
     }
 
+    /// A source that fails every call, as one that can't be read does: for
+    /// tests of what a failed source leaves behind (nothing is generated, and
+    /// no value stands in for it). **Tests only**; only with the `test-hooks`
+    /// feature, which release builds leave off.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn failing_for_test() -> Self {
+        Self(Source::Failing)
+    }
+
     /// A seeded RNG for test key material: `SHA-256(test_seed() ‖ label)`.
     /// The same label gives the same keys within one run, and a run can be
     /// reproduced with `AC_TEST_SEED`. **Tests only.**
@@ -101,6 +114,8 @@ impl Rng {
                 buf.copy_from_slice(&bytes);
             }
             Source::Seeded(m) => m.lock().map_err(|_| Error::Rng)?.fill_bytes(buf),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Source::Failing => return Err(Error::Rng),
         }
         Ok(())
     }
@@ -122,6 +137,8 @@ impl fmt::Debug for Rng {
         f.write_str(match self.0 {
             Source::Os(_) => "Rng(os)",
             Source::Seeded(_) => "Rng(seeded)",
+            #[cfg(any(test, feature = "test-hooks"))]
+            Source::Failing => "Rng(failing)",
         })
     }
 }
@@ -148,6 +165,18 @@ impl OpenMlsRand for Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source that fails gives an error for every call and leaves the buffer
+    /// it was given untouched: no value of it can be taken for randomness.
+    #[test]
+    fn a_failing_source_gives_an_error_and_no_bytes() {
+        let rng = Rng::failing_for_test();
+        assert_eq!(rng.array::<16>(), Err(Error::Rng));
+        let mut buf = [0xa5u8; 32];
+        assert_eq!(rng.fill(&mut buf), Err(Error::Rng));
+        assert_eq!(buf, [0xa5u8; 32]);
+        assert_eq!(format!("{rng:?}"), "Rng(failing)");
+    }
 
     #[test]
     fn seeded_rng_is_reproducible() {

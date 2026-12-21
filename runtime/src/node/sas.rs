@@ -666,6 +666,67 @@ pub(super) mod tests {
         n
     }
 
+    /// A random source that fails stops a SAS start for good: the route
+    /// answers an error, and nothing is left of the run, in memory or in the
+    /// store (no run, no queued ceremony message, no event), so no id made
+    /// of nothing is ever kept or sent.
+    #[tokio::test]
+    async fn a_failing_random_source_leaves_no_run_and_queues_nothing() {
+        /// The store's tables of the ceremony.
+        const SAS_TABLES: [&str; 3] = ["sas_answered", "sas_sent", "sas_warnings"];
+        let (_dir, mut node, group) = node();
+        with_peer(&node, &group);
+        node.sas_ids = agentconnect_core::rng::Rng::failing_for_test();
+        let token = "human token";
+        let human = HumanDigest::for_tests(token);
+        let human = human.admit(token).unwrap();
+        let before = (
+            count(&node, "SELECT COUNT(*) FROM outbox"),
+            count(&node, "SELECT COUNT(*) FROM events"),
+        );
+        let sas_rows: std::collections::BTreeMap<_, _> = SAS_TABLES
+            .into_iter()
+            .map(|t| (t, count(&node, &format!("SELECT COUNT(*) FROM {t}"))))
+            .collect();
+        let e = node
+            .sas_start(&human, &group, &peer(), None, false)
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+        assert_eq!(node.sas_runs().lock().unwrap().len(), 0, "no run is kept");
+        assert_eq!(
+            (
+                count(&node, "SELECT COUNT(*) FROM outbox"),
+                count(&node, "SELECT COUNT(*) FROM events"),
+            ),
+            before,
+            "nothing is queued or recorded"
+        );
+        for table in SAS_TABLES {
+            assert_eq!(
+                count(&node, &format!("SELECT COUNT(*) FROM {table}")),
+                sas_rows[table],
+                "{table} is as it was"
+            );
+        }
+        // Each stored message is read, not matched as text: every one has a
+        // message id, and none an empty one.
+        let rows = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query("SELECT payload FROM outbox", &[]))
+            .unwrap();
+        assert!(!rows.is_empty(), "the fixture queued messages to look at");
+        for row in rows {
+            let SqlValue::Text(payload) = &row[0] else {
+                panic!("a payload is text")
+            };
+            let payload: Value = serde_json::from_str(payload).unwrap();
+            let id = payload.get("msg_id").and_then(Value::as_str);
+            assert!(id.is_some_and(|id| !id.is_empty()), "a message id: {id:?}");
+        }
+    }
+
     /// A run started in a step that then fails is put back with the step
     /// ([`InTx::step`]), even though the transaction around it commits; the
     /// transaction is left as if it never touched the runs. Nested: an inner
