@@ -15,7 +15,12 @@ use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::send::BoxFuture;
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use super::Watch;
 use super::params::Params;
+use super::router::Polls;
 
 /// A routed request, admitted, with its body read.
 pub(super) struct Request<'r> {
@@ -27,6 +32,13 @@ pub(super) struct Request<'r> {
     pub body: Json,
     /// Its `Accept` header.
     pub accept: &'r str,
+    /// Its client leaving and the server stopping, for a route that waits.
+    pub watch: &'r Watch,
+    /// The long polls waiting per token, which a route that waits joins.
+    pub polls: &'r Arc<Polls>,
+    /// Set by a route whose client left while it waited: it is answered
+    /// nothing (`DeliveryPoll.run`'s `None`).
+    pub departed: AtomicBool,
 }
 
 /// What a route answers: its JSON, or a refusal.
@@ -91,7 +103,7 @@ route_groups! {
 
     connections,
 
-    // deliveries
+    deliveries,
 
     groups,
 
@@ -173,6 +185,7 @@ mod tests {
     #[tokio::test]
     async fn each_name_is_served_by_the_group_that_lists_it() {
         let (_dir, node, _) = crate::node::test_support::node();
+        let (watch, polls) = (Watch::detached(), Arc::new(Polls::default()));
         let lister = |name: &str| {
             GROUPS
                 .iter()
@@ -185,6 +198,9 @@ mod tests {
                 params: Params::new(&[], &[]),
                 body: Json::Object(Vec::new()),
                 accept: "",
+                watch: &watch,
+                polls: &polls,
+                departed: AtomicBool::new(false),
             };
             let by = servers(&node, &entry.handler, &request);
             let want: Vec<&str> = lister(&entry.handler).into_iter().collect();
@@ -238,6 +254,7 @@ mod tests {
     #[tokio::test]
     async fn a_human_only_handler_refuses_any_other_caller() {
         let (_dir, node, _) = crate::node::test_support::node();
+        let (watch, polls) = (Watch::detached(), Arc::new(Polls::default()));
         let human_only: Vec<_> = super::super::routes::table()
             .iter()
             .filter(|e| e.human && served().contains(&e.handler.as_str()))
@@ -256,6 +273,9 @@ mod tests {
                     params: Params::new(&path, &[]),
                     body: Json::Object(Vec::new()),
                     accept: "",
+                    watch: &watch,
+                    polls: &polls,
+                    departed: AtomicBool::new(false),
                 };
                 let served = serve(&node, &entry.handler, &request).expect("bound");
                 let refused = served.await.expect_err(&entry.handler);

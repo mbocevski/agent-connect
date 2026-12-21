@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": false,
+"delivery_queue": false,
 "setup": [
 ],
 "cases": [

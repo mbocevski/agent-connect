@@ -1476,8 +1476,8 @@ pub(super) mod tests {
         target: &str,
         body: &Value,
     ) -> (u16, Value) {
-        use crate::api_server::Routes as _;
         use crate::api_server::head::{end_of_head, parse};
+        use crate::api_server::{Routes as _, Watch};
 
         let body = body.to_string();
         let text = format!(
@@ -1491,8 +1491,14 @@ pub(super) mod tests {
             Ok(found) => found,
             Err(refused) => return (refused.status, Value::Null),
         };
-        let answer = router.run(found, body.into_bytes()).await;
-        (answer.status, Value::from(&answer.payload))
+        // A detached call is always answered: no client leaves it.
+        match router
+            .run(found, body.into_bytes(), Watch::detached())
+            .await
+        {
+            Some(answer) => (answer.status, Value::from(&answer.payload)),
+            None => (0, Value::Null),
+        }
     }
 
     /// A whole comparison driven through the local API's router, as the

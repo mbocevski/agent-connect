@@ -1494,7 +1494,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "(after a crash) is not queued again. Only the lease that took them may: also "
         "after its 120 seconds ran out, unless another caller took them since. "
         "`acked` counts those acknowledged; `refused` lists the ids the lease doesn't "
-        "hold (never leased, leased again, or already acknowledged).",
+        "hold (never leased, leased again, or already acknowledged), as given. Ids are "
+        "compared as numbers: `007` is delivery 7.",
         request={"lease": "str", "ids": ["str"]},
         response={"acked": "int", "refused": ["str"]},
     ),
@@ -2529,8 +2530,11 @@ class ApiServer:
         ids = b.get("ids")
         if not isinstance(ids, list) or not all(isinstance(x, str) and x.isdigit() for x in ids):
             raise ApiError(400, "bad_request", "ids must be a list of delivery ids")
-        done = {str(d) for d in queue.ack(lease, [int(x) for x in ids])}
-        return {"acked": len(done), "refused": [x for x in ids if x not in done]}
+        # Compared as numbers: "007" is delivery 7, acked and not refused.
+        numbers = [int(x) for x in ids]
+        done = set(queue.ack(lease, numbers))
+        refused = [x for x, n in zip(ids, numbers, strict=True) if n not in done]
+        return {"acked": len(done), "refused": refused}
 
     # -- HTTP --------------------------------------------------------------
 

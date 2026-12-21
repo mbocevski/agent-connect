@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use agentconnect_runtime::api_server::gate::OpenGate;
 use agentconnect_runtime::api_server::head::{Head, MAX_HEADER};
-use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server};
+use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server, Watch};
 use agentconnect_runtime::platform::{FakeClock, ManualTimer};
 use agentconnect_runtime::send::BoxFuture;
 use serde_json::Value;
@@ -33,7 +33,7 @@ impl Routes for Refusing {
         ))
     }
 
-    fn run(&self, (): (), _: Vec<u8>) -> BoxFuture<'_, Answer> {
+    fn run(&self, (): (), _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
         unreachable!("every route is refused")
     }
 }

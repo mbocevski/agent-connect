@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": true,
+"delivery_queue": false,
 "setup": [
 ["INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, purpose, fields) VALUES ('pinned', 'pinned', 1, ?, ?, ?, 'standard', NULL, ?)",[1735689600,1735689600,"{\"lifetime_secs\": null, \"new_per_day\": 20, \"new_per_hour\": 5, \"open_at_once\": 10}","{\"entries\": [{\"fingerprint\": \"00000000000000000000000000000000\", \"label\": \"someone else\"}]}"]],
 ["INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, last_own_commit_at) VALUES (?, 'second', 'p', 'a', 'active', ?, ?)",["AAAAAAAAAAAAAAAAAAAAAA",1735689600,1735689600]],

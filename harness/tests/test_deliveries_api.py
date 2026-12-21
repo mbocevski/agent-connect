@@ -107,6 +107,22 @@ async def test_a_long_poll_returns_leases_and_acks(cluster: Cluster) -> None:
             assert refused.status_code == 400
 
 
+async def test_an_id_written_with_leading_zeros_is_acked_and_not_refused(cluster: Cluster) -> None:
+    """The ack compares the ids it takes as numbers: one written another
+    way is the same delivery, acked once and never listed as refused."""
+    owner, peer, gid, queue = await owner_and_peer(cluster)
+    async with client(owner) as api:
+        polling = asyncio.ensure_future(api.get("/v0/deliveries", params={"timeout": 60}))
+        await until(lambda: queue.waiting == 1)
+        send(peer, gid, "hello")
+        data = (await asyncio.wait_for(polling, WAIT)).json()
+        (item,) = data["deliveries"]
+        padded = f"00{item['delivery_id']}"
+        body = {"lease": data["lease"], "ids": [padded]}
+        acked = (await api.post("/v0/deliveries/ack", json=body)).json()
+        assert acked == {"acked": 1, "refused": []}
+
+
 async def test_a_caller_that_leaves_leases_nothing(cluster: Cluster) -> None:
     owner, peer, gid, queue = await owner_and_peer(cluster)
     async with client(owner) as api:

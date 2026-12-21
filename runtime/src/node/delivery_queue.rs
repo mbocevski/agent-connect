@@ -34,6 +34,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .bind_store(Arc::new(NodeStore(Arc::downgrade(self))));
         Arc::clone(&self.delivery_queue)
     }
+
+    /// Whether the delivery queue is one of the adapters the node started
+    /// (`ApiServer._queue`): the deliveries routes take from it, and answer
+    /// 409 `no_deliveries` without it. An adapter merely named `mcp` isn't
+    /// the queue.
+    #[must_use]
+    pub fn serves_deliveries(&self) -> bool {
+        self.adapters.registry().is_some_and(|r| r.queue)
+    }
+
+    /// The delivery queue if it is one of the node's adapters
+    /// ([`Node::serves_deliveries`]): registered, so its store is bound.
+    pub(crate) fn served_queue(&self) -> Option<Arc<DeliveryQueue<M>>> {
+        self.serves_deliveries()
+            .then(|| Arc::clone(&self.delivery_queue))
+    }
 }
 
 #[cfg(test)]
