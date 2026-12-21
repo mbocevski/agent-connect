@@ -29,7 +29,10 @@
 //!   messages leave the queue inside that step's transaction
 //!   ([`Adapter::withdraw_in`]): gone with its commit, back with its
 //!   rollback, so the agent can't take one in between. Their leases are
-//!   forgotten once the step commits.
+//!   forgotten once the step commits. A delivery is queued only while it
+//!   may still reach the agent ([`crate::node::deliverable_in`]), checked
+//!   in the insert's own transaction: one the worker checked before a
+//!   revoke committed, and hands over after it, isn't queued.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -278,9 +281,25 @@ impl<M: Timer> DeliveryQueue<M> {
         let payload = payloads::message_payload(view, delivery);
         let key = payloads::delivery_key(&payload);
         let addressed = matches!(delivery.get("addressed_to_me"), Some(Json::Bool(true)));
+        let text = |of: Option<&Json>| match of {
+            Some(Json::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let group = text(view.get("group_id"));
+        let sender = delivery.get("sender");
+        let identity = text(sender.and_then(|s| s.get("identity")));
+        let instance = text(sender.and_then(|s| s.get("instance_id")));
+        let msg_id = text(delivery.get("msg_id"));
+        // Checked in the insert's own transaction: a revoke that committed
+        // since the worker's check withdrew nothing of it, and dropped its
+        // row, so it isn't queued (it is acknowledged: nothing is left to
+        // deliver); one that commits after finds the row and withdraws it.
         let added = self.tx(|tx| {
-            Ok(!queue::handled_has(tx, &key)?
-                && queue::add(tx, &self.name, &key, &payload, QUEUE_KEEP, addressed)?)
+            Ok(
+                crate::node::deliverable_in(&*tx, &group, &identity, &instance, &msg_id)?
+                    && !queue::handled_has(tx, &key)?
+                    && queue::add(tx, &self.name, &key, &payload, QUEUE_KEEP, addressed)?,
+            )
         })?;
         if added {
             self.changed.notify_waiters();

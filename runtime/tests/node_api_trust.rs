@@ -810,8 +810,17 @@ fn the_keeper_meets_the_withdraw_contract() {
 async fn revoking(
     adapters: Vec<Arc<dyn Adapter>>,
 ) -> (tempfile::TempDir, Arc<Native>, String, String) {
+    revoking_with(|_| adapters).await
+}
+
+/// [`revoking`], with the adapters `make` gives for the node (one of its
+/// own, such as its SSE hub).
+async fn revoking_with(
+    make: impl FnOnce(&Arc<Native>) -> Vec<Arc<dyn Adapter>>,
+) -> (tempfile::TempDir, Arc<Native>, String, String) {
     let (dir, node, token, group) = opened_with_rules();
     let node = Arc::new(node);
+    let adapters = make(&node);
     let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
     let settings = Settings {
         timeout: Duration::from_secs(10),
@@ -1181,6 +1190,51 @@ async fn a_revoke_that_fails_after_the_context_went_keeps_the_context() {
         inbox_states(&node)[0],
         ("m-brought".into(), "pending".into())
     );
+    node.stop().await;
+}
+
+/// A delivery the worker checked before its sender's revoke committed, and
+/// hands to the node's delivery queue after it: the revoke's withdraw found
+/// nothing of it, so the queue must not take it in now, or the agent would
+/// take a revoked sender's message.
+#[tokio::test]
+async fn a_delivery_handed_over_after_its_senders_revoke_isnt_queued() {
+    let mut queue = None;
+    let (_dir, node, token, group) = revoking_with(|node| {
+        let made = node.delivery_queue();
+        queue = Some(Arc::clone(&made));
+        vec![made as Arc<dyn Adapter>]
+    })
+    .await;
+    let queue = queue.unwrap();
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    let view = Json::from(&serde_json::json!({
+        "group_id": group, "name": "g", "purpose": "p", "epoch": 1,
+        "floor": "open", "floor_holder": null,
+    }));
+    let delivery = Json::from(&serde_json::json!({
+        "group_id": group, "msg_id": "m-brought", "kind": "a2a.message",
+        "body": {"parts": [{"text": "hi"}]},
+        "sender": {"identity": PEER, "instance_id": BROUGHT, "display_name": null,
+                   "verified": false, "trust": "unverified", "anchor": null},
+        "to": ["*"], "addressed_to_me": true, "scope": "g", "trust_state": {},
+        "origin": "agent", "hop": 0, "inner": {}, "untrusted": true,
+        "frame_text": true, "tier": null,
+    }));
+    // Acknowledged (its inbox row was dropped), and nothing queued.
+    assert_eq!(queue.deliver(&view, &delivery).outcome.await, Outcome::Ack);
+    let queued = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT seq FROM adapter_events WHERE adapter = 'mcp'", &[]))
+        .unwrap();
+    assert!(queued.is_empty(), "a revoked sender's message was queued");
     node.stop().await;
 }
 

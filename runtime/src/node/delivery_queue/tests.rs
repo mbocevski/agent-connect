@@ -160,6 +160,7 @@ async fn the_queue_keeps_its_rows_as_the_python_queue_does() {
             "deliver" => {
                 let view = Json::from(&step["view"]);
                 let delivery = Json::from(&step["delivery"]);
+                pending_row(&node, &delivery);
                 let outcome = queue.deliver(&view, &delivery).outcome.await;
                 assert_eq!(outcome, Outcome::Ack, "{label}");
                 json!("ack")
@@ -258,11 +259,37 @@ fn message(n: u32, group: &str, sender: &str, instance: &str) -> Json {
 
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 
-async fn put(queue: &Queue, n: u32, sender: &str, instance: &str) {
-    let outcome = queue
-        .deliver(&view(GROUP), &message(n, GROUP, sender, instance))
-        .outcome
-        .await;
+/// The pending inbox row a worker hands `delivery` over from: the queue
+/// takes a delivery in only while its row is pending and its sender's
+/// connection isn't ending (`deliverable_in`).
+fn pending_row(node: &TestNode, delivery: &Json) {
+    let text = |v: Option<&Json>| match v {
+        Some(Json::String(s)) => SqlValue::Text(s.clone()),
+        _ => SqlValue::Null,
+    };
+    let sender = delivery.get("sender");
+    let row = [
+        text(sender.and_then(|s| s.get("identity"))),
+        text(delivery.get("msg_id")),
+        text(delivery.get("group_id")),
+        SqlValue::Text(crate::pyjson::dumps(delivery)),
+    ];
+    in_store(node, &mut |tx| {
+        tx.execute(
+            "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+             VALUES (?, ?, ?, ?, 'pending', 0) \
+             ON CONFLICT (sender, msg_id) DO UPDATE SET state = 'pending'",
+            &row,
+        )
+        .map(drop)
+    })
+    .unwrap();
+}
+
+async fn put(node: &TestNode, queue: &Queue, n: u32, sender: &str, instance: &str) {
+    let delivery = message(n, GROUP, sender, instance);
+    pending_row(node, &delivery);
+    let outcome = queue.deliver(&view(GROUP), &delivery).outcome.await;
     assert_eq!(outcome, Outcome::Ack);
 }
 
@@ -293,9 +320,9 @@ fn takeable(node: &Arc<TestNode>, queue: &Arc<Queue>) -> Takeable {
 async fn a_withdrawal_in_the_step_keeps_the_contract() {
     for commit in [true, false] {
         let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
-        put(&queue, 1, "ac:v0:peer", "p1").await;
-        put(&queue, 2, "ac:v0:other", "o1").await;
-        put(&queue, 3, "ac:v0:peer", "p2").await;
+        put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+        put(&node, &queue, 2, "ac:v0:other", "o1").await;
+        put(&node, &queue, 3, "ac:v0:peer", "p2").await;
         let all = takeable(&node, &queue);
         let n2 = Arc::clone(&node);
         let in_tx =
@@ -323,7 +350,7 @@ async fn a_withdrawal_in_the_step_keeps_the_contract() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_back_withdrawal_leaves_the_lease_acking() {
     let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     let batch = queue
         .take(&Ask::default(), std::future::pending())
         .await
@@ -353,8 +380,8 @@ async fn a_rolled_back_withdrawal_leaves_the_lease_acking() {
 /// holds, nor a message's payload.
 #[tokio::test(flavor = "current_thread")]
 async fn a_batchs_debug_shows_no_lease_or_payload() {
-    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
-    put(&queue, 7, "ac:v0:peer", "p1").await;
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 7, "ac:v0:peer", "p1").await;
     let batch = queue
         .take(&Ask::default(), std::future::pending())
         .await
@@ -374,7 +401,7 @@ async fn a_batchs_debug_shows_no_lease_or_payload() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_committed_withdrawal_leaves_its_holder_nothing() {
     let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     let batch = queue
         .take(&Ask::default(), std::future::pending())
         .await
@@ -398,7 +425,7 @@ async fn a_committed_withdrawal_leaves_its_holder_nothing() {
 /// `MAX_WAIT_SECS`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_take_waits_for_a_message_until_its_deadline() {
-    let (_dir, _node, queue, timer) = queue_at(1_735_689_600);
+    let (_dir, node, queue, timer) = queue_at(1_735_689_600);
     let ask = Ask {
         wait_secs: 30.0,
         ..Ask::default()
@@ -408,7 +435,7 @@ async fn a_take_waits_for_a_message_until_its_deadline() {
     while queue.waiting() == 0 {
         tokio::task::yield_now().await;
     }
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     let batch = waiting.await.unwrap().unwrap();
     assert_eq!(batch.items.len(), 1, "woken by the delivery");
     // Nothing queued: it answers empty at its deadline, never past
@@ -455,7 +482,7 @@ async fn a_take_waits_for_a_message_until_its_deadline() {
 /// nothing and isn't counted as waiting any more.
 #[tokio::test(flavor = "current_thread")]
 async fn close_stop_and_a_dropped_take_lease_nothing() {
-    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
     let ask = Ask {
         wait_secs: 60.0,
         ..Ask::default()
@@ -487,7 +514,7 @@ async fn close_stop_and_a_dropped_take_lease_nothing() {
     dropped.abort();
     let _ = dropped.await;
     assert_eq!(queue.waiting(), 0, "a dropped take isn't waiting");
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     assert_eq!(queue.leased_now(), Vec::<i64>::new(), "nothing leased");
     let mut waiters = Vec::new();
     for _ in 0..3 {
@@ -552,9 +579,9 @@ async fn a_wait_that_isnt_a_number_of_seconds_answers_as_pythons_does() {
 /// A limit of 0 takes one, and one past `MAX_BATCH` takes `MAX_BATCH`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_takes_limit_is_clamped() {
-    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
     for n in 0..u32::try_from(MAX_BATCH).unwrap() + 2 {
-        put(&queue, n, "ac:v0:peer", "p1").await;
+        put(&node, &queue, n, "ac:v0:peer", "p1").await;
     }
     let zero = Ask {
         limit: 0,
@@ -647,8 +674,8 @@ async fn a_delivery_without_a_kind_is_acknowledged_and_not_queued() {
 /// and the lease that does hold the message still acks it.
 #[tokio::test(flavor = "current_thread")]
 async fn an_empty_lease_acks_nothing() {
-    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     let batch = queue
         .take(&Ask::default(), std::future::pending())
         .await
@@ -663,7 +690,7 @@ async fn an_empty_lease_acks_nothing() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_ack_between_the_steps_commit_and_its_forget_finds_nothing() {
     let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     let batch = queue
         .take(&Ask::default(), std::future::pending())
         .await
@@ -728,8 +755,8 @@ async fn a_stopped_nodes_queue_retries_and_answers_empty() {
 /// The queue's `Debug` shows no lease token it holds.
 #[tokio::test(flavor = "current_thread")]
 async fn the_queues_debug_shows_no_lease() {
-    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
-    put(&queue, 1, "ac:v0:peer", "p1").await;
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
     let batch = queue
         .take(&Ask::default(), std::future::pending())
         .await
