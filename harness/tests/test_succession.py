@@ -319,7 +319,6 @@ async def test_an_own_vote_commits_the_pair_it_completes_not_the_first(
         assert succeeded["voters"] == sorted([c.me, d.me])
 
 
-@pytest.mark.rust_pending(TIMERS)
 async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
 ) -> None:
