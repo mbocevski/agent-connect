@@ -24,10 +24,13 @@ from __future__ import annotations
 import asyncio
 import io
 import random
+import shutil
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -57,7 +60,7 @@ from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, on_free_port
 from agentconnect_harness.rust_node import POLL as RUST_POLL
-from agentconnect_harness.rust_node import ApiCallError, RustNode
+from agentconnect_harness.rust_node import ApiCallError, RustNode, socket_request
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -507,6 +510,36 @@ class Node:
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
+    def token(self, scope: str = "human") -> str:
+        """The scope's token, read from its file as a client reads it."""
+        name = HUMAN_TOKEN_FILE if scope == "human" else API_TOKEN_FILE
+        return (self.config.data_dir / name).read_text(encoding="ascii").strip()
+
+    async def request(
+        self, method: str, path: str, body: Any = None, *, token: str | None
+    ) -> tuple[int, dict[str, Any]]:
+        """One request over the node's socket, as a client sends it: the
+        answer's status and JSON. The node must serve its local API
+        (``serve_api``); it is served on this test's own loop, so a read
+        that blocks on it would never be answered."""
+        if not self.serve_api:
+            msg = f"node {self.name} doesn't serve its local API: start it with serve_api=True"
+            raise RuntimeError(msg)
+        return await socket_request(self.config.socket_path, method, path, body, token=token)
+
+    async def api(
+        self, method: str, path: str, body: Any = None, *, scope: str = "human"
+    ) -> dict[str, Any]:
+        """Call the node's local API with the scope's token; an error
+        answer raises :class:`ApiCallError`."""
+        status, answer = await self.request(method, path, body, token=self.token(scope))
+        if status != HTTPStatus.OK:
+            raise ApiCallError(status, answer)
+        return answer
+
+    async def status(self) -> dict[str, Any]:
+        return await self.api("GET", "/v0/status")
+
     async def create_group(self, name: str, purpose: str = "") -> str:
         return self.daemon.create_group(name, purpose)
 
@@ -768,6 +801,14 @@ class Cluster:
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
         self._proxies: list[RelayProxy] = []
+        # The sockets of the Python nodes that serve their local API: a short
+        # path, as a Unix socket's must be, made on the first such node.
+        self._sockdir: Path | None = None
+
+    def _socket(self, name: str) -> Path:
+        if self._sockdir is None:
+            self._sockdir = Path(tempfile.mkdtemp(prefix="ac-"))
+        return self._sockdir / f"{name}.sock"
 
     async def node(  # noqa: PLR0913
         self,
@@ -797,18 +838,20 @@ class Cluster:
                 not self.rust_wired
                 or identity_of is not None
                 or make_adapters
-                or serve_api
                 or options is not None
                 or overrides
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, extra adapters, the Python server, Options
-                # seams and other config.
+                # replicas, extra adapters, Options seams and other config.
+                # It always serves its local API, so ``serve_api`` asks for
+                # nothing more there.
                 raise RustRuntimeMissingError
             return await self._rust_node(name, auto_approve, default_adapter, data_dir)
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
+        if serve_api and "api_socket" not in overrides:
+            overrides["api_socket"] = self._socket(name)
         if identity_of is not None:
             secret = identity_of.daemon.keystore.get("identity")
             if secret is None:
@@ -1049,3 +1092,5 @@ class Cluster:
                 await p.stop()
         finally:
             watchdog.cancel()
+            if self._sockdir is not None:
+                shutil.rmtree(self._sockdir, ignore_errors=True)
