@@ -277,12 +277,7 @@ fn a_file_is_checked_on_the_handle_it_is_read_from() {
         ensure(d.path(), start()).unwrap();
         let path = d.path().join(name);
         std::fs::remove_file(&path).unwrap();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         let dir_path = d.path().to_owned();
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

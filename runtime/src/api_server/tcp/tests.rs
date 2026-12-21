@@ -511,3 +511,34 @@ async fn a_renewal_that_cant_write_is_tried_again() {
     }
     up.server.stop().await;
 }
+
+/// A plaintext request on the TLS port fails the handshake: it is never
+/// answered in HTTP, the sign a client would take for a server that
+/// doesn't speak TLS.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plaintext_request_gets_no_http_answer() {
+    let up = up();
+    let mut raw = TcpStream::connect((HOST, up.port)).await.unwrap();
+    let head = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", up.port);
+    raw.write_all(head.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let _ = raw.read_to_end(&mut got).await;
+    assert!(!got.starts_with(b"HTTP/"), "{} bytes, HTTP", got.len());
+    up.server.stop().await;
+}
+
+/// Stopping the server while a connection is still in its handshake
+/// closes it with nothing written, and the stop doesn't wait for it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_closes_a_connection_in_its_handshake_silently() {
+    let up = up();
+    let mut raw = TcpStream::connect((HOST, up.port)).await.unwrap();
+    // The renewal's sleep, and this connection's deadline.
+    while up.timer.waiting() < 2 {
+        tokio::task::yield_now().await;
+    }
+    up.server.stop().await;
+    let mut got = Vec::new();
+    let _ = raw.read_to_end(&mut got).await;
+    assert!(got.is_empty(), "{} bytes answered", got.len());
+}

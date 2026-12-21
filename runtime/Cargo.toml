@@ -95,6 +95,9 @@ agentconnect-runtime = { path = ".", features = ["testing"] }
 # SasNonce::from_bytes, to replay recorded nonces (tests/sas_runs_vectors.rs).
 agentconnect-core = { workspace = true, features = ["test-hooks"] }
 agentconnect-relay = { path = "../relay" }
+# mkfifo, for a FIFO in a certificate file's place: on macOS too, where
+# rustix has no mkfifoat (api_server::tls's tests).
+nix = { workspace = true, features = ["fs"] }
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
