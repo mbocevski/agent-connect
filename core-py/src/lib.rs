@@ -2279,12 +2279,34 @@ fn supports_protocol(v: u32) -> bool {
     core::supports_protocol(v)
 }
 
+/// **Tests only** (the test-hooks build): with `AC_TEST_NODE_LOG=1` when
+/// the extension loads, every record a node logs at info or above goes to
+/// stderr as one JSON line, redacted as the runtime redacts it
+/// (`agentconnect_runtime::log`: identifiers as hid tags, content fields
+/// replaced). Unstamped: a test node's time is the clock its test drives,
+/// and the lines are in the order they were written. Without the feature
+/// neither this nor the variable's name is in the extension
+/// (scripts/check_wheel_hooks.py fails a wheel that has it).
+#[cfg(feature = "test-hooks")]
+fn log_nodes_to_stderr_if_asked() {
+    if std::env::var_os("AC_TEST_NODE_LOG").is_some_and(|v| v == "1") {
+        let collector = agentconnect_runtime::log::Collector::new(
+            tracing::Level::INFO,
+            |record: agentconnect_runtime::log::Record| eprintln!("{}", record.line("")),
+        );
+        // Already set in this process (a second load): the first one stays.
+        let _ = tracing::subscriber::set_global_default(collector);
+    }
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // A panic is reported by its thread and location only: its message can
     // carry data (`agentconnect_core::panic`).
     core::panic::install_hook(core::panic::report_to_stderr);
+    #[cfg(feature = "test-hooks")]
+    log_nodes_to_stderr_if_asked();
     m.add("PROTOCOL_VERSION", core::PROTOCOL_VERSION)?;
     m.add("CIPHERSUITE_V0", core::CIPHERSUITE_V0)?;
     m.add("PADDING_BUCKETS", core::padding::BUCKETS.to_vec())?;

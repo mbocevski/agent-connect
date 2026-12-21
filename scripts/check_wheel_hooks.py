@@ -11,9 +11,10 @@ the module function ``_authorize_for_testing``, the node's drop gate,
 ``Node._inbox_state_for_testing``, ``_BUILT_FROM_FOR_TESTING``, the directory
 the extension was built from, which a release wheel must not carry, and a
 test node's seed and clock, ``Node._open_for_testing`` and
-``Node._advance_for_testing``). Release and reproducible builds leave the
-feature off; this checks the built extension, which names every binding it
-exports.
+``Node._advance_for_testing``), and the switch that writes a node's log
+records to stderr, ``AC_TEST_NODE_LOG``. Release and reproducible builds
+leave the feature off; this checks the built extension, which names every
+binding it exports and every string it reads.
 
 usage: scripts/check_wheel_hooks.py WHEEL [WHEEL ...]
 """
@@ -43,6 +44,10 @@ TEST_HOOKS = (
     b"_inbox_state_for_testing",
 )
 
+#: Strings only the ``test-hooks`` build carries that no binding exports:
+#: the environment variable that turns on a node's log records on stderr.
+TEST_STRINGS = (b"AC_TEST_NODE_LOG",)
+
 
 def hooks_in(wheel: Path) -> list[str]:
     """The test-only hooks the wheel's native extension exports."""
@@ -52,7 +57,7 @@ def hooks_in(wheel: Path) -> list[str]:
             if "_native" not in name or not name.endswith((".so", ".pyd", ".dylib")):
                 continue
             data = z.read(name)
-            found += [h.decode() for h in TEST_HOOKS if h in data]
+            found += [h.decode() for h in (*TEST_HOOKS, *TEST_STRINGS) if h in data]
     return found
 
 

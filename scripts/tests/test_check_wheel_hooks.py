@@ -103,6 +103,20 @@ def test_the_node_inbox_read_fails_a_wheel(tmp_path: Path) -> None:
     assert check.main([str(hooked)]) == 1
 
 
+def test_the_node_log_switch_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "log.whl", b"\x7fELF AC_TEST_NODE_LOG")
+    assert check.hooks_in(hooked) == ["AC_TEST_NODE_LOG"]
+    assert check.main([str(hooked)]) == 1
+
+
+def test_the_development_build_carries_the_test_strings() -> None:
+    """The strings the check looks for besides the bindings are in the
+    extension the test environment built."""
+    native = Path(ac._native.__file__).read_bytes()
+    for text in check.TEST_STRINGS:
+        assert text in native, text
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""
