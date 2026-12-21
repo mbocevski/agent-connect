@@ -132,6 +132,9 @@ enum Job {
         method: &'static str,
         args: (Option<String>, String),
         label: String,
+        /// A delivery's `(group, sender, instance, msg_id)`, checked at
+        /// its start (`Boundary::deliverable`); `None` for an event.
+        due: Option<[String; 4]>,
         reported: oneshot::Sender<Reported>,
         /// Sent (or dropped) once the handler's task has ended.
         stopped: oneshot::Sender<()>,
@@ -147,10 +150,20 @@ enum Job {
     Cancel(Py<PyAny>),
 }
 
+/// Whether a delivery may still reach the agent, asked of the node at its
+/// handler's start (`Node::deliverable`): `(group, sender, its instance,
+/// msg_id)`; `Err` when the node can't tell (stopping, its store busy past
+/// the wait), and the hand-over is retried.
+pub(super) type Deliverable = Arc<dyn Fn(&str, &str, &str, &str) -> Result<bool, ()> + Send + Sync>;
+
 /// What the dispatcher and the node's Python adapters share.
 pub(super) struct Boundary {
     event_loop: Py<PyAny>,
     bridge: Py<PyModule>,
+    /// The node's check, run at each delivery's start on the loop thread:
+    /// a revoke that committed after the worker's own check, and withdrew
+    /// nothing of it, keeps it from the handler.
+    deliverable: Option<Deliverable>,
     dispatch: Mutex<Option<mpsc::Sender<Job>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Handlers started and not yet reported (cancelled ones included).
@@ -167,7 +180,7 @@ impl Boundary {
     /// # Errors
     ///
     /// `RuntimeError` with no running loop, or a thread that can't start.
-    pub(super) fn start(py: Python<'_>) -> PyResult<Arc<Self>> {
+    pub(super) fn start(py: Python<'_>, deliverable: Option<Deliverable>) -> PyResult<Arc<Self>> {
         let event_loop = py
             .import("asyncio")?
             .call_method0("get_running_loop")
@@ -189,6 +202,7 @@ impl Boundary {
         let boundary = Arc::new(Self {
             event_loop,
             bridge,
+            deliverable,
             dispatch: Mutex::new(Some(tx)),
             thread: Mutex::new(None),
             live: AtomicU64::new(0),
@@ -328,6 +342,7 @@ impl PyNodeAdapter {
         method: &'static str,
         args: (Option<String>, String),
         label: String,
+        due: Option<[String; 4]>,
         outcome_of: fn(&Reported) -> Outcome,
     ) -> Handover {
         let (reported_tx, reported_rx) = oneshot::channel();
@@ -338,6 +353,7 @@ impl PyNodeAdapter {
             method,
             args,
             label,
+            due,
             reported: reported_tx,
             stopped: stopped_tx,
             call: call_tx,
@@ -372,6 +388,8 @@ impl PyNodeAdapter {
 fn delivered(r: &Reported) -> Outcome {
     match (r.0.as_str(), r.1.as_deref()) {
         ("ok", Some("ack")) => Outcome::Ack,
+        // The start check refused it: its row was dropped, nothing to do.
+        ("dropped", _) => Outcome::Ack,
         _ => Outcome::Retry,
     }
 }
@@ -441,26 +459,27 @@ impl Adapter for PyNodeAdapter {
     }
 
     fn deliver(&self, view: &View, delivery: &Json) -> Handover {
-        let msg_id = match delivery {
-            Json::Object(fields) => fields
-                .iter()
-                .find(|(k, _)| k == "msg_id")
-                .and_then(|(_, v)| match v {
-                    Json::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default(),
+        let text = |of: Option<&Json>| match of {
+            Some(Json::String(s)) => s.clone(),
             _ => String::new(),
         };
+        let msg_id = text(delivery.get("msg_id"));
+        let sender = delivery.get("sender");
+        let due = [
+            text(view.get("group_id")),
+            text(sender.and_then(|s| s.get("identity"))),
+            text(sender.and_then(|s| s.get("instance_id"))),
+            msg_id.clone(),
+        ];
         let label = format!("{}:{msg_id}", self.name);
         let args = (Some(pyjson::dumps(view)), pyjson::dumps(delivery));
-        self.hand("deliver_json", args, label, delivered)
+        self.hand("deliver_json", args, label, Some(due), delivered)
     }
 
     fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
         let label = format!("{}:{}", self.name, event.event_id);
         let args = (view.map(pyjson::dumps), event_text(event));
-        self.hand("event_json", args, label, notified)
+        self.hand("event_json", args, label, None, notified)
     }
 
     fn idle(&self) -> BoxFuture<()> {
@@ -505,6 +524,7 @@ fn prepare<'py>(
     method: &str,
     args: (Option<String>, String),
     label: String,
+    due: Option<[String; 4]>,
     reported: oneshot::Sender<Reported>,
     stopped: oneshot::Sender<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -542,11 +562,34 @@ fn prepare<'py>(
             Ok(handler.bind(py).call1(args.clone())?.unbind())
         },
     )?;
+    let check = match (due, &boundary.deliverable) {
+        (Some(due), Some(deliverable)) => {
+            let deliverable = Arc::clone(deliverable);
+            PyCFunction::new_closure(
+                py,
+                None,
+                None,
+                move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<bool> {
+                    let [group, sender, instance, msg_id] = &due;
+                    // Rule 2: the GIL goes before the node's store is asked.
+                    a.py()
+                        .detach(|| deliverable(group, sender, instance, msg_id))
+                        .map_err(|()| {
+                            PyRuntimeError::new_err(
+                                "the node couldn't tell whether it is still due",
+                            )
+                        })
+                },
+            )?
+            .into_any()
+        }
+        _ => py.None().into_bound(py),
+    };
     boundary
         .bridge
         .bind(py)
         .getattr("Call")?
-        .call1((factory, done, py.None(), label, true))
+        .call1((factory, done, check, label, true))
 }
 
 /// One batch, on the dispatcher thread with the GIL: each hand-over
@@ -562,11 +605,12 @@ fn run_batch(py: Python<'_>, boundary: &Arc<Boundary>, batch: Vec<Job>) {
                 method,
                 args,
                 label,
+                due,
                 reported,
                 stopped,
                 call,
             } => match prepare(
-                py, boundary, &adapter, method, args, label, reported, stopped,
+                py, boundary, &adapter, method, args, label, due, reported, stopped,
             ) {
                 Ok(c) => {
                     if let Ok(start) = c.getattr("start") {

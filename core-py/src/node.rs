@@ -214,6 +214,10 @@ pub struct Node {
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
     manual: Option<Arc<agentconnect_runtime::platform::ManualTimer>>,
+    /// The host's Python adapters as the node registered them, for
+    /// [`Node::_hand_over_for_testing`].
+    #[cfg(feature = "test-hooks")]
+    python_adapters: Mutex<Vec<Arc<dyn Adapter>>>,
 }
 
 /// What [`Node::open`] reads the config from, as the host gave it.
@@ -286,6 +290,8 @@ impl Opening<'_> {
             boundary: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             manual: None,
+            #[cfg(feature = "test-hooks")]
+            python_adapters: Mutex::new(Vec::new()),
         })
     }
 }
@@ -421,6 +427,37 @@ impl Node {
         py.detach(|| testing::inbox_state(&node, sender, msg_id))
     }
 
+    /// **Tests only** (the `test-hooks` build): hand the registered Python
+    /// adapter `name` one delivery (`view` and `delivery` as JSON text),
+    /// as the delivery worker does after its own check; the awaitable
+    /// resolves to `"ack"` or `"retry"`.
+    #[cfg(feature = "test-hooks")]
+    fn _hand_over_for_testing<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        view: &str,
+        delivery: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let parse = |text: &str| {
+            agentconnect_runtime::pyjson::loads(text.as_bytes(), 64)
+                .map_err(|_| PyValueError::new_err("not JSON"))
+        };
+        let (view, delivery) = (parse(view)?, parse(delivery)?);
+        let adapter = lock(&self.python_adapters)
+            .iter()
+            .find(|a| a.name() == name)
+            .cloned()
+            .ok_or_else(|| PyValueError::new_err("no Python adapter of that name"))?;
+        let outcome = adapter.deliver(&view, &delivery).outcome;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(match outcome.await {
+                agentconnect_runtime::delivery::Outcome::Ack => "ack",
+                agentconnect_runtime::delivery::Outcome::Retry => "retry",
+            })
+        })
+    }
+
     /// This node's identity.
     #[getter]
     fn me(&self) -> PyResult<String> {
@@ -478,7 +515,17 @@ impl Node {
         let python = if adapters.is_empty() {
             None
         } else {
-            let boundary = adapters::Boundary::start(py)?;
+            // Each delivery is checked again at its handler's start, on the
+            // loop thread: the worker's check came earlier, in a step of its
+            // own, and a revoke may have committed since.
+            let weak = Arc::downgrade(&node);
+            let deliverable: adapters::Deliverable =
+                Arc::new(move |group, sender, instance, msg_id| {
+                    let node = weak.upgrade().ok_or(())?;
+                    node.deliverable(group, sender, instance, msg_id)
+                        .map_err(drop)
+                });
+            let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
                 adapters::register_all(py, &adapters, &boundary).and_then(|registered| {
                     let mut names = std::collections::HashSet::new();
@@ -539,6 +586,8 @@ impl Node {
             (Vec::new(), Vec::new())
         };
         if let Some(registered) = python {
+            #[cfg(feature = "test-hooks")]
+            lock(&self.python_adapters).clone_from(&registered);
             adapters.extend(registered);
             names = self.config.adapter_names();
         }

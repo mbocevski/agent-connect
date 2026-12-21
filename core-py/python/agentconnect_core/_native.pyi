@@ -168,6 +168,10 @@ class Node:
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
         """**Tests only**: the state of the inbox row recorded under
         ``(sender, msg_id)``, or ``None``. A read only."""
+    def _hand_over_for_testing(self, name: str, view: str, delivery: str) -> Awaitable[str]:
+        """**Tests only**: hand the registered Python adapter ``name`` one
+        delivery (JSON text), as the delivery worker does after its own
+        check: ``"ack"`` or ``"retry"``."""
     @property
     def me(self) -> str: ...
     @property
