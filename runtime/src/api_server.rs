@@ -19,6 +19,13 @@
 //! server stops, and then answers at once. Its client is watched only once
 //! it asks, so a route that doesn't ask never reads past its body.
 //!
+//! A route may instead hand its connection to a stream ([`Watch::stream`],
+//! the event stream): the server writes the stream's head, then each of its
+//! frames as it comes, until the stream ends, the client sends a byte or
+//! leaves, a write fails, or the server stops. What the route kept with the
+//! stream ([`Watch::keep`], its request's place among its token's) is
+//! dropped with it, however it ends.
+//!
 //! Nothing of a request or an answer is logged: only that a connection was
 //! evicted, or that a route failed by its kind.
 
@@ -136,14 +143,41 @@ pub trait Routes: Send + Sync + 'static {
     -> BoxFuture<'_, Option<Answer>>;
 }
 
+/// What a stream writes: each frame as it comes, `None` once it has ended
+/// (its subscriber dropped for reading too slowly). Dropping it ends it.
+pub trait Frames: Send {
+    /// Its next frame, waiting for one.
+    fn next(&mut self) -> BoxFuture<'_, Option<Vec<u8>>>;
+}
+
+/// What the server writes before a stream's frames (`SseStream.run`'s
+/// head, and the comment that says it is connected).
+pub const STREAM_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+cache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n";
+
+/// A stream a route handed its connection to, and what lives as long as
+/// it does.
+pub struct Streamed {
+    frames: Box<dyn Frames>,
+    kept: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+impl std::fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Streamed")
+    }
+}
+
 /// What a running route may wait on besides its own work: its client
 /// leaving, and the server stopping (`DeliveryPoll`'s `reader.read(1)` and
-/// `stopping`).
+/// `stopping`); and where it may hand its connection to a stream.
 pub struct Watch {
     /// Asks the server to watch the client, once.
     ask: Mutex<Option<oneshot::Sender<()>>>,
     gone: watch::Receiver<bool>,
     stop: watch::Receiver<bool>,
+    /// The stream the route handed its connection to, if it did.
+    streamed: Arc<Mutex<Option<Streamed>>>,
 }
 
 impl std::fmt::Debug for Watch {
@@ -178,6 +212,29 @@ impl Watch {
         }
     }
 
+    /// Hand the connection to `frames` (`SseStream`): the route's answer
+    /// is then not written, and the server writes the stream instead.
+    pub fn stream(&self, frames: Box<dyn Frames>) {
+        *lock(&self.streamed) = Some(Streamed {
+            frames,
+            kept: Vec::new(),
+        });
+    }
+
+    /// Whether the route handed its connection to a stream.
+    #[must_use]
+    pub fn streaming(&self) -> bool {
+        lock(&self.streamed).is_some()
+    }
+
+    /// Keep `what` for as long as the stream lives, if the route handed
+    /// its connection to one; dropped now otherwise.
+    pub fn keep(&self, what: Box<dyn std::any::Any + Send>) {
+        if let Some(streamed) = lock(&self.streamed).as_mut() {
+            streamed.kept.push(what);
+        }
+    }
+
     /// A watch a test drives: `true` on the first sender has the client
     /// leave, on the second stops the server.
     #[cfg(test)]
@@ -188,6 +245,7 @@ impl Watch {
             ask: Mutex::new(None),
             gone,
             stop,
+            streamed: Arc::default(),
         };
         (watch, left, stopping)
     }
@@ -202,6 +260,7 @@ impl Watch {
             ask: Mutex::new(None),
             gone,
             stop,
+            streamed: Arc::default(),
         }
     }
 }
@@ -363,6 +422,14 @@ fn now_ms(timer: &impl Timer) -> u64 {
 }
 
 /// How reading a request ended short of its answer.
+/// What a request's route answered: an answer to write, or a stream to
+/// write its frames, `past` when the client had sent bytes past its
+/// request (it left, as the Python's buffered `reader.read(1)` sees it).
+enum Reply {
+    Answer(Answer),
+    Stream(Streamed, bool),
+}
+
 enum Cut {
     /// Answer this.
     Answer(Answer),
@@ -431,7 +498,12 @@ async fn answer_on<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
         () = stopped => Err(Cut::Closed),
     };
     let answer = match finished {
-        Ok(answer) | Err(Cut::Answer(answer)) => Some(answer),
+        Ok(Reply::Stream(streamed, past)) => {
+            unpend(shared, id);
+            stream_out(shared, stream, streamed, past).await;
+            return;
+        }
+        Ok(Reply::Answer(answer)) | Err(Cut::Answer(answer)) => Some(answer),
         Err(Cut::Evicted) => {
             tracing::info!("api_connection_evicted");
             Some(Answer::error(503, "busy", "too many unfinished requests"))
@@ -445,6 +517,54 @@ async fn answer_on<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         let _ = stream.shutdown().await;
     }
+}
+
+/// Write `streamed` on `stream` (`SseStream.run`): its head, then each
+/// frame as it comes, until the stream ends, the client sends a byte or
+/// leaves (at once when it had sent bytes past its request), a write fails,
+/// or the server stops, which also ends a write the client isn't reading.
+/// The stream, and what was kept with it, is dropped however it ends.
+async fn stream_out<R: Routes, M: Timer, S: AsyncRead + AsyncWrite + Unpin>(
+    shared: &Shared<R, M>,
+    stream: S,
+    mut streamed: Streamed,
+    past: bool,
+) {
+    let (mut read, mut write) = tokio::io::split(stream);
+    let stopping = |shared: &Shared<R, M>| {
+        let mut stop = shared.stop.clone();
+        async move {
+            if stop.wait_for(|s| *s).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let opened = tokio::select! {
+        written = write.write_all(STREAM_HEAD) => written.is_ok(),
+        () = stopping(shared) => false,
+    };
+    if opened && !past {
+        let mut one = [0u8; 1];
+        loop {
+            tokio::select! {
+                frame = streamed.frames.next() => {
+                    let Some(frame) = frame else { break };
+                    let written = tokio::select! {
+                        written = write.write_all(&frame) => written.is_ok(),
+                        () = stopping(shared) => false,
+                    };
+                    if !written {
+                        break;
+                    }
+                }
+                // A byte, its end or a failure: the client left.
+                _ = read.read(&mut one) => break,
+                () = stopping(shared) => break,
+            }
+        }
+    }
+    drop(streamed);
+    let _ = write.shutdown().await;
 }
 
 /// Count a new connection as pending, making one give way if the limits
@@ -539,7 +659,7 @@ async fn request<R: Routes, M: Timer, S: AsyncRead + Unpin>(
     id: u64,
     started: SystemTime,
     evicted: &mut oneshot::Receiver<()>,
-) -> Result<Answer, Cut> {
+) -> Result<Reply, Cut> {
     let head_by = started + Duration::from_millis(HEADER_TIMEOUT_MS);
     let all_by = started + Duration::from_millis(READ_TIMEOUT_MS);
     let mut buf = Vec::new();
@@ -586,10 +706,12 @@ async fn request<R: Routes, M: Timer, S: AsyncRead + Unpin>(
     let route = routed.map_err(Cut::Answer)?;
     let (ask, asked) = oneshot::channel();
     let (left, gone) = watch::channel(false);
+    let streamed = Arc::default();
     let watch = Watch {
         ask: Mutex::new(Some(ask)),
         gone,
         stop: shared.stop.clone(),
+        streamed: Arc::clone(&streamed),
     };
     let run = shared.routes.run(route, body, watch);
     // The client is read only once its route asks: a byte, its end or a
@@ -604,10 +726,14 @@ async fn request<R: Routes, M: Timer, S: AsyncRead + Unpin>(
         }
         std::future::pending::<()>().await;
     };
-    tokio::select! {
-        answer = run => answer.ok_or(Cut::Closed),
-        () = watching => Err(Cut::Closed),
-    }
+    let answer = tokio::select! {
+        answer = run => answer.ok_or(Cut::Closed)?,
+        () = watching => return Err(Cut::Closed),
+    };
+    Ok(match lock(&streamed).take() {
+        Some(stream) => Reply::Stream(stream, past),
+        None => Reply::Answer(answer),
+    })
 }
 
 #[cfg(test)]
@@ -1212,6 +1338,200 @@ mod tests {
         let mut answer = String::new();
         s.read_to_string(&mut answer).await.unwrap();
         assert_eq!(json_of(&answer), "[\"POST\", \"/v0/x\", \"hi\"]");
+        up.server.stop().await;
+    }
+
+    /// Hands its connection to frames the test sends, keeping a guard with
+    /// them: `dropped` counts the frames and the guard as each is dropped.
+    struct Streamer {
+        frames: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>>>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    struct Fed {
+        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    impl Frames for Fed {
+        fn next(&mut self) -> BoxFuture<'_, Option<Vec<u8>>> {
+            Box::pin(async move { self.rx.recv().await })
+        }
+    }
+
+    impl Drop for Fed {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Guard(Arc<AtomicU64>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Routes for Streamer {
+        type Route = ();
+
+        fn route(&self, _: &Head, _: &Conn) -> Result<(), Answer> {
+            Ok(())
+        }
+
+        fn run(&self, (): (), _: Vec<u8>, watch: Watch) -> BoxFuture<'_, Option<Answer>> {
+            Box::pin(async move {
+                let rx = lock(&self.frames).take().expect("one stream");
+                watch.stream(Box::new(Fed {
+                    rx,
+                    dropped: Arc::clone(&self.dropped),
+                }));
+                watch.keep(Box::new(Guard(Arc::clone(&self.dropped))));
+                Some(Answer::error(
+                    500,
+                    "unwritten",
+                    "a stream's answer isn't written",
+                ))
+            })
+        }
+    }
+
+    struct StreamUp {
+        _dir: tempfile::TempDir,
+        server: Server,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    fn stream_up() -> StreamUp {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let server = Server::start(
+            &dir.path().join("s.sock"),
+            Streamer {
+                frames: Arc::new(Mutex::new(Some(rx))),
+                dropped: Arc::clone(&dropped),
+            },
+            Arc::new(gate::OpenGate),
+            timer,
+        )
+        .unwrap();
+        StreamUp {
+            _dir: dir,
+            server,
+            tx,
+            dropped,
+        }
+    }
+
+    const STREAM_GET: &[u8] = b"GET /v0/events HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n";
+
+    /// The stream and what was kept with it are both dropped: no sleep,
+    /// the tasks run until they have been.
+    async fn until_dropped(dropped: &AtomicU64) {
+        while dropped.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Read from `s` until it has `want` bytes.
+    async fn read_exactly(s: &mut UnixStream, want: usize) -> Vec<u8> {
+        let mut got = vec![0u8; want];
+        s.read_exact(&mut got).await.unwrap();
+        got
+    }
+
+    /// A stream is written as the Python's: its head, then each frame as it
+    /// comes; it ends when its frames do, and the connection closes with
+    /// the stream and what was kept with it dropped.
+    #[tokio::test]
+    async fn a_stream_writes_its_head_then_each_frame_until_it_ends() {
+        let up = stream_up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        s.write_all(STREAM_GET).await.unwrap();
+        assert_eq!(read_exactly(&mut s, STREAM_HEAD.len()).await, STREAM_HEAD);
+        up.tx.send(b"id: 1\n\n".to_vec()).unwrap();
+        assert_eq!(read_exactly(&mut s, 7).await, b"id: 1\n\n");
+        up.tx.send(b"id: 2\n\n".to_vec()).unwrap();
+        drop(up.tx);
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"id: 2\n\n");
+        until_dropped(&up.dropped).await;
+        up.server.stop().await;
+    }
+
+    /// A byte from the client, or its leaving, ends its stream: nothing more
+    /// is written, and the stream and what was kept with it are dropped.
+    #[tokio::test]
+    async fn a_clients_byte_or_leaving_ends_its_stream() {
+        for leave in [false, true] {
+            let up = stream_up();
+            let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+            s.write_all(STREAM_GET).await.unwrap();
+            read_exactly(&mut s, STREAM_HEAD.len()).await;
+            if leave {
+                drop(s);
+            } else {
+                s.write_all(b"x").await.unwrap();
+                let mut rest = Vec::new();
+                s.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.is_empty(), "nothing past the head");
+            }
+            until_dropped(&up.dropped).await;
+            up.server.stop().await;
+        }
+    }
+
+    /// A client gone while a frame is written to it: the write fails, and
+    /// the stream ends with what was kept dropped.
+    #[tokio::test]
+    async fn a_client_gone_mid_frame_ends_its_stream() {
+        let up = stream_up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        s.write_all(STREAM_GET).await.unwrap();
+        read_exactly(&mut s, STREAM_HEAD.len()).await;
+        drop(s);
+        // Larger than the socket's buffers: the write can't finish into a
+        // closed peer.
+        up.tx.send(vec![b'x'; 4 << 20]).unwrap();
+        until_dropped(&up.dropped).await;
+        up.server.stop().await;
+    }
+
+    /// The server's stop ends a stream, even one blocked writing a frame
+    /// its client isn't reading: the stop completes, and what was kept is
+    /// dropped.
+    #[tokio::test]
+    async fn the_servers_stop_ends_a_stream_even_one_its_client_isnt_reading() {
+        let up = stream_up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        s.write_all(STREAM_GET).await.unwrap();
+        read_exactly(&mut s, STREAM_HEAD.len()).await;
+        up.tx.send(vec![b'x'; 4 << 20]).unwrap();
+        up.server.stop().await;
+        until_dropped(&up.dropped).await;
+        drop(s);
+    }
+
+    /// Bytes past the request count as the client going: the stream ends
+    /// right after its head, as the Python's buffered `reader.read(1)`
+    /// sees them at once.
+    #[tokio::test]
+    async fn bytes_past_the_request_end_a_stream_after_its_head() {
+        let up = stream_up();
+        let mut s = UnixStream::connect(up.server.path()).await.unwrap();
+        let mut request = STREAM_GET.to_vec();
+        request.push(b'x');
+        s.write_all(&request).await.unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, STREAM_HEAD);
+        until_dropped(&up.dropped).await;
         up.server.stop().await;
     }
 

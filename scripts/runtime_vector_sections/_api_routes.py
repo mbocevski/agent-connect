@@ -19,8 +19,8 @@ A case's ``kind``:
 - ``rust_differs``: a deliberate difference, the Rust answer in ``rust``
   (an integer past an ``i64``, which the Python takes and its store can't
   bind: a 500 there, a 400 on the node).
-- ``not_ported``: the Python serves it, the node doesn't yet (a seam, or
-  the event stream): it answers ``501 not_ported``, and the case turns
+- ``not_ported``: the Python serves it, the node doesn't yet (a seam):
+  it answers ``501 not_ported``, and the case turns
   ``same`` with the port that serves it.
 
 A case's ``drawn`` names the answer's keys whose values are fresh random

@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::Watch;
 use super::params::Params;
-use super::router::Polls;
+use super::router::{Polls, Streams};
 
 /// A routed request, admitted, with its body read.
 pub(super) struct Request<'r> {
@@ -36,6 +36,10 @@ pub(super) struct Request<'r> {
     pub watch: &'r Watch,
     /// The long polls waiting per token, which a route that waits joins.
     pub polls: &'r Arc<Polls>,
+    /// The event streams open per token, which a stream joins.
+    pub streams: &'r Arc<Streams>,
+    /// Its `Last-Event-ID` header, if it has one.
+    pub last_event_id: Option<&'r str>,
     /// Set by a route whose client left while it waited: it is answered
     /// nothing (`DeliveryPoll.run`'s `None`).
     pub departed: AtomicBool,
@@ -186,6 +190,7 @@ mod tests {
     async fn each_name_is_served_by_the_group_that_lists_it() {
         let (_dir, node, _) = crate::node::test_support::node();
         let (watch, polls) = (Watch::detached(), Arc::new(Polls::default()));
+        let streams = Arc::new(Streams::default());
         let lister = |name: &str| {
             GROUPS
                 .iter()
@@ -200,6 +205,8 @@ mod tests {
                 accept: "",
                 watch: &watch,
                 polls: &polls,
+                streams: &streams,
+                last_event_id: None,
                 departed: AtomicBool::new(false),
             };
             let by = servers(&node, &entry.handler, &request);
@@ -255,6 +262,7 @@ mod tests {
     async fn a_human_only_handler_refuses_any_other_caller() {
         let (_dir, node, _) = crate::node::test_support::node();
         let (watch, polls) = (Watch::detached(), Arc::new(Polls::default()));
+        let streams = Arc::new(Streams::default());
         let human_only: Vec<_> = super::super::routes::table()
             .iter()
             .filter(|e| e.human && served().contains(&e.handler.as_str()))
@@ -275,6 +283,8 @@ mod tests {
                     accept: "",
                     watch: &watch,
                     polls: &polls,
+                    streams: &streams,
+                    last_event_id: None,
                     departed: AtomicBool::new(false),
                 };
                 let served = serve(&node, &entry.handler, &request).expect("bound");

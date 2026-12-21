@@ -199,6 +199,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         self.api_tx(|mut tx| answer(&mut tx, reader, after, group))
     }
+
+    /// Whether `caller` may stream `group`'s items (`ApiServer._events`):
+    /// a group the node has, and, for the restricted tier's token, one of
+    /// the tier's; for the agent's, one not hidden from it (an approved
+    /// knock's group before the knocker is in, a tier group).
+    ///
+    /// # Errors
+    ///
+    /// 404 `not_found` for any other, as for an unknown one; 500
+    /// `internal` when the store fails.
+    pub fn stream_group(&self, caller: &Caller<'_>, group: &str) -> Result<(), ApiError> {
+        use crate::emit::Recording as _;
+        let known = self
+            .api_tx(|tx| crate::store::groups::get(&*tx, group))?
+            .is_some();
+        let failed = |f: crate::inbound::Failure| super::internal(&f.reason);
+        let shown = known
+            && match caller {
+                Caller::Restricted => self.visible_to_restricted(group).map_err(failed)?,
+                Caller::Agent => !self.hidden_from_agent(Some(group)).map_err(failed)?,
+                Caller::Human(_) => true,
+            };
+        if shown {
+            Ok(())
+        } else {
+            Err(refuse(404, "not_found", "no such group"))
+        }
+    }
 }
 
 #[cfg(test)]

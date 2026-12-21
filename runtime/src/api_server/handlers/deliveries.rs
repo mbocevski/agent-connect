@@ -222,7 +222,7 @@ mod tests {
     use super::*;
     use crate::api_server::Watch;
     use crate::api_server::params::Params;
-    use crate::api_server::router::Polls;
+    use crate::api_server::router::{Polls, Streams};
     use crate::delivery::{Adapter, Settings};
     use crate::delivery_queue::{ADAPTER_NAME, QUEUE_KEEP};
     use crate::node::api::Caller;
@@ -269,6 +269,7 @@ mod tests {
         body: Json,
         watch: Watch,
         polls: Arc<Polls>,
+        streams: Arc<Streams>,
     }
 
     impl Call {
@@ -278,6 +279,7 @@ mod tests {
                 body,
                 watch,
                 polls: Arc::clone(polls),
+                streams: Arc::default(),
             }
         }
 
@@ -289,6 +291,8 @@ mod tests {
                 accept: "",
                 watch: &self.watch,
                 polls: &self.polls,
+                streams: &self.streams,
+                                last_event_id: None,
                 departed: AtomicBool::new(false),
             }
         }

@@ -198,6 +198,64 @@ impl Drop for WaitSlot {
     }
 }
 
+/// The event streams one token may hold open at once, its own scope's
+/// (agent, human, restricted tier). The Python lets a token hold as many as
+/// its requests in flight, and an OS user 16 in the separate-OS-user mode;
+/// the node keeps a stream's subscriber, up to about 11 000 items each, so
+/// it caps them per scope as it caps the long polls. Three scopes of four
+/// is at most twelve streams in all, under the Python's sixteen per user,
+/// so no per-user count is kept.
+pub const MAX_STREAMS: usize = 4;
+
+/// The event streams open, per token scope (`ApiServer._streams`): a
+/// stream takes a [`StreamSlot`] before it subscribes.
+#[derive(Debug, Default)]
+pub struct Streams(Caps);
+
+/// One event stream counted against its token's [`MAX_STREAMS`], until it
+/// is dropped, however it ends.
+#[derive(Debug)]
+pub struct StreamSlot {
+    streams: Arc<Streams>,
+    scope: Scope,
+}
+
+impl Streams {
+    /// A place for one more stream of `caller`'s token, or 503 `busy` if
+    /// [`MAX_STREAMS`] of them are open already.
+    ///
+    /// # Errors
+    ///
+    /// 503 `busy`.
+    pub fn open(self: &Arc<Self>, caller: &Caller<'_>) -> Result<StreamSlot, ApiError> {
+        let scope = Scope::of(caller);
+        if self
+            .0
+            .of(scope)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_STREAMS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(ApiError::new(
+                503,
+                "busy",
+                format!("{MAX_STREAMS} event streams of this token are open already"),
+            ));
+        }
+        Ok(StreamSlot {
+            streams: Arc::clone(self),
+            scope,
+        })
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.streams.0.of(self.scope).fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A request's bearer token as the Python reads it: `Bearer` in any case,
 /// then everything after the first space; `None` if that isn't there.
 #[must_use]
@@ -230,8 +288,10 @@ pub struct Routed {
     /// Its `Accept` header.
     pub accept: String,
     /// Its `Last-Event-ID` header.
-    pub last_event_id: String,
-    _held: Held,
+    pub last_event_id: Option<String>,
+    /// Its place among its token's requests in flight, given back when it
+    /// is dropped: with its answer, or with the stream it opened.
+    held: Held,
 }
 
 /// The router, over a node. Every handle on it (a clone) is the same
@@ -248,6 +308,8 @@ struct Shared<T: Transport + 'static, M: Timer + 'static> {
     caps: Arc<Caps>,
     /// The long polls waiting, per token.
     polls: Arc<Polls>,
+    /// The event streams open, per token and per OS user.
+    streams: Arc<Streams>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
@@ -263,6 +325,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
                 node,
                 caps: Arc::new(Caps::default()),
                 polls: Arc::new(Polls::default()),
+                streams: Arc::new(Streams::default()),
             }),
         }
     }
@@ -330,8 +393,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
             access,
             peer,
             accept: head.header("accept").unwrap_or_default().to_owned(),
-            last_event_id: head.header("last-event-id").unwrap_or_default().to_owned(),
-            _held: counted,
+            last_event_id: head.header("last-event-id").map(str::to_owned),
+            held: counted,
         })
     }
 
@@ -365,6 +428,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             accept: &routed.accept,
             watch,
             polls: &self.shared.polls,
+            streams: &self.shared.streams,
+            last_event_id: routed.last_event_id.as_deref(),
             departed: AtomicBool::new(false),
         };
         let answer = match handlers::serve(&*self.shared.node, &routed.entry.handler, &request) {
@@ -382,7 +447,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
                 &format!("{} isn't served by the node yet", routed.entry.handler),
             ),
         };
-        (!request.departed.load(Ordering::SeqCst)).then_some(answer)
+        let departed = request.departed.load(Ordering::SeqCst);
+        drop(request);
+        // A stream keeps its request counted against its token's requests
+        // for as long as it is open, as the Python's does.
+        if watch.streaming() {
+            watch.keep(Box::new(routed.held));
+        }
+        (!departed).then_some(answer)
     }
 }
 
