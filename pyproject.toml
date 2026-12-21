@@ -12,13 +12,13 @@ agentconnect-core = { "build-args" = "--features test-hooks --locked" }
 [dependency-groups]
 browser = ["playwright>=1.66.0"]
 dev = [
-    "hypothesis>=6.173.0",
+    "hypothesis>=6.177.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "pytest-timeout>=2.4.0",
     "pytest-xdist>=3.9.0",
-    "ruff>=0.17.7",
+    "ruff>=0.17.8",
     # ty is pre-1.0: pin exactly and bump deliberately (Dependabot PRs).
     "ty==0.0.112",
 ]
