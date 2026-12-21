@@ -203,10 +203,22 @@ behind_by() { gh api "repos/{owner}/{repo}/compare/$base...$head" --jq .behind_b
 # checkout, which has to stay clean). What a train that was killed left behind
 # is removed only when it carries the mark; a branch or a directory of that name
 # that doesn't is someone's, and stops the train.
+# The cargo target directory the train's worktrees go under: CARGO_TARGET_DIR if
+# it is set (a relative one is relative to the checkout the train runs in, as
+# cargo's is), else the checkout's own target/.
+target_dir() {
+    case "${CARGO_TARGET_DIR:-}" in
+        "") echo "$root/target" ;;
+        /*) echo "$CARGO_TARGET_DIR" ;;
+        *) echo "$root/$CARGO_TARGET_DIR" ;;
+    esac
+}
+
 find_checkout() {
     local own="merge-train/pr-$pr" dir
-    # Under target/: a test run builds there, and it is ignored by git.
-    checkout="$root/target/merge-train/pr-$pr"
+    # Under the target directory: a test run builds there, and it is ignored by git
+    # (or, with CARGO_TARGET_DIR, it is out of the checkout altogether).
+    checkout="$(target_dir)/merge-train/pr-$pr"
     mkdir -p "$(dirname "$checkout")"
     git worktree prune >/dev/null 2>&1 || true
     if [[ -e "$checkout" ]]; then
@@ -790,7 +802,7 @@ build_train() {
     # The time, which batch of this run it is, and its first PR.
     batches=$((batches + 1))
     name="train/$(date -u +%Y%m%d-%H%M%S)-$batches-$1"
-    dir="$root/target/merge-train/${name//\//-}"
+    dir="$(target_dir)/merge-train/${name//\//-}"
     mkdir -p "$(dirname "$dir")"
     git worktree add -q --detach "$dir" "$start" >"$log" 2>&1 || { show_log; stop_batch "couldn't make a worktree for $name"; }
     train_worktree="$dir"

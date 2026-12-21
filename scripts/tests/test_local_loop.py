@@ -66,6 +66,34 @@ def test_local_debug_builds_keep_line_tables_only(env: dict[str, str], debug: st
     assert got.stdout == debug
 
 
+@pytest.mark.skipif(JUST is None, reason="needs just")
+@pytest.mark.parametrize("recipe", ["licences", "cov-rust", "cov-py", "cov-baseline"])
+def test_recipes_write_their_reports_where_cargo_target_dir_says(
+    recipe: str, tmp_path: Path
+) -> None:
+    """The licence report and the coverage reports are written in the cargo target
+    directory, so that with CARGO_TARGET_DIR set a checkout is left with no
+    `target/` of its own to fill the disk it is on."""
+
+    def plan(env: dict[str, str]) -> str:
+        clean = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        got = subprocess.run(
+            [str(JUST), "--justfile", str(REPO / "justfile"), "--dry-run", recipe],
+            env={**clean, **env},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return got.stderr
+
+    elsewhere = tmp_path / "build"
+    moved = plan({"CARGO_TARGET_DIR": str(elsewhere)})
+    assert str(elsewhere) in moved
+    assert not re.search(r"(?<![\w/.-])target/(cov|licences)", moved), moved
+    # Without it, the reports are in `target/`, as the CI job that keeps them expects.
+    assert re.search(r"(?<![\w/.-])target/(cov|licences)/", plan({}))
+
+
 def _priorities() -> dict[str, int | None]:
     """Each pre-commit-stage hook's ``priority``."""
     found: dict[str, int | None] = {}

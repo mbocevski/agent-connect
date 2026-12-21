@@ -323,7 +323,11 @@ def train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Train:
         encoding="utf-8",
     )
     env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("GIT_") and k != "CARGO_TARGET_DIR"
+        },
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "GIT_CONFIG_GLOBAL": str(gitconfig),
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -1169,6 +1173,28 @@ def test_what_a_killed_train_left_behind_doesnt_stop_the_next(train: Train) -> N
     assert train.recipes() == ["update-branch 1", "merge 1"]
     assert train.git("branch", "--list", "merge-train/*") == ""
     assert "merge-train" not in train.git("worktree", "list")
+
+
+def test_with_a_target_directory_named_the_trains_worktrees_are_under_it(
+    train: Train, tmp_path: Path
+) -> None:
+    """The worktrees the train makes are under the cargo target directory, which
+    CARGO_TARGET_DIR moves out of the checkout, as everything else it builds: a
+    killed train's worktree there is found and cleared, and the checkout has no
+    `target/` made."""
+    shared = tmp_path / "shared-target"
+    train.env["CARGO_TARGET_DIR"] = str(shared)
+    train.prs(p1={"behind": [1]})
+    left = shared / "merge-train" / "pr-1"
+    left.parent.mkdir(parents=True)
+    train.git("worktree", "add", "-q", "-b", "merge-train/pr-1", str(left), "main")
+    train.git("config", "branch.merge-train/pr-1.mergeTrain", "true")
+    Path(train.git("rev-parse", "--absolute-git-dir", cwd=left), "merge-train").touch()
+    result = train.run("1")
+    assert result.returncode == 0, result.stderr
+    assert train.recipes() == ["update-branch 1", "merge 1"]
+    assert train.git("branch", "--list", "merge-train/*") == ""
+    assert not (train.repo / "target" / "merge-train").exists()
 
 
 def test_the_train_marks_the_branch_and_the_worktree_it_makes(train: Train) -> None:

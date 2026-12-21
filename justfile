@@ -8,6 +8,11 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Rust coverage job keeps Cargo's default, `true`).
 export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", if env("CI", "") == "" { "line-tables-only" } else { "true" })
 
+# Where the recipes write what is not the build itself (the licence report, the
+# coverage reports): in the cargo target directory, which CARGO_TARGET_DIR moves out
+# of the checkout, as the build is.
+out := env("CARGO_TARGET_DIR", "target")
+
 # Coverage gates (see TESTING.md)
 cov_python := "85"
 
@@ -58,12 +63,12 @@ deny:
 
 # Python dependency licences vs licences-py.toml (a throwaway venv, no Rust build)
 licences:
-    mkdir -p target/licences
-    uv export --all-packages --group browser --no-emit-workspace --no-hashes --frozen --quiet --format requirements-txt --output-file target/licences/requirements.txt
-    uv venv --quiet --clear target/licences/venv
-    uv pip install --quiet --python target/licences/venv -r target/licences/requirements.txt
-    uvx pip-licenses==5.5.5 --python target/licences/venv/bin/python --from=mixed --format=json --output-file target/licences/report.json
-    uv run --no-project python scripts/check_licences.py target/licences/report.json
+    mkdir -p {{out}}/licences
+    uv export --all-packages --group browser --no-emit-workspace --no-hashes --frozen --quiet --format requirements-txt --output-file {{out}}/licences/requirements.txt
+    uv venv --quiet --clear {{out}}/licences/venv
+    uv pip install --quiet --python {{out}}/licences/venv -r {{out}}/licences/requirements.txt
+    uvx pip-licenses==5.5.5 --python {{out}}/licences/venv/bin/python --from=mixed --format=json --output-file {{out}}/licences/report.json
+    uv run --no-project python scripts/check_licences.py {{out}}/licences/report.json
 
 # Fast test tier (< 60 s): unit, property, contract
 test: contract test-rust test-py
@@ -210,26 +215,26 @@ cov: cov-rust cov-py
 
 # Coverage floors and the ratchet against coverage-baseline.json (the Rust components by source line, scripts/cov_ratchet.py)
 cov-rust: _cov-rust-run
-    uv run --no-project python scripts/cov_ratchet.py check --old core=target/cov/core.json --old runtime=target/cov/runtime.json --old relay=target/cov/relay.json --old directory=target/cov/directory.json core=target/cov/core.lcov runtime=target/cov/runtime.lcov relay=target/cov/relay.lcov directory=target/cov/directory.lcov
+    uv run --no-project python scripts/cov_ratchet.py check --old core={{out}}/cov/core.json --old runtime={{out}}/cov/runtime.json --old relay={{out}}/cov/relay.json --old directory={{out}}/cov/directory.json core={{out}}/cov/core.lcov runtime={{out}}/cov/runtime.lcov relay={{out}}/cov/relay.lcov directory={{out}}/cov/directory.lcov
 
 cov-py: _cov-py-run
-    uv run --no-project python scripts/cov_ratchet.py check python=target/cov/python.json
+    uv run --no-project python scripts/cov_ratchet.py check python={{out}}/cov/python.json
 
 # Rewrite coverage-baseline.json from a fresh run. Commit it in the PR that raises coverage.
 cov-baseline: _cov-rust-run _cov-py-run
-    uv run --no-project python scripts/cov_ratchet.py update core=target/cov/core.lcov runtime=target/cov/runtime.lcov relay=target/cov/relay.lcov directory=target/cov/directory.lcov python=target/cov/python.json
+    uv run --no-project python scripts/cov_ratchet.py update core={{out}}/cov/core.lcov runtime={{out}}/cov/runtime.lcov relay={{out}}/cov/relay.lcov directory={{out}}/cov/directory.lcov python={{out}}/cov/python.json
 
 # Each crate's tests under coverage: llvm-cov's per-function summary (the old figure) and the lcov report the ratchet reads
 _cov-rust-run:
-    mkdir -p target/cov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked --json --summary-only --output-path target/cov/core.json
-    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-core --lcov --output-path target/cov/core.lcov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked --json --summary-only --output-path target/cov/runtime.json
-    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-runtime --lcov --output-path target/cov/runtime.lcov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path target/cov/relay.json
-    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-relay --ignore-filename-regex 'main\.rs$' --lcov --output-path target/cov/relay.lcov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path target/cov/directory.json
-    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-directory --ignore-filename-regex '(main|postgres)\.rs$' --lcov --output-path target/cov/directory.lcov
+    mkdir -p {{out}}/cov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked --json --summary-only --output-path {{out}}/cov/core.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-core --lcov --output-path {{out}}/cov/core.lcov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked --json --summary-only --output-path {{out}}/cov/runtime.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-runtime --lcov --output-path {{out}}/cov/runtime.lcov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path {{out}}/cov/relay.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-relay --ignore-filename-regex 'main\.rs$' --lcov --output-path {{out}}/cov/relay.lcov
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path {{out}}/cov/directory.json
+    scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-directory --ignore-filename-regex '(main|postgres)\.rs$' --lcov --output-path {{out}}/cov/directory.lcov
 
 # Debug relay and directory binaries for the multi-node harness (a no-op when up to date)
 build-relay-dev:
@@ -251,8 +256,8 @@ test-browser: build-relay-dev
     scripts/browser-tests.sh
 
 _cov-py-run: build-relay-dev
-    mkdir -p target/cov
-    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15 --cov --cov-report=term-missing --cov-report=json:target/cov/python.json --cov-fail-under={{ cov_python }}
+    mkdir -p {{out}}/cov
+    scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15 --cov --cov-report=term-missing --cov-report=json:{{out}}/cov/python.json --cov-fail-under={{ cov_python }}
 
 
 # A user-facing branch must add a changelog fragment (changelog.d/<slug>.<section>.md); every fragment must be well formed
