@@ -450,10 +450,10 @@ impl Node {
     ///
     /// `adapters` are the host's Python adapters, each its node face
     /// (`agentconnect._node_adapter.NodeAdapter`), given each delivery and
-    /// event on the running asyncio loop the start is called from. Only an
-    /// adapter that keeps nothing registers: one with `withdraw`,
-    /// `bind_store`, `bind_clock`, `bind_deliverable` or `on_outbound` is
-    /// refused. With any, a group delivers to the adapters the config lists
+    /// event on the running asyncio loop the start is called from. One with
+    /// `withdraw`, `bind_store`, `bind_clock`, `bind_deliverable` or
+    /// `on_outbound` is refused; the refusal goes by those names only, and
+    /// keeping nothing otherwise is the adapter's author's promise. With any, a group delivers to the adapters the config lists
     /// (`daemon.adapters`, else `daemon.default_adapter`), as the Python
     /// runtime does; with none, to the delivery queue only, or to nothing.
     ///

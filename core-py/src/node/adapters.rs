@@ -22,8 +22,14 @@
 //! step that ends a connection (ADR-011's 2026-12-20 amendment), can't
 //! check a delivery is still due after an adapter's own wait, and has no
 //! adapter send. An adapter with any hook for those ([`REFUSED`]) is refused
-//! with a `ValueError` naming it and the hook, so [`Adapter::withdraw`]
-//! here truthfully gives nothing back.
+//! with a `ValueError` naming it and the hook.
+//!
+//! The refusal goes by hook name only. An adapter that keeps deliveries some
+//! other way (a list of its own, say) has none of those hooks and registers:
+//! keeping nothing is its author's promise, which the node can't check. The
+//! node never asks it to give anything back ([`Adapter::withdraw`] here
+//! gives nothing), as the Python runtime asks nothing of an adapter without
+//! `withdraw`.
 //!
 //! The adapter object is the host's face of it (`agentconnect._node_adapter`
 //! in the daemon package): JSON text in and out, so the binding needs none
@@ -477,7 +483,8 @@ impl Adapter for PyNodeAdapter {
         });
     }
 
-    /// Nothing: only an adapter that keeps nothing registers.
+    /// Nothing: an adapter with a hook for keeping is refused, and one that
+    /// keeps nonetheless has promised not to.
     fn withdraw(
         &self,
         _: &str,

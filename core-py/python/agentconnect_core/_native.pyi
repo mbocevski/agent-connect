@@ -121,7 +121,8 @@ class Runtime:
 
 class NodeAdapterFace(Protocol):
     """What ``Node.start`` takes for a Python adapter: the host's face of
-    one that keeps nothing, JSON text in and out."""
+    one that keeps nothing (a promise its author makes: the node refuses only
+    the hooks for keeping, waiting and sending), JSON text in and out."""
 
     name: str
     def capabilities_json(self) -> str: ...

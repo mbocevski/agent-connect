@@ -13,6 +13,11 @@ before handing a delivery over (``bind_deliverable``) or sends
 node can't yet take back what a Python adapter keeps inside the step that
 ends a connection, check a delivery is still due after an adapter's wait,
 or send for an adapter. The binding refuses the same hooks on the face.
+
+The refusal goes by hook name only: an adapter that keeps deliveries some
+other way (a list of its own, say) has none of those hooks and is taken.
+Keeping nothing is its author's promise, which the node can't check, and
+the node never asks it to give anything back.
 """
 
 from __future__ import annotations
@@ -51,7 +56,9 @@ class Receives(Protocol):
 
 class NodeAdapter:
     """``adapter``'s face for the Rust node. Raises ``ValueError`` for an
-    adapter that can't run on the node, naming it and the hook."""
+    adapter with a hook the node can't honour yet, naming it and the hook.
+    The refusal goes by hook name: keeping nothing otherwise is the adapter
+    author's promise."""
 
     __slots__ = ("_adapter", "name", "restricted")
 
