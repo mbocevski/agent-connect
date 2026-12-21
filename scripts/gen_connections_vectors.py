@@ -634,6 +634,38 @@ class Scenario:
         self.run("ended", args, lambda: self.in_tx(lambda: svc.connection_ended(*args)))
         args2: list[Any] = [group, stranger, "no_instance"]
         self.run("failed", args2, lambda: self.in_tx(lambda: svc.removal_failed(*args2)))
+        self.lifetimes()
+
+    def lifetimes(self) -> None:
+        """A live connection approved with two hours to run, under a rule
+        whose lifetime then changes: lowered, it ends sooner at once; raised
+        or removed, or the rule deleted, it ends when it would have. Then the
+        end comes due, and the peer is removed."""
+        svc = self.svc
+        rule: list[Any] = [
+            "INSERT OR REPLACE INTO trust_rules (name, kind, enabled, created_at, changed_at, "
+            "caps, profile, purpose, fields) VALUES ('lifetimes', 'pinned', 1, 0, 0, ?, "
+            "'standard', NULL, ?)",
+            [None, json.dumps({"identities": []})],
+        ]
+        c = self.newcomer("knock", 1, rule="lifetimes", expires_at=self.engine.clock + 7200)
+        key = [c["group_id"], c["identity"]]
+        for lifetime in (600, None, 86_400):
+            caps = {"new_per_hour": 5, "new_per_day": 20, "open_at_once": 10}
+            rule[1][0] = json.dumps(caps | {"lifetime_secs": lifetime})
+            step: list[Any] = [rule[0], list(rule[1])]
+            self.run("sql", step, lambda step=step: self.exec_sql(step))
+            self.run(
+                "ends_at",
+                key,
+                lambda: svc.ends_at(self.store.auto_connections(key[0])[key[1]]),
+            )
+        gone: list[Any] = ["DELETE FROM trust_rules WHERE name = 'lifetimes'", []]
+        self.run("sql", gone, lambda: self.exec_sql(gone))
+        self.run("ends_at", key, lambda: svc.ends_at(self.store.auto_connections(key[0])[key[1]]))
+        self.engine.clock += 7200
+        self.run("tick", [self.engine.clock], lambda: None)
+        self.run("end_due", [], svc.end_due)
 
 
 def vectors() -> dict[str, Any]:
