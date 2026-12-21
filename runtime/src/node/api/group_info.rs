@@ -523,6 +523,59 @@ mod tests {
         out.unwrap()
     }
 
+    /// A member a pin connected shows as `auto` under the `pinned` anchor;
+    /// the pin's label is the human's note and never reaches the view.
+    #[tokio::test]
+    async fn a_pins_label_stays_out_of_the_members_view() {
+        let (_dir, node, group) = node();
+        let key = node.event_rng().array::<32>().unwrap();
+        let bob = format!("ac:v0:{}", agentconnect_core::encoding::b64(&key));
+        let label = "bob's laptop";
+        let fields = serde_json::json!({"entries": [{"identity": bob, "label": label}]});
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules VALUES ('pinned', 'pinned', 1, 0, 0, '{}', 'standard', \
+                 NULL, ?)",
+                &[SqlValue::Text(fields.to_string())],
+            )?;
+            tx.execute(
+                "INSERT INTO members (group_id, identity, display_name, verified, instances) \
+                 VALUES (?, ?, 'Bob', 0, '[]')",
+                &[SqlValue::Text(group.clone()), SqlValue::Text(bob.clone())],
+            )?;
+            crate::store::trust::add_auto(
+                tx,
+                &crate::store::trust::AutoConnection {
+                    group_id: group.clone(),
+                    identity: bob.clone(),
+                    rule: "pinned".into(),
+                    anchor: "pinned".into(),
+                    via: "knock".into(),
+                    request_id: "r-1".into(),
+                    rule_hash: "h".into(),
+                    ..crate::store::trust::AutoConnection::default()
+                },
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let views = read(&node, |tx| member_views(tx, &group, "ac:v0:me", "mb-me"))
+            .ok()
+            .unwrap();
+        let shown = Value::from(&Json::Array(views));
+        let bob_view = shown
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["identity"] == bob.as_str())
+            .unwrap();
+        assert_eq!(
+            (&bob_view["trust"], &bob_view["anchor"]),
+            (&"auto".into(), &"pinned".into())
+        );
+        assert!(!shown.to_string().contains("laptop"), "{shown}");
+    }
+
     /// A leave under way whose start time wasn't kept reads as started at
     /// 0, as the Python's `int(... or 0)` reads it.
     #[tokio::test]
