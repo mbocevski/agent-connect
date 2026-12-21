@@ -952,6 +952,55 @@ mod tests {
         (0..n).fold(inner, |v, _| Value::Object(vec![("k".into(), v)]))
     }
 
+    /// A card is a peer's: what `Debug` of one of its values or fields shows is
+    /// its kind and nothing the peer wrote, so a log line that formats one
+    /// carries no part of the card.
+    #[test]
+    fn a_values_debug_names_its_kind_and_none_of_what_the_peer_wrote() {
+        let secret = "text-the-peer-wrote";
+        let text = || Value::Text(secret.into());
+        for (value, kind) in [
+            (Value::Null, "Null"),
+            (Value::Bool(true), "Bool"),
+            (Value::Number(4242.5), "Number"),
+            (text(), "Text"),
+            (Value::List(vec![text()]), "List"),
+            (Value::Object(vec![(secret.into(), text())]), "Object"),
+        ] {
+            assert_eq!(format!("{value:?}"), kind);
+        }
+    }
+
+    #[test]
+    fn a_slots_debug_names_its_kind_and_none_of_what_the_peer_wrote() {
+        let secret = "text-the-peer-wrote";
+        let text = || secret.to_string();
+        let message = || Parsed::new(Msg::AgentCard);
+        for (slot, kind) in [
+            (Slot::Str(text()), "Str"),
+            (Slot::Bool(true), "Bool"),
+            (Slot::Strs(vec![text()]), "Strs"),
+            (Slot::Message(message()), "Message"),
+            (Slot::Messages(vec![message()]), "Messages"),
+            (Slot::MapStr(vec![(text(), text())]), "MapStr"),
+            (Slot::MapMessage(vec![(text(), message())]), "MapMessage"),
+            (Slot::Struct(vec![(text(), Value::Text(text()))]), "Struct"),
+        ] {
+            assert_eq!(format!("{slot:?}"), kind);
+        }
+    }
+
+    /// The card's own `Debug` is its message type and no field.
+    #[test]
+    fn a_cards_debug_shows_no_field() {
+        let secret = "a-name-the-peer-chose";
+        let body = Json::Object(vec![("name".into(), Json::String(secret.into()))]);
+        let card = parse_card(&body).expect("a card with a name parses");
+        let shown = format!("{card:?}");
+        assert!(shown.contains("AgentCard"), "{shown}");
+        assert!(!shown.contains(secret), "{shown}");
+    }
+
     /// A message past the parser's depth fails, whatever it holds: a card
     /// never nests its messages so deep, but the check stays for the
     /// peer's input it guards.
