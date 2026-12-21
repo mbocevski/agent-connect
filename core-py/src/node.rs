@@ -377,15 +377,17 @@ impl Node {
     /// Raises `RuntimeError` for a node on the system clock, `ValueError`
     /// for a negative or unreadable `seconds`.
     #[cfg(feature = "test-hooks")]
-    fn _advance_for_testing(&self, seconds: f64) -> PyResult<()> {
+    fn _advance_for_testing(&self, py: Python<'_>, seconds: f64) -> PyResult<()> {
         let manual = self
             .manual
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("the node runs on the system clock"))?;
         let by = std::time::Duration::try_from_secs_f64(seconds)
             .map_err(|_| PyValueError::new_err("seconds is a duration"))?;
-        // The clock moves and every sleeper now due wakes.
-        manual.advance(by);
+        // The clock moves and every sleeper now due wakes. The timer's
+        // lock is taken without the GIL, so a thread that holds it never
+        // waits on Python.
+        py.detach(|| manual.advance(by));
         Ok(())
     }
 
