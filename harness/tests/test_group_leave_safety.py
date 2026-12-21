@@ -102,11 +102,6 @@ async def build(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node],
     return nodes, gid
 
 
-# On the rust host its leave's timeout runs on the node's own timer, whose
-# deadline isn't the test clock's yet: it passes or not by that, not by
-# what it checks, so it stays off the rust host until the test node's
-# timers follow the test clock.
-@pytest.mark.hosts("daemon", "embedded")
 async def test_an_offline_leaver_handed_ownership_keeps_its_state(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
 ) -> None:
@@ -131,11 +126,6 @@ async def test_an_offline_leaver_handed_ownership_keeps_its_state(
     await converged([a, b, c], gid)
 
 
-# Its only member that isn't leaving is the rust host's node, which commits
-# the leaves from its group timer on real time: it passes or not by load, so
-# it stays off the rust host until the test node's timers follow the test
-# clock.
-@pytest.mark.hosts("daemon", "embedded")
 async def test_an_offline_kept_owner_instance_never_times_out(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
 ) -> None:
