@@ -650,6 +650,28 @@ async fn a_pending_delivery_is_due_until_the_node_stops() {
     assert!(stopped.to_string().contains("stopping"), "{stopped}");
 }
 
+/// A check while the node is stopping, its databases still open, answers
+/// with the error too, never "not due": the adapter would take that as
+/// dropped and acknowledge a message still due.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_during_the_stop_answers_with_an_error_never_not_due() {
+    let (_dir, node, group, _timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    // Other work the stop waits for keeps it under way.
+    let other = node.track().unwrap();
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.stop().await }
+    });
+    settle().await;
+    assert!(!stopping.is_finished(), "the stop is under way");
+    assert!(node.databases().is_some(), "with the databases still open");
+    let during = node.deliverable(&group, PEER, "00", "m-0").unwrap_err();
+    assert!(during.to_string().contains("stopping"), "{during}");
+    drop(other);
+    stopping.await.unwrap();
+}
+
 /// The check waits for a store another thread holds at most its limit,
 /// then is refused as busy instead of blocking the host's loop.
 #[tokio::test(flavor = "current_thread")]
