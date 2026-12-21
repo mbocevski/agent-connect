@@ -29,18 +29,19 @@ async def test_a_request_carrying_someone_elses_key_package_is_dropped(
     cluster: Cluster, malicious_relay: Proxy, rng: random.Random, auto_approve: bool
 ) -> None:
     # V asks to join M's group; M keeps the request and never approves it,
-    # so V's KeyPackage stays unused everywhere. M and V are driven through
-    # the Python daemon's own calls; C, the target, is the host's node.
-    m = await cluster.node("m", auto_approve=False, host=cluster.python_host)
+    # so V's KeyPackage stays unused everywhere.
+    m = await cluster.node("m", auto_approve=False)
     m_relay = malicious_relay(m)
-    m_invite = await m.daemon.create_invite(m.daemon.create_group("Bait", ""))
-    v = await cluster.node("v", host=cluster.python_host)
-    await v.daemon.accept_invite(m_invite["url"])
-    await m.wait(lambda: len(m.daemon.join_approvals()) == 1)
+    bait = await m.create_group("Bait", "")
+    await m.idle()
+    m_invite = await m.create_invite(bait)
+    v = await cluster.node("v")
+    await v.accept_invite(m_invite["url"])
+    await m.adapter.wait_for(lambda: bool(m.adapter.of_type("pending_approval")))
     frame = next(
         f
         for f in m_relay.delivered
-        if f["env"].get("kind") == "join_request" and f["env"]["sender"] == v.daemon.mailbox
+        if f["env"].get("kind") == "join_request" and f["env"]["sender"] == v.mailbox
     )
     victim = json.loads(unb64(frame["env"]["ct"]))
 
@@ -66,7 +67,7 @@ async def test_a_request_carrying_someone_elses_key_package_is_dropped(
     }
     attack = json.loads(json.dumps(frame))
     env = attack["env"]
-    env["sender"] = m.daemon.mailbox  # the relay authenticated M, not V
+    env["sender"] = m.mailbox  # the relay authenticated M, not V
     env["msg_id"] = b64(rng.randbytes(16))
     env["ct"] = b64(json.dumps(forged).encode())
     if "to" in env:
@@ -84,7 +85,7 @@ async def test_a_request_carrying_someone_elses_key_package_is_dropped(
 
     # Nothing was used or remembered either: C's invite still takes a
     # genuine request, as if the forged one had never come.
-    w = await cluster.node("w", host=cluster.python_host)
+    w = await cluster.node("w")
     await w.accept_invite(c_invite["url"])
     if auto_approve:
         await w.wait(lambda: w.has_group(gid))

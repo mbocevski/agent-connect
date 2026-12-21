@@ -90,8 +90,12 @@ async def say(node: Node, gid: str, text: str, to: list[str], reply_to: str | No
 # -- scenario 7 --------------------------------------------------------------------------------
 
 
-# Every member's agent sends.
-@pytest.mark.rust_pending("the node's router doesn't serve _send yet")
+# The policy change, the agents' replies (``reply_to``, read back by
+# msg_id) and the human's resume go through the Python daemon and its agent
+# API.
+@pytest.mark.rust_pending(
+    "the policy change and the replies it sends need helpers on both node kinds"
+)
 async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pauses(
     group: GroupFixture,
 ) -> None:
