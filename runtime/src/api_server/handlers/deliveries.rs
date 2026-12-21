@@ -426,6 +426,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_queue_the_store_fails_under_answers_internal() {
+        let (_dir, node) = node(true);
+        queued(&node, "e1");
+        let polls = Arc::new(Polls::default());
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let (lease, taken) = (text(field(&answer, "lease")), ids(&answer));
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute("DROP TABLE adapter_events", &[]).map(drop))
+            .unwrap();
+        for (handler, query, json) in [
+            ("_deliveries", vec![("timeout", "0")], Json::Null),
+            ("_deliveries_ack", vec![], body(&lease, &[&taken[0]])),
+        ] {
+            let call = Call::new(&query, json, Watch::detached(), &polls);
+            let refused = serve(&*node, handler, &call.request())
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert_eq!((refused.status, refused.code.as_str()), (500, "internal"), "{handler}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_fifth_poll_of_one_token_is_busy() {
         let (_dir, node) = node(true);
         let polls = Arc::new(Polls::default());
