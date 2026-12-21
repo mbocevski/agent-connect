@@ -322,6 +322,38 @@ async fn a_scope_past_its_cap_is_answered_busy() {
     assert!(router.route(&request, &MAIN).is_ok());
 }
 
+/// A clone of a router is the same router: a request through either counts
+/// against the one cap, whichever handle it came through.
+#[tokio::test]
+async fn a_routers_clone_shares_its_caps() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let clone = router.clone();
+    let request = head(&format!(
+        "GET /v0/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        tokens.agent
+    ));
+    let mut held = Vec::new();
+    for _ in 0..MAX_AGENT_REQUESTS {
+        held.push(
+            router
+                .route(&request, &MAIN)
+                .map_err(|a| a.status)
+                .unwrap_or_else(|s| panic!("refused: {s}")),
+        );
+    }
+    assert_eq!(
+        refused(clone.route(&request, &MAIN)),
+        (503, "too many agent requests".into())
+    );
+    drop(held.pop());
+    held.push(clone.route(&request, &MAIN).map_err(|a| a.status).unwrap());
+    assert_eq!(
+        refused(router.route(&request, &MAIN)),
+        (503, "too many agent requests".into())
+    );
+}
+
 /// A human token refused for its user is logged as the Python's gate logs
 /// it, `api_human_refused` with the uid, and nothing else is: not the
 /// token, and not an agent's connection from that user.
