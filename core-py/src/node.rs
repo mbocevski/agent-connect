@@ -505,12 +505,17 @@ impl Node {
             let mut server = lock(&self.server);
             (server.take(), lock(&self.node).take())
         };
+        #[cfg(feature = "test-hooks")]
+        let manual = self.manual.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             // The server first: no request reaches a node that is stopping.
             if let Some(server) = server {
                 server.stop().await;
             }
             if let Some(node) = node {
+                #[cfg(feature = "test-hooks")]
+                stop_test_node(node, manual).await;
+                #[cfg(not(feature = "test-hooks"))]
                 stopped(node).await;
             }
             Ok(())
@@ -678,6 +683,26 @@ async fn stopped(node: Arc<Native>) {
     drop(node);
 }
 
+/// How long a test node's stop may make no progress before its manual
+/// timer is moved to the next wait due.
+#[cfg(feature = "test-hooks")]
+const DRIVE_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// [`stopped`], for a node that may run on a test's clock: its manual
+/// timer is driven while the stop is under way, so a wait on that clock in
+/// the stop (a grace for a handler that never answers) ends, and a test's
+/// teardown or the interpreter's exit doesn't wait for good.
+#[cfg(feature = "test-hooks")]
+async fn stop_test_node(
+    node: Arc<Native>,
+    manual: Option<Arc<agentconnect_runtime::platform::ManualTimer>>,
+) {
+    match manual {
+        Some(manual) => manual.drive(stopped(node), DRIVE_TICK).await,
+        None => stopped(node).await,
+    }
+}
+
 impl Drop for Node {
     /// A node dropped without being stopped is stopped here, before the
     /// drop returns: no worker is left inside SQLCipher when the
@@ -687,12 +712,17 @@ impl Drop for Node {
             Python::attach(|py| py.detach(|| rt().block_on(server.stop())));
         }
         if let Some(node) = lock(&self.node).take() {
+            #[cfg(feature = "test-hooks")]
+            let manual = self.manual.clone();
             // Without the GIL while it waits: the runtime's other tasks
             // (another binding's awaitable) may need it to finish.
             Python::attach(|py| {
                 py.detach(|| {
                     #[cfg(feature = "test-hooks")]
                     drop_gate::wait();
+                    #[cfg(feature = "test-hooks")]
+                    rt().block_on(stop_test_node(node, manual));
+                    #[cfg(not(feature = "test-hooks"))]
                     rt().block_on(stopped(node));
                 });
             });
