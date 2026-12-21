@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -284,3 +285,51 @@ def test_a_failure_is_named_as_it_happens_under_xdist(project: pytest.Pytester) 
         early.count("FAILED test_a_failure_is_named_as_it_happens_under_xdist.py::test_case[3]")
         == 1
     )
+
+
+# -- the core-py binding is the checkout's own ---------------------------------------------
+
+
+def _root_conftest():
+    spec = importlib.util.spec_from_file_location("ac_root_conftest", ROOT / "conftest.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _native(root: Path) -> str:
+    return str(root / "core-py" / "python" / "agentconnect_core" / "_native.abi3.so")
+
+
+def test_a_binding_built_from_this_checkout_is_accepted(tmp_path: Path) -> None:
+    problem = _root_conftest().core_py_build_problem
+    assert problem(_native(tmp_path), str(tmp_path / "core-py")) is None
+
+
+def test_a_binding_built_from_another_checkout_is_refused(tmp_path: Path) -> None:
+    problem = _root_conftest().core_py_build_problem
+    other = tmp_path / "other" / "core-py"
+    message = problem(_native(tmp_path / "mine"), str(other))
+    assert message is not None
+    assert str(other) in message
+    assert str(tmp_path / "mine" / "core-py") in message
+
+
+def test_a_binding_that_records_no_directory_is_not_checked(tmp_path: Path) -> None:
+    """A release build leaves the path out, so there is nothing to compare."""
+    assert _root_conftest().core_py_build_problem(_native(tmp_path), None) is None
+
+
+def test_a_binding_installed_outside_a_checkout_is_not_checked(tmp_path: Path) -> None:
+    site = tmp_path / "site-packages" / "agentconnect_core" / "_native.abi3.so"
+    assert _root_conftest().core_py_build_problem(str(site), "/elsewhere/core-py") is None
+
+
+def test_the_binding_these_tests_import_was_built_from_this_checkout() -> None:
+    from agentconnect_core import _native  # noqa: PLC0415
+
+    problem = _root_conftest().core_py_build_problem
+    assert problem(_native.__file__, _native._BUILT_FROM_FOR_TESTING) is None
+    assert Path(_native._BUILT_FROM_FOR_TESTING).resolve() == ROOT / "core-py"

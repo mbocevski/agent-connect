@@ -79,7 +79,47 @@ def _register_hypothesis_profiles() -> None:
 _register_hypothesis_profiles()
 
 
+def core_py_build_problem(native_file: str, built_from: str | None) -> str | None:
+    """Why the core-py binding at ``native_file`` was not built from this
+    checkout, or None when it was, or when nothing says.
+
+    A test build of the binding (``test-hooks``) records the directory of its
+    crate. When the binding sits in a checkout's ``core-py/python/`` (the
+    editable install ``uv sync`` makes) that is the directory it must name:
+    another one means a shared build directory or a copy handed this checkout
+    a binding made from other code, and its tests would pass or fail for that
+    code. A release build records nothing, and an install elsewhere is not
+    checked."""
+    if built_from is None:
+        return None
+    here = Path(native_file).resolve()
+    if here.parents[1].name != "python" or here.parents[2].name != "core-py":
+        return None
+    if Path(built_from).resolve() == here.parents[2]:
+        return None
+    return (
+        f"the core-py binding in {here.parents[2]} was built from {built_from}, "
+        "not from that checkout: run scripts/clean-workspace-artifacts.sh there "
+        "with its own CARGO_TARGET_DIR, then `uv sync --all-packages --reinstall-package "
+        "agentconnect-core`"
+    )
+
+
+def _check_core_py_build() -> None:
+    try:
+        from agentconnect_core import _native  # noqa: PLC0415
+    except ImportError:
+        return
+    native_file = getattr(_native, "__file__", None)
+    if native_file is None:
+        return
+    problem = core_py_build_problem(native_file, getattr(_native, "_BUILT_FROM_FOR_TESTING", None))
+    if problem is not None:
+        raise pytest.UsageError(problem)
+
+
 def pytest_configure(config: pytest.Config) -> None:
+    _check_core_py_build()
     # Under pytest-xdist every worker takes the controller's seed, so one
     # run has one seed whichever worker ran a test.
     workerinput = getattr(config, "workerinput", None)

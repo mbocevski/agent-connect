@@ -2289,6 +2289,12 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CIPHERSUITE_V0", core::CIPHERSUITE_V0)?;
     m.add("PADDING_BUCKETS", core::padding::BUCKETS.to_vec())?;
     m.add("DB_KEY_LEN", core::provider::DB_KEY_LEN)?;
+    // The directory this build was made from, so the tests can tell a binding
+    // another checkout built from their own. Only with `test-hooks`: the path
+    // names the home directory of whoever builds, which a release wheel must
+    // not carry (scripts/check_wheel_hooks.py fails a wheel that has it).
+    #[cfg(feature = "test-hooks")]
+    m.add("_BUILT_FROM_FOR_TESTING", env!("CARGO_MANIFEST_DIR"))?;
     m.add("MAX_IDENTITY_EXPORT_LEN", core::export::MAX_EXPORT_LEN)?;
     m.add(
         "DEFAULT_LEDGER_CAPACITY",

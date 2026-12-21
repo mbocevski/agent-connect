@@ -82,6 +82,14 @@ def test_the_runtime_thread_hook_fails_a_wheel(tmp_path: Path) -> None:
     assert check.main([str(hooked)]) == 1
 
 
+def test_the_build_directory_fails_a_wheel(tmp_path: Path) -> None:
+    """The directory the extension was built from names the builder's home
+    directory: a wheel that exports it fails."""
+    hooked = _wheel(tmp_path, "built-from.whl", b"\x7fELF _BUILT_FROM_FOR_TESTING")
+    assert check.hooks_in(hooked) == ["_BUILT_FROM_FOR_TESTING"]
+    assert check.main([str(hooked)]) == 1
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""
