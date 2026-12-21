@@ -201,6 +201,25 @@ impl Visit for Fields {
     }
 }
 
+/// The panic hook every host installs first (core-py at import, the
+/// native daemon when it exists): a panic is reported by the fact, its
+/// thread and its location, never its message or payload, which can carry
+/// data ([`agentconnect_core::panic`]). Through the log seam when a global
+/// subscriber is set, so a host that forwards the node's records carries it
+/// as one `panic` record; else as one JSON line on stderr, so a panic is
+/// never unseen. Unwinding is unchanged.
+pub fn install_panic_hook() {
+    agentconnect_core::panic::install_hook(report_panic);
+}
+
+fn report_panic(thread: &str, file: &str, line: u32) {
+    if tracing::dispatcher::has_been_set() {
+        tracing::error!(thread, file, line, "panic");
+    } else {
+        agentconnect_core::panic::report_to_stderr(thread, file, line);
+    }
+}
+
 /// A [`Subscriber`] that hands each event at or above `level` to `sink` as
 /// a [`Record`]. Spans are accepted and ignored: the runtime logs events.
 pub struct Collector<F> {
@@ -259,6 +278,74 @@ mod tests {
         // Taken, not unwrapped: another test's dispatch may still hold the
         // collector for a moment after `with_default` returns.
         std::mem::take(&mut *records.lock().unwrap())
+    }
+
+    /// A panic inside a node worker (a task on the node's runtime, on a
+    /// thread of its own) whose message holds a marker is reported by the
+    /// installed hook with its thread and location, never the marker:
+    /// through the log seam when a global subscriber is set (`seam`), as one
+    /// JSON line on stderr when none is (`stderr`). Run in child
+    /// processes: the hook and the subscriber are the process's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_panic_is_reported_without_its_message() {
+        const CHILD: &str = "AC_TEST_PANIC_HOOK_MODE";
+        const MARKER: &str = "marker-7f3a9c";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            install_panic_hook();
+            if mode == "seam" {
+                tracing::subscriber::set_global_default(Collector::new(Level::INFO, |r| {
+                    println!("RECORD {}", r.line(""));
+                }))
+                .unwrap();
+            }
+            let worker = std::thread::Builder::new()
+                .name("node-worker".into())
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        tokio::spawn(async { panic!("a worker failed on {MARKER}") })
+                            .await
+                            .is_err()
+                    })
+                })
+                .unwrap();
+            println!("unwound={}", worker.join().unwrap());
+            std::process::exit(0);
+        }
+        for mode in ["seam", "stderr"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "log::tests::a_worker_panic_is_reported_without_its_message",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            assert!(out.status.success(), "{mode}: {stdout} {stderr}");
+            assert!(
+                stdout.contains("unwound=true"),
+                "{mode}: unwinding is unchanged"
+            );
+            assert!(
+                !stdout.contains(MARKER) && !stderr.contains(MARKER),
+                "{mode}: {stdout} {stderr}"
+            );
+            let reported = if mode == "seam" { &stdout } else { &stderr };
+            let line = reported
+                .lines()
+                .find(|l| l.contains("panic") && l.contains("node-worker"))
+                .unwrap_or_else(|| panic!("{mode}: no panic record in {reported}"));
+            assert!(line.contains("log.rs"), "{mode}: its location: {line}");
+        }
     }
 
     #[test]

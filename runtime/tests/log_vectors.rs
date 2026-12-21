@@ -138,4 +138,28 @@ fn the_log_check_finds_each_kind_of_leak() {
         record("body", log::REDACTED),
     ];
     assert_eq!(log_hygiene::problems(&clean, &cases), Vec::<String>::new());
+    // A panic record carries where it happened, never what it said.
+    let panic = |fields: &[(&str, Value)]| Record {
+        level: Level::ERROR,
+        logger: "t".into(),
+        event: "panic".into(),
+        fields: fields
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), v.clone()))
+            .collect(),
+    };
+    let located = [
+        ("thread", Value::String("node-worker".into())),
+        ("file", Value::String("runtime/src/node.rs".into())),
+        ("line", Value::from(7)),
+    ];
+    assert_eq!(
+        log_hygiene::problems(&[panic(&located)], &cases),
+        Vec::<String>::new()
+    );
+    let said = [
+        ("thread", Value::String("node-worker".into())),
+        ("message", Value::String("called unwrap on an Err".into())),
+    ];
+    assert!(!log_hygiene::problems(&[panic(&said)], &cases).is_empty());
 }
