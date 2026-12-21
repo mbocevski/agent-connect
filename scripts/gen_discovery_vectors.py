@@ -2883,6 +2883,20 @@ def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - o
     step("next_due")
     step("purge")
     step("next_due")
+    # A knock's group keeps its origin, and stays hidden if it was, when
+    # the purge takes the decided request row a week later: they live on
+    # the group, not the row.
+    origin = json.dumps({"kind": "knock", "directory": "directory.example.org", "name": "alice"})
+    group = (
+        "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, "
+        "last_own_commit_at, policy, hidden, origin) VALUES (?, 'g', 'p', 'a', 'active', ?, 0, "
+        "'{}', ?, ?)"
+    )
+    for n, hidden, status in ((18, 1, "rejected"), (19, 0, "approved")):
+        gid = f"g-kept-{n}"
+        sql(group, gid, now - 9 * 86_400, hidden, origin)
+        seed(n, "alice", status=status, decided_at=now - 8 * 86_400, group_id=gid)
+    step("purge")
     return cases
 
 
