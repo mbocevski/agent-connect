@@ -234,6 +234,52 @@ fn a_certificate_with_bytes_past_its_der_is_replaced() {
     assert_ne!(made.fingerprint, first.fingerprint);
 }
 
+/// A PEM certificate block that holds no certificate is unreadable, and
+/// a well-formed key of another kind (Ed25519, not P-256) isn't the
+/// certificate's: each is replaced, as the Python's loader replaces them.
+#[test]
+fn a_block_that_isnt_a_certificate_or_a_p256_key_is_replaced() {
+    use aws_lc_rs::signature::Ed25519KeyPair;
+    let d = dir();
+    let (first, _) = ensure(d.path(), start()).unwrap();
+    write(
+        d.path(),
+        CERT_FILE,
+        pem("CERTIFICATE", b"not a certificate").as_bytes(),
+    );
+    let (made, why) = ensure(d.path(), start()).unwrap();
+    assert_eq!(why, Some(Made::Unreadable));
+    assert_ne!(made.fingerprint, first.fingerprint);
+    let other = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    write(
+        d.path(),
+        KEY_FILE,
+        pem("PRIVATE KEY", other.as_ref()).as_bytes(),
+    );
+    let (replaced, why) = ensure(d.path(), start()).unwrap();
+    assert_eq!(why, Some(Made::KeyMismatch));
+    assert_ne!(replaced.fingerprint, made.fingerprint);
+}
+
+/// A file this user can't open (mode 000) stops the start as the read's
+/// error: it is neither served nor replaced.
+#[test]
+fn a_file_that_cant_be_opened_stops_the_start() {
+    if rustix::process::geteuid().is_root() {
+        return; // root opens it anyway
+    }
+    let d = dir();
+    ensure(d.path(), start()).unwrap();
+    let key = d.path().join(KEY_FILE);
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let e = ensure(d.path(), start()).unwrap_err();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(e, CertError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+        "{e}"
+    );
+}
+
 /// A file with any group or other bit, or a link, stops the start: it is
 /// neither served nor replaced.
 #[test]
