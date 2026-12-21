@@ -8,6 +8,7 @@
 "config_adapters": [
 ],
 "rules_active": false,
+"delivery_queue": false,
 "setup": [
 ["INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, last_own_commit_at) VALUES (?, 'left', 'p', 'a', 'left', ?, ?)",["DDDDDDDDDDDDDDDDDDDDDA",1735689600,1735689600]],
 ["INSERT INTO members (group_id, identity, role, verified, instances, verified_epoch) VALUES (?, ?, 'member', 1, ?, 0)",["fIdXQ_h9VnIUKzSKeIp6xw","ac:v0:Ia2OHhXG_6n1cFDhJSUPvJhjIsdnplBEXLntzR6GdIQ","[{\"instance_id\": \"5e1f0c2a9d3b7e64\", \"mailbox_id\": \"mb-p\"}]"]]

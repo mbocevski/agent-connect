@@ -84,7 +84,7 @@ mod tests {
 
     use crate::api_server::head::{end_of_head, parse};
     use crate::api_server::router::Router;
-    use crate::api_server::{Conn, Routes};
+    use crate::api_server::{Conn, Routes, Watch};
     use crate::node::test_support::node_over;
     use crate::platform::{
         HttpRequest, HttpResponse, ManualTimer, MemoryKeyStore, MemoryTransport,
@@ -119,7 +119,10 @@ mod tests {
         let found = router
             .route(&head, &MAIN)
             .unwrap_or_else(|a| panic!("{target}: refused {}", a.status));
-        let answer = router.run(found, body.into_bytes()).await;
+        let answer = router
+            .run(found, body.into_bytes(), Watch::detached())
+            .await
+            .expect("answered");
         let payload: Value = serde_json::from_str(&pyjson::dumps(&answer.payload)).unwrap();
         (answer.status, payload)
     }

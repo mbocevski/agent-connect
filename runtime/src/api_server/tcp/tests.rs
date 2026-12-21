@@ -13,6 +13,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use super::super::Watch;
 use super::super::gate::{OpenGate, PeerCred};
 use super::super::pending::{EVICT_AFTER_MS, MAX_PENDING};
 use super::*;
@@ -30,12 +31,12 @@ impl Routes for Echo {
         Ok(head.target.clone())
     }
 
-    fn run(&self, target: Self::Route, _: Vec<u8>) -> BoxFuture<'_, Answer> {
+    fn run(&self, target: Self::Route, _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
         Box::pin(async move {
-            Answer {
+            Some(Answer {
                 status: 200,
                 payload: Json::String(target),
-            }
+            })
         })
     }
 }

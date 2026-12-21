@@ -24,7 +24,7 @@ use agentconnect_runtime::api_server::params::{
 };
 use agentconnect_runtime::api_server::router::{self, Router};
 use agentconnect_runtime::api_server::routes::{self, Found};
-use agentconnect_runtime::api_server::{Answer, Conn, Routes};
+use agentconnect_runtime::api_server::{Answer, Conn, Routes, Watch};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
 use agentconnect_runtime::delivery::{
@@ -204,7 +204,7 @@ fn node(
         })
         .unwrap();
     let node = Arc::new(node);
-    let adapters: Vec<Arc<dyn Adapter>> = file["adapters"]
+    let mut adapters: Vec<Arc<dyn Adapter>> = file["adapters"]
         .as_array()
         .unwrap()
         .iter()
@@ -215,6 +215,10 @@ fn node(
             }) as Arc<dyn Adapter>
         })
         .collect();
+    // The deliveries routes' queue, the `mcp` adapter, as the Python's was.
+    if file["delivery_queue"].as_bool().unwrap_or(false) {
+        adapters.push(node.delivery_queue());
+    }
     if file["rules_active"].as_bool().unwrap() {
         // As the separate-OS-user mode's start-up check sets it.
         node.set_isolation(Isolation {
@@ -286,7 +290,10 @@ async fn answer(router: &Router<NativeTransport, TokioTimer>, case: &Value, text
     match router.route(&head, &conn(case)) {
         Ok(routed) => {
             let body = case["body"].as_str().unwrap().as_bytes().to_vec();
-            router.run(routed, body).await
+            router
+                .run(routed, body, Watch::detached())
+                .await
+                .expect("answered")
         }
         Err(answer) => answer,
     }
