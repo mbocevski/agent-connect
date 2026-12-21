@@ -346,6 +346,11 @@ class RustNode:
             "POST", f"/v0/groups/{group_id}/introductions", {"identity": identity}, scope=scope
         )
 
+    async def leave(self, group_id: str, *, scope: str = "human") -> dict[str, Any]:
+        """Leave the group as the human or the agent; a refusal raises
+        :class:`ApiCallError`."""
+        return await self.api("POST", f"/v0/groups/{group_id}/leave", {}, scope=scope)
+
     def audit(self) -> list[dict[str, Any]]:
         """The audit log's rows, as the human reads them."""
         answer = self.api_now("GET", "/v0/audit") or {}

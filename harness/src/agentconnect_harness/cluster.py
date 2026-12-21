@@ -50,7 +50,7 @@ from agentconnect.relay import RelayError, b64, unb64
 from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
-from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.errors import error_reply
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
@@ -456,8 +456,17 @@ class Node:
         as the rust host's node does."""
         try:
             return self.daemon.introductions.introduce(group_id, identity, origin=scope)
-        except ApiError as e:
-            raise ApiCallError(e.status, {"code": e.code, "message": str(e)}) from e
+        except Exception as e:
+            raise _api_call_error(e) from e
+
+    async def leave(self, group_id: str, *, scope: str = "human") -> dict[str, Any]:
+        """Leave the group as the human or the agent, as the local API's route
+        does; a refusal raises :class:`ApiCallError`, as the rust host's node
+        does."""
+        try:
+            return await self.runtime.agent.leave(group_id, human=scope == "human")
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     def inbox_state(self, sender: str, msg_id: str) -> str | None:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
@@ -574,6 +583,17 @@ def api_token(server: ApiServer, scope: str) -> str:
         return scope
     path = server.daemon.config.data_dir / files[scope]
     return path.read_text(encoding="ascii").strip()
+
+
+def _api_call_error(e: Exception) -> Exception:
+    """A Python daemon's refusal as the local API would answer it
+    (:class:`ApiCallError`), so a scenario reads a refusal the same way on
+    every host; an unexpected error as it is."""
+    reply = error_reply(e)
+    if reply is None:
+        return e
+    status, code, message = reply
+    return ApiCallError(status, {"code": code, "message": message})
 
 
 def recorder(host: str, card: dict[str, Any] | None = None) -> RecordingAdapter:

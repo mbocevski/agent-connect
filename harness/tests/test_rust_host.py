@@ -94,6 +94,20 @@ async def test_a_group_whose_first_member_is_on_another_host(cluster: Cluster) -
     assert await b.wait_texts(gid, 1) == ["hi b"]
 
 
+async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> None:
+    """``leave`` on the rust host's node: the route answers ``leaving``, the
+    Python member commits the leave, and the node's group ends as left.
+    The Python node's ``leave`` answers the same way: a Python first
+    member, so the one scenario covers both node kinds."""
+    (a, b), gid = await cluster.group(2, first_host="daemon")
+    assert await b.leave(gid) == {"status": "leaving"}
+    await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] != "active")
+    await a.wait(lambda: [m["identity"] for m in (a.group_info(gid) or {})["members"]] == [a.me])
+    with pytest.raises(ApiCallError) as refused:
+        await a.leave("AAAAAAAAAAAAAAAAAAAAAA")
+    assert refused.value.status == 404
+
+
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     (a, b), gid = await cluster.group(2)
     await a.send(gid, {"text": "hi b"})
