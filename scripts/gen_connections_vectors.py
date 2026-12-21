@@ -1222,6 +1222,30 @@ class RevokeScenario(Scenario):
         # Both abandon and all instances; more than one connection unnamed.
         self.revoke(self.groups[0], None, True, True)
         self.revoke(self.groups[0], None, False, False)
+        # A revoking fetch a knock's check folded into the history, then a
+        # file that can't be fetched: the connection's next re-check still
+        # reads it as revoked and ends it.
+        self.engine.clock += 1000
+        # Another identity's listing, so no earlier step's history is shared.
+        listing = next(x for x in self.listings if x[0] != listing[0])
+        self.owned("g2", "domains", listing, member=True)
+        folded: list[Any] = [
+            "INSERT OR REPLACE INTO owner_domain_history (domain, identity, directory, name, "
+            "last_vouched_at, last_negative_at, last_negative, latest_at, latest, "
+            "revoked_told_at) VALUES (?, ?, ?, ?, ?, ?, 'revoked', ?, 'revoked', NULL)",
+            [
+                org,
+                listing[0],
+                listing[1],
+                listing[2],
+                self.engine.clock - 600,
+                self.engine.clock - 300,
+                self.engine.clock - 300,
+            ],
+        ]
+        self.run("sql", folded, lambda: self.exec_sql(folded))
+        self.fetched(org, None)
+        self.recheck([org])
 
 
 def revoke_vectors() -> dict[str, Any]:
