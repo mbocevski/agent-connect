@@ -472,7 +472,10 @@ impl Node {
         group_id: &str,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let node = self.running()?;
-        Ok(testing::state_fingerprint(&node, group_id)?.map(|f| PyBytes::new(py, &f)))
+        // The core's lock can be held by the node's own work: wait for it
+        // without the GIL, so the test's other Python threads run meanwhile.
+        let fingerprint = py.detach(|| testing::state_fingerprint(&node, group_id))?;
+        Ok(fingerprint.map(|f| PyBytes::new(py, &f)))
     }
 
     /// This node's identity.
