@@ -2304,6 +2304,66 @@ fn log_nodes_to_stderr_if_asked() {
     }
 }
 
+/// **Tests only**: log `event` at `level` (`info` or `warning`) with a
+/// content field `body` and a plain `note`, as a node's code logs one, for
+/// the forwarding tests. Only with the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+#[pyfunction]
+fn _log_for_testing(level: &str, event: &str, body: &str, note: &str) {
+    if level == "warning" {
+        tracing::warn!(body, note, "{event}");
+    } else {
+        tracing::info!(body, note, "{event}");
+    }
+}
+
+/// Hand what a node logs at info or above to `sink`, a host's writer
+/// (`agentconnect.log.forward_node_logs`), called as `sink(level, event,
+/// logger, fields_json)` for each record in order. Records are already
+/// redacted by the log seam. A node's workers never wait for the host: they
+/// hand each record to a bounded queue ([`agentconnect_runtime::log::Forwarder`])
+/// that one thread of its own empties under the GIL, the oldest going,
+/// counted, when it is full. Once the interpreter is shutting down nothing is
+/// written. `False` when the process already sends the records elsewhere (a
+/// second call, or the test-hooks stderr bridge).
+#[pyfunction]
+fn forward_node_logs(sink: Py<PyAny>) -> bool {
+    use agentconnect_runtime::log::{FORWARD_QUEUE, Forwarder, forwarding, level_name};
+    let forwarder = Forwarder::new(FORWARD_QUEUE);
+    let collector = forwarding(tracing::Level::INFO, Arc::clone(&forwarder));
+    if tracing::subscriber::set_global_default(collector).is_err() {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("node-log".into())
+        .spawn(move || {
+            loop {
+                let batch = forwarder.take();
+                let written = Python::try_attach(|py| {
+                    for record in batch {
+                        let fields: serde_json::Map<String, serde_json::Value> =
+                            record.fields.into_iter().collect();
+                        let fields = serde_json::Value::Object(fields).to_string();
+                        // A sink that raises loses its record, never the writer.
+                        let _ = sink.call1(
+                            py,
+                            (
+                                level_name(record.level),
+                                record.event,
+                                record.logger,
+                                fields,
+                            ),
+                        );
+                    }
+                });
+                if written.is_none() {
+                    return; // the interpreter is gone or going
+                }
+            }
+        })
+        .is_ok()
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2350,6 +2410,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Database>()?;
     discovery::register(m)?;
     for f in [
+        wrap_pyfunction!(forward_node_logs, m)?,
         wrap_pyfunction!(supports_protocol, m)?,
         wrap_pyfunction!(verify_introduction, m)?,
         wrap_pyfunction!(verify_succession_vote, m)?,
@@ -2377,6 +2438,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     #[cfg(feature = "test-hooks")]
     m.add_function(wrap_pyfunction!(_authorize_for_testing, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(_log_for_testing, m)?)?;
     #[cfg(feature = "test-hooks")]
     for f in [
         wrap_pyfunction!(node::drop_gate::_arm_drop_gate_for_testing, m)?,

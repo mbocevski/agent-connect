@@ -25,6 +25,9 @@
 //! runs: a field on a line of its own then counts as an uncovered line, and
 //! enough of them put the runtime under its coverage ratchet.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 use tracing::field::{Field, Visit};
@@ -212,12 +215,44 @@ pub fn install_panic_hook() {
     agentconnect_core::panic::install_hook(report_panic);
 }
 
+/// Where this thread's panic report stands while the hook reports it:
+/// [`Reporting::Asked`] while the record goes to the subscriber, then
+/// [`Reporting::Taken`] once a [`Collector`]'s sink took it, or
+/// [`Reporting::Refused`] by a [`Forwarder`] whose queue was held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reporting {
+    No,
+    Asked,
+    Taken,
+    Refused,
+}
+
+thread_local! {
+    static REPORTING: std::cell::Cell<Reporting> = const { std::cell::Cell::new(Reporting::No) };
+}
+
+fn reporting() -> Reporting {
+    REPORTING.with(std::cell::Cell::get)
+}
+
+fn set_reporting(state: Reporting) {
+    REPORTING.with(|r| r.set(state));
+}
+
+/// The panic, through the log seam if a subscriber takes it, else as core's
+/// stderr line: a subscriber that filters it out, a forwarder whose queue
+/// is held (perhaps by the very thread that panicked: it is never waited
+/// for) or a subscriber that can't say it took it leaves the stderr line,
+/// so a panic is never unseen.
 fn report_panic(thread: &str, file: &str, line: u32) {
     if tracing::dispatcher::has_been_set() {
+        set_reporting(Reporting::Asked);
         tracing::error!(thread, file, line, "panic");
-    } else {
-        agentconnect_core::panic::report_to_stderr(thread, file, line);
+        if REPORTING.with(|r| r.replace(Reporting::No)) == Reporting::Taken {
+            return;
+        }
     }
+    agentconnect_core::panic::report_to_stderr(thread, file, line);
 }
 
 /// A [`Subscriber`] that hands each event at or above `level` to `sink` as
@@ -257,11 +292,109 @@ impl<F: Fn(Record) + Send + Sync + 'static> Subscriber for Collector<F> {
             event: fields.event.unwrap_or_default(),
             fields: fields.fields,
         });
+        if reporting() == Reporting::Asked {
+            set_reporting(Reporting::Taken);
+        }
     }
 
     fn enter(&self, _span: &Id) {}
 
     fn exit(&self, _span: &Id) {}
+}
+
+/// How many records wait for a host's logger before the oldest go.
+pub const FORWARD_QUEUE: usize = 4096;
+
+/// The records a node logs, on their way to the host's logger
+/// ([`forwarding`]): a node's workers hand each one over without waiting
+/// for the host (a Python host's writer takes the GIL), and one writer
+/// takes them in order. When the queue is full the oldest go, counted, and
+/// the writer is told how many once it has caught up.
+pub struct Forwarder {
+    queue: Mutex<Queued>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+#[derive(Default)]
+struct Queued {
+    records: VecDeque<Record>,
+    dropped: u64,
+}
+
+impl Forwarder {
+    /// A forwarder that keeps at most `capacity` records (at least one).
+    #[must_use]
+    pub fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(Queued::default()),
+            ready: Condvar::new(),
+            capacity: capacity.max(1),
+        })
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queued> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hand `record` over: never waits for the writer; the oldest record
+    /// goes, counted, when the queue is full.
+    /// While this thread reports a panic, the queue is only tried, never
+    /// waited for: the panicking thread may hold it, and the report falls
+    /// back to stderr.
+    pub fn push(&self, record: Record) {
+        let mut q = if reporting() == Reporting::Asked {
+            match self.queue.try_lock() {
+                Ok(q) => q,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    set_reporting(Reporting::Refused);
+                    return;
+                }
+            }
+        } else {
+            self.queue()
+        };
+        if q.records.len() >= self.capacity {
+            q.records.pop_front();
+            q.dropped += 1;
+        }
+        q.records.push_back(record);
+        drop(q);
+        self.ready.notify_one();
+    }
+
+    /// The writer's turn: wait for records, then take them all, in order.
+    /// Once the queue is empty after records were dropped, the batch ends
+    /// with one `node_log_dropped` record saying how many.
+    #[must_use]
+    pub fn take(&self) -> Vec<Record> {
+        let mut q = self.queue();
+        while q.records.is_empty() && q.dropped == 0 {
+            q = self.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
+        }
+        let mut batch: Vec<Record> = q.records.drain(..).collect();
+        let dropped = std::mem::take(&mut q.dropped);
+        drop(q);
+        if dropped > 0 {
+            batch.push(Record {
+                level: Level::WARN,
+                logger: module_path!().to_owned(),
+                event: "node_log_dropped".into(),
+                fields: vec![("count".into(), Value::Number(dropped.into()))],
+            });
+        }
+        batch
+    }
+}
+
+/// A [`Collector`] of the records at `level` or above that hands each to
+/// `forwarder`, redacted as every record is.
+pub fn forwarding(
+    level: Level,
+    forwarder: Arc<Forwarder>,
+) -> Collector<impl Fn(Record) + Send + Sync + 'static> {
+    Collector::new(level, move |record| forwarder.push(record))
 }
 
 #[cfg(test)]
@@ -280,12 +413,32 @@ mod tests {
         std::mem::take(&mut *records.lock().unwrap())
     }
 
+    /// A subscriber that takes nothing, as one filtering out errors does.
+    struct Deaf;
+
+    impl Subscriber for Deaf {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Values<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
     /// A panic inside a node worker (a task on the node's runtime, on a
     /// thread of its own) whose message holds a marker is reported by the
     /// installed hook with its thread and location, never the marker:
-    /// through the log seam when a global subscriber is set (`seam`), as one
-    /// JSON line on stderr when none is (`stderr`). Run in child
-    /// processes: the hook and the subscriber are the process's own.
+    /// through the log seam when a global subscriber takes it (`seam`), as
+    /// one JSON line on stderr when none is set (`stderr`), when the
+    /// panicking thread holds the forwarder's queue (`held`: never waited
+    /// for, no deadlock), and when the subscriber filters it out
+    /// (`filtered`). Run in child processes: the hook and the subscriber
+    /// are the process's own.
     #[cfg(unix)]
     #[test]
     fn a_worker_panic_is_reported_without_its_message() {
@@ -293,15 +446,28 @@ mod tests {
         const MARKER: &str = "marker-7f3a9c";
         if let Some(mode) = std::env::var_os(CHILD) {
             install_panic_hook();
+            let forwarder = Forwarder::new(FORWARD_QUEUE);
             if mode == "seam" {
                 tracing::subscriber::set_global_default(Collector::new(Level::INFO, |r| {
                     println!("RECORD {}", r.line(""));
                 }))
                 .unwrap();
+            } else if mode == "held" {
+                tracing::subscriber::set_global_default(forwarding(
+                    Level::INFO,
+                    Arc::clone(&forwarder),
+                ))
+                .unwrap();
+            } else if mode == "filtered" {
+                tracing::subscriber::set_global_default(Deaf).unwrap();
             }
+            let held = mode == "held";
             let worker = std::thread::Builder::new()
                 .name("node-worker".into())
-                .spawn(|| {
+                .spawn(move || {
+                    // The panicking thread holds the forwarder's queue: the
+                    // report must not wait for it.
+                    let _queue = held.then(|| forwarder.queue());
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .build()
                         .unwrap();
@@ -315,7 +481,7 @@ mod tests {
             println!("unwound={}", worker.join().unwrap());
             std::process::exit(0);
         }
-        for mode in ["seam", "stderr"] {
+        for mode in ["seam", "stderr", "held", "filtered"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -346,6 +512,71 @@ mod tests {
                 .unwrap_or_else(|| panic!("{mode}: no panic record in {reported}"));
             assert!(line.contains("log.rs"), "{mode}: its location: {line}");
         }
+    }
+
+    /// A flood the writer can't keep up with (it holds the host's lock,
+    /// say) never makes a node worker wait: every hand-over returns at
+    /// once, the oldest records go, and once the writer takes its turn it
+    /// gets the newest ones in order and then how many went.
+    #[test]
+    fn a_flood_never_waits_and_the_dropped_are_counted() {
+        let forwarder = Forwarder::new(8);
+        for n in 0..1_000_u64 {
+            forwarder.push(Record {
+                level: Level::INFO,
+                logger: "t".into(),
+                event: "e".into(),
+                fields: vec![("n".into(), Value::Number(n.into()))],
+            });
+        }
+        let batch = forwarder.take();
+        let kept: Vec<_> = batch[..8].iter().map(|r| r.fields[0].1.clone()).collect();
+        assert_eq!(kept, (992..1_000_u64).map(Value::from).collect::<Vec<_>>());
+        let told = &batch[8];
+        assert_eq!(
+            (told.event.as_str(), told.level),
+            ("node_log_dropped", Level::WARN)
+        );
+        assert_eq!(told.fields, vec![("count".into(), Value::from(992_u64))]);
+        assert_eq!(batch.len(), 9);
+        // Told once: the next turn has only what came since.
+        forwarder.push(Record {
+            level: Level::INFO,
+            logger: "t".into(),
+            event: "after".into(),
+            fields: Vec::new(),
+        });
+        let next = forwarder.take();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].event, "after");
+    }
+
+    /// The writer waits for records, and a node's record reaches it
+    /// already redacted: a marker in a content field never crosses.
+    #[test]
+    fn a_forwarded_record_crosses_redacted() {
+        const MARKER: &str = "marker-51c0de";
+        let forwarder = Forwarder::new(FORWARD_QUEUE);
+        let writer = {
+            let forwarder = Arc::clone(&forwarder);
+            std::thread::spawn(move || forwarder.take())
+        };
+        tracing::subscriber::with_default(forwarding(Level::INFO, Arc::clone(&forwarder)), || {
+            tracing::debug!(body = MARKER, "below_the_level");
+            tracing::warn!(body = MARKER, attempt = 2_u64, "relay_error");
+        });
+        let batch = writer.join().unwrap();
+        assert_eq!(batch.len(), 1);
+        let r = &batch[0];
+        assert_eq!((r.event.as_str(), r.level), ("relay_error", Level::WARN));
+        assert_eq!(
+            r.fields,
+            vec![
+                ("body".into(), Value::String(REDACTED.into())),
+                ("attempt".into(), Value::from(2_u64)),
+            ]
+        );
+        assert!(!format!("{batch:?}").contains(MARKER));
     }
 
     #[test]

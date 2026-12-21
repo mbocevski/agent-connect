@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
+import sys
 
 import pytest
 import structlog
@@ -69,3 +71,75 @@ def test_secret_and_content_fields_are_redacted(
     line = json.loads(capsys.readouterr().err)
     assert line[field] == "[redacted]"
     assert MARKER not in json.dumps(line)
+
+
+# A Rust node's records, forwarded to this module's chain. Each runs in a child
+# interpreter: the forwarding is the process's own, once.
+_NODE_MARKER = "node-body-marker-0c41"
+_FORWARDED = f"""
+import json, sys, threading
+import agentconnect_core as ac
+from agentconnect import log
+
+class Lines:
+    def __init__(self):
+        self.lines, self.seen = [], threading.Event()
+    def write(self, s):
+        for line in s.splitlines():
+            if line.startswith("{{"):
+                self.lines.append(json.loads(line))
+                if json.loads(line)["event"] in ("relay_error", "node_log_dropped"):
+                    self.seen.set()
+    def flush(self):
+        pass
+
+out = Lines()
+sys.stderr = out
+mode = sys.argv[1]
+assert log.forward_node_logs()
+assert not log.forward_node_logs(), "the process's own, once"
+if mode == "one":
+    ac._native._log_for_testing("warning", "relay_error", "{_NODE_MARKER}", "kept")
+else:
+    # The host holds the GIL through the flood: no switch to the writer
+    # until it is over, and each record is handed over without waiting.
+    sys.setswitchinterval(1000)
+    for n in range(10_000):
+        ac._native._log_for_testing("info", "flooded", "{_NODE_MARKER}", str(n))
+    sys.setswitchinterval(0.005)
+assert out.seen.wait(30)
+print(json.dumps(out.lines), file=sys.__stdout__)
+"""
+
+
+def _forwarded(mode: str) -> list[dict[str, object]]:
+    done = subprocess.run(
+        [sys.executable, "-c", _FORWARDED, mode], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert _NODE_MARKER not in done.stdout + done.stderr
+    return list(json.loads(done.stdout))
+
+
+def test_a_node_record_reaches_the_chain_redacted() -> None:
+    """A record a node logs reaches this module's output under
+    ``agentconnect.node``, with its level, event and fields, its content
+    field redacted: the marker never crosses."""
+    (line,) = [r for r in _forwarded("one") if r["event"] == "relay_error"]
+    assert line["logger"] == "agentconnect.node"
+    assert line["level"] == "warning"
+    assert line["body"] == "[redacted]"
+    assert line["note"] == "kept"
+
+
+def test_a_flood_while_the_host_holds_the_gil_never_blocks_the_node() -> None:
+    """The node hands its records over without waiting for the host: a
+    flood logged while the GIL is held completes, the oldest records are
+    dropped, and once the writer runs it writes the newest and says how
+    many went."""
+    lines = _forwarded("flood")
+    (told,) = [r for r in lines if r["event"] == "node_log_dropped"]
+    flooded = [r for r in lines if r["event"] == "flooded"]
+    assert told["level"] == "warning"
+    assert told["count"] == 10_000 - len(flooded) > 0
+    assert flooded[-1]["note"] == "9999", "the newest are kept"
