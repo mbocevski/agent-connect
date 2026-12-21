@@ -1,0 +1,1 @@
+- The SDK's `EmbeddedHost` and the MCP server refuse runtime `Options` with `testing` or `keyring_backend` set unless `agentconnect-core` is the test-hooks build. Both are for tests: `testing` derives the identity, instance and MLS keys from a seed, and `keyring_backend` hands in where the keys are stored.

@@ -6,6 +6,7 @@
 # without a runtime; those of the test_*_vectors.py modules aren't listed.
 
 [contract]
+"test_host_options.py::test_a_release_build_refuses_them_on_every_host" = ""
 "test_human_only_routes.py::test_the_agent_api_changes_no_role_and_only_raises_require_verified" = ""
 "test_human_only_routes.py::test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator" = ""
 "test_human_only_routes.py::test_which_adapters_a_group_delivers_to_is_the_humans" = ""
@@ -1245,6 +1246,8 @@
 "test_failpoints.py::test_points_fire_as_armed" = ""
 "test_groups.py::test_departed_roles_cleanup_can_be_turned_off" = ""
 "test_groups.py::test_the_leave_timeout_can_only_be_shortened" = ""
+"test_host_options.py::test_a_release_build_takes_plain_options" = ""
+"test_host_options.py::test_the_test_build_takes_options_that_choose_the_keys" = ""
 "test_human_only_routes.py::test_no_mcp_tool_changes_a_role_or_the_policy" = ""
 "test_human_only_routes.py::test_the_sdk_changes_no_role_or_policy" = ""
 "test_identity.py::test_delivery_round_trips_and_frames_text" = ""

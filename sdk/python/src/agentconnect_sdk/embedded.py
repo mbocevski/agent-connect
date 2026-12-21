@@ -39,6 +39,7 @@ from agentconnect.runtime import (
     Runtime,
     SystemClock,
     error_reply,
+    host_options,
     load_config,
 )
 from agentconnect.store import SchemaTooNewError
@@ -190,7 +191,7 @@ class EmbeddedHost:
         self._wrap = wrap
         self._clock = clock or SystemClock()
         self._serve_api, self._flush = serve_api, flush
-        self._options = replace(options or Options(), lock_owner="embedded")
+        self._options = replace(host_options(options), lock_owner="embedded")
         self._runtime: Runtime | None = None
         self._adapter: CallbackAdapter | None = None
         self._stopped = asyncio.Event()

@@ -45,7 +45,7 @@ from agentconnect.mcp.backend import (
     Pulled,
     ToolError,
 )
-from agentconnect.runtime import Clock, Config, DataDirLockedError, Options
+from agentconnect.runtime import Clock, Config, DataDirLockedError, Options, host_options
 from agentconnect.store import SchemaTooNewError
 
 LOG = log.get("agentconnect.mcp")
@@ -97,7 +97,7 @@ class Session:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.config, self._clock = config, clock
-        self._options, self._transport = options, transport
+        self._options, self._transport = host_options(options), transport
         self.backend: Backend | None = None
         self._opened = False
         self._switch = asyncio.Lock()

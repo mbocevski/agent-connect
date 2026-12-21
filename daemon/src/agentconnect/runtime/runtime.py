@@ -21,6 +21,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+import agentconnect_core as ac
 from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock
 from agentconnect.config import Config
@@ -33,6 +34,29 @@ from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.store import HANDLED_KEEP
 
 STOP_FLUSH_SECS = 3.0  # how long stop() lets queued sends go out
+
+
+def test_hooks_build() -> bool:
+    """Whether ``agentconnect_core`` is the test-hooks build (the one the
+    test suites build; a release wheel never is: scripts/check_wheel_hooks.py)."""
+    return hasattr(ac.Node, "_open_for_testing")
+
+
+def host_options(options: Options | None) -> Options:
+    """A host's ``options``, refused when they would choose the runtime's
+    keys: ``testing`` derives the identity, instance and MLS keys from a
+    seed, and ``keyring_backend`` hands in the key storage. Both are for
+    tests, so only the test-hooks build takes them. Raises ``ValueError``."""
+    options = options or Options()
+    if (options.testing is not None or options.keyring_backend is not None) and (
+        not test_hooks_build()
+    ):
+        msg = (
+            "Options.testing and Options.keyring_backend are for tests only: they "
+            "need the test-hooks build of agentconnect-core"
+        )
+        raise ValueError(msg)
+    return options
 
 
 class HandledIds:
