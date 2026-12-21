@@ -198,7 +198,8 @@ async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockd
 
 
 @pytest.mark.rust_pending(
-    "a human's control.resume is queued on the rust node but never reaches the peer's adapter"
+    "the rust host records deliveries through the node's MCP queue, which acknowledges "
+    "control.* without queueing it, so the peer's adapter never shows the human's resume"
 )
 async def test_api_drives_the_one_to_one_lifecycle(cluster: Cluster) -> None:  # noqa: PLR0915
     alice = await served(cluster, "alice", auto_approve=False)

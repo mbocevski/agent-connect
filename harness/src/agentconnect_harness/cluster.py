@@ -24,9 +24,7 @@ from __future__ import annotations
 import asyncio
 import io
 import random
-import shutil
 import sys
-import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -54,6 +52,7 @@ from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.runtime.errors import error_reply
+from agentconnect.sockets import bind_path
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
@@ -512,8 +511,10 @@ class Node:
 
     @property
     def socket(self) -> Path:
-        """Where the node serves its local API (``serve_api``)."""
-        return self.config.socket_path
+        """Where the node serves its local API (``serve_api``): a configured
+        path over the platform's limit is served at a short one derived from
+        it, as the CLI and SDK derive it."""
+        return bind_path(self.config.socket_path)
 
     def token(self, scope: str = "human") -> str:
         """The scope's token, read from its file as a client reads it."""
@@ -530,7 +531,7 @@ class Node:
         if not self.serve_api:
             msg = f"node {self.name} doesn't serve its local API: start it with serve_api=True"
             raise RuntimeError(msg)
-        return await socket_request(self.config.socket_path, method, path, body, token=token)
+        return await socket_request(self.socket, method, path, body, token=token)
 
     async def api(
         self, method: str, path: str, body: Any = None, *, scope: str = "human"
@@ -806,14 +807,6 @@ class Cluster:
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
         self._proxies: list[RelayProxy] = []
-        # The sockets of the Python nodes that serve their local API: a short
-        # path, as a Unix socket's must be, made on the first such node.
-        self._sockdir: Path | None = None
-
-    def _socket(self, name: str) -> Path:
-        if self._sockdir is None:
-            self._sockdir = Path(tempfile.mkdtemp(prefix="ac-"))
-        return self._sockdir / f"{name}.sock"
 
     async def node(  # noqa: PLR0913
         self,
@@ -855,8 +848,6 @@ class Cluster:
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
-        if serve_api and "api_socket" not in overrides:
-            overrides["api_socket"] = self._socket(name)
         if identity_of is not None:
             secret = identity_of.daemon.keystore.get("identity")
             if secret is None:
@@ -1097,5 +1088,3 @@ class Cluster:
                 await p.stop()
         finally:
             watchdog.cancel()
-            if self._sockdir is not None:
-                shutil.rmtree(self._sockdir, ignore_errors=True)
