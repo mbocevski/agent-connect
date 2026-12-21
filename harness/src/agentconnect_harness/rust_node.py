@@ -13,8 +13,10 @@ proxy."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
+import socket
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import agentconnect_core as ac
+from agentconnect.adapter import Delivery, RecordingAdapter
 from agentconnect.clock import FakeClock
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
@@ -29,7 +32,69 @@ from agentconnect_harness.proxy import RelayProxy
 #: How often a wait reads the node again: it has no pulse to wait on.
 POLL = 0.001
 
+#: How long one take from the delivery queue waits before the recorder
+#: takes again: short, so nothing of a test's node waits long after it.
+TAKE_WAIT = 0.5
+
 OK = 200
+NOT_FOUND = 404
+
+#: The message kind of each webhook ``event`` the queue's payload names
+#: (``agentconnect.payloads.MESSAGE_EVENTS``, reversed); any other event is
+#: the kind itself.
+KIND_OF_EVENT = {
+    "message": "a2a.message",
+    "task_status": "a2a.task_status",
+    "task_artifact": "a2a.task_artifact",
+    "task_cancel": "a2a.task_cancel",
+    "agent_card": "a2a.agent_card",
+}
+
+
+def _wait() -> float:
+    from agentconnect_harness.cluster import WAIT  # noqa: PLC0415 (a cycle)
+
+    return WAIT
+
+
+def _http_request(method: str, path: str, body: Any, token: str | None) -> bytes:
+    """One request as a client writes it, the connection closed after."""
+    payload = b"" if body is None else json.dumps(body).encode()
+    head = [
+        f"{method} {path} HTTP/1.1",
+        "Host: localhost",
+        "Connection: close",
+        f"Content-Length: {len(payload)}",
+    ]
+    if token is not None:
+        head.append(f"Authorization: Bearer {token}")
+    if body is not None:
+        head.append("Content-Type: application/json")
+    return ("\r\n".join(head) + "\r\n\r\n").encode() + payload
+
+
+def _http_answer(raw: bytes) -> tuple[int, dict[str, Any]]:
+    """The status and JSON of an answer read to its end."""
+    status_line, _, rest = raw.partition(b"\r\n")
+    _, _, answer = rest.partition(b"\r\n\r\n")
+    return int(status_line.split()[1]), json.loads(answer)
+
+
+def delivery_of(payload: dict[str, Any]) -> Delivery:
+    """The :class:`Delivery` a recording adapter would have got for one the
+    node queued, from its payload (the webhook's shape). The payload keeps
+    only the reply references and addressees of the inner message, so
+    ``inner`` holds just those."""
+    inner = {k: payload[k] for k in ("reply_to", "addressee") if k in payload}
+    return Delivery.from_json(
+        {
+            **payload,
+            "group_id": payload["group"]["id"],
+            "kind": KIND_OF_EVENT.get(payload["event"], payload["event"]),
+            "body": payload["a2a"],
+            "inner": inner,
+        }
+    )
 
 
 class ApiCallError(Exception):
@@ -51,9 +116,15 @@ class RustNode:
     proxy: RelayProxy
     clock: FakeClock
     seed: int
+    #: The relay's REST URL: the proxy passes on the WebSocket only.
+    rest_url: str | None = None
     host: str = "rust"
     peers: list[Any] = field(default_factory=list, repr=False, compare=False)
     native: ac.Node | None = None
+    #: What the node's delivery queue handed over, as a Python host's
+    #: recording adapter records it (only ``deliveries``: no events).
+    adapter: RecordingAdapter = field(default_factory=RecordingAdapter)
+    _recording: asyncio.Task[None] | None = field(default=None, repr=False)
     # A short directory for the API socket: pytest's paths can be too long.
     _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
 
@@ -71,18 +142,48 @@ class RustNode:
             volatile_keys={},
             seed=self.seed,
             now_secs=self.clock.now().timestamp(),
+            relay_rest_url=self.rest_url,
         )
         # No separate-OS-user mode here: standing rules don't count, and
         # there is no restricted tier.
         self.native.start(rules_active=False, serves_restricted=False, deliveries=True)
         self.native.serve()
+        self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
         await self.connected()
 
     async def stop(self) -> None:
-        if self.native is not None:
-            native, self.native = self.native, None
-            await native.stop()
-        shutil.rmtree(self._sockdir, ignore_errors=True)
+        try:
+            if self.native is not None:
+                native, self.native = self.native, None
+                await native.stop()
+        finally:
+            if self._recording is not None:
+                # The recorder awaits only its take, and a cancelled take
+                # leases nothing: so cancelling it never drops a message it
+                # recorded but hadn't acked. Collected whether the node's
+                # stop raised or not, so nothing of it outlives the test.
+                recording, self._recording = self._recording, None
+                recording.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await recording
+            shutil.rmtree(self._sockdir, ignore_errors=True)
+
+    async def _record(self, queue: ac.DeliveryQueue) -> None:
+        """Take what the node queues for its agent, record it and ack it,
+        as an attached MCP session would, until the node stops."""
+        while self.native is not None:
+            lease, items, _more = await queue.take(wait_secs=TAKE_WAIT)
+            if not lease:
+                continue  # the wait ran out, or the queue closed
+            for _, payload in items:
+                self.adapter.deliveries.append(delivery_of(json.loads(payload)))
+            queue.ack(lease, [i for i, _ in items])
+            self.adapter._poke()
+
+    async def wait_texts(self, group_id: str, n: int) -> list[str]:
+        """The texts recorded in ``group_id``, once there are ``n``."""
+        await self.adapter.wait_for(lambda: len(self.adapter.texts(group_id)) >= n, _wait())
+        return self.adapter.texts(group_id)
 
     def advance(self, seconds: float) -> None:
         """Move the node's clock, as the cluster moves its own."""
@@ -110,28 +211,81 @@ class RustNode:
         answer's status and JSON."""
         reader, writer = await asyncio.open_unix_connection(str(self.socket))
         try:
-            payload = b"" if body is None else json.dumps(body).encode()
-            head = [
-                f"{method} {path} HTTP/1.1",
-                "Host: localhost",
-                "Connection: close",
-                f"Content-Length: {len(payload)}",
-            ]
-            if token is not None:
-                head.append(f"Authorization: Bearer {token}")
-            if body is not None:
-                head.append("Content-Type: application/json")
-            writer.write(("\r\n".join(head) + "\r\n\r\n").encode() + payload)
+            writer.write(_http_request(method, path, body, token))
             await writer.drain()
             raw = await reader.read()
         finally:
             writer.close()
-        status_line, _, rest = raw.partition(b"\r\n")
-        _, _, answer = rest.partition(b"\r\n\r\n")
-        return int(status_line.split()[1]), json.loads(answer)
+        return _http_answer(raw)
+
+    def api_now(self, method: str, path: str, *, scope: str = "human") -> dict[str, Any] | None:
+        """A read of the local API that blocks until it answers, for a
+        :meth:`wait`'s predicate: the node serves it on its own threads.
+        A 404 answers ``None``; any other error raises :class:`ApiCallError`."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(_wait())
+            s.connect(str(self.socket))
+            s.sendall(_http_request(method, path, None, self.token(scope)))
+            chunks = []
+            while chunk := s.recv(65536):
+                chunks.append(chunk)
+        status, answer = _http_answer(b"".join(chunks))
+        if status == NOT_FOUND:
+            return None
+        if status != OK:
+            raise ApiCallError(status, answer)
+        return answer
 
     async def status(self) -> dict[str, Any]:
         return await self.api("GET", "/v0/status")
+
+    # The part of a Python host's node the wired scenarios and the
+    # cluster's helpers use, over the local API.
+
+    async def create_group(self, name: str, purpose: str = "") -> str:
+        answer = await self.api("POST", "/v0/groups", {"name": name, "purpose": purpose})
+        return str(answer["group_id"])
+
+    async def create_invite(self, group_id: str, **body: Any) -> dict[str, Any]:
+        return await self.api("POST", f"/v0/groups/{group_id}/invites", body)
+
+    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"url": url}
+        if display_name is not None:
+            body["display_name"] = display_name
+        return await self.api("POST", "/v0/invites/accept", body)
+
+    async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
+        """Send ``body`` to the group as the agent."""
+        request: dict[str, Any] = {"body": body}
+        if to is not None:
+            request["to"] = to
+        await self.api("POST", f"/v0/groups/{group_id}/messages", request, scope="agent")
+
+    def group_info(self, group_id: str) -> dict[str, Any] | None:
+        """The group as this node holds it, or ``None``."""
+        return self.api_now("GET", f"/v0/groups/{group_id}")
+
+    def epoch(self, group_id: str) -> int:
+        info = self.group_info(group_id)
+        if info is None:
+            msg = f"no group {group_id}"
+            raise KeyError(msg)
+        return int(info["epoch"])
+
+    def has_group(self, group_id: str) -> bool:
+        return self.group_info(group_id) is not None
+
+    def settled_at(self, group_id: str, epoch: int) -> bool:
+        """At ``epoch`` or past it in the group, or no longer active in it."""
+        info = self.group_info(group_id)
+        if info is None:
+            return False
+        return int(info["epoch"]) >= epoch or str(info["status"]) != "active"
+
+    async def idle(self) -> None:
+        """Wait until the outbox has nothing queued."""
+        await self.wait(lambda: (self.api_now("GET", "/v0/status") or {})["outbox_queued"] == 0)
 
     async def connected(self) -> None:
         from agentconnect_harness.cluster import WAIT  # noqa: PLC0415 (a cycle)

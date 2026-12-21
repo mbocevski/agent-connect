@@ -24,6 +24,32 @@ async def test_the_rust_node_runs_on_the_clusters_clock(cluster: Cluster) -> Non
     assert (await node.status())["offline"]["last_online_at"] == start + 30
 
 
+async def test_a_rust_node_joins_a_python_nodes_group_and_records_its_message(
+    cluster: Cluster,
+) -> None:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b")
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    assert a.epoch(gid) == b.epoch(gid) == 1
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    assert await b.wait_texts(gid, 1) == ["hi b"]
+    (d,) = b.adapter.deliveries
+    assert (d.group_id, d.kind, d.sender.identity) == (gid, "a2a.message", a.me)
+    assert d.untrusted
+    assert d.addressed_to_me
+    assert d.scope == "Plan the offsite"
+    assert d.trust_state["members"] == 2
+
+
+@pytest.mark.rust_pending("the node's router doesn't serve _send yet")
+async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
+    (a, b), gid = await cluster.group(2)
+    await a.send(gid, {"text": "hi b"})
+    assert await b.wait_texts(gid, 1) == ["hi b"]
+
+
 async def test_the_rust_nodes_api_takes_only_its_tokens(cluster: Cluster) -> None:
     node = cast("RustNode", await cluster.node("a"))
     agent = await node.api("GET", "/v0/groups", scope="agent")
