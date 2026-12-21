@@ -1026,14 +1026,38 @@ class Cluster:
             nodes.append(joiner)
         return nodes, gid
 
-    async def advance(self, seconds: float) -> None:
-        """Advance the shared clock and let woken timers run."""
+    async def advance(
+        self,
+        seconds: float,
+        *,
+        until: Callable[[], bool] | None = None,
+        within: float = WAIT,
+    ) -> None:
+        """Advance the shared clock and let woken timers run; with ``until``,
+        then wait for it to hold, up to ``within`` seconds.
+
+        Check what a woken timer did only through ``until``, never straight
+        after the advance: a Rust node's timers run on its own runtime, and
+        their work goes on into the store and the relay, so it may not have
+        happened yet when the advance returns (harness/CONTRACT.md)."""
         self.clock.advance(seconds)
-        for n in self.nodes:
-            if isinstance(n, RustNode):
-                n.advance(seconds)  # its own clock, moved with the cluster's
+        rust = [n for n in self.nodes if isinstance(n, RustNode)]
+        for n in rust:
+            n.advance(seconds)  # its own clock, moved with the cluster's
         for _ in range(5):  # loop turns, not a poll: the woken timers run
             await asyncio.sleep(0)
+        if until is None:
+            return
+        check = until
+        # Nothing announces a timer's work on every host: polled
+        # (TESTING.md), as often as a wait polls a Rust node.
+        poll = RUST_POLL if rust else 0.001
+
+        async def loop() -> None:
+            while not check():  # noqa: ASYNC110 - nothing to wait on
+                await asyncio.sleep(poll)
+
+        await asyncio.wait_for(loop(), within)
 
     async def until_passing(self, predicate: Callable[[], bool], within: float = WAIT) -> None:
         """Wait for ``predicate`` on a delivery while runtime time passes

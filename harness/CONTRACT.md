@@ -187,6 +187,23 @@ shows for a failed scenario. Every node in the run writes to the same
 stderr: a node's `daemon_started` names its identity as
 `agentconnect.log.hid(node.me)` (`TESTING.md`, the multi-node harness).
 
+Moving the clock:
+
+- A scenario checks what a woken timer did only by waiting for the state
+  it expects: `await cluster.advance(seconds, until=predicate)`, never an
+  assertion straight after `cluster.advance`. A Rust node's timers run on
+  its own runtime, not the test's loop, and what they start goes on into
+  the store and the relay, so it may not have happened yet when the
+  advance returns. No signal says that work is done, so the harness offers
+  none. Use `advance_until` to advance again and again until something
+  holds.
+- Never advance while a relay request the scenario depends on is in
+  flight: wait for its outcome first (the refusal's event, say). A Rust
+  node's requests wait for their answer on the node's clock, so a jump
+  past their deadline ends one as unanswered and its frame is sent again.
+  The Python daemon waits on the loop's own time, so only a Rust node
+  shows it.
+
 A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
 on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
 plugin marks it as it marks a file not yet wired.
