@@ -186,7 +186,6 @@ async def test_a_forged_vote_in_a_commit_is_rejected_by_every_member(
         assert policy(honest, gid)["owner"] == o.me
 
 
-@pytest.mark.rust_pending(TIMERS)
 async def test_a_short_or_split_quorum_commits_nothing(cluster: Cluster, advance: Advance) -> None:
     (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
@@ -288,7 +287,6 @@ async def five_with_succession(cluster: Cluster) -> tuple[list[Node], str]:
     return nodes, gid
 
 
-@pytest.mark.rust_pending(TIMERS)
 async def test_an_own_vote_commits_the_pair_it_completes_not_the_first(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
 ) -> None:
