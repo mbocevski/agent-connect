@@ -109,7 +109,7 @@ route_groups! {
 
     safety,
 
-    // sas
+    sas,
 
     // succession
 }
