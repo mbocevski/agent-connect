@@ -91,6 +91,12 @@ mod joiner;
     )
 )]
 mod joins;
+#[cfg(all(
+    test,
+    feature = "native",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod keystore_choice_tests;
 mod knocker;
 #[allow(dead_code, reason = "the node's commit worker calls the knock hooks")]
 mod knocks;
@@ -446,10 +452,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         clock: Arc<dyn Clock>,
         timer: Arc<M>,
         transport: Arc<T>,
+        options: Options,
+    ) -> Result<Self, NodeError> {
+        Self::open_configured_with(
+            config,
+            (clock, timer, transport),
+            options,
+            crate::platform::keyring_usable(),
+            &|dir| Ok(Arc::new(crate::platform::KeyringKeyStore::open(dir)?)),
+        )
+    }
+
+    /// [`Node::open_configured`] with whether a keyring is usable, and how
+    /// one is opened, given: the tests' seam for a keyring that comes and
+    /// goes.
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn open_configured_with(
+        config: &Config,
+        (clock, timer, transport): (Arc<dyn Clock>, Arc<M>, Arc<T>),
         mut options: Options,
+        keyring_usable: bool,
+        keyring: crate::platform::OpenKeyring<'_>,
     ) -> Result<Self, NodeError> {
         let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
-        let (keys, kind) = crate::platform::open_keystore(&config.keystore, &config.data_dir)?;
+        let (keys, kind) = crate::platform::open_keystore_with(
+            &config.keystore,
+            &config.data_dir,
+            keyring_usable,
+            keyring,
+        )?;
         options.keystore_kind = kind;
         Self::open_locked(config, keys, clock, timer, transport, options, held)
     }

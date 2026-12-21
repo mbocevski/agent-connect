@@ -108,6 +108,28 @@ def test_a_keystore_that_cant_open_fails_the_node(tmp_path: Path) -> None:
         )
 
 
+async def test_a_node_keeps_to_the_keystore_it_first_chose(tmp_path: Path) -> None:
+    """The data directory records the keystore its first open chose; a
+    later open that names another kind is refused, naming both, rather than
+    start a second identity there."""
+    data = tmp_path / "data"
+    node = _open(data)
+    await node.stop()
+    assert (data / "keystore-kind").read_text() == "file\n"
+    assert (data / "keystore-kind").stat().st_mode & 0o777 == 0o600
+    tables = _tables(data)
+    tables["daemon"]["keystore"] = "keyring"
+    with pytest.raises(RuntimeError, match="keeps its keys in key files"):
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+        )
+    again = _open(data)
+    await again.stop()
+
+
 async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Path) -> None:
     """Another node can't open the data directory until the first stops: its
     lock is released, with both databases closed, before stop resolves."""
