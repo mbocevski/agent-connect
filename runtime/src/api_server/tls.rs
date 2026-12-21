@@ -23,11 +23,11 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::KeyPair as _;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 use base64ct::Encoding as _;
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType,
-};
+use rcgen::{CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, SanType};
 use sha2::{Digest as _, Sha256};
 use x509_parser::prelude::{FromDer as _, X509Certificate};
 use zeroize::Zeroizing;
@@ -253,7 +253,8 @@ fn pem_block(text: &[u8], label: &str) -> Option<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let body = text.trim().strip_prefix(&begin)?.strip_suffix(&end)?;
-    let joined: String = body.split_whitespace().collect();
+    // The key's base64 too is a copy of it: zeroized with the rest.
+    let joined: Zeroizing<String> = Zeroizing::new(body.split_whitespace().collect());
     base64ct::Base64::decode_vec(&joined).ok()
 }
 
@@ -265,16 +266,43 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn pem(label: &str, der: &[u8]) -> String {
+fn pem(label: &str, der: &[u8]) -> Zeroizing<String> {
     use std::fmt::Write as _;
-    let encoded = base64ct::Base64::encode_string(der);
-    let mut out = format!("-----BEGIN {label}-----\n");
+    // The key's base64 is a copy of it: zeroized, and so is what is made.
+    let encoded = Zeroizing::new(base64ct::Base64::encode_string(der));
+    let mut out = Zeroizing::new(format!("-----BEGIN {label}-----\n"));
     for line in encoded.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(line).unwrap_or_default());
         out.push('\n');
     }
     let _ = writeln!(out, "-----END {label}-----");
     out
+}
+
+/// The certificate's key as rcgen signs with it: aws-lc's own, so no copy
+/// of the private key is kept outside it and the zeroized PKCS#8.
+struct Signer {
+    key: EcdsaKeyPair,
+    rng: SystemRandom,
+}
+
+impl rcgen::PublicKeyData for Signer {
+    fn der_bytes(&self) -> &[u8] {
+        self.key.public_key().as_ref()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for Signer {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        self.key
+            .sign(&self.rng, msg)
+            .map(|s| s.as_ref().to_vec())
+            .map_err(|_| rcgen::Error::RemoteKeyError)
+    }
 }
 
 fn offset(at: SystemTime) -> Result<time::OffsetDateTime, CertError> {
@@ -285,7 +313,16 @@ fn offset(at: SystemTime) -> Result<time::OffsetDateTime, CertError> {
 /// A new certificate and key, valid from [`BACKDATE`] before `now` for
 /// [`LIFETIME`], written key first and fingerprint last (`_create`).
 fn create(data_dir: &Path, now: SystemTime) -> Result<ServerCert, CertError> {
-    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|_| CertError::Make)?;
+    let rng = SystemRandom::new();
+    // aws-lc's PKCS#8 document zeroizes itself; the key is read from it.
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+        .map_err(|_| CertError::Make)?;
+    let key_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+    let key = Signer {
+        key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_der)
+            .map_err(|_| CertError::Make)?,
+        rng,
+    };
     let mut params = CertificateParams::default();
     let mut name = DistinguishedName::new();
     name.push(DnType::CommonName, COMMON_NAME);
@@ -302,13 +339,12 @@ fn create(data_dir: &Path, now: SystemTime) -> Result<ServerCert, CertError> {
     params.not_after = offset(not_after)?;
     let cert = params.self_signed(&key).map_err(|_| CertError::Make)?;
     let cert_der = cert.der().to_vec();
-    let key_der = Zeroizing::new(key.serialize_der());
     let fingerprint = hex(&Sha256::digest(&cert_der));
     // The key first and the fingerprint last: a client that reads in
     // between sees a certificate that doesn't match the old fingerprint and
     // refuses that one connection; it never trusts a mismatched pair.
     let [cert_file, key_file, fp_file] = paths(data_dir);
-    let key_pem = Zeroizing::new(pem("PRIVATE KEY", &key_der));
+    let key_pem = pem("PRIVATE KEY", &key_der);
     crate::tokens::write_private(&key_file, key_pem.as_bytes())?;
     crate::tokens::write_private(&cert_file, pem("CERTIFICATE", &cert_der).as_bytes())?;
     crate::tokens::write_private(&fp_file, format!("{fingerprint}\n").as_bytes())?;

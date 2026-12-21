@@ -92,16 +92,16 @@ fn provider() -> CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
-/// `cert` as rustls serves it.
+/// `cert` as rustls serves it: the key read from the zeroized PKCS#8 in
+/// place, never copied, and checked to be the certificate's.
 fn certified(cert: &ServerCert) -> std::io::Result<Arc<CertifiedKey>> {
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der().to_vec()));
-    CertifiedKey::from_der(
-        vec![CertificateDer::from(cert.cert_der.clone())],
-        key,
-        &provider(),
-    )
-    .map(Arc::new)
-    .map_err(|e| std::io::Error::other(format!("the certificate can't be served: {e}")))
+    let unservable =
+        |e: rustls::Error| std::io::Error::other(format!("the certificate can't be served: {e}"));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der()));
+    let signing = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&key).map_err(unservable)?;
+    let certified = CertifiedKey::new(vec![CertificateDer::from(cert.cert_der.clone())], signing);
+    certified.keys_match().map_err(unservable)?;
+    Ok(Arc::new(certified))
 }
 
 fn cert_error(e: tls::CertError) -> std::io::Error {

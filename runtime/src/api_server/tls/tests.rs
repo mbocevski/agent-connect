@@ -232,16 +232,19 @@ fn a_file_that_isnt_private_stops_the_start() {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
-    let d = dir();
-    ensure(d.path(), start()).unwrap();
-    let target = d.path().join("elsewhere");
-    std::fs::rename(d.path().join(CERT_FILE), &target).unwrap();
-    std::os::unix::fs::symlink(&target, d.path().join(CERT_FILE)).unwrap();
-    let e = ensure(d.path(), start()).unwrap_err();
-    assert!(
-        matches!(e, CertError::NotPrivate(ref n) if n == CERT_FILE),
-        "{e}"
-    );
+    // A link, even to a private file of this user's.
+    for name in [CERT_FILE, KEY_FILE, FINGERPRINT_FILE] {
+        let d = dir();
+        ensure(d.path(), start()).unwrap();
+        let target = d.path().join("elsewhere");
+        std::fs::rename(d.path().join(name), &target).unwrap();
+        std::os::unix::fs::symlink(&target, d.path().join(name)).unwrap();
+        let e = ensure(d.path(), start()).unwrap_err();
+        assert!(
+            matches!(e, CertError::NotPrivate(ref n) if n == name),
+            "{e}"
+        );
+    }
 }
 
 /// The key never shows in the certificate's `Debug`.
