@@ -1274,6 +1274,31 @@ class RevokeScenario(Scenario):
         }
         self.fetched(org, json.dumps(narrowed).encode())
         self.recheck([org])
+        # A connection from before its mailbox was kept: while its knock row
+        # is, a revoke finds the knock's instance by that row's mailbox.
+        self.engine.clock += 1000
+        person = self.people[-1]
+        c = self.connection("g0", person)
+        c.update(rule="pinned", anchor=ANCHORS.get("pinned", "pinned"), via="knock")
+        c.update(mailbox_id=None, owner_domain=None, introducer=None, ending=None)
+        self.world.knocks[str(c["request_id"])] = "mb-knock-row"
+        self.world.members["g0"] = [
+            m for m in self.world.members["g0"] if m["identity"] != person
+        ] + [
+            {
+                "identity": person,
+                "verified": False,
+                "instances": [{"instance_id": "a" * 16, "mailbox_id": "mb-knock-row"}],
+            }
+        ]
+        for old in [x for x in self._live() if x["group_id"] == "g0" and x["identity"] == person]:
+            gone: list[Any] = [
+                "UPDATE auto_connections SET ended_at = ? WHERE group_id = 'g0' AND identity = ?",
+                [self.engine.clock, old["identity"]],
+            ]
+            self.run("sql", gone, lambda gone=gone: self.exec_sql(gone))
+        self.insert(c)
+        self.revoke("g0", person, False, False)
 
 
 def revoke_vectors() -> dict[str, Any]:
