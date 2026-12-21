@@ -20,7 +20,7 @@ use crate::platform::{SqlValue, Storage, StorageError, Tx};
 pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// The version this code leaves a file at (`store.SCHEMA_VERSION`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The one-time reset of verified flags (SPEC §11.8): its kv marker.
 pub const SAS_RUN_MARKER: (&str, &str) = ("schema/sas_run", "1");
