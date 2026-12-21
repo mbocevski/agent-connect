@@ -199,19 +199,17 @@ class Node:
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,
-        handler: str,
+        method: str,
+        target: str,
         *,
         token: str | None,
-        human: bool,
-        restricted: bool,
         restricted_socket: bool,
-        human_allowed: bool,
-        restricted_allowed: bool,
-        params: dict[str, str],
         body: bytes | None = None,
-    ) -> tuple[int, bytes]: ...
-    @staticmethod
-    def routes() -> dict[str, tuple[bool, bool]]: ...
+    ) -> tuple[int, bytes]:
+        """One local-API request on the node, as a client on its socket
+        sends it, through the server's head parsing and the router: who a
+        route lets in is the router's table's alone. Answers ``(status,
+        json)``."""
 
 @final
 class DeliveryQueue:

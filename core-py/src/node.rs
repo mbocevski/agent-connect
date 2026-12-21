@@ -22,36 +22,33 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(feature = "test-hooks")]
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::clock::{Clock, SystemClock};
-use agentconnect_runtime::api_server::Server;
+use agentconnect_runtime::api_server::head::{self, Bad};
 use agentconnect_runtime::api_server::router::Router;
+use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server, Watch};
 use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::Holder;
 use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
-use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::isolation::{self, SystemAccounts};
-use agentconnect_runtime::limits::MAX_DEPTH;
-use agentconnect_runtime::node::api::{Access, Isolation, Peer};
+use agentconnect_runtime::node::api::Isolation;
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
     url_origin,
 };
-use agentconnect_runtime::pyjson::{Json, dumps, loads};
-use agentconnect_runtime::tokens::Presented;
+use agentconnect_runtime::pyjson::dumps;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde_json::{Map, Value};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DataDirLockedError, SchemaTooNewError};
 
 pub(crate) mod adapters;
 mod queue;
-mod routes;
 #[cfg(feature = "test-hooks")]
 mod testing;
 mod timer;
@@ -694,71 +691,48 @@ impl Node {
         })
     }
 
-    /// Serve one local-API request on the node: `handler` is the Python
-    /// server's `RouteSpec` handler, `human` and `restricted` its access,
-    /// the three peer flags what the separate-OS-user gate found of the
-    /// connection, `params` the path and query parameters, and `body` the
-    /// request's body (`None` for none). The token is admitted here, so the
-    /// human's proof never leaves the call. Answers `(status, json)`: the
-    /// route's answer, or `{code, message}` as the Python server writes a
-    /// refusal. A handler that isn't on the node answers `501 not_ported`.
+    /// Serve one local-API request on the node as a client on its socket
+    /// sends it: `method`, `target` (the path and its query), the token it
+    /// presents (`None` for none) and `body` (`None` for none). It goes
+    /// through the server's head parsing and the router, as a request on the
+    /// socket does, so who a route lets in is the router's table's alone and
+    /// nothing given here can widen it. `restricted_socket` picks the socket,
+    /// and the caller is the peer that socket's token is for, as the gate
+    /// admits it: the human's token is taken on the main socket, the
+    /// restricted tier's on the restricted one. Answers `(status, json)`: the
+    /// route's answer, or `{code, message}` as the server writes a refusal.
     ///
     /// Raises `RuntimeError` when called from inside the binding's own
     /// runtime, where waiting on it would deadlock.
-    #[pyo3(signature = (
-        handler, *, token, human, restricted, restricted_socket, human_allowed,
-        restricted_allowed, params, body=None,
-    ))]
-    #[expect(clippy::too_many_arguments, reason = "one per field of the request")]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the access and the peer's flags"
-    )]
+    #[pyo3(signature = (method, target, *, token, restricted_socket, body=None))]
     fn call<'py>(
         &self,
         py: Python<'py>,
-        handler: &str,
+        method: &str,
+        target: &str,
         token: Option<String>,
-        human: bool,
-        restricted: bool,
         restricted_socket: bool,
-        human_allowed: bool,
-        restricted_allowed: bool,
-        params: routes::Params,
         body: Option<&[u8]>,
     ) -> PyResult<(u16, Bound<'py, PyBytes>)> {
-        let token = token.map(Presented::new);
+        let token = token.map(Zeroizing::new);
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(PyRuntimeError::new_err(
                 "Node.call runs on a Python thread, not inside the binding's runtime",
             ));
         }
         let node = self.running()?;
-        let request = Request {
-            handler,
-            token: token.as_ref(),
-            access: Access { human, restricted },
-            peer: Peer {
-                restricted_socket,
-                human_allowed,
-                restricted_allowed,
-            },
-            params: &params,
-            body,
+        let request = Call {
+            method,
+            target,
+            token: token.as_ref().map(|t| t.as_str()),
+            restricted_socket,
+            body: body.unwrap_or_default().to_vec(),
         };
-        let (status, data) = py.detach(|| answer(&node, &request));
-        Ok((status, PyBytes::new(py, data.as_bytes())))
-    }
-
-    /// The routes on the node: each `RouteSpec` handler with a row, and
-    /// who its row lets in, `(human, restricted)`. The Python server's
-    /// table is checked against it.
-    #[staticmethod]
-    fn routes() -> BTreeMap<&'static str, (bool, bool)> {
-        routes::HANDLERS
-            .iter()
-            .filter_map(|h| routes::row(h).map(|r| (*h, (r.access.human, r.access.restricted))))
-            .collect()
+        let answer = py.detach(|| rt().block_on(routed(node, request)));
+        Ok((
+            answer.status,
+            PyBytes::new(py, dumps(&answer.payload).as_bytes()),
+        ))
     }
 
     fn __repr__(&self) -> String {
@@ -773,71 +747,70 @@ impl Node {
     }
 }
 
-/// One request for [`Node::call`], with nothing of its values in `Debug`.
-struct Request<'r> {
-    handler: &'r str,
-    token: Option<&'r Presented>,
-    access: Access,
-    peer: Peer,
-    params: &'r routes::Params,
-    body: Option<&'r [u8]>,
+/// One request for [`Node::call`]. Its `Debug` names no value: the token
+/// is one.
+struct Call<'r> {
+    method: &'r str,
+    target: &'r str,
+    token: Option<&'r str>,
+    restricted_socket: bool,
+    body: Vec<u8>,
 }
 
-/// The Python server's limit on a request's body (`MAX_BODY`).
-const MAX_BODY: usize = 1 << 20;
+impl std::fmt::Debug for Call<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Call")
+    }
+}
 
-/// `(status, json)` for `request`: its route's answer, or the refusal.
-fn answer(node: &Native, request: &Request<'_>) -> (u16, String) {
-    let answered = serve(node, request);
-    match answered {
-        Ok(json) => (200, dumps(&json)),
-        Err(e) => {
-            let payload = Json::Object(vec![
-                ("code".into(), Json::String(e.code)),
-                ("message".into(), Json::String(e.message)),
-            ]);
-            (e.status, dumps(&payload))
+/// The answer to `call` on `node`: its head parsed as the server parses
+/// one, then routed and run by the router, as a request on the socket is.
+async fn routed(node: Arc<Native>, call: Call<'_>) -> Answer {
+    // Neither may end the request line early: a space, CR or LF in either
+    // would let the caller write a header of its own.
+    let unsafe_char = |c: char| c == ' ' || c == '\r' || c == '\n';
+    if call.method.contains(unsafe_char) || call.target.contains(unsafe_char) {
+        let (status, code, message) = Bad::Malformed.answer();
+        return Answer::error(status, code, message);
+    }
+    let authorization = Zeroizing::new(
+        call.token
+            .map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n")),
+    );
+    let text = Zeroizing::new(format!(
+        "{} {} HTTP/1.1\r\n{}Content-Length: {}\r\n\r\n",
+        call.method,
+        call.target,
+        authorization.as_str(),
+        call.body.len(),
+    ));
+    let mut head = match head::parse(text.as_bytes()) {
+        Ok(head) => head,
+        Err(bad) => {
+            let (status, code, message) = bad.answer();
+            return Answer::error(status, code, message);
         }
-    }
-}
-
-fn serve(node: &Native, request: &Request<'_>) -> Result<Json, ApiError> {
-    let Some(row) = routes::row(request.handler) else {
-        return Err(ApiError::new(
-            501,
-            "not_ported",
-            "this route isn't on the node yet",
-        ));
     };
-    // The Python server's table is checked, never trusted alone: a route it
-    // would let more callers into than its row does is a bug there.
-    let given = request.access;
-    if (row.access.human && !given.human) || (given.restricted && !row.access.restricted) {
-        eprintln!(
-            "agentconnect: api_access_weaker_than_the_node handler={}",
-            request.handler
-        );
-        return Err(ApiError::new(500, "internal", "internal error"));
-    }
-    if request.body.is_some_and(|b| b.len() > MAX_BODY) {
-        return Err(ApiError::new(413, "too_large", "body too large"));
-    }
-    let caller = node.admit(request.token, row.access, request.peer)?;
-    let body = match request.body {
-        None | Some([]) => Json::Object(Vec::new()),
-        Some(text) => match loads(text, MAX_DEPTH) {
-            Ok(json @ Json::Object(_)) => json,
-            Ok(_) => {
-                return Err(ApiError::new(
-                    400,
-                    "bad_request",
-                    "body must be a JSON object",
-                ));
-            }
-            Err(_) => return Err(ApiError::new(400, "bad_request", "body is not JSON")),
-        },
+    let conn = Conn {
+        restricted: call.restricted_socket,
+        peer: None,
+        human_allowed: !call.restricted_socket,
+        restricted_allowed: call.restricted_socket,
     };
-    (row.serve)(node, &caller, request.params, &body)
+    let router = Router::new(node);
+    let routed = router.route(&head, &conn);
+    // The router keeps the token it admitted: the head's copy goes now.
+    for (_, value) in &mut head.headers {
+        value.zeroize();
+    }
+    match routed {
+        Err(refused) => refused,
+        Ok(routed) => router
+            .run(routed, call.body, Watch::detached())
+            .await
+            // A detached watch's client never leaves, so it is answered.
+            .unwrap_or_else(|| Answer::error(500, "internal", "internal error")),
+    }
 }
 
 impl Node {

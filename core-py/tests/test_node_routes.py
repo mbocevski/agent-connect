@@ -1,18 +1,22 @@
 """The local API's routes on the Rust node, through ``Node.call``.
 
-A node opens on a fresh data directory with volatile keys and starts; the
-tokens are the ones it wrote there. Its routes are checked against the
-Python server's table, and each refusal for a request's shape against what
-the Python handler answers for the same request."""
+``Node.call`` serves a request as a client on the node's socket sends it,
+through the server's head parsing and the router. A node opens on a fresh
+data directory with volatile keys and starts; the tokens are the ones it
+wrote there. Who a route lets in is the router's table's alone, and each
+refusal for a request's shape is checked against what the Python handler
+answers for the same request."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
+from urllib.parse import quote, urlencode
 
 import pytest
 
@@ -20,53 +24,17 @@ import agentconnect_core as ac
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
 from agentconnect.runtime.errors import ApiError
 
-#: The Python server's handlers that aren't on the node yet: the Python
-#: server serves them, and `Node.call` answers each `501 not_ported`. A
-#: handler leaves this list in the change that ports it.
-NOT_ON_THE_NODE = {
-    "_status",
-    "_list_groups",
-    "_create_group",
-    "_group_info",
-    "_create_invite",
-    "_revoke",
-    "_inspect",
-    "_accept",
-    "_policy",
-    "_role",
-    "_owner",
-    "_send",
-    "_leave",
-    "_stay",
-    "_list_approvals",
-    "_held_message",
-    "_approve_message",
-    "_reject_message",
-    "_approve",
-    "_reject",
-    "_remove",
-    "_safety",
-    "_set_safety",
-    "_set_adapters",
-    "_audit",
-    "_transcript",
-    "_claimed_domain",
-    "_claim_domain",
-    "_listing_preview",
-    "_listing_publish",
-    "_listing_withdraw",
-    "_listing_status",
-    "_listings_search",
-    "_knock_inspect",
-    "_knock",
-    "_knocks",
-    "_events",
-    "_deliveries",
-    "_deliveries_ack",
-    "_deliveries_release",
-}
-
 SPECS = {spec.handler: spec for spec in ROUTE_SPECS}
+
+
+def target(handler: str, params: dict[str, str] | None = None) -> tuple[str, str]:
+    """The method and target of ``handler``'s route: its path parameters in
+    its path, the rest as its query."""
+    spec = SPECS[handler]
+    params = dict(params or {})
+    names = re.findall(r"{(\w+)}", spec.path)
+    path = spec.path.format(**{n: quote(params.pop(n), safe="") for n in names})
+    return spec.method, path + (f"?{urlencode(params)}" if params else "")
 
 
 class Running:
@@ -85,19 +53,11 @@ class Running:
         params: dict[str, str] | None = None,
         body: bytes | None = None,
         *,
-        access: tuple[bool, bool] | None = None,
+        restricted_socket: bool = False,
     ) -> tuple[int, dict[str, Any]]:
-        human, restricted = access or ac.Node.routes().get(handler, (False, False))
+        method, path = target(handler, params)
         status, data = self.node.call(
-            handler,
-            token=token,
-            human=human,
-            restricted=restricted,
-            restricted_socket=False,
-            human_allowed=True,
-            restricted_allowed=True,
-            params=params or {},
-            body=body,
+            method, path, token=token, restricted_socket=restricted_socket, body=body
         )
         return status, json.loads(data)
 
@@ -122,24 +82,36 @@ async def running(tmp_path: Path) -> AsyncIterator[Running]:
         await node.stop()
 
 
-def test_the_node_routes_agree_with_the_python_table() -> None:
-    """Each row lets in whom the Python server's `RouteSpec` does, and every
-    handler of that table is either on the node or listed as not yet."""
-    rows = ac.Node.routes()
-    for handler, access in rows.items():
-        spec = SPECS[handler]
-        assert access == (spec.human, spec.restricted), handler
-    assert set(SPECS) - set(rows) == NOT_ON_THE_NODE
-    assert not NOT_ON_THE_NODE & set(rows)
+async def test_the_agent_token_reaches_no_human_route(running: Running) -> None:
+    """Every route the router's table keeps for the human (SAS and verifying
+    a member among them) refuses the agent's token through ``Node.call``:
+    nothing the caller gives widens a route's access."""
+    human_only = [spec for spec in ROUTE_SPECS if spec.human]
+    assert {"_sas_start", "_sas_labels", "_sas_mismatch", "_verify"} <= {
+        spec.handler for spec in human_only
+    }
+    for spec in human_only:
+        params = {name: "x" for name in re.findall(r"{(\w+)}", spec.path)}
+        status, answer = running.call(spec.handler, running.agent, params)
+        assert (status, answer["code"]) == (403, "human_only"), spec.handler
 
 
-def test_the_short_code_routes_are_the_humans_on_the_node() -> None:
-    """SAS and verifying a member are the human's whatever the Python
-    server's table says: the node's own rows say so."""
-    rows = ac.Node.routes()
-    for handler in rows:
-        if handler.startswith("_sas_") or handler == "_verify":
-            assert rows[handler] == (True, False), handler
+async def test_a_request_the_router_has_no_route_for_is_refused(running: Running) -> None:
+    """A path the table doesn't have answers 404, a method its path isn't
+    served with 405, and a method or target that would end the request line
+    early is malformed: the caller can't write a header of its own."""
+    call = running.node.call
+    status, data = call("GET", "/v0/nowhere", token=running.human, restricted_socket=False)
+    assert (status, json.loads(data)["code"]) == (404, "not_found")
+    status, data = call("DELETE", "/v0/trust/rules", token=running.human, restricted_socket=False)
+    assert (status, json.loads(data)["code"]) == (405, "method_not_allowed")
+    for method, path in (
+        ("GET", "/v0/trust/rules\r\nAuthorization: Bearer x"),
+        ("GET", "/v0/trust/rules HTTP/1.1"),
+        ("GET\r\nX: y", "/v0/trust/rules"),
+    ):
+        status, data = call(method, path, token=running.agent, restricted_socket=False)
+        assert (status, json.loads(data)["code"]) == (400, "bad_request"), path
 
 
 async def test_a_human_route_answers_on_the_node(running: Running) -> None:
@@ -158,42 +130,19 @@ async def test_a_human_route_answers_on_the_node(running: Running) -> None:
         ("agent", False, 403, "human_only"),
         ("restricted", False, 403, "peer_refused"),
         ("restricted", True, 403, "human_only"),
+        ("human", True, 403, "peer_refused"),
     ],
 )
 async def test_the_node_admits_the_token_itself(
     running: Running, token: str | None, restricted_socket: bool, status: int, code: str
 ) -> None:
-    presented = getattr(running, token) if token in ("agent", "restricted") else token
-    answered, data = running.node.call(
-        "_rules",
-        token=presented,
-        human=True,
-        restricted=False,
-        restricted_socket=restricted_socket,
-        human_allowed=True,
-        restricted_allowed=True,
-        params={},
-    )
-    assert (answered, json.loads(data)["code"]) == (status, code)
-
-
-async def test_a_route_python_lets_in_more_callers_than_its_row_is_refused(
-    running: Running, capfd: pytest.CaptureFixture[str]
-) -> None:
-    """The Python server's flags are checked against the row: weaker ones
-    are a bug there, answered 500 and logged by the handler's name only."""
-    for access in ((False, False), (True, True)):
-        status, answer = running.call("_rules", running.human, access=access)
-        assert (status, answer) == (500, {"code": "internal", "message": "internal error"})
-    err = capfd.readouterr().err
-    assert "api_access_weaker_than_the_node handler=_rules" in err
-    assert running.human not in err
-
-
-async def test_a_handler_not_on_the_node_is_left_to_the_python_server(running: Running) -> None:
-    for handler in sorted(NOT_ON_THE_NODE)[:3]:
-        status, answer = running.call(handler, running.human)
-        assert (status, answer["code"]) == (501, "not_ported"), handler
+    """The router admits the token the call presents, as the gate lets the
+    socket's peer present it: the human's on the main socket, the
+    restricted tier's on the restricted one."""
+    tokens = {"agent": running.agent, "restricted": running.restricted, "human": running.human}
+    presented = tokens.get(token or "", token)
+    answered, answer = running.call("_rules", presented, restricted_socket=restricted_socket)
+    assert (answered, answer["code"]) == (status, code)
 
 
 @pytest.mark.parametrize(
