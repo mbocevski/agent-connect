@@ -3845,14 +3845,17 @@ note = ""
 ["test_knocks.py::test_a_failed_approvals_group_stays_gone_past_the_purge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again",
     "harness/tests/test_rule_group_close.py::test_a_group_whose_removal_failed_stays_held",
     "harness/tests/test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human",
 ]
-note = "The group deleted is pinned by the approve vectors' add_failed. After the week's purge removes the request row, nothing of that group may show in the group list or the agent's list_groups."
+note = "runtime-knock-approve.json 'add_failed_deletes_lone_group': the failed approval's group is deleted; runtime-knock-pass.json: the purge of decided requests a week later changes no group"
 
 ["test_knocks.py::test_a_failed_fetch_doesnt_stop_an_approval_a_vouch_made"]
 area = "knocks"
@@ -4396,14 +4399,17 @@ note = "An unknown relay code fails the knock with knock_failed code relay, neve
 ["test_knocks.py::test_a_removed_knockers_group_stays_hidden_and_keeps_its_origin"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does",
+    "testdata/runtime-api-routes-group-info.json#group_info/agent/hidden",
+]
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
     "core/src/group/knock_tests.rs::a_knock_welcome_for_a_group_id_the_knocker_knows_is_refused",
     "core/src/provider.rs::a_removed_member_keeps_no_key_pairs_of_the_group",
 ]
-note = "A knock group whose knocker was removed (add_failed too_late) must keep its hidden state and its knock origin (directory, name) after the purge deletes the request row: still absent from the agent's list_groups and group_info."
+note = "runtime-knock-pass.json: the purge takes a rejected knock's request row and its group keeps hidden and its knock origin; the route vectors keep a hidden group from the agent"
 
 ["test_knocks.py::test_a_removed_rule_keeps_its_connections_lifetime"]
 area = "knocks"
@@ -5114,14 +5120,14 @@ note = ""
 ["test_knocks.py::test_an_approved_knocks_group_keeps_its_origin_past_the_purge"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_pass_vectors.rs::the_knock_timer_passes_as_the_python_does"]
 candidates = [
     "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
     "core/src/group/knock_tests.rs::one_knock_is_not_added_into_two_pending_groups",
     "harness/tests/test_knocks.py::test_an_approved_knock_finishes_after_a_restart",
 ]
-note = "The origin is pinned by harness test_knock_approve_and_talk. It must survive the purge of the request row a week later: group_info still gives the knock origin (directory, name)."
+note = "runtime-knock-pass.json: the purge takes an approved knock's request row a week later and its group keeps its knock origin (directory, name)"
 
 ["test_knocks.py::test_an_auto_member_verified_by_its_human_stays_under_its_rule"]
 area = "knocks"
