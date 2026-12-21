@@ -45,6 +45,33 @@ pub(super) struct Entry<M: Timer> {
     pub(super) capabilities: Mutex<Capabilities>,
 }
 
+/// The spawn the adapters' runners start their tasks on: each task, the
+/// supervisor's and every worker's, counts among the node's running ones
+/// until it ends, so [`Node::stop`] waits for it before letting go of the
+/// databases. A runner's task may be inside a transaction when the stop
+/// comes; uncounted, it would hold the databases, and the data directory's
+/// lock, past the stop.
+struct Counted<T: Transport + 'static, M: Timer + 'static> {
+    inner: Arc<dyn Spawn>,
+    node: std::sync::Weak<Node<T, M>>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Spawn for Counted<T, M> {
+    fn spawn(&self, task: crate::platform::Task) {
+        let Some(node) = self.node.upgrade() else {
+            return; // the node is gone: nothing to run for
+        };
+        node.running.send_modify(|n| *n += 1);
+        let node = Arc::downgrade(&node);
+        self.inner.spawn(Box::pin(async move {
+            task.await;
+            if let Some(node) = node.upgrade() {
+                node.running.send_modify(|n| *n -= 1);
+            }
+        }));
+    }
+}
+
 /// The host's adapters, in the order it registered them.
 pub(super) struct Adapters<M: Timer> {
     entries: Vec<Entry<M>>,
@@ -353,9 +380,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(running) = self.adapters.running.get() else {
             return Ok(());
         };
-        running.events.start(Arc::clone(spawn));
+        // Counted, so the node's stop waits for every task they start.
+        let counted: Arc<dyn Spawn> = Arc::new(Counted {
+            inner: Arc::clone(spawn),
+            node: Arc::downgrade(self),
+        });
+        running.events.start(Arc::clone(&counted));
         running.events.wake();
-        running.deliveries.start(Arc::clone(spawn));
+        running.deliveries.start(counted);
         running.deliveries.wake();
         let node = Arc::downgrade(self);
         self.spawn_worker(&**spawn, "events_wake", move || {

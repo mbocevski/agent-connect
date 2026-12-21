@@ -515,6 +515,103 @@ async fn the_nodes_stop_closes_the_delivery_workers() {
     assert_eq!(state(&node, "m-0"), "pending");
 }
 
+/// A spawn whose first two tasks, the events and deliveries runners'
+/// supervisors as `start_adapters` starts them, hold the node's databases,
+/// and don't run, until the test lets them go: as a runner's task inside a
+/// transaction holds the databases when the stop comes. The rest run.
+struct Holding {
+    inner: TokioSpawn,
+    databases: std::sync::Weak<crate::node::Databases>,
+    release: tokio::sync::watch::Receiver<bool>,
+    spawned: AtomicUsize,
+}
+
+impl Spawn for Holding {
+    fn spawn(&self, task: crate::platform::Task) {
+        if self.spawned.fetch_add(1, Ordering::SeqCst) >= 2 {
+            self.inner.spawn(task);
+            return;
+        }
+        let held = self.databases.upgrade();
+        let mut release = self.release.clone();
+        self.inner.spawn(Box::pin(async move {
+            let _ = release.wait_for(|r| *r).await;
+            drop(held);
+            task.await;
+        }));
+    }
+}
+
+/// The node's stop waits for every task the adapters' runners spawned, so
+/// the data directory's lock is free once it returns: a runner's task
+/// still holding the databases holds the stop, not the lock past it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_nodes_stop_waits_for_the_runners_before_releasing_the_data_directory() {
+    let (dir, node, _group, _timer) = opened();
+    let (release, released) = tokio::sync::watch::channel(false);
+    let databases = Arc::downgrade(&node.databases().unwrap());
+    let holding: Arc<dyn Spawn> = Arc::new(Holding {
+        inner: TokioSpawn::new(tokio::runtime::Handle::current()),
+        databases,
+        release: released,
+        spawned: AtomicUsize::new(0),
+    });
+    let quiet = Recorder::new("quiet", Mode::Ack);
+    node.start_adapters(
+        vec![Arc::clone(&quiet) as Arc<dyn Adapter>],
+        SETTINGS,
+        vec!["quiet".to_owned()],
+        &holding,
+    )
+    .unwrap();
+    settle().await;
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.stop().await }
+    });
+    settle().await;
+    assert!(
+        !stopping.is_finished(),
+        "the stop waits for the runners' tasks"
+    );
+    release.send_replace(true);
+    stopping.await.unwrap();
+    let lock =
+        crate::data_dir::DataDirLock::acquire(dir.path(), crate::data_dir::Holder::Daemon, true);
+    assert!(
+        lock.is_ok(),
+        "the data directory is free once the stop returns"
+    );
+}
+
+/// A runner stuck in a hand-over that never answers doesn't hold the
+/// node's stop for good: the hand-over gets the grace and is cancelled, and
+/// the stop returns.
+#[tokio::test(flavor = "current_thread")]
+async fn the_nodes_stop_ends_with_a_runner_stuck_mid_hand_over() {
+    let (_dir, node, group, timer) = opened();
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    let stuck = Recorder::new("stuck", Mode::Never);
+    start(&node, &[&stuck], &["stuck"]);
+    settle().await;
+    assert_eq!(stuck.calls.load(Ordering::SeqCst), 1);
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.stop().await }
+    });
+    settle().await;
+    assert!(!stopping.is_finished(), "the hand-over gets its grace");
+    timer.advance(SETTINGS.timeout);
+    settle().await;
+    timer.advance(SETTINGS.cancel_grace);
+    settle().await;
+    assert!(
+        stopping.is_finished(),
+        "cancelled, the runner ends and the stop returns"
+    );
+    stopping.await.unwrap();
+}
+
 /// The core's `require_verified` as Python's `_gated` reads it: its
 /// truthiness, and `None` (the gate holds) where Python's read raises.
 #[test]
