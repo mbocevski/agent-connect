@@ -20,7 +20,7 @@ use crate::store::invites::{self, NewInvite};
 const START: std::time::Duration = std::time::Duration::from_hours(482_136);
 
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Native,
     group: String,
     clock: Arc<FakeClock>,
@@ -33,7 +33,7 @@ fn world(label: &str, configure: impl FnOnce(&mut crate::config::Config)) -> Wor
     let clock = Arc::new(FakeClock::new(START));
     let (dir, node, group) = node_configured(Arc::clone(&clock), Arc::new(TokioTimer), configure);
     World {
-        _dir: dir,
+        dir,
         node,
         group,
         joiner: joiner(&clock, &format!("node-join-request/{label}/joiner")),
@@ -783,9 +783,7 @@ async fn a_rules_approval_wakes_the_knock_timer() {
     let secret = invite_pinned(&w, 1, true);
     let (raw, mailbox) = request(&w.joiner, &secret);
     let env = envelope(&w, &mailbox, &raw);
-    let World {
-        _dir: dir, node, ..
-    } = w;
+    let World { dir, node, .. } = w;
     let node = Arc::new(node);
     node.start_knocks();
     assert!(node.owner_knocks().is_some(), "the knock timer runs");
@@ -899,7 +897,7 @@ async fn a_request_waits_for_a_locked_keystore() {
         Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
     );
     let w = World {
-        _dir: dir,
+        dir,
         node,
         group,
         joiner: joiner(&clock, "node-join-request/locked/joiner"),
@@ -927,6 +925,170 @@ async fn a_request_waits_for_a_locked_keystore() {
     assert_eq!(
         query(&w.node, "SELECT status FROM approvals"),
         [[text("pending")]]
+    );
+    w.node.stop().await;
+}
+
+/// Past the ledger (its rows purged on a clock that ran ahead while the
+/// invite is still open), a request whose KeyPackage a pending approval
+/// holds is still a replay: dropped as `join_replay`, no second approval.
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_package_a_pending_approval_holds_is_a_replay_past_the_ledger() {
+    let w = world("kp-held", |_| {});
+    let secret = invite(&w, 2);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+    w.node
+        .tx(|tx| tx.execute("DELETE FROM join_ledger", &[]).map(drop))
+        .unwrap();
+    w.node.joins.reload();
+    let again = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&again).await.unwrap();
+    assert_eq!(
+        count(&w, "SELECT COUNT(*) FROM approvals"),
+        1,
+        "no second one"
+    );
+    assert_eq!(inbox_state(&w, &again).as_deref(), Some("dropped"));
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT decision, reason FROM audit WHERE kind = 'join_request'"
+        ),
+        [[text("drop"), text("join_replay")]]
+    );
+    w.node.stop().await;
+}
+
+/// The ledger entries held in memory, read through the node's store.
+fn held(w: &World) -> usize {
+    w.node
+        .stored(|tx| Ok(w.node.joins.with_ledger(tx, |l| l.len())))
+        .unwrap()
+        .unwrap()
+}
+
+/// Once its invite expires, the join ledger holds none of its requests: the
+/// expiry pass forgets them in the store and in the ledger held in memory,
+/// not a second before.
+#[tokio::test(flavor = "current_thread")]
+async fn an_expired_invites_requests_leave_the_ledger_in_memory_too() {
+    let w = world("expired-forgets", |_| {});
+    let secret = invite(&w, 2);
+    let expires = w.node.now_secs() + 600;
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE invites SET expires_at = ? WHERE invite_id = ?",
+                &[SqlValue::Integer(expires), text(&secret.id_b64())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w)),
+        (1, 1)
+    );
+    w.clock.advance(std::time::Duration::from_secs(599));
+    w.node.housekeep().await;
+    assert_eq!(
+        (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w)),
+        (1, 1)
+    );
+    w.clock.advance(std::time::Duration::from_secs(1));
+    w.node.housekeep().await;
+    assert_eq!(
+        query(&w.node, "SELECT status FROM invites"),
+        [[text("expired")]]
+    );
+    assert_eq!(
+        (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w)),
+        (0, 0)
+    );
+    w.node.stop().await;
+}
+
+/// The ledger is read at start without a purge: only the expiry pass
+/// purges, once it has marked the expired invites. So a clock that was a
+/// day ahead when the node started, and is put right before the first
+/// frame, can't reopen a request the human rejected: its replay is dropped
+/// as `join_replay`, and no approval comes back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_clock_ahead_at_start_forgets_nothing() {
+    let mut w = world("clock-ahead", |_| {});
+    let secret = invite(&w, 2);
+    let expires = w.node.now_secs() + 600;
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE invites SET expires_at = ? WHERE invite_id = ?",
+                &[SqlValue::Integer(expires), text(&secret.id_b64())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    let request_id = match &query(&w.node, "SELECT request_id FROM approvals")[0][0] {
+        SqlValue::Text(t) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    w.node
+        .reject(&digest.admit("t").unwrap(), &request_id)
+        .unwrap();
+    assert_eq!(
+        count(
+            &w,
+            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"
+        ),
+        0
+    );
+    w.node.stop().await;
+
+    let start = std::time::UNIX_EPOCH + START;
+    w.clock.advance(std::time::Duration::from_hours(24));
+    w.node = crate::node::test_support::open_at(
+        w.dir.path(),
+        Arc::clone(&w.clock),
+        Arc::new(TokioTimer),
+    )
+    .unwrap();
+    // The fixture's keystore is the process's own: the invite's secret is
+    // put back, as a keystore that outlives the node keeps it.
+    w.node
+        .keys()
+        .put(&format!("invite/{}", secret.id_b64()), secret.secret())
+        .unwrap();
+    assert_eq!(held(&w), 1, "read without a purge");
+    w.clock.set(start);
+    let again = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&again).await.unwrap();
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT decision, reason FROM audit WHERE kind = 'join_request'"
+        ),
+        [[text("drop"), text("join_replay")]]
+    );
+    assert_eq!(
+        count(
+            &w,
+            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"
+        ),
+        0
     );
     w.node.stop().await;
 }
