@@ -124,6 +124,22 @@ class RustRecording(RecordingAdapter):
     def events(self, value: list[Event]) -> None:
         self._events = value
 
+    @override
+    async def wait_for(self, predicate: Callable[[], bool], within: float = 5.0) -> None:
+        """Wait until ``predicate`` holds: read again on a recorded delivery
+        and every :data:`POLL` seconds, as a new event on the node pokes
+        nothing here (TESTING.md: polled, under a limit)."""
+
+        async def loop() -> None:
+            while True:
+                self._changed.clear()  # before checking: no poke is lost
+                if predicate():
+                    return
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._changed.wait(), POLL)
+
+        await asyncio.wait_for(loop(), within)
+
 
 class ApiCallError(Exception):
     """A local-API call answered with an error: its status and body."""
