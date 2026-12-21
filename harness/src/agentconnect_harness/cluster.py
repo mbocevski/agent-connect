@@ -29,7 +29,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 from agentconnect.adapter import (
     Adapter,
@@ -55,6 +55,7 @@ from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, on_free_port
+from agentconnect_harness.rust_node import RustNode
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -180,18 +181,19 @@ def describe_tasks(loop: asyncio.AbstractEventLoop) -> str:
 #: The runtimes a scenario runs on: the Python runtime under ``agentconnectd``
 #: (``daemon``) and under the embedded SDK (``embedded``), the Rust runtime
 #: ADR-011 ports it to (``rust``), and that runtime as WebAssembly, a browser
-#: member (``browser``). Every scenario is expected to fail on ``rust`` until
-#: its path is ported, and on ``browser`` until the browser member runs it
-#: (harness/CONTRACT.md).
+#: member (``browser``). A scenario runs on ``rust`` once its file is wired
+#: to the Rust node, and is expected to fail on ``browser`` until the browser
+#: member runs it (harness/CONTRACT.md).
 HOSTS = ("daemon", "embedded", "rust", "browser")
 
 
 class RustRuntimeMissingError(NotImplementedError):
-    """The ``rust`` host has no runtime yet (ADR-011, phase 0): a scenario on
-    it fails with this, which the plugin expects (``xfail``, strict)."""
+    """The ``rust`` host doesn't run this yet (ADR-011): a scenario in a file
+    not wired to the Rust node, or one that asks the node for what it doesn't
+    take yet, fails with this, which the plugin expects (``xfail``, strict)."""
 
     def __init__(self) -> None:
-        super().__init__("ADR-011: the Rust runtime isn't built yet")
+        super().__init__("ADR-011: not run on the Rust node yet")
 
 
 class BrowserRuntimeMissingError(NotImplementedError):
@@ -621,15 +623,19 @@ async def converged(nodes: list[Node], group_id: str) -> None:
 
 
 class Cluster:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         relay: RelayProcess,
         tmp: Path,
         rng: random.Random,
         host: str = "daemon",
         start: datetime | None = None,
+        *,
+        rust_wired: bool = False,
     ) -> None:
-        """``start`` is the fake clock's first reading (now, by default)."""
+        """``start`` is the fake clock's first reading (now, by default).
+        ``rust_wired``: the scenario's file runs on the Rust node; in any
+        other, a node on ``rust`` raises :class:`RustRuntimeMissingError`."""
         if host not in HOSTS:
             msg = f"unknown host {host}"
             raise ValueError(msg)
@@ -637,6 +643,7 @@ class Cluster:
         self.tmp = tmp
         self.rng = rng
         self.host = host
+        self.rust_wired = rust_wired
         self.clock = FakeClock(start or datetime.now(UTC).replace(microsecond=0))
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
@@ -662,11 +669,23 @@ class Cluster:
         ``serve_api`` serves the local API on the node's socket, in
         ``data_dir`` (default ``<tmp>/<name>``) unless ``api_socket`` says
         otherwise. ``options`` adds Options seams to each start."""
-        if (host or self.host) == "rust":
-            raise RustRuntimeMissingError
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
+        if (host or self.host) == "rust":
+            if (
+                not self.rust_wired
+                or identity_of is not None
+                or make_adapters
+                or serve_api
+                or options is not None
+                or overrides
+            ):
+                # Not on the rust node yet: a file not wired to it, and
+                # replicas, extra adapters, the Python server, Options
+                # seams and other config.
+                raise RustRuntimeMissingError
+            return await self._rust_node(name, auto_approve, default_adapter, data_dir)
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
@@ -704,6 +723,33 @@ class Cluster:
         await node.start()
         self.nodes.append(node)
         return node
+
+    async def _rust_node(
+        self, name: str, auto_approve: bool, default_adapter: str, data_dir: Path | None
+    ) -> Node:
+        """A started node on the Rust runtime. Scenarios hold it as a
+        ``Node``: it offers the part of one that the wired scenarios use
+        (harness/CONTRACT.md)."""
+        proxy = RelayProxy(self.relay.ws_url)
+        await proxy.start()
+        data_dir = data_dir or self.tmp / name
+        tables = {
+            "relay": {"url": proxy.url, "host": self.relay.host},
+            "daemon": {
+                "data_dir": str(data_dir),
+                "display_name": name,
+                # The recording adapter's place is the node's delivery queue.
+                "default_adapter": "mcp" if default_adapter == "recording" else default_adapter,
+                "keystore": "file",
+            },
+            "policy": {"auto_approve": auto_approve},
+        }
+        node = RustNode(
+            name, tables, data_dir, proxy, self.clock, self.rng.getrandbits(63), peers=self.nodes
+        )
+        await node.start()
+        self.nodes.append(cast("Node", node))
+        return cast("Node", node)
 
     async def mcp(
         self,
@@ -792,6 +838,9 @@ class Cluster:
     async def advance(self, seconds: float) -> None:
         """Advance the shared clock and let woken timers run."""
         self.clock.advance(seconds)
+        for n in self.nodes:
+            if isinstance(n, RustNode):
+                n.advance(seconds)  # its own clock, moved with the cluster's
         for _ in range(5):  # loop turns, not a poll: the woken timers run
             await asyncio.sleep(0)
 

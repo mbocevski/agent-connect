@@ -5,7 +5,9 @@
 * ``cluster``: runtimes with recording adapters on a shared FakeClock,
   once per host (``daemon``, ``embedded``, ``rust``, ``browser``:
   harness/CONTRACT.md);
-  ``@pytest.mark.hosts(...)`` keeps a scenario to some;
+  ``@pytest.mark.hosts(...)`` keeps a scenario to some; a file marked
+  ``rust_wired`` runs its ``rust`` items on the Rust node, and
+  ``@pytest.mark.rust_pending(reason)`` expects one to fail there;
 * ``runtime_api``: the public surface of the runtime under test, once per
   runtime (``python``, ``rust``), for daemon/tests' contract tests;
 * ``twin``: :class:`~agentconnect_harness.twin.Twin`, which runs a scenario
@@ -70,19 +72,44 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                     reason="ADR-011: the browser member isn't built yet",
                 )
             )
-        elif _host_of(item) == "rust" or item.get_closest_marker("differential") is not None:
-            # ADR-011 phase 0: expected to fail until the path is ported, and
+        elif _host_of(item) == "rust" and (pending := item.get_closest_marker("rust_pending")):
+            # Wired, and expected to fail until the path its mark names is
+            # ported: a pass shows.
+            item.add_marker(
+                pytest.mark.xfail(strict=True, reason=f"rust: {_pending_reason(item, pending)}")
+            )
+        elif (
+            _host_of(item) == "rust" and item.get_closest_marker("rust_wired") is None
+        ) or item.get_closest_marker("differential") is not None:
+            # A file not wired to the rust node yet: expected to fail, and
             # only for the missing runtime: another failure, or a pass, shows.
             item.add_marker(
                 pytest.mark.xfail(
                     raises=RustRuntimeMissingError,
                     strict=True,
-                    reason="ADR-011: the Rust runtime isn't built yet",
+                    reason="ADR-011: not run on the Rust node yet",
                 )
             )
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = kept
+
+
+def _pending_reason(item: pytest.Item, marker: pytest.Mark) -> str:
+    """What a ``rust_pending`` mark waits on: its one argument, required.
+    It goes only on a scenario in a wired file and not on a differential
+    one: there its expected failure, which takes any error, would hide one
+    that isn't the missing runtime."""
+    if (
+        item.get_closest_marker("rust_wired") is None
+        or item.get_closest_marker("differential") is not None
+    ):
+        msg = "rust_pending goes only on a scenario in a rust_wired file, never a differential one"
+        raise pytest.UsageError(msg)
+    if len(marker.args) != 1 or not str(marker.args[0]).strip():
+        msg = "rust_pending needs one reason: the difference or port it waits on"
+        raise pytest.UsageError(msg)
+    return str(marker.args[0])
 
 
 def _host_of(item: pytest.Item) -> str | None:
@@ -128,7 +155,8 @@ async def cluster(
     """Runs each scenario once per host: ``daemon``, ``embedded``, ``rust``
     (expected to fail until ADR-011 ports the runtime) and ``browser``
     (expected to fail until the browser member runs it)."""
-    c = Cluster(relay, tmp_path, rng, host=str(request.param))
+    wired = request.node.get_closest_marker("rust_wired") is not None
+    c = Cluster(relay, tmp_path, rng, host=str(request.param), rust_wired=wired)
     try:
         yield c
     finally:

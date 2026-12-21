@@ -100,6 +100,8 @@ markers = [
     "multiuser: needs root and a second OS user; integration tier only (AC_RUN_MULTIUSER=1)",
     "hosts(*names): run a harness scenario on these runtime hosts only (daemon, embedded)",
     "differential: compares a twin scenario's traces on the daemon and rust hosts (harness/CONTRACT.md)",
+    "rust_wired: a harness scenario file whose rust items run on the Rust node (harness/CONTRACT.md)",
+    "rust_pending(reason): a wired scenario expected to fail on rust until what the reason names is ported",
 ]
 
 [tool.coverage.run]
