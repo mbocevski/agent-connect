@@ -456,6 +456,7 @@ class SasEngine:
         store.drop_queued_sas = self._drop_queued_sas
         self._group_or_raise = types.MethodType(Engine._group_or_raise, self)
         self._core_epoch = types.MethodType(Engine._core_epoch, self)
+        self._core_epoch_strict = types.MethodType(Engine._core_epoch_strict, self)
         self._display_name = types.MethodType(Engine._display_name, self)
 
     def now(self) -> int:

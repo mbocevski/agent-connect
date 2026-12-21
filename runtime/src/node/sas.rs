@@ -33,6 +33,7 @@ use agentconnect_core::sas::{self as core_sas, SasNonce};
 use serde_json::{Map, Value};
 
 use super::Node;
+use super::route::core_epoch_strict;
 use super::tx::InTx;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -177,15 +178,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         Ok(members::of(&**self.tx, group_id)?)
     }
 
-    /// `Engine._core_epoch`: 0 when the core can't say.
-    /// Strict: a failure that may pass is the caller's to try again; a
-    /// refusal reads as 0, as `_core_epoch` does.
+    /// The group's epoch to compare with (`Engine._core_epoch_strict`,
+    /// [`core_epoch_strict`]): a failure that may pass, a panic included, is
+    /// the caller's to try again; a refusal or a group the core doesn't
+    /// hold reads as 0.
     fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
-        match self.group(group_id, |g, _| Ok(g.epoch())) {
-            Ok(epoch) => Ok(epoch),
-            Err(e @ Error::Transient(_)) => Err(e),
-            Err(_) => Ok(0),
-        }
+        let Ok(gid) = b64_decode(group_id, "group_id") else {
+            return Ok(0);
+        };
+        let client = self
+            .t
+            .databases()
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        core_epoch_strict(&client, &gid).map_err(|e| core(&e))
     }
 
     fn has_pending_commit(&mut self, group_id: &str) -> Result<bool, Error> {
@@ -1167,6 +1174,48 @@ pub(super) mod tests {
             ),
             1
         );
+    }
+
+    /// The host's epoch read is strict: one the core's store fails (its
+    /// group tables gone under the open node) is a failure that may pass,
+    /// for the run's step to try again, never epoch 0, which the run's
+    /// checks would take for another epoch.
+    #[tokio::test]
+    async fn an_epoch_the_cores_store_fails_is_retried_not_read_as_0() {
+        use std::sync::Arc;
+
+        use crate::platform::{FakeClock, KeyStore as _, MemoryKeyStore, TokioTimer};
+
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (dir, node, group) =
+            crate::node::test_support::node_on_keys(clock, Arc::new(TokioTimer), keys.clone());
+        let key = keys.get(crate::identity::DB_KEY).unwrap().unwrap();
+        let key = agentconnect_core::DbKey::from_bytes(&key).unwrap();
+        let mls = agentconnect_core::provider::open_keyed(
+            &dir.path().join(crate::data_dir::MLS_DB),
+            &key,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        let tables: Vec<String> = mls
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'openmls%'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_ne!(tables, Vec::<String>::new());
+        for table in tables {
+            mls.execute_batch(&format!("DROP TABLE \"{table}\""))
+                .unwrap();
+        }
+        node.transact(None, |t| {
+            let mut host = SasHost::new(t);
+            assert!(matches!(host.core_epoch(&group), Err(Error::Transient(_))));
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A ceremony message whose event names no epoch is nobody's: dropped.

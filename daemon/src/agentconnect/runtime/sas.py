@@ -238,16 +238,11 @@ class SasService:
             return otherwise
 
     def _epoch(self, gid: bytes) -> int:
-        """The group's epoch in the core. A failure that may pass (a panic,
-        or storage, keys, randomness, internal) is raised, never read as
-        epoch 0: a run's checks would take it for another epoch. A refusal
-        reads as 0, as ``Engine._core_epoch`` does."""
-        try:
-            return int(self._e.client.epoch(gid))
-        except (ac.AgentConnectError, ac.CoreError) as err:
-            if _may_pass(err):
-                raise
-            return 0
+        """The group's epoch in the core (``Engine._core_epoch_strict``). A
+        failure that may pass (a panic, or storage, keys, randomness,
+        internal) is raised, never read as epoch 0: a run's checks would
+        take it for another epoch. A refusal reads as 0."""
+        return self._e._core_epoch_strict(gid)
 
     def _now(self) -> int:
         return self._e.now()
