@@ -7,11 +7,22 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
+import pytest
+
 from agentconnect.runtime.engine import HOP_MEMORY_SECS
 from agentconnect_harness.cluster import Node
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
+
+# Every scenario here seeds and reads the Python daemon's store; the Rust
+# store's are checked against the Python's in runtime/tests: the retention
+# pass's in retention_vectors.rs
+# (settled_rows_are_retired_as_the_python_retires_them), a group's data
+# going in groups_vectors.rs (a_groups_records_are_written_as_the_python_writes_them,
+# its delete_group_data step), and a leave reaching it in group_members_vectors.rs
+# (a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_does).
+pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "embedded")]
 
 
 def count(node: Node, table: str) -> int:
