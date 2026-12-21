@@ -245,3 +245,18 @@ async def test_a_separate_os_user_setup_that_isnt_safe_is_never_served_open(shor
         assert not bind_path(data / "agentconnectd.sock").exists()
     finally:
         await node.stop()
+
+
+async def test_a_node_started_without_the_queue_shows_a_group(
+    served: tuple[ac.Node, Path, Path],
+) -> None:
+    """A node started without the delivery queue still starts its adapters,
+    with none, as the Python runtime does: a group's view answers, and
+    delivers to nothing."""
+    _, data, sock = served
+    human = (data / "human-token").read_text().strip()
+    code, group = await _request(sock, "POST", "/v0/groups", human, {"name": "g"})
+    assert code == 200, group
+    code, view = await _request(sock, "GET", f"/v0/groups/{group['group_id']}", human)
+    assert code == 200, view
+    assert view["delivers_to"] == []

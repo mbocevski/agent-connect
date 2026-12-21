@@ -384,7 +384,8 @@ impl Node {
     /// its listing manager. The isolation is set first, as the start reads
     /// it (rules that count for nothing here are told to the human). With
     /// `deliveries`, the node's delivery queue is its adapter (`mcp`, the
-    /// MCP host's), and its delivery workers hand it each message.
+    /// MCP host's), and its delivery workers hand it each message; without,
+    /// it starts with no adapter.
     ///
     /// Raises `RuntimeError` when the node was started already or stopped.
     #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false))]
@@ -407,17 +408,16 @@ impl Node {
         node.start(&spawn);
         node.start_listings(&self.config, &spawn)
             .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
-        if deliveries {
-            let queue: Arc<dyn Adapter> = node.delivery_queue();
-            let spawn: Arc<dyn Spawn> = Arc::new(spawn);
-            node.start_adapters(
-                vec![queue],
-                Settings::default(),
-                vec![ADAPTER_NAME.to_owned()],
-                &spawn,
-            )
-            .map_err(|_| PyRuntimeError::new_err("the delivery queue didn't start"))?;
-        }
+        // The adapters start whatever the host has, none included, as the
+        // Python runtime starts its deliveries: a group's view reads them.
+        let (adapters, names): (Vec<Arc<dyn Adapter>>, Vec<String>) = if deliveries {
+            (vec![node.delivery_queue()], vec![ADAPTER_NAME.to_owned()])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let spawn: Arc<dyn Spawn> = Arc::new(spawn);
+        node.start_adapters(adapters, Settings::default(), names, &spawn)
+            .map_err(|_| PyRuntimeError::new_err("the adapters didn't start"))?;
         Ok(())
     }
 
