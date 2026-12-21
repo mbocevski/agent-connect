@@ -1092,3 +1092,112 @@ async fn a_clock_ahead_at_start_forgets_nothing() {
     );
     w.node.stop().await;
 }
+
+/// A `pinned` rule `name` pinning `identities`, with `caps`.
+fn rule_row(w: &World, name: &str, identities: &[&str], caps: &Value) {
+    let entries: Vec<Value> = identities.iter().map(|i| json!({"identity": i})).collect();
+    let fields = json!({ "entries": entries }).to_string();
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules VALUES (?, 'pinned', 1, 0, 0, ?, 'standard', NULL, ?)",
+                &[text(name), text(&caps.to_string()), text(&fields)],
+            )
+            .map(drop)
+        })
+        .unwrap();
+}
+
+/// Two joins under a rule's cap of one (per hour, or open at once) get one
+/// rule approval: the decision, the use and the approval are one step, so
+/// the second waits for the human. A rule earlier in the order, already at
+/// its cap, is passed on the way, and the human hears of both caps.
+#[tokio::test(flavor = "current_thread")]
+async fn two_joins_under_a_cap_of_one_get_one_approval() {
+    for cap in ["new_per_hour", "open_at_once"] {
+        let w = world(&format!("cap-one/{cap}"), |_| {});
+        let carol = joiner(&w.clock, &format!("node-join-request/cap-one/{cap}/carol"));
+        let ids = [
+            w.joiner.instance().identity().to_owned(),
+            carol.instance().identity().to_owned(),
+        ];
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        pin(&w, ids[0]);
+        w.node
+            .tx(|tx| tx.execute("DELETE FROM trust_rules", &[]).map(drop))
+            .unwrap();
+        let wide = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+        let mut full = wide.clone();
+        full["new_per_hour"] = json!(1);
+        rule_row(&w, "a-full", &ids, &full);
+        let now = w.node.now_secs();
+        w.node
+            .tx(|tx| crate::store::trust::add_use(tx, "a-full", now))
+            .unwrap();
+        let mut one = wide.clone();
+        one[cap] = json!(1);
+        rule_row(&w, "b-one", &ids, &one);
+        let secret = invite_pinned(&w, 2, true);
+        for client in [&w.joiner, &carol] {
+            let (raw, mailbox) = request(client, &secret);
+            w.node
+                .route_env(&envelope(&w, &mailbox, &raw))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query(&w.node, "SELECT status FROM approvals ORDER BY status"),
+            [[text("approving")], [text("pending")]],
+            "{cap}"
+        );
+        let mut told: Vec<(String, String)> = events(&w, "rule_cap_reached")
+            .iter()
+            .map(|e| {
+                (
+                    e["rule"].as_str().unwrap().to_owned(),
+                    e["cap"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        told.sort();
+        told.dedup();
+        assert_eq!(
+            told,
+            [
+                ("a-full".to_owned(), "new_per_hour".to_owned()),
+                ("b-one".to_owned(), cap.to_owned())
+            ],
+            "{cap}"
+        );
+        w.node.stop().await;
+    }
+}
+
+/// Outside the mode (the standing rules don't count), the pinned rule that
+/// would approve a join on a `--pinned-only` invite approves nothing: the
+/// join waits for the human, and no connection is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn outside_the_mode_a_rule_approves_no_join() {
+    let w = world("outside-mode", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    w.node
+        .set_isolation(crate::node::api::Isolation {
+            rules_active: false,
+            serves_restricted: false,
+        })
+        .unwrap();
+    let caps = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+    rule_row(&w, "pinned", &[&identity], &caps);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("pending")]]
+    );
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
+    w.node.stop().await;
+}
