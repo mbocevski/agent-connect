@@ -6,9 +6,17 @@ from __future__ import annotations
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, Node, released
+from agentconnect_harness.cluster import Cluster, Node, advance_until, released
+from agentconnect_harness.rust_node import RustNode
 
 pytestmark = pytest.mark.rust_wired
+
+
+def _queued(node: Node) -> int:
+    """How many rows ``node``'s outbox holds, as its idle reads them."""
+    if isinstance(node, RustNode):
+        return int((node.api_now("GET", "/v0/status") or {})["outbox_queued"])
+    return len(node.daemon.store.outbox())
 
 
 async def _probe(cluster: Cluster) -> Node:
@@ -123,12 +131,7 @@ async def test_a_release_the_relay_cant_take_now_is_tried_again(cluster: Cluster
     a.proxy.fail_next("group.delete", "internal")
     assert await a.leave(gid) == {"status": "left"}
     assert not await released(probe, gid)
-    # Its backoff runs on the test clock: a minute at a time, the release is
-    # tried again until the relay takes it.
-    for _ in range(10):
-        await cluster.advance(60)
-        await a.idle()
-        if await released(probe, gid):
-            break
-    else:
-        pytest.fail("the release wasn't tried again")
+    # Its backoff runs on the test clock: a minute at a time, until the
+    # release is tried again and leaves the outbox, taken by the relay.
+    await advance_until(cluster.advance, 60, lambda: _queued(a) == 0)
+    assert await released(probe, gid)
