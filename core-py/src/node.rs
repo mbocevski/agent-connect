@@ -196,8 +196,6 @@ pub struct Node {
     started: Mutex<bool>,
     /// The local API's server, once [`Node::serve`] started it.
     server: Mutex<Option<Server>>,
-    /// The node's clock, for the server's timeouts.
-    time: Arc<dyn Clock>,
     /// The clock a test drives (`_open_for_testing`); `None` on the
     /// system clock.
     #[cfg_attr(
@@ -234,7 +232,6 @@ impl Opening<'_> {
                     PyValueError::new_err(redact_urls(&e.to_string(), &tables, &self.environ))
                 })?;
         let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
-        let clock_for_server = Arc::clone(&clock);
         let options = Options {
             testing,
             holder: holder(self.holder)?,
@@ -264,7 +261,6 @@ impl Opening<'_> {
             config,
             started: Mutex::new(false),
             server: Mutex::new(None),
-            time: clock_for_server,
             clock: None,
         })
     }
@@ -463,7 +459,8 @@ impl Node {
             &self.config.socket_path(),
             Router::new(node),
             gate,
-            Arc::clone(&self.time),
+            // Its deadlines on the system's time, as `TokioTimer` sleeps,
+            // whatever clock a test node's routes read.
             Arc::new(TokioTimer),
         )
         .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;

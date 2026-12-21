@@ -66,7 +66,6 @@ async fn the_server_answers_before_routing_as_the_python_does() {
         &dir.path().join("s.sock"),
         Refusing,
         Arc::new(OpenGate),
-        clock,
         timer,
     )
     .unwrap();
