@@ -282,7 +282,7 @@ fn load_token(
 /// Write `data` to `path` atomically, mode 0600: a fresh file beside it,
 /// synced, then renamed into place (`keystore.write_private`).
 #[cfg(feature = "native")]
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 

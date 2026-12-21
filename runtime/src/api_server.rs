@@ -25,6 +25,7 @@ pub mod reply;
 pub mod router;
 pub mod routes;
 pub mod socket;
+pub mod tls;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

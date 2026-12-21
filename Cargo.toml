@@ -105,6 +105,9 @@ unicode-properties = { version = "=0.1.4", default-features = false, features = 
 wasm-bindgen = "0.2.129"
 wasm-bindgen-futures = "0.4.79"
 web-sys = "0.3.106"
+# The local API's certificate on loopback TCP: read and its signature checked
+# (runtime's api_server::tls), over the aws-lc-rs the rest uses.
+x509-parser = { version = "0.18.1", default-features = false, features = ["verify-aws"] }
 zeroize = { version = "1.9.1", features = ["derive"] }
 
 [workspace.lints.rust]
