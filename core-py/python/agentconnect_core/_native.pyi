@@ -185,6 +185,9 @@ class Node:
         """**Tests only**: the group's epoch authenticator, as the
         client's hook gives it, or ``None`` for a group the core doesn't
         hold. A read only."""
+    def _next_wake_for_testing(self) -> float | None:
+        """**Tests only**: seconds from a test node's clock to its earliest
+        waiting sleeper, or None when nothing waits."""
     @property
     def me(self) -> str: ...
     @property

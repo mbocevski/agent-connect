@@ -17,6 +17,7 @@ _in_the_runtime_for_testing
 _inbox_state_for_testing
 _issue_token_for_testing
 _log_for_testing
+_next_wake_for_testing
 _node_dispatchers_for_testing
 _open_drop_gate_for_testing
 _open_for_testing

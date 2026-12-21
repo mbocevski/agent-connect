@@ -486,6 +486,28 @@ impl Node {
         Ok(fingerprint.map(|f| PyBytes::new(py, &f)))
     }
 
+    /// **Tests only** (the `test-hooks` build): how many seconds the clock
+    /// of a node opened with [`Node::_open_for_testing`] is from its
+    /// earliest waiting sleeper, or `None` when nothing waits: `0` when one
+    /// is due now. A test advances by it to run what waits next.
+    ///
+    /// Raises `RuntimeError` for a node on the system clock.
+    #[cfg(feature = "test-hooks")]
+    fn _next_wake_for_testing(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        let manual = self
+            .manual
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("the node runs on the system clock"))?;
+        // The timer's lock, without the GIL, as an advance takes it.
+        let due = py.detach(|| {
+            manual.next_due().map(|at| {
+                at.duration_since(agentconnect_runtime::platform::Timer::now(&**manual))
+                    .unwrap_or_default()
+            })
+        });
+        Ok(due.map(|d| d.as_secs_f64()))
+    }
+
     /// This node's identity.
     #[getter]
     fn me(&self) -> PyResult<String> {
