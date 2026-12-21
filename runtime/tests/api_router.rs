@@ -238,10 +238,7 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     // The routes the node doesn't serve yet, each answering so through the
     // router. A port takes its name off this list; once none is left the
     // list is empty, and that pins every route as served.
-    assert_eq!(
-        not_ported(),
-        ["_deliveries", "_deliveries_ack", "_deliveries_release"]
-    );
+    assert_eq!(not_ported(), Vec::<&str>::new());
     for entry in routes::table()
         .iter()
         .filter(|e| not_ported().contains(&e.handler.as_str()))
