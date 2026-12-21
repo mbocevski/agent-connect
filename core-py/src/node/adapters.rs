@@ -1,0 +1,677 @@
+//! Python adapters on the node: what [`Node::start`](super::Node::start)
+//! registers for each adapter the host passes, under the rules the
+//! delivery boundary keeps ([`crate::runtime`], ADR-011 §3):
+//!
+//! 1. **One batching dispatcher thread crosses into Python.** Every
+//!    hand-over, cancellation and ignored-cancel notice goes to it; it takes
+//!    the GIL once per batch and schedules the batch on the host's asyncio
+//!    loop with one `call_soon_threadsafe`. No `tokio` worker takes the GIL.
+//! 2. **No call into Python under the store lock.** The node's workers ask
+//!    the adapter only for hand-overs, outside any transaction; what the
+//!    node reads of an adapter (its name, whether it is the restricted
+//!    tier's, its capabilities) is read once, at registration, on the host's
+//!    thread.
+//! 3. **Each hand-over runs on the loop thread**, started eagerly by the
+//!    bridge's `Call`, which reports once and can be cancelled.
+//! 4. **The node's stop waits for the handlers it cancelled**, up to the
+//!    gate's deadlines on the node's own timer, so a handler that never
+//!    returns can't hold the stop; then the dispatcher thread is joined.
+//!
+//! **What registers.** Only an adapter that keeps nothing: the node can't
+//! take back what a Python adapter keeps after acknowledging it inside the
+//! step that ends a connection (ADR-011's 2026-12-20 amendment), can't
+//! check a delivery is still due after an adapter's own wait, and has no
+//! adapter send. An adapter with any hook for those ([`REFUSED`]) is refused
+//! with a `ValueError` naming it and the hook, so [`Adapter::withdraw`]
+//! here truthfully gives nothing back.
+//!
+//! The adapter object is the host's face of it (`agentconnect._node_adapter`
+//! in the daemon package): JSON text in and out, so the binding needs none
+//! of the daemon's types. `deliver_json(view, delivery)` and
+//! `event_json(view, event)` are coroutines; `deliver_json` answers `"ack"`
+//! or `"retry"`, and an exception is a retry.
+
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::thread::JoinHandle;
+
+use agentconnect_runtime::config::py_repr;
+use agentconnect_runtime::delivery::{
+    Adapter, BoxFuture, Capabilities, Handover, Outcome, View, WithdrawRefused, Withdrawal,
+};
+use agentconnect_runtime::emit::Event;
+use agentconnect_runtime::limits::MAX_DEPTH;
+use agentconnect_runtime::pyjson::{self, Json};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyCFunction, PyDict, PyList, PyTuple};
+use tokio::sync::{Notify, oneshot};
+
+const BRIDGE: &str = include_str!("../bridge.py");
+
+/// The hooks of an adapter that keeps what it acknowledged, waits before
+/// handing a delivery over, or sends: none can run on the node yet. Each
+/// with why, for the refusal.
+pub(super) const REFUSED: &[(&str, &str)] = &[
+    (
+        "withdraw",
+        "keeps messages after acknowledging them, which the node can't take back from a Python adapter",
+    ),
+    (
+        "bind_store",
+        "keeps a durable feed, which the node can't take back from a Python adapter",
+    ),
+    (
+        "bind_clock",
+        "stamps what it keeps, which the node can't take back from a Python adapter",
+    ),
+    (
+        "bind_deliverable",
+        "waits before handing a delivery over, and the node has no check of whether it is still due",
+    ),
+    (
+        "on_outbound",
+        "sends messages, and the node has no adapter send",
+    ),
+];
+
+/// What the host's face of an adapter must have.
+const REQUIRED: &[&str] = &["name", "capabilities_json", "deliver_json", "event_json"];
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Dispatcher threads running now, in this process: what the tests read
+/// to see that a stop, a drop or a refused start leaves none behind.
+static DISPATCHERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts its dispatcher thread while it runs, panics included.
+struct Running;
+
+impl Running {
+    fn new() -> Self {
+        DISPATCHERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        DISPATCHERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// **Tests only**: the node adapters' dispatcher threads running now. Only
+/// with the `test-hooks` feature, which the release wheel leaves off.
+#[cfg(feature = "test-hooks")]
+#[pyfunction]
+pub(crate) fn _node_dispatchers_for_testing() -> usize {
+    DISPATCHERS.load(Ordering::SeqCst)
+}
+
+/// What a handler reported: `ok` with its result, `cancelled`, or
+/// `raised`.
+type Reported = (String, Option<String>);
+
+/// The dispatcher's work.
+enum Job {
+    /// Prepare and start a hand-over on the loop: `method` of the adapter,
+    /// called with `args`.
+    Hand {
+        adapter: Arc<Py<PyAny>>,
+        method: &'static str,
+        args: (Option<String>, String),
+        label: String,
+        reported: oneshot::Sender<Reported>,
+        /// Sent (or dropped) once the handler's task has ended.
+        stopped: oneshot::Sender<()>,
+        call: oneshot::Sender<Py<PyAny>>,
+    },
+    /// Tell the adapter a handler of `group` ignored its cancellation
+    /// (`ignored_cancel(group)`, if it has one, on the loop).
+    Ignored {
+        adapter: Arc<Py<PyAny>>,
+        group: String,
+    },
+    /// Cancel a started hand-over (`Call.cancel`, on the loop).
+    Cancel(Py<PyAny>),
+}
+
+/// What the dispatcher and the node's Python adapters share.
+pub(super) struct Boundary {
+    event_loop: Py<PyAny>,
+    bridge: Py<PyModule>,
+    dispatch: Mutex<Option<mpsc::Sender<Job>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    /// Handlers started and not yet reported (cancelled ones included).
+    live: AtomicU64,
+    live_zero: Notify,
+    /// The dispatcher thread stopped while the node ran.
+    lost: AtomicBool,
+}
+
+impl Boundary {
+    /// A boundary on the host's running asyncio loop, its dispatcher thread
+    /// started.
+    ///
+    /// # Errors
+    ///
+    /// `RuntimeError` with no running loop, or a thread that can't start.
+    pub(super) fn start(py: Python<'_>) -> PyResult<Arc<Self>> {
+        let event_loop = py
+            .import("asyncio")?
+            .call_method0("get_running_loop")
+            .map_err(|_| {
+                PyRuntimeError::new_err(
+                    "adapters start from inside the host's running asyncio loop",
+                )
+            })?
+            .unbind();
+        let code = CString::new(BRIDGE).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let bridge = PyModule::from_code(
+            py,
+            &code,
+            c"agentconnect_core/_bridge.py",
+            c"agentconnect_core._node_bridge",
+        )?
+        .unbind();
+        let (tx, rx) = mpsc::channel();
+        let boundary = Arc::new(Self {
+            event_loop,
+            bridge,
+            dispatch: Mutex::new(Some(tx)),
+            thread: Mutex::new(None),
+            live: AtomicU64::new(0),
+            live_zero: Notify::new(),
+            lost: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&boundary);
+        // Counted from before it starts until it has ended.
+        let running = Running::new();
+        let thread = std::thread::Builder::new()
+            .name("agentconnect-node-dispatch".into())
+            .spawn(move || {
+                let _running = running;
+                dispatcher(&weak, &rx);
+            })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        *lock(&boundary.thread) = Some(thread);
+        Ok(boundary)
+    }
+
+    /// Hands `job` to the dispatcher. False once closed, or if the
+    /// dispatcher thread has stopped: that is said once, on stderr (no
+    /// Python call from a `tokio` worker, rule 1), and every hand-over
+    /// after it is retried until the node stops.
+    fn send(&self, job: Job) -> bool {
+        let dispatch = lock(&self.dispatch);
+        let Some(d) = dispatch.as_ref() else {
+            return false;
+        };
+        if d.send(job).is_ok() {
+            return true;
+        }
+        if !self.lost.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "agentconnect: the node's adapter dispatcher has stopped; deliveries wait until the node stops"
+            );
+        }
+        false
+    }
+
+    fn finished(&self) {
+        if self.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.live_zero.notify_waiters();
+        }
+    }
+
+    /// No more hand-overs, and the dispatcher thread joined once it has
+    /// scheduled what it holds. Called once the node has stopped, without
+    /// the GIL: the dispatcher takes it for its last batch.
+    pub(super) fn close(&self) {
+        drop(lock(&self.dispatch).take());
+        if let Some(thread) = lock(&self.thread).take() {
+            // A dispatcher that panicked has ended all the same.
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Asks the dispatcher to cancel a hand-over the workers stopped waiting
+/// for (a timeout, or the stop), unless the handler reported first.
+struct CancelOnDrop {
+    call: Option<Py<PyAny>>,
+    boundary: Arc<Boundary>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(call) = self.call.take() {
+            self.boundary.send(Job::Cancel(call));
+        }
+    }
+}
+
+/// A Python adapter on the node, by the host's face of it.
+pub(super) struct PyNodeAdapter {
+    name: String,
+    restricted: bool,
+    capabilities: Capabilities,
+    obj: Arc<Py<PyAny>>,
+    boundary: Arc<Boundary>,
+}
+
+impl PyNodeAdapter {
+    /// The adapter `obj`, read on the host's thread: refused, with a
+    /// `ValueError` naming it and why, when it has a hook the node can't
+    /// honour or lacks one it needs.
+    pub(super) fn register(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        boundary: &Arc<Boundary>,
+    ) -> PyResult<Self> {
+        let name: String = obj
+            .getattr("name")
+            .and_then(|n| n.extract())
+            .map_err(|_| PyValueError::new_err("an adapter's name is a string"))?;
+        for (hook, why) in REFUSED {
+            if obj.hasattr(*hook)? {
+                return Err(PyValueError::new_err(format!(
+                    "adapter {} has {hook}: it {why}, so it can't run on the Rust node yet",
+                    py_repr(&name)
+                )));
+            }
+        }
+        for need in REQUIRED {
+            if !obj.hasattr(*need)? {
+                return Err(PyValueError::new_err(format!(
+                    "adapter {} has no {need}: pass the host's node face of it",
+                    py_repr(&name)
+                )));
+            }
+        }
+        let restricted = match obj.getattr("restricted") {
+            Ok(r) => r.is_truthy()?,
+            Err(_) => false,
+        };
+        let text: String = obj.call_method0("capabilities_json")?.extract()?;
+        let capabilities = capabilities(&text).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "adapter {}'s capabilities aren't a JSON object",
+                py_repr(&name)
+            ))
+        })?;
+        let _ = py;
+        Ok(Self {
+            name,
+            restricted,
+            capabilities,
+            obj: Arc::new(obj.clone().unbind()),
+            boundary: Arc::clone(boundary),
+        })
+    }
+
+    /// Start `method(args)` on the loop through the dispatcher: the
+    /// handler's outcome by `outcome_of` its report, and when it stopped.
+    fn hand(
+        &self,
+        method: &'static str,
+        args: (Option<String>, String),
+        label: String,
+        outcome_of: fn(&Reported) -> Outcome,
+    ) -> Handover {
+        let (reported_tx, reported_rx) = oneshot::channel();
+        let (stopped_tx, stopped_rx) = oneshot::channel();
+        let (call_tx, call_rx) = oneshot::channel();
+        let sent = self.boundary.send(Job::Hand {
+            adapter: Arc::clone(&self.obj),
+            method,
+            args,
+            label,
+            reported: reported_tx,
+            stopped: stopped_tx,
+            call: call_tx,
+        });
+        let boundary = Arc::clone(&self.boundary);
+        let outcome = Box::pin(async move {
+            if !sent {
+                return Outcome::Retry;
+            }
+            let Ok(call) = call_rx.await else {
+                return Outcome::Retry;
+            };
+            let mut guard = CancelOnDrop {
+                call: Some(call),
+                boundary,
+            };
+            let reported = reported_rx.await;
+            guard.call = None;
+            reported.map_or(Outcome::Retry, |r| outcome_of(&r))
+        });
+        Handover {
+            outcome,
+            stopped: Box::pin(async move {
+                let _ = stopped_rx.await;
+            }),
+        }
+    }
+}
+
+/// A delivery's outcome: acked only on the adapter's `"ack"`; anything
+/// else, an exception or a cancellation included, is a retry.
+fn delivered(r: &Reported) -> Outcome {
+    match (r.0.as_str(), r.1.as_deref()) {
+        ("ok", Some("ack")) => Outcome::Ack,
+        _ => Outcome::Retry,
+    }
+}
+
+/// An event's outcome: taken once the handler returned, retried if it
+/// raised or was cancelled.
+fn notified(r: &Reported) -> Outcome {
+    if r.0 == "ok" {
+        Outcome::Ack
+    } else {
+        Outcome::Retry
+    }
+}
+
+/// The capabilities the host's face of an adapter gave as JSON text, as
+/// the node reads them; Python's defaults for what it leaves out.
+fn capabilities(text: &str) -> Option<Capabilities> {
+    let Json::Object(fields) = pyjson::loads(text.as_bytes(), MAX_DEPTH).ok()? else {
+        return None;
+    };
+    let mut caps = Capabilities::default();
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("accepts", Json::Array(kinds)) => {
+                caps.accepts = kinds
+                    .into_iter()
+                    .map(|k| match k {
+                        Json::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+            }
+            ("agent_card", Json::Null) => caps.agent_card = None,
+            ("agent_card", card @ Json::Object(_)) => caps.agent_card = Some(card),
+            ("answers", Json::Bool(b)) => caps.answers = b,
+            ("accepts" | "agent_card" | "answers", _) => return None,
+            _ => {}
+        }
+    }
+    Some(caps)
+}
+
+/// `event` as the Python's `Event` takes it, as JSON text.
+fn event_text(event: &Event) -> String {
+    pyjson::dumps(&Json::Object(vec![
+        ("type".into(), Json::String(event.kind.clone())),
+        (
+            "group_id".into(),
+            event.group_id.clone().map_or(Json::Null, Json::String),
+        ),
+        ("data".into(), event.data.clone()),
+        ("event_id".into(), Json::String(event.event_id.clone())),
+    ]))
+}
+
+impl Adapter for PyNodeAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn restricted(&self) -> bool {
+        self.restricted
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+
+    fn deliver(&self, view: &View, delivery: &Json) -> Handover {
+        let msg_id = match delivery {
+            Json::Object(fields) => fields
+                .iter()
+                .find(|(k, _)| k == "msg_id")
+                .and_then(|(_, v)| match v {
+                    Json::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let label = format!("{}:{msg_id}", self.name);
+        let args = (Some(pyjson::dumps(view)), pyjson::dumps(delivery));
+        self.hand("deliver_json", args, label, delivered)
+    }
+
+    fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
+        let label = format!("{}:{}", self.name, event.event_id);
+        let args = (view.map(pyjson::dumps), event_text(event));
+        self.hand("event_json", args, label, notified)
+    }
+
+    fn idle(&self) -> BoxFuture<()> {
+        let boundary = Arc::clone(&self.boundary);
+        Box::pin(async move {
+            loop {
+                let zero = boundary.live_zero.notified();
+                if boundary.live.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                zero.await;
+            }
+        })
+    }
+
+    fn ignored_cancel(&self, group: &str) {
+        self.boundary.send(Job::Ignored {
+            adapter: Arc::clone(&self.obj),
+            group: group.to_owned(),
+        });
+    }
+
+    /// Nothing: only an adapter that keeps nothing registers.
+    fn withdraw(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&BTreeSet<String>>,
+    ) -> Result<Withdrawal, WithdrawRefused> {
+        Ok(Withdrawal::none())
+    }
+}
+
+/// Builds one hand-over's `Call` (not started). Holds the GIL, called by
+/// the dispatcher only.
+#[allow(clippy::too_many_arguments)]
+fn prepare<'py>(
+    py: Python<'py>,
+    boundary: &Arc<Boundary>,
+    adapter: &Py<PyAny>,
+    method: &str,
+    args: (Option<String>, String),
+    label: String,
+    reported: oneshot::Sender<Reported>,
+    stopped: oneshot::Sender<()>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let reported = Mutex::new(Some((reported, stopped)));
+    let weak = Arc::downgrade(boundary);
+    let done = PyCFunction::new_closure(
+        py,
+        None,
+        None,
+        move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<()> {
+            if let Some(b) = weak.upgrade() {
+                b.finished();
+            }
+            let kind: String = a.get_item(0)?.extract()?;
+            let value = a.get_item(1)?;
+            let value = if value.is_none() {
+                None
+            } else {
+                Some(value.str()?.to_string())
+            };
+            if let Some((tx, stopped)) = lock(&reported).take() {
+                let _ = tx.send((kind, value));
+                let _ = stopped.send(());
+            }
+            Ok(())
+        },
+    )?;
+    let handler = adapter.bind(py).getattr(method)?.unbind();
+    let factory = PyCFunction::new_closure(
+        py,
+        None,
+        None,
+        move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<Py<PyAny>> {
+            let py = a.py();
+            Ok(handler.bind(py).call1(args.clone())?.unbind())
+        },
+    )?;
+    boundary
+        .bridge
+        .bind(py)
+        .getattr("Call")?
+        .call1((factory, done, py.None(), label, true))
+}
+
+/// One batch, on the dispatcher thread with the GIL: each hand-over
+/// prepared and counted, and the starts and cancellations scheduled on the
+/// loop, one callback each.
+fn run_batch(py: Python<'_>, boundary: &Arc<Boundary>, batch: Vec<Job>) {
+    let starts = PyList::empty(py);
+    let cancels = PyList::empty(py);
+    for job in batch {
+        match job {
+            Job::Hand {
+                adapter,
+                method,
+                args,
+                label,
+                reported,
+                stopped,
+                call,
+            } => match prepare(
+                py, boundary, &adapter, method, args, label, reported, stopped,
+            ) {
+                Ok(c) => {
+                    if let Ok(start) = c.getattr("start") {
+                        // Counted once it will start: its report takes it
+                        // off again.
+                        boundary.live.fetch_add(1, Ordering::SeqCst);
+                        let _ = starts.append(start);
+                        let _ = call.send(c.unbind());
+                    }
+                }
+                // Its senders dropped: the hand-over is retried.
+                Err(e) => e.print(py),
+            },
+            Job::Cancel(call) => {
+                let _ = cancels.append(call);
+            }
+            Job::Ignored { adapter, group } => {
+                if let Ok(hook) = adapter.bind(py).getattr("ignored_cancel") {
+                    let lp = boundary.event_loop.bind(py);
+                    let _ = lp.call_method1("call_soon_threadsafe", (hook, group));
+                }
+            }
+        }
+    }
+    let bridge = boundary.bridge.bind(py);
+    let lp = boundary.event_loop.bind(py);
+    for (list, function) in [(&starts, "start_all"), (&cancels, "cancel_all")] {
+        if !list.is_empty()
+            && let Ok(f) = bridge.getattr(function)
+            && let Err(e) = lp.call_method1("call_soon_threadsafe", (f, list))
+        {
+            // A closed loop: what was counted never starts or reports.
+            for _ in 0..list.len() {
+                if function == "start_all" {
+                    boundary.finished();
+                }
+            }
+            e.print(py);
+        }
+    }
+}
+
+/// The dispatcher thread (rule 1): drains what the workers asked for,
+/// takes the GIL once per batch, and schedules it on the loop. It ends when
+/// the boundary closes (every sender gone) or the node is gone. A batch
+/// that panics is dropped, its hand-overs retried, and the thread goes on.
+fn dispatcher(weak: &Weak<Boundary>, rx: &mpsc::Receiver<Job>) {
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < 4096 {
+            match rx.try_recv() {
+                Ok(job) => batch.push(job),
+                Err(_) => break,
+            }
+        }
+        let Some(boundary) = weak.upgrade() else {
+            return;
+        };
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            Python::attach(|py| run_batch(py, &boundary, batch));
+        }));
+        if ran.is_err() {
+            eprintln!(
+                "agentconnect: a batch of the node's adapter dispatcher failed; it is retried"
+            );
+        }
+    }
+}
+
+/// The adapters `objs` registered on `boundary`, in order: the first
+/// refused stops the registration.
+pub(super) fn register_all(
+    py: Python<'_>,
+    objs: &[Py<PyAny>],
+    boundary: &Arc<Boundary>,
+) -> PyResult<Vec<Arc<dyn Adapter>>> {
+    objs.iter()
+        .map(|o| {
+            PyNodeAdapter::register(py, o.bind(py), boundary)
+                .map(|a| Arc::new(a) as Arc<dyn Adapter>)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_take_pythons_defaults_and_refuse_a_wrong_type() {
+        assert_eq!(capabilities("{}"), Some(Capabilities::default()));
+        let caps = capabilities(
+            r#"{"accepts": ["text"], "answers": false, "agent_card": null, "originates": true}"#,
+        )
+        .unwrap();
+        assert_eq!(caps.accepts, vec!["text".to_owned()]);
+        assert!(!caps.answers);
+        assert_eq!(caps.agent_card, None);
+        assert_eq!(capabilities(r#"{"accepts": "text"}"#), None);
+        assert_eq!(capabilities(r#"{"answers": 1}"#), None);
+        assert_eq!(capabilities("[]"), None);
+    }
+
+    #[test]
+    fn only_an_ack_acks_a_delivery() {
+        let r = |k: &str, v: Option<&str>| (k.to_owned(), v.map(str::to_owned));
+        assert_eq!(delivered(&r("ok", Some("ack"))), Outcome::Ack);
+        assert_eq!(delivered(&r("ok", Some("retry"))), Outcome::Retry);
+        assert_eq!(delivered(&r("ok", None)), Outcome::Retry);
+        assert_eq!(delivered(&r("raised", Some("ack"))), Outcome::Retry);
+        assert_eq!(delivered(&r("cancelled", None)), Outcome::Retry);
+        assert_eq!(notified(&r("ok", None)), Outcome::Ack);
+        assert_eq!(notified(&r("raised", None)), Outcome::Retry);
+    }
+}

@@ -117,6 +117,12 @@ def test_the_development_build_carries_the_test_strings() -> None:
         assert text in native, text
 
 
+def test_the_node_adapters_thread_hook_fails_a_wheel(tmp_path: Path) -> None:
+    hooked = _wheel(tmp_path, "dispatch.whl", b"\x7fELF _node_dispatchers_for_testing")
+    assert check.hooks_in(hooked) == ["_node_dispatchers_for_testing"]
+    assert check.main([str(hooked)]) == 1
+
+
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""

@@ -49,6 +49,7 @@ use zeroize::Zeroizing;
 
 use crate::{DataDirLockedError, SchemaTooNewError};
 
+pub(crate) mod adapters;
 mod queue;
 mod routes;
 #[cfg(feature = "test-hooks")]
@@ -206,6 +207,9 @@ pub struct Node {
     started: Mutex<bool>,
     /// The local API's server, once [`Node::serve`] started it.
     server: Mutex<Option<Server>>,
+    /// The host's Python adapters' boundary, once [`Node::start`] registered
+    /// any: closed, and its dispatcher thread joined, when the node stops.
+    boundary: Mutex<Option<Arc<adapters::Boundary>>>,
     /// The timer, on the clock a test drives (`_open_for_testing`);
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
@@ -279,6 +283,7 @@ impl Opening<'_> {
             config,
             started: Mutex::new(false),
             server: Mutex::new(None),
+            boundary: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             manual: None,
         })
@@ -441,20 +446,81 @@ impl Node {
     /// its listing manager. The isolation is set first, as the start reads
     /// it (rules that count for nothing here are told to the human). With
     /// `deliveries`, the node's delivery queue is its adapter (`mcp`, the
-    /// MCP host's), and its delivery workers hand it each message; without,
-    /// it starts with no adapter.
+    /// MCP host's), and its delivery workers hand it each message.
     ///
-    /// Raises `RuntimeError` when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false))]
-    fn start(&self, rules_active: bool, serves_restricted: bool, deliveries: bool) -> PyResult<()> {
+    /// `adapters` are the host's Python adapters, each its node face
+    /// (`agentconnect._node_adapter.NodeAdapter`), given each delivery and
+    /// event on the running asyncio loop the start is called from. Only an
+    /// adapter that keeps nothing registers: one with `withdraw`,
+    /// `bind_store`, `bind_clock`, `bind_deliverable` or `on_outbound` is
+    /// refused. With any, a group delivers to the adapters the config lists
+    /// (`daemon.adapters`, else `daemon.default_adapter`), as the Python
+    /// runtime does; with none, to the delivery queue only, or to nothing.
+    ///
+    /// Raises `ValueError` for an adapter that can't register (naming it,
+    /// and the hook), or two adapters of one name, the queue's included,
+    /// before anything starts; `RuntimeError` for adapters without a
+    /// running loop, and when the node was started already or stopped.
+    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false, adapters=Vec::new()))]
+    fn start(
+        &self,
+        py: Python<'_>,
+        rules_active: bool,
+        serves_restricted: bool,
+        deliveries: bool,
+        adapters: Vec<Py<PyAny>>,
+    ) -> PyResult<()> {
         let node = self.running()?;
+        // The host's adapters are read and refused before anything starts,
+        // so a refused one leaves the node as it was, startable; and before
+        // the start's lock is taken, as reading them calls into Python, which
+        // may let another thread's start take the GIL meanwhile.
+        let python = if adapters.is_empty() {
+            None
+        } else {
+            let boundary = adapters::Boundary::start(py)?;
+            let registered =
+                adapters::register_all(py, &adapters, &boundary).and_then(|registered| {
+                    let mut names = std::collections::HashSet::new();
+                    if deliveries {
+                        names.insert(ADAPTER_NAME.to_owned());
+                    }
+                    match registered
+                        .iter()
+                        .find(|a| !names.insert(a.name().to_owned()))
+                    {
+                        Some(twice) => Err(PyValueError::new_err(format!(
+                            "two adapters are named {}",
+                            py_repr(twice.name())
+                        ))),
+                        None => Ok(registered),
+                    }
+                });
+            match registered {
+                Ok(registered) => Some((boundary, registered)),
+                Err(e) => {
+                    py.detach(|| boundary.close());
+                    return Err(e);
+                }
+            }
+        };
         let mut started = lock(&self.started);
         if *started {
+            drop(started);
+            if let Some((boundary, _)) = python {
+                py.detach(|| boundary.close());
+            }
             return Err(PyRuntimeError::new_err("a node starts once"));
         }
         // Started from here, whatever follows: a start that fails part way
-        // may have spawned workers, and is never run a second time.
+        // may have spawned workers, and is never run a second time. The
+        // boundary is kept from here too, so the stop closes it whatever
+        // fails below.
         *started = true;
+        let python = python.map(|(boundary, registered)| {
+            *lock(&self.boundary) = Some(Arc::clone(&boundary));
+            registered
+        });
         node.set_isolation(Isolation {
             rules_active,
             serves_restricted,
@@ -467,11 +533,15 @@ impl Node {
             .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;
         // The adapters start whatever the host has, none included, as the
         // Python runtime starts its deliveries: a group's view reads them.
-        let (adapters, names): (Vec<Arc<dyn Adapter>>, Vec<String>) = if deliveries {
+        let (mut adapters, mut names): (Vec<Arc<dyn Adapter>>, Vec<String>) = if deliveries {
             (vec![node.delivery_queue()], vec![ADAPTER_NAME.to_owned()])
         } else {
             (Vec::new(), Vec::new())
         };
+        if let Some(registered) = python {
+            adapters.extend(registered);
+            names = self.config.adapter_names();
+        }
         let spawn: Arc<dyn Spawn> = Arc::new(spawn);
         node.start_adapters(adapters, Settings::default(), names, &spawn)
             .map_err(|_| PyRuntimeError::new_err("the adapters didn't start"))?;
@@ -553,6 +623,7 @@ impl Node {
         };
         #[cfg(feature = "test-hooks")]
         let manual = self.manual.clone();
+        let boundary = lock(&self.boundary).take();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             // The server first: no request reaches a node that is stopping.
             if let Some(server) = server {
@@ -563,6 +634,12 @@ impl Node {
                 stop_test_node(node, manual).await;
                 #[cfg(not(feature = "test-hooks"))]
                 stopped(node).await;
+            }
+            // Its handlers have stopped, or were given up on by the gate's
+            // deadlines: the dispatcher's thread ends and is joined, off the
+            // runtime's workers.
+            if let Some(boundary) = boundary {
+                let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
             }
             Ok(())
         })
@@ -772,6 +849,10 @@ impl Drop for Node {
                     rt().block_on(stopped(node));
                 });
             });
+        }
+        if let Some(boundary) = lock(&self.boundary).take() {
+            // Without the GIL: the dispatcher takes it for its last batch.
+            Python::attach(|py| py.detach(|| boundary.close()));
         }
     }
 }
