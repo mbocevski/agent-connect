@@ -372,6 +372,10 @@ impl KnockSender for Host {
         on_sent: Box<dyn FnOnce() + Send + 'a>,
     ) -> BoxFuture<'a, Result<(), RelayError>> {
         self.call(json!(["request", frame, msg_id]));
+        if self.step("down") == true {
+            // The link went down before the frame reached the socket.
+            return Box::pin(async { Err(RelayError::NotConnected("down".into())) });
+        }
         if self.step("unsent") != true {
             on_sent();
         }
@@ -538,6 +542,29 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
             .map_err(lookup_error),
         "claimed" => Ok(Json::from(&knocks.claimed_domain(&human).unwrap())),
         "knocks" => Ok(knocks.knocks().unwrap()),
+        "end" => {
+            // The newest knock ends (as a lapse, say) before its frame runs.
+            host.store
+                .transaction(|tx| {
+                    let rows = tx.query(
+                        "SELECT knock_id FROM knocks ORDER BY created_at DESC LIMIT 1",
+                        &[],
+                    )?;
+                    let SqlValue::Text(knock_id) = &rows[0][0] else {
+                        panic!("{:?}", rows[0][0]);
+                    };
+                    agentconnect_runtime::store::sent::end(
+                        tx,
+                        knock_id,
+                        step["status"].as_str().unwrap(),
+                        step["at"].as_i64().unwrap(),
+                        None,
+                        None,
+                    )
+                })
+                .unwrap();
+            Ok(Json::Null)
+        }
         "send" => {
             let seq = step["seq"].as_i64().unwrap();
             let payload = host
@@ -558,6 +585,7 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
                 Ok(Sent::Done) => Ok(Json::String("done".into())),
                 Ok(Sent::Failed) => Ok(Json::String("failed".into())),
                 Err(Stop::RateLimited) => Err(json!({"stop": "RateLimitedError"})),
+                Err(Stop::NotConnected) => Err(json!({"stop": "NotConnectedError"})),
                 Err(other) => panic!("{other:?}"),
             }
         }

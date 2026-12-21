@@ -4226,7 +4226,7 @@ class _SendWorld(_KnockWorld):
     case, so the inspected listings carry from step to step."""
 
     def send_service(self, store: Any, cur: dict[str, Any], clock: list[int]) -> Any:  # noqa: PLR0915 - one stand-in per call
-        from agentconnect.relay import RelayError  # noqa: PLC0415
+        from agentconnect.relay import NotConnectedError, RelayError  # noqa: PLC0415
 
         knocks = knocks_module()
         s = self.service(store, cur, clock)
@@ -4274,6 +4274,9 @@ class _SendWorld(_KnockWorld):
 
         async def request(frame: dict[str, Any], msg_id: str, on_sent: Any = None) -> None:
             cur["calls"].append(["request", json.loads(json.dumps(frame)), msg_id])
+            if cur.get("down"):
+                # The link went down before the frame reached the socket.
+                raise NotConnectedError("down")
             if not cur.get("unsent") and on_sent is not None:
                 on_sent()
             refused = cur.get("refuse")
@@ -4346,6 +4349,7 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
     step: dict[str, Any],
     clock: list[int],
 ) -> dict[str, Any]:
+    from agentconnect.relay import NotConnectedError  # noqa: PLC0415
     from agentconnect.runtime.engine import RateLimitedError  # noqa: PLC0415
 
     knocks = knocks_module()
@@ -4386,6 +4390,11 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
             out["result"] = s.claimed_domain()
         elif op == "knocks":
             out["result"] = s.knocks()
+        elif op == "end":
+            # The newest knock ends (as a lapse, say) before its frame runs.
+            (row,) = store._all("SELECT knock_id FROM knocks ORDER BY created_at DESC LIMIT 1")
+            store.end_knock(row[0], step["status"], clock[0])
+            out["result"] = None
         elif op == "send":
             payload = store.outbox_row(step["seq"]).payload
             out["result"] = asyncio.run(s.send_frame(payload))
@@ -4393,7 +4402,7 @@ def _send_step(  # noqa: PLR0913, PLR0917 - the case's world, service, store and
             out["result"] = s.waiting()
     except ApiError as e:
         out["error"] = {"status": e.status, "code": e.code, "message": str(e)}
-    except RateLimitedError as e:
+    except (RateLimitedError, NotConnectedError) as e:
         out["error"] = {"stop": type(e).__name__}
     except RuntimeError as e:
         out["error"] = {"raised": type(e).__name__}
@@ -4529,6 +4538,51 @@ def _send_cases(world: _SendWorld) -> list[dict[str, Any]]:
         {
             "name": "stale",
             "steps": [knock(), {"op": "send", "seq": 3, "at": now + 3_300}],
+        },
+        # Each refusal that ends a knock: failed, its keys forgotten and its
+        # secret deleted, the human told with the code.
+        *[
+            {
+                "name": f"refused_{code}",
+                "steps": [
+                    knock(),
+                    {"op": "send", "seq": 3, "refuse": [code, ""], "at": now + 1},
+                    {"op": "knocks", "at": now + 2},
+                ],
+            }
+            for code in ("door_not_open", "too_large", "bad_request")
+        ],
+        # The link went down before the frame reached the socket: never
+        # taken as maybe delivered, so the relay's rate_limited to the next
+        # send fails it rather than counting it sent.
+        {
+            "name": "never_left",
+            "steps": [
+                knock(),
+                {"op": "send", "seq": 3, "down": True, "at": now + 1},
+                {"op": "send", "seq": 3, "refuse": ["rate_limited", ""], "at": now + 2},
+            ],
+        },
+        # A knock that ended (lapsed) before its frame ran: the frame fails
+        # and nothing is sent.
+        {
+            "name": "ended_before_its_frame",
+            "steps": [
+                knock(),
+                {"op": "end", "status": "lapsed", "at": now + 1},
+                {"op": "send", "seq": 3, "at": now + 2},
+            ],
+        },
+        # Refused for the relay's frame rate before it was read: kept
+        # queued, and the next send that goes through marks it sent.
+        {
+            "name": "paused_frame_rate",
+            "steps": [
+                knock(),
+                {"op": "send", "seq": 3, "refuse": ["rate_limited", "frame rate exceeded"]},
+                {"op": "send", "seq": 3, "at": now + 1},
+                {"op": "knocks", "at": now + 2},
+            ],
         },
         # The limits: as many waiting as the config lets (here one), and
         # three an hour.
