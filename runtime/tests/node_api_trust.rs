@@ -1033,6 +1033,157 @@ async fn a_revoke_that_fails_after_the_withdraw_leaves_the_adapters_as_they_were
     node.stop().await;
 }
 
+/// An A2A context entry's JSON, as the adapter's `_remember` makes it.
+fn entry(msg_id: &str, sender: &str) -> String {
+    format!(
+        r#"{{"msg_id": "{msg_id}", "sender": "{sender}", "sender_name": "", "to": [], "hop": 0, "parts": []}}"#
+    )
+}
+
+/// What the node keeps of the group's A2A context: each entry's message.
+fn context(node: &Native, group: &str) -> Vec<String> {
+    node.a2a_context(group)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            serde_json::from_str::<Value>(e).unwrap()["msg_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The A2A adapter's context of the connection's sender, as the node keeps
+/// it, goes with the revoke in the same step and is audited as
+/// `connection_ending`: what the connection's instance sent goes; the same
+/// sender's other instance and another sender keep theirs.
+#[tokio::test]
+async fn a_revoke_withdraws_the_a2a_context_its_sender_kept() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    for (msg_id, sender, instance) in [
+        ("m-brought", PEER, BROUGHT),
+        ("m-own", PEER, "0000000000000001"),
+        ("m-other", OTHER, BROUGHT),
+    ] {
+        let kept = node
+            .a2a_context_keep(&group, sender, instance, msg_id, &entry(msg_id, sender), 20)
+            .unwrap();
+        assert!(kept, "{msg_id}");
+    }
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    assert_eq!(context(&node, &group), ["m-own", "m-other"]);
+    let size = i64::try_from(entry("m-brought", PEER).chars().count()).unwrap();
+    assert!(
+        ending_audit(&node).contains(&(PEER.into(), "m-brought".into(), size)),
+        "{:?}",
+        ending_audit(&node)
+    );
+    node.stop().await;
+}
+
+/// A message remembered after the revoke that ended its sender's
+/// connection committed is kept nowhere: the keep's own transaction finds
+/// the connection ended and the message no longer pending.
+#[tokio::test]
+async fn a_keep_after_the_revoke_committed_stores_nothing() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    let kept = node
+        .a2a_context_keep(
+            &group,
+            PEER,
+            BROUGHT,
+            "m-brought",
+            &entry("m-brought", PEER),
+            20,
+        )
+        .unwrap();
+    assert!(!kept);
+    assert_eq!(context(&node, &group), Vec::<String>::new());
+    node.stop().await;
+}
+
+/// A revoke whose A2A context can't be withdrawn rolls back whole: the
+/// connection stays live, the sender's pending message waits, and its
+/// context stays.
+#[tokio::test]
+async fn a_revoke_whose_a2a_context_cant_go_rolls_back_whole() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    node.a2a_context_keep(
+        &group,
+        PEER,
+        BROUGHT,
+        "m-brought",
+        &entry("m-brought", PEER),
+        20,
+    )
+    .unwrap();
+    run_sql(
+        &node,
+        &[(
+            "CREATE TRIGGER fail_context_withdraw BEFORE DELETE ON a2a_context \
+             BEGIN SELECT RAISE(ABORT, 'withdraw refused'); END",
+            Vec::new(),
+        )],
+    );
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("refused");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(store_tables(&node), before, "nothing kept");
+    assert_eq!(context(&node, &group), ["m-brought"]);
+    node.stop().await;
+}
+
+/// A revoke that fails after the context was withdrawn (here, its audit)
+/// rolls the withdrawal back with it: the context and the revoke commit or
+/// roll back together.
+#[tokio::test]
+async fn a_revoke_that_fails_after_the_context_went_keeps_the_context() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    let text = entry("m-brought", PEER);
+    node.a2a_context_keep(&group, PEER, BROUGHT, "m-brought", &text, 20)
+        .unwrap();
+    let size = i64::try_from(text.chars().count()).unwrap();
+    // Only the context's audit row: the inbox row's has another size.
+    let trigger = format!(
+        "CREATE TRIGGER fail_context_audit BEFORE INSERT ON audit \
+         WHEN NEW.msg_id = 'm-brought' AND NEW.size = {size} \
+         BEGIN SELECT RAISE(ABORT, 'audit refused'); END"
+    );
+    run_sql(&node, &[(trigger.as_str(), Vec::new())]);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("the audit failed");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(context(&node, &group), ["m-brought"]);
+    assert_eq!(
+        inbox_states(&node)[0],
+        ("m-brought".into(), "pending".into())
+    );
+    node.stop().await;
+}
+
 /// Abandoning the group's last ending connection releases a card a hold
 /// kept back (`card_after_hold`), in the abandon's own transaction: the
 /// hold's mark is cleared with it.

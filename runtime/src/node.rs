@@ -57,6 +57,7 @@ use crate::relay::{
 };
 use crate::tokens::{TokenError, Tokens};
 
+mod a2a;
 mod adapters;
 pub mod api;
 mod apply;
@@ -789,6 +790,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // before anything is delivered or sent.
         self.start_knocks();
         self.end_lapsed_connections();
+        // Before anything is delivered: the A2A adapter's context doesn't
+        // outlive a restart, as the Python adapter's in-memory one doesn't.
+        if let Err(e) = self.clear_a2a_context() {
+            tracing::warn!(reason = %e, "a2a_context_clear_failed");
+        }
         if let Some(knocks) = self.owner_knocks().cloned() {
             self.spawn_worker(spawn, "knocks", move || {
                 let knocks = Arc::clone(&knocks);
