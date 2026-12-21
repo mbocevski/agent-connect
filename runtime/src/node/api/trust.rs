@@ -754,6 +754,39 @@ mod tests {
         internal(&e);
     }
 
+    /// Labels the human reports that differ from the run's lead to the
+    /// mismatch action once their own transaction committed, and the answer
+    /// says what became of the group (`status`) beside the outcome.
+    #[tokio::test]
+    async fn labels_that_differ_take_the_mismatch_action_and_say_its_status() {
+        let (_dir, node, group) = node();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let now = node.now_secs();
+        node.sas_runs().lock().unwrap().forgotten_for_tests(
+            &group,
+            "forgotten-run",
+            "ac:v0:a-peer-that-left",
+            now,
+        );
+        let out = node
+            .sas_labels(&human, &group, "forgotten-run", ("0123abcd", "4567ef01"))
+            .await
+            .unwrap();
+        assert_eq!(
+            Value::from(&out),
+            json!({"outcome": "mismatch", "status": "left"})
+        );
+        let kept = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::groups::get(tx, &group))
+            .unwrap()
+            .expect("the group's row is kept");
+        assert_ne!(kept.status, "active", "the group was left");
+    }
+
     /// The succession's store failure is the route's `500 internal`.
     #[tokio::test]
     async fn a_succession_store_failure_is_internal() {
