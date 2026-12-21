@@ -207,6 +207,11 @@ pub struct Node {
     /// The host's Python adapters' boundary, once [`Node::start`] registered
     /// any: closed, and its dispatcher thread joined, when the node stops.
     boundary: Mutex<Option<Arc<adapters::Boundary>>>,
+    /// The node's one router, made on first use: the server and
+    /// [`Node::call`] both route through it, so a request through either
+    /// counts against the same caps. It holds the node, so it goes when the
+    /// node does.
+    router: Mutex<Option<Router<NativeTransport, NodeTimer>>>,
     /// The timer, on the clock a test drives (`_open_for_testing`);
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
@@ -285,6 +290,7 @@ impl Opening<'_> {
             started: Mutex::new(false),
             server: Mutex::new(None),
             boundary: Mutex::new(None),
+            router: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             manual: None,
             #[cfg(feature = "test-hooks")]
@@ -638,6 +644,7 @@ impl Node {
         let tcp_port = u16::try_from(self.config.api_tcp_port)
             .map_err(|_| PyValueError::new_err("api.tcp_port must be 0..65535"))?;
         let (socket, data_dir) = (self.config.socket_path(), self.config.data_dir.clone());
+        let router = self.router(&node);
         // The bind, and on loopback TCP the certificate (a key made, files
         // written), without the GIL.
         let started = py
@@ -648,9 +655,9 @@ impl Node {
                 // routes read.
                 let timer = Arc::new(TokioTimer);
                 if tcp_port == 0 {
-                    Server::start(&socket, Router::new(node), gate, timer)
+                    Server::start(&socket, router, gate, timer)
                 } else {
-                    Server::start_tcp(tcp_port, &data_dir, Router::new(node), gate, timer)
+                    Server::start_tcp(tcp_port, &data_dir, router, gate, timer)
                 }
             })
             .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
@@ -667,6 +674,9 @@ impl Node {
             let mut server = lock(&self.server);
             (server.take(), lock(&self.node).take())
         };
+        // It holds the node: gone now, so the stop's last reference is the
+        // node's own.
+        drop(lock(&self.router).take());
         #[cfg(feature = "test-hooks")]
         let manual = self.manual.clone();
         let boundary = lock(&self.boundary).take();
@@ -721,6 +731,7 @@ impl Node {
             ));
         }
         let node = self.running()?;
+        let router = self.router(&node);
         let request = Call {
             method,
             target,
@@ -728,7 +739,7 @@ impl Node {
             restricted_socket,
             body: body.unwrap_or_default().to_vec(),
         };
-        let answer = py.detach(|| rt().block_on(routed(node, request)));
+        let answer = py.detach(|| rt().block_on(routed(&router, request)));
         Ok((
             answer.status,
             PyBytes::new(py, dumps(&answer.payload).as_bytes()),
@@ -765,11 +776,15 @@ impl std::fmt::Debug for Call<'_> {
 
 /// The answer to `call` on `node`: its head parsed as the server parses
 /// one, then routed and run by the router, as a request on the socket is.
-async fn routed(node: Arc<Native>, call: Call<'_>) -> Answer {
-    // Neither may end the request line early: a space, CR or LF in either
-    // would let the caller write a header of its own.
+async fn routed(router: &Router<NativeTransport, NodeTimer>, call: Call<'_>) -> Answer {
+    // None may end its line early: a space, CR or LF in the method or the
+    // target, or any control character in the token, would let the caller
+    // write a header of its own.
     let unsafe_char = |c: char| c == ' ' || c == '\r' || c == '\n';
-    if call.method.contains(unsafe_char) || call.target.contains(unsafe_char) {
+    if call.method.contains(unsafe_char)
+        || call.target.contains(unsafe_char)
+        || call.token.is_some_and(|t| t.chars().any(char::is_control))
+    {
         let (status, code, message) = Bad::Malformed.answer();
         return Answer::error(status, code, message);
     }
@@ -797,7 +812,6 @@ async fn routed(node: Arc<Native>, call: Call<'_>) -> Answer {
         human_allowed: !call.restricted_socket,
         restricted_allowed: call.restricted_socket,
     };
-    let router = Router::new(node);
     let routed = router.route(&head, &conn);
     // The router keeps the token it admitted: the head's copy goes now.
     for (_, value) in &mut head.headers {
@@ -814,6 +828,14 @@ async fn routed(node: Arc<Native>, call: Call<'_>) -> Answer {
 }
 
 impl Node {
+    /// The node's one router (made on first use), for `node`, the running
+    /// node: a handle on it, sharing its caps.
+    fn router(&self, node: &Arc<Native>) -> Router<NativeTransport, NodeTimer> {
+        lock(&self.router)
+            .get_or_insert_with(|| Router::new(Arc::clone(node)))
+            .clone()
+    }
+
     fn running(&self) -> PyResult<Arc<Native>> {
         lock(&self.node)
             .clone()
@@ -856,6 +878,7 @@ impl Drop for Node {
         if let Some(server) = lock(&self.server).take() {
             Python::attach(|py| py.detach(|| rt().block_on(server.stop())));
         }
+        drop(lock(&self.router).take());
         if let Some(node) = lock(&self.node).take() {
             #[cfg(feature = "test-hooks")]
             let manual = self.manual.clone();

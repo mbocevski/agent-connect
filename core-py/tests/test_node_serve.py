@@ -372,3 +372,50 @@ async def test_a_certificate_the_python_daemon_made_is_served_unchanged(short: P
         assert answer.status_code == 200, answer.text
     finally:
         await node.stop()
+
+
+async def test_a_call_and_a_socket_request_share_the_nodes_caps(short: Path) -> None:
+    """``Node.call`` routes through the node's one router, the one its server
+    serves: the long polls one token may have waiting count both. With four
+    waiting, two through the socket and two through ``call``, a fifth is
+    refused either way; once they answer, one is let in again."""
+    data = short / "data"
+    node = _open(data)
+    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.serve()
+    sock = data / "agentconnectd.sock"
+    agent = (data / "api-token").read_text().strip()
+    queue = node.delivery_queue()
+    poll = "/v0/deliveries?timeout=60"
+
+    def call(target: str) -> tuple[int, dict[str, Any]]:
+        status, answer = node.call("GET", target, token=agent, restricted_socket=False)
+        return status, json.loads(answer)
+
+    async def waiting(n: int) -> None:
+        # The queue has no pulse to wait on: it yields until the takes run.
+        for _ in range(100_000):
+            if queue.waiting == n:
+                return
+            await asyncio.sleep(0)
+        raise AssertionError(f"{queue.waiting} takes wait, not {n}")
+
+    try:
+        held = [
+            asyncio.ensure_future(_request(sock, "GET", poll, agent)),
+            asyncio.ensure_future(_request(sock, "GET", poll, agent)),
+            asyncio.ensure_future(asyncio.to_thread(call, poll)),
+            asyncio.ensure_future(asyncio.to_thread(call, poll)),
+        ]
+        await waiting(4)
+        status, refused = call("/v0/deliveries?timeout=0")
+        assert (status, refused["code"]) == (429, "busy")
+        status, refused = await _request(sock, "GET", "/v0/deliveries?timeout=0", agent)
+        assert (status, refused["code"]) == (429, "busy")
+        node._advance_for_testing(60)
+        answered = await asyncio.wait_for(asyncio.gather(*held), 10)
+        assert [status for status, _ in answered] == [200, 200, 200, 200]
+        status, _ = call("/v0/deliveries?timeout=0")
+        assert status == 200
+    finally:
+        await node.stop()

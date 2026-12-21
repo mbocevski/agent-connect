@@ -99,7 +99,8 @@ async def test_the_agent_token_reaches_no_human_route(running: Running) -> None:
 async def test_a_request_the_router_has_no_route_for_is_refused(running: Running) -> None:
     """A path the table doesn't have answers 404, a method its path isn't
     served with 405, and a method or target that would end the request line
-    early is malformed: the caller can't write a header of its own."""
+    early, or a token with a control character, is malformed: the caller
+    can't write a header of its own."""
     call = running.node.call
     status, data = call("GET", "/v0/nowhere", token=running.human, restricted_socket=False)
     assert (status, json.loads(data)["code"]) == (404, "not_found")
@@ -112,6 +113,10 @@ async def test_a_request_the_router_has_no_route_for_is_refused(running: Running
     ):
         status, data = call(method, path, token=running.agent, restricted_socket=False)
         assert (status, json.loads(data)["code"]) == (400, "bad_request"), path
+    # A token that would end its header line early, the same.
+    for token in (running.agent + "\r\nX-Other: y", running.agent + "\n", "a\tb"):
+        status, data = call("GET", "/v0/trust/rules", token=token, restricted_socket=False)
+        assert (status, json.loads(data)["code"]) == (400, "bad_request"), repr(token[-3:])
 
 
 async def test_a_human_route_answers_on_the_node(running: Running) -> None:

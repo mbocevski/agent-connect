@@ -258,6 +258,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
     }
 }
 
+/// Another handle on the same router: the same node, and the same caps and
+/// long polls, so a request through either counts against the one limit.
+impl<T: Transport + 'static, M: Timer + 'static> Clone for Router<T, M> {
+    fn clone(&self) -> Self {
+        Self {
+            node: Arc::clone(&self.node),
+            caps: Arc::clone(&self.caps),
+            polls: Arc::clone(&self.polls),
+        }
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
     type Route = Routed;
 
