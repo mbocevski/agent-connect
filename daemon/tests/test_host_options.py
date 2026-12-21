@@ -12,7 +12,7 @@ import dataclasses
 import random
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 
@@ -52,9 +52,28 @@ def _config(tmp_path: Path) -> Config:
     )
 
 
-def test_every_field_but_the_hosts_two_is_a_seam() -> None:
+def test_every_field_but_the_hosts_two_is_a_seam_unset_by_default() -> None:
     names = {f.name for f in dataclasses.fields(Options)}
     assert names == {*SEAMS, "lock_owner", "backoff_rng"}
+    assert all(getattr(Options(), name) is None for name in SEAMS)
+
+
+class _LikeNone:
+    """A seam that claims to equal its unset default."""
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return other is None or other is self
+
+    @override
+    def __hash__(self) -> int:
+        return 0
+
+
+def test_a_seam_claiming_to_be_unset_is_still_refused(release_build: None) -> None:
+    del release_build
+    with pytest.raises(ValueError, match=r"^Options\.owner_fetcher: "):
+        host_options(Options(owner_fetcher=_LikeNone()))
 
 
 @pytest.mark.parametrize("seam", sorted(SEAMS))

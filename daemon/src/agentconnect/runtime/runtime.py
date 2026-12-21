@@ -61,11 +61,12 @@ def host_options(options: Options | None) -> Options:
     replace what the config sets. Only ``lock_owner`` and ``backoff_rng``
     are a host's to set. Raises ``ValueError`` naming the fields."""
     options = options or Options()
-    plain = Options()
+    # Every seam is unset when None (its default): compared by identity, so
+    # nothing passes as unset by claiming to equal None.
     seams = sorted(
         f.name
         for f in dataclasses.fields(Options)
-        if f.name not in HOST_OPTIONS and getattr(options, f.name) != getattr(plain, f.name)
+        if f.name not in HOST_OPTIONS and getattr(options, f.name) is not None
     )
     if seams and not test_hooks_build():
         named = ", ".join(f"Options.{name}" for name in seams)
