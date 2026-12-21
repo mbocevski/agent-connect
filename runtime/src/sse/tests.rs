@@ -90,6 +90,7 @@ fn an_items_debug_hides_its_payload() {
         cap: 1,
         unread: Mutex::new(VecDeque::from([item])),
         overflowed: AtomicBool::new(false),
+        ready: Notify::new(),
     };
     assert!(!format!("{sub:?}").contains("secret"));
 }

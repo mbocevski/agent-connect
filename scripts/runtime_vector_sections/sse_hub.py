@@ -18,7 +18,8 @@ one (``sse``, the ``agent`` feed) and the restricted tier's
 - a sender's items withdrawn, all of them or only some instances'.
 
 Each step keeps what it returned, both feeds' rows and purge marks after it,
-and what each subscription holds unread. A subscription is named by the
+and what each subscription holds unread; a read item keeps its event-stream
+frame. A subscription is named by the
 step that made it (``S1`` for the first). ``subscriber_queue`` is the
 subscriber queue's size this run uses (``SUBSCRIBER_QUEUE``), small so a
 few items overflow it.
@@ -49,6 +50,7 @@ START = 1_735_689_600
 RETENTION = 600  # seconds the feed keeps an item in this run
 SUBSCRIBER_QUEUE = 4  # the subscriber queue's size in this run
 G1, G2 = "fIdXQ_h9VnIUKzSKeIp6xw", "AAAAAAAAAAAAAAAAAAAAAA"
+NON_ASCII = {3, 7, 11}  # the messages whose text has non-ASCII
 FEED_QUERIES = {
     "feed": "SELECT seq, key, group_id, payload, at FROM feed ORDER BY seq",
     "feed_restricted": "SELECT seq, key, group_id, payload, at FROM feed_restricted ORDER BY seq",
@@ -75,7 +77,10 @@ def view(group: str) -> dict[str, Any]:
 
 
 def delivery(n: int, group: str, sender: str, instance: str) -> dict[str, Any]:
-    body = {"messageId": f"m{n}", "parts": [{"text": f"text {n}"}]}
+    # Some texts with non-ASCII and a line separator: a frame escapes them,
+    # so its JSON stays on one data: line.
+    text = f"text {n}" + (" \u00e9\u2028" if n in NON_ASCII else "")
+    body = {"messageId": f"m{n}", "parts": [{"text": text}]}
     inner: dict[str, Any] = {"kind": "a2a.message", "body": body}
     if n % 3 == 0:
         inner["reply_to"] = [f"m{n - 1}"]
@@ -191,7 +196,12 @@ def _unread(sub: sse.Subscription) -> list[sse.Item]:
 
 
 def _item(item: sse.Item) -> dict[str, Any]:
-    return {"id": item.id, "group_id": item.group_id, "payload": item.payload}
+    return {
+        "id": item.id,
+        "group_id": item.group_id,
+        "payload": item.payload,
+        "frame": item.frame().decode(),
+    }
 
 
 class _Run:

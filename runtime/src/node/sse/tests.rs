@@ -153,6 +153,7 @@ fn item_json(item: &Item) -> Value {
         "id": item.seq.to_string(),
         "group_id": item.group_id,
         "payload": Value::from(&item.payload),
+        "frame": String::from_utf8(item.frame()).unwrap(),
     })
 }
 
@@ -369,4 +370,38 @@ async fn a_withdrawal_in_the_step_keeps_the_contract() {
             "only in the step"
         );
     }
+}
+
+/// A reader waits for its next item and gets it once it is published; one
+/// that overflowed gets what it had unread, then `None`: its consumer
+/// resumes with the last id it handled.
+#[tokio::test(flavor = "current_thread")]
+async fn a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed() {
+    let (_dir, node, clock, _timer) = node_at(1_735_689_600);
+    let clock: Arc<dyn agentconnect_core::clock::Clock> = clock;
+    let hub = Arc::new(SseHub::new(false, clock, 3600).with_subscriber_queue(1));
+    hub.bind_store(Arc::new(NodeStore(Arc::downgrade(&node))));
+    let sub = hub.subscribe(None, None).unwrap();
+    let reader = Arc::clone(&sub);
+    let waiting = tokio::spawn(async move { reader.next().await });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "nothing to read yet");
+    put(&node, &hub, 1, "ac:v0:peer", "p1").await;
+    let first = waiting.await.unwrap().expect("the item published");
+    assert_eq!(
+        first.payload.get("msg_id"),
+        Some(&Json::String("msg-1".into()))
+    );
+    // Its cap is 1 live item past the replay and the gap's place: the
+    // third unread drops it.
+    for n in 2..=4 {
+        put(&node, &hub, n, "ac:v0:peer", "p1").await;
+    }
+    assert!(sub.overflowed());
+    assert!(!hub.is_listening(&sub));
+    let mut read = Vec::new();
+    while let Some(item) = sub.next().await {
+        read.push(item.seq);
+    }
+    assert_eq!(read.len(), 2, "what it had unread, then the end");
 }
