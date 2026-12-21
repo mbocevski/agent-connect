@@ -39,82 +39,43 @@ def test_a_wheel_without_hooks_passes(tmp_path: Path) -> None:
     assert check.main([str(clean)]) == 0
 
 
-def test_a_wheel_with_a_hook_fails(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "hooked.whl", b"\x7fELF _add_knock_unchecked_for_testing")
-    assert check.hooks_in(hooked) == ["_add_knock_unchecked_for_testing"]
-    assert check.main([str(hooked)]) == 1
-    assert check.main([]) == 2
-
-
-def test_the_unchecked_commit_hook_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "commit.whl", b"\x7fELF _commit_unchecked_for_testing")
-    assert check.hooks_in(hooked) == ["_commit_unchecked_for_testing"]
-    assert check.main([str(hooked)]) == 1
-
-
-def test_the_authorization_hook_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "authorize.whl", b"\x7fELF _authorize_for_testing")
-    assert check.hooks_in(hooked) == ["_authorize_for_testing"]
-    assert check.main([str(hooked)]) == 1
-
-
-def test_the_seeded_token_hook_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "token.whl", b"\x7fELF _issue_token_for_testing")
-    assert check.hooks_in(hooked) == ["_issue_token_for_testing"]
-    assert check.main([str(hooked)]) == 1
-
-
-@pytest.mark.parametrize("hook", ["_arm", "", "_open"])
-def test_the_node_drop_gate_fails_a_wheel(tmp_path: Path, hook: str) -> None:
-    name = f"{hook}_drop_gate_for_testing"
-    hooked = _wheel(tmp_path, "gate.whl", b"\x7fELF " + name.encode())
+@pytest.mark.parametrize("name", [h.decode() for h in check.listed_hooks()])
+def test_each_listed_hook_fails_a_wheel(tmp_path: Path, name: str) -> None:
+    """A wheel whose extension holds a listed name or string fails, whichever it
+    is: the cases are the file's own lines, so a hook added to it is covered."""
+    hooked = _wheel(tmp_path, "hooked.whl", b"\x7fELF " + name.encode() + b" more")
+    # (A name that contains another, as the open drop gate's does the drop gate's,
+    # is found with it.)
     assert name in check.hooks_in(hooked)
     assert check.main([str(hooked)]) == 1
 
 
-def test_the_isolation_hook_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "isolation.whl", b"\x7fELF _set_isolation_for_testing")
-    assert check.hooks_in(hooked) == ["_set_isolation_for_testing"]
+def test_a_wheel_with_several_hooks_names_each(tmp_path: Path) -> None:
+    hooks = [b"_one_for_testing", b"_two_for_testing", b"_three_for_testing"]
+    hooked = _wheel(tmp_path, "two.whl", b"\x7fELF _two_for_testing 0 _one_for_testing")
+    assert check.hooks_in(hooked, hooks) == ["_one_for_testing", "_two_for_testing"]
 
 
-def test_the_runtime_thread_hook_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "runtime.whl", b"\x7fELF _in_the_runtime_for_testing")
-    assert check.hooks_in(hooked) == ["_in_the_runtime_for_testing"]
-    assert check.main([str(hooked)]) == 1
+def test_the_file_is_read_without_its_comments_and_blank_lines(tmp_path: Path) -> None:
+    listed = tmp_path / "hooks.txt"
+    listed.write_text("# a comment\n\n_a_for_testing\n  _b_for_testing  \n# _c_for_testing\n")
+    assert check.listed_hooks(listed) == [b"_a_for_testing", b"_b_for_testing"]
 
 
-def test_the_build_directory_fails_a_wheel(tmp_path: Path) -> None:
-    """The directory the extension was built from names the builder's home
-    directory: a wheel that exports it fails."""
-    hooked = _wheel(tmp_path, "built-from.whl", b"\x7fELF _BUILT_FROM_FOR_TESTING")
-    assert check.hooks_in(hooked) == ["_BUILT_FROM_FOR_TESTING"]
-    assert check.main([str(hooked)]) == 1
-
-
-@pytest.mark.parametrize("name", ["_open_for_testing", "_advance_for_testing"])
-def test_the_test_nodes_seed_and_clock_fail_a_wheel(tmp_path: Path, name: str) -> None:
-    hooked = _wheel(tmp_path, "node.whl", b"ELF " + name.encode())
-    assert check.hooks_in(hooked) == [name]
-    assert check.main([str(hooked)]) == 1
-
-
-def test_the_node_inbox_read_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "inbox.whl", b"\x7fELF _inbox_state_for_testing")
-    assert check.hooks_in(hooked) == ["_inbox_state_for_testing"]
-    assert check.main([str(hooked)]) == 1
-
-
-def test_the_node_log_switch_fails_a_wheel(tmp_path: Path) -> None:
-    hooked = _wheel(tmp_path, "log.whl", b"\x7fELF AC_TEST_NODE_LOG")
-    assert check.hooks_in(hooked) == ["AC_TEST_NODE_LOG"]
-    assert check.main([str(hooked)]) == 1
+def test_the_file_stays_in_order_and_without_repeats() -> None:
+    """One name per line in byte order: a pull request that adds one lands on
+    a line of its own, and two that add different ones don't conflict."""
+    names = check.listed_hooks()
+    assert names, "the file lists hooks"
+    assert names == sorted(set(names)), "one per line, in byte order, none twice"
+    assert all(n == n.strip() and b" " not in n for n in names)
 
 
 def test_the_development_build_carries_the_test_strings() -> None:
     """The strings the check looks for besides the bindings are in the
     extension the test environment built."""
     native = Path(ac._native.__file__).read_bytes()
-    for text in check.TEST_STRINGS:
+    for text in (h for h in check.listed_hooks() if not h.startswith(b"_")):
         assert text in native, text
 
 
@@ -133,7 +94,7 @@ def test_the_node_adapters_thread_hook_fails_a_wheel(tmp_path: Path) -> None:
 def test_the_development_build_has_the_hooks() -> None:
     """The test environment (uv sync) builds the core with ``test-hooks``;
     the names the check looks for are the ones that build exports."""
-    for hook in check.TEST_HOOKS:
+    for hook in (h for h in check.listed_hooks() if h.startswith(b"_")):
         name = hook.decode()
         owners = (ac.Client, ac.DirectoryKey, ac.Node, ac._native)
         assert any(hasattr(owner, name) for owner in owners), name
@@ -143,7 +104,7 @@ def test_the_hosts_test_build_marker_is_a_hook_no_wheel_may_have(tmp_path: Path)
     """The hosts tell the test build by this binding (``host_options``): it
     must stay one this check keeps out of a wheel, and one the test build
     has, so a rename fails here rather than passing a build off as the other."""
-    assert TEST_BUILD_MARKER.encode() in check.TEST_HOOKS
+    assert TEST_BUILD_MARKER.encode() in check.listed_hooks()
     assert hasattr(ac.Node, TEST_BUILD_MARKER)
     hooked = _wheel(tmp_path, "marker.whl", b"\x7fELF " + TEST_BUILD_MARKER.encode())
     assert check.hooks_in(hooked) == [TEST_BUILD_MARKER]
