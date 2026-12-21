@@ -43,7 +43,11 @@ if ! grep -Evq "$exempt" <<<"$subjects"; then
 fi
 
 fragment='^changelog\.d/[a-z0-9][a-z0-9-]*\.(added|changed|deprecated|removed|fixed|security)\.md$'
-if git diff --name-only --no-renames --diff-filter=A "$range" -- changelog.d | grep -Eq "$fragment"; then
+# Read, not piped: under pipefail grep -q ends the pipe at its first match, and git
+# diff's exit status then depends on whether it had finished writing (shellcheck
+# SC2337).
+added="$(git diff --name-only --no-renames --diff-filter=A "$range" -- changelog.d)"
+if grep -Eq "$fragment" <<<"$added"; then
     echo "changelog: fragment added"
     exit 0
 fi
