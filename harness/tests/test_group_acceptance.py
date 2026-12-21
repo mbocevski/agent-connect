@@ -38,6 +38,8 @@ from agentconnect_sdk import AgentConnect, Message
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
 
+pytestmark = pytest.mark.rust_wired
+
 
 async def until(predicate: Callable[[], bool]) -> None:
     """Poll what no runtime announces (an adapter's or a proxy's record),
@@ -88,6 +90,8 @@ async def say(node: Node, gid: str, text: str, to: list[str], reply_to: str | No
 # -- scenario 7 --------------------------------------------------------------------------------
 
 
+# Every member's agent sends.
+@pytest.mark.rust_pending("the node's router doesn't serve _send yet")
 async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pauses(
     group: GroupFixture,
 ) -> None:
@@ -156,6 +160,8 @@ async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pa
 # -- scenario 13 -------------------------------------------------------------------------------
 
 
+# The sides are told apart by each member's view fingerprint.
+@pytest.mark.rust_pending("a rust node's view fingerprint isn't readable yet")
 async def test_fork_in_a_five_member_group_shows_in_sas_runs(
     group: GroupFixture, malicious_relay: Proxy
 ) -> None:
@@ -430,6 +436,8 @@ def policy(by: str, **changes: Any) -> tuple[str, dict[str, Any]]:
     )
 
 
+# Driven through the CLI and the SDK on each node's socket, with a replica.
+@pytest.mark.rust_pending("the rust host doesn't serve the CLI's socket or take a replica yet")
 async def test_a_group_of_five_lives_through_every_change_and_converges(
     cluster: Cluster,
 ) -> None:
