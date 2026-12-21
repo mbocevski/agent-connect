@@ -3784,6 +3784,13 @@ class _KnockWorld:
                 directory=OTHER_DIRECTORY,
                 token=drafts.token(directory=OTHER_DIRECTORY, key=drafts.stranger),
             ).bytes,
+            # The directory's token for the name ran out before the listing
+            # is read.
+            "token_expired": sign(
+                seq=now - 30,
+                issued_at=now - 30,
+                token=drafts.token(issued_at=now - 2 * day, expires_at=now - 10),
+            ).bytes,
         }
         plain = self.listings["plain"]
         if b"Release planner" not in plain:  # the tamper below must change the signed text
@@ -3978,6 +3985,7 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
         },
         {"name": "mismatch_directory", "steps": [inspect("elsewhere")]},
         {"name": "token_invalid", "steps": [inspect("stranger_token")]},
+        {"name": "token_expired", "steps": [inspect("token_expired")]},
         {"name": "wrong_relay", "steps": [inspect("wrong_relay")]},
         {"name": "self_knock", "steps": [inspect("plain", me=world.owner.id)]},
         {"name": "door_expired", "steps": [inspect("door_expired")]},
@@ -4472,6 +4480,23 @@ def _send_cases(world: _SendWorld) -> list[dict[str, Any]]:
         },
         {"name": "changed", "steps": [knock(sha="0" * 64)]},
         {"name": "no_door", "steps": [knock(served="no_door")]},
+        # A lying directory gets nothing sent: knock refuses each listing
+        # inspect refuses, with the same answer, nothing built, kept or
+        # queued.
+        *[
+            {"name": f"lying_{served}", "steps": [knock(served=served)]}
+            for served in (
+                "tampered",
+                "stranger_token",
+                "token_expired",
+                "wrong_relay",
+                "door_expired",
+            )
+        ],
+        {
+            "name": "lying_mismatch",
+            "steps": [knock(ref=f"{PLAN_DIRECTORY}/a/someone", served="plain")],
+        },
         # One waits already; one per door in ten minutes; the limits.
         {"name": "already_pending", "steps": [knock(), knock(at=now + 10)]},
         {
