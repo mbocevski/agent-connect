@@ -13,7 +13,15 @@ from typing import Any, cast, override
 import pytest
 
 from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
+from agentconnect.runtime.engine import UPDATE_AFTER_SECS
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    Node,
+    advance_until,
+    converged,
+    verify,
+)
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -457,6 +465,64 @@ async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     (a, b), gid = await cluster.group(2)
     await a.send(gid, {"text": "hi b"})
     assert await b.wait_texts(gid, 1) == ["hi b"]
+
+
+async def test_rust_nodes_make_receive_and_finish_each_kind_of_commit(
+    cluster: Cluster,
+) -> None:
+    """Every kind of commit, made by a rust node, received by the others
+    and finished on each (the outbox idle, every view the same): the Adds
+    of a group's members, an Update, a removal, and a group's close, whose
+    last member leaves and releases the group at the relay."""
+    nodes, gid = await cluster.group(3)
+    a, b, c = (cast("RustNode", n) for n in nodes)
+
+    def members(node: RustNode) -> list[str]:
+        return sorted(m["identity"] for m in (node.group_info(gid) or {"members": []})["members"])
+
+    def sent(node: RustNode, kind: str) -> list[dict[str, Any]]:
+        return [f for f in sent_frames[node.me] if f.get("t") == kind]
+
+    sent_frames: dict[str, list[dict[str, Any]]] = {x.me: [] for x in (a, b, c)}
+    answers: list[dict[str, Any]] = []
+    for x in (a, b, c):
+        x.proxy.client_filters.insert(0, lambda f, me=x.me: sent_frames[me].append(f) or [f])
+    a.proxy.server_filters.insert(0, lambda f: answers.append(f) or [f])
+
+    # The Adds: a made one for b and one for c, and b received c's.
+    await converged(nodes, gid)
+    assert members(b) == sorted([a.me, b.me, c.me])
+    # An Update: a day after its last own commit, b renews its leaf before
+    # its next message, and a and c merge it.
+    epoch = a.epoch(gid)
+    await cluster.advance(UPDATE_AFTER_SECS)
+    await b.send(gid, {"text": "a day on"})
+    assert await c.wait_texts(gid, 1) == ["a day on"]
+    await converged(nodes, gid)
+    assert a.epoch(gid) == epoch + 1
+    assert [f["env"]["epoch"] for f in sent(b, "send") if f["env"]["kind"] == "commit"] == [epoch]
+    # A removal: a removes c, b merges it, and c's group ends removed.
+    assert await a.remove_member(gid, c.me) == {"status": "removing"}
+    await c.wait(lambda: (c.group_info(gid) or {"status": "gone"})["status"] == "removed")
+    await converged(nodes[:2], gid)
+    assert members(b) == sorted([a.me, b.me])
+    # The close: the owner asks everyone to leave, b's human leaves, and a,
+    # the lowest leaf not leaving, commits it at once: its group timer is
+    # woken by the proposal, with no clock move.
+    close = {"kind": "control.close", "body": {"reason": "done"}, "to": ["*"]}
+    await a.api("POST", f"/v0/groups/{gid}/messages", close)
+    await b.wait(lambda: b.human_events(gid, "close_requested") != [])
+    assert await b.leave(gid) == {"status": "leaving"}
+    await a.wait(lambda: members(a) == [a.me])
+    await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] != "active")
+    # a, the last member, leaves at once and releases the group at the
+    # relay, which takes it.
+    assert await a.leave(gid) == {"status": "left"}
+    await a.wait(lambda: sent(a, "group.delete") != [])
+    (delete,) = sent(a, "group.delete")
+    await a.wait(lambda: any(f.get("msg_id") == delete["msg_id"] for f in answers))
+    (answer,) = [f for f in answers if f.get("msg_id") == delete["msg_id"]]
+    assert answer["t"] == "accepted"
 
 
 async def test_a_rust_nodes_event_reader_raises_on_a_404(
