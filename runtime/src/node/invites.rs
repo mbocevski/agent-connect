@@ -35,11 +35,41 @@ pub(super) struct InviteState {
     join_ledger_per_invite: i64,
     /// The invites being registered in this run.
     registering: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Held while a join's secret is kept and its row added
+    /// ([`InviteApiHost::start_join`]), and while the secrets of ended joins
+    /// are read and deleted ([`Node::forget_join_secrets`]): a sweep that
+    /// read an invite's old join as ended never deletes the secret of the
+    /// same invite accepted again. Taken before any store transaction.
+    pub(super) join_secrets: std::sync::Mutex<()>,
+    /// Test hooks into the join secrets' steps.
+    #[cfg(test)]
+    pub(super) hooks: JoinSecretHooks,
+}
+
+/// Test hooks into the join secrets' steps: `between` runs once inside
+/// [`InviteApiHost::start_join`], after the secret is kept and before the
+/// join is added; `blocked` hears when a sweep of the ended joins'
+/// secrets waits for a join being started.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct JoinSecretHooks {
+    pub(super) between: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) blocked: std::sync::Mutex<Option<std::sync::mpsc::Sender<&'static str>>>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for JoinSecretHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JoinSecretHooks")
+    }
 }
 
 impl InviteState {
     pub(super) fn of(config: &Config) -> Self {
         Self {
+            #[cfg(test)]
+            hooks: JoinSecretHooks::default(),
+            join_secrets: std::sync::Mutex::new(()),
             registering: std::sync::Mutex::new(std::collections::HashSet::new()),
             display_name: config.display_name.clone(),
             relay_host: config.relay_host.clone(),
@@ -269,6 +299,22 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             tracing::warn!(error = "KeyStoreError", "secret_not_forgotten");
         }
         Err(GroupError::Refused(crate::invites::too_many_joins()))
+    }
+
+    fn start_join(
+        &self,
+        invite_id: &str,
+        url: &str,
+        meta: &Json,
+        display_name: &str,
+    ) -> Result<(), GroupError> {
+        let _started = super::lock(&self.node.invites.join_secrets);
+        self.put_secret(&format!("join/{invite_id}"), url.as_bytes())?;
+        #[cfg(test)]
+        if let Some(between) = super::lock(&self.node.invites.hooks.between).take() {
+            between();
+        }
+        self.add_join(invite_id, meta, display_name)
     }
 
     fn new_msg_id(&self) -> String {
