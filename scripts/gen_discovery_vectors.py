@@ -2291,6 +2291,9 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
     step("approve", 2, name="approve_listing_purpose_two_lines")
     step("approve", 2, name="approve_purpose_too_long", purpose="x" * 501)
     step("approve", 2, name="approve_purpose_line_separator", purpose="Line\u2028two")
+    step("approve", 2, name="approve_purpose_bidi", purpose="bidi \u202e")
+    # An id that names no knock request at all.
+    step("approve", name="approve_not_a_knock", request_id="not-a-knock", purpose="Plans")
     # The core refuses the group; a failure after the group is made deletes
     # it again, and nothing is kept.
     step(
