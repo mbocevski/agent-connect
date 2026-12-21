@@ -11,7 +11,9 @@
 //! Finding the pending join a Welcome is for ([`matching`]) is shared with
 //! the notice of a malformed Welcome (`_malformed_invite`). It costs one
 //! keystore read and one authenticated decryption per pending join, and
-//! writes nothing.
+//! writes nothing; the agent's pending joins are bounded
+//! ([`crate::invites::MAX_AGENT_PENDING_JOINS`]), the human's are the
+//! human's.
 
 use std::fmt;
 

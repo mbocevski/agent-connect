@@ -843,7 +843,10 @@ async fn a_stopped_node_answers_stopped() {
         .unwrap();
     assert_eq!(room, Err(GroupError::Failed("stopped".into())));
     // The invites' host too: a new invite and a group's members.
-    let invites = super::super::group_timer::NodeInvites { node: &w.node };
+    let invites = super::super::group_timer::NodeInvites {
+        node: &w.node,
+        agent_cap: false,
+    };
     assert!(matches!(
         crate::invites::InviteApiHost::new_invite(&invites, 60),
         Err(GroupError::Failed(why)) if why == "stopped"

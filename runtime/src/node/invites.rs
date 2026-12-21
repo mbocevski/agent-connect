@@ -237,10 +237,38 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             .map_err(|e| e.to_string())
     }
 
+    /// The join, in one transaction with the agent's bound counted again
+    /// (other accepts may have added theirs since the route counted): a new
+    /// join past it isn't added, the secret the accept kept is deleted, and
+    /// the accept is refused. A join already pending is replaced.
     fn add_join(&self, invite_id: &str, meta: &Json, display_name: &str) -> Result<(), GroupError> {
         let now = self.node.now_secs();
-        self.node
-            .stored(|tx| invites::add_join(tx, invite_id, meta, display_name, now))
+        let cap = self.agent_cap;
+        let added = self.node.stored(|tx| {
+            if cap {
+                // A join already pending is replaced, the set no larger: only
+                // a new one is bounded, so a refusal deletes only the secret
+                // this accept just kept, which no pending join holds.
+                let pending = invites::pending_joins(tx)?;
+                let replaced = pending.iter().any(|j| j.invite_id == invite_id);
+                if !replaced && pending.len() >= crate::invites::MAX_AGENT_PENDING_JOINS {
+                    return Ok(false);
+                }
+            }
+            invites::add_join(tx, invite_id, meta, display_name, now).map(|()| true)
+        })?;
+        if added {
+            return Ok(());
+        }
+        if self
+            .node
+            .keys()
+            .delete(&format!("join/{invite_id}"))
+            .is_err()
+        {
+            tracing::warn!(error = "KeyStoreError", "secret_not_forgotten");
+        }
+        Err(GroupError::Refused(crate::invites::too_many_joins()))
     }
 
     fn new_msg_id(&self) -> String {
@@ -261,7 +289,19 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The invites' host over this node.
     pub(super) fn invites_host(&self) -> NodeInvites<'_, T, M> {
-        NodeInvites { node: self }
+        NodeInvites {
+            node: self,
+            agent_cap: false,
+        }
+    }
+
+    /// The invites' host for the agent's accept: its join is added only
+    /// within the agent's pending joins' bound.
+    pub(super) fn agent_invites_host(&self) -> NodeInvites<'_, T, M> {
+        NodeInvites {
+            node: self,
+            agent_cap: true,
+        }
     }
 }
 
@@ -764,6 +804,146 @@ mod tests {
                 "SELECT COUNT(*) FROM outbox WHERE json_extract(payload, '$.frame.t') = 'join'"
             ),
             "Integer(0)"
+        );
+    }
+
+    /// The agent's accepts stop at its pending joins' bound: the accept
+    /// that makes the 64th pending join is taken, the next is refused
+    /// (`too_many_joins`, saying the human may still accept) with nothing
+    /// kept, and the human's accept past the bound is taken.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_agents_accepts_stop_at_its_pending_joins_bound() {
+        let w = world();
+        let now = w.node.now_secs();
+        let meta = Json::Object(vec![("protocol".into(), Json::Number(0.into()))]);
+        w.node
+            .tx(|tx| {
+                for n in 1..crate::invites::MAX_AGENT_PENDING_JOINS {
+                    crate::store::invites::add_join(tx, &format!("seeded-{n}"), &meta, "Me", now)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let pending = || {
+            w.node
+                .tx(|tx| crate::store::invites::pending_joins(tx))
+                .unwrap()
+                .len()
+        };
+        let accept = |caller| {
+            let w = &w;
+            async move {
+                let made = created(w, &Caller::Agent, json!({})).await;
+                let url = made["url"].as_str().unwrap().to_owned();
+                let invite_id = made["invite_id"].as_str().unwrap().to_owned();
+                answer(
+                    w,
+                    200,
+                    json!({"expires_at": made["expires_at"], "status": "open"}),
+                );
+                let answered = w
+                    .node
+                    .accept_invite(caller, &body(&json!({"url": url})))
+                    .await;
+                (answered, invite_id)
+            }
+        };
+        let (taken, _) = accept(&Caller::Agent).await;
+        assert_eq!(Value::from(&taken.unwrap())["status"], "pending");
+        assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS);
+        let (refused, invite_id) = accept(&Caller::Agent).await;
+        let e = refused.unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "too_many_joins"));
+        assert!(
+            e.message.contains("the human can still accept"),
+            "{}",
+            e.message
+        );
+        assert!(w.keys.get(&format!("join/{invite_id}")).unwrap().is_none());
+        assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS);
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        let (taken, _) = accept(&human).await;
+        assert_eq!(Value::from(&taken.unwrap())["status"], "pending");
+        assert_eq!(pending(), crate::invites::MAX_AGENT_PENDING_JOINS + 1);
+    }
+
+    /// The bound holds however accepts interleave: two agent accepts that
+    /// both counted 63 others before either added its join, the second's
+    /// add (in the transaction that counts again) is refused, the secret it
+    /// kept deleted and no join added. Adding again a join already pending
+    /// replaces it and passes; the human's add passes at the bound.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_agents_bound_is_counted_again_where_the_join_is_added() {
+        let w = world();
+        let now = w.node.now_secs();
+        let meta = Json::Object(vec![("protocol".into(), Json::Number(0.into()))]);
+        let bound = crate::invites::MAX_AGENT_PENDING_JOINS;
+        w.node
+            .tx(|tx| {
+                for n in 1..bound {
+                    crate::store::invites::add_join(tx, &format!("seeded-{n}"), &meta, "Me", now)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let pending = || {
+            w.node
+                .tx(|tx| crate::store::invites::pending_joins(tx))
+                .unwrap()
+                .len()
+        };
+        let agent = w.node.agent_invites_host();
+        // The first of the two takes the last place.
+        w.keys.put("join/first", b"url").unwrap();
+        agent.add_join("first", &meta, "Me").unwrap();
+        assert_eq!(pending(), bound);
+        // The second, past the bound now: refused, its secret gone.
+        w.keys.put("join/second", b"url").unwrap();
+        let e = agent.add_join("second", &meta, "Me").unwrap_err();
+        let crate::groups::GroupError::Refused(e) = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!((e.status, e.code.as_str()), (409, "too_many_joins"));
+        assert_eq!(
+            e,
+            crate::invites::too_many_joins(),
+            "the same answer as the route's"
+        );
+        assert!(w.keys.get("join/second").unwrap().is_none());
+        assert_eq!(pending(), bound);
+        // A join already pending is replaced, not added: it passes.
+        agent.add_join("first", &meta, "Me").unwrap();
+        assert_eq!(pending(), bound);
+        // The human's isn't bounded.
+        w.node
+            .invites_host()
+            .add_join("human", &meta, "Me")
+            .unwrap();
+        assert_eq!(pending(), bound + 1);
+        // Past the bound now by the human's, the agent's accept of the
+        // pending "first" again (its secret put again, as `accept` does
+        // before adding) is a replace: taken, and the secret kept, so the
+        // join still matches its Welcome.
+        w.keys.put("join/first", b"url again").unwrap();
+        agent.add_join("first", &meta, "Me").unwrap();
+        assert_eq!(pending(), bound + 1);
+        let first = w
+            .node
+            .tx(|tx| crate::store::invites::pending_joins(tx))
+            .unwrap();
+        assert!(
+            first.iter().any(|j| j.invite_id == "first"),
+            "still pending"
+        );
+        assert_eq!(
+            w.keys
+                .get("join/first")
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(&b"url again"[..]),
+            "its secret kept"
         );
     }
 

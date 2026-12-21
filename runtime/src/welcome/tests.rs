@@ -118,22 +118,23 @@ fn what_the_search_cant_read_is_told_by_its_kind() {
 }
 
 /// The search's cost is one read and one open per pending join, whatever
-/// the Welcome: many pending joins and a Welcome for none of them read each
-/// once, and nothing else.
+/// the Welcome: the agent's bound of pending joins and a Welcome for none
+/// of them read each once, and nothing else.
 #[test]
 fn a_welcome_for_no_pending_join_reads_each_once() {
     let mut keys = Keys::default();
-    for n in 0..64 {
+    let bound = crate::invites::MAX_AGENT_PENDING_JOINS;
+    for n in 0..bound {
         keys.invite(&format!("welcome/many/{n}"));
     }
     let other = InviteSecret::generate(&Rng::for_test("welcome/none")).unwrap();
     assert!(matching(&keys, &wrapped(&other)).unwrap().is_none());
     let reads = keys.reads.borrow();
-    assert_eq!(reads.len(), 64);
+    assert_eq!(reads.len(), bound);
     let mut once = reads.clone();
     once.sort();
     once.dedup();
-    assert_eq!(once.len(), 64, "each read once");
+    assert_eq!(once.len(), bound, "each read once");
 }
 
 fn frame(sender: &str, msg_id: &str) -> Value {
