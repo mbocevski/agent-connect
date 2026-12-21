@@ -400,6 +400,65 @@ class RustNode:
         """The group as this node holds it, or ``None``."""
         return self.api_now("GET", f"/v0/groups/{group_id}")
 
+    async def change_policy(self, group_id: str, fields: dict[str, Any]) -> str:
+        """The human's policy change: the commit's status."""
+        answer = await self.api("POST", f"/v0/groups/{group_id}/policy", fields)
+        return str(answer["status"])
+
+    async def set_role(self, group_id: str, identity: str, role: str) -> str:
+        """The human's role change for a member: the commit's status."""
+        answer = await self.api(
+            "POST", f"/v0/groups/{group_id}/members/{identity}/role", {"role": role}
+        )
+        return str(answer["status"])
+
+    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+        """The owner's human hands the group to ``identity``: the commit's status."""
+        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", {"identity": identity})
+        return str(answer["status"])
+
+    def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
+        """The data of the human's events of ``kind`` in the group, as
+        ``GET /v0/events?group=`` reads them with the human token: a read
+        by group never marks them read, so retention is left as it was."""
+        rows: list[dict[str, Any]] = []
+        after = 0
+        while True:
+            page = self.api_now("GET", f"/v0/events?group={group_id}&after={after}")
+            batch = [] if page is None else list(page["events"])
+            if not batch:
+                break
+            rows += batch
+            after = int(batch[-1]["seq"])
+        return [dict(e["data"]) for e in rows if e["type"] == kind]
+
+    def succession(self, group_id: str) -> dict[str, Any]:
+        """The group's owner succession as the human reads it."""
+        answer = self.api_now("GET", f"/v0/groups/{group_id}/succession")
+        if answer is None:
+            msg = f"no such active group: {group_id}"
+            raise LookupError(msg)
+        return answer
+
+    async def succession_vote(
+        self, group_id: str, new_owner: str, old_owner: str | None = None
+    ) -> dict[str, Any]:
+        """The human's vote to replace the owner with ``new_owner``."""
+        body: dict[str, Any] = {"new_owner": new_owner}
+        if old_owner is not None:
+            body["old_owner"] = old_owner
+        return await self.api("POST", f"/v0/groups/{group_id}/succession/vote", body)
+
+    async def succession_withdraw(self, group_id: str) -> str:
+        """The human's withdrawal of its votes: the commit's status."""
+        answer = await self.api("POST", f"/v0/groups/{group_id}/succession/withdraw")
+        return str(answer["status"])
+
+    async def succession_present(self, group_id: str) -> str:
+        """The owner's present commit: its status."""
+        answer = await self.api("POST", f"/v0/groups/{group_id}/succession/present")
+        return str(answer["status"])
+
     def inbox_state(self, sender: str, msg_id: str) -> str | None:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``
         (a read through the test-hooks build's hook)."""
@@ -484,9 +543,14 @@ class RustNode:
             return False
         return int(info["epoch"]) >= epoch or str(info["status"]) != "active"
 
+    @property
+    def outbox_queued(self) -> int:
+        """How many outbox rows wait to go, as the node's status counts them."""
+        return int((self.api_now("GET", "/v0/status") or {})["outbox_queued"])
+
     async def idle(self) -> None:
         """Wait until the outbox has nothing queued."""
-        await self.wait(lambda: (self.api_now("GET", "/v0/status") or {})["outbox_queued"] == 0)
+        await self.wait(lambda: self.outbox_queued == 0)
 
     async def connected(self) -> None:
         from agentconnect_harness.cluster import WAIT  # noqa: PLC0415 (a cycle)
