@@ -45,6 +45,44 @@ pub(super) struct Entry<M: Timer> {
     pub(super) capabilities: Mutex<Capabilities>,
 }
 
+/// The spawn the adapters' runners start their tasks on: each task, the
+/// supervisor's and every worker's, counts among the node's running ones
+/// until it ends, so [`Node::stop`] waits for it before letting go of the
+/// databases. A runner's task may be inside a transaction when the stop
+/// comes; uncounted, it would hold the databases, and the data directory's
+/// lock, past the stop.
+struct Counted<T: Transport + 'static, M: Timer + 'static> {
+    inner: Arc<dyn Spawn>,
+    node: std::sync::Weak<Node<T, M>>,
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Spawn for Counted<T, M> {
+    fn spawn(&self, task: crate::platform::Task) {
+        let Some(node) = self.node.upgrade() else {
+            return; // the node is gone: nothing to run for
+        };
+        node.running.send_modify(|n| *n += 1);
+        let done = Done(Arc::downgrade(&node));
+        self.inner.spawn(Box::pin(async move {
+            // Taken off the count however the task ends: done, panicked,
+            // or dropped unfinished.
+            let _done = done;
+            task.await;
+        }));
+    }
+}
+
+/// Takes a [`Counted`] task off its node's running count when dropped.
+struct Done<T: Transport + 'static, M: Timer + 'static>(std::sync::Weak<Node<T, M>>);
+
+impl<T: Transport + 'static, M: Timer + 'static> Drop for Done<T, M> {
+    fn drop(&mut self) {
+        if let Some(node) = self.0.upgrade() {
+            node.running.send_modify(|n| *n -= 1);
+        }
+    }
+}
+
 /// The host's adapters, in the order it registered them.
 pub(super) struct Adapters<M: Timer> {
     entries: Vec<Entry<M>>,
@@ -353,9 +391,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(running) = self.adapters.running.get() else {
             return Ok(());
         };
-        running.events.start(Arc::clone(spawn));
+        // Counted, so the node's stop waits for every task they start.
+        let counted: Arc<dyn Spawn> = Arc::new(Counted {
+            inner: Arc::clone(spawn),
+            node: Arc::downgrade(self),
+        });
+        running.events.start(Arc::clone(&counted));
         running.events.wake();
-        running.deliveries.start(Arc::clone(spawn));
+        running.deliveries.start(counted);
         running.deliveries.wake();
         let node = Arc::downgrade(self);
         self.spawn_worker(&**spawn, "events_wake", move || {
@@ -403,4 +446,55 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 /// A store failure as the runners take it.
 pub(super) fn store_failure(e: &StorageError) -> Failure {
     Failure::of_storage(e)
+}
+
+#[cfg(test)]
+mod counted_tests {
+    use std::sync::Arc;
+
+    use super::Counted;
+    use crate::platform::{Spawn, Task, TokioSpawn};
+
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A spawn that drops every task without running it.
+    struct Dropping;
+
+    impl Spawn for Dropping {
+        fn spawn(&self, task: Task) {
+            drop(task);
+        }
+    }
+
+    /// A runner task that panics, or is dropped before it runs, still comes
+    /// off the node's running count, so the node's stop doesn't wait for it
+    /// for good.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_runner_task_that_panics_or_is_dropped_doesnt_hold_the_stop() {
+        let (_dir, node, _group) = crate::node::test_support::node();
+        let node = Arc::new(node);
+        let spawns: [Arc<dyn Spawn>; 2] = [
+            Arc::new(TokioSpawn::new(tokio::runtime::Handle::current())),
+            Arc::new(Dropping),
+        ];
+        for inner in spawns {
+            let counted = Counted {
+                inner,
+                node: Arc::downgrade(&node),
+            };
+            counted.spawn(Box::pin(async { panic!("a worker's bug") }));
+            settle().await;
+            assert_eq!(*node.running.borrow(), 0, "off the count");
+        }
+        let stopping = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.stop().await }
+        });
+        settle().await;
+        assert!(stopping.is_finished(), "the stop returns");
+    }
 }
