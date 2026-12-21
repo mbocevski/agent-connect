@@ -988,12 +988,30 @@ mod tests {
              VALUES ('inv-1', '{}', 'Me', 0)",
             &[],
         );
-        let second = json!({"v": 0, "kind": "welcome", "sender": "mb-owner", "msg_id": "w-2",
+        let second = json!({"v": 0, "kind": "welcome_wrapped", "sender": "mb-owner", "msg_id": "w-2",
             "ct": "d2VsY29tZQ"});
+        let groups = one(&node, "SELECT COUNT(*) FROM groups");
         crate::receive::Handling::welcome(&*node, &second)
             .await
             .unwrap();
         assert_eq!(node.acks_sent(), acks + 2);
+        // Matched by no waiting knock: done under the sender's Welcome key
+        // only, with no group, and the knock left as it was.
+        assert_eq!(
+            one(
+                &node,
+                "SELECT sender || ' ' || state FROM inbox WHERE msg_id = 'w-2'"
+            ),
+            SqlValue::Text("welcome:mb-owner done".into())
+        );
+        assert_eq!(one(&node, "SELECT COUNT(*) FROM groups"), groups);
+        assert_eq!(
+            one(
+                &node,
+                "SELECT status || ' ' || COALESCE(group_id, '-') FROM knocks WHERE knock_id = 'k-1'"
+            ),
+            SqlValue::Text("sent -".into())
+        );
         node.stop().await;
     }
 
