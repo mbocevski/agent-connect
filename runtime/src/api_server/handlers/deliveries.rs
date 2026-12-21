@@ -165,9 +165,9 @@ fn lease_and_ids(body: &Json) -> Result<(String, Vec<(String, i64)>), ApiError> 
     Ok((lease, ids))
 }
 
-/// `POST /v0/deliveries/ack`: `{acked, refused}`. An id is refused unless
-/// it reads back as written (`"007"` is acked as 7 yet refused, as the
-/// Python compares the ids it was given with the acked ones' text).
+/// `POST /v0/deliveries/ack`: `{acked, refused}`, the ids compared as
+/// numbers: `"007"` is delivery 7, acked and not refused. Each id not
+/// acked is refused as it was written.
 fn ack<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,
     req: &'a Request<'a>,
@@ -176,20 +176,18 @@ fn ack<'a, T: Transport + 'static, M: Timer + 'static>(
         let queue = queue(node)?;
         let (lease, ids) = lease_and_ids(&req.body)?;
         let numbers: Vec<i64> = ids.iter().map(|(_, n)| *n).collect();
-        let done: Vec<String> = queue
+        let done: std::collections::BTreeSet<i64> = queue
             .ack(&lease, &numbers)
             .map_err(|_| internal())?
-            .iter()
-            .map(ToString::to_string)
+            .into_iter()
             .collect();
         let refused: Vec<Json> = ids
             .into_iter()
-            .filter(|(written, _)| !done.contains(written))
+            .filter(|(_, n)| !done.contains(n))
             .map(|(written, _)| Json::String(written))
             .collect();
-        let acked = done.iter().collect::<std::collections::BTreeSet<_>>().len();
         Ok(Json::Object(vec![
-            ("acked".into(), Json::Number(acked.into())),
+            ("acked".into(), Json::Number(done.len().into())),
             ("refused".into(), Json::Array(refused)),
         ]))
     })
@@ -356,13 +354,13 @@ mod tests {
         assert_eq!(field(&answer, "untrusted"), &Json::Bool(true));
         let lease = text(field(&answer, "lease"));
         assert_ne!(lease, "");
-        // Written otherwise, the id is acked as a number yet refused as
-        // written, as the Python compares the text.
+        // Written with leading zeros, the id is the same delivery: acked,
+        // and not refused.
         let padded = format!("00{}", taken[0]);
         let call = Call::new(&[], body(&lease, &[&padded]), Watch::detached(), &polls);
         let acked = serve(&*node, "_deliveries_ack", &call.request()).unwrap().await.unwrap();
         assert_eq!(field(&acked, "acked"), &Json::Number(1.into()));
-        assert_eq!(field(&acked, "refused"), &Json::Array(vec![Json::String(padded)]));
+        assert_eq!(field(&acked, "refused"), &Json::Array(Vec::new()));
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
         let after = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
         assert_eq!(ids(&after), Vec::<String>::new(), "acked: gone from the queue");
