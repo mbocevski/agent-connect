@@ -3950,6 +3950,15 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
         "[zz]/a/planner",
         "a:b:c/a/planner",
         "directory.example.org:443/a/planner",
+        # Nothing but a host, /a/ and a name: a query, a fragment, userinfo,
+        # a trailing slash, another path or a port out of range is refused
+        # before any directory is asked.
+        f"{ref}?x=1",
+        f"{ref}#top",
+        f"user:pass@{ref}",
+        f"{ref}/",
+        f"{PLAN_DIRECTORY}/b/{PLAN_NAME}",
+        f"{PLAN_DIRECTORY}:99999/a/{PLAN_NAME}",
     ]
     cases: list[dict[str, Any]] = [
         {"name": f"ref_{i}", "steps": [{"op": "ref", "ref": r}]} for i, r in enumerate(refs)
