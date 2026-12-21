@@ -14,6 +14,39 @@ use crate::node::api::Caller;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 
+/// The handler names this group serves.
+pub(super) const NAMES: &[&str] = &[
+    "_trust_connections",
+    "_trust_revoke",
+    "_trust_revoke_introduced",
+    "_agent_introductions",
+    "_introduce",
+];
+
+/// The files in testdata that record the Python's answers for this group's
+/// routes.
+#[cfg(test)]
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-connections.json",
+];
+
+/// This group's route `handler` on `node` for `req`; `None` for a name it
+/// doesn't serve.
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    handler: &str,
+    req: &'a Request<'a>,
+) -> Option<Served<'a>> {
+    Some(match handler {
+        "_trust_connections" => list(node, req),
+        "_trust_revoke" => revoke(node, req),
+        "_trust_revoke_introduced" => revoke_introduced(node, req),
+        "_agent_introductions" => agent_introductions(node, req),
+        "_introduce" => introduce(node, req),
+        _ => return None,
+    })
+}
+
 fn bad(message: &str) -> ApiError {
     refuse(400, "bad_request", message)
 }

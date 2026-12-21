@@ -3,12 +3,11 @@
 //! scope's cap taken, its body read as JSON, and its handler run
 //! (`ApiServer._route`, `_authorize`, `_run`).
 //!
-//! A route's handler is named in the table; [`BOUND`] lists the names
-//! served on the node, each by its handler there (`handlers`), and
-//! [`NOT_PORTED`] the names whose routes aren't on the node yet, which
-//! answer 501 `not_ported`. Every name in the table is in exactly one of the
-//! two, and every name in either is in the table, checked at start in a
-//! debug build and by a test.
+//! A route's handler is named in the table; [`bound`] gives the names
+//! served on the node, each by its route group's handler there
+//! (`handlers`), and [`not_ported`] the rest, whose routes answer 501
+//! `not_ported`. Every bound name is the table's and one group's only,
+//! checked at start in a debug build and by tests.
 //!
 //! A bound route is run with the caller admitted again from the token kept
 //! with the request: the human's proof borrows the token, so it ends with
@@ -45,93 +44,37 @@ const HUMAN_REFUSED: &str = "the human token is not accepted from this user";
 /// How deep a request's body may nest.
 const BODY_DEPTH: usize = 64;
 
-/// The handlers the node serves, by the table's name: each route's group
-/// binds its names as it lands.
-pub const BOUND: &[&str] = &[
-    "_accept",
-    "_agent_introductions",
-    "_audit",
-    "_create_group",
-    "_create_invite",
-    "_events",
-    "_group_info",
-    "_inspect",
-    "_introduce",
-    "_leave",
-    "_list_groups",
-    "_owner",
-    "_policy",
-    "_remove",
-    "_revoke",
-    "_role",
-    "_rule",
-    "_rule_commit",
-    "_rule_disable",
-    "_rule_preview",
-    "_rule_remove",
-    "_rules",
-    "_safety",
-    "_set_adapters",
-    "_set_safety",
-    "_status",
-    "_stay",
-    "_transcript",
-    "_trust_connections",
-    "_trust_revoke",
-    "_trust_revoke_introduced",
-];
+/// The handlers the node serves, by the table's name, sorted: each route
+/// group's names (`handlers`), as the group lands.
+#[must_use]
+pub fn bound() -> Vec<&'static str> {
+    handlers::served()
+}
 
-/// The table's handler names not served on the node yet: their routes
-/// answer 501 `not_ported`.
-pub const NOT_PORTED: &[&str] = &[
-    "_approve",
-    "_approve_message",
-    "_claim_domain",
-    "_claimed_domain",
-    "_deliveries",
-    "_deliveries_ack",
-    "_deliveries_release",
-    "_floor",
-    "_held_message",
-    "_knock",
-    "_knock_inspect",
-    "_knocks",
-    "_list_approvals",
-    "_listing_preview",
-    "_listing_publish",
-    "_listing_status",
-    "_listing_withdraw",
-    "_listings_search",
-    "_reject",
-    "_reject_message",
-    "_sas_cancel",
-    "_sas_labels",
-    "_sas_mismatch",
-    "_sas_peer_started",
-    "_sas_run",
-    "_sas_start",
-    "_send",
-    "_succession",
-    "_succession_present",
-    "_succession_vote",
-    "_succession_withdraw",
-    "_verify",
-];
+/// The table's handler names not served on the node yet, sorted: their
+/// routes answer 501 `not_ported`.
+#[must_use]
+pub fn not_ported() -> Vec<&'static str> {
+    let bound = bound();
+    let mut names: Vec<&'static str> = routes::table()
+        .iter()
+        .map(|e| e.handler.as_str())
+        .filter(|h| !bound.contains(h))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
 
-/// Whether every handler name in the table is bound or listed as not
-/// ported, never both, and every name in either is in the table.
+/// Whether every name a route group binds is one of the table's, and no
+/// two groups bind one name.
 #[must_use]
 pub fn bindings_complete() -> bool {
     let table: std::collections::BTreeSet<&str> =
         routes::table().iter().map(|e| e.handler.as_str()).collect();
-    let bound: std::collections::BTreeSet<&str> = BOUND.iter().copied().collect();
-    let not_ported: std::collections::BTreeSet<&str> = NOT_PORTED.iter().copied().collect();
-    bound.is_disjoint(&not_ported)
-        && bound
-            .union(&not_ported)
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>()
-            == table
+    let bound = bound();
+    let distinct: std::collections::BTreeSet<&str> = bound.iter().copied().collect();
+    distinct.len() == bound.len() && distinct.is_subset(&table)
 }
 
 /// A scope's requests in flight, counted against its cap.
@@ -240,7 +183,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
     pub fn new(node: Arc<Node<T, M>>) -> Self {
         debug_assert!(
             bindings_complete(),
-            "a route's handler is neither bound nor listed"
+            "a bound name is outside the table or bound twice"
         );
         Self {
             node,

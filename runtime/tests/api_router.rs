@@ -14,7 +14,7 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::api_server::head::{Head, end_of_head, parse};
 use agentconnect_runtime::api_server::router::{
-    BOUND, MAX_AGENT_REQUESTS, MAX_RESTRICTED_REQUESTS, NOT_PORTED, Router, bindings_complete,
+    MAX_AGENT_REQUESTS, MAX_RESTRICTED_REQUESTS, Router, bindings_complete, bound, not_ported,
 };
 use agentconnect_runtime::api_server::routes;
 use agentconnect_runtime::api_server::{Answer, Conn, Routes};
@@ -130,15 +130,23 @@ fn refused(r: Result<impl Sized, Answer>) -> (u16, String) {
     (answer.status, message)
 }
 
-/// Every handler the table names is bound or listed as not on the node
-/// yet, never both, and nothing bound or listed is missing from it.
+/// Every handler the table names is bound or not ported, never both, and
+/// every bound name is the table's.
 #[test]
-fn every_handler_in_the_table_is_bound_or_listed_as_not_ported() {
+fn every_handler_in_the_table_is_bound_or_not_ported() {
     assert!(bindings_complete());
     let names: std::collections::BTreeSet<&str> =
         routes::table().iter().map(|e| e.handler.as_str()).collect();
-    for name in BOUND.iter().chain(NOT_PORTED) {
+    let (bound, not_ported) = (bound(), not_ported());
+    for name in &bound {
         assert!(names.contains(name), "{name} isn't in the table");
+        assert!(!not_ported.contains(name), "{name} is both");
+    }
+    for name in &names {
+        assert!(
+            bound.contains(name) || not_ported.contains(name),
+            "{name} is neither"
+        );
     }
 }
 
@@ -184,7 +192,7 @@ async fn a_request_is_routed_and_admitted_as_the_python_routes_it() {
     );
     let human_only = routes::table()
         .iter()
-        .find(|e| e.human && !e.path.contains('{') && NOT_PORTED.contains(&e.handler.as_str()))
+        .find(|e| e.human && !e.path.contains('{') && not_ported().contains(&e.handler.as_str()))
         .unwrap();
     let agent = format!("Authorization: bEaReR {}\r\n", tokens.agent);
     assert_eq!(

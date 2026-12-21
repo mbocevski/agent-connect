@@ -11,6 +11,47 @@ use crate::node::Node;
 use crate::node::api::Caller;
 use crate::platform::{Timer, Transport};
 
+/// The handler names this group serves.
+pub(super) const NAMES: &[&str] = &[
+    "_create_group",
+    "_group_info",
+    "_policy",
+    "_role",
+    "_owner",
+    "_remove",
+    "_leave",
+    "_stay",
+];
+
+/// The files in testdata that record the Python's answers for this group's
+/// routes.
+#[cfg(test)]
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-groups.json",
+    "runtime-api-routes-group-info.json",
+    "runtime-api-routes-group-info-tier.json",
+];
+
+/// This group's route `handler` on `node` for `req`; `None` for a name it
+/// doesn't serve.
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    handler: &str,
+    req: &'a Request<'a>,
+) -> Option<Served<'a>> {
+    Some(match handler {
+        "_create_group" => create(node, req),
+        "_group_info" => info(node, req),
+        "_policy" => policy(node, req),
+        "_role" => role(node, req),
+        "_owner" => owner(node, req),
+        "_remove" => remove(node, req),
+        "_leave" => leave(node, req),
+        "_stay" => stay(node, req),
+        _ => return None,
+    })
+}
+
 /// `POST /v0/groups`.
 pub(super) fn create<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,
