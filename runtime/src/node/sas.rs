@@ -1356,8 +1356,8 @@ pub(super) mod tests {
     }
 
     /// `method` on `target` through `router` with `token` and `body`: the
-    /// answer's status and JSON. A refusal before the route names its
-    /// status only.
+    /// answer's status and JSON; for a refusal before the route, its status
+    /// and `null`.
     async fn route_call(
         router: &crate::api_server::router::Router<NativeTransport, TokioTimer>,
         conn: &crate::api_server::Conn,
@@ -1377,9 +1377,10 @@ pub(super) mod tests {
         );
         let n = end_of_head(text.as_bytes()).unwrap().unwrap();
         let head = parse(&text.as_bytes()[..n]).unwrap();
-        let found = router
-            .route(&head, conn)
-            .unwrap_or_else(|a| panic!("{target}: refused {}", a.status));
+        let found = match router.route(&head, conn) {
+            Ok(found) => found,
+            Err(refused) => return (refused.status, Value::Null),
+        };
         let answer = router.run(found, body.into_bytes()).await;
         (answer.status, Value::from(&answer.payload))
     }
