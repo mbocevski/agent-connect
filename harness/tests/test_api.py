@@ -37,6 +37,18 @@ from agentconnect_harness.cluster import WAIT, Cluster, Node, api_token
 from agentconnect_harness.relay import on_free_port
 from agentconnect_sdk import AgentConnect, AgentConnectError
 
+pytestmark = pytest.mark.rust_wired
+
+# What the rust node doesn't do yet, for the scenarios that wait on it.
+TCP = pytest.mark.rust_pending("the rust node doesn't serve its local API over loopback TCP yet")
+LIMITS = pytest.mark.rust_pending(
+    "the rust node's API server takes its connection limits and timeouts from constants a "
+    "test can't set"
+)
+DAEMON_RUN = pytest.mark.rust_pending("`agentconnect daemon run` doesn't start a rust node yet")
+# The unix socket's case waits on the limits, the TCP one on TCP.
+OVER = [pytest.param("unix", marks=LIMITS), pytest.param("tcp", marks=TCP)]
+
 
 class Api:
     def __init__(self, node: Node, server: ApiServer) -> None:
@@ -57,6 +69,37 @@ class Api:
         async with httpx.AsyncClient(transport=self.transport, base_url="http://ac") as c:
             resp = await c.request(method, path, json=body, content=raw, headers=headers)
         return resp.status_code, resp.json()
+
+
+class NodeApi:
+    """A node's local API over its socket, on either runtime: the node
+    serves it (``serve_api``), and the tokens are read from its files."""
+
+    def __init__(self, node: Node) -> None:
+        self.node = node
+        self.address = node.socket
+        self.transport = httpx.AsyncHTTPTransport(uds=str(self.address))
+
+    async def call(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        scope: str | None = "agent",
+        raw: bytes | None = None,
+    ) -> tuple[int, Any]:
+        headers = {}
+        if scope is not None:
+            token = self.node.token(scope) if scope in ("agent", "human") else scope
+            headers["authorization"] = f"Bearer {token}"
+        async with httpx.AsyncClient(transport=self.transport, base_url="http://ac") as c:
+            resp = await c.request(method, path, json=body, content=raw, headers=headers)
+        return resp.status_code, resp.json()
+
+
+async def served(cluster: Cluster, name: str, auto_approve: bool) -> NodeApi:
+    """A node serving its local API on its socket, on the cluster's host."""
+    return NodeApi(await cluster.node(name, auto_approve=auto_approve, serve_api=True))
 
 
 @pytest_asyncio.fixture
@@ -87,6 +130,10 @@ async def serve(cluster: Cluster, name: str, sockdir: Path, auto_approve: bool) 
     return Api(node, server)
 
 
+@pytest.mark.rust_pending(
+    "the harness serves a rust node's socket at a path of its own, so a file can't be "
+    "placed there first"
+)
 async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockdir: Path) -> None:
     # Only a stale socket is removed at start: any other file there stays,
     # and the API doesn't start.
@@ -113,6 +160,9 @@ async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockd
         await server.stop()
 
 
+@pytest.mark.rust_pending(
+    "the approvals list, the SAS routes and sending aren't on the rust node yet"
+)
 async def test_api_drives_the_one_to_one_lifecycle(  # noqa: PLR0915
     cluster: Cluster, sockdir: Path
 ) -> None:
@@ -250,83 +300,107 @@ async def test_api_drives_the_one_to_one_lifecycle(  # noqa: PLR0915
     await bob.server.stop()
 
 
+# What the rust node doesn't serve yet, by the route an error row takes: the
+# row waits on it there.
+UNPORTED = (
+    ("/v0/approvals/", "approve"),
+    ("/messages", "sending"),
+    ("/sas", "the SAS routes"),
+    ("/verify", "the SAS routes"),
+    ("/v0/listing/", "the listing routes"),
+)
+
+
+def _row(*row: Any) -> Any:
+    """An error row, waiting on the rust node where it takes a route that
+    isn't served there yet."""
+    path = row[1]
+    for part, what in UNPORTED:
+        if part in path:
+            return pytest.param(
+                *row, marks=pytest.mark.rust_pending(f"{what} isn't on the rust node yet")
+            )
+    return row
+
+
+ERRORS = [
+    ("GET", "/v0/status", None, None, 401, "auth_failed"),
+    ("GET", "/v0/status", None, "wrong", 401, "auth_failed"),
+    ("GET", "/v0/nothing", None, "agent", 404, "not_found"),
+    ("PUT", "/v0/status", None, "agent", 405, "method_not_allowed"),
+    ("POST", "/v0/groups", {"name": 3}, "agent", 400, "bad_request"),
+    ("POST", "/v0/groups/x/invites", {"ttl_secs": "long"}, "agent", 400, "bad_request"),
+    ("POST", "/v0/groups/x/invites", {"inviter_name": 1}, "agent", 400, "bad_request"),
+    ("POST", "/v0/groups/x/invites", {}, "agent", 404, "not_found"),
+    (
+        "POST",
+        "/v0/invites/accept",
+        {"url": "x", "display_name": 1},
+        "agent",
+        400,
+        "bad_request",
+    ),
+    ("POST", "/v0/invites/inspect", {"url": "nope"}, "agent", 400, "bad_request"),
+    ("POST", "/v0/groups/x/messages", {"body": [1]}, "agent", 400, "bad_request"),
+    ("POST", "/v0/groups/x/messages", {"text": "t", "to": "all"}, "agent", 400, "bad_request"),
+    (
+        "POST",
+        "/v0/groups/x/messages",
+        {"text": "t", "reply_to": "m"},
+        "agent",
+        400,
+        "bad_request",
+    ),
+    (
+        "POST",
+        "/v0/groups/x/messages",
+        {"text": "t", "addressee": [1]},
+        "agent",
+        400,
+        "bad_request",
+    ),
+    (
+        "POST",
+        "/v0/groups/x/messages",
+        {"text": "t", "instance": 5},
+        "human",
+        400,
+        "bad_request",
+    ),
+    ("POST", "/v0/groups/x/invites", {"instance": 5}, "human", 400, "bad_request"),
+    ("POST", "/v0/groups/x/messages", {"text": "t"}, "agent", 404, "not_found"),
+    ("POST", "/v0/groups/x/members/y/verify", {"verified": "yes"}, "human", 400, "bad_request"),
+    ("POST", "/v0/approvals/nope/approve", None, "human", 404, "not_found"),
+    ("PUT", "/v0/groups/x/adapters", {"adapters": None}, "agent", 403, "human_only"),
+    ("PUT", "/v0/groups/x/adapters", {"adapters": None}, "human", 404, "not_found"),
+    ("PUT", "/v0/groups/x/adapters", {"adapters": "recording"}, "human", 400, "bad_request"),
+    ("PUT", "/v0/groups/x/adapters", {}, "human", 400, "bad_request"),
+    ("POST", "/v0/groups/x/members/y/sas", {"instance": 5}, "human", 400, "bad_request"),
+    (
+        "POST",
+        "/v0/groups/x/members/y/sas",
+        {"acknowledge": "yes"},
+        "human",
+        400,
+        "bad_request",
+    ),
+    (
+        "POST",
+        "/v0/groups/x/sas/runs/r/labels",
+        {"self": 1, "peer": "b"},
+        "human",
+        400,
+        "bad_request",
+    ),
+    ("POST", "/v0/listing/withdraw", {"force": "yes"}, "human", 400, "bad_request"),
+]
+
+
 @pytest.mark.parametrize(
-    ("method", "path", "body", "token", "status", "code"),
-    [
-        ("GET", "/v0/status", None, None, 401, "auth_failed"),
-        ("GET", "/v0/status", None, "wrong", 401, "auth_failed"),
-        ("GET", "/v0/nothing", None, "agent", 404, "not_found"),
-        ("PUT", "/v0/status", None, "agent", 405, "method_not_allowed"),
-        ("POST", "/v0/groups", {"name": 3}, "agent", 400, "bad_request"),
-        ("POST", "/v0/groups/x/invites", {"ttl_secs": "long"}, "agent", 400, "bad_request"),
-        ("POST", "/v0/groups/x/invites", {"inviter_name": 1}, "agent", 400, "bad_request"),
-        ("POST", "/v0/groups/x/invites", {}, "agent", 404, "not_found"),
-        (
-            "POST",
-            "/v0/invites/accept",
-            {"url": "x", "display_name": 1},
-            "agent",
-            400,
-            "bad_request",
-        ),
-        ("POST", "/v0/invites/inspect", {"url": "nope"}, "agent", 400, "bad_request"),
-        ("POST", "/v0/groups/x/messages", {"body": [1]}, "agent", 400, "bad_request"),
-        ("POST", "/v0/groups/x/messages", {"text": "t", "to": "all"}, "agent", 400, "bad_request"),
-        (
-            "POST",
-            "/v0/groups/x/messages",
-            {"text": "t", "reply_to": "m"},
-            "agent",
-            400,
-            "bad_request",
-        ),
-        (
-            "POST",
-            "/v0/groups/x/messages",
-            {"text": "t", "addressee": [1]},
-            "agent",
-            400,
-            "bad_request",
-        ),
-        (
-            "POST",
-            "/v0/groups/x/messages",
-            {"text": "t", "instance": 5},
-            "human",
-            400,
-            "bad_request",
-        ),
-        ("POST", "/v0/groups/x/invites", {"instance": 5}, "human", 400, "bad_request"),
-        ("POST", "/v0/groups/x/messages", {"text": "t"}, "agent", 404, "not_found"),
-        ("POST", "/v0/groups/x/members/y/verify", {"verified": "yes"}, "human", 400, "bad_request"),
-        ("POST", "/v0/approvals/nope/approve", None, "human", 404, "not_found"),
-        ("PUT", "/v0/groups/x/adapters", {"adapters": None}, "agent", 403, "human_only"),
-        ("PUT", "/v0/groups/x/adapters", {"adapters": None}, "human", 404, "not_found"),
-        ("PUT", "/v0/groups/x/adapters", {"adapters": "recording"}, "human", 400, "bad_request"),
-        ("PUT", "/v0/groups/x/adapters", {}, "human", 400, "bad_request"),
-        ("POST", "/v0/groups/x/members/y/sas", {"instance": 5}, "human", 400, "bad_request"),
-        (
-            "POST",
-            "/v0/groups/x/members/y/sas",
-            {"acknowledge": "yes"},
-            "human",
-            400,
-            "bad_request",
-        ),
-        (
-            "POST",
-            "/v0/groups/x/sas/runs/r/labels",
-            {"self": 1, "peer": "b"},
-            "human",
-            400,
-            "bad_request",
-        ),
-        ("POST", "/v0/listing/withdraw", {"force": "yes"}, "human", 400, "bad_request"),
-    ],
+    ("method", "path", "body", "token", "status", "code"), [_row(*r) for r in ERRORS]
 )
 async def test_api_errors(  # noqa: PLR0913, PLR0917
     cluster: Cluster,
-    sockdir: Path,
     method: str,
     path: str,
     body: Any,
@@ -334,42 +408,44 @@ async def test_api_errors(  # noqa: PLR0913, PLR0917
     status: int,
     code: str,
 ) -> None:
-    api = await serve(cluster, "e", sockdir, auto_approve=False)
+    api = await served(cluster, "e", auto_approve=False)
     got, err = await api.call(method, path, body, scope=token)
     assert (got, err["code"]) == (status, code)
-    await api.server.stop()
 
 
-async def test_the_human_pins_a_groups_adapters(cluster: Cluster, sockdir: Path) -> None:
-    api = await serve(cluster, "p", sockdir, auto_approve=False)
-    gid = api.node.daemon.create_group("Pins", "Adapters")
+async def test_the_human_pins_a_groups_adapters(cluster: Cluster) -> None:
+    api = await served(cluster, "p", auto_approve=False)
+    gid = await api.node.create_group("Pins", "Adapters")
     await api.node.idle()
     path = f"/v0/groups/{gid}/adapters"
-    status, out = await api.call("PUT", path, {"adapters": ["recording"]}, "human")
+    # The node's own adapter: the recording one on a Python host, the
+    # delivery queue on a rust node.
+    (own,) = (await api.node.api("GET", f"/v0/groups/{gid}"))["delivers_to"]
+    status, out = await api.call("PUT", path, {"adapters": [own]}, "human")
     assert (status, out) == (
         200,
-        {"group_id": gid, "adapters": ["recording"], "delivers_to": ["recording"]},
+        {"group_id": gid, "adapters": [own], "delivers_to": [own]},
     )
     status, info = await api.call("GET", f"/v0/groups/{gid}")
-    assert (info["adapters"], info["delivers_to"]) == (["recording"], ["recording"])
+    assert (info["adapters"], info["delivers_to"]) == ([own], [own])
     status, err = await api.call("PUT", path, {"adapters": ["webhook"]}, "human")
     assert (status, err["code"]) == (400, "bad_request")
     assert "webhook" in err["message"]
     status, err = await api.call("PUT", path, {"adapters": []}, "human")
     assert (status, err["code"]) == (400, "bad_request")
     status, out = await api.call("PUT", path, {"adapters": None}, "human")
-    assert (status, out["adapters"], out["delivers_to"]) == (200, None, ["recording"])
-    await api.server.stop()
+    assert (status, out["adapters"], out["delivers_to"]) == (200, None, [own])
 
 
-async def test_api_checks_the_instance_hint(cluster: Cluster, sockdir: Path) -> None:
+@pytest.mark.rust_pending("sending isn't on the rust node yet")
+async def test_api_checks_the_instance_hint(cluster: Cluster) -> None:
     """SPEC 9.4: an instance id, 16 lowercase hex, on a kind that triggers;
     either token. An id the group doesn't have is sent anyway."""
-    api = await serve(cluster, "h", sockdir, auto_approve=False)
-    gid = api.node.daemon.create_group("Hints", "Instance hints")
+    api = await served(cluster, "h", auto_approve=False)
+    gid = await api.node.create_group("Hints", "Instance hints")
     await api.node.idle()
     path = f"/v0/groups/{gid}/messages"
-    mine = api.node.daemon.instance.instance_id_hex
+    mine = (await api.node.status())["instance_id"]
     for scope in ("agent", "human"):
         for bad in (5, "XYZ", "A" + mine[1:], mine[:15], mine + "\n"):
             status, err = await api.call("POST", path, {"text": "t", "instance": bad}, scope)
@@ -383,16 +459,15 @@ async def test_api_checks_the_instance_hint(cluster: Cluster, sockdir: Path) -> 
         nobody = "0" * 16 if mine != "0" * 16 else "1" * 16
         status, sent = await api.call("POST", path, {"text": "t", "instance": nobody}, scope)
         assert (status, sent["status"]) == (200, "queued")
-    await api.server.stop()
 
 
-async def test_api_rejects_malformed_http(cluster: Cluster, sockdir: Path) -> None:
-    api = await serve(cluster, "m", sockdir, auto_approve=False)
+async def test_api_rejects_malformed_http(cluster: Cluster) -> None:
+    api = await served(cluster, "m", auto_approve=False)
     assert (await api.call("POST", "/v0/groups", raw=b"{not json"))[0] == 400
     assert (await api.call("POST", "/v0/groups", raw=b"[1]"))[0] == 400
 
     async def raw(data: bytes) -> bytes:
-        reader, writer = await asyncio.open_unix_connection(str(api.server.address))
+        reader, writer = await asyncio.open_unix_connection(str(api.address))
         writer.write(data)
         await writer.drain()
         out = await reader.read()
@@ -401,8 +476,16 @@ async def test_api_rejects_malformed_http(cluster: Cluster, sockdir: Path) -> No
 
     assert b" 400 " in await raw(b"GARBAGE\r\n\r\n")
     assert b" 413 " in await raw(b"POST /v0/groups HTTP/1.1\r\ncontent-length: 99999999\r\n\r\n")
-    assert b" 400 " in await raw(b"GET /v0/status HTTP/1.1\r\n" + b"x: y\r\n" * 4000 + b"\r\n")
-    await api.server.stop()
+    huge = b"GET /v0/status HTTP/1.1\r\n" + b"x: y\r\n" * 4000 + b"\r\n"
+    if api.node.host != "rust":
+        assert b" 400 " in await raw(huge)
+        return
+    # The rust node reads a head no further than its limit, then answers and
+    # closes (deliberate): the client still writing it sees the connection
+    # end, the answer or a reset, never a hang. The server goes on answering.
+    with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+        await asyncio.wait_for(raw(huge), WAIT)
+    assert (await api.call("GET", "/v0/status"))[0] == 200
 
 
 async def _tcp_api(node: Node, port: int) -> ApiServer:
@@ -412,6 +495,7 @@ async def _tcp_api(node: Node, port: int) -> ApiServer:
     return server
 
 
+@TCP
 async def test_api_over_loopback_tcp_and_cli_status(cluster: Cluster) -> None:
     node = await cluster.node("t")
     server = await on_free_port(lambda port: _tcp_api(node, port))
@@ -467,6 +551,7 @@ def _served_fingerprint(port: int) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
+@TCP
 async def test_the_tcp_certificate_is_renewed_while_running(cluster: Cluster) -> None:
     node = await cluster.node("renew")
     cert_clock = FakeClock(SystemClock().now())
@@ -493,6 +578,7 @@ async def test_the_tcp_certificate_is_renewed_while_running(cluster: Cluster) ->
     assert cert_clock.sleepers == 0
 
 
+@TCP
 async def test_a_failed_renewal_keeps_the_certificate_and_is_tried_again(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -569,6 +655,7 @@ async def _signalled(task: asyncio.Task[None]) -> None:
     await asyncio.wait_for(task, 10)
 
 
+@DAEMON_RUN
 async def test_daemon_run_serves_until_signalled(cluster: Cluster, sockdir: Path) -> None:
     cfg = (await cluster.node("seed")).config.with_overrides(
         data_dir=cluster.tmp / "run", api_socket=sockdir / "run.sock", keystore="file"
@@ -583,6 +670,7 @@ async def test_daemon_run_serves_until_signalled(cluster: Cluster, sockdir: Path
     assert not sock.exists()
 
 
+@DAEMON_RUN
 async def test_daemon_run_starts_the_a2a_adapter(cluster: Cluster, sockdir: Path) -> None:
     agent = AgentServer(HelloWorldExecutor(), "local")
     await agent.start()
@@ -615,6 +703,7 @@ async def test_daemon_run_starts_the_a2a_adapter(cluster: Cluster, sockdir: Path
         await agent.stop()
 
 
+@LIMITS
 async def test_api_hardening(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -659,6 +748,7 @@ async def test_api_hardening(
         ApiServer(api.node.daemon)
 
 
+@TCP
 async def test_tcp_api_refuses_browser_requests(cluster: Cluster) -> None:
     node = await cluster.node("tcp")
     server = await on_free_port(lambda port: _tcp_api(node, port))
@@ -677,7 +767,7 @@ async def test_tcp_api_refuses_browser_requests(cluster: Cluster) -> None:
 HALF_OPEN = 80
 
 
-@pytest.mark.parametrize("over", ["unix", "tcp"])
+@pytest.mark.parametrize("over", OVER)
 async def test_half_sent_connections_dont_keep_the_human_out(
     cluster: Cluster, sockdir: Path, over: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -820,7 +910,7 @@ async def _arrive_together(cluster: Cluster, sockdir: Path, over: str, n: int) -
 
 
 @pytest.mark.parametrize("n", [12, 24, 40, 60])
-@pytest.mark.parametrize("over", ["unix", "tcp"])
+@pytest.mark.parametrize("over", OVER)
 async def test_requests_that_arrive_together_all_get_through(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch, over: str, n: int
 ) -> None:
@@ -836,7 +926,7 @@ async def test_requests_that_arrive_together_all_get_through(
     assert await _arrive_together(cluster, sockdir, over, n) == [b"200"] * n
 
 
-@pytest.mark.parametrize("over", ["unix", "tcp"])
+@pytest.mark.parametrize("over", OVER)
 async def test_quiet_connections_past_the_limit_give_way_once_they_have_waited(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch, over: str
 ) -> None:
@@ -848,6 +938,7 @@ async def test_quiet_connections_past_the_limit_give_way_once_they_have_waited(
     assert statuses.count(b"200") < len(statuses)
 
 
+@TCP
 @pytest.mark.parametrize("burst", [MAX_PENDING - 1, MAX_PENDING, 40])
 async def test_connects_behind_a_whole_request_dont_close_it(
     cluster: Cluster, sockdir: Path, burst: int
@@ -874,6 +965,7 @@ async def test_connects_behind_a_whole_request_dont_close_it(
         await server.stop()
 
 
+@LIMITS
 async def test_a_connection_that_sent_nothing_gives_way_first(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -908,6 +1000,7 @@ async def test_a_connection_that_sent_nothing_gives_way_first(
         await server.stop()
 
 
+@LIMITS
 async def test_a_send_closed_as_busy_is_sent_again_and_delivered_once(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1002,6 +1095,7 @@ async def _code_of(who: str, config: Config, sockdir: Path) -> str:  # noqa: PLR
     return "ok"
 
 
+@TCP
 @pytest.mark.parametrize("who", ["cli", "sdk", "mcp"])
 async def test_an_honest_client_closed_mid_handshake_is_told_busy_not_impostor(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch, who: str
@@ -1037,6 +1131,7 @@ async def test_an_honest_client_closed_mid_handshake_is_told_busy_not_impostor(
         await server.stop()
 
 
+@TCP
 @pytest.mark.parametrize("burst", [1, 2, 8])
 async def test_past_the_hard_limit_a_stalled_connection_goes_not_a_fresh_one(
     cluster: Cluster, sockdir: Path, burst: int, monkeypatch: pytest.MonkeyPatch
@@ -1082,11 +1177,18 @@ async def test_past_the_hard_limit_a_stalled_connection_goes_not_a_fresh_one(
 
 
 async def test_a_refused_requests_body_is_read_before_the_answer(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster,
 ) -> None:
     """A request refused at its headers (here: a wrong token) still has its
     body read, so the answer reaches the client instead of a reset."""
-    server, connect, host, _secure = await listener(cluster, sockdir, "unix")
+    api = await served(cluster, "unix", auto_approve=False)
+    host = "ac"
+
+    def connect() -> socket.socket:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(str(api.address))
+        return s
+
     body = b"{" + b" " * 300_000 + b"}"
     s = connect()
     try:
@@ -1100,4 +1202,3 @@ async def test_a_refused_requests_body_is_read_before_the_answer(
         assert await status_of(s) == b"401"
     finally:
         s.close()
-        await server.stop()

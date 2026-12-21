@@ -510,6 +510,11 @@ class Node:
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
+    @property
+    def socket(self) -> Path:
+        """Where the node serves its local API (``serve_api``)."""
+        return self.config.socket_path
+
     def token(self, scope: str = "human") -> str:
         """The scope's token, read from its file as a client reads it."""
         name = HUMAN_TOKEN_FILE if scope == "human" else API_TOKEN_FILE
