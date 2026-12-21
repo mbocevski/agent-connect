@@ -666,6 +666,18 @@ class Scenario:
         self.engine.clock += 7200
         self.run("tick", [self.engine.clock], lambda: None)
         self.run("end_due", [], svc.end_due)
+        # A labelled pin's approval: the label is the event's detail, the
+        # human's to read. (The run may have deleted the pin: it is put back.)
+        pin: list[Any] = [
+            "INSERT OR REPLACE INTO trust_rules (name, kind, enabled, created_at, changed_at, "
+            "caps, profile, purpose, fields) VALUES ('pinned', 'pinned', 1, 0, 0, '{}', "
+            "'standard', NULL, ?)",
+            [json.dumps({"entries": [{"identity": self.people[0], "label": "bob's laptop"}]})],
+        ]
+        self.run("sql", pin, lambda: self.exec_sql(pin))
+        c = self.newcomer("knock", 1, identity=self.people[0], rule="pinned", anchor="pinned")
+        args: list[Any] = [c["group_id"], "knock", c["request_id"]]
+        self.run("approved", args, lambda: self.in_tx(lambda: svc.approved(*args)))
 
 
 def vectors() -> dict[str, Any]:
