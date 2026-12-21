@@ -62,6 +62,17 @@ def human(node: Node, gid: str, kind: str) -> list[dict[str, Any]]:
     return node.human_events(gid, kind)
 
 
+async def refused(node: Node, gid: str) -> None:
+    """Wait until ``node`` has the relay's refusal of its commit
+    (``fail_next``), before the clock moves. A rust node waits for the
+    relay's answer on the test clock: moving the clock past that wait while
+    the commit is in flight ends it as no reply, and the node sends the same
+    frame again, past the one-shot refusal (``harness/CONTRACT.md``)."""
+    await node.wait(
+        lambda: any(e.get("reason") == "not_member" for e in human(node, gid, "relay_misbehaviour"))
+    )
+
+
 def agent(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
 
@@ -241,13 +252,13 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     b.daemon.succession._on_quorum_change(gid, own=(o.me, c.me))
     assert b.daemon.succession.check(gid) is None
     assert len(b.daemon.store.outbox()) == queued
+    await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     due = c.succession(gid)["commit_due"]
     assert 30 <= due - now(cluster) <= 120
-    for _ in range(5):
-        if policy(c, gid)["owner"] == c.me:
-            break
-        await advance(30)
+    # One move to the due time, then no more: c's commit is sent and
+    # confirmed with the clock still (harness/CONTRACT.md).
+    await advance(due - now(cluster))
     await converged([a, b, c], gid)
     assert policy(a, gid)["owner"] == c.me
 
@@ -264,6 +275,7 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
     malicious_relay(b).fail_next("send", "not_member", kind="commit")
     await b.succession_vote(gid, c.me)
+    await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     due = c.succession(gid)["commit_due"]
     # c's human votes o -> a: its vote completes no quorum, so it doesn't
@@ -273,10 +285,9 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     assert c.succession(gid)["commit_due"] == due
     assert policy(c, gid)["owner"] == o.me
     # After the delay the quorum others reached commits as before.
-    for _ in range(5):
-        if policy(c, gid)["owner"] == c.me:
-            break
-        await advance(30)
+    # One move to the due time, then no more: c's commit is sent and
+    # confirmed with the clock still (harness/CONTRACT.md).
+    await advance(due - now(cluster))
     await converged([a, b, c], gid)
     assert policy(a, gid)["owner"] == c.me
 
@@ -332,6 +343,7 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     for x in (a, b, d):
         malicious_relay(x).fail_next("send", "not_member", kind="commit")
     await b.succession_vote(gid, d.me)
+    await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     due = c.succession(gid)["commit_due"]
     await advance(due - now(cluster) - 10)
@@ -339,17 +351,18 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     # o -> c reaches one (d and a).
     await d.succession_vote(gid, c.me)
     await a.wait(lambda: (d.me, c.me) in kept(a, gid))
-    await a.succession_vote(gid, c.me)
+    await a.succession_vote(gid, c.me)  # completes o -> c at a: its commit fails
+    await refused(a, gid)
     await c.wait(lambda: kept(c, gid) == sorted([(a.me, c.me), (b.me, d.me), (d.me, c.me)]))
     # The new pair's delay starts now: o -> d's due time passes and
     # nothing commits, the old owner's whole window kept.
     await advance(20)
     assert policy(c, gid)["owner"] == o.me
-    assert c.succession(gid)["commit_due"] > due
-    for _ in range(6):
-        if policy(c, gid)["owner"] == c.me:
-            break
-        await advance(30)
+    # A rust node's woken timer runs on its own runtime: wait for its step.
+    await c.wait(lambda: c.succession(gid)["commit_due"] > due)
+    # One move to the new pair's due time, then no more: c's commit is sent
+    # and confirmed with the clock still (harness/CONTRACT.md).
+    await advance(c.succession(gid)["commit_due"] - now(cluster))
     await converged([a, b, c, d], gid)
     assert policy(b, gid)["owner"] == c.me
 
@@ -365,6 +378,7 @@ async def quorum_waiting_at_c(
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
     malicious_relay(b).fail_next("send", "not_member", kind="commit")
     await b.succession_vote(gid, c.me)
+    await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     return [o, a, b, c], gid
 
