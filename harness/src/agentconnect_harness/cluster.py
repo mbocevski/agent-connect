@@ -28,6 +28,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -51,13 +52,14 @@ from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.runtime.errors import error_reply
+from agentconnect.sockets import bind_path
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, on_free_port
 from agentconnect_harness.rust_node import POLL as RUST_POLL
-from agentconnect_harness.rust_node import ApiCallError, RustNode
+from agentconnect_harness.rust_node import ApiCallError, RustNode, socket_request
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -507,6 +509,43 @@ class Node:
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
+    @property
+    def socket(self) -> Path:
+        """Where the node serves its local API (``serve_api``): a configured
+        path over the platform's limit is served at a short one derived from
+        it, as the CLI and SDK derive it."""
+        return bind_path(self.config.socket_path)
+
+    def token(self, scope: str = "human") -> str:
+        """The scope's token, read from its file as a client reads it."""
+        name = HUMAN_TOKEN_FILE if scope == "human" else API_TOKEN_FILE
+        return (self.config.data_dir / name).read_text(encoding="ascii").strip()
+
+    async def request(
+        self, method: str, path: str, body: Any = None, *, token: str | None
+    ) -> tuple[int, dict[str, Any]]:
+        """One request over the node's socket, as a client sends it: the
+        answer's status and JSON. The node must serve its local API
+        (``serve_api``); it is served on this test's own loop, so a read
+        that blocks on it would never be answered."""
+        if not self.serve_api:
+            msg = f"node {self.name} doesn't serve its local API: start it with serve_api=True"
+            raise RuntimeError(msg)
+        return await socket_request(self.socket, method, path, body, token=token)
+
+    async def api(
+        self, method: str, path: str, body: Any = None, *, scope: str = "human"
+    ) -> dict[str, Any]:
+        """Call the node's local API with the scope's token; an error
+        answer raises :class:`ApiCallError`."""
+        status, answer = await self.request(method, path, body, token=self.token(scope))
+        if status != HTTPStatus.OK:
+            raise ApiCallError(status, answer)
+        return answer
+
+    async def status(self) -> dict[str, Any]:
+        return await self.api("GET", "/v0/status")
+
     async def create_group(self, name: str, purpose: str = "") -> str:
         return self.daemon.create_group(name, purpose)
 
@@ -797,13 +836,13 @@ class Cluster:
                 not self.rust_wired
                 or identity_of is not None
                 or make_adapters
-                or serve_api
                 or options is not None
                 or overrides
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, extra adapters, the Python server, Options
-                # seams and other config.
+                # replicas, extra adapters, Options seams and other config.
+                # It always serves its local API, so ``serve_api`` asks for
+                # nothing more there.
                 raise RustRuntimeMissingError
             return await self._rust_node(name, auto_approve, default_adapter, data_dir)
         proxy = RelayProxy(self.relay.ws_url)

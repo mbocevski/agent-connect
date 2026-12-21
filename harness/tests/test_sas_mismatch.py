@@ -9,10 +9,10 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.api import ApiError, ApiServer
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
-from agentconnect_harness.cluster import Cluster, Node, advance_until, api_token, status
+from agentconnect_harness.cluster import Cluster, Node, advance_until, status
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.rust_node import ApiCallError
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
@@ -140,18 +140,16 @@ async def test_a_sole_owner_just_deletes(cluster: Cluster) -> None:
     assert "transfer" not in alert.data
 
 
-# The route is called with each token through the Python API server.
-@pytest.mark.rust_pending("the local API's calls need a helper on both node kinds")
-async def test_the_api_operation_is_human_only(group: GroupFixture) -> None:
-    (a, _b), gid = await group(2)
-    server = ApiServer(a.daemon)
-    agent = {"authorization": f"Bearer {api_token(server, 'agent')}"}
-    human = {"authorization": f"Bearer {api_token(server, 'human')}"}
+# The route is called with each token over the node's own socket.
+async def test_the_api_operation_is_human_only(cluster: Cluster) -> None:
+    a = await cluster.node("a", serve_api=True)
+    b = await cluster.node("b")
+    gid = await a.create_group("Harness", "Exercise the daemon")
+    await a.idle()
+    await cluster.invite(a, b, gid)
     path = f"/v0/groups/{gid}/sas/mismatch"
-    with pytest.raises(ApiError, match="human token"):
-        await server.handle("POST", path, agent, b"{}")
+    with pytest.raises(ApiCallError) as refused:
+        await a.api("POST", path, {}, scope="agent")
+    assert (refused.value.status, refused.value.body["code"]) == (403, "human_only")
     # Never refused for its body: an old `epoch` is ignored (SPEC 11.5).
-    assert await server.handle("POST", path, human, b'{"epoch": "1"}') == (
-        200,
-        {"status": "left"},
-    )
+    assert await a.api("POST", path, {"epoch": "1"}) == {"status": "left"}

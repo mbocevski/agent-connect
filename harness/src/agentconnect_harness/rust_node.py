@@ -83,6 +83,22 @@ def _http_answer(raw: bytes) -> tuple[int, dict[str, Any]]:
     return int(status_line.split()[1]), json.loads(answer)
 
 
+async def socket_request(
+    path_to: Path, method: str, path: str, body: Any = None, *, token: str | None
+) -> tuple[int, dict[str, Any]]:
+    """One request over a local API's Unix socket at ``path_to``, as a
+    client sends it: the answer's status and JSON. Either runtime's node
+    serves it."""
+    reader, writer = await asyncio.open_unix_connection(str(path_to))
+    try:
+        writer.write(_http_request(method, path, body, token))
+        await writer.drain()
+        raw = await reader.read()
+    finally:
+        writer.close()
+    return _http_answer(raw)
+
+
 def delivery_of(payload: dict[str, Any]) -> Delivery:
     """The :class:`Delivery` a recording adapter would have got for one the
     node queued, from its payload (the webhook's shape). The payload keeps
@@ -272,14 +288,7 @@ class RustNode:
     ) -> tuple[int, dict[str, Any]]:
         """One request over the node's socket, as a client sends it: the
         answer's status and JSON."""
-        reader, writer = await asyncio.open_unix_connection(str(self.socket))
-        try:
-            writer.write(_http_request(method, path, body, token))
-            await writer.drain()
-            raw = await reader.read()
-        finally:
-            writer.close()
-        return _http_answer(raw)
+        return await socket_request(self.socket, method, path, body, token=token)
 
     def api_now(self, method: str, path: str, *, scope: str = "human") -> dict[str, Any] | None:
         """A read of the local API that blocks until it answers, for a
