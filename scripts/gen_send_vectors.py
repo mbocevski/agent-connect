@@ -2209,6 +2209,22 @@ def _scripted_queue() -> list[dict[str, Any]]:
             {**plain, "kind": "a2a.message", "body": {**text, "metadata": {"instance": bad}}}
             for bad in ([MY_INSTANCE], {"x": 1}, True)
         ),
+        # While a connection ends, the daemon's capabilities still go; its
+        # Agent Card, the agent's own content, waits like everything else.
+        {
+            **plain,
+            "kind": "control.capabilities",
+            "body": {},
+            "daemon_control": True,
+            "ending": True,
+        },
+        {
+            **plain,
+            "kind": "a2a.agent_card",
+            "body": {"name": "C"},
+            "internal": True,
+            "ending": True,
+        },
     ]
 
 
