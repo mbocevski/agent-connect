@@ -1043,6 +1043,94 @@ fn an_adapters_capabilities_default_to_the_pythons() {
     assert!(!own.answers);
 }
 
+/// The boundary's `withdraw` is its adapter's: the group, the identity and
+/// the instances asked about reach it as given, and what it gives back, or
+/// its refusal, comes back as it is.
+#[test]
+fn the_boundary_withdraws_through_its_adapter() {
+    type Asked = (String, String, Option<std::collections::BTreeSet<String>>);
+    #[derive(Default)]
+    struct Keeper {
+        asked: Mutex<Vec<Asked>>,
+        refuse: bool,
+    }
+    impl Adapter for Arc<Keeper> {
+        fn name(&self) -> &'static str {
+            "keeper"
+        }
+        fn deliver(&self, _: &View, _: &Json) -> Handover {
+            unreachable!("not delivered to")
+        }
+        fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+            unreachable!("not told")
+        }
+        fn withdraw(
+            &self,
+            group: &str,
+            identity: &str,
+            instances: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<Withdrawal, WithdrawRefused> {
+            lock(&self.asked).push((group.into(), identity.into(), instances.cloned()));
+            if self.refuse {
+                return Err(WithdrawRefused("not now"));
+            }
+            Ok(Withdrawal {
+                gone: vec![Withdrawn {
+                    msg_id: "m1".into(),
+                    kind: "text".into(),
+                    size: 2,
+                }],
+                forget: None,
+            })
+        }
+        fn idle(&self) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+    }
+    let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(1)));
+    let gate = || {
+        Gate::new(
+            clock.clone(),
+            Arc::new(ManualTimer::new(clock.clone())),
+            SETTINGS,
+        )
+        .unwrap()
+    };
+    let instances: std::collections::BTreeSet<String> = ["i1".to_owned()].into();
+
+    let keeper = Arc::new(Keeper::default());
+    let handlers = Handlers::new(Arc::new(keeper.clone()), gate());
+    let returned = handlers
+        .withdraw("g", "ac:v0:peer", Some(&instances))
+        .unwrap();
+    assert_eq!(
+        returned.gone,
+        vec![Withdrawn {
+            msg_id: "m1".into(),
+            kind: "text".into(),
+            size: 2
+        }]
+    );
+    handlers.withdraw("g", "ac:v0:peer", None).unwrap();
+    assert_eq!(
+        *lock(&keeper.asked),
+        vec![
+            ("g".into(), "ac:v0:peer".into(), Some(instances)),
+            ("g".into(), "ac:v0:peer".into(), None),
+        ]
+    );
+
+    let refusing = Arc::new(Keeper {
+        refuse: true,
+        ..Keeper::default()
+    });
+    let handlers = Handlers::new(Arc::new(refusing), gate());
+    assert_eq!(
+        handlers.withdraw("g", "ac:v0:peer", None).unwrap_err(),
+        WithdrawRefused("not now")
+    );
+}
+
 /// What an adapter gives back shows in a debug line by the messages it gave
 /// and whether it has a forget, never the forget itself; one that keeps
 /// nothing gives nothing and has nothing to forget.
