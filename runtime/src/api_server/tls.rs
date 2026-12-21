@@ -151,7 +151,7 @@ pub fn ensure(data_dir: &Path, now: SystemTime) -> Result<(ServerCert, Option<Ma
     };
     let made = create(data_dir, now)?;
     // One of `Made`'s fixed names, and a time.
-    let (reason, not_after) = (why.as_str(), unix(made.not_after));
+    let (reason, not_after): (&'static str, u64) = (why.as_str(), unix(made.not_after));
     tracing::info!(reason, not_after, "api_tls_certificate");
     Ok((made, Some(why)))
 }
@@ -359,11 +359,12 @@ fn create(data_dir: &Path, now: SystemTime) -> Result<ServerCert, CertError> {
     crate::tokens::write_private(&cert_file, pem("CERTIFICATE", &cert_der).as_bytes())?;
     crate::tokens::write_private(&fp_file, format!("{fingerprint}\n").as_bytes())?;
     // Read back as a client will: what was written is what is served.
-    let written = Zeroizing::new(std::fs::read(&key_file)?);
+    // Each read on the handle it is checked on, as the loader reads them.
+    let read_back = |path: &Path| read_private(path)?.ok_or(CertError::Make);
     let served = read(
-        &std::fs::read(&cert_file)?,
-        &written,
-        &std::fs::read(&fp_file)?,
+        &read_back(&cert_file)?,
+        &read_back(&key_file)?,
+        &read_back(&fp_file)?,
     )
     .map_err(|_| CertError::Make)?;
     debug_assert_eq!(unix(served.not_after), unix(not_after));
