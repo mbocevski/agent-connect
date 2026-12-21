@@ -10,12 +10,23 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import pytest
+
 import agentconnect_core as ac
 from agentconnect.runtime.engine import HOP_MEMORY_SECS
 from agentconnect_harness.cluster import Node
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
+
+pytestmark = pytest.mark.rust_wired
+
+# The store's own rows, seeded and counted, and a stand-in core client: the
+# Python daemon's. The Rust store purges the same rows by the same rules,
+# the journal's keys and a journal that can't be read included, checked
+# against the Python's in runtime/tests/retention_vectors.rs
+# (settled_inbox_rows_are_purged_as_the_python_purges_them).
+PYTHON_STORE = pytest.mark.hosts("daemon", "embedded")
 
 
 def rows(node: Node) -> dict[str, int]:
@@ -27,6 +38,7 @@ async def trim(node: Node) -> None:
     await node.daemon.expire()
 
 
+@PYTHON_STORE
 async def test_settled_inbox_rows_go_after_the_horizon(
     group: GroupFixture, advance: Advance
 ) -> None:
@@ -66,18 +78,24 @@ async def test_settled_inbox_rows_go_after_the_horizon(
 async def test_a_redelivery_inside_the_horizon_is_still_deduplicated(
     group: GroupFixture, advance: Advance
 ) -> None:
+    """Just inside the horizon, the settled row is still there to tell a
+    copy the relay delivers again from a new message: the copy is delivered
+    no second time. The receiver's housekeeping, the trim with it, runs
+    before the copy is handled."""
     (a, b), gid = await group(2)
-    a.daemon.send_message(gid, {"text": "once"})
+    await a.send(gid, {"text": "once"})
     assert await b.wait_texts(gid, 1) == ["once"]
     frame = json.loads(json.dumps(b.proxy.last_delivered("application")))
     await advance(HOP_MEMORY_SECS - 3600)
-    await trim(b)
     await b.proxy.inject(frame)
-    await b.idle()
-    assert b.adapter.texts(gid) == ["once"]
-    assert b.daemon.store.inbox_state(frame["env"]["sender"], frame["env"]["msg_id"]) == "done"
+    # A message sent after the copy is handled after it: once it is in, so
+    # is whatever the copy did.
+    await a.send(gid, {"text": "after"})
+    assert await b.wait_texts(gid, 2) == ["once", "after"]
+    assert b.adapter.texts(gid) == ["once", "after"]
 
 
+@PYTHON_STORE
 async def test_a_row_a_pending_journal_entry_relies_on_is_kept(
     group: GroupFixture, advance: Advance
 ) -> None:
@@ -108,6 +126,7 @@ async def test_a_row_a_pending_journal_entry_relies_on_is_kept(
     assert b.daemon.store.inbox_state(sender, msg_id) is None
 
 
+@PYTHON_STORE
 async def test_nothing_is_purged_when_the_journal_cant_be_read(
     group: GroupFixture, advance: Advance
 ) -> None:
