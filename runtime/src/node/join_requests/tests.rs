@@ -1203,25 +1203,37 @@ async fn outside_the_mode_a_rule_approves_no_join() {
 }
 
 /// Disabling a rule with `withdraw` ends only the approvals that rule made:
-/// a join the human approved (not the rule's, no connection of it) stays
-/// `approving`, its Add still to come.
+/// the rule's own join (its Add not built yet) goes back, while a join the
+/// human approved (not the rule's, no connection of it) stays `approving`,
+/// its Add still to come.
 #[tokio::test(flavor = "current_thread")]
 async fn withdraw_leaves_the_humans_own_approvals() {
     let w = world("withdraw-human", |_| {});
     let carol = joiner(&w.clock, "node-join-request/withdraw-human/carol");
     pin(&w, w.joiner.instance().identity());
+    // The rule's: the pinned joiner on a --pinned-only invite.
+    let pinned = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &pinned);
+    let rules = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&rules).await.unwrap();
+    // The human's: another joiner, approved by hand.
     let secret = invite(&w, 2);
     let (raw, mailbox) = request(&carol, &secret);
-    let env = envelope(&w, &mailbox, &raw);
-    w.node.route_env(&env).await.unwrap();
-    let request_id = env["msg_id"].as_str().unwrap();
+    let humans = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&humans).await.unwrap();
     let digest = crate::tokens::HumanDigest::for_tests("t");
     let human = digest.admit("t").unwrap();
-    w.node.approve(&human, request_id, None).unwrap();
-    assert_eq!(
-        query(&w.node, "SELECT status FROM approvals"),
-        [[text("approving")]]
-    );
+    let humans = humans["msg_id"].as_str().unwrap();
+    w.node.approve(&human, humans, None).unwrap();
+    let status = |id: &str| {
+        query(
+            &w.node,
+            &format!("SELECT status FROM approvals WHERE request_id = '{id}'"),
+        )
+    };
+    let rules = rules["msg_id"].as_str().unwrap();
+    assert_eq!(status(rules), [[text("approving")]], "the rule's");
+    assert_eq!(status(humans), [[text("approving")]], "the human's");
     w.node
         .trust_rule_disable(
             &human,
@@ -1234,8 +1246,9 @@ async fn withdraw_leaves_the_humans_own_approvals() {
         )
         .await
         .unwrap();
+    assert_ne!(status(rules), [[text("approving")]], "the rule's goes back");
     assert_eq!(
-        query(&w.node, "SELECT status FROM approvals"),
+        status(humans),
         [[text("approving")]],
         "the human's own approval stays"
     );
