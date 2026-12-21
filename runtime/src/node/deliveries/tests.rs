@@ -632,7 +632,8 @@ async fn a_driven_stop_ends_with_a_handler_that_never_answers() {
 }
 
 /// A waiting adapter's check on the node: a pending delivery is due; once
-/// the node stops, nothing is, and the check reads nothing.
+/// the node stops, the check answers with an error (one that may pass),
+/// never "not due", which the adapter would take as dropped.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pending_delivery_is_due_until_the_node_stops() {
     let (_dir, node, group, _timer) = opened();
@@ -645,7 +646,8 @@ async fn a_pending_delivery_is_due_until_the_node_stops() {
             .unwrap()
     );
     node.stop().await;
-    assert!(!node.deliverable(&group, PEER, "00", "m-0").unwrap());
+    let stopped = node.deliverable(&group, PEER, "00", "m-0").unwrap_err();
+    assert!(stopped.to_string().contains("stopping"), "{stopped}");
 }
 
 /// The check waits for a store another thread holds at most its limit,

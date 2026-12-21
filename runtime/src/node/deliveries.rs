@@ -58,12 +58,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// [`deliverable_in`] on the node, for a host adapter that waits before
     /// it hands a delivery to its agent (`bind_deliverable`): tracked, so
     /// the node's stop waits for it, and waiting at most
-    /// [`DELIVERABLE_WAIT`] for the store. A node that is stopping, or
-    /// stopped, holds nothing to hand over: not deliverable.
+    /// [`DELIVERABLE_WAIT`] for the store.
+    ///
+    /// A node that is stopping, or stopped, answers with an error, never
+    /// `false`: an adapter takes `false` as dropped and acknowledges the
+    /// delivery without handing it over, so a check that raced the stop
+    /// would lose a message still due. On an error the adapter tries again
+    /// later, and the delivery stays pending for the next start.
     ///
     /// # Errors
     ///
-    /// [`deliverable_in`]'s, and the store staying busy past the wait.
+    /// [`deliverable_in`]'s, the store staying busy past the wait, and a
+    /// node that is stopping or stopped (all may pass).
     pub fn deliverable(
         self: &Arc<Self>,
         group_id: &str,
@@ -83,11 +89,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         instance: &str,
         msg_id: &str,
     ) -> Result<bool, StorageError> {
+        let stopping = || StorageError::Backend("the node is stopping".into());
         let Some(_tracked) = self.track() else {
-            return Ok(false);
+            return Err(stopping());
         };
         let Some(databases) = self.databases() else {
-            return Ok(false);
+            return Err(stopping());
         };
         databases.store().transaction_within(limit, |tx| {
             deliverable_in(&*tx, group_id, identity, instance, msg_id)
