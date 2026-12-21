@@ -21,11 +21,12 @@ use agentconnect_runtime::api_server::routes;
 use agentconnect_runtime::api_server::{Answer, Conn, Routes, Watch};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::identity::Seeded;
 use agentconnect_runtime::node::api::Caller;
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::{
-    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, TokioTimer,
+    Clock, FakeClock, KeyStore, MemoryKeyStore, NativeTransport, Spawn, TokioSpawn, TokioTimer,
 };
 use agentconnect_runtime::tokens::{
     API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
@@ -352,6 +353,56 @@ async fn a_routers_clone_shares_its_caps() {
         refused(router.route(&request, &MAIN)),
         (503, "too many agent requests".into())
     );
+}
+
+/// A clone of a router is the same router for long polls too: the polls
+/// waiting through either count against the token's one limit, and one that
+/// ends frees its place for both.
+#[tokio::test]
+async fn a_routers_clone_shares_its_long_polls() {
+    let (_dir, node, tokens) = node();
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    let queue: Vec<Arc<dyn Adapter>> = vec![node.delivery_queue()];
+    node.start_adapters(queue, Settings::default(), Vec::new(), &spawn)
+        .unwrap();
+    let router = Router::new(node);
+    let clone = router.clone();
+    let request = head(&format!(
+        "GET /v0/deliveries?timeout=30 HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        tokens.agent
+    ));
+    let poll = |on: &'static str| {
+        let handle = if on == "router" { &router } else { &clone };
+        let routed = handle.route(&request, &MAIN).map_err(|a| a.status).unwrap();
+        handle.run(routed, Vec::new(), Watch::detached())
+    };
+    let mut waiting = Vec::new();
+    for i in 0..MAX_POLLS {
+        let mut polling = poll(if i % 2 == 0 { "router" } else { "clone" });
+        assert!(at_once(&mut polling).await.is_none(), "poll {i} waits");
+        waiting.push(polling);
+    }
+    for on in ["router", "clone"] {
+        let answer = at_once(&mut poll(on)).await;
+        let status = answer.map(|a| a.expect("its client is there").status);
+        assert_eq!(status, Some(429), "one more on the {on}");
+    }
+    // The last one waits on the clone: its place goes to the router.
+    drop(waiting.pop());
+    let mut again = poll("router");
+    assert!(at_once(&mut again).await.is_none(), "the freed place");
+    let answer = at_once(&mut poll("clone")).await;
+    let status = answer.map(|a| a.expect("its client is there").status);
+    assert_eq!(status, Some(429), "taken for both");
+}
+
+/// What `running` answers without waiting, or none if it waits.
+async fn at_once<F: Future + Unpin>(running: &mut F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        answer = running => Some(answer),
+        () = std::future::ready(()) => None,
+    }
 }
 
 /// A human token refused for its user is logged as the Python's gate logs
