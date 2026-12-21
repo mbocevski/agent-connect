@@ -156,7 +156,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             now,
         );
         let dropped = self.owner_knocks().map_or(0, |k| k.dropped());
-        Ok(Json::from(&routes::listing_status(
+        Ok(status_in_order(&routes::listing_status(
             status, who, pending, dropped,
         )))
     }
@@ -335,6 +335,64 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Err(crate::knocks::owner::OwnerError::Failed(f)) => Err(internal(&f.reason)),
         }
     }
+}
+
+/// The listing's status with its keys in the Python's order
+/// (`ListingManager.status`, and the human's counts after them): the plan
+/// builds it as a map, which sorts them.
+fn status_in_order(status: &serde_json::Value) -> Json {
+    const LISTING: [&str; 17] = [
+        "directory",
+        "name",
+        "url",
+        "state",
+        "seq",
+        "published_at",
+        "identity",
+        "fingerprint",
+        "door",
+        "doors_open",
+        "token",
+        "owner_domain",
+        "owner_state",
+        "last_error",
+        "retrying",
+        "pending_knocks",
+        "knocks_dropped",
+    ];
+    let ordered = |v: &serde_json::Value, keys: &[&str]| -> Json {
+        let Some(object) = v.as_object() else {
+            return Json::from(v);
+        };
+        let mut out: Vec<(String, Json)> = keys
+            .iter()
+            .filter_map(|k| object.get(*k).map(|x| ((*k).to_owned(), Json::from(x))))
+            .collect();
+        for (k, x) in object {
+            if !keys.contains(&k.as_str()) {
+                out.push((k.clone(), Json::from(x)));
+            }
+        }
+        Json::Object(out)
+    };
+    let Some(listing) = status.get("listing").filter(|l| l.is_object()) else {
+        return Json::from(status);
+    };
+    let mut shown = ordered(listing, &LISTING);
+    if let Json::Object(members) = &mut shown {
+        for (k, v) in members.iter_mut() {
+            let keys: &[&str] = match k.as_str() {
+                "door" => &["expires_at", "renews_at", "expiring"],
+                "token" => &["expires_at", "warn_at"],
+                "retrying" => &["since", "code"],
+                // Kept as `json.dumps({"code": ..., "at": ...})` wrote it.
+                "last_error" => &["code", "at"],
+                _ => continue,
+            };
+            *v = ordered(&listing[k.as_str()], keys);
+        }
+    }
+    Json::Object(vec![("listing".into(), shown)])
 }
 
 #[cfg(test)]
@@ -744,5 +802,37 @@ mod tests {
         assert_eq!(agents["listing"]["name"], "alice");
         let fields = agents["listing"].as_object().unwrap();
         assert!(!fields.contains_key("pending_knocks") && !fields.contains_key("knocks_dropped"));
+    }
+
+    /// The listing's status is answered in the Python's key order, its
+    /// stored error as `json.dumps({"code": ..., "at": ...})` wrote it, and
+    /// the human's counts last; no listing stays `{"listing": null}`.
+    #[test]
+    fn the_listing_status_keeps_the_pythons_key_order() {
+        let status = serde_json::json!({"listing": {
+            "retrying": {"code": "busy", "since": 5},
+            "last_error": {"at": 4, "code": "busy"},
+            "token": {"warn_at": 2, "expires_at": 3},
+            "door": {"expiring": false, "renews_at": null, "expires_at": 9},
+            "name": "alice", "directory": "d", "url": "u", "state": "publishing",
+            "seq": 1, "published_at": null, "identity": "i", "fingerprint": "f",
+            "doors_open": 1, "owner_domain": null, "owner_state": null,
+            "knocks_dropped": 0, "pending_knocks": 2,
+        }});
+        assert_eq!(
+            crate::pyjson::dumps(&crate::node::api::knocks::status_in_order(&status)),
+            "{\"listing\": {\"directory\": \"d\", \"name\": \"alice\", \"url\": \"u\", \
+             \"state\": \"publishing\", \"seq\": 1, \"published_at\": null, \"identity\": \"i\", \
+             \"fingerprint\": \"f\", \"door\": {\"expires_at\": 9, \"renews_at\": null, \
+             \"expiring\": false}, \"doors_open\": 1, \"token\": {\"expires_at\": 3, \
+             \"warn_at\": 2}, \"owner_domain\": null, \"owner_state\": null, \"last_error\": \
+             {\"code\": \"busy\", \"at\": 4}, \"retrying\": {\"since\": 5, \"code\": \"busy\"}, \
+             \"pending_knocks\": 2, \"knocks_dropped\": 0}}"
+        );
+        let none = serde_json::json!({"listing": null});
+        assert_eq!(
+            crate::pyjson::dumps(&crate::node::api::knocks::status_in_order(&none)),
+            "{\"listing\": null}"
+        );
     }
 }

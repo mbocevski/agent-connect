@@ -1,0 +1,29 @@
+{
+"about": "The Python's local API answering the listing's status with a published listing and a knock waiting on a copy of testdata/data-dir, by token kind, socket and gate: the pending and dropped knocks are the human's.",
+"start": 1735689600,
+"relay_url": "ws://127.0.0.1:1",
+"relay_host": "127.0.0.1:1",
+"adapters": [
+],
+"config_adapters": [
+],
+"rules_active": false,
+"setup": [
+["INSERT INTO listings (directory, name, state, content, token, token_expires_at, seq, max_signed_seq, published_at, created_at, updated_at) VALUES (?, 'alice', 'published', '{}', 'tok', ?, 1, 1, ?, ?, ?)",["directory.example.org",1735776000,1735689600,1735689600,1735689600]],
+["INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, state) VALUES (?, ?, ?, NULL, ?, ?, 'published')",["d-alice","directory.example.org","alice",1735693200,1735689600]],
+["INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, state) VALUES (?, ?, ?, NULL, ?, ?, 'published')",["d-bob","directory.example.org","bob",1735693200,1735689600]],
+["INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status) VALUES ('kn-1', 'k-1', 'd-alice', ?, 'alice', 'ac:v0:knocker', 'mb-k', 'kp-1', ?, ?, ?, 'pending')",["directory.example.org",1735689600,1735693200,1735689600]]
+],
+"cases": [
+{"name":"listing_status/published/no_token","method":"GET","target":"/v0/listing","who":"none","socket":"main","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":401,"body":"{\"code\": \"auth_failed\", \"message\": \"missing bearer token\"}"}},
+{"name":"listing_status/published/other_token","method":"GET","target":"/v0/listing","who":"other","socket":"main","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":401,"body":"{\"code\": \"auth_failed\", \"message\": \"invalid token\"}"}},
+{"name":"listing_status/published/agent","method":"GET","target":"/v0/listing","who":"agent","socket":"main","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":200,"body":"{\"listing\": {\"directory\": \"directory.example.org\", \"name\": \"alice\", \"url\": \"https://directory.example.org/a/alice.json\", \"state\": \"published\", \"seq\": 1, \"published_at\": 1735689600, \"identity\": \"ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY\", \"fingerprint\": \"d227 0426 e5b1 7319 1fa6 8380 d882 993c\", \"door\": null, \"doors_open\": 0, \"token\": {\"expires_at\": 1735776000, \"warn_at\": 1734566400}, \"owner_domain\": null, \"owner_state\": null, \"last_error\": null, \"retrying\": null}}"}},
+{"name":"listing_status/published/human","method":"GET","target":"/v0/listing","who":"human","socket":"main","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":200,"body":"{\"listing\": {\"directory\": \"directory.example.org\", \"name\": \"alice\", \"url\": \"https://directory.example.org/a/alice.json\", \"state\": \"published\", \"seq\": 1, \"published_at\": 1735689600, \"identity\": \"ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY\", \"fingerprint\": \"d227 0426 e5b1 7319 1fa6 8380 d882 993c\", \"door\": null, \"doors_open\": 0, \"token\": {\"expires_at\": 1735776000, \"warn_at\": 1734566400}, \"owner_domain\": null, \"owner_state\": null, \"last_error\": null, \"retrying\": null, \"pending_knocks\": 1, \"knocks_dropped\": 0}}"}},
+{"name":"listing_status/published/human_refused","method":"GET","target":"/v0/listing","who":"human","socket":"main","human_allowed":false,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":403,"body":"{\"code\": \"peer_refused\", \"message\": \"the human token is not accepted from this user\"}"}},
+{"name":"listing_status/published/restricted","method":"GET","target":"/v0/listing","who":"restricted","socket":"restricted","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":404,"body":"{\"code\": \"not_found\", \"message\": \"no such endpoint\"}"}},
+{"name":"listing_status/published/restricted_refused","method":"GET","target":"/v0/listing","who":"restricted","socket":"restricted","human_allowed":true,"restricted_allowed":false,"body":"","accept":"","kind":"same","answer":{"status":403,"body":"{\"code\": \"peer_refused\", \"message\": \"this token isn't accepted here\"}"}},
+{"name":"listing_status/published/restricted_on_main","method":"GET","target":"/v0/listing","who":"restricted","socket":"main","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":403,"body":"{\"code\": \"peer_refused\", \"message\": \"this token isn't accepted here\"}"}},
+{"name":"listing_status/published/agent_on_restricted","method":"GET","target":"/v0/listing","who":"agent","socket":"restricted","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":403,"body":"{\"code\": \"peer_refused\", \"message\": \"this token isn't accepted here\"}"}},
+{"name":"listing_status/published/human_again","method":"GET","target":"/v0/listing","who":"human","socket":"main","human_allowed":true,"restricted_allowed":true,"body":"","accept":"","kind":"same","answer":{"status":200,"body":"{\"listing\": {\"directory\": \"directory.example.org\", \"name\": \"alice\", \"url\": \"https://directory.example.org/a/alice.json\", \"state\": \"published\", \"seq\": 1, \"published_at\": 1735689600, \"identity\": \"ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY\", \"fingerprint\": \"d227 0426 e5b1 7319 1fa6 8380 d882 993c\", \"door\": null, \"doors_open\": 0, \"token\": {\"expires_at\": 1735776000, \"warn_at\": 1734566400}, \"owner_domain\": null, \"owner_state\": null, \"last_error\": null, \"retrying\": null, \"pending_knocks\": 1, \"knocks_dropped\": 0}}"}}
+]
+}

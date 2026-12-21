@@ -1,0 +1,5 @@
+{
+  "description": "What the Python's local API answers GET /v0/listing while this daemon has a published listing with a knock waiting (ApiServer._listing_status), routed, admitted and run by agentconnect.runtime.api.ApiServer on a copy of testdata/data-dir after the file's setup rows (the listing, its door, a pending knock, another listing's door): each case's token by kind only, its socket and the separate-OS-user gate's verdicts, and the status and JSON answered. The human's answer counts the pending and dropped knocks; the agent's leaves both out. The Rust node answers each alike. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/api_routes_listing_status.py, with _api_routes.py) and checked by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it through its router (runtime/tests/api_routes_vectors.rs).",
+  "suites": ["rust", "python"],
+  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+}
