@@ -1,0 +1,82 @@
+"""A host's keyword overrides written into the tables, and the variables
+they outrank left out, make the config the overrides make: a reader that
+takes tables and an environment only (the Rust node) reads what the host
+configured (``tables_with_overrides``)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agentconnect.config import OVERRIDE_KEYS, config_from_tables, tables_with_overrides
+
+FILE = {
+    "relay": {"url": "wss://relay.example.org/v0/ws"},
+    "daemon": {"display_name": "from-file", "adapters": ["a2a"], "keystore": "file"},
+    "a2a": {"local_agent_url": "http://127.0.0.1:9000"},
+}
+ENV = {
+    "AC_RELAY_URL": "wss://env.example.org/v0/ws",
+    "AC_RELAY_HOST": "env.example.org",
+    "AC_DATA_DIR": "/srv/from-env",
+}
+
+#: The overrides the MCP host and the embedded SDK give, and each one alone.
+OVERRIDES: list[dict[str, Any]] = [
+    {"data_dir": Path("/srv/agentconnect-mcp"), "default_adapter": "mcp", "adapters": ()},
+    {
+        "data_dir": Path("/srv/agentconnect-bot"),
+        "default_adapter": "mcp",
+        "adapters": (),
+        "relay_url": "wss://flag.example.org/v0/ws",
+        "relay_host": "",
+        "display_name": "bot",
+    },
+    *(
+        {name: value}
+        for name, value in {
+            "data_dir": Path("/srv/one"),
+            "display_name": "one",
+            "relay_url": "wss://one.example.org/v0/ws",
+            "relay_host": "one.example.org",
+        }.items()
+    ),
+]
+
+
+@pytest.mark.parametrize("overrides", OVERRIDES)
+@pytest.mark.parametrize("environ", [{}, ENV], ids=["no-env", "env"])
+@pytest.mark.parametrize("data", [{}, FILE], ids=["no-file", "file"])
+def test_overrides_as_tables_make_the_same_config(
+    tmp_path: Path, data: dict[str, Any], environ: dict[str, str], overrides: dict[str, Any]
+) -> None:
+    path = tmp_path / "config.toml"
+    want = config_from_tables(data, False, path, environ, **overrides)
+    tables, env = tables_with_overrides(data, environ, **overrides)
+    assert config_from_tables(tables, False, path, env) == want
+    # The caller's tables are left as they were.
+    assert data in ({}, FILE)
+    assert FILE["daemon"]["adapters"] == ["a2a"]
+
+
+def test_every_override_names_its_table_and_only_its_variable_goes() -> None:
+    names = set(OVERRIDE_KEYS)
+    assert names == {
+        "data_dir",
+        "display_name",
+        "default_adapter",
+        "adapters",
+        "relay_url",
+        "relay_host",
+    }
+    _, env = tables_with_overrides({}, {**ENV, "AC_CONFIG": "/etc/x.toml"}, display_name="x")
+    assert env == {**ENV, "AC_CONFIG": "/etc/x.toml"}
+    _, env = tables_with_overrides({}, ENV, data_dir=Path("/srv/x"))
+    assert env == {k: v for k, v in ENV.items() if k != "AC_DATA_DIR"}
+
+
+def test_an_override_no_table_says_is_refused() -> None:
+    with pytest.raises(ValueError, match="no table says the override 'webhook_url'"):
+        tables_with_overrides({}, {}, webhook_url="http://127.0.0.1:1/x")

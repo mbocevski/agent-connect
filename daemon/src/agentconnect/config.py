@@ -1570,6 +1570,53 @@ def config_from_tables(
     return cfg
 
 
+#: The keyword overrides a host gives :func:`load_config` that the tables can
+#: say too: each one's table and key, and the variable it outranks.
+OVERRIDE_KEYS: dict[str, tuple[str, str, str | None]] = {
+    "data_dir": ("daemon", "data_dir", "AC_DATA_DIR"),
+    "display_name": ("daemon", "display_name", None),
+    "default_adapter": ("daemon", "default_adapter", None),
+    "adapters": ("daemon", "adapters", None),
+    "relay_url": ("relay", "url", "AC_RELAY_URL"),
+    "relay_host": ("relay", "host", "AC_RELAY_HOST"),
+}
+
+
+def tables_with_overrides(
+    data: Mapping[str, Any], environ: Mapping[str, str], **overrides: Any
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The tables and environment that make the config the tables ``data``,
+    ``environ`` and ``overrides`` make (:func:`config_from_tables`), for a
+    reader that takes tables and an environment only (the Rust node): each
+    override written into its table, and the variable it outranks left out.
+    An empty ``adapters`` is the key left out, as the file leaves it out.
+    Raises ``ValueError`` for an override no table can say."""
+    # A table copied, so the caller's is left as it was; anything else as it
+    # is, for the reader to refuse.
+    tables: dict[str, Any] = {
+        name: dict(table) if isinstance(table, dict) else table for name, table in data.items()
+    }
+    env = dict(environ)
+    for name, value in overrides.items():
+        where = OVERRIDE_KEYS.get(name)
+        if where is None:
+            msg = f"no table says the override {name!r}"
+            raise ValueError(msg)
+        section, key, variable = where
+        table = tables.setdefault(section, {})
+        if not isinstance(table, dict):
+            continue  # not a table: the reader refuses it, override or not
+        if name == "adapters" and not value:
+            table.pop(key, None)
+        elif name == "adapters":
+            table[key] = list(value)
+        else:
+            table[key] = str(value) if isinstance(value, Path) else value
+        if variable is not None:
+            env.pop(variable, None)
+    return tables, env
+
+
 def config_warnings(cfg: Config) -> list[str]:
     """What the config allows but probably doesn't mean."""
     out = []
