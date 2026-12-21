@@ -166,43 +166,55 @@ fn paths(data_dir: &Path) -> [PathBuf; 3] {
     [CERT_FILE, KEY_FILE, FINGERPRINT_FILE].map(|n| data_dir.join(n))
 }
 
-/// A present file must be a regular file, not a link, this user's, with no
-/// group or other bits (`_check_private`).
-fn check_private(path: &Path) -> Result<bool, CertError> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    let me = rustix::process::geteuid().as_raw();
-    if meta.file_type().is_symlink() || meta.mode() & 0o077 != 0 || meta.uid() != me {
+/// A present file's bytes, read from the one handle its privacy is
+/// checked on (`_check_private`, then the read): opened without following
+/// a link and without blocking, then a regular file of this user's with no
+/// group or other bits, by `fstat` on that handle. So the file checked is
+/// the file read, whatever replaces the name meanwhile. `None` for no file.
+fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, CertError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let refused = || {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        return Err(CertError::NotPrivate(name));
+        CertError::NotPrivate(name)
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // A link in the name: `O_NOFOLLOW` refuses it.
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(refused()),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    let me = rustix::process::geteuid().as_raw();
+    if !meta.file_type().is_file() || meta.mode() & 0o077 != 0 || meta.uid() != me {
+        return Err(refused());
     }
-    Ok(true)
+    // Zeroized whichever file it is: the key's among them.
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 /// The certificate on disk if its three files are present and belong
 /// together; else why not (`_load`).
 fn load(data_dir: &Path) -> Result<Result<ServerCert, Made>, CertError> {
-    let [cert_file, key_file, fp_file] = paths(data_dir);
-    let mut present = 0;
-    for path in [&cert_file, &key_file, &fp_file] {
-        present += usize::from(check_private(path)?);
+    // Each file checked and read on one handle; every present one is
+    // checked, so a loose one stops the start even beside a missing one.
+    let [cert, key, pinned] = paths(data_dir).map(|path| read_private(&path));
+    let (cert, key, pinned) = (cert?, key?, pinned?);
+    match (cert, key, pinned) {
+        (Some(cert), Some(key), Some(pinned)) => Ok(read(&cert, &key, &pinned)),
+        (None, None, None) => Ok(Err(Made::Missing)),
+        _ => Ok(Err(Made::Incomplete)),
     }
-    if present < 3 {
-        return Ok(Err(if present == 0 {
-            Made::Missing
-        } else {
-            Made::Incomplete
-        }));
-    }
-    let cert_pem = std::fs::read(&cert_file)?;
-    let key_pem = Zeroizing::new(std::fs::read(&key_file)?);
-    let pinned = std::fs::read(&fp_file)?;
-    Ok(read(&cert_pem, &key_pem, &pinned))
 }
 
 /// The three files' contents as a certificate, or why they aren't one.

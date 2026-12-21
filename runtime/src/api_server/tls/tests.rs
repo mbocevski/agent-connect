@@ -247,6 +247,39 @@ fn a_file_that_isnt_private_stops_the_start() {
     }
 }
 
+/// What a name opens to is what is checked, on one handle: a FIFO in a
+/// file's place, private by its mode and owner, is refused at once rather
+/// than read (which would wait for a writer). A check by name, then a read
+/// by name, would pass it and block.
+#[test]
+fn a_file_is_checked_on_the_handle_it_is_read_from() {
+    for name in [CERT_FILE, KEY_FILE, FINGERPRINT_FILE] {
+        let d = dir();
+        ensure(d.path(), start()).unwrap();
+        let path = d.path().join(name);
+        std::fs::remove_file(&path).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let dir_path = d.path().to_owned();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(ensure(&dir_path, start()).map(|_| ()));
+        });
+        // A regression would block on the FIFO: failed, not hung.
+        let refused = told
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the FIFO was read");
+        assert!(
+            matches!(refused, Err(CertError::NotPrivate(ref n)) if n == name),
+            "{name}: {refused:?}"
+        );
+    }
+}
+
 /// The key never shows in the certificate's `Debug`.
 #[test]
 fn the_key_stays_out_of_debug() {
