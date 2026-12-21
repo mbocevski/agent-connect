@@ -2,7 +2,7 @@
 
 ``agentconnect_core.Node.start(adapters=...)`` hands each delivery and event
 to an adapter as JSON text, so the binding needs none of this package's
-types. :class:`NodeAdapter` is that face of an :class:`~agentconnect.adapter.Adapter`:
+types. :class:`NodeAdapter` is that face of an adapter that only receives:
 it reads the node's JSON into the objects the adapter takes, as the Python
 runtime builds them, and answers in JSON text again.
 
@@ -18,9 +18,9 @@ or send for an adapter. The binding refuses the same hooks on the face.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Protocol
 
-from .adapter import Adapter, Delivery, DeliveryResult, Event, GroupView
+from .adapter import Capabilities, Delivery, DeliveryResult, Event, GroupView, Sender
 
 #: The hooks the node can't honour yet, each with why.
 REFUSED: dict[str, str] = {
@@ -34,13 +34,28 @@ REFUSED: dict[str, str] = {
 }
 
 
+class Receives(Protocol):
+    """An adapter that only receives: what the node takes. It may also
+    have ``ignored_cancel(group)`` and a ``restricted`` flag."""
+
+    name: str
+
+    def capabilities(self) -> Capabilities: ...
+
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult: ...
+
+    async def on_event(self, group: GroupView | None, event: Event) -> None: ...
+
+
 class NodeAdapter:
     """``adapter``'s face for the Rust node. Raises ``ValueError`` for an
     adapter that can't run on the node, naming it and the hook."""
 
     __slots__ = ("_adapter", "name", "restricted")
 
-    def __init__(self, adapter: Adapter) -> None:
+    def __init__(self, adapter: Receives) -> None:
         name = getattr(adapter, "name", None)
         if not isinstance(name, str):
             msg = "an adapter's name is a string"

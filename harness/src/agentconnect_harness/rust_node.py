@@ -24,7 +24,16 @@ from pathlib import Path
 from typing import Any, override
 
 import agentconnect_core as ac
-from agentconnect.adapter import Delivery, Event, RecordingAdapter
+from agentconnect._node_adapter import NodeAdapter
+from agentconnect.adapter import (
+    Capabilities,
+    Delivery,
+    DeliveryResult,
+    Event,
+    GroupView,
+    RecordingAdapter,
+    Sender,
+)
 from agentconnect.clock import FakeClock
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
@@ -169,6 +178,27 @@ class ApiCallError(Exception):
         self.body = body
 
 
+class Receiving:
+    """The recording adapter as the node registers it: receiving only. The
+    node takes no adapter that sends (``on_outbound``), so this hands each
+    delivery and event to the recording adapter and leaves its send out."""
+
+    def __init__(self, recording: RecordingAdapter) -> None:
+        self.name = recording.name
+        self._recording = recording
+
+    def capabilities(self) -> Capabilities:
+        return self._recording.capabilities()
+
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        return await self._recording.deliver(group, sender, to, inner)
+
+    async def on_event(self, group: GroupView | None, event: Event) -> None:
+        await self._recording.on_event(group, event)
+
+
 @dataclass
 class RustNode:
     """A node on the Rust runtime, in a cluster."""
@@ -185,14 +215,23 @@ class RustNode:
     peers: list[Any] = field(default_factory=list, repr=False, compare=False)
     native: ac.Node | None = None
     #: What the node handed over, as a Python host's recording adapter
-    #: records it: its delivery queue's messages and its events.
-    adapter: RustRecording = field(init=False, repr=False)
+    #: records it: its delivery queue's messages and its events; with
+    #: ``python_adapter``, what the recording adapter registered on the node
+    #: was handed.
+    adapter: RecordingAdapter = field(init=False, repr=False)
+    #: Register a recording adapter itself on the node, as a Python adapter
+    #: (``recording``, when given one), in place of its delivery queue.
+    python_adapter: bool = False
+    recording: RecordingAdapter | None = field(default=None, repr=False)
     _recording: asyncio.Task[None] | None = field(default=None, repr=False)
     # A short directory for the API socket: pytest's paths can be too long.
     _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
 
     def __post_init__(self) -> None:
-        self.adapter = RustRecording(self._events_after)
+        if self.python_adapter:
+            self.adapter = self.recording if self.recording is not None else RecordingAdapter()
+        else:
+            self.adapter = RustRecording(self._events_after)
 
     def _events_after(self, after: int) -> list[dict[str, Any]]:
         """The events past ``after``, every page of them, as the agent reads
@@ -225,9 +264,17 @@ class RustNode:
         )
         # No separate-OS-user mode here: standing rules don't count, and
         # there is no restricted tier.
-        self.native.start(rules_active=False, serves_restricted=False, deliveries=True)
-        self.native.serve()
-        self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
+        if self.python_adapter:
+            self.native.start(
+                rules_active=False,
+                serves_restricted=False,
+                adapters=[NodeAdapter(Receiving(self.adapter))],
+            )
+            self.native.serve()
+        else:
+            self.native.start(rules_active=False, serves_restricted=False, deliveries=True)
+            self.native.serve()
+            self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
         await self.connected()
 
     async def stop(self) -> None:

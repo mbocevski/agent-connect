@@ -13,9 +13,8 @@ from typing import Any, cast, override
 import pytest
 
 import agentconnect_core as ac
-from agentconnect._node_adapter import REFUSED, NodeAdapter
+from agentconnect._node_adapter import REFUSED, NodeAdapter, Receives
 from agentconnect.adapter import (
-    Adapter,
     Capabilities,
     Delivery,
     DeliveryResult,
@@ -83,7 +82,7 @@ class Raising(Receiver):
 
 
 def _face(adapter: object) -> NodeAdapter:
-    return NodeAdapter(cast("Adapter", adapter))
+    return NodeAdapter(cast("Receives", adapter))
 
 
 @pytest.mark.parametrize("hook", sorted(REFUSED))

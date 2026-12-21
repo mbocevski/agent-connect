@@ -144,6 +144,23 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
     assert refused.value.status == 404
 
 
+async def test_a_rust_node_hands_a_message_and_its_events_to_a_python_adapter(
+    cluster: Cluster,
+) -> None:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b", python_adapter=True)
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    assert await b.wait_texts(gid, 1) == ["hi b"]
+    (d,) = b.adapter.deliveries
+    assert (d.group_id, d.kind, d.sender.identity) == (gid, "a2a.message", a.me)
+    assert d.addressed_to_me
+    assert d.scope == "Plan the offsite"
+    await b.adapter.wait_for(lambda: any(e.group_id == gid for e in b.adapter.events))
+
+
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     (a, b), gid = await cluster.group(2)
     await a.send(gid, {"text": "hi b"})

@@ -131,7 +131,12 @@ and the addressees, so a recorded delivery's `inner` holds just those.
 Its events, in `node.adapter.events`, are read from its events route
 with the agent's token each time a scenario looks at them: the node has no
 adapter hook that hands them over, so `node.adapter.wait_for` reads again
-every 20 ms as well as on a recorded delivery. Its local API is
+every 20 ms as well as on a recorded delivery. With `python_adapter=True`, `Cluster.node` registers a recording
+adapter on the node as a Python adapter instead (`Node.start(adapters=...)`,
+through `agentconnect._node_adapter`), and it records the deliveries and
+events the node hands it, as on a Python host. The node takes only an
+adapter that keeps nothing, so it is registered receiving only: its send
+(`on_outbound`) is left out. Its local API is
 served on its socket (`Node.serve`), and a scenario calls it with the
 human or agent token, as a client does (`node.api`). It has no change
 pulse, so its waits read the node again every 20 ms, and on any
