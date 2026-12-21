@@ -5,7 +5,7 @@
 //! | Seam | Test | Native |
 //! | --- | --- | --- |
 //! | [`Storage`] | [`MemoryStorage`] | [`SqlCipherStorage`] |
-//! | [`KeyStore`] | [`MemoryKeyStore`] | [`FileKeyStore`], [`KeyringKeyStore`] |
+//! | [`KeyStore`] | [`MemoryKeyStore`] | [`FileKeyStore`], [`KeyringKeyStore`], as the config picks ([`open_keystore`]) |
 //! | [`Transport`] | [`MemoryTransport`] | [`NativeTransport`] |
 //! | [`PinnedTransport`] (not every host has it) | [`MemoryPinnedTransport`] | [`NativeTransport`] |
 //! | [`Clock`] and [`Timer`] | [`FakeClock`] and [`ManualTimer`] | [`SystemClock`] and [`TokioTimer`] |
@@ -20,6 +20,7 @@ mod keyring_keystore;
 mod keystore;
 #[cfg(feature = "native")]
 mod native;
+mod open_keystore;
 mod pinned;
 #[cfg(feature = "native")]
 pub mod proxy;
@@ -39,6 +40,9 @@ pub use keyring_keystore::{KeyringKeyStore, keyring_usable};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
 #[cfg(feature = "native")]
 pub use native::{NativeConnection, NativeTransport};
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub use open_keystore::open_keystore;
+pub use open_keystore::{FILE as FILE_KEYSTORE, KEYRING as KEYRING_KEYSTORE, pick_keystore};
 pub use pinned::{MemoryPinnedTransport, PinnedRequest, PinnedTransport};
 #[cfg(feature = "native")]
 pub use spawn::TokioSpawn;

@@ -8,10 +8,12 @@
 //! boundary does ([`crate::runtime`]): starting it spawns its workers and
 //! returns, and no tokio worker takes the GIL.
 //!
-//! **Keys.** Until the persistent keystores are ported, the node opens with
-//! `volatile_keys`: the secrets it needs to open, held in memory. A secret
-//! the node writes while it runs is lost when it stops. No host starts a
-//! node this way; the binding's tests do.
+//! **Keys.** [`Node::open`] opens the keystore the config names
+//! (`daemon.keystore`: the key files, the OS keyring, or `auto`), after it
+//! has taken the data directory's lock, and a keystore that can't be opened
+//! fails the open. Keys held in memory (`volatile_keys`) exist only in the
+//! `test-hooks` build's [`Node::_open_for_testing`]: a release build can't
+//! open a node on them.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -87,6 +89,8 @@ fn open_error(e: &NodeError) -> PyErr {
         NodeError::Rng(_) => PyRuntimeError::new_err("no randomness"),
         NodeError::Tokens(_) => PyRuntimeError::new_err("the local API's tokens didn't load"),
         NodeError::CardKeys(e) => PyValueError::new_err(card_keys_reason(e)),
+        // The keystore's own words: its kind, never a key, a name or a path.
+        NodeError::Keystore(e) => PyRuntimeError::new_err(e.to_string()),
     }
 }
 
@@ -220,11 +224,12 @@ struct Opening<'a> {
 
 impl Opening<'_> {
     /// Open the node on `clock` and `timer`, with `testing`'s seeded
-    /// randomness if any.
+    /// randomness if any: its keys in `volatile_keys`, held in memory, or
+    /// with none given in the keystore the config names.
     fn open(
         self,
         py: Python<'_>,
-        volatile_keys: &Bound<'_, PyDict>,
+        volatile_keys: Option<&Bound<'_, PyDict>>,
         clock: Arc<dyn Clock>,
         timer: NodeTimer,
         testing: Option<agentconnect_runtime::identity::Seeded>,
@@ -240,7 +245,10 @@ impl Opening<'_> {
         if self.rest_url.is_some() {
             config.relay_rest_url = self.rest_url;
         }
-        let keys: Arc<dyn KeyStore> = Arc::new(volatile(volatile_keys)?);
+        let keys: Option<Arc<dyn KeyStore>> = match volatile_keys {
+            Some(given) => Some(Arc::new(volatile(given)?)),
+            None => None,
+        };
         let options = Options {
             testing,
             holder: holder(self.holder)?,
@@ -250,14 +258,13 @@ impl Opening<'_> {
         let opened = py.detach(|| {
             let _entered = rt().enter();
             let transport = NativeTransport::new().map_err(|_| None)?;
-            RustNode::open(
-                &config,
-                keys,
-                clock,
-                Arc::new(timer),
-                Arc::new(transport),
-                options,
-            )
+            let (timer, transport) = (Arc::new(timer), Arc::new(transport));
+            match keys {
+                Some(keys) => RustNode::open(&config, keys, clock, timer, transport, options),
+                // The configured keystore, opened under the data
+                // directory's lock; never anything in its place.
+                None => RustNode::open_configured(&config, clock, timer, transport, options),
+            }
             .map_err(Some)
         });
         let node = match opened {
@@ -283,10 +290,10 @@ impl Node {
     /// `config_path` and `environ` as the config reads them, and whether a
     /// root-owned file gave them (`root_owned`).
     ///
-    /// `volatile_keys` are the secrets the node opens with (the database
-    /// key, the identity), held in memory only: **a secret the node writes
-    /// while it runs is lost when it stops.** For tests until the
-    /// persistent keystores are ported; no host starts a node with them.
+    /// Its keys are in the keystore the config names (`daemon.keystore`),
+    /// opened once the data directory's lock is held; a keystore that can't
+    /// be opened raises `RuntimeError` saying its kind, and nothing else is
+    /// opened in its place.
     ///
     /// Raises `DataDirLockedError` when another runtime holds the data
     /// directory, `SchemaTooNewError` for a database newer than this
@@ -295,15 +302,14 @@ impl Node {
     /// config the node refuses says why as the Python's config does, which
     /// may quote the host's own value (a relay URL, say).
     #[staticmethod]
-    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, holder="daemon"))]
-    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, holder="daemon"))]
+    #[allow(clippy::needless_pass_by_value)]
     fn open(
         py: Python<'_>,
         tables_json: &str,
         config_path: PathBuf,
         root_owned: bool,
         environ: BTreeMap<String, String>,
-        volatile_keys: &Bound<'_, PyDict>,
         holder: &str,
     ) -> PyResult<Self> {
         let opening = Opening {
@@ -316,7 +322,7 @@ impl Node {
         };
         opening.open(
             py,
-            volatile_keys,
+            None,
             Arc::new(SystemClock),
             NodeTimer::System(TokioTimer),
             None,
@@ -328,11 +334,14 @@ impl Node {
     /// clock the test drives, starting at `now_secs` after the Unix epoch
     /// ([`Node::_advance_for_testing`]). `relay_rest_url` is the relay's
     /// REST base URL when the WebSocket URL is a test's proxy that doesn't
-    /// pass REST on. Keys and ids from a seed are guessable; no host opens
-    /// a node so.
+    /// pass REST on. `volatile_keys`, if given, are the keys it opens with,
+    /// held in memory only (a secret written while it runs is lost when it
+    /// stops); with none, it opens the keystore the config names, as
+    /// [`Node::open`] does, so a test can reopen it with its keys. Keys and
+    /// ids from a seed are guessable; no host opens a node so.
     #[cfg(feature = "test-hooks")]
     #[staticmethod]
-    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, volatile_keys, seed, now_secs, holder="daemon", relay_rest_url=None))]
+    #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, seed, now_secs, volatile_keys=None, holder="daemon", relay_rest_url=None))]
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     fn _open_for_testing(
         py: Python<'_>,
@@ -340,9 +349,9 @@ impl Node {
         config_path: PathBuf,
         root_owned: bool,
         environ: BTreeMap<String, String>,
-        volatile_keys: &Bound<'_, PyDict>,
         seed: u64,
         now_secs: f64,
+        volatile_keys: Option<&Bound<'_, PyDict>>,
         holder: &str,
         relay_rest_url: Option<String>,
     ) -> PyResult<Self> {

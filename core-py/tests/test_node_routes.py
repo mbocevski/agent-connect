@@ -107,14 +107,13 @@ async def running(tmp_path: Path) -> AsyncIterator[Running]:
     data = tmp_path / "data"
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data)},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
     }
     node = ac.Node.open(
         json.dumps(tables),
         config_path=tmp_path / "config.toml",
         root_owned=False,
         environ={},
-        volatile_keys={},
     )
     node.start(rules_active=False, serves_restricted=False)
     try:
@@ -265,14 +264,13 @@ def started(tmp_path: Path) -> Iterator[Running]:
     data = tmp_path / "data"
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data)},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
     }
     node = ac.Node.open(
         json.dumps(tables),
         config_path=tmp_path / "config.toml",
         root_owned=False,
         environ={},
-        volatile_keys={},
     )
     node.start(rules_active=False, serves_restricted=False)
     yield Running(node, data)

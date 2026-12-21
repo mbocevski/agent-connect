@@ -4,8 +4,9 @@ closing its databases and releasing the data directory's lock before its
 awaitable resolves.
 
 Each node here opens a fresh data directory, where it makes its identity
-and database key in its volatile keys; nothing listens on the relay's
-address, so its link only retries."""
+and database key in the key files the config names (``daemon.keystore =
+"file"``); nothing listens on the relay's address, so its link only
+retries."""
 
 from __future__ import annotations
 
@@ -26,19 +27,28 @@ import pytest
 import agentconnect_core as ac
 
 
-def _open(data: Path, keys: dict[str, bytes] | None = None, *, holder: str = "daemon") -> ac.Node:
-    tables = {
+def _tables(data: Path) -> dict[str, Any]:
+    return {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data)},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
     }
+
+
+def _open(data: Path, *, holder: str = "daemon") -> ac.Node:
+    """A node as a production host opens it, its keys in ``data``'s
+    key files."""
     return ac.Node.open(
-        json.dumps(tables),
+        json.dumps(_tables(data)),
         config_path=data.parent / "config.toml",
         root_owned=False,
         environ={},
-        volatile_keys={} if keys is None else keys,
         holder=holder,
     )
+
+
+def _db_key(data: Path) -> bytes:
+    """The database key the node made, as its key file keeps it."""
+    return (data / "keys" / "db_key").read_bytes()
 
 
 async def test_a_node_opens_starts_and_stops(tmp_path: Path) -> None:
@@ -55,6 +65,49 @@ async def test_a_node_opens_starts_and_stops(tmp_path: Path) -> None:
     await node.stop()  # stopping again does nothing
 
 
+async def test_a_node_keeps_its_keys_in_the_configured_keystore(tmp_path: Path) -> None:
+    """A production node's keys are in the keystore its config names: here
+    the key files, mode 0600 in a 0700 ``keys/``, and a node opened again on
+    the data directory has the same identity."""
+    data = tmp_path / "data"
+    node = _open(data)
+    me = node.me
+    await node.stop()
+    keys = data / "keys"
+    assert keys.stat().st_mode & 0o777 == 0o700
+    names = sorted(p.name for p in keys.iterdir())
+    assert {"db_key", "identity", "instance"} <= set(names), names
+    assert all((keys / n).stat().st_mode & 0o777 == 0o600 for n in names)
+    again = _open(data)
+    try:
+        assert again.me == me
+    finally:
+        await again.stop()
+
+
+def test_a_keystore_that_cant_open_fails_the_node(tmp_path: Path) -> None:
+    """A keystore the node can't open fails the open, saying its kind:
+    nothing else is opened in its place, neither another keystore nor keys
+    held in memory, and the data directory is released."""
+    data, elsewhere = tmp_path / "data", tmp_path / "elsewhere"
+    data.mkdir()
+    elsewhere.mkdir()
+    (data / "keys").symlink_to(elsewhere)
+    with pytest.raises(RuntimeError, match="keystore"):
+        _open(data)
+    assert not list(elsewhere.iterdir())
+    assert not (data / "daemon.sqlite3").exists()
+    tables = _tables(data)
+    tables["daemon"]["keystore"] = "memory"
+    with pytest.raises(ValueError, match="keystore must be one of"):
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+        )
+
+
 async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Path) -> None:
     """Another node can't open the data directory until the first stops: its
     lock is released, with both databases closed, before stop resolves."""
@@ -64,10 +117,9 @@ async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Pat
     with pytest.raises(ac.DataDirLockedError):
         _open(data)
     await node.stop()
-    # Open again: the lock is free. The keys were volatile, so the
-    # database it made can't be opened without its key.
-    with pytest.raises(ValueError, match="database key"):
-        _open(data)
+    # Open again: the lock is free, and the keys stayed in their files.
+    again = _open(data)
+    await again.stop()
 
 
 def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
@@ -87,7 +139,6 @@ def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
             holder="daemon",
         )
     assert "hunter2" not in str(caught.value)
@@ -112,7 +163,6 @@ def test_a_card_keys_file_holding_a_private_key_says_so_without_its_kid_or_key(
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
             holder="daemon",
         )
     text = str(caught.value)
@@ -132,8 +182,9 @@ async def test_a_node_dropped_without_a_stop_releases_the_data_directory(
     node.start(rules_active=True, serves_restricted=False)
     del node
     gc.collect()
-    with pytest.raises(ValueError, match="database key"):
-        _open(data)
+    # The lock is free: a node opens on the data directory again.
+    again = _open(data)
+    await again.stop()
 
 
 async def test_a_node_starts_once(tmp_path: Path) -> None:
@@ -151,15 +202,15 @@ async def test_a_database_newer_than_the_runtime_is_refused(
 ) -> None:
     """A data directory a newer runtime migrated is refused before anything
     is written to it, by the error the host maps to its own."""
-    data, key = tmp_path / "data", rng.randbytes(32)
-    node = _open(data, {"db_key": key})
+    data = tmp_path / "data"
+    node = _open(data)
     await node.stop()
-    db = ac.Database(str(data / "daemon.sqlite3"), key)
+    db = ac.Database(str(data / "daemon.sqlite3"), _db_key(data))
     (version,) = db.query("PRAGMA user_version", [])
     db.execute_script(f"PRAGMA user_version = {version[0] + 1};")
     db.close()
     with pytest.raises(ac.SchemaTooNewError, match="newer than this runtime"):
-        _open(data, {"db_key": key})
+        _open(data)
 
 
 def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
@@ -170,10 +221,17 @@ def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
         )
     with pytest.raises(ValueError, match="bytes"):
-        _open(data, cast("Any", {"db_key": "not bytes"}))
+        ac.Node._open_for_testing(
+            json.dumps(_tables(data)),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            seed=7,
+            now_secs=1_000_000_000,
+            volatile_keys=cast("Any", {"db_key": "not bytes"}),
+        )
     with pytest.raises(ValueError, match="holder"):
         _open(data, holder="someone")
     tables = {"daemon": {"data_dir": str(data)}}
@@ -183,7 +241,6 @@ def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
         )
 
 
@@ -196,7 +253,6 @@ def _refused_relay_url(tmp_path: Path, url: str, *, from_environ: bool = False) 
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={"AC_RELAY_URL": url} if from_environ else {},
-            volatile_keys={},
         )
     return str(refused.value)
 
@@ -253,7 +309,6 @@ def test_every_url_key_is_redacted(
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
         )
     assert secret not in str(refused.value), str(refused.value)
 
@@ -269,7 +324,6 @@ def test_a_url_written_as_a_key_is_redacted(tmp_path: Path) -> None:
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
         )
     assert secret not in str(refused.value), str(refused.value)
     assert "agent" not in str(refused.value), str(refused.value)
@@ -291,7 +345,6 @@ def test_a_directory_url_is_redacted(tmp_path: Path, rng: random.Random, url: st
             config_path=tmp_path / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
         )
     assert secret not in str(refused.value), str(refused.value)
 
@@ -360,9 +413,9 @@ async def test_a_start_whose_listings_fail_is_never_run_again(
     """A start whose listings fail (their doors can't be read) has spawned
     the node's workers already; a second start is refused rather than
     spawning them again, and the node still stops."""
-    data, key = tmp_path / "data", rng.randbytes(32)
-    node = _open(data, {"db_key": key})
-    db = ac.Database(str(data / "daemon.sqlite3"), key)
+    data = tmp_path / "data"
+    node = _open(data)
+    db = ac.Database(str(data / "daemon.sqlite3"), _db_key(data))
     db.execute_script("DROP TABLE doors;")
     db.close()
     with pytest.raises(RuntimeError, match="listings didn't start"):
@@ -392,9 +445,9 @@ import json, sys
 import agentconnect_core as ac
 data = sys.argv[1]
 tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-          "daemon": {"data_dir": data}}
+          "daemon": {"data_dir": data, "keystore": "file"}}
 node = ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
-                    root_owned=False, environ={}, volatile_keys={})
+                    root_owned=False, environ={})
 node.start(rules_active=False, serves_restricted=False)
 print("started", flush=True)
 """
@@ -472,10 +525,11 @@ def test_python_exiting_with_a_node_open_stops_it_cleanly(tmp_path: Path) -> Non
     assert (done.returncode, done.stdout.strip()) == (0, "started"), (
         f"exit status {done.returncode}, stderr:\n{done.stderr}"
     )
-    # The lock is free: the next open gets as far as the database, whose
-    # key went with the volatile keys.
-    with pytest.raises(ValueError, match="database key"):
-        _open(data)
+    # The lock is free, and the keys stayed in their files: the next open
+    # opens the node again.
+    again = _open(data)
+    assert again.is_open
+    del again
 
 
 async def test_the_delivery_queue_takes_acks_and_releases_only(tmp_path: Path) -> None:

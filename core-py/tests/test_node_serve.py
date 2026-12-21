@@ -33,7 +33,7 @@ def _tables(data: Path, relay: tuple[str, str] = ("ws://127.0.0.1:9", "relay.tes
     return json.dumps(
         {
             "relay": {"url": relay[0], "host": relay[1]},
-            "daemon": {"data_dir": str(data)},
+            "daemon": {"data_dir": str(data), "keystore": "file"},
         }
     )
 
@@ -199,7 +199,6 @@ async def test_a_seed_makes_the_same_identity(tmp_path: Path) -> None:
         config_path=tmp_path / "config.toml",
         root_owned=False,
         environ={},
-        volatile_keys={},
     )
     try:
         with pytest.raises(RuntimeError, match="system clock"):
