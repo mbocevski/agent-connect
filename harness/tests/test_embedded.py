@@ -334,9 +334,11 @@ async def test_a_stop_waits_for_handlers_no_longer_than_the_sdk_says(
 
     peer, slow = agent("peer"), agent("slow")
     cancelled: list[str] = []
+    began = asyncio.Event()
 
     @slow.on_message
     async def handle(msg: Message, _group: Group) -> None:
+        began.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -355,7 +357,7 @@ async def test_a_stop_waits_for_handlers_no_longer_than_the_sdk_says(
             await group.send("take your time")
             adapter = host._adapter
             assert adapter is not None
-            while not (adapter.busy() if serving else adapter.waiting):  # noqa: ASYNC110
+            while not (began.is_set() if serving else adapter.waiting):  # noqa: ASYNC110
                 await asyncio.sleep(0.02)
         async with asyncio.timeout(waits + 4):  # less than the node's own 5 s
             await slow.aclose()
