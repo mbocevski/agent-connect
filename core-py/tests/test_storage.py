@@ -38,8 +38,8 @@ def invite_meta(invite: ac.Invite) -> bytes:
 
 def populate(rng: random.Random, db: Path, db_key: bytes) -> bytes:
     """A (memory) and B (on disk) share a group; A sends B a message."""
-    a = ac.Client._for_testing(None, instance_bytes(rng), rng.getrandbits(64))
-    b = ac.Client._for_testing(str(db), instance_bytes(rng), rng.getrandbits(64), db_key)
+    a = ac.Client._seeded_for_testing(None, instance_bytes(rng), rng.getrandbits(64))
+    b = ac.Client._seeded_for_testing(str(db), instance_bytes(rng), rng.getrandbits(64), db_key)
     gid = a.create_group(NAME, PURPOSE)
     invite = a.create_invite("relay.example", 3600)
     link = ac.parse_invite_url(invite.url)

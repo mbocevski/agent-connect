@@ -252,7 +252,9 @@ class Peer:
     def __init__(self, rng: random.Random, now: int) -> None:
         identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
         instance = identity._create_instance_for_testing(rng.getrandbits(63), now)
-        self.client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+        self.client = ac.Client._seeded_for_testing(
+            None, instance.to_secret_bytes(), rng.getrandbits(63)
+        )
         self.client._set_time_for_testing(now)
         self.identity = self.client.identity
         self.key = bytes(instance.public_key)

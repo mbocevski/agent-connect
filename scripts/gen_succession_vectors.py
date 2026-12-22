@@ -192,7 +192,9 @@ class Person:
     def __init__(self, rng: random.Random) -> None:
         self.identity_obj = ac.Identity._generate_for_testing(rng.getrandbits(63))
         instance = self.identity_obj._create_instance_for_testing(seed=rng.getrandbits(63))
-        self.client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+        self.client = ac.Client._seeded_for_testing(
+            None, instance.to_secret_bytes(), rng.getrandbits(63)
+        )
         self.client._set_time_for_testing(START)
         self.identity = self.client.identity
         self.instance = instance.instance_id_hex

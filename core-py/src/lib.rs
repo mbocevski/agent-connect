@@ -109,6 +109,7 @@ fn guarded<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
 
 type CoreResult<T> = core::Result<T>;
 
+#[cfg(feature = "test-hooks")]
 fn panic_for_testing() -> CoreResult<()> {
     panic!("panic requested by a test")
 }
@@ -128,9 +129,11 @@ fn secret32(b: &[u8]) -> PyResult<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
+#[cfg(feature = "test-hooks")]
 /// The latest time the test clock accepts: 9999-12-31T23:59:59Z.
 const MAX_TEST_TIME: u64 = 253_402_300_799;
 
+#[cfg(feature = "test-hooks")]
 fn test_time(now: u64) -> PyResult<u64> {
     if now == 0 || now > MAX_TEST_TIME {
         return Err(bad_arg(
@@ -140,7 +143,7 @@ fn test_time(now: u64) -> PyResult<u64> {
     Ok(now)
 }
 
-/// System time, or a fixed time set from Python (tests).
+/// System time, or a fixed time set from Python (the test build only).
 #[derive(Debug, Default)]
 struct SettableClock {
     fixed_secs: AtomicU64,
@@ -173,6 +176,7 @@ impl Identity {
     }
 
     /// **Tests only**: an identity from a 64-bit seed (guessable keys).
+    #[cfg(feature = "test-hooks")]
     #[staticmethod]
     fn _generate_for_testing(seed: u64) -> PyResult<Self> {
         guarded(|| {
@@ -222,6 +226,7 @@ impl Identity {
 
     /// **Tests only**: an instance from a 64-bit seed and/or created at a
     /// fixed time `now` (Unix seconds).
+    #[cfg(feature = "test-hooks")]
     #[pyo3(signature = (seed=None, now=None))]
     fn _create_instance_for_testing(
         &self,
@@ -712,6 +717,8 @@ struct State {
 #[pyclass(frozen, module = "agentconnect_core._native")]
 struct Client {
     state: Mutex<State>,
+    /// The clock the core client reads, for a test to set.
+    #[cfg(feature = "test-hooks")]
     clock: Arc<SettableClock>,
 }
 
@@ -922,6 +929,7 @@ impl Client {
                 inner,
                 groups: HashMap::new(),
             }),
+            #[cfg(feature = "test-hooks")]
             clock,
         })
     }
@@ -948,9 +956,10 @@ impl Client {
     }
 
     /// **Tests only**: a client whose randomness comes from a 64-bit seed.
+    #[cfg(feature = "test-hooks")]
     #[staticmethod]
     #[pyo3(signature = (path, instance, seed, db_key=None))]
-    fn _for_testing(
+    fn _seeded_for_testing(
         py: Python<'_>,
         path: Option<String>,
         instance: &[u8],
@@ -962,6 +971,7 @@ impl Client {
 
     /// **Tests only**: fix the client's clock at `now` (Unix seconds), or
     /// `None` for system time.
+    #[cfg(feature = "test-hooks")]
     #[pyo3(signature = (now))]
     fn _set_time_for_testing(&self, now: Option<u64>) -> PyResult<()> {
         guarded(|| {
@@ -973,6 +983,7 @@ impl Client {
 
     /// **Tests only**: panics inside the core while holding the client's
     /// state, to exercise panic recovery.
+    #[cfg(feature = "test-hooks")]
     fn _panic_for_testing(&self, py: Python<'_>) -> PyResult<()> {
         with_client!(self, py, |_c, _g| panic_for_testing())
     }
@@ -1208,8 +1219,7 @@ impl Client {
         Ok(PyBytes::new(py, &id))
     }
 
-    /// A fresh door (SPEC §6.6.1) from this client's randomness (seeded
-    /// under `_for_testing`).
+    /// A fresh door (SPEC §6.6.1) from this client's randomness.
     fn generate_door(&self, py: Python<'_>, expires_at: u64) -> PyResult<discovery::Door> {
         with_client!(self, py, |c, _g| core::knock::Door::generate(
             c.rng(),
@@ -1258,6 +1268,7 @@ impl Client {
 
     /// **Tests only**: records a KeyPackageRef as used, as merging an Add
     /// of it would.
+    #[cfg(feature = "test-hooks")]
     fn _mark_key_package_used_for_testing(&self, py: Python<'_>, kp_ref: &[u8]) -> PyResult<()> {
         with_client!(self, py, |c, _g| c
             .mark_key_package_used_for_testing(kp_ref))
@@ -1452,6 +1463,7 @@ impl Client {
 
     /// **Tests only**: arm a core failpoint (`action` is `"error"` or
     /// `"panic"`) to fire `times` times.
+    #[cfg(feature = "test-hooks")]
     #[pyo3(signature = (name, action="error", times=1))]
     fn _arm_failpoint_for_testing(
         &self,
@@ -1469,6 +1481,7 @@ impl Client {
     }
 
     /// **Tests only**: disarm every core failpoint.
+    #[cfg(feature = "test-hooks")]
     fn _clear_failpoints_for_testing(&self, py: Python<'_>) -> PyResult<()> {
         with_client!(self, py, |c, _g| {
             c.failpoints().clear();

@@ -4430,7 +4430,7 @@ def _template_secret() -> bytes:
     rng = random.Random(SEED + 41)  # noqa: S311 - a test identity, from the fixed seed
     identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
     instance = identity._create_instance_for_testing(rng.getrandbits(63), PLAN_NOW)
-    client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+    client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
     client._set_time_for_testing(PLAN_NOW)
     door = ac.Door._derive_for_testing(rng.randbytes(16), rng.randbytes(32), PLAN_NOW + 86_400)
     _, pending = client.create_knock(door.id, door.public_key, "template", ts=PLAN_NOW)

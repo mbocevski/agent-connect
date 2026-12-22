@@ -328,7 +328,7 @@ def _mallory(cluster: Cluster, gid: str) -> ac.Client:
     identity = ac.Identity._generate_for_testing(cluster.rng.getrandbits(63))
     now = int(cluster.clock.now().timestamp())
     instance = identity._create_instance_for_testing(cluster.rng.getrandbits(63), now)
-    m = ac.Client._for_testing(None, instance.to_secret_bytes(), cluster.rng.getrandbits(63))
+    m = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), cluster.rng.getrandbits(63))
     m._set_time_for_testing(now)
     m._create_group_with_id_for_testing("Ops", "Deploys", unb64(gid))
     return m

@@ -420,6 +420,7 @@ impl DirectoryKey {
     }
 
     /// **Tests only**: a key from a 64-bit seed (guessable).
+    #[cfg(feature = "test-hooks")]
     #[staticmethod]
     fn _generate_for_testing(seed: u64) -> PyResult<Self> {
         guarded(|| {
@@ -842,6 +843,7 @@ impl Door {
     }
 
     /// **Tests only**: the door whose key pair is derived from `ikm`.
+    #[cfg(feature = "test-hooks")]
     #[staticmethod]
     fn _derive_for_testing(door_id: &[u8], ikm: &[u8], expires_at: u64) -> PyResult<Self> {
         guarded(|| {

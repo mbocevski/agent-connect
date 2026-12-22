@@ -73,7 +73,7 @@ def _client(rng: random.Random, now: int) -> tuple[ac.Client, bytes]:
     """A client, and its instance's public key."""
     identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
     instance = identity._create_instance_for_testing(rng.getrandbits(63), now)
-    client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+    client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
     client._set_time_for_testing(now)
     return client, instance.public_key
 
