@@ -100,6 +100,30 @@ async def test_each_of_the_knockers_routes_does_what_it_says(
     assert await k.wait_texts(gid, 1) == ["hello knocker"]
 
 
+async def test_without_a_directory_the_knockers_routes_answer_as_pythons(cluster: Cluster) -> None:
+    """A node no directory is configured for still serves them all: nothing
+    knocked, no directory to ask, and the claim is its own to keep."""
+    reference = {"listing": "directory.example.org/a/planner"}
+    asked: list[tuple[str, str, dict[str, Any] | None]] = [
+        ("GET", "/v0/knocks", None),
+        ("POST", "/v0/listings/search", {"skill": "planning"}),
+        ("POST", "/v0/listings/search", {"directory": "directory.example.org"}),
+        ("POST", "/v0/knocks/inspect", reference),
+        ("POST", "/v0/knocks", reference),
+        ("GET", "/v0/trust/claim-domain", None),
+        ("POST", "/v0/trust/claim-domain", {"domain": "agents.example.org"}),
+        ("GET", "/v0/trust/claim-domain", None),
+    ]
+    python = await cluster.node("python", host="daemon", serve_api=True)
+    rust = await cluster.node("rust")
+    for scope in ("agent", "human"):
+        for method, path, body in asked:
+            want = await python.request(method, path, body, token=python.token(scope))
+            got = await rust.request(method, path, body, token=rust.token(scope))
+            assert got == want, (scope, method, path, body)
+            assert got[0] != 501
+
+
 async def test_a_knock_queued_offline_goes_once_the_relay_is_back(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
