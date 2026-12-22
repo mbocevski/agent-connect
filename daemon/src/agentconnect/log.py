@@ -159,8 +159,9 @@ def forward_node_logs(name: str = "agentconnect.node") -> bool:
     (and the chain redacts again). A host that runs a node calls this once at
     start; until then the node's records go nowhere. The node never waits
     for this writer: records it can't keep up with are dropped, oldest
-    first, and a ``node_log_dropped`` line says how many. ``False`` when
-    the process already sends the records elsewhere."""
+    first, and a ``node_log_dropped`` line says how many. ``False``, with
+    nothing changed, when the process already sends the records elsewhere or
+    the writer's thread can't be started."""
     import agentconnect_core  # noqa: PLC0415 (a host without a node never needs it)
 
     logger = get(name)

@@ -2324,44 +2324,37 @@ fn _log_for_testing(level: &str, event: &str, body: &str, note: &str) {
 /// hand each record to a bounded queue ([`agentconnect_runtime::log::Forwarder`])
 /// that one thread of its own empties under the GIL, the oldest going,
 /// counted, when it is full. Once the interpreter is shutting down nothing is
-/// written. `False` when the process already sends the records elsewhere (a
-/// second call, or the test-hooks stderr bridge).
+/// written. `False`, with nothing changed, when the process already sends the
+/// records elsewhere (a second call, or the test-hooks stderr bridge) or the
+/// thread can't be started.
 #[pyfunction]
 fn forward_node_logs(sink: Py<PyAny>) -> bool {
-    use agentconnect_runtime::log::{FORWARD_QUEUE, Forwarder, forwarding, level_name};
-    let forwarder = Forwarder::new(FORWARD_QUEUE);
-    let collector = forwarding(tracing::Level::INFO, Arc::clone(&forwarder));
-    if tracing::subscriber::set_global_default(collector).is_err() {
-        return false;
-    }
-    std::thread::Builder::new()
-        .name("node-log".into())
-        .spawn(move || {
-            loop {
-                let batch = forwarder.take();
-                let written = Python::try_attach(|py| {
-                    for record in batch {
-                        let fields: serde_json::Map<String, serde_json::Value> =
-                            record.fields.into_iter().collect();
-                        let fields = serde_json::Value::Object(fields).to_string();
-                        // A sink that raises loses its record, never the writer.
-                        let _ = sink.call1(
-                            py,
-                            (
-                                level_name(record.level),
-                                record.event,
-                                record.logger,
-                                fields,
-                            ),
-                        );
-                    }
-                });
-                if written.is_none() {
-                    return; // the interpreter is gone or going
+    use agentconnect_runtime::log::{forward_to, level_name};
+    forward_to(tracing::Level::INFO, move |forwarder| {
+        loop {
+            let batch = forwarder.take();
+            let written = Python::try_attach(|py| {
+                for record in batch {
+                    let fields: serde_json::Map<String, serde_json::Value> =
+                        record.fields.into_iter().collect();
+                    let fields = serde_json::Value::Object(fields).to_string();
+                    // A sink that raises loses its record, never the writer.
+                    let _ = sink.call1(
+                        py,
+                        (
+                            level_name(record.level),
+                            record.event,
+                            record.logger,
+                            fields,
+                        ),
+                    );
                 }
+            });
+            if written.is_none() {
+                return; // the interpreter is gone or going
             }
-        })
-        .is_ok()
+        }
+    })
 }
 
 #[pymodule]

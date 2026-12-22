@@ -376,6 +376,44 @@ pub fn forwarding(
     Collector::new(level, move |record| forwarder.push(record))
 }
 
+/// Send the process's records at `level` or above to `writer`, run on a
+/// thread of its own with the [`Forwarder`] to empty. `false`, with nothing
+/// changed and no thread left behind, when that thread can't be started (a
+/// later call may try again) or when the process already has a global
+/// subscriber.
+pub fn forward_to(level: Level, writer: impl FnOnce(Arc<Forwarder>) + Send + 'static) -> bool {
+    start_forwarding(level, writer, |run| {
+        let thread = std::thread::Builder::new().name("node-log".into());
+        thread.spawn(run).map(drop)
+    })
+}
+
+/// [`forward_to`], its thread started by `spawn`. The thread comes first and
+/// waits for the subscriber: a subscriber can't be taken back, so one set
+/// before a thread that never starts would swallow every record. When the
+/// subscriber is refused, `start` is dropped and the thread ends.
+fn start_forwarding(
+    level: Level,
+    writer: impl FnOnce(Arc<Forwarder>) + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> bool {
+    let forwarder = Forwarder::new(FORWARD_QUEUE);
+    let queue = Arc::clone(&forwarder);
+    let (start, started) = std::sync::mpsc::channel::<()>();
+    let run = Box::new(move || {
+        if started.recv().is_ok() {
+            writer(queue);
+        }
+    });
+    if spawn(run).is_err() {
+        return false;
+    }
+    if tracing::subscriber::set_global_default(forwarding(level, forwarder)).is_err() {
+        return false;
+    }
+    start.send(()).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -543,6 +581,83 @@ mod tests {
                 .any(|l| l.contains("\"panic\"") && l.contains("node-worker")),
             "on stderr: {stderr}"
         );
+    }
+
+    /// Run the test `name` again in a child process with `env` set, for what
+    /// a process has only one of (its global subscriber), and expect success.
+    fn in_a_child(name: &str, env: &str) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(env, "1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(out.status.success(), "{stdout} {stderr}");
+        assert!(stdout.contains("1 passed"), "it ran: {stdout}");
+    }
+
+    /// When the writer's thread can't be started, no global subscriber is
+    /// left behind to swallow the records: the call says so, and a later one
+    /// succeeds and its writer gets what is logged.
+    #[test]
+    fn a_writer_thread_that_cannot_start_leaves_no_subscriber() {
+        const CHILD: &str = "AC_TEST_FORWARD_NO_THREAD";
+        if std::env::var_os(CHILD).is_none() {
+            return in_a_child(
+                "log::tests::a_writer_thread_that_cannot_start_leaves_no_subscriber",
+                CHILD,
+            );
+        }
+        let refused = start_forwarding(
+            Level::INFO,
+            |_| unreachable!("its thread never started"),
+            |_| Err(std::io::ErrorKind::WouldBlock.into()),
+        );
+        assert!(!refused);
+        let (wrote, written) = std::sync::mpsc::channel();
+        assert!(
+            forward_to(Level::INFO, move |f| wrote.send(f.take()).unwrap()),
+            "the failed call left no subscriber"
+        );
+        tracing::info!("after");
+        let batch = written.recv().unwrap();
+        assert_eq!(batch[0].event, "after");
+    }
+
+    /// When the process already has a global subscriber, the call says so and
+    /// the thread it started ends, its writer never run, rather than wait
+    /// for ever.
+    #[test]
+    fn a_refused_subscriber_ends_the_writer_thread() {
+        const CHILD: &str = "AC_TEST_FORWARD_REFUSED";
+        if std::env::var_os(CHILD).is_none() {
+            return in_a_child(
+                "log::tests::a_refused_subscriber_ends_the_writer_thread",
+                CHILD,
+            );
+        }
+        tracing::subscriber::set_global_default(Deaf).unwrap();
+        let (ran, end) = std::sync::mpsc::channel::<()>();
+        let mut thread = None;
+        let forwarded = start_forwarding(
+            Level::INFO,
+            move |_| ran.send(()).unwrap(),
+            |run| {
+                thread = Some(std::thread::Builder::new().spawn(run)?);
+                Ok(())
+            },
+        );
+        assert!(!forwarded);
+        // The writer, and `ran` with it, is dropped only when the thread ends.
+        assert_eq!(
+            end.recv_timeout(std::time::Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "the thread ended without running the writer"
+        );
+        thread.expect("a thread was started").join().unwrap();
     }
 
     /// A flood the writer can't keep up with (it holds the host's lock,
