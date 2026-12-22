@@ -29,6 +29,14 @@ def _leaving(node: Node, gid: str) -> set[str]:
     return {m["identity"] for m in _info(node, gid)["pending_leaves"]}
 
 
+def _told_leaving(node: Node, who: str) -> int:
+    """How often the node has said that ``who`` is leaving. It says so with
+    the transaction that starts its wait for that leave, so a clock moved
+    after this can't move the start of the wait: the pending leave shows
+    earlier, from the core, before the node has seen it."""
+    return sum(e.data["identity"] == who for e in node.adapter.of_type("member_leaving"))
+
+
 async def test_commits_without_the_leave_dont_restart_the_wait(cluster: Cluster) -> None:
     """The lowest leaf never commits d's leave and commits something else
     before each turn is over. The next member still commits the leave in its
@@ -45,6 +53,7 @@ async def test_commits_without_the_leave_dont_restart_the_wait(cluster: Cluster)
     await d.leave(gid)
     for n in (b, c):
         await n.wait(lambda n=n: _leaving(n, gid) == {d.me})
+        await n.wait(lambda n=n: _told_leaving(n, d.me) == 1)
     await cluster.advance(BETWEEN_COMMITS)
     await a_commits_something_else()
     # The epoch ended d's proposal, and d proposed again.
@@ -78,8 +87,10 @@ async def test_a_new_leave_of_a_member_that_came_back_waits_its_turns(cluster: C
     await cluster.settle(gid, a.epoch(gid))
     a.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
     await cluster.advance(10 * LEAVE_COMMIT_GRACE_SECS)
+    told = _told_leaving(b, c.me)
     await c.leave(gid)
     await b.wait(lambda: _leaving(b, gid) == {c.me})
+    await b.wait(lambda: _told_leaving(b, c.me) == told + 1)
     await cluster.advance(LEAVE_COMMIT_GRACE_SECS - 1)
     await b.idle()
     assert c.me in _listed(b, gid)
