@@ -254,8 +254,9 @@ class Hangs(RecordingAdapter):
     """A recording adapter whose delivery waits until released; one that
     ignores its cancellation goes on waiting."""
 
-    def __init__(self, *, ignores_cancel: bool = False) -> None:
+    def __init__(self, *, ignores_cancel: bool = False, times_deliveries: bool = False) -> None:
         super().__init__()
+        self.times_deliveries = times_deliveries
         self.ignores_cancel = ignores_cancel
         self.entered = 0
         self.cancelled = 0
@@ -340,6 +341,29 @@ async def test_a_delivery_is_cancelled_at_the_configured_handler_timeout(
         assert limit <= waited < below
     finally:
         adapter.release.set()  # the retry returns, so the stop waits for nothing
+
+
+async def test_a_delivery_to_an_adapter_that_times_its_own_is_cancelled_by_the_stop_only(
+    cluster: Cluster,
+) -> None:
+    """The adapter alone decides that a delivery took too long: past the
+    node's handler timeout it goes on, and is handed over once."""
+    adapter = Hangs(times_deliveries=True)
+    a, b, gid = await _joined(cluster, adapter, handler_timeout=10)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    for _ in range(20):
+        await cluster.advance(10)
+    assert (adapter.entered, adapter.cancelled) == (1, 0)
+
+    # The group's next one comes once this one is acknowledged.
+    await a.send(gid, {"text": "bye b"}, to=[b.me])
+    adapter.release.set()
+    await asyncio.sleep(0)  # a loop turn, not a poll: the delivery returns
+    adapter.release.clear()
+    await adapter.wait_for(lambda: adapter.entered == 2)
+    await _stop_advancing(b)
+    assert (adapter.entered, adapter.cancelled, adapter.ignored) == (2, 1, [])
 
 
 async def test_a_stop_from_the_host_loop_cancels_a_delivery_that_never_returns(

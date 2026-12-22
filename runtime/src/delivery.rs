@@ -134,6 +134,15 @@ pub trait Adapter: Send + Sync + 'static {
     /// included, until it has stopped).
     fn idle(&self) -> BoxFuture<()>;
 
+    /// It times its deliveries' handlers itself, so [`Settings::timeout`]
+    /// doesn't cancel them (an event's still does): its own timer couldn't
+    /// tell that from the runtime stopping. One that never answers holds its
+    /// group until close, as an adapter's own `deliver` does on the Python
+    /// runtime.
+    fn times_deliveries(&self) -> bool {
+        false
+    }
+
     /// A handler of `group` ignored its cancellation past the cancel grace
     /// and is left running (logged as `handler_ignored_cancel`).
     fn ignored_cancel(&self, group: &str) {
@@ -563,7 +572,8 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     /// close or the runner's ending began before it started, and when
     /// close cancelled it.
     pub async fn hand_over(&self, group: &str, view: &Json, delivery: &Json) -> Handed {
-        self.handled(group, || self.adapter.deliver(view, delivery))
+        let timed = !self.adapter.times_deliveries();
+        self.handled(group, timed, || self.adapter.deliver(view, delivery))
             .await
     }
 
@@ -578,15 +588,20 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         // An event of no group keeps its handlers left running under a key
         // no group has.
         let key = group.unwrap_or("");
-        self.handled(key, || self.adapter.on_event(view, event))
+        self.handled(key, true, || self.adapter.on_event(view, event))
             .await
             == Handed::Ack
     }
 
     /// One handler for `group`, which `handover` starts: the timeout, the
     /// cancellation and the handlers left running, for a delivery and an
-    /// event alike.
-    async fn handled(&self, group: &str, handover: impl FnOnce() -> Handover) -> Handed {
+    /// event alike. Not `timed`, the adapter answers in its own time.
+    async fn handled(
+        &self,
+        group: &str,
+        timed: bool,
+        handover: impl FnOnce() -> Handover,
+    ) -> Handed {
         let gate = &*self.gate;
         if *gate.ending.borrow() {
             return Handed::Retry;
@@ -610,7 +625,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         } = handover();
         let outcome = tokio::select! {
             outcome = &mut handler => Some(outcome),
-            () = gate.timer.sleep_until(deadline) => None,
+            () = gate.timer.sleep_until(deadline), if timed => None,
             // The runner's workers end: as a timeout, so a handler that
             // ignores it is kept and reported, never left untracked.
             () = gate.ending() => None,

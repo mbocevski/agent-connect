@@ -40,7 +40,9 @@ REFUSED: dict[str, str] = {
 
 class Receives(Protocol):
     """An adapter that only receives: what the node takes. It may also
-    have ``ignored_cancel(group)`` and a ``restricted`` flag."""
+    have ``ignored_cancel(group)``, a ``restricted`` flag and a
+    ``times_deliveries`` flag: it bounds its own ``deliver``, which the node
+    then cancels only as it stops."""
 
     name: str
 
@@ -59,7 +61,7 @@ class NodeAdapter:
     The refusal goes by hook name: keeping nothing otherwise is the adapter
     author's promise."""
 
-    __slots__ = ("_adapter", "name", "restricted")
+    __slots__ = ("_adapter", "name", "restricted", "times_deliveries")
 
     def __init__(self, adapter: Receives) -> None:
         name = getattr(adapter, "name", None)
@@ -73,6 +75,7 @@ class NodeAdapter:
         self._adapter = adapter
         self.name = name
         self.restricted = bool(getattr(adapter, "restricted", False))
+        self.times_deliveries = bool(getattr(adapter, "times_deliveries", False))
 
     def capabilities_json(self) -> str:
         """The adapter's capabilities, as the node reads them."""

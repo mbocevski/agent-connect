@@ -1394,6 +1394,7 @@
 "test_no_auto_approve.py::test_the_owner_domain_claim_is_not_a_config_key" = ""
 "test_no_auto_approve.py::test_the_sdk_has_no_deciding_method" = ""
 "test_node_adapter.py::test_a_delivery_is_read_as_the_python_runtime_hands_it_over" = ""
+"test_node_adapter.py::test_a_face_says_whether_the_adapter_times_its_deliveries" = ""
 "test_node_adapter.py::test_a_waiting_adapter_asks_the_nodes_check_by_group_sender_instance_and_id" = ""
 "test_node_adapter.py::test_an_adapter_that_doesnt_wait_is_bound_no_check" = ""
 "test_node_adapter.py::test_an_adapter_the_node_cant_run_is_refused_by_name_and_hook" = ""

@@ -9,7 +9,8 @@
 //! 2. **No call into Python under the store lock.** The node's workers ask
 //!    the adapter only for hand-overs, outside any transaction; what the
 //!    node reads of an adapter (its name, whether it is the restricted
-//!    tier's, its capabilities) is read once, at registration, on the host's
+//!    tier's, whether it times its deliveries, its capabilities) is read once, at
+//!    registration, on the host's
 //!    thread.
 //! 3. **Each hand-over runs on the loop thread**, started eagerly by the
 //!    bridge's `Call`, which reports once and can be cancelled.
@@ -284,6 +285,7 @@ impl Drop for CancelOnDrop {
 pub(super) struct PyNodeAdapter {
     name: String,
     restricted: bool,
+    times_deliveries: bool,
     capabilities: Capabilities,
     obj: Arc<Py<PyAny>>,
     boundary: Arc<Boundary>,
@@ -325,10 +327,12 @@ impl PyNodeAdapter {
             "_bind_deliverable",
             (super::deliverable::DeliverableCheck { node: node.clone() },),
         )?;
-        let restricted = match obj.getattr("restricted") {
-            Ok(r) => r.is_truthy()?,
-            Err(_) => false,
+        let flag = |name: &str| match obj.getattr(name) {
+            Ok(set) => set.is_truthy(),
+            Err(_) => Ok(false),
         };
+        let restricted = flag("restricted")?;
+        let times_deliveries = flag("times_deliveries")?;
         let text: String = obj.call_method0("capabilities_json")?.extract()?;
         let capabilities = capabilities(&text).ok_or_else(|| {
             PyValueError::new_err(format!(
@@ -340,6 +344,7 @@ impl PyNodeAdapter {
         Ok(Self {
             name,
             restricted,
+            times_deliveries,
             capabilities,
             obj: Arc::new(obj.clone().unbind()),
             boundary: Arc::clone(boundary),
@@ -463,6 +468,10 @@ impl Adapter for PyNodeAdapter {
 
     fn restricted(&self) -> bool {
         self.restricted
+    }
+
+    fn times_deliveries(&self) -> bool {
+        self.times_deliveries
     }
 
     fn capabilities(&self) -> Capabilities {
