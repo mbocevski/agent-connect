@@ -288,6 +288,18 @@ def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
     assert ids.kept == {f"m{n}" for n in range(43)}
 
 
+async def test_a_config_the_node_refuses_is_an_sdk_error(tmp_path: Path) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text("not JSON", encoding="utf-8")
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    host = agent._host
+    assert host is not None
+    host.config = host.config.with_overrides(keystore="file", a2a_card_keys_file=keys)
+    with pytest.raises(AgentConnectError, match="the card keys file didn't load") as e:
+        await agent.start()
+    assert e.value.code == "bad_config"
+
+
 async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(tmp_path: Path) -> None:
     """The node refuses it before writing anything: start() says so as the
     SDK's own error."""

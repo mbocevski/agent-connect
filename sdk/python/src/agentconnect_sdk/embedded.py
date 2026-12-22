@@ -366,6 +366,8 @@ class EmbeddedHost:
             raise LockedError(msg, e.holder) from None
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
+        except ConfigError as e:
+            raise AgentConnectError("bad_config", str(e)) from None
         await runtime.start()  # stops it again itself if this fails
         self._runtime, self._adapter = runtime, adapter
         self._stopped.clear()
