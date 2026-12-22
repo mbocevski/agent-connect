@@ -363,14 +363,16 @@ class Node:
     def address(self) -> str | None:
         """Where the local API is served: the socket's path, or
         ``https://127.0.0.1:<port>``; ``None`` while it isn't served."""
-    def stop(self, *, flush: float = 3.0) -> Awaitable[None]:
+    def stop(self, *, flush: float = 3.0, grace: float | None = None) -> Awaitable[None]:
         """End every ``call`` still waiting, give queued sends up to
         ``flush`` seconds to go out while the relay is connected, then stop
         the local API and the node, close its adapters, and release the data
-        directory. A close that takes over 10 s is cancelled, and the stop
-        goes on after up to 5 s more. The stop cancelled, it ends at once and
-        goes on in the background without the rest of the flush; another
-        ``stop()`` waits for the end of the one under way."""
+        directory. Adapters' calls still running get ``grace`` seconds to
+        finish (``None``: 5) and are cancelled then. A close that takes over
+        10 s is cancelled, and the stop goes on after up to 5 s more. The
+        stop cancelled, it ends at once and goes on in the background without
+        the rest of the flush; another ``stop()`` waits for the end of the
+        one under way."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,

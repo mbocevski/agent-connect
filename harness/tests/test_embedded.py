@@ -26,6 +26,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
 from agentconnect.runtime import ApiError, NodeAgentApi, NodeRuntime, Options
+from agentconnect.runtime.runtime import STOP_FLUSH_SECS
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
@@ -312,6 +313,55 @@ async def test_cancelling_during_shutdown_still_releases_the_lock(
     malicious_relay(agent).client_filters.clear()
     await agent.start()
     await peer.wait_texts(gid, 1)
+
+
+@pytest.mark.parametrize(("serving", "waits"), [(True, STOP_FLUSH_SECS), (False, 0.0)])
+async def test_a_stop_waits_for_handlers_no_longer_than_the_sdk_says(
+    cluster: Cluster, sockdir: Path, *, serving: bool, waits: float
+) -> None:
+    """On the system's clock, as a host runs it: a test's clock is moved on
+    while the node stops, which hides how long that takes. A handler that
+    doesn't end gets the time docs/sdk.md names. A message that only waits
+    for ``serve()`` holds up nothing. The node's own 5 s don't come on top."""
+
+    def agent(name: str) -> AgentConnect:
+        config = sockdir / f"{name}.toml"
+        config.write_text(
+            f'[daemon]\nkeystore = "file"\n[relay]\nurl = "{cluster.relay.ws_url}"\n'
+            "[policy]\nauto_approve = true\n"
+        )
+        return AgentConnect.embedded(data_dir=sockdir / name, config=config, display_name=name)
+
+    peer, slow = agent("peer"), agent("slow")
+    cancelled: list[str] = []
+
+    @slow.on_message
+    async def handle(msg: Message, _group: Group) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(msg.raw_text)
+            raise
+
+    async with peer, slow:
+        group = await peer.create_group(purpose="plan")
+        await slow.accept(await group.invite())
+        serve = asyncio.ensure_future(slow.serve()) if serving else None
+        host = slow._host
+        assert host is not None
+        async with asyncio.timeout(WAIT):
+            while not [g for g in await slow.groups() if g["group_id"] == group.id]:  # noqa: ASYNC110
+                await asyncio.sleep(0.02)
+            await group.send("take your time")
+            adapter = host._adapter
+            assert adapter is not None
+            while not (adapter.busy() if serving else adapter.waiting):  # noqa: ASYNC110
+                await asyncio.sleep(0.02)
+        async with asyncio.timeout(waits + 4):  # less than the node's own 5 s
+            await slow.aclose()
+        if serve is not None:
+            await serve
+    assert cancelled == (["take your time"] if serving else [])
 
 
 async def until_approvals(agent: Node, n: int) -> None:

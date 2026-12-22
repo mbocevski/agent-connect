@@ -387,16 +387,18 @@ class Runtime:
             await self.stop(flush=0)
             raise
 
-    async def stop(self, *, flush: float = STOP_FLUSH_SECS) -> None:
+    async def stop(self, *, flush: float = STOP_FLUSH_SECS, grace: float | None = None) -> None:
         """Stop the local API and the node, and release the lock. What hasn't
-        gone out stays in the encrypted outbox for the next start. Idempotent.
+        gone out stays in the encrypted outbox for the next start. Deliveries
+        still running after the flush get ``grace`` seconds to finish
+        (``None``: the node's own 5) before they are cancelled. Idempotent.
         It stops even if the caller is cancelled meanwhile; that cancellation
         propagates once the lock is released."""
         if self._stopped:
             return
         self._stopped = True
         try:
-            await to_its_end(self._node.stop(flush=flush))
+            await to_its_end(self._node.stop(flush=flush, grace=grace))
         finally:
             self._address = None
 

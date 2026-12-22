@@ -431,10 +431,12 @@ class EmbeddedHost:
                     await adapter.drain(window)
             except asyncio.CancelledError:
                 if runtime is not None:
-                    await runtime.stop(flush=0)  # hurried: no flush, but stopped
+                    # Hurried: no flush, but stopped.
+                    await runtime.stop(flush=0, grace=0)
                 raise
             if runtime is not None:
-                await runtime.stop(flush=window)
+                # No grace: the handlers have had theirs, the drain.
+                await runtime.stop(flush=window, grace=0)
         finally:
             self._stopping = None
             if runtime is None or not runtime.running:
