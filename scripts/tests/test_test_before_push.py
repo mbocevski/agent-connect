@@ -213,6 +213,8 @@ def test_failing_tests_record_nothing_and_fail_the_script(checkout: Checkout) ->
     result = checkout.run(JUST_STATUS="1")
     assert result.returncode == 1
     assert "fast-tests: failed (exit 1)" in result.stdout
+    # The run's whole output, a failing test's own error with it.
+    assert "the tests' own output" in result.stdout
     assert not checkout.marker.exists()
 
 

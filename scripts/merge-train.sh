@@ -181,6 +181,24 @@ stop() {
 step() { echo "#$pr ${head:0:12} $1: $2"; }
 show_log() { tail -n 20 "$log" >&2; }
 
+# After a failed test run: the end of its log only names what failed. So first
+# what the failing tests said (pytest's FAILURES and ERRORS sections, and each
+# Rust panic), capped, then the end, and the whole log kept and named.
+show_test_log() {
+    local kept
+    awk '
+        /^=+ (FAILURES|ERRORS) =+$/ { section = 1 }
+        /^=+ (warnings summary|short test summary info|reproduce with|tests coverage|slowest )/ { section = 0 }
+        /panicked at / { after = 15 }
+        section { print; next }
+        after > 0 { print; after-- }
+    ' "$log" | head -n 200 >&2 || true
+    show_log
+    if kept="$(mktemp "${TMPDIR:-/tmp}/ac-train-failed.XXXXXX")" && cp "$log" "$kept"; then
+        echo "the whole output: $kept" >&2
+    fi
+}
+
 # Sets state, draft, base, branch, head and merge_state; fails if gh does.
 view() {
     local json
@@ -874,7 +892,7 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
             git push "$remote" "HEAD:refs/heads/$name"
     ) >"$log" 2>&1 </dev/null || status=$?
     if [[ "$status" == 3 ]]; then
-        show_log
+        show_test_log
         stop_batch "the fast tier failed on $name; nothing was pushed"
     elif [[ "$status" != 0 ]]; then
         show_log
