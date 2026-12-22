@@ -97,7 +97,7 @@ class StoredDeduper(Deduper):
     @override
     def claim(self, key: str) -> bool:
         store = self._handled()
-        if key in store or not super().claim(key):
+        if key in store or key in self._unrecorded or not super().claim(key):
             return False
         self._claims[key] = store
         return True

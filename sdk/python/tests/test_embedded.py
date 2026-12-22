@@ -7,7 +7,7 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
 import pytest
 
@@ -22,6 +22,7 @@ from agentconnect_sdk import (
     Message,
     SchemaTooNewError,
 )
+from agentconnect_sdk.dedupe import DEFAULT_CAPACITY
 from agentconnect_sdk.embedded import (
     ADAPTER_NAME,
     EmbeddedHost,
@@ -245,6 +246,25 @@ async def test_a_message_whose_handling_isnt_recorded_is_neither_stuck_nor_run_a
     assert await agent.dispatch(second) == "handled"
     assert seen == ["m1", "m2"]
     assert ids.kept == {idempotency_key(first), idempotency_key(second)}
+
+
+def test_an_id_that_could_never_be_recorded_is_still_not_claimed_again() -> None:
+    """Its write fails every time while so many others succeed that memory's
+    newest ids no longer hold it."""
+
+    class RefusesOne(FailingIds):
+        @override
+        def add(self, key: str) -> None:
+            if key == "bad":
+                raise RuntimeError(key)
+            super().add(key)
+
+    ids = RefusesOne()
+    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    for key in ("bad", *(f"m{n}" for n in range(DEFAULT_CAPACITY + 1))):
+        assert dedupe.claim(key)
+        dedupe.done(key)
+    assert not dedupe.claim("bad")
 
 
 def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
