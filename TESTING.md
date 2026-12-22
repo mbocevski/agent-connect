@@ -635,7 +635,10 @@ scenarios are in `harness/tests/`.
   `core-py`. `uv sync` builds the development `agentconnect-core` with it
   (`[tool.uv.config-settings-package]` in `pyproject.toml`); the release
   and reproducible wheels are built with maturin without it, and
-  `scripts/check_wheel_hooks.py` fails a wheel that exports one.
+  `scripts/check_wheel_hooks.py` fails a wheel that exports one. A new hook's
+  name goes on a line of its own in `scripts/wheel-test-hooks.txt`, in byte
+  order (a test keeps the file sorted), so two pull requests that add hooks
+  don't conflict.
 - **A Rust node's log records.** With `AC_TEST_NODE_LOG=1` in the
   environment of a test run, every record a Rust node logs at info or
   above goes to stderr as one JSON line, which pytest shows for a failed
