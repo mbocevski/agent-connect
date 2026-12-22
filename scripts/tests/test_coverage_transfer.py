@@ -4,6 +4,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 _spec = importlib.util.spec_from_file_location(
     "coverage_transfer", Path(__file__).resolve().parents[1] / "coverage_transfer.py"
 )
@@ -160,8 +162,6 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
     }
     tests = dict.fromkeys(set(entries) - {"test_k.py::test_extra"} | {"test_k.py::test_new"}, "")
     assert cm.problems(entries, tests, rust, harness, tmp_path) == [
-        "test_k.py::test_new: not mapped (just coverage-map --write)",
-        "test_k.py::test_extra: no longer python_internal (just coverage-map --write)",
         "test_k.py::test_empty: covered by nothing",
         "test_k.py::test_missing: runtime/src/knocks.rs::gone isn't a Rust test, a harness "
         "scenario or a testdata case",
@@ -170,6 +170,10 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
         "test_k.py::test_gap: gap without a note",
         "test_k.py::test_cli: rewrite without a note",
         "test_k.py::test_odd: unknown status 'done'",
+    ]
+    assert cm.unlisted(entries, tests) == [
+        "test_k.py::test_new: not in the map, so unreviewed",
+        "test_k.py::test_extra: no longer needs an entry",
     ]
     assert cm.counts(entries) == {
         "unreviewed": 1,
@@ -254,3 +258,175 @@ def test_a_reference_outside_testdata_or_without_a_case_doesnt_resolve(tmp_path:
 
 def test_an_unknown_argument_is_a_usage_error() -> None:
     assert cm.main(["--nope"]) == 2
+
+
+SCENARIOS = """\
+import pytest
+
+pytestmark = pytest.mark.rust_wired
+
+TCP = pytest.mark.rust_pending("no TCP")
+OVER = [pytest.param("unix"), pytest.param("tcp", marks=TCP)]
+
+
+async def test_on_the_node(cluster):
+    pass
+
+
+@pytest.mark.hosts("daemon", "embedded")
+def test_kept_to_python(cluster):
+    pass
+
+
+@pytest.mark.hosts("daemon", "rust")
+async def test_on_both(cluster):
+    pass
+
+
+@pytest.mark.rust_pending("not ported")
+async def test_pending(cluster):
+    pass
+
+
+@TCP
+async def test_pending_by_name(cluster):
+    pass
+
+
+@pytest.mark.parametrize("over", OVER)
+async def test_pending_by_a_parameter(cluster, over):
+    pass
+
+
+def helper():
+    pass
+"""
+
+
+def test_a_wired_files_scenario_is_off_the_node_only_when_marked() -> None:
+    assert cm.off_node(SCENARIOS) == {
+        "test_kept_to_python": "hosts daemon, embedded",
+        "test_pending": "rust_pending",
+        "test_pending_by_name": "rust_pending",
+        "test_pending_by_a_parameter": "rust_pending",
+    }
+
+
+def test_a_files_hosts_mark_holds_unless_a_test_has_its_own() -> None:
+    source = (
+        "import pytest\n"
+        'pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon")]\n'
+        "def test_a(cluster): pass\n"
+        '@pytest.mark.hosts("rust")\n'
+        "def test_b(cluster): pass\n"
+    )
+    assert cm.off_node(source) == {"test_a": "hosts daemon"}
+
+
+def test_nothing_of_an_unwired_file_is_on_the_node() -> None:
+    assert cm.off_node("def test_a(): pass\nasync def test_b(cluster): pass\n") == {
+        "test_a": "not wired",
+        "test_b": "not wired",
+    }
+
+
+def _mapped(*tests: str) -> dict[str, str]:
+    return dict.fromkeys(tests, "not wired")
+
+
+def test_the_harness_map_is_written_by_area_and_checks(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one", "test_mcp.py::test_two")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["groups.toml", "mcp.toml"]
+    files = cm.load_harness(tmp_path)
+    assert files["groups"]["test_floor.py::test_one"]["why"] == "not wired"
+    assert cm.harness_problems(files, tests, {}, {}) == []
+
+
+def test_a_test_that_isnt_mapped_is_unreviewed_and_fails_nothing(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one", "test_mcp.py::test_two")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    added = tests | _mapped("test_new.py::test_x")
+    assert cm.harness_problems(files, added, {}, {}) == []
+    listed = cm.harness_entries(files)
+    assert cm.unlisted(listed, added) == ["test_new.py::test_x: not in the map, so unreviewed"]
+    assert cm.counts(cm.current(listed, added))["unreviewed"] == 3
+
+
+def test_an_entry_of_a_test_that_is_gone_fails_nothing(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one", "test_mcp.py::test_two")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    files["groups"]["test_floor.py::test_one"] |= {
+        "status": "covered",
+        "covered_by": ["runtime/src/a.rs::gone"],
+    }
+    left = _mapped("test_mcp.py::test_two")
+    assert cm.harness_problems(files, left, {}, {}) == []
+    assert cm.unlisted(cm.harness_entries(files), left) == [
+        "test_floor.py::test_one: no longer needs an entry"
+    ]
+
+
+def test_cover_that_names_no_test_fails(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    files["groups"]["test_floor.py::test_one"] |= {
+        "status": "covered",
+        "covered_by": ["runtime/src/a.rs::gone"],
+    }
+    (found,) = cm.harness_problems(files, tests, {}, {})
+    assert "isn't a Rust test" in found
+
+
+def test_an_entry_in_two_files_fails(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    (found,) = cm.harness_problems(files | {"mcp": files["groups"]}, tests, {}, {})
+    assert found == "test_floor.py::test_one: in groups.toml and mcp.toml"
+
+
+def test_a_file_with_no_area_is_written_unsorted(tmp_path: Path) -> None:
+    cm.write_harness(_mapped("test_new.py::test_x"), {}, {}, out=tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ["unsorted.toml"]
+
+
+def test_strict_demands_that_nothing_is_left(capsys: pytest.CaptureFixture[str]) -> None:
+    """The committed maps still have unreviewed scenarios."""
+    assert cm.main(["--strict"]) == 1
+    assert "still unreviewed or a gap" in capsys.readouterr().err
+
+
+def test_a_scenario_off_the_node_covers_nothing(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one", "test_floor.py::test_two")
+    harness = {f"harness/tests/{t}": set() for t in [*tests, "test_floor.py::test_on_the_node"]}
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    entry = files["groups"]["test_floor.py::test_one"]
+    entry["status"] = "covered"
+    entry["covered_by"] = ["harness/tests/test_floor.py::test_on_the_node"]
+    assert cm.harness_problems(files, tests, {}, harness) == []
+    entry["covered_by"] = ["harness/tests/test_floor.py::test_two"]
+    (found,) = cm.harness_problems(files, tests, {}, harness)
+    assert "isn't a Rust test" in found
+
+
+def test_writing_the_harness_map_again_keeps_the_review(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    files["groups"]["test_floor.py::test_one"] |= {"status": "gap", "note": "show it"}
+    cm.write_harness(tests, files, {}, out=tmp_path)
+    kept = cm.load_harness(tmp_path)["groups"]["test_floor.py::test_one"]
+    assert (kept["status"], kept["note"]) == ("gap", "show it")
+    cm.write_harness({}, cm.load_harness(tmp_path), {}, out=tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_committed_harness_files_write_back_as_they_read() -> None:
+    for area, entries in cm.load_harness().items():
+        text = cm.render(entries, cm.HARNESS_HEADER.format(area=area), why="why")
+        assert tomllib.loads(text) == entries

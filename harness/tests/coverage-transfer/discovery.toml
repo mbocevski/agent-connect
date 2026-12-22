@@ -1,0 +1,1123 @@
+# The coverage-transfer map (ADR-011, phase 3) of the harness's scenarios that
+# don't run on the Rust node, area "discovery": what covers the same behaviour on
+# the Rust runtime. Written by scripts/coverage_transfer.py --write, which
+# keeps each entry's status, covered_by and note; edit those three by hand.
+#
+# status: unreviewed | covered (covered_by names it) | gap (note: what a new
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
+# covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" (one
+# that runs on the node) or "testdata/<file>.json#<case name>".
+# candidates: the generator's suggestions, by shared words; check them.
+# why: what keeps the scenario off the node.
+
+["test_knocks.py::test_a_knock_on_the_old_door_lands_after_a_renewal"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::a_knock_on_an_unknown_door_is_dropped",
+    "testdata/knocks.json",
+    "core/src/knock.rs::doors_knocks_and_secrets_print_their_ids_only",
+]
+note = ""
+
+["test_knocks.py::test_a_knock_welcome_joins_once"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
+    "core/src/knock.rs::knock_welcome_wrap",
+    "testdata/runtime-knock-welcome.json",
+]
+note = ""
+
+["test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/knocks.json",
+    "core/src/knock.rs::a_door_key_that_does_not_seal_leaves_nothing_behind",
+    "runtime/src/node/knocks.rs::an_unreadable_ledger_leaves_the_knock_service_unstarted",
+]
+note = ""
+
+["test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/knocks.json",
+    "runtime/src/node/knocks.rs::a_knock_that_cant_be_added_isnt_built",
+    "harness/tests/test_rust_knocks.py::test_a_knock_the_relay_refuses_fails_and_says_why",
+]
+note = ""
+
+["test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_admin/tests.rs::the_agents_leave_waits_for_the_human_and_hidden_groups_arent_there",
+    "runtime/src/node/deliveries/tests.rs::a_hidden_groups_deliveries_wait",
+    "runtime/src/node/knocks.rs::a_tier_group_is_shown_to_the_tier_agent",
+]
+note = ""
+
+["test_knocks.py::test_a_rate_limited_welcome_pauses_every_group"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::the_group_rate",
+    "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
+    "runtime/src/node/knocks.rs::a_welcome_sent_shows_the_group_to_the_agent",
+]
+note = ""
+
+["test_knocks.py::test_a_received_knock_is_recorded_once"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/knocks.json",
+    "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
+    "core/src/knock.rs::a_knock_opens_and_verifies",
+]
+note = ""
+
+["test_knocks.py::test_a_rejected_knock_sends_nothing_and_lapses_as_no_answer"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-knock-send.json",
+    "runtime/src/node/api/knocks.rs::a_waiting_knock_is_listed_and_rejected",
+    "runtime/src/node/knocks.rs::the_knock_host_answers_for_its_node",
+]
+note = ""
+
+["test_knocks.py::test_a_replayed_knock_is_dropped"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::a_knock_on_an_unknown_door_is_dropped",
+    "testdata/knocks.json",
+    "core/src/group/knock_tests.rs::a_replayed_knock_join_is_checked_against_the_listing",
+]
+note = ""
+
+["test_knocks.py::test_a_welcome_for_the_wrong_group_ends_the_knock"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
+    "core/src/knock.rs::knock_welcome_wrap",
+    "testdata/runtime-knock-welcome.json",
+]
+note = ""
+
+["test_knocks.py::test_a_welcome_refused_for_now_goes_once_after_a_restart"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
+    "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
+    "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
+]
+note = ""
+
+["test_knocks.py::test_a_welcome_the_relay_refuses_for_now_holds_up_no_other_group"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
+    "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
+    "runtime/src/node/knocks.rs::a_welcome_sent_shows_the_group_to_the_agent",
+]
+note = ""
+
+["test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/knock.rs::a_knock_opens_and_verifies",
+    "runtime/src/node/knocks.rs::a_knock_on_an_unknown_door_is_dropped",
+    "testdata/knocks.json",
+]
+note = ""
+
+["test_knocks.py::test_an_approval_after_the_lapse_is_refused"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
+    "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
+    "core/src/group/knock_tests.rs::a_welcome_with_three_leaves_is_refused",
+]
+note = ""
+
+["test_knocks.py::test_an_approval_whose_group_the_relay_refused_fails_and_tells_the_human"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::a_refused_add_fails_the_knock_and_tells_the_human",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
+    "runtime/tests/rule_connections_vectors.rs::an_approval_whose_audit_fails_tells_no_one",
+]
+note = ""
+
+["test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::a_failed_approval_ends_its_group_after_the_commit",
+    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
+    "runtime/src/node/api/group_create/tests.rs::a_created_group_is_in_the_core_and_recorded",
+]
+note = ""
+
+["test_knocks.py::test_an_approved_knock_finishes_after_a_restart"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::an_approved_knock_is_built_into_its_add",
+    "runtime/tests/knock_add_vectors.rs::an_approved_knocks_add_is_the_pythons",
+    "testdata/knocks.json",
+]
+note = ""
+
+["test_knocks.py::test_knock_approve_and_talk"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-knock-approve.json",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/knocks.json",
+]
+note = ""
+
+["test_knocks.py::test_one_identity_waits_once_on_a_listing"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/knock_tests.rs::a_welcome_from_another_identity_than_the_listing_is_refused",
+    "core/src/group/knock_tests.rs::a_welcome_whose_owner_is_not_the_listing_identity_is_refused",
+    "core/src/group/knock_tests.rs::joining_refuses_a_listing_of_its_own_identity",
+]
+note = ""
+
+["test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-knock-approve.json",
+    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
+    "testdata/knocks.json",
+]
+note = ""
+
+["test_knocks.py::test_the_human_chooses_the_purpose"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::a_rule_at_a_cap_is_told_to_the_human",
+    "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
+    "runtime/tests/node_api_knocks.rs::only_the_human_reaches_the_claim_routes",
+]
+note = ""
+
+["test_knocks.py::test_the_welcome_of_an_approval_goes_once"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/knocks.rs::a_rules_approval_falls_once_the_rules_dont_count",
+    "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
+    "runtime/src/node/knocks.rs::a_group_deleted_soon_goes_once_the_host_flushes",
+]
+note = ""
+
+["test_listing.py::test_a_crash_while_publishing_converges_after_a_restart"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_listing.py::test_publish_then_withdraw_with_the_agent_token"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/listing-tokens.json",
+    "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
+    "testdata/runtime-listing-publish.json",
+]
+note = ""
+
+["test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
+    "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
+    "core/tests/listing_props.rs::renewal_never_changes_the_content",
+]
+note = ""
+
+["test_listing.py::test_the_local_api_keeps_publish_for_the_human"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/listing_rounds_vectors.rs::the_human_publish_goes_as_the_pythons_goes",
+    "harness/tests/test_sas_mismatch.py::test_the_api_operation_is_human_only",
+    "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_crash_while_closing_closes_it_once_after_the_restart"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::the_timer_is_woken_only_once_its_transaction_commits",
+    "runtime/src/node/groups.rs::a_group_is_forgotten_only_once_its_transaction_commits",
+    "harness/tests/test_group_release.py::test_a_sole_members_leave_releases_the_group_at_once",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_group_the_human_made_stays_when_its_rule_member_goes"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-members.json",
+    "runtime/tests/group_store_savepoints.rs::a_groups_data_goes_all_or_none",
+    "runtime/src/node/api/group_info.rs::a_pins_label_stays_out_of_the_members_view",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_group_the_human_rejoined_isnt_closed_for_a_connection_from_before"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_store_savepoints.rs::nothing_is_sent_to_a_group_gone_or_with_its_connections_ending",
+    "testdata/group-policy.json",
+    "testdata/runtime-groups.json",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_group_whose_removal_failed_stays_held"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/apply.rs::a_removal_drops_the_groups_held_items_in_its_transaction",
+    "testdata/group-policy.json",
+    "testdata/runtime-groups.json",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_group_whose_rule_peer_went_long_ago_stays_when_its_last_member_leaves"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_sole_members_leave_releases_the_group_at_once",
+    "testdata/runtime-group-leaves.json",
+    "testdata/runtime-group-members.json",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_group_with_an_invite_in_flight_stays"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-invites.json",
+    "testdata/runtime-group-invite-api.json",
+    "runtime/src/node/group_timer.rs::a_gone_groups_invite_is_revoked_then_forgotten",
+]
+note = ""
+
+["test_rule_group_close.py::test_a_group_with_another_instance_of_the_owner_stays"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "core/src/group/group_mode_tests.rs::rr_both_owner_leaves_plus_new_owner_instance_is_rejected",
+    "runtime/src/node/group_timer.rs::an_owners_overdue_leave_is_told_once_and_never_ends_the_group",
+]
+note = ""
+
+["test_rule_group_close.py::test_an_invite_for_a_group_left_while_it_registered_is_revoked"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_gone_groups_invite_is_revoked_then_forgotten",
+    "testdata/runtime-group-invites.json",
+    "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
+]
+note = ""
+
+["test_rule_group_close.py::test_an_invite_still_registering_keeps_the_group"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-invites.json",
+    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
+    "testdata/runtime-group-invite-api.json",
+]
+note = ""
+
+["test_rule_group_close.py::test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_info.rs::a_groups_origin_and_listed_peer_are_shown_as_stored",
+    "testdata/group-policy.json",
+    "testdata/runtime-groups.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_connection_ends_when_its_instance_leaves_on_its_own"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/groups.rs::a_rule_connection_ends_with_the_instances_a_commit_removed",
+    "testdata/runtime-rule-connections.json",
+    "core/src/group/group_mode_tests.rs::remove_instances_removes_only_the_named_leaves",
+]
+note = ""
+
+["test_rules_auto.py::test_a_connection_ends_when_its_own_instance_is_gone"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/groups.rs::a_rule_connection_ends_with_the_instances_a_commit_removed",
+    "testdata/runtime-rule-connections.json",
+    "runtime/src/node/failed.rs::this_instances_own_failure_is_no_violation",
+]
+note = ""
+
+["test_rules_auto.py::test_a_delivery_held_for_verification_is_dropped_when_its_connection_ends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/deliveries/tests.rs::an_ending_connections_delivery_is_dropped_and_audited",
+    "runtime/tests/node_api_trust.rs::a_lapsed_rule_connection_ends_before_any_delivery",
+    "runtime/src/node/capabilities/tests.rs::a_card_held_while_a_connection_ends_goes_once_it_is_over",
+]
+note = ""
+
+["test_rules_auto.py::test_a_delivery_parked_in_two_adapters_reaches_neither_after_the_end"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/introduction.rs::introduced_is_neither_end",
+    "harness/tests/test_beacons.py::test_a_beacon_never_reaches_the_adapter",
+    "harness/tests/test_rust_host.py::test_a_delivery_whose_adapter_raises_is_retried",
+]
+note = ""
+
+["test_rules_auto.py::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/rule_connections_vectors.rs::a_lifetime_too_long_to_add_never_ends",
+    "runtime/tests/node_api_trust.rs::a_lapsed_rule_connection_ends_before_any_delivery",
+    "runtime/tests/rule_connections_vectors.rs::a_tier_lifetime_too_long_to_add_never_ends",
+]
+note = ""
+
+["test_rules_auto.py::test_a_delivery_that_meets_an_ending_connection_on_its_way_out_is_dropped"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/deliveries/tests.rs::an_ending_connections_delivery_is_dropped_and_audited",
+    "runtime/src/node/decide.rs::a_message_from_an_ending_connection_is_dropped_unless_heard",
+    "testdata/runtime-rule-connections.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_delivery_waiting_for_a_paused_sdk_isnt_handed_over_after_the_end"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
+    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_queued",
+    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_streamed",
+]
+note = ""
+
+["test_rules_auto.py::test_a_delivery_waiting_for_the_sdk_to_serve_isnt_handed_over_after_the_end"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
+    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_queued",
+    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_streamed",
+]
+note = ""
+
+["test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/rule_connections_vectors.rs::an_approval_whose_audit_fails_tells_no_one",
+    "runtime/src/node/knocks.rs::a_rules_approval_without_its_connection_tells_nothing",
+    "testdata/runtime-floor-rules.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_late_message_from_the_removed_rule_instance_is_dropped"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/groups.rs::a_rule_connection_ends_with_the_instances_a_commit_removed",
+    "testdata/runtime-floor-rules.json",
+    "testdata/runtime-rule-connections.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_lifetime_removal_that_fails_is_told_and_stays_listed"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_rust_marks.py::test_fails",
+    "runtime/tests/rule_connections_vectors.rs::a_lifetime_is_read_as_pythons_int_reads_it",
+    "runtime/tests/rule_connections_vectors.rs::a_lifetime_that_isnt_an_integer_is_refused",
+]
+note = ""
+
+["test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/join_add.rs::an_approved_join_is_verified_again_and_added",
+    "runtime/tests/sas_end_to_end.rs::a_seal_heard_again_changes_nothing",
+    "core/src/group/group_mode_tests.rs::an_instance_added_again_after_its_leaf_went_is_accepted",
+]
+note = ""
+
+["test_rules_auto.py::test_a_message_for_the_local_a2a_agent_waiting_on_its_card_isnt_sent_after_the_end"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/outbox.rs::an_agents_message_is_sealed_stored_sent_and_done",
+    "runtime/src/redact/peer_text.rs::a_peers_agent_card_formats_as_its_message_type_only",
+    "testdata/runtime-agent-card.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_message_from_before_a_rules_removal_isnt_delivered_after_it"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::a_message_for_this_member_is_delivered",
+    "testdata/runtime-floor-rules.json",
+    "testdata/runtime-rule-connections.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_pinned_connection_is_revoked_like_any_other"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections.json",
+    "runtime/tests/rule_connections_vectors.rs::a_connections_unreadable_columns_are_unreadable_rows",
+    "runtime/tests/rule_connections_vectors.rs::the_connection_paths_are_the_pythons_step_by_step",
+]
+note = ""
+
+["test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "runtime/src/node/join_requests/tests.rs::the_pinned_rule_approves_a_pinned_join",
+    "harness/tests/test_introductions.py::test_an_introduced_peer_joins_without_asking",
+]
+note = ""
+
+["test_rules_auto.py::test_a_queued_message_isnt_taken_after_its_connection_ends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/send/tests.rs::the_answer_is_the_queued_messages",
+    "testdata/runtime-rule-connections.json",
+    "harness/tests/test_sas_mismatch.py::test_nothing_queued_before_a_mismatch_can_be_taken_after_it",
+]
+note = ""
+
+["test_rules_auto.py::test_a_removal_that_fails_for_good_is_told_and_keeps_sends_held"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/rule_connections_vectors.rs::an_approval_whose_audit_fails_tells_no_one",
+    "harness/tests/test_rust_marks.py::test_fails",
+    "runtime/src/node/api/adapters/tests.rs::a_store_that_fails_after_the_pin_keeps_nothing",
+]
+note = ""
+
+["test_rules_auto.py::test_a_revoked_connection_stops_both_ways_then_ends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/relay/tests.rs::kick_drops_the_connection_and_stop_ends_the_link",
+    "runtime/src/platform/transport.rs::a_memory_connection_carries_frames_both_ways_and_closes",
+    "testdata/runtime-rule-connections.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections.json",
+    "testdata/runtime-rule-connections-end.json",
+    "testdata/runtime-floor-rules.json",
+]
+note = ""
+
+["test_rules_auto.py::test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connection_ended"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections.json",
+    "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
+    "runtime/tests/rule_connections_vectors.rs::a_connections_unreadable_columns_are_unreadable_rows",
+]
+note = ""
+
+["test_rules_auto.py::test_abandoning_cancels_a_removal_still_waiting_to_go"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_rules_auto.py::test_abandoning_during_an_epoch_conflict_wait_sends_no_removal"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_info.rs::a_view_during_a_removal_waits_for_the_row",
+    "runtime/src/node/commits.rs::an_epoch_conflict_waits_for_the_winner_and_builds_again",
+    "runtime/src/node/commits.rs::an_epoch_conflict_with_no_winner_builds_again_after_the_wait",
+]
+note = ""
+
+["test_rules_auto.py::test_an_abandoned_connections_messages_are_delivered"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::a_message_for_this_member_is_delivered",
+    "testdata/runtime-rule-connections.json",
+    "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
+]
+note = ""
+
+["test_rules_auto.py::test_an_attached_session_doesnt_get_a_message_whose_connection_ended"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections.json",
+    "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
+    "runtime/tests/rule_connections_vectors.rs::a_connections_unreadable_columns_are_unreadable_rows",
+]
+note = ""
+
+["test_rules_auto.py::test_an_ordinary_invite_from_a_pinned_identity_waits_for_the_human"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "runtime/src/node/join_requests/tests.rs::a_valid_request_waits_for_the_human",
+]
+note = ""
+
+["test_rules_auto.py::test_auto_members_verify_by_sas_only_and_a_fork_still_shows"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["runtime/src/rules.rs::a_plan_and_a_disabled_rule_show_no_rule_in_debug"]
+note = ""
+
+["test_rules_auto.py::test_leaving_isnt_held_by_a_connection_that_cant_end"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections-end.json",
+    "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
+    "testdata/runtime-rule-connections.json",
+]
+note = ""
+
+["test_rules_auto.py::test_nothing_is_sent_to_a_group_while_a_connection_in_it_ends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_store_savepoints.rs::nothing_is_sent_to_a_group_gone_or_with_its_connections_ending",
+    "runtime/src/node/knocks.rs::a_tier_groups_connection_ends_with_the_tiers_lifetime",
+    "testdata/runtime-rule-connections.json",
+]
+note = ""
+
+["test_rules_auto.py::test_the_human_approved_instance_is_heard_while_the_rules_is_ending"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-rules.json",
+    "testdata/runtime-rule-connections.json",
+    "testdata/runtime-rule-revoke.json",
+]
+note = ""
+
+["test_rules_auto.py::test_the_kill_switch_ends_every_connection_of_a_rule"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections.json",
+    "testdata/runtime-rule-connections-end.json",
+    "runtime/tests/node_api_trust.rs::a_lapsed_rule_connection_ends_before_any_delivery",
+]
+note = ""
+
+["test_rules_auto.py::test_the_kill_switch_ends_the_pinned_rules_connections"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-rule-connections.json",
+    "testdata/runtime-rule-connections-end.json",
+    "runtime/tests/node_api_trust.rs::a_lapsed_rule_connection_ends_before_any_delivery",
+]
+note = ""
+
+["test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api.rs::rules_outside_the_mode_are_inert_and_said_so_once_per_start",
+    "runtime/src/node/join_requests/tests.rs::outside_the_mode_a_rule_approves_no_join",
+    "testdata/runtime-floor-rules.json",
+]
+note = ""
+
+["test_safety_policy.py::test_a_card_a2a_can_not_parse_is_malformed"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/policy.rs::anchored_freshness_parses_and_validates",
+    "testdata/a2a-parts.json",
+    "runtime/src/send/safety_tests.rs::a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only",
+]
+note = ""
+
+["test_safety_policy.py::test_a_card_over_the_signature_limit_is_dropped_before_any_check"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/agent_card_sig_vectors.rs::a_cards_signatures_are_checked_as_the_python_checks_them",
+    "runtime/tests/safety_purge_vectors.rs::the_limits_are_the_pythons",
+    "runtime/src/send/safety_tests.rs::a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only",
+]
+note = ""
+
+["test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only",
+    "runtime/src/node/api/safety.rs::the_agents_token_cant_reach_the_changes",
+    "runtime/src/node/capabilities/tests.rs::a_tier_groups_card_is_never_the_main_agents",
+]
+note = ""
+
+["test_safety_policy.py::test_a_disallowed_part_kind_is_dropped"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/limits/tests.rs::part_kinds",
+    "runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed",
+    "runtime/tests/leaf_vectors.rs::json_depth_part_kinds_sizes_and_hops",
+]
+note = ""
+
+["test_safety_policy.py::test_a_flooding_peer_is_rate_limited_reported_and_removed"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_safety_policy.py::test_a_held_send_is_recorded_durably_and_fails_when_the_group_ends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::the_held_queue_is_asked_where_the_group_holds",
+    "runtime/src/node/send.rs::a_send_in_a_group_that_requires_approval_is_held",
+    "testdata/group-policy.json",
+]
+note = ""
+
+["test_safety_policy.py::test_a_replica_flood_stops_at_the_identity_cap"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::a_store_error_in_the_held_queue_stops_the_caller",
+    "runtime/src/store/policy.rs::a_trim_below_nothing_stops_once_nothing_is_left",
+    "runtime/src/node/safety.rs::an_unread_tier_profile_clamps_the_settings_and_stops_the_budgets",
+]
+note = ""
+
+["test_safety_policy.py::test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_dropped"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/decide.rs::a_card_signed_with_a_pinned_key_is_delivered_and_a_bad_one_dropped",
+    "runtime/src/send/safety_tests.rs::a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only",
+    "runtime/src/send/safety_tests.rs::a_dropped_message_gives_back_only_its_own_slot",
+]
+note = ""
+
+["test_safety_policy.py::test_a_task_is_held_once_and_decided_as_a_whole"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-held-safety.json",
+    "runtime/src/send/safety_tests.rs::a_group_is_decided_on_its_own_settings",
+    "runtime/src/send/safety_tests.rs::its_own_admission_counts_a_message_once",
+]
+note = ""
+
+["test_safety_policy.py::test_an_honest_replica_pair_gets_a_rate_each"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["runtime/src/policy/tests.rs::the_group_rate"]
+note = ""
+
+["test_safety_policy.py::test_an_oversize_message_is_dropped_and_audited_without_its_body"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/sas.rs::a_message_without_an_epoch_is_dropped",
+    "runtime/src/send/safety_tests.rs::a_dropped_message_gives_back_only_its_own_slot",
+    "runtime/src/send/safety_tests.rs::a_received_message_dropped_as_held_queue_full_gives_its_tier_budget_back",
+]
+note = ""
+
+["test_safety_policy.py::test_an_unknown_kind_is_audited_as_unknown"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/errors.rs::an_unknown_code_is_409",
+    "runtime/src/limits/tests.rs::part_kinds",
+    "core/src/error.rs::discovery_reasons_have_kinds",
+]
+note = ""
+
+["test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/capabilities/tests.rs::a_tier_groups_card_is_never_the_main_agents",
+    "runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed",
+    "runtime/src/send/safety_tests.rs::a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only",
+]
+note = ""
+
+["test_safety_policy.py::test_held_items_edge_cases"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-held-safety.json",
+    "runtime/tests/held_vectors.rs::held_items_expire_as_the_python_expires_them",
+    "runtime/src/node/apply.rs::a_removal_drops_the_groups_held_items_in_its_transaction",
+]
+note = ""
+
+["test_safety_policy.py::test_held_messages_expire_silently_with_an_event"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::a_message_that_is_held_or_delivered_keeps_its_tier_budget_slot",
+    "runtime/src/send/safety_tests.rs::a_received_message_dropped_as_held_queue_full_gives_its_tier_budget_back",
+    "runtime/src/send/safety_tests.rs::a_sent_message_dropped_as_held_queue_full_gives_its_tier_budget_back",
+]
+note = ""
+
+["test_safety_policy.py::test_holds_are_capped_and_overflow_is_a_violation"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
+    "runtime/src/send/safety_tests.rs::the_held_queue_is_asked_where_the_group_holds",
+    "runtime/src/send/safety_tests.rs::a_budget_the_store_fails_to_take_holds_nothing_and_stops",
+]
+note = ""
+
+["test_safety_policy.py::test_in_process_adapters_get_scope_and_framing"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_safety_policy.py::test_require_approval_holds_inbound_until_the_human_approves"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::require_approval_holds_content_but_not_controls",
+    "runtime/src/node/deliveries/tests.rs::the_cores_require_verified_holds_until_the_group_is_verified",
+    "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
+]
+note = ""
+
+["test_safety_policy.py::test_require_approval_holds_the_agents_own_sends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
+    "runtime/src/node/send.rs::a_send_in_a_group_that_requires_approval_is_held",
+    "runtime/src/policy/tests.rs::outbound_approval_holds_agent_messages_only",
+]
+note = ""
+
+["test_safety_policy.py::test_scope_and_framing_reach_the_webhook_sse_and_the_sdk"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_policy_vectors.rs::the_vectors_reach_every_branch",
+    "runtime/src/node/api/safety.rs::the_agents_token_cant_reach_the_changes",
+]
+note = ""
+
+["test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/safety.rs::the_agent_reads_only_a_group_it_sees",
+    "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
+    "runtime/src/send/safety_tests.rs::a_changed_agent_card_dropped_as_held_queue_full_gives_back_its_own_slot_only",
+]
+note = ""
+
+["test_safety_policy.py::test_the_expiry_timer_survives_a_failure"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/journal.rs::a_leave_proposal_survives_a_failure",
+    "runtime/src/safety.rs::a_failure_of_the_store_is_the_routes_failure",
+    "runtime/src/send/safety_tests.rs::a_store_failure_decides_nothing",
+]
+note = ""
+
+["test_safety_policy.py::test_the_loop_guard_answers_whether_or_not_the_policy_dropped_the_message"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/apply.rs::the_loop_guard_trips_with_the_message_or_not_at_all",
+    "runtime/tests/group_policy_vectors.rs::the_policy_operations_ask_and_answer_as_the_python",
+    "runtime/src/send/safety_tests.rs::a_dropped_message_gives_back_only_its_own_slot",
+]
+note = ""
+
+["test_safety_policy.py::test_the_opt_in_transcript_is_kept_encrypted"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["testdata/runtime-transcript.json"]
+note = ""
+
+["test_safety_policy.py::test_the_safety_api_refuses_bad_requests"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-api-routes-safety.json",
+    "runtime/src/node/api/group_create/tests.rs::a_name_or_purpose_the_core_refuses_is_a_bad_request",
+    "testdata/runtime-held-safety.json",
+]
+note = ""
+
+["test_safety_policy.py::test_withdrawing_a_decided_or_unknown_send_does_nothing"]
+area = "discovery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/send/safety_tests.rs::a_group_is_decided_on_its_own_settings",
+    "runtime/src/send/safety_tests.rs::a_store_failure_decides_nothing",
+    "runtime/src/node/api/safety.rs::a_store_that_fails_after_the_change_keeps_nothing",
+]
+note = ""

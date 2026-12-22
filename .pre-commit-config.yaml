@@ -192,10 +192,10 @@ repos:
         pass_filenames: false
       - id: coverage-map
         priority: 10
-        name: python_internal tests mapped to their Rust coverage (daemon/tests/coverage-transfer.toml)
+        name: Python-only tests mapped to their Rust coverage (coverage-transfer)
         language: system
         entry: uv run --no-project python scripts/coverage_transfer.py
-        files: ^(daemon/tests/(contract|coverage-transfer)\.toml|scripts/coverage_transfer\.py)$
+        files: ^(daemon/tests/(contract|coverage-transfer)\.toml|harness/tests/(test_[^/]*\.py|coverage-transfer/[^/]*\.toml)|scripts/coverage_transfer\.py)$
         pass_filenames: false
       - id: ty
         priority: 20

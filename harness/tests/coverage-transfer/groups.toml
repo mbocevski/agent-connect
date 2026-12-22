@@ -1,0 +1,1700 @@
+# The coverage-transfer map (ADR-011, phase 3) of the harness's scenarios that
+# don't run on the Rust node, area "groups": what covers the same behaviour on
+# the Rust runtime. Written by scripts/coverage_transfer.py --write, which
+# keeps each entry's status, covered_by and note; edit those three by hand.
+#
+# status: unreviewed | covered (covered_by names it) | gap (note: what a new
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
+# covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" (one
+# that runs on the node) or "testdata/<file>.json#<case name>".
+# candidates: the generator's suggestions, by shared words; check them.
+# why: what keeps the scenario off the node.
+
+["test_floor.py::test_a_copy_never_carries_a_grant_the_sender_takes_back"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_rolled_back_transaction_keeps_no_copy_or_grant",
+    "runtime/src/node/floor.rs::a_grant_is_never_held_for_approval",
+    "runtime/src/node/floor.rs::a_grant_that_needs_a_copy_queues_one",
+]
+note = ""
+
+["test_floor.py::test_a_counter_out_of_range_is_a_malformed_grant"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+    "runtime/src/node/floor.rs::a_grant_is_never_held_for_approval",
+]
+note = ""
+
+["test_floor.py::test_a_grant_after_a_moderator_change_is_judged_in_its_epoch"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_grant_without_its_epoch_fails_the_message",
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+]
+note = ""
+
+["test_floor.py::test_a_grant_after_an_owner_transfer_is_refused_everywhere"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_grant_whose_inner_claims_the_owner_from_a_stranger_is_refused",
+    "runtime/src/node/floor.rs::a_grant_to_seal_that_isnt_an_object_is_refused",
+    "testdata/runtime-floor-grant.json",
+]
+note = ""
+
+["test_floor.py::test_a_grant_after_the_holders_removal_is_refused_everywhere"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_grant_to_seal_that_isnt_an_object_is_refused",
+    "runtime/src/node/floor.rs::a_grant_whose_inner_claims_the_owner_from_a_stranger_is_refused",
+    "testdata/runtime-floor-grant.json",
+]
+note = ""
+
+["test_floor.py::test_a_grant_confirmed_after_a_join_is_copied_to_the_newcomer"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+    "runtime/src/node/floor.rs::a_commit_that_joins_a_newcomer_queues_it_a_copy",
+    "testdata/runtime-floor-grant.json",
+]
+note = ""
+
+["test_floor.py::test_a_group_without_floor_state_takes_grants"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_grant_without_its_epoch_fails_the_message",
+    "testdata/runtime-floor-register.json",
+]
+note = ""
+
+["test_floor.py::test_a_join_after_concurrent_grants_keeps_the_agreed_holder"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_rolled_back_transaction_keeps_no_copy_or_grant",
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+]
+note = ""
+
+["test_floor.py::test_a_late_grant_folded_with_a_drop_reaches_the_newcomer_as_nobody"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_grant_below_the_folded_bound_writes_nothing",
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+]
+note = ""
+
+["test_floor.py::test_a_late_grant_from_before_a_join_reaches_the_newcomer"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_commit_that_joins_a_newcomer_queues_it_a_copy",
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+]
+note = ""
+
+["test_floor.py::test_a_moderator_replica_on_a_lower_leaf_still_gets_and_sends_the_floor"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_floor_row_the_send_path_didnt_write_fails_alone",
+    "testdata/runtime-floor-grant.json",
+    "testdata/runtime-floor-register.json",
+]
+note = ""
+
+["test_floor.py::test_a_receivers_own_rate_limit_doesnt_change_its_floor"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "testdata/runtime-floor-register.json",
+    "testdata/runtime-floor-rules.json",
+]
+note = ""
+
+["test_floor.py::test_a_replica_does_not_switch_a_one_to_one_to_mention"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["core/src/group/group_mode_tests.rs::the_floor_switch_on_a_replica_add_is_rejected"]
+note = ""
+
+["test_floor.py::test_a_resealed_grant_replaces_its_write_and_a_failed_one_is_taken_back"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/outbox.rs::a_refused_grant_is_taken_back",
+    "runtime/src/node/floor.rs::a_grant_below_the_folded_bound_writes_nothing",
+    "runtime/src/node/floor.rs::a_rolled_back_transaction_keeps_no_copy_or_grant",
+]
+note = ""
+
+["test_floor.py::test_a_saturating_counter_is_refused_and_counters_start_again_each_epoch"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/review_t60.rs::a_message_from_two_epochs_back_is_refused",
+    "runtime/src/node/floor.rs::a_grant_to_seal_that_isnt_an_object_is_refused",
+    "runtime/src/node/floor.rs::a_grant_without_its_epoch_fails_the_message",
+]
+note = ""
+
+["test_floor.py::test_an_agents_grants_count_against_its_send_rate"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_grant_the_send_path_refuses_is_its_refusal_and_writes_nothing",
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/send/safety_tests.rs::every_message_counts_against_the_one_limiter",
+]
+note = ""
+
+["test_floor.py::test_an_older_copy_never_replaces_a_newer_one"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_confirmation_needing_a_copy_queues_one",
+    "runtime/src/node/floor.rs::a_grant_is_never_held_for_approval",
+    "runtime/src/node/floor.rs::a_grant_that_needs_a_copy_queues_one",
+]
+note = ""
+
+["test_floor.py::test_an_unpinned_floor_switches_with_the_third_identity"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::third_member_switches_floor_and_converges",
+    "core/src/group/group_mode_tests.rs::a_replica_keeps_a_one_to_one_free_and_a_third_identity_switches_it",
+    "testdata/runtime-floor-grant.json",
+]
+note = ""
+
+["test_floor.py::test_concurrent_grants_end_with_one_holder"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+    "runtime/src/node/floor.rs::a_grant_is_never_held_for_approval",
+]
+note = ""
+
+["test_floor.py::test_floor_pinned_free_survives_a_third_member"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::third_member_switches_floor_and_converges",
+    "core/src/policy.rs::floor_switch_on_third_member_is_allowed_for_the_inviter",
+    "core/src/group/group_mode_tests.rs::a_pinned_floor_is_not_switched",
+]
+note = ""
+
+["test_floor.py::test_grants_the_policy_does_not_allow_are_ignored"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/floor.rs::a_confirmed_grant_is_no_longer_pending",
+    "runtime/src/node/floor.rs::a_grant_is_never_held_for_approval",
+]
+note = ""
+
+["test_floor.py::test_the_copy_for_newcomers_is_a_daemon_control_at_hop_zero"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_commit_that_joins_a_newcomer_queues_it_a_copy",
+    "runtime/src/node/floor.rs::a_confirmation_needing_a_copy_queues_one",
+    "runtime/src/node/floor.rs::a_grant_that_needs_a_copy_queues_one",
+]
+note = ""
+
+["test_floor.py::test_the_loop_guard_holds_between_the_moderator_and_the_holder"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-loop-guard.json",
+    "runtime/src/node/apply.rs::the_loop_guard_trips_with_the_message_or_not_at_all",
+    "runtime/src/node/send.rs::a_humans_resume_resets_the_loop_guard",
+]
+note = ""
+
+["test_floor.py::test_the_moderator_grants_the_floor_and_the_holder_is_triggered"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "runtime/src/node/send.rs::a_moderated_floors_request_asks_only_its_moderator_and_holder",
+    "testdata/runtime-floor-register.json",
+]
+note = ""
+
+["test_floor.py::test_the_named_moderator_joining_gets_the_floor_from_the_owner"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-floor-grant.json",
+    "testdata/runtime-floor-register.json",
+    "testdata/runtime-floor-rules.json",
+]
+note = ""
+
+["test_floor.py::test_the_owner_may_grant_and_a_policy_change_resets_the_holder"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/floor.rs::a_grant_whose_inner_claims_the_owner_from_a_stranger_is_refused",
+    "core/src/group/tests.rs::non_owner_policy_change_is_rejected",
+    "core/tests/group.rs::owner_policy_change_round_trips",
+]
+note = ""
+
+["test_floor.py::test_two_moderator_replicas_granting_at_once_end_with_one_holder"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/identity/tests.rs::two_first_starts_at_once_end_with_the_stored_key",
+    "runtime/src/node/flush.rs::two_at_once_end_together_and_a_stop_ends_a_flush",
+    "runtime/src/node/send.rs::a_moderated_floors_request_asks_only_its_moderator_and_holder",
+]
+note = ""
+
+["test_floor.py::test_two_recopies_after_a_drop_leave_the_newcomer_with_the_others"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
+    "runtime/src/policy/tests.rs::drops",
+    "runtime/src/deliver/tests.rs::a_rewind_leaves_other_groups_cursors",
+]
+note = ""
+
+["test_group_acceptance.py::test_a_group_of_five_lives_through_every_change_and_converges"]
+area = "groups"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::update_commits_converge_and_change_sas",
+    "runtime/src/node/groups.rs::a_sas_failure_keeps_its_kind_through_the_groups",
+    "testdata/group-policy.json",
+]
+note = ""
+
+["test_group_acceptance.py::test_fork_in_a_five_member_group_shows_in_sas_runs"]
+area = "groups"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-members.json",
+    "core/tests/group.rs::two_parallel_groups_have_different_sas",
+    "core/tests/group.rs::forked_group_view_gives_different_sas",
+]
+note = ""
+
+["test_group_acceptance.py::test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pauses"]
+area = "groups"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
+    "runtime/tests/group_store_savepoints.rs::the_loop_guard_starts_again_all_or_none",
+    "runtime/tests/group_store_savepoints.rs::the_loop_guard_trips_once_until_resumed",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_commit_during_the_proposal_send_still_ends_the_leave"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_members_vectors.rs::a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_does",
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+    "core/tests/group.rs::leave_via_remove_proposal",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_frame_given_up_in_the_drain_is_not_caught_up"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+    "runtime/src/inbound/tests.rs::a_frame_without_a_message_is_never_counted_and_only_given_up",
+    "runtime/src/inbound/tests.rs::a_frame_that_keeps_failing_for_now_is_given_up_and_stays_counted",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_leave_proposes_once_when_a_commit_lands_first"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+    "runtime/src/node/group_timer.rs::the_timer_is_woken_only_once_its_transaction_commits",
+    "runtime/src/node/groups.rs::a_group_is_forgotten_only_once_its_transaction_commits",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_leave_proposes_once_when_an_update_comes_first"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::a_pending_leave_of_another_member_is_committed_first",
+    "harness/tests/test_group_release.py::test_a_sole_members_leave_releases_the_group_at_once",
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_leaver_is_never_the_one_to_commit_leaves"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_members_vectors.rs::a_leave_no_commit_completes_times_out_as_the_python_does",
+    "core/src/group/group_mode_tests.rs::a_commit_between_two_owner_replica_leaves_converges",
+    "core/src/group/group_mode_tests.rs::a_commit_carrying_every_owner_replica_leave_is_rejected",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_live_frame_given_up_after_catching_up_is_not_caught_up"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+    "runtime/src/inbound/tests.rs::a_frame_without_a_message_is_never_counted_and_only_given_up",
+    "runtime/src/inbound/tests.rs::a_frame_that_keeps_failing_for_now_is_given_up_and_stays_counted",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_removal_journalled_by_an_older_daemon_falls_back_to_the_leave"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/safety.rs::what_the_policy_keeps_falls_back_to_the_defaults_never_to_no_limit",
+    "testdata/runtime-leaves.json",
+    "testdata/runtime-older-daemon.json",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_removal_racing_a_leave_is_a_removal_for_the_leaver_too"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-leaves.json",
+    "runtime/tests/group_leave_routes_vectors.rs::a_leave_decides_as_the_pythons",
+    "runtime/tests/group_remove_routes_vectors.rs::a_removal_decides_as_the_pythons",
+]
+note = ""
+
+["test_group_leave_safety.py::test_a_sleeping_leaver_times_out_only_once_it_caught_up"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+    "runtime/src/platform/tunnel.rs::a_proxy_that_never_answers_fails_once_the_handshake_time_is_up",
+    "runtime/src/node/api/group_info.rs::a_view_waits_by_the_timers_time",
+]
+note = ""
+
+["test_group_leave_safety.py::test_an_offline_kept_owner_instance_never_times_out"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "core/src/group/group_mode_tests.rs::rr_both_owner_leaves_plus_new_owner_instance_is_rejected",
+    "runtime/src/node/group_timer.rs::an_owners_overdue_leave_is_told_once_and_never_ends_the_group",
+]
+note = ""
+
+["test_group_leave_safety.py::test_an_offline_leaver_handed_ownership_keeps_its_state"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
+    "runtime/src/node/groups.rs::a_floor_failure_keeps_its_kind",
+    "core/tests/group.rs::owner_may_leave_after_transferring_ownership",
+]
+note = ""
+
+["test_group_leave_safety.py::test_an_out_of_sync_group_does_not_retry_a_leave_commit"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-leaves.json",
+    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
+    "testdata/runtime-group-leave-routes.json",
+]
+note = ""
+
+["test_group_membership.py::test_a_dead_replica_is_removed_by_its_own_identity"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
+    "core/src/group/group_mode_tests.rs::a_replica_keeps_a_one_to_one_free_and_a_third_identity_switches_it",
+    "core/src/group/group_mode_tests.rs::only_an_admin_withdraws_and_only_its_own_counter_by_one",
+]
+note = ""
+
+["test_group_membership.py::test_a_leave_nobody_commits_ends_locally_after_the_timeout"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
+    "runtime/src/node/groups.rs::a_commit_that_removed_nobody_ends_no_connection",
+    "testdata/runtime-group-leave-timeout.json",
+]
+note = ""
+
+["test_group_membership.py::test_a_queued_proposal_that_can_no_longer_go_out_is_dropped"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-proposals.json",
+    "core/tests/group.rs::leave_via_remove_proposal",
+    "runtime/tests/group_proposal_vectors.rs::a_leave_proposal_runs_as_the_python_runs_it",
+]
+note = ""
+
+["test_group_membership.py::test_a_transfer_that_drops_the_new_owners_leave_blocks_it"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::rr_both_owner_leaves_plus_new_owner_instance_is_rejected",
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "core/tests/group.rs::owner_may_leave_after_transferring_ownership",
+]
+note = ""
+
+["test_group_membership.py::test_another_instance_of_the_leavers_identity_commits_its_leave"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::remove_instances_removes_only_the_named_leaves",
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "runtime/tests/group_members_vectors.rs::a_leave_no_commit_completes_times_out_as_the_python_does",
+]
+note = ""
+
+["test_group_membership.py::test_leaves_and_removals_converge_and_say_who"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::a_commit_between_two_owner_replica_leaves_converges",
+    "runtime/tests/group_leave_routes_vectors.rs::a_leave_decides_as_the_pythons",
+    "runtime/tests/group_remove_routes_vectors.rs::a_removal_decides_as_the_pythons",
+]
+note = ""
+
+["test_group_membership.py::test_owner_instances_leaving_at_once_keep_one_whose_leave_waits_for_a_transfer"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "core/src/group/group_mode_tests.rs::rr_both_owner_leaves_plus_new_owner_instance_is_rejected",
+    "runtime/src/node/group_timer.rs::an_owners_overdue_leave_is_told_once_and_never_ends_the_group",
+]
+note = ""
+
+["test_group_membership.py::test_the_next_member_commits_a_leave_after_the_grace_period"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::every_member_rejects_a_succession_commit_with_an_add",
+    "core/src/group/group_mode_tests.rs::removing_a_leaving_member_reports_a_leave",
+    "runtime/tests/group_members_vectors.rs::a_leave_no_commit_completes_times_out_as_the_python_does",
+]
+note = ""
+
+["test_group_membership.py::test_the_update_threshold_is_drawn_per_instance_and_epoch"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::an_update_may_not_change_its_instance_certificate",
+    "runtime/tests/update_due_vectors.rs::the_update_threshold_is_the_pythons",
+    "core/src/group/group_mode_tests.rs::remove_instances_removes_only_the_named_leaves",
+]
+note = ""
+
+["test_group_release.py::test_a_crash_in_a_sole_members_leave_releases_with_the_leave"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_sole_members_leave_releases_the_group_at_once",
+    "runtime/src/node/mismatch/tests.rs::a_sole_member_leaves_at_once",
+    "core/src/group/group_mode_tests.rs::removing_a_leaving_member_reports_a_leave",
+]
+note = ""
+
+["test_group_release.py::test_the_relays_answers_to_a_release"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_release_the_relay_cant_take_now_is_tried_again",
+    "runtime/src/node/invites.rs::a_link_is_inspected_as_its_relay_answers",
+    "runtime/tests/group_invite_api_vectors.rs::the_vectors_reach_every_answer",
+]
+note = ""
+
+["test_group_roles.py::test_a_change_queued_behind_an_own_commit_is_checked_when_built"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::own_commit_echo_confirms",
+    "runtime/src/node/api/group_admin/tests.rs::the_humans_change_is_queued_as_a_commit",
+    "core/tests/group.rs::stale_own_commit_is_not_taken_for_the_pending_one",
+]
+note = ""
+
+["test_group_roles.py::test_a_change_the_policy_already_has_fails_quietly"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy",
+    "core/tests/group.rs::owner_policy_change_round_trips",
+    "runtime/src/groups.rs::a_policy_in_a_summary_that_cant_be_read_fails",
+]
+note = ""
+
+["test_group_roles.py::test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::a_quorum_of_admins_replaces_the_owner_in_one_commit",
+    "core/src/group/group_mode_tests.rs::floor_pinned_is_changed_by_the_owner_or_an_admin_only",
+    "runtime/src/groups.rs::a_departed_role_record_that_cant_be_read_is_none_or_a_failure",
+]
+note = ""
+
+["test_group_roles.py::test_a_departed_admin_loses_the_role"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/groups.rs::a_departed_role_record_that_cant_be_read_is_none_or_a_failure",
+    "core/src/group/group_mode_tests.rs::only_an_admin_withdraws_and_only_its_own_counter_by_one",
+    "runtime/src/groups.rs::admins_that_arent_a_list_are_refused",
+]
+note = ""
+
+["test_group_roles.py::test_a_dry_run_that_fails_otherwise_is_not_a_refusal"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-refusals.json",
+    "harness/tests/test_rust_marks.py::test_fails",
+    "runtime/src/sas/run.rs::a_storage_failure_is_a_run_failure_not_a_refusal",
+]
+note = ""
+
+["test_group_roles.py::test_a_full_group_keeps_a_join_waiting_for_the_human"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
+    "runtime/src/node/groups.rs::a_sas_failure_keeps_its_kind_through_the_groups",
+    "testdata/group-policy.json",
+]
+note = ""
+
+["test_group_roles.py::test_a_grant_to_a_departed_admin_that_came_back_sticks"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/outbox.rs::a_refused_grant_is_taken_back",
+    "core/src/group/group_mode_tests.rs::only_an_admin_withdraws_and_only_its_own_counter_by_one",
+    "runtime/src/groups.rs::admins_that_arent_a_list_are_refused",
+]
+note = ""
+
+["test_group_roles.py::test_a_leaf_repeating_an_instance_id_never_passes_for_that_instance"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/groups.rs::a_removed_leaf_without_its_instance_is_corrupt",
+    "core/src/group/group_mode_tests.rs::a_repeated_instance_id_is_refused_by_the_committer_and_every_member",
+    "core/src/group/group_mode_tests.rs::a_welcome_whose_tree_repeats_an_instance_id_is_refused",
+]
+note = ""
+
+["test_group_roles.py::test_a_legacy_whole_policy_row_changes_only_require_verified"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy",
+    "core/tests/group.rs::owner_policy_change_round_trips",
+    "runtime/tests/group_policy_vectors.rs::a_request_changes_the_policy_as_the_python_says",
+]
+note = ""
+
+["test_group_roles.py::test_a_multi_use_invite_needs_one_human_approval_per_join"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::join_request_for_another_invite_or_expired_is_rejected",
+    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
+    "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
+]
+note = ""
+
+["test_group_roles.py::test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_member"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::members_may_not_remove_or_change_policy_locally",
+    "core/src/policy.rs::policy_changes_follow_roles",
+    "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy",
+]
+note = ""
+
+["test_group_roles.py::test_a_policy_change_rebuilt_after_a_conflict_keeps_the_concurrent_one"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy",
+    "core/tests/group.rs::owner_policy_change_round_trips",
+    "runtime/tests/group_policy_vectors.rs::a_request_changes_the_policy_as_the_python_says",
+]
+note = ""
+
+["test_group_roles.py::test_a_removed_member_closes_its_invites"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::removed_member_cannot_decrypt_next_epoch",
+    "runtime/src/node/group_timer.rs::a_commit_closes_invites_and_the_timer_then_revokes_them",
+    "core/tests/group.rs::grace_window_message_from_a_just_removed_member_is_delivered",
+]
+note = ""
+
+["test_group_roles.py::test_a_revocation_the_relay_refuses_for_now_is_tried_again"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_release_the_relay_cant_take_now_is_tried_again",
+    "runtime/src/node/group_timer.rs::a_revocation_the_relay_never_saw_fails_the_pass",
+    "runtime/src/node/groups.rs::a_store_failure_dropping_the_held_items_is_tried_again",
+]
+note = ""
+
+["test_group_roles.py::test_a_role_for_a_member_gone_before_the_build_is_not_given"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/groups.rs::dropping_a_gone_moderators_role_clears_the_moderator",
+    "testdata/runtime-group-members.json",
+    "runtime/tests/group_policy_vectors.rs::roles_read_as_the_python_reads_them",
+]
+note = ""
+
+["test_group_roles.py::test_a_transfer_to_a_member_on_its_way_out_is_refused"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::a_repeated_instance_id_is_refused_by_the_committer_and_every_member",
+    "testdata/runtime-group-members.json",
+    "core/tests/group.rs::a_request_from_another_mailbox_is_refused",
+]
+note = ""
+
+["test_group_roles.py::test_a_transfer_unblocks_a_leave_waiting_for_it"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/group_leave_routes_vectors.rs::a_leave_decides_as_the_pythons",
+    "testdata/runtime-group-leaves.json",
+    "core/src/group/group_mode_tests.rs::remove_instances_removes_only_the_named_leaves",
+]
+note = ""
+
+["test_group_roles.py::test_a_verification_from_before_the_upgrade_is_unknown"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/errors.rs::an_unknown_code_is_409",
+    "runtime/src/policy/tests.rs::verification_gate",
+]
+note = ""
+
+["test_group_roles.py::test_an_add_whose_welcome_is_on_its_way_counts_once"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::non_welcome_payload_is_rejected",
+    "core/src/group/group_mode_tests.rs::every_member_rejects_a_succession_commit_with_an_add",
+    "core/src/group/group_mode_tests.rs::the_floor_switch_on_a_replica_add_is_rejected",
+]
+note = ""
+
+["test_group_roles.py::test_an_admin_changes_the_floor_only"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::floor_pinned_is_changed_by_the_owner_or_an_admin_only",
+    "core/src/group/group_mode_tests.rs::a_pinned_floor_is_not_switched",
+    "core/src/group/group_mode_tests.rs::only_an_admin_withdraws_and_only_its_own_counter_by_one",
+]
+note = ""
+
+["test_group_roles.py::test_an_inviter_that_may_no_longer_invite_closes_its_invites"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/group_timer.rs::a_commit_closes_invites_and_the_timer_then_revokes_them",
+    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
+    "testdata/runtime-group-invites.json",
+]
+note = ""
+
+["test_group_roles.py::test_only_the_owner_queues_a_close"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::the_owner_may_close_and_the_human_may_resume",
+    "core/src/group/group_mode_tests.rs::every_owner_commit_raises_the_round",
+    "core/src/group/group_mode_tests.rs::a_quorum_of_admins_replaces_the_owner_in_one_commit",
+]
+note = ""
+
+["test_group_roles.py::test_only_the_owners_first_instance_in_sync_drops_departed_roles"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "runtime/src/groups.rs::drop_roles_identities_that_arent_a_list_are_refused",
+    "runtime/src/groups.rs::a_departed_role_record_that_cant_be_read_is_none_or_a_failure",
+]
+note = ""
+
+["test_group_roles.py::test_the_lifecycle_converges_after_every_step"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/journal.rs::a_commit_survives_a_failure_at_every_step_and_the_sas_converges",
+    "core/tests/group.rs::third_member_switches_floor_and_converges",
+    "core/tests/group.rs::update_commits_converge_and_change_sas",
+]
+note = ""
+
+["test_group_roles.py::test_the_owners_last_instance_hands_over_then_leaves"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/mismatch/tests.rs::the_owners_last_instance_hands_over_then_leaves",
+    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
+    "core/src/policy.rs::owner_last_instance_may_not_leave_without_a_transfer",
+]
+note = ""
+
+["test_group_roles.py::test_the_view_shows_the_policy_the_floor_and_new_instances"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::a_policy_without_floor_pinned_in_the_group_context_reads_as_unpinned",
+    "core/src/group/group_mode_tests.rs::rr_both_owner_leaves_plus_new_owner_instance_is_rejected",
+    "testdata/group-policy.json",
+]
+note = ""
+
+["test_group_roles.py::test_three_members_join_by_one_multi_use_invite_and_converge"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::third_member_switches_floor_and_converges",
+    "core/tests/group.rs::join_request_for_another_invite_or_expired_is_rejected",
+    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
+]
+note = ""
+
+["test_inbox_retention.py::test_a_row_a_pending_journal_entry_relies_on_is_kept"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/store/inbox.rs::a_groups_pending_rows_are_read_from_the_index_in_order",
+    "runtime/src/journal/tests.rs::a_welcomes_entry_is_kept_whatever_failed",
+    "core/src/group/knock_tests.rs::an_invite_journal_entry_does_not_replay_as_a_knock_join",
+]
+note = ""
+
+["test_inbox_retention.py::test_nothing_is_purged_when_the_journal_cant_be_read"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/journal_read_vectors.rs::the_journal_reads_are_the_pythons",
+    "testdata/runtime-journal-read.json",
+    "runtime/src/node/api/journal.rs::the_node_reads_its_journal_for_the_human",
+]
+note = ""
+
+["test_inbox_retention.py::test_settled_inbox_rows_go_after_the_horizon"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/retention_vectors.rs::settled_inbox_rows_are_purged_as_the_python_purges_them",
+    "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
+    "testdata/runtime-inbox.json",
+]
+note = ""
+
+["test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/instance-cert.json",
+    "harness/tests/test_api.py::test_api_checks_the_instance_hint",
+    "runtime/src/node/api/held.rs::a_release_triggers_only_what_addressed_this_instance",
+]
+note = ""
+
+["test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/api_server.rs::a_refused_peer_is_answered_before_any_read_starts",
+    "runtime/tests/node_api_trust.rs::a_sas_start_for_a_malformed_instance_is_refused",
+    "runtime/src/isolation/tests.rs::a_peer_whose_credentials_cant_be_read_is_refused_on_either_socket",
+]
+note = ""
+
+["test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/instance-cert.json",
+    "runtime/src/node/api/held.rs::a_release_triggers_only_what_addressed_this_instance",
+    "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
+]
+note = ""
+
+["test_instance_hint.py::test_free_mode_doesnt_trigger_an_instance_on_its_siblings_messages"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/instance-cert.json",
+    "runtime/src/node/api/held.rs::a_release_triggers_only_what_addressed_this_instance",
+    "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
+]
+note = ""
+
+["test_instance_hint.py::test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/send.rs::a_moderated_floors_request_asks_only_its_moderator_and_holder",
+    "runtime/src/node/decide.rs::a_moderated_floor_addresses_its_moderator_as_the_register_reads_it",
+]
+note = ""
+
+["test_instance_hint.py::test_moderated_mode_doesnt_trigger_an_instance_on_its_siblings_messages"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/instance-cert.json",
+    "runtime/src/node/api/held.rs::a_release_triggers_only_what_addressed_this_instance",
+    "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
+]
+note = ""
+
+["test_instance_hint.py::test_the_loop_guard_holds_for_hinted_replies"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-loop-guard.json",
+    "runtime/src/node/apply.rs::the_loop_guard_trips_with_the_message_or_not_at_all",
+    "runtime/src/node/send.rs::a_humans_resume_resets_the_loop_guard",
+]
+note = ""
+
+["test_instance_hint.py::test_two_instance_agent_gets_each_message_once_per_instance"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/instance-cert.json",
+    "runtime/src/identity/tests.rs::an_instance_is_made_once_and_must_be_the_identitys",
+    "runtime/src/node/delivery_queue/tests.rs::takes_at_once_never_share_a_message",
+]
+note = ""
+
+["test_introductions.py::test_the_agent_introduces_four_a_day_where_its_human_allowed_it"]
+area = "groups"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/introductions_agent_limits.rs::without_a_race_the_agent_introduces_and_counts_it",
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "runtime/tests/status_vectors.rs::the_status_is_the_pythons_for_the_human_and_the_agent",
+]
+note = ""
+
+["test_invite_uses.py::test_a_human_cannot_approve_more_than_max_uses"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/invite.rs::invite_expiry_uses_the_clock",
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "runtime/src/node/invites.rs::the_human_accepts_and_asks_to_rejoin_through_the_route",
+]
+note = ""
+
+["test_invite_uses.py::test_a_replayed_join_request_yields_one_approval"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/join-requests.json",
+    "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
+    "runtime/tests/debug_redaction.rs::a_join_request_awaiting_approval_hides_the_request",
+]
+note = ""
+
+["test_invite_uses.py::test_check_joins_tolerates_relay_trouble"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::a_connect_checks_the_joins_then_abandons_unregistered_invites",
+    "testdata/runtime-check-joins.json",
+    "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
+]
+note = ""
+
+["test_invite_uses.py::test_two_concurrent_redemptions_of_a_single_use_link"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::a_link_is_inspected_as_its_relay_answers",
+    "core/src/invite.rs::loopback_hosts_may_use_http",
+    "runtime/src/invites.rs::a_created_invite_never_shows_its_link",
+]
+note = ""
+
+["test_join_replay.py::test_a_flooded_invite_tells_the_human_and_not_the_agent"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
+    "runtime/tests/status_vectors.rs::the_status_is_the_pythons_for_the_human_and_the_agent",
+]
+note = ""
+
+["test_join_replay.py::test_a_forward_clock_jump_doesnt_purge_live_entries"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["runtime/tests/store.rs::purge_marks_move_only_forward_and_only_for_what_went"]
+note = ""
+
+["test_join_replay.py::test_a_full_ledger_drops_new_requests_and_keeps_live_ones"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/join_ledger.rs::a_full_join_ledger_refuses_without_evicting",
+    "runtime/tests/join_record_vectors.rs::every_store_or_rules_failure_fails_the_request_and_rebuilds_the_ledger",
+    "testdata/join-requests.json",
+]
+note = ""
+
+["test_join_replay.py::test_a_lapsed_request_replayed_is_dropped"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/join_requests/tests.rs::a_replayed_request_is_dropped_silently",
+    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
+    "testdata/join-requests.json",
+]
+note = ""
+
+["test_join_replay.py::test_a_rejected_request_replayed_is_dropped_silently"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/join_requests/tests.rs::a_replayed_request_is_dropped_silently",
+    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
+    "testdata/join-requests.json",
+]
+note = ""
+
+["test_join_replay.py::test_a_replay_after_a_restart_is_dropped"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
+    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
+    "core/src/knock.rs::a_knock_seen_before_is_a_replay",
+]
+note = ""
+
+["test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/join_requests/tests.rs::a_replayed_request_is_dropped_silently",
+    "core/tests/join_request_sig.rs::a_request_without_a_signature_is_refused",
+    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
+]
+note = ""
+
+["test_join_replay.py::test_a_used_up_invite_forgets_its_requests"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/join_add.rs::only_an_approving_request_with_its_invites_secret_builds",
+    "testdata/join-requests.json",
+    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
+]
+note = ""
+
+["test_join_replay.py::test_past_the_ledgers_window_the_invite_refuses_the_replay"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/join_ledger.rs::a_full_join_ledger_refuses_without_evicting",
+    "runtime/src/node/join_requests/tests.rs::a_key_package_a_pending_approval_holds_is_a_replay_past_the_ledger",
+    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
+]
+note = ""
+
+["test_limits_e2e.py::test_messages_queued_during_an_outage_are_exempt_but_a_live_flood_is_not"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/send/tests.rs::the_answer_is_the_queued_messages",
+    "runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it",
+    "runtime/tests/introductions_agent_limits.rs::a_fifth_introduction_that_lands_meanwhile_isnt_queued",
+]
+note = ""
+
+["test_limits_e2e.py::test_receivers_drop_what_breaks_the_limits"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::drops",
+    "core/src/group/tests.rs::receivers_drop_inner_sender_that_is_not_the_mls_sender",
+    "runtime/tests/directory_vectors.rs::the_limits_are_the_pythons",
+]
+note = ""
+
+["test_limits_e2e.py::test_receivers_rate_limit_a_flooding_sender"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/limits/tests.rs::rates_per_sender_and_group",
+    "runtime/src/policy/tests.rs::a_sender_override_of_no_limit_changes_no_limit",
+    "runtime/src/policy/tests.rs::a_smaller_size_limit_for_one_sender",
+]
+note = ""
+
+["test_limits_e2e.py::test_senders_refuse_to_break_the_limits"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::a_sender_override_of_no_limit_changes_no_limit",
+    "runtime/src/policy/tests.rs::a_smaller_size_limit_for_one_sender",
+    "core/src/encoding.rs::from_jcs_refuses_an_input_over_the_limit_before_parsing",
+]
+note = ""
+
+["test_loop_guard.py::test_a_hop_below_the_referenced_messages_is_raised"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
+    "runtime/src/node/decide.rs::a_dropped_messages_hop_is_read_else_the_claimed_one",
+    "runtime/src/limits/tests.rs::hop_is_a_u32",
+]
+note = ""
+
+["test_loop_guard.py::test_an_agent_resume_is_ignored"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/log.rs::spans_are_ignored",
+    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
+    "testdata/runtime-agent-card.json",
+]
+note = ""
+
+["test_loop_guard.py::test_naming_the_humans_message_does_not_reset_the_hop"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/held.rs::the_human_rejects_a_held_message",
+    "runtime/src/node/api/held.rs::the_human_reads_and_approves_a_held_message",
+    "runtime/src/node/send.rs::a_humans_resume_resets_the_loop_guard",
+]
+note = ""
+
+["test_loop_guard.py::test_replies_carry_hop_and_the_guard_pauses"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-loop-guard.json",
+    "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
+    "runtime/src/limits/tests.rs::hop_is_a_u32",
+]
+note = ""
+
+["test_loop_guard.py::test_replies_name_what_they_reply_to"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["core/src/introduction.rs::origin_names"]
+note = ""
+
+["test_rejoin.py::test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-rejoin.json",
+    "core/src/group/rejoin_tests.rs::a_rejoin_whose_welcome_is_for_another_group_is_refused",
+    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+]
+note = ""
+
+["test_rejoin.py::test_a_rejoin_resets_verification_and_tells_the_human_what_changed"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/groups/rejoin_tests.rs::a_rejoin_does_what_the_python_records",
+    "testdata/runtime-group-rejoin.json",
+    "runtime/src/node/groups/rejoin_tests.rs::a_rejoin_leaves_every_member_unverified",
+]
+note = ""
+
+["test_rejoin.py::test_a_removed_instance_invited_back_is_a_member_again"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/rejoin_tests.rs::a_removed_member_whose_state_is_gone_rejoins_the_group_it_names",
+    "runtime/src/node/api/group_admin/tests.rs::a_member_is_removed_by_a_queued_commit",
+    "runtime/src/node/groups/rejoin_tests.rs::a_rejoin_leaves_every_member_unverified",
+]
+note = ""
+
+["test_rejoin.py::test_a_send_queued_for_the_old_membership_isnt_sent_to_the_new_one"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/send_frame_vectors.rs::a_frame_is_sent_as_the_python_sends_it",
+    "runtime/src/node/groups/rejoin_tests.rs::a_roster_that_isnt_a_list_fails_the_rejoin",
+    "runtime/src/node/flush.rs::a_queued_send_goes_out_before_the_flush_ends",
+]
+note = ""
+
+["test_rejoin.py::test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/rejoin_tests.rs::a_rejoin_whose_welcome_is_for_another_group_is_refused",
+    "core/src/group/rejoin_tests.rs::a_plain_invite_to_a_group_id_in_use_is_refused",
+    "testdata/runtime-group-rejoin.json",
+]
+note = ""
+
+["test_rejoin.py::test_an_old_welcome_replayed_after_removal_brings_nobody_back"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/rejoin_tests.rs::a_rejoin_whose_welcome_is_for_another_group_is_refused",
+    "core/src/group/rejoin_tests.rs::after_a_removal_a_foreign_group_with_gs_id_is_refused",
+    "core/src/group/rejoin_tests.rs::a_rejoin_with_the_wrong_secret_or_a_tampered_welcome_replaces_nothing",
+]
+note = ""
+
+["test_rejoin.py::test_an_out_of_sync_member_rejoins_with_a_new_invite"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+    "runtime/src/node/groups/rejoin_tests.rs::a_rejoin_leaves_every_member_unverified",
+    "core/src/group/rejoin_tests.rs::a_removed_member_whose_state_is_gone_rejoins_the_group_it_names",
+]
+note = ""
+
+["test_rejoin.py::test_another_group_reusing_the_id_takes_nothing_over"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/rejoin_tests.rs::another_group_reusing_the_id_is_refused_whether_rejoining_or_not",
+    "core/src/group/rejoin_tests.rs::another_group_reusing_the_id_of_a_group_left_behind_is_refused",
+    "core/src/group/rejoin_tests.rs::a_rejoin_whose_welcome_is_for_another_group_is_refused",
+]
+note = ""
+
+["test_rejoin.py::test_the_agent_token_cant_rejoin"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/adapters/tests.rs::the_agents_token_cant_reach_the_route",
+    "runtime/src/node/api/safety.rs::the_agents_token_cant_reach_the_changes",
+    "runtime/src/node/groups/rejoin_tests.rs::a_rejoin_does_what_the_python_records",
+]
+note = ""
+
+["test_rejoin.py::test_the_human_hears_who_invited_by_identity_not_by_a_claimed_name"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+    "core/src/group/rejoin_tests.rs::a_removed_member_whose_state_is_gone_rejoins_the_group_it_names",
+    "core/src/group/rejoin_tests.rs::a_rejoin_invited_by_someone_outside_the_last_known_roster_is_refused",
+]
+note = ""
+
+["test_rejoin.py::test_the_human_revoke_holds_past_the_purge_until_the_human_approves"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/held.rs::the_human_reads_and_approves_a_held_message",
+    "runtime/src/node/deliveries/tests.rs::the_cores_require_verified_holds_until_the_group_is_verified",
+]
+note = ""
+
+["test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/relay_proxy.rs::the_relays_websocket_goes_through_the_proxy",
+    "runtime/tests/relay_proxy.rs::a_loopback_relay_never_goes_through_the_proxy",
+    "runtime/src/node/joined/tests.rs::a_group_the_store_holds_is_marked_out_of_sync",
+]
+note = ""
+
+["test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/relay_proxy.rs::the_relays_websocket_goes_through_the_proxy",
+    "runtime/src/node/joined/tests.rs::a_group_the_store_holds_is_marked_out_of_sync",
+    "runtime/tests/relay_proxy.rs::a_loopback_relay_never_goes_through_the_proxy",
+]
+note = ""
+
+["test_relay_limits.py::test_a_group_the_relay_refused_to_create_tells_the_human_and_takes_no_invites"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "testdata/relay-auth.json",
+    "testdata/relay-frames.json",
+]
+note = ""
+
+["test_relay_limits.py::test_a_leave_proposal_queued_as_a_frame_hears_unknown_group_too"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/relay-frames.json",
+    "testdata/runtime-group-leaves.json",
+    "testdata/runtime-group-proposals.json",
+]
+note = ""
+
+["test_relay_limits.py::test_a_lost_group_create_reply_leaves_the_group_in_sync"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/frames/tests.rs::a_refused_registration_leaves_the_group_out_of_sync",
+    "runtime/src/node/api/group_create/tests.rs::a_create_whose_records_fail_leaves_no_core_group",
+    "testdata/runtime-group-leaves.json",
+]
+note = ""
+
+["test_relay_limits.py::test_a_transient_refusal_of_group_create_is_tried_again"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/relay_client.rs::an_upgrade_refused_at_the_cap_is_tried_again_after_the_backoff",
+    "runtime/src/node/fresh.rs::a_failed_group_is_tried_again_and_the_others_still_step",
+    "testdata/runtime-group-refusals.json",
+]
+note = ""
+
+["test_relay_limits.py::test_not_member_for_a_group_this_instance_is_in_tells_the_human"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-members.json",
+    "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
+    "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
+]
+note = ""
+
+["test_relay_limits.py::test_other_refusals_leave_the_group_as_it_is"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
+    "runtime/src/deliver/tests.rs::a_rewind_leaves_other_groups_cursors",
+    "testdata/runtime-group-leaves.json",
+]
+note = ""
+
+["test_relay_limits.py::test_the_relay_refuses_invite_text_that_is_not_one_line_text"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/policy.rs::meta_text_is_one_line",
+    "testdata/relay-auth.json",
+    "testdata/relay-frames.json",
+]
+note = ""
+
+["test_replayed_daemon_messages.py::test_a_vote_whose_first_handling_failed_is_kept_on_its_retry"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/db.rs::a_failed_first_open_is_the_failure_of_every_open_after_it",
+    "runtime/src/journal/tests.rs::a_welcomes_entry_is_kept_whatever_failed",
+    "runtime/src/node/succession.rs::an_admins_vote_is_kept_told_and_audited",
+]
+note = ""
+
+["test_replayed_daemon_messages.py::test_an_introduction_whose_first_handling_failed_is_received_on_its_retry"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/db.rs::a_failed_first_open_is_the_failure_of_every_open_after_it",
+    "testdata/introductions.json",
+    "runtime/src/node/commits.rs::a_failed_read_of_a_policy_build_keeps_the_first_cause",
+]
+note = ""
+
+["test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_admin/tests.rs::the_human_stays_and_the_agent_may_leave_again",
+]
+note = ""
+
+["test_replica_provisioning.py::test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
+    "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
+    "core/src/group/knock_tests.rs::an_invite_journal_entry_does_not_replay_as_a_knock_join",
+]
+note = ""
+
+["test_replica_provisioning.py::test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_the_human"]
+area = "groups"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
+    "runtime/src/node/join_requests/tests.rs::a_valid_request_waits_for_the_human",
+    "runtime/src/policy/tests.rs::drops",
+]
+note = ""
+
+["test_settled_retention.py::test_a_group_left_takes_its_rows_and_keys"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/provider.rs::old_keys_and_a_left_groups_secrets_leave_the_store",
+    "runtime/src/node/api/send/tests.rs::only_a_group_the_caller_sees_takes_its_message",
+    "runtime/src/node/api/trust.rs::a_group_that_is_ending_takes_no_vote_or_commit",
+]
+note = ""
+
+["test_settled_retention.py::test_the_retention_pass_retires_settled_rows"]
+area = "groups"
+why = "hosts daemon, embedded"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
+    "runtime/tests/retention_vectors.rs::settled_inbox_rows_are_purged_as_the_python_purges_them",
+    "testdata/runtime-retention.json",
+]
+note = ""

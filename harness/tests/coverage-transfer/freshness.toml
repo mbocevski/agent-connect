@@ -1,0 +1,1254 @@
+# The coverage-transfer map (ADR-011, phase 3) of the harness's scenarios that
+# don't run on the Rust node, area "freshness": what covers the same behaviour on
+# the Rust runtime. Written by scripts/coverage_transfer.py --write, which
+# keeps each entry's status, covered_by and note; edit those three by hand.
+#
+# status: unreviewed | covered (covered_by names it) | gap (note: what a new
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
+# covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" (one
+# that runs on the node) or "testdata/<file>.json#<case name>".
+# candidates: the generator's suggestions, by shared words; check them.
+# why: what keeps the scenario off the node.
+
+["test_fork_watch.py::test_a_commit_that_reaches_everyone_raises_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::every_owner_commit_raises_the_round",
+    "harness/tests/test_succession.py::test_a_short_or_split_quorum_commits_nothing",
+    "core/src/group/group_mode_tests.rs::an_owner_commit_raises_the_round_and_keeps_the_counters",
+]
+note = ""
+
+["test_fork_watch.py::test_a_member_kept_back_is_noticed_though_another_followed"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/tests.rs::member_removing_another_member_is_rejected",
+    "harness/tests/test_rust_host.py::test_a_group_whose_first_member_is_on_another_host",
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+]
+note = ""
+
+["test_fork_watch.py::test_a_member_the_commit_added_is_not_among_those_awaited"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_admin/tests.rs::a_member_is_removed_by_a_queued_commit",
+    "core/src/group/group_mode_tests.rs::every_member_rejects_a_succession_commit_with_an_add",
+    "runtime/tests/group_members_vectors.rs::member_state_follows_a_commit_as_the_python_does",
+]
+note = ""
+
+["test_fork_watch.py::test_an_anchored_group_that_stays_fresh_still_hears_of_it"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_from_the_start_is_kept_untold",
+    "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
+]
+note = ""
+
+["test_fork_watch.py::test_late_messages_close_together_raise_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/send.rs::a_refused_message_writes_nothing",
+    "runtime/src/send/safety_tests.rs::another_messages_admission_admits_nothing",
+    "runtime/src/node/delivery_queue/tests.rs::close_stop_and_a_dropped_take_lease_nothing",
+]
+note = ""
+
+["test_fork_watch.py::test_nobody_left_to_follow_raises_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/store/policy.rs::a_trim_below_nothing_stops_once_nothing_is_left",
+    "runtime/src/api_server.rs::a_waiting_route_is_told_its_client_left_and_answers_nothing",
+    "runtime/src/node/decide.rs::a_task_update_that_gives_nothing_to_act_on_addresses_nobody",
+]
+note = ""
+
+["test_fork_watch.py::test_the_others_still_talking_in_the_old_epoch_raise_one_alert"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sender_binding.py::test_a_flood_of_relabelled_copies_raises_one_alert",
+]
+note = ""
+
+["test_fork_watch.py::test_the_watch_survives_a_restart_and_what_waited_doesnt_count"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/journal.rs::a_welcome_survives_a_failure_at_every_step_and_a_restart",
+    "core/tests/journal.rs::journalled_messages_survive_a_restart_and_are_purged_after_consumption",
+    "runtime/src/node/listing.rs::a_publish_that_waited_doesnt_outlast_a_disables_withdrawal",
+]
+note = ""
+
+["test_fork_watch.py::test_with_interval_freshness_the_old_beacons_raise_it"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/apply.rs::a_beacon_goes_to_freshness_in_the_messages_transaction",
+    "runtime/src/node/fresh.rs::the_next_beacon_is_within_the_interval_and_one_waits_at_a_time",
+    "core/src/policy.rs::freshness_bounds",
+]
+note = ""
+
+["test_freshness.py::test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::only_a_beacon_is_sealed",
+    "runtime/src/freshness.rs::a_store_that_fails_fails_the_beacon",
+    "runtime/src/node/knocks.rs::a_rule_at_a_cap_is_told_to_the_human",
+]
+note = ""
+
+["test_freshness.py::test_a_commit_fed_to_the_held_member_alone_buys_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_admin/tests.rs::a_member_is_removed_by_a_queued_commit",
+    "runtime/src/freshness.rs::a_body_without_its_numbers_earns_nothing",
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+]
+note = ""
+
+["test_freshness.py::test_a_malformed_beacon_is_dropped_and_counted"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::only_a_beacon_is_sealed",
+    "runtime/src/freshness.rs::a_store_that_fails_fails_the_beacon",
+    "runtime/src/log.rs::a_flood_never_waits_and_the_dropped_are_counted",
+]
+note = ""
+
+["test_freshness.py::test_a_member_forked_by_a_false_accepted_goes_stale"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_freshness.py::test_a_member_that_joins_starts_stale_and_beacons"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::only_a_beacon_is_sealed",
+    "runtime/src/freshness.rs::a_store_that_fails_fails_the_beacon",
+    "runtime/src/freshness.rs::a_corrupt_policy_or_state_fails_its_beacon_alone",
+]
+note = ""
+
+["test_freshness.py::test_a_removed_identity_counts_again_only_as_a_newcomer"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
+    "runtime/src/policy/tests.rs::rates_count_per_instance_with_an_identity_cap",
+]
+note = ""
+
+["test_freshness.py::test_a_restart_doesnt_make_a_lapsed_group_fresh"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_from_the_start_is_kept_untold",
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+]
+note = ""
+
+["test_freshness.py::test_a_sybil_the_victims_own_daemon_adds_never_counts"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/apply.rs::the_daemon_keeps_its_own_messages_by_kind",
+    "runtime/src/send/safety_tests.rs::its_own_admission_counts_a_message_once",
+    "core/tests/group.rs::only_the_own_commit_that_started_the_epoch_counts_as_merged",
+]
+note = ""
+
+["test_freshness.py::test_a_timer_step_during_a_merge_doesnt_let_a_newcomer_count"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-freshness-timer.json",
+    "runtime/src/node/sas.rs::the_timer_steps_the_runs_when_due",
+    "runtime/tests/freshness_timer_vectors.rs::the_timer_and_hooks_answer_write_and_tell_as_the_python_does",
+]
+note = ""
+
+["test_freshness.py::test_a_withheld_removal_makes_the_held_member_stale"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/fresh.rs::what_cant_be_read_is_stale_and_held",
+    "core/tests/group.rs::member_that_missed_its_removal_cannot_decrypt_either",
+    "runtime/src/node/apply.rs::a_removal_drops_the_groups_held_items_in_its_transaction",
+]
+note = ""
+
+["test_freshness.py::test_an_honest_group_stays_fresh_across_a_commit"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_from_the_start_is_kept_untold",
+]
+note = ""
+
+["test_freshness.py::test_an_offline_peer_makes_a_small_group_stale_until_it_returns"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/fresh.rs::a_group_is_stale_until_heard_and_once_its_credit_lapses",
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+]
+note = ""
+
+["test_freshness.py::test_hoarded_beacons_released_late_dont_count"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::only_a_beacon_is_sealed",
+    "runtime/src/freshness.rs::a_store_that_fails_fails_the_beacon",
+    "runtime/src/freshness.rs::a_corrupt_policy_or_state_fails_its_beacon_alone",
+]
+note = ""
+
+["test_freshness.py::test_one_groups_failing_step_stops_no_other_group"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/housekeeping/tests.rs::a_failing_step_holds_up_no_other",
+    "harness/tests/test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass",
+    "runtime/src/node/fresh.rs::a_failed_group_is_tried_again_and_the_others_still_step",
+]
+note = ""
+
+["test_freshness.py::test_only_the_daemon_sends_a_beacon"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::only_a_beacon_is_sealed",
+    "runtime/src/freshness.rs::a_store_that_fails_fails_the_beacon",
+    "runtime/src/freshness.rs::a_corrupt_policy_or_state_fails_its_beacon_alone",
+]
+note = ""
+
+["test_freshness.py::test_state_without_its_members_is_started_again"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/inbound/tests.rs::the_worker_prints_without_its_state",
+    "runtime/src/freshness.rs::a_body_without_its_numbers_earns_nothing",
+    "runtime/src/node.rs::a_worker_that_returns_is_started_again_after_a_backoff",
+]
+note = ""
+
+["test_freshness.py::test_the_epoch_entry_is_recorded_when_a_commit_s_effects_fail"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/groups.rs::the_epoch_a_commit_enters_is_recorded",
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+    "runtime/src/freshness.rs::a_store_that_fails_fails_the_beacon",
+]
+note = ""
+
+["test_freshness.py::test_the_gate_holds_once_credits_lapse_though_the_timer_stopped"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-freshness-timer.json",
+    "runtime/src/node/fresh.rs::a_group_is_stale_until_heard_and_once_its_credit_lapses",
+    "runtime/src/node/knocks.rs::the_knock_timer_lapses_what_is_due",
+]
+note = ""
+
+["test_freshness.py::test_the_human_confirms_an_introduction_into_a_stale_group"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/apply.rs::a_humans_introduction_in_a_stale_group_needs_confirming",
+    "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
+    "runtime/src/node/fresh.rs::a_group_without_freshness_is_not_stale",
+]
+note = ""
+
+["test_freshness_anchored.py::test_a_removal_withheld_in_the_group_but_not_the_anchor_makes_it_stale"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_admin/tests.rs::an_anchor_on_the_group_itself_is_refused",
+    "runtime/src/node/fresh.rs::a_group_without_freshness_is_not_stale",
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+]
+note = ""
+
+["test_freshness_anchored.py::test_an_anchor_that_is_the_group_or_anchored_is_refused"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/group_admin/tests.rs::an_anchor_on_the_group_itself_is_refused",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_from_the_start_is_kept_untold",
+]
+note = ""
+
+["test_freshness_anchored.py::test_an_anchored_group_is_fresh_with_its_anchor"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_from_the_start_is_kept_untold",
+    "runtime/src/node/api/group_admin/tests.rs::an_anchor_on_the_group_itself_is_refused",
+]
+note = ""
+
+["test_freshness_anchored.py::test_an_instance_in_the_group_but_not_the_anchor_makes_it_stale"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/fresh.rs::a_group_this_instance_doesnt_hold_is_stale_and_held",
+    "runtime/src/node/api/group_admin/tests.rs::an_anchor_on_the_group_itself_is_refused",
+    "runtime/src/node/fresh.rs::a_group_without_freshness_is_not_stale",
+]
+note = ""
+
+["test_freshness_anchored.py::test_both_removals_withheld_make_the_anchor_stale_and_the_group_too"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/src/node/api/group_admin/tests.rs::an_anchor_on_the_group_itself_is_refused",
+]
+note = ""
+
+["test_freshness_anchored.py::test_lowering_the_anchors_k_below_n_makes_the_group_stale"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
+    "runtime/tests/freshness_timer_vectors.rs::an_anchored_group_fresh_again_is_told",
+    "runtime/src/node/api/group_admin/tests.rs::an_anchor_on_the_group_itself_is_refused",
+]
+note = ""
+
+["test_sas_mismatch.py::test_a_mismatch_leaves_and_alerts"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-group-mismatch.json",
+    "testdata/runtime-sas-leaves.json",
+    "harness/tests/test_sas_mismatch.py::test_nothing_queued_before_a_mismatch_can_be_taken_after_it",
+]
+note = ""
+
+["test_sas_mismatch.py::test_nothing_the_store_keeps_for_the_agent_outlasts_a_mismatch"]
+area = "freshness"
+why = "hosts daemon"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_mismatch.py::test_nothing_queued_before_a_mismatch_can_be_taken_after_it",
+    "runtime/src/node/api/adapters/tests.rs::a_store_that_fails_after_the_pin_keeps_nothing",
+    "runtime/src/node/api/safety.rs::a_store_that_fails_after_the_change_keeps_nothing",
+]
+note = ""
+
+["test_sas_mismatch.py::test_the_owner_hands_over_to_an_admin_first"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_mismatch.py::test_the_owner_hands_over_then_deletes",
+    "runtime/src/node/api/group_admin/tests.rs::a_member_starts_its_leave_once_and_the_owner_hands_over_first",
+    "core/src/group/tests.rs::admin_removing_the_owner_is_rejected",
+]
+note = ""
+
+["test_sas_runs.py::test_a_cancel_of_a_paired_run_before_its_reveal_counts_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_cancel_after_the_epoch_moved_on_sends_nothing",
+    "runtime/src/node/sas.rs::a_failing_random_source_leaves_no_run_and_queues_nothing",
+    "testdata/sas-commit-reveal.json",
+]
+note = ""
+
+["test_sas_runs.py::test_a_commit_before_the_reveal_restarts_after_it_warns"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/sas-commit-reveal.json",
+    "core/src/vectors.rs::sas_commit_reveal_vectors",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_a_crash_in_the_reset_leaves_it_to_do"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-sas-leaves.json",
+    "harness/tests/test_sas_mismatch.py::test_an_ordinary_leave_keeps_what_was_queued",
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+]
+note = ""
+
+["test_sas_runs.py::test_a_due_update_is_deferred_at_most_600_s"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/update_due_vectors.rs::an_update_is_due_when_the_pythons_is",
+    "testdata/runtime-update-due.json",
+    "runtime/src/node/sas.rs::the_timer_steps_the_runs_when_due",
+]
+note = ""
+
+["test_sas_runs.py::test_a_finished_run_waiting_for_its_answer_defers_the_update"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/outbox.rs::a_sas_run_defers_the_cadence_update",
+    "runtime/src/node/sas.rs::the_host_answers_for_the_node",
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+]
+note = ""
+
+["test_sas_runs.py::test_a_forked_view_shows_as_runs_that_never_pair"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_forked_view_never_pairs_and_its_code_would_differ",
+    "core/src/sas.rs::a_nonce_never_shows_in_debug",
+    "runtime/tests/sas_runs_vectors.rs::the_runs_do_what_the_python_does_step_by_step",
+]
+note = ""
+
+["test_sas_runs.py::test_a_held_commitment_expires"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "runtime/tests/held_vectors.rs::held_items_expire_as_the_python_expires_them",
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_a_leave_that_ends_a_run_names_the_leaver"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+    "runtime/tests/sas_end_to_end.rs::a_core_refusal_before_the_commitment_ends_the_run_failed",
+    "runtime/tests/sas_end_to_end.rs::the_humans_mismatch_ends_a_run_under_way",
+]
+note = ""
+
+["test_sas_runs.py::test_a_pending_proposal_holds_a_run_until_it_is_committed"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::leaves_are_pending_until_committed_and_then_reported_as_left",
+    "harness/tests/test_sas_mismatch.py::test_a_mismatch_holds_when_its_hand_over_is_cut_off",
+    "runtime/tests/sas_end_to_end.rs::a_nonce_that_isnt_the_committed_one_gives_no_code",
+]
+note = ""
+
+["test_sas_runs.py::test_a_queued_ceremony_message_of_an_old_epoch_is_dropped"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/sas.rs::a_message_without_an_epoch_is_dropped",
+    "runtime/src/node/sas.rs::recovery_fails_the_queued_ceremony_messages",
+    "runtime/src/node/outbox.rs::a_ceremony_message_of_another_epoch_is_dropped_unsent",
+]
+note = ""
+
+["test_sas_runs.py::test_a_restart_cancels_the_commitment_it_left"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "runtime/tests/sas_end_to_end.rs::a_cancel_after_the_epoch_moved_on_sends_nothing",
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_a_reveal_before_its_commitment_aborts"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "testdata/sas-commit-reveal.json",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_a_reveal_held_by_a_pending_proposal_is_no_warning"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/sas-commit-reveal.json",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+    "harness/tests/test_sas_mismatch.py::test_a_message_held_for_approval_cant_be_approved_after_a_mismatch",
+]
+note = ""
+
+["test_sas_runs.py::test_a_reveal_that_doesnt_open_its_commitment_aborts"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "testdata/sas-commit-reveal.json",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_a_reveal_whose_seal_step_failed_completes_from_its_stored_envelope"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/sas.rs::a_failed_step_puts_the_runs_back",
+    "runtime/src/node/outbox.rs::a_sealed_row_whose_sas_step_failed_goes_once_from_its_stored_envelope",
+    "runtime/tests/sas_runs_vectors.rs::the_runs_do_what_the_python_does_step_by_step",
+]
+note = ""
+
+["test_sas_runs.py::test_a_second_commitment_after_the_reveal_is_never_answered"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "testdata/sas-commit-reveal.json",
+    "core/src/sas.rs::a_nonce_never_shows_in_debug",
+]
+note = ""
+
+["test_sas_runs.py::test_a_timeout_and_the_human_cancel_before_the_reveal"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_mismatch.py::test_the_api_operation_is_human_only",
+    "testdata/sas-commit-reveal.json",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_agents_never_see_a_run_or_a_code"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_forked_view_never_pairs_and_its_code_would_differ",
+    "core/src/sas.rs::a_nonce_never_shows_in_debug",
+    "core/src/sas.rs::the_code_is_symmetric_and_binds_every_input",
+]
+note = ""
+
+["test_sas_runs.py::test_an_error_for_the_commitment_ends_the_run"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_core_refusal_before_the_commitment_ends_the_run_failed",
+    "runtime/tests/sas_end_to_end.rs::the_humans_mismatch_ends_a_run_under_way",
+    "core/src/group/tests.rs::a_sas_commitment_binds_the_run",
+]
+note = ""
+
+["test_sas_runs.py::test_an_unpaired_run_reports_a_possible_fork"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+    "runtime/tests/sas_end_to_end.rs::a_core_refusal_before_the_commitment_ends_the_run_failed",
+    "runtime/tests/sas_end_to_end.rs::the_humans_mismatch_ends_a_run_under_way",
+]
+note = ""
+
+["test_sas_runs.py::test_another_member_cant_use_up_a_peers_budget"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+    "runtime/tests/audit_floods.rs::sybils_cant_push_out_another_members_approval",
+    "runtime/src/node/sas.rs::a_member_is_verified_through_the_routes",
+]
+note = ""
+
+["test_sas_runs.py::test_cancels_honoured_only_before_the_reveal_and_from_the_sender"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/sas-commit-reveal.json",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+    "runtime/tests/sas_end_to_end.rs::a_cancel_after_the_epoch_moved_on_sends_nothing",
+]
+note = ""
+
+["test_sas_runs.py::test_ceremony_sends_never_trigger_the_cadence_update"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
+    "core/src/sas.rs::a_nonce_never_shows_in_debug",
+    "runtime/src/node/sas.rs::recovery_fails_the_queued_ceremony_messages",
+]
+note = ""
+
+["test_sas_runs.py::test_commitments_for_other_members_are_ignored"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+    "runtime/tests/sas_end_to_end.rs::the_paired_commitment_arriving_again_is_ignored",
+    "core/src/sas.rs::every_input_changes_the_commitment",
+]
+note = ""
+
+["test_sas_runs.py::test_differ_is_always_acted_on"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::generated_nonces_differ",
+    "runtime/tests/sas_end_to_end.rs::a_forked_view_never_pairs_and_its_code_would_differ",
+]
+note = ""
+
+["test_sas_runs.py::test_labels_after_the_peer_left_still_count_and_leave"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::labels_mirrored_by_a_replica_of_the_peer_are_its_replica",
+    "runtime/tests/sas_leaves_vectors.rs::an_instance_label_is_the_pythons",
+    "testdata/runtime-sas-leaves.json",
+]
+note = ""
+
+["test_sas_runs.py::test_labels_for_a_forgotten_run_act_on_what_it_left"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_leaves_vectors.rs::an_instance_label_is_the_pythons",
+    "runtime/tests/sas_end_to_end.rs::labels_mirrored_by_a_replica_of_the_peer_are_its_replica",
+    "runtime/src/sas/run.rs::a_run_forgotten_since_comes_back",
+]
+note = ""
+
+["test_sas_runs.py::test_labels_for_a_forgotten_run_without_a_code_never_leave"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+    "runtime/src/node/sas.rs::a_failing_random_source_leaves_no_run_and_queues_nothing",
+    "runtime/tests/sas_end_to_end.rs::a_forked_view_never_pairs_and_its_code_would_differ",
+]
+note = ""
+
+["test_sas_runs.py::test_labels_for_a_run_not_known_never_leave"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+    "runtime/src/node/sas.rs::a_failing_random_source_leaves_no_run_and_queues_nothing",
+    "runtime/tests/sas_leaves_vectors.rs::an_instance_label_is_the_pythons",
+]
+note = ""
+
+["test_sas_runs.py::test_labels_naming_another_groups_run_never_leave"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_runs_vectors.rs::a_tombstone_is_not_found_from_another_group",
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+    "runtime/src/node/sas.rs::a_failing_random_source_leaves_no_run_and_queues_nothing",
+]
+note = ""
+
+["test_sas_runs.py::test_labels_of_crossed_replicas_or_of_a_fork"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::labels_mirrored_by_a_replica_of_the_peer_are_its_replica",
+    "runtime/tests/sas_leaves_vectors.rs::an_instance_label_is_the_pythons",
+    "runtime/tests/sas_end_to_end.rs::both_sides_derive_the_cores_code_and_mirrored_labels",
+]
+note = ""
+
+["test_sas_runs.py::test_malformed_ceremony_messages_are_ignored"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/sas.rs::recovery_fails_the_queued_ceremony_messages",
+    "runtime/src/node/sas.rs::a_message_without_an_epoch_is_dropped",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_old_epochs_and_old_runs_never_pair_or_complete"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_forked_view_never_pairs_and_its_code_would_differ",
+    "runtime/tests/sas_runs_vectors.rs::the_runs_do_what_the_python_does_step_by_step",
+    "testdata/runtime-sas-runs.json",
+]
+note = ""
+
+["test_sas_runs.py::test_one_run_per_pair_of_identities_and_labels"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/sas_grind_tests.rs::the_run_ordering_leaves_mallory_one_guess_per_run",
+    "runtime/tests/sas_leaves_vectors.rs::an_instance_label_is_the_pythons",
+    "runtime/src/identity/tests.rs::seeds_derive_per_label",
+]
+note = ""
+
+["test_sas_runs.py::test_same_for_another_member_records_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+    "core/src/group/tests.rs::member_removing_another_member_is_rejected",
+    "harness/tests/test_sas_mismatch.py::test_nothing_queued_before_a_mismatch_can_be_taken_after_it",
+]
+note = ""
+
+["test_sas_runs.py::test_same_within_600_s_also_after_an_epoch_change"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "runtime/src/node/sas.rs::a_message_without_an_epoch_is_dropped",
+    "runtime/tests/sas_end_to_end.rs::a_cancel_after_the_epoch_moved_on_sends_nothing",
+]
+note = ""
+
+["test_sas_runs.py::test_the_answered_commitment_is_stored_before_the_reveal"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/sas.rs::every_input_changes_the_commitment",
+    "testdata/sas-commit-reveal.json",
+    "runtime/tests/sas_end_to_end.rs::a_reveal_from_another_instance_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_the_ceremony_budget_counts_only_what_is_addressed_here"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/sas.rs::the_inner_seq_counts_on_from_the_one_kept",
+    "runtime/src/node/sas.rs::recovery_fails_the_queued_ceremony_messages",
+    "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
+]
+note = ""
+
+["test_sas_runs.py::test_the_human_api_refuses_what_it_should"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_mismatch.py::test_the_api_operation_is_human_only",
+    "testdata/runtime-api-routes-sas.json",
+    "runtime/src/api_server/handlers.rs::a_human_only_handler_refuses_any_other_caller",
+]
+note = ""
+
+["test_sas_runs.py::test_two_warnings_stop_and_the_count_survives_a_restart"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/sas.rs::the_inner_seq_counts_on_from_the_one_kept",
+    "core/tests/journal.rs::a_welcome_survives_a_failure_at_every_step_and_a_restart",
+    "runtime/tests/send_commit_vectors.rs::a_no_winner_count_that_isnt_one_stops_with_an_error",
+]
+note = ""
+
+["test_sas_runs.py::test_verified_flags_are_reset_once"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/store/schema.rs::the_sas_reset_runs_once",
+    "runtime/src/node/sas.rs::a_member_is_verified_through_the_routes",
+]
+note = ""
+
+["test_scenarios.py::test_a_late_accepted_for_a_delivered_commit_finishes_it_after_a_later_one"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/send_commit_vectors.rs::a_commit_that_merges_while_its_refusal_is_handled_is_finished_as_accepted",
+]
+note = ""
+
+["test_scenarios.py::test_a_message_relabelled_as_the_pending_commit_doesnt_confirm_it"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::own_commit_echo_confirms",
+    "core/tests/group.rs::winner_commit_drops_pending_commit",
+    "core/tests/group.rs::stale_own_commit_is_not_taken_for_the_pending_one",
+]
+note = ""
+
+["test_scenarios.py::test_an_approved_join_refused_after_its_delivery_still_gets_its_welcome"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/joins.rs::an_approved_join_is_added_with_its_welcome",
+    "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
+    "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
+]
+note = ""
+
+["test_scenarios.py::test_an_approved_join_refused_before_its_delivery_marks_out_of_sync"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/joins.rs::an_approved_join_is_added_with_its_welcome",
+    "runtime/src/deliver/tests.rs::a_stored_delivery_of_another_shape_is_refused",
+    "runtime/src/node/commits.rs::a_lost_commit_or_a_refused_group_marks_the_group",
+]
+note = ""
+
+["test_scenarios.py::test_an_own_commit_refused_after_its_delivery_is_finished"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/sender_binding.rs::an_own_pending_commit_under_another_mailbox_is_refused_and_stays_pending",
+    "core/tests/group.rs::own_commit_echo_confirms",
+    "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
+]
+note = ""
+
+["test_scenarios.py::test_epoch_conflict_resolves"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/tests/group.rs::epoch_conflict_discard_process_rebuild",
+    "runtime/src/node/commits.rs::an_epoch_conflict_waits_for_the_winner_and_builds_again",
+    "runtime/src/node/commits.rs::an_epoch_conflict_with_no_winner_builds_again_after_the_wait",
+]
+note = ""
+
+["test_scenarios.py::test_five_member_group_exchanges_messages"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/policy/tests.rs::a_message_for_this_member_is_delivered",
+    "testdata/runtime-group-members.json",
+    "harness/tests/test_rust_host.py::test_two_rust_nodes_exchange_messages",
+]
+note = ""
+
+["test_scenarios.py::test_fork_shows_as_differing_sas"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["testdata/sas-emoji.json"]
+note = ""
+
+["test_scenarios.py::test_one_to_one_lifecycle"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["harness/tests/test_api.py::test_api_drives_the_one_to_one_lifecycle"]
+note = ""
+
+["test_scenarios.py::test_own_commit_lost_after_rebuild_marks_out_of_sync"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/commits.rs::an_own_commit_lost_marks_the_group_from_inside_the_run",
+    "runtime/src/node/commits.rs::a_lost_commit_or_a_refused_group_marks_the_group",
+    "core/tests/group.rs::own_commit_echo_confirms",
+]
+note = ""
+
+["test_scenarios.py::test_partition_and_heal_drains_in_order"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_scenarios.py::test_queue_overflow_marks_out_of_sync"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/inbound.rs::a_queue_overflow_marks_its_group_and_is_acked",
+    "testdata/runtime-queue.json",
+]
+note = ""
+
+["test_scenarios.py::test_replayed_frames_are_ignored"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/log.rs::spans_are_ignored",
+    "testdata/relay-frames.json",
+    "runtime/src/node/join_requests/tests.rs::a_requests_failures_are_its_frames",
+]
+note = ""
+
+["test_scenarios.py::test_replicas_of_one_identity"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "core/src/group/group_mode_tests.rs::a_replica_keeps_a_one_to_one_free_and_a_third_identity_switches_it",
+    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
+    "testdata/identity-export.json",
+]
+note = ""
+
+["test_scenarios.py::test_restart_mid_conversation_loses_nothing"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = ["runtime/src/relay/tests.rs::a_full_channel_holds_the_link_and_loses_nothing"]
+note = ""
+
+["test_scenarios.py::test_routing_hint_mismatch_raises_relay_misbehaviour"]
+area = "freshness"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
+
+["test_succession.py::test_a_due_row_an_older_daemon_kept_reads_as_none"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-older-daemon.json",
+    "runtime/src/node/fresh.rs::a_due_time_is_one_the_clock_can_read",
+    "runtime/src/node/outbox.rs::the_app_host_reads_the_nodes_clock_and_a_due_row_ends_the_idle",
+]
+note = ""
+
+["test_succession.py::test_a_forged_vote_in_a_commit_is_rejected_by_every_member"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
+    "harness/tests/test_succession.py::test_an_own_vote_commits_the_pair_it_completes_not_the_first",
+    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
+]
+note = ""
+
+["test_succession.py::test_a_queued_commit_with_nothing_to_commit_frees_the_round"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_succession.py::test_a_short_or_split_quorum_commits_nothing",
+    "runtime/src/node/succession.rs::a_successions_commit_is_queued_in_the_transaction_and_wakes_the_outbox_once_committed",
+    "core/src/group/group_mode_tests.rs::every_owner_commit_raises_the_round",
+]
+note = ""
+
+["test_succession.py::test_a_vote_for_another_candidate_waits_out_the_delay"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
+    "harness/tests/test_succession.py::test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay",
+    "testdata/succession-votes.json",
+]
+note = ""
+
+["test_succession.py::test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/succession.rs::a_received_vote_that_fails_its_checks_is_dropped_and_audited",
+    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
+    "testdata/succession-votes.json",
+]
+note = ""
+
+["test_succession.py::test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
+    "core/src/group/group_mode_tests.rs::a_present_commit_voids_every_standing_vote",
+    "harness/tests/test_succession.py::test_an_own_vote_commits_the_pair_it_completes_not_the_first",
+]
+note = ""
+
+["test_succession.py::test_an_older_vote_delivered_late_doesnt_replace_a_newer_one"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/succession-votes.json",
+    "harness/tests/test_succession.py::test_two_admins_replace_a_lost_owner",
+    "runtime/tests/succession_store_vectors.rs::a_vote_that_isnt_a_blob_is_corrupt",
+]
+note = ""
+
+["test_succession.py::test_other_commits_keep_votes_and_the_owners_end_them"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
+    "harness/tests/test_succession.py::test_an_own_vote_commits_the_pair_it_completes_not_the_first",
+    "runtime/src/node/succession.rs::a_commit_lets_the_kept_votes_that_no_longer_pass_go",
+]
+note = ""
+
+["test_succession.py::test_the_human_api_votes_withdraws_and_shows_votes"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_mismatch.py::test_the_api_operation_is_human_only",
+    "testdata/succession-votes.json",
+    "runtime/src/errors.rs::an_api_error_shows_its_message",
+]
+note = ""
+
+["test_succession.py::test_two_instances_votes_in_one_second_keep_the_same_one_everywhere"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/succession-votes.json",
+    "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
+    "runtime/tests/succession_store_vectors.rs::a_vote_that_isnt_a_blob_is_corrupt",
+]
+note = ""
+
+["test_succession.py::test_two_votes_in_one_second_keep_the_second_everywhere"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/succession-votes.json",
+    "runtime/tests/succession_store_vectors.rs::a_vote_that_isnt_a_blob_is_corrupt",
+    "runtime/tests/succession_vectors.rs::a_clock_before_1970_is_an_error_not_an_unexpired_vote",
+]
+note = ""
+
+["test_succession.py::test_votes_survive_a_restart_and_another_admin_commits_after_its_delay"]
+area = "freshness"
+why = "rust_pending"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
+    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
+    "runtime/src/node/succession.rs::an_admins_vote_is_kept_told_and_audited",
+]
+note = ""
