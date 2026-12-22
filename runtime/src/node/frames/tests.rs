@@ -177,6 +177,13 @@ async fn a_refused_join_fails_and_forgets_its_secret() {
     assert_eq!(event["reason"], "invite_not_open");
 }
 
+/// The join ledger's entries as the node holds them in memory.
+fn held(node: &Memory) -> usize {
+    node.stored(|tx| Ok(node.joins.with_ledger(tx, |l| l.len())))
+        .unwrap()
+        .unwrap()
+}
+
 /// An invite's last use, once the relay took its consume: the invite is
 /// exhausted, its secret deleted and the join ledger forgets its requests.
 /// A use that leaves room keeps the invite open.
@@ -186,6 +193,11 @@ async fn a_consume_of_the_last_use_exhausts_the_invite() {
         let (_dir, node, group, mut peer) = connected().await;
         invite(&node, &group, "inv-c", max_uses, 1);
         secret(&node, "invite/inv-c");
+        // One of its requests in the ledger, read into memory.
+        let kp_ref = agentconnect_core::encoding::b64(b"key package ref");
+        node.tx(|tx| invites::ledger_add(tx, "r-1", &kp_ref, i64::MAX, Some("inv-c")))
+            .unwrap();
+        assert_eq!(held(&node), 1);
         let consume = json!({"t": "invite.consume", "invite_id": "inv-c", "msg_id": "m-use"});
         let seq = frame_row(&node, &consume, "m-use");
         let relay = answer(&mut peer, json!({"t": "accepted"}));
@@ -201,6 +213,13 @@ async fn a_consume_of_the_last_use_exhausts_the_invite() {
             Some(status),
             "max_uses {max_uses}"
         );
+        let entries = usize::from(kept);
+        assert_eq!(
+            query(&node, "SELECT request_id FROM join_ledger").len(),
+            entries,
+            "max_uses {max_uses}"
+        );
+        assert_eq!(held(&node), entries, "max_uses {max_uses}");
         assert_eq!(
             has_secret(&node, "invite/inv-c"),
             kept,

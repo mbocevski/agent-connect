@@ -392,6 +392,18 @@ class RustNode:
     # The part of a Python host's node the wired scenarios and the
     # cluster's helpers use, over the local API.
 
+    def approvals(self) -> list[dict[str, Any]]:
+        """The join requests and knocks that wait for this node's human."""
+        return list((self.api_now("GET", "/v0/approvals") or {})["approvals"])
+
+    async def approve(self, request_id: str) -> dict[str, Any]:
+        """The human approves a request; a refusal raises :class:`ApiCallError`."""
+        return await self.api("POST", f"/v0/approvals/{request_id}/approve", {})
+
+    async def reject(self, request_id: str) -> dict[str, Any]:
+        """The human rejects a request; a refusal raises :class:`ApiCallError`."""
+        return await self.api("POST", f"/v0/approvals/{request_id}/reject")
+
     async def create_group(self, name: str, purpose: str = "") -> str:
         answer = await self.api("POST", "/v0/groups", {"name": name, "purpose": purpose})
         return str(answer["group_id"])
