@@ -362,8 +362,9 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
    itself. If the leave is still pending 60 seconds after a member first saw
    it, the next member commits it, then the one after that, a minute apart.
    Another commit ends the proposal, and the leaver proposes again; that is
-   the same leave, and the wait goes on. So a member that commits often and
-   leaves the leave out can't hold it up. Which leaves are pending comes from the MLS
+   the same leave, and the wait goes on. So committing often no longer restarts
+   the wait. A member that commits without a pause can still hold a leave up
+   while it does so. Which leaves are pending comes from the MLS
    state, so a member that restarts still commits them. A member that has
    asked to leave itself never commits them, and neither does a member
    whose group is out of sync: its commits can't land.
