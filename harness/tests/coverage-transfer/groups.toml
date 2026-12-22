@@ -38,149 +38,46 @@ candidates = [
 ]
 note = ""
 
-["test_group_leave_safety.py::test_a_commit_during_the_proposal_send_still_ends_the_leave"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/group_members_vectors.rs::a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_does",
-    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
-    "core/tests/group.rs::leave_via_remove_proposal",
-]
-note = ""
-
 ["test_group_leave_safety.py::test_a_frame_given_up_in_the_drain_is_not_caught_up"]
 area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = [
+    "runtime/src/node/group_timer.rs::an_overdue_leave_waits_after_a_frame_was_given_up",
+    "runtime/src/node/inbound.rs::a_frame_that_keeps_failing_reconnects_at_a_backoff_never_in_a_loop",
+]
 candidates = [
     "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
     "runtime/src/inbound/tests.rs::a_frame_without_a_message_is_never_counted_and_only_given_up",
     "runtime/src/inbound/tests.rs::a_frame_that_keeps_failing_for_now_is_given_up_and_stays_counted",
 ]
-note = ""
-
-["test_group_leave_safety.py::test_a_leave_proposes_once_when_a_commit_lands_first"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
-    "runtime/src/node/group_timer.rs::the_timer_is_woken_only_once_its_transaction_commits",
-    "runtime/src/node/groups.rs::a_group_is_forgotten_only_once_its_transaction_commits",
-]
-note = ""
-
-["test_group_leave_safety.py::test_a_leave_proposes_once_when_an_update_comes_first"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/group/group_mode_tests.rs::a_pending_leave_of_another_member_is_committed_first",
-    "harness/tests/test_group_release.py::test_a_sole_members_leave_releases_the_group_at_once",
-    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
-]
-note = ""
-
-["test_group_leave_safety.py::test_a_leaver_is_never_the_one_to_commit_leaves"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/group_members_vectors.rs::a_leave_no_commit_completes_times_out_as_the_python_does",
-    "core/src/group/group_mode_tests.rs::a_commit_between_two_owner_replica_leaves_converges",
-    "core/src/group/group_mode_tests.rs::a_commit_carrying_every_owner_replica_leave_is_rejected",
-]
-note = ""
+note = "The first fails when a drain's end counts as caught up after a frame was given up; the reconnect that redelivers the frame was only read, in the second."
 
 ["test_group_leave_safety.py::test_a_live_frame_given_up_after_catching_up_is_not_caught_up"]
 area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = ["runtime/src/node/group_timer.rs::an_overdue_leave_waits_after_a_frame_was_given_up"]
 candidates = [
     "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
     "runtime/src/inbound/tests.rs::a_frame_without_a_message_is_never_counted_and_only_given_up",
     "runtime/src/inbound/tests.rs::a_frame_that_keeps_failing_for_now_is_given_up_and_stays_counted",
 ]
-note = ""
+note = "Fails when a frame given up leaves the node caught up."
 
 ["test_group_leave_safety.py::test_a_removal_journalled_by_an_older_daemon_falls_back_to_the_leave"]
 area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = [
+    "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
+]
 candidates = [
     "runtime/src/node/safety.rs::what_the_policy_keeps_falls_back_to_the_defaults_never_to_no_limit",
     "testdata/runtime-leaves.json",
     "testdata/runtime-older-daemon.json",
 ]
-note = ""
-
-["test_group_leave_safety.py::test_a_removal_racing_a_leave_is_a_removal_for_the_leaver_too"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-leaves.json",
-    "runtime/tests/group_leave_routes_vectors.rs::a_leave_decides_as_the_pythons",
-    "runtime/tests/group_remove_routes_vectors.rs::a_removal_decides_as_the_pythons",
-]
-note = ""
-
-["test_group_leave_safety.py::test_a_sleeping_leaver_times_out_only_once_it_caught_up"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/group_timer.rs::a_leave_no_commit_completes_ends_at_its_timeout_once_caught_up",
-    "runtime/src/platform/tunnel.rs::a_proxy_that_never_answers_fails_once_the_handshake_time_is_up",
-    "runtime/src/node/api/group_info.rs::a_view_waits_by_the_timers_time",
-]
-note = ""
-
-["test_group_leave_safety.py::test_an_offline_kept_owner_instance_never_times_out"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
-    "core/src/group/group_mode_tests.rs::rr_both_owner_leaves_plus_new_owner_instance_is_rejected",
-    "runtime/src/node/group_timer.rs::an_owners_overdue_leave_is_told_once_and_never_ends_the_group",
-]
-note = ""
-
-["test_group_leave_safety.py::test_an_offline_leaver_handed_ownership_keeps_its_state"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
-    "runtime/src/node/groups.rs::a_floor_failure_keeps_its_kind",
-    "core/tests/group.rs::owner_may_leave_after_transferring_ownership",
-]
-note = ""
-
-["test_group_leave_safety.py::test_an_out_of_sync_group_does_not_retry_a_leave_commit"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-group-leaves.json",
-    "harness/tests/test_group_release.py::test_a_leave_that_leaves_others_keeps_the_group",
-    "testdata/runtime-group-leave-routes.json",
-]
-note = ""
+note = "Fails when a replayed summary without left ignores that this instance is leaving; no test fails when the node takes no journal entry for an older daemon's."
 
 ["test_group_membership.py::test_a_queued_proposal_that_can_no_longer_go_out_is_dropped"]
 area = "groups"
