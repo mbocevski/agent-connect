@@ -252,6 +252,7 @@ class Node:
         *,
         deliveries: bool = False,
         sse: bool = False,
+        deliver_to: Sequence[str] | None = None,
     ) -> Coroutine[Any, Any, None]:
         """The node starts in the call; await the answer, which runs each
         adapter's own start in order, with an ``AdapterSend``, and raises
@@ -261,7 +262,12 @@ class Node:
         from; one that keeps what it acknowledged, or has the name of the
         node's own queue or SSE hubs, is refused
         (``ValueError``), and one that waits before it hands a delivery over
-        is given a ``DeliverableCheck``."""
+        is given a ``DeliverableCheck``. ``deliver_to`` names the adapters
+        a group goes to, a host's own names included; one that none of them
+        has, a restricted tier's endpoint, one given twice, or one that a
+        config listing adapters leaves out is refused (``ValueError``). An
+        empty one names nothing, as ``None``: the config's adapters, or if
+        it lists none the first registered, the node's own first."""
     def serve(self) -> None:
         """Serve the local API on the node's socket, once it started; on
         ``127.0.0.1:<api.tcp_port>`` over TLS with the pinned certificate
