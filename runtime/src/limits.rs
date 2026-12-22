@@ -696,6 +696,20 @@ impl DrainBudget {
         self.used += 1;
         true
     }
+
+    /// Give back `sender`'s newest exemption: its message's transaction
+    /// rolled back, so the message comes again and is counted then.
+    pub fn give_back(&mut self, sender: &str) {
+        let Some(times) = self.times.get_mut(sender) else {
+            return;
+        };
+        if times.pop_back().is_some() {
+            self.used = self.used.saturating_sub(1);
+        }
+        if times.is_empty() {
+            self.times.remove(sender);
+        }
+    }
 }
 
 type Key = (String, String);

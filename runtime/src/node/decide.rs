@@ -35,7 +35,7 @@ use super::tier::tier_profile;
 use super::tx::InTx;
 use crate::floor::addressed_to_me;
 use crate::inbound::Failure;
-use crate::limits::{TASK_UPDATE_KINDS, U32_MAX, valid_hop};
+use crate::limits::{DRAIN_RATE_MULTIPLE, TASK_UPDATE_KINDS, U32_MAX, valid_hop};
 use crate::make::{self, Made, Making, TaskFacts, request_task};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::policy::{Decision, Inbound, acts_on, task_of, task_state};
@@ -477,6 +477,31 @@ pub(super) fn trust_of(
     Ok((state.into(), anchor))
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Deciding<'_, '_, T, M> {
+    /// How many messages of `m`'s sender the reconnect drain may pass the
+    /// rates with in an hour, [`DRAIN_RATE_MULTIPLE`] times its per-minute
+    /// rate; `None` for a message that didn't come in a drain. Read before
+    /// the policy, which holds the transaction while it asks.
+    fn drain_cap(&self, tx: &dyn Tx, m: &Inbound) -> Result<Option<usize>, Stop> {
+        if !self.t.node.drain_frame() {
+            return Ok(None);
+        }
+        let limits = self
+            .t
+            .node
+            .safety
+            .settings(tx, &m.group_id)?
+            .limits(Some(&m.sender));
+        Ok(Some(DRAIN_RATE_MULTIPLE * limits.sender_per_minute))
+    }
+
+    /// Whether the rates don't count `m`: it came in the reconnect drain,
+    /// within its budget ([`Node::drain_exempt`]).
+    fn drain_exempt(&self, m: &Inbound, cap: Option<usize>) -> bool {
+        cap.is_some_and(|cap| self.t.node.drain_exempt(&m.group_id, &m.sender, cap))
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, M> {
     fn group_id(&self) -> &str {
         self.group_id_()
@@ -558,10 +583,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     fn admit(&self, m: &Inbound) -> Option<Decision> {
         let admission = {
             let mut tx = self.t.lend();
-            self.t
-                .node
-                .safety
-                .admit(&mut **tx, m, &self.delivery, &mut || false)
+            self.drain_cap(&**tx, m).and_then(|cap| {
+                let mut exempt = || self.drain_exempt(m, cap);
+                self.t
+                    .node
+                    .safety
+                    .admit(&mut **tx, m, &self.delivery, &mut exempt)
+            })
         };
         match admission {
             Ok(Admission::Refused(decision)) => Some(decision),
@@ -582,10 +610,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         let token = self.admitted.borrow_mut().take();
         let decided = {
             let mut tx = self.t.lend();
-            self.t
-                .node
-                .safety
-                .inbound(&mut **tx, m, &self.delivery, token, &mut || false)
+            self.drain_cap(&**tx, m).and_then(|cap| {
+                let mut exempt = || self.drain_exempt(m, cap);
+                self.t
+                    .node
+                    .safety
+                    .inbound(&mut **tx, m, &self.delivery, token, &mut exempt)
+            })
         };
         decided.unwrap_or_else(|stop| {
             self.fail(safety_failure(stop));
@@ -1145,6 +1176,95 @@ mod tests {
                 ["m-5", "drop", "rate_limited"],
             ]
             .map(|r| r.map(|s| SqlValue::Text(s.into())).to_vec())
+        );
+    }
+
+    /// The node goes on to a frame the relay link marked as part of the
+    /// reconnect drain, or not: what is received next is that frame's.
+    async fn handling(node: &Native, drained: bool) {
+        let frame = json!({"t": "tests", crate::relay::DRAIN_KEY: drained});
+        crate::inbound::Frames::dispatch(node, &frame)
+            .await
+            .unwrap();
+    }
+
+    /// Receive `n` messages of the peer, `{prefix}-0` onwards, in one
+    /// instant; how many were dropped as over the rate.
+    async fn burst(node: &Native, group: &str, prefix: &str, n: usize) -> usize {
+        for i in 0..n {
+            let msg_id = format!("{prefix}-{i}");
+            receive(node, group, &msg_id, &event_of(&message(), false), true)
+                .await
+                .unwrap();
+        }
+        query(
+            node,
+            &format!(
+                "SELECT msg_id FROM audit WHERE reason = 'rate_limited' \
+                 AND msg_id LIKE '{prefix}-%'"
+            ),
+        )
+        .len()
+    }
+
+    /// What queued at the relay while the node was away doesn't count
+    /// against its sender's per-minute rate, up to twice that rate; past
+    /// it, the rate holds for the drain too. So a relay that never says
+    /// the drain ended gets a sender no more than that past its rate.
+    #[tokio::test]
+    async fn a_drain_passes_the_rate_up_to_the_senders_budget() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        handling(&node, true).await;
+        assert_eq!(burst(&node, &group, "queued", 6).await, 0);
+        // The budget is spent and none of the rate is: three more pass.
+        assert_eq!(burst(&node, &group, "past", 5).await, 2);
+    }
+
+    /// The first message after the drain is limited as any other, however
+    /// much of the drain's budget is left.
+    #[tokio::test]
+    async fn a_live_message_after_the_drain_is_limited_as_usual() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        handling(&node, true).await;
+        assert_eq!(burst(&node, &group, "queued", 4).await, 0);
+        handling(&node, false).await;
+        assert_eq!(burst(&node, &group, "live", 4).await, 1);
+    }
+
+    /// The budget is each identity's in each group: one peer's drained
+    /// messages take nothing from another's.
+    #[tokio::test]
+    async fn one_senders_drain_spends_nothing_of_another() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        for _ in 0..6 {
+            assert!(node.drain_exempt(&group, "ac:v0:other", 6));
+        }
+        assert!(!node.drain_exempt(&group, "ac:v0:other", 6), "spent");
+        handling(&node, true).await;
+        assert_eq!(burst(&node, &group, "queued", 6).await, 0);
+    }
+
+    /// A drained message whose transaction rolls back gives its exemption
+    /// back: the relay delivers it again, and it is counted once.
+    #[tokio::test]
+    async fn a_drained_message_rolled_back_spends_none_of_the_budget() {
+        let (_dir, node, group) = node();
+        overrides(&node, &group, &json!({"sender_per_minute": 3}));
+        handling(&node, true).await;
+        node.decisions_wait_for_tests(true);
+        for _ in 0..8 {
+            receive(&node, &group, "m-1", &event_of(&message(), false), true)
+                .await
+                .unwrap_err();
+        }
+        node.decisions_wait_for_tests(false);
+        assert_eq!(
+            burst(&node, &group, "queued", 9).await,
+            0,
+            "6 exempt, 3 counted"
         );
     }
 

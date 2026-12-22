@@ -10,8 +10,8 @@
 //! lands. Each such method names the issue that fills it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agentconnect_core::journal::JournalEntry;
 use serde_json::{Value, json};
@@ -21,9 +21,11 @@ use super::Node;
 use crate::envelope;
 use crate::inbound::{Attempts, BoxFuture, Cause, Failure, FrameFailing, Frames, Kind};
 use crate::journal::{self, Bare, Write};
+use crate::limits::DrainBudget;
 use crate::platform::{Storage, Timer, Transport};
 use crate::pyjson::Json;
 use crate::receive::{self, Dispatching};
+use crate::relay::DRAIN_KEY;
 use crate::settle::{self, Settle};
 use crate::store::{attempts, groups, inbox};
 
@@ -41,6 +43,11 @@ pub(super) struct InboundState {
     pub(super) counted: crate::inbound::Counted,
     /// The connection whose reconnect drain finished with nothing given up.
     caught_up: AtomicU64,
+    /// Whether the frame being handled came in the reconnect drain
+    /// (`_drain_frame`), as the link marked it.
+    drain_frame: AtomicBool,
+    /// What the reconnect drain may still pass the rates with (`_drain`).
+    drain: Arc<Mutex<Drain>>,
     /// The connection the last frame given up came on.
     gave_up: AtomicU64,
     /// Wakes the delivery workers.
@@ -79,6 +86,28 @@ impl InboundState {
             frames_in,
             ..Self::default()
         }
+    }
+}
+
+/// The reconnect drain's exemption from the per-minute rates (SPEC §10.2),
+/// and the relay connection its total is of.
+#[derive(Default)]
+struct Drain {
+    connection: u64,
+    budget: DrainBudget,
+}
+
+impl Drain {
+    /// Count one exempt message of `sender` on `connection`, with `cap` of
+    /// them in any [`crate::limits::DRAIN_WINDOW_SECS`]; `false` past the
+    /// sender's or the connection's. A new connection has a new total, and
+    /// each sender's window carries on.
+    fn take(&mut self, connection: u64, sender: &str, cap: usize, now: i64) -> bool {
+        if self.connection != connection {
+            self.connection = connection;
+            self.budget.reset(Some(now));
+        }
+        self.budget.take(sender, cap, now)
     }
 }
 
@@ -272,6 +301,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Whether the frame being handled came in the reconnect drain.
+    pub(super) fn drain_frame(&self) -> bool {
+        self.inbound.drain_frame.load(Ordering::SeqCst)
+    }
+
+    /// Whether one more message of the reconnect drain from `identity` in
+    /// `group_id` is exempt from the per-minute rates (`_drain_exempt`):
+    /// [`crate::limits::MAX_DRAIN_EXEMPT`] are for each connection, and
+    /// `cap` for each identity in a group in any hour, however many times
+    /// the relay reconnects. The relay decides when a drain starts and ends,
+    /// so this is what holds it: a relay that never ends one, or starts them
+    /// over and over, gets a sender no more. One counted in a transaction
+    /// that rolls back is given back: the message comes again.
+    pub(super) fn drain_exempt(&self, group_id: &str, identity: &str, cap: usize) -> bool {
+        let sender = format!("{group_id}/{identity}");
+        let taken =
+            lock(&self.inbound.drain).take(self.link.connections(), &sender, cap, self.now_secs());
+        if taken {
+            let drain = Arc::clone(&self.inbound.drain);
+            crate::after_commit::on_rollback(Box::new(move || {
+                lock(&drain).budget.give_back(&sender);
+            }));
+        }
+        taken
+    }
+
     /// How many acks the node has sent to the relay.
     #[must_use]
     pub fn acks_sent(&self) -> u64 {
@@ -353,6 +408,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
     fn dispatch<'a>(&'a self, frame: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             *lock(&self.inbound.stopped) = None;
+            // The link's mark, which it sets on every frame of the relay's,
+            // whatever the relay put there.
+            let drain = frame.get(DRAIN_KEY).and_then(Value::as_bool);
+            self.inbound
+                .drain_frame
+                .store(drain == Some(true), Ordering::SeqCst);
             let dispatched = receive::dispatch_frame(self, frame).await;
             match &dispatched {
                 // A frame handled: the next give-up reconnects without waiting.
@@ -792,6 +853,26 @@ mod tests {
         timer.advance(Duration::from_secs(1));
         assert!(poll(worker.as_mut()).is_pending());
         assert_eq!(node.reconnects(), before + 1);
+    }
+
+    /// A new connection has a new total of the drain's exemptions, but a
+    /// sender's hour goes on: a relay that reconnects over and over gets a
+    /// sender no more messages past its rate than one that doesn't.
+    #[test]
+    fn a_reconnect_renews_the_drains_total_and_no_senders_budget() {
+        let mut drain = Drain {
+            connection: 1,
+            budget: DrainBudget::new(3),
+        };
+        assert!(drain.take(1, "a", 2, 0) && drain.take(1, "a", 2, 0));
+        assert!(!drain.take(1, "a", 2, 0), "the sender's is spent");
+        assert!(drain.take(1, "b", 2, 0));
+        assert!(!drain.take(1, "b", 2, 0), "the connection's is spent");
+        assert!(drain.take(2, "b", 2, 1), "a new connection's total");
+        for connection in 3..50 {
+            assert!(!drain.take(connection, "a", 2, 3599), "{connection}");
+        }
+        assert!(drain.take(50, "a", 2, 3600), "its hour is over");
     }
 
     /// The relay's queue overflowed for a held group with more than
