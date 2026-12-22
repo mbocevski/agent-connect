@@ -30,14 +30,14 @@ import tempfile
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
 import typer.main
 
 from agentconnect.cli import app
-from agentconnect.runtime.api import ApiServer
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.relay import REPO, RelayProcess
 from agentconnect_sdk import AgentConnect, Group
 
@@ -208,17 +208,12 @@ class Quickstart:
         self.cluster = cluster
         self.home = home
         self.nodes: dict[str, Node] = {}
-        self.servers: list[ApiServer] = []
         self.url: str | None = None
         self.sent: list[str] = []
         self.pending: dict[str, asyncio.Task[None]] = {}
 
     async def start(self, actor: str) -> None:
-        node = await self.cluster.node(actor, auto_approve=False)
-        server = ApiServer(node.daemon)
-        await server.start()
-        self.nodes[actor] = node
-        self.servers.append(server)
+        self.nodes[actor] = await self.cluster.node(actor, auto_approve=False, serve_api=True)
 
     def env(self, node: Node) -> dict[str, str]:
         bin_dir = str(Path(sys.executable).parent)
@@ -232,8 +227,8 @@ class Quickstart:
             "NO_COLOR": "1",
         }
 
-    def group_of(self, node: Node) -> str:
-        groups = node.daemon.list_groups()
+    async def group_of(self, node: Node) -> str:
+        groups = (await node.api("GET", "/v0/groups"))["groups"]
         assert len(groups) == 1, groups
         return str(groups[0]["group_id"])
 
@@ -241,9 +236,9 @@ class Quickstart:
         """Every daemon idle, and every member on the same epoch."""
         for node in self.nodes.values():
             await node.idle()
-        gids = {self.group_of(n) for n in self.nodes.values() if n.daemon.list_groups()}
-        for gid in gids:
-            members = [n for n in self.nodes.values() if n.daemon.store.group(gid)]
+        joined = [n for n in self.nodes.values() if n.runtime.status()["groups"]]
+        for gid in {await self.group_of(n) for n in joined}:
+            members = [n for n in joined if n.has_group(gid)]
             await self.cluster.settle(gid, max(n.epoch(gid) for n in members))
 
     async def fill(self, node: Node, line: str) -> str:
@@ -252,13 +247,17 @@ class Quickstart:
                 assert self.url is not None, "no invite URL printed before <url>"
                 return self.url
             if name == "request_id":
-                await node.wait(lambda: bool(node.daemon.approvals()))
-                return str(node.daemon.approvals()[0]["request_id"])
+                async with asyncio.timeout(WAIT):
+                    waiting: Any = None
+                    while not waiting:
+                        waiting = (await node.api("GET", "/v0/approvals"))["approvals"]
+                        await asyncio.sleep(0.02)
+                return str(waiting[0]["request_id"])
             # Every started daemon has joined before the group is used.
             for n in self.nodes.values():
-                await n.wait(lambda n=n: bool(n.daemon.list_groups()))
+                await n.wait(lambda n=n: bool(n.runtime.status()["groups"]))
             await self.settle()
-            return self.group_of(node)
+            return await self.group_of(node)
 
         for name in sorted(set(PLACEHOLDER.findall(line))):
             line = line.replace(f"<{name}>", await value(name))
@@ -314,8 +313,6 @@ class Quickstart:
     async def close(self) -> None:
         for task in self.pending.values():
             task.cancel()
-        for server in self.servers:
-            await server.stop()
 
 
 async def test_runner_drives_the_cli_against_harness_daemons(
@@ -331,7 +328,7 @@ async def test_runner_drives_the_cli_against_harness_daemons(
             await qs.run(Step("alice", line))
         await qs.run(Step("alice", "agentconnect status --json | grep -q '\"connected\": true'"))
         alice = qs.nodes["alice"]
-        gid = alice.daemon.create_group("Readme", "Runner test")
+        gid = await alice.create_group("Readme", "Runner test")
         await qs.run(Step("alice", f"test '<group>' = '{gid}'"))
         await qs.run(Step("alice", "echo 'http://127.0.0.1:1/i/abc#v=0&s=x'"))
         assert qs.url == "http://127.0.0.1:1/i/abc#v=0&s=x"
@@ -353,12 +350,12 @@ async def test_readme_quickstart_runs(readme_cluster: Cluster, shortdir: Path) -
         assert qs.url is not None, "the quickstart never printed an invite URL"
         assert qs.sent, "the quickstart never sent a message"
         alice, bob = qs.nodes["alice"], qs.nodes["bob"]
-        gid = qs.group_of(alice)
-        assert qs.group_of(bob) == gid
+        gid = await qs.group_of(alice)
+        assert await qs.group_of(bob) == gid
         texts = await bob.wait_texts(gid, 1)
         assert "Hello from Alice" in texts
         for node in (alice, bob):
-            members = node.daemon.group_info(gid)["members"]
+            members = (await node.api("GET", f"/v0/groups/{gid}"))["members"]
             assert all(m["verified"] for m in members if not m["self"]), members
     finally:
         await qs.close()

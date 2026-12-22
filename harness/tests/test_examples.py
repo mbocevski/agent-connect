@@ -19,7 +19,7 @@ import pytest
 from agentconnect.identity import Seeded
 from agentconnect.runtime import Options
 from agentconnect_harness.a2a_agents import AgentServer, a2a_node
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, status
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk.embedded import EmbeddedHost
 
@@ -60,13 +60,13 @@ async def test_claude_agent_sdk_example_answers_a_peer(cluster: Cluster) -> None
         return "it is on the 12th"
 
     peer = await cluster.node("peer")
-    gid = peer.daemon.create_group("Offsite", "Plan the offsite")
+    gid = await peer.create_group("Offsite", "Plan the offsite")
     await peer.idle()
     agent = await cluster.node("agent", host="embedded")
     example.attach(sdk_of(agent), model)
     await cluster.invite(peer, agent, gid)
 
-    peer.daemon.send_message(gid, {"text": "when is the offsite?"})
+    await peer.send(gid, {"text": "when is the offsite?"})
 
     # The agent's control.capabilities, sent when it joined, reaches the
     # peer as context; the answer is the one message.
@@ -85,7 +85,7 @@ async def test_claude_agent_sdk_example_answers_a_peer(cluster: Cluster) -> None
     assert (answer.to, answer.inner["addressee"]) == (["*"], [peer.me])
 
 
-async def test_langgraph_group_example_in_mention_mode(cluster: Cluster) -> None:
+async def test_langgraph_group_example_in_mention_mode(cluster: Cluster, sockdir: Path) -> None:
     example = load("example_langgraph_group", "langgraph-group/agents.py")
     calls: list[tuple[str, str]] = []
 
@@ -93,8 +93,8 @@ async def test_langgraph_group_example_in_mention_mode(cluster: Cluster) -> None
         calls.append((role, text))
         return f"{role} here"
 
-    human = await cluster.node("human")
-    gid = human.daemon.create_group("Offsite", "Plan the offsite")
+    human = await cluster.node("human", serve_api=True, data_dir=sockdir / "human")
+    gid = await human.create_group("Offsite", "Plan the offsite")
     await human.idle()
     agents = {}
     context: dict[str, list[tuple[str, bool]]] = {}
@@ -108,10 +108,12 @@ async def test_langgraph_group_example_in_mention_mode(cluster: Cluster) -> None
 
         sdk_of(agents[role]).on_message(note)
         await cluster.invite(human, agents[role], gid)
-    assert human.daemon.group_info(gid)["policy"]["floor"] == "mention"
+    messages = f"/v0/groups/{gid}/messages"
+    assert (await human.api("GET", f"/v0/groups/{gid}"))["policy"]["floor"] == "mention"
 
     # Naming one agent triggers only that agent; the others get context.
-    human.daemon.send_message(gid, {"text": "plan it?"}, to=[agents["planner"].me], origin="human")
+    ask = {"body": {"text": "plan it?"}, "to": [agents["planner"].me]}
+    await human.api("POST", messages, ask)
 
     # The agents' control.capabilities, sent as they joined, are context.
     def answers() -> list[Any]:
@@ -127,7 +129,7 @@ async def test_langgraph_group_example_in_mention_mode(cluster: Cluster) -> None
 
     # A human broadcast triggers all three. Replies go to the human alone,
     # so they don't trigger each other.
-    human.daemon.send_message(gid, {"text": "everyone?"}, to=["*"], origin="human")
+    await human.api("POST", messages, {"body": {"text": "everyone?"}, "to": ["*"]})
     await human.adapter.wait_for(lambda: len(answers()) == 4, WAIT)
     assert sorted(c[0] for c in calls[1:]) == sorted(example.ROLES)
     texts = sorted(d.body["parts"][0]["text"] for d in answers())
@@ -136,13 +138,13 @@ async def test_langgraph_group_example_in_mention_mode(cluster: Cluster) -> None
 
 
 async def test_the_claude_example_main_runs_embedded(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, rng: random.Random
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch, rng: random.Random
 ) -> None:
     """``main()`` as a user runs it: an embedded runtime under the example's
     name, a group and an invite link, then serve(). Only the runtime's relay
     and the model are swapped for the harness's."""
     example = load("example_claude_main", "claude-agent-sdk/agent.py")
-    peer = await cluster.node("peer")
+    peer = await cluster.node("peer", serve_api=True, data_dir=sockdir / "peer")
     names: list[str | None] = []
     urls: list[str] = []
 
@@ -164,11 +166,11 @@ async def test_the_claude_example_main_runs_embedded(
     try:
         await until(lambda: bool(urls) or running.done())
         assert names == ["answer-bot"]
-        await peer.daemon.accept_invite(urls[0])
-        await peer.wait(lambda: bool(peer.daemon.list_groups()))
-        gid = peer.daemon.list_groups()[0]["group_id"]
-        await peer.wait(lambda: peer.daemon.group_info(gid)["status"] == "active")
-        peer.daemon.send_message(gid, {"text": "hello?"})
+        await peer.accept_invite(urls[0])
+        await peer.wait(lambda: peer.runtime.status()["groups"] == 1)
+        gid = (await peer.api("GET", "/v0/groups"))["groups"][0]["group_id"]
+        await peer.wait(lambda: status(peer, gid) == "active")
+        await peer.send(gid, {"text": "hello?"})
         await peer.adapter.wait_for(lambda: len(peer.adapter.texts(gid)) == 1, WAIT)
         assert peer.adapter.texts(gid)[0].startswith("answered ")
     finally:
@@ -189,7 +191,7 @@ async def test_the_a2a_example_streams_and_the_claude_example_answers_its_questi
     await agent.start()
     try:
         a = await a2a_node(cluster, "a", agent)
-        gid = a.daemon.create_group("Release", "Plan the v0.1 release")
+        gid = await a.create_group("Release", "Plan the v0.1 release")
         await a.idle()
         b = await cluster.node("b", host="embedded")
         answerer.attach(sdk_of(b), answerer.stub_model)

@@ -50,6 +50,20 @@ class Headless:
         """Serve the local API again."""
         self.server = await serve_api(self.node, sockdir)
 
+    async def stop(self) -> None:
+        """Stop the daemon and its API; the SDK's client stays."""
+        await self.stop_api()
+        await self.node.stop()
+
+    async def start(self, sockdir: Path) -> None:
+        """Start the daemon and its API again on the same state."""
+        await self.node.start()
+        await self.serve_api(sockdir)
+
+    async def listening(self, count: int) -> None:
+        """Wait until ``count`` streams are open."""
+        await self.hub.wait_listeners(count)
+
     async def up(self) -> None:
         """Start the SDK's webhook server and point the daemon at it."""
         if self.hook_socket is not None:

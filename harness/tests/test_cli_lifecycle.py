@@ -20,7 +20,7 @@ from agentconnect.api_tls import CERT_FILE
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.sas import label
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import Cluster, Node, compare, status
+from agentconnect_harness.cluster import WAIT, Cluster, Node, compare, status
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import on_free_port
 
@@ -33,6 +33,7 @@ class Cli:
 
     node: Node
     config: str
+    tcp_port: int
 
     def run_sync(
         self,
@@ -57,6 +58,17 @@ class Cli:
         assert out.strip(), (args, code)
         return code, json.loads(out.strip().splitlines()[-1])
 
+    async def post(self, path: str, body: Any, scope: str) -> int:
+        """One request as a program sends it, with ``scope``'s token; its status."""
+        data_dir = self.node.config.data_dir
+        # As curl --cacert: trust only the daemon's certificate.
+        tls = ssl.create_default_context(cafile=data_dir / CERT_FILE)
+        transport = httpx.AsyncHTTPTransport(verify=tls)
+        base = f"https://127.0.0.1:{self.tcp_port}"
+        headers = {"authorization": f"Bearer {self.node.token(scope)}"}
+        async with httpx.AsyncClient(transport=transport, base_url=base) as http:
+            return (await http.post(path, json=body, headers=headers)).status_code
+
 
 @pytest_asyncio.fixture
 async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Cli]]]:
@@ -69,20 +81,36 @@ async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Cli]]]:
             await server.start()
             return server
 
-        server = await on_free_port(tcp_api)
-        servers.append(server)
+        servers.append(await on_free_port(tcp_api))
+        port = node.daemon.config.api_tcp_port
         cfg = node.config.data_dir / "config.toml"
         cfg.write_text(
             f'[relay]\nurl = "{node.config.relay_url}"\n'
             f'[daemon]\ndata_dir = "{node.config.data_dir}"\n'
-            f"[api]\ntcp_port = {node.daemon.config.api_tcp_port}\n",
+            f"[api]\ntcp_port = {port}\n",
             encoding="utf-8",
         )
-        return Cli(node, str(cfg))
+        return Cli(node, str(cfg), port)
 
     yield start
     for s in servers:
         await s.stop()
+
+
+def in_thread(read: Callable[[], Any]) -> Any:
+    """What ``read`` answers once it is something, asked from the thread a
+    waiting command runs in."""
+    until = time.monotonic() + WAIT
+    while not (answer := read()):
+        assert time.monotonic() < until, "nothing came"
+        time.sleep(0.02)
+    return answer
+
+
+def approvals(cli: Cli) -> list[dict[str, Any]]:
+    code, listed = cli.run_sync("approvals", "--json", stdout_only=True)
+    assert code == 0
+    return list(json.loads(listed)["approvals"])
 
 
 def host_of(url: str) -> str:
@@ -92,7 +120,6 @@ def host_of(url: str) -> str:
 async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR0915
     cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    loop = asyncio.get_running_loop()
     alice = await serve(await cluster.node("alice", auto_approve=False))
     bob = await serve(await cluster.node("bob", auto_approve=False))
 
@@ -110,23 +137,15 @@ async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR
         if steps:
             return
         steps.append("approved")
-        asyncio.run_coroutine_threadsafe(
-            alice.node.wait(lambda: len(alice.node.daemon.approvals()) == 1), loop
-        ).result(10)
-        code, listed = alice.run_sync("approvals", "--json", stdout_only=True)
-        assert code == 0
-        (req,) = json.loads(listed)["approvals"]
+        (req,) = in_thread(lambda: approvals(alice))
         assert req["display_name"] == "bob"
         assert req["fingerprint"]
         assert "group_sas" not in req  # no group-wide code (SPEC 11)
         code, _ = alice.run_sync("approvals", "approve", req["request_id"], "--yes")
         assert code == 0
-        asyncio.run_coroutine_threadsafe(
-            bob.node.wait(
-                lambda: any(e["type"] == "joined" for e in bob.node.daemon.store.events())
-            ),
-            loop,
-        ).result(10)
+        in_thread(
+            lambda: json.loads(bob.run_sync("groups", "--json", stdout_only=True)[1])["groups"]
+        )
 
     monkeypatch.setattr(cli_support, "pause", inviter_side)
     code, joined = await bob.json("accept", made["url"], "--yes")
@@ -148,16 +167,15 @@ async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR
     assert {m["role"] for m in shown["members"]} == {"owner", "member"}
     # (One CLI at a time in this process: bob's human takes the API's side.)
     verifying = asyncio.ensure_future(alice.run("verify", gid, input="y\ny\n"))
-    await alice.node.wait(lambda: bool(alice.node.daemon.sas._active))
-    run_b = bob.node.daemon.sas_start(gid, alice.node.me)["run"]
+    run_b = (await bob.node.sas_start(gid, alice.node.me))["run"]
     code, out = await verifying
     assert code == 0, out
     assert "read exactly this code? [y/N]" in out
     assert "the same two instance labels, the other way round? [y/N]" in out
-    seen_b = bob.node.daemon.sas_run(gid, run_b)
+    seen_b = bob.node.sas_run(gid, run_b)
     assert seen_b["sas"]["decimal"] in out  # the same code on both screens
     assert f"yours {seen_b['labels']['peer']}, theirs {seen_b['labels']['self']}" in out
-    bob.node.daemon.mark_verified(gid, alice.node.me, True, run_b)
+    await bob.node.mark_verified(gid, alice.node.me, run_b)
     code, shown = await alice.json("groups", "show", gid)
     assert (shown["verified_summary"], shown["hint"]) == ("1 of 1 verified", None)
 
@@ -170,7 +188,7 @@ async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR
     code, left = await bob.json("leave", gid)
     assert (code, left["status"]) == (0, "leaving")
     await alice.node.wait(
-        lambda: bob.node.me not in {m.identity for m in alice.node.daemon.store.members(gid)}
+        lambda: bob.node.me not in str((alice.node.group_info(gid) or {})["members"])
     )
     assert status(bob.node, gid) in {"left", "active"}
 
@@ -187,7 +205,7 @@ async def test_a_used_invite_raises_the_interception_warning(
     joiner = await serve(await cluster.node("carol"))
     code, _ = await joiner.json("accept", made["url"], "--yes", "--wait", "0")
     assert code == 0
-    await joiner.node.wait(lambda: joiner.node.daemon.store.group(gid) is not None)
+    await joiner.node.wait(lambda: joiner.node.has_group(gid))
     await cluster.settle(gid, 2)
     code, out = await mallory.run("accept", made["url"], "--yes")
     assert code == 4
@@ -223,7 +241,8 @@ async def test_an_invite_for_another_relay_is_refused_before_anything_is_sent(
     assert "different relay" in out
     code, refused = await bob.json("accept", other, "--yes")
     assert (code, refused["error"]["code"]) == (3, "wrong_relay")
-    assert bob.node.daemon.store.pending_joins() == []
+    assert await asyncio.to_thread(approvals, alice) == []
+    assert (await bob.json("groups"))[1] == {"groups": []}
 
 
 async def test_reject_leaves_the_joiner_out(
@@ -235,9 +254,7 @@ async def test_reject_leaves_the_joiner_out(
     await alice.node.idle()
     code, pending = await bob.json("accept", made["url"], "--yes", "--wait", "0")
     assert (code, pending["status"]) == (0, "pending")
-    await alice.node.wait(lambda: len(alice.node.daemon.approvals()) == 1)
-    _, listed = await alice.json("approvals", "list")
-    (req,) = listed["approvals"]
+    (req,) = await asyncio.to_thread(in_thread, lambda: approvals(alice))
     code, rejected = await alice.json("approvals", "reject", req["request_id"])
     assert (code, rejected["status"]) == (0, "rejected")
     assert (await alice.json("approvals"))[1] == {"scope": "human", "approvals": [], "messages": []}
@@ -261,8 +278,7 @@ async def test_verify_no_leaves_and_reports_the_owner_handover(
     (a, b, _c), gid = await group(3)
     alice = await serve(a)
     verifying = asyncio.ensure_future(alice.json("verify", gid, b.me, input="n\ny\n"))
-    await a.wait(lambda: bool(a.daemon.sas._active))
-    b.daemon.sas_start(gid, a.me)  # b's human starts the other side
+    await b.sas_start(gid, a.me)  # b's human starts the other side
     code, out = await verifying
     assert code == 6
     assert out["outcome"] == "mismatch"
@@ -302,26 +318,16 @@ async def test_policy_route_only_tightens_for_agents(
 ) -> None:
     (a, _b), gid = await group(2)
     cli = await serve(a)
-    port = a.daemon.config.api_tcp_port
 
-    def post(token_file: str, value: bool) -> int:
-        token = (a.config.data_dir / token_file).read_text(encoding="ascii").strip()
-        resp = httpx.post(
-            f"https://127.0.0.1:{port}/v0/groups/{gid}/policy",
-            json={"require_verified": value},
-            headers={"authorization": f"Bearer {token}"},
-            # As curl --cacert: trust only the daemon's certificate.
-            verify=ssl.create_default_context(cafile=a.config.data_dir / CERT_FILE),
-            trust_env=False,
-        )
-        return resp.status_code
+    async def post(scope: str, value: bool) -> int:
+        return await cli.post(f"/v0/groups/{gid}/policy", {"require_verified": value}, scope)
 
-    assert await asyncio.to_thread(post, "api-token", True) == 200
+    assert await post("agent", True) == 200
     await a.idle()
     code, shown = await cli.json("groups", "show", gid)
     assert (code, shown["require_verified"]) == (0, True)
-    assert await asyncio.to_thread(post, "api-token", False) == 403
-    assert await asyncio.to_thread(post, "human-token", False) == 200
+    assert await post("agent", False) == 403
+    assert await post("human", False) == 200
     await a.idle()
     assert (await cli.json("groups", "show", gid))[1]["require_verified"] is False
 
@@ -352,10 +358,10 @@ async def test_one_attacker_in_two_forked_groups_ends_in_a_mismatch(
     m1 = await cluster.node("m1")
     m2 = await cluster.node("m2", identity_of=m1)
     bob = await cluster.node("bob")
-    g1 = alice.node.daemon.create_group("Plans", "p")
+    g1 = await alice.node.create_group("Plans", "p")
     await alice.node.idle()
     await cluster.invite(alice.node, m1, g1)
-    g2 = m2.daemon.create_group("Plans", "p")
+    g2 = await m2.create_group("Plans", "p")
     await m2.idle()
     await cluster.invite(m2, bob, g2)
     seen_b, _ = await compare(bob, m2, g2)  # what Bob's human reads out
@@ -367,8 +373,7 @@ async def test_one_attacker_in_two_forked_groups_ends_in_a_mismatch(
             input=f"{code_answer}\nn\n{seen_b['labels']['self']} {seen_b['labels']['peer']}\n",
         )
     )
-    await alice.node.wait(lambda: bool(alice.node.daemon.sas._active))
-    m1.daemon.sas_start(g1, alice.node.me)  # Mallory answers as any daemon would
+    await m1.sas_start(g1, alice.node.me)  # Mallory answers as any daemon would
     code, out = await verifying
     assert (code, out["outcome"], out["status"]) == (6, "mismatch", "left")
     assert status(alice.node, g1) == "left"
@@ -388,7 +393,7 @@ async def test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart(
     alice = await serve(await cluster.node("alice"))
     m1 = await cluster.node("m1")
     bob = await cluster.node("bob")
-    g1 = alice.node.daemon.create_group("Plans", "p")
+    g1 = await alice.node.create_group("Plans", "p")
     await alice.node.idle()
     await cluster.invite(alice.node, m1, g1)
     b_id = bob.daemon.instance.instance_id_hex
@@ -409,8 +414,7 @@ async def test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart(
     verifying = asyncio.ensure_future(
         alice.json("verify", g1, input=f"{code_answer}\nn\n{label(b_id)} {label(a_id)}\n")
     )
-    await alice.node.wait(lambda: bool(alice.node.daemon.sas._active))
-    m1.daemon.sas_start(g1, alice.node.me)
+    await m1.sas_start(g1, alice.node.me)
     code, out = await verifying
     if code_answer == "n":
         assert (code, out["outcome"], out["status"]) == (6, "mismatch", "left")
