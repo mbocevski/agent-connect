@@ -1111,156 +1111,24 @@ note = ""
 
 ["test_succession.py::test_a_due_row_an_older_daemon_kept_reads_as_none"]
 area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = ["runtime/tests/succession_vectors.rs::the_succession_is_the_pythons_step_by_step"]
 candidates = [
     "testdata/runtime-older-daemon.json",
     "runtime/src/node/fresh.rs::a_due_time_is_one_the_clock_can_read",
     "runtime/src/node/outbox.rs::the_app_host_reads_the_nodes_clock_and_a_due_row_ends_the_idle",
 ]
-note = ""
-
-["test_succession.py::test_a_forged_vote_in_a_commit_is_rejected_by_every_member"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
-    "harness/tests/test_succession.py::test_an_own_vote_commits_the_pair_it_completes_not_the_first",
-    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
-]
-note = ""
+note = "Its due row with one time for the group: with that time shown, the vector test fails."
 
 ["test_succession.py::test_a_queued_commit_with_nothing_to_commit_frees_the_round"]
 area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = ["runtime/tests/succession_vectors.rs::the_succession_is_the_pythons_step_by_step"]
 candidates = [
     "harness/tests/test_succession.py::test_a_short_or_split_quorum_commits_nothing",
     "runtime/src/node/succession.rs::a_successions_commit_is_queued_in_the_transaction_and_wakes_the_outbox_once_committed",
     "core/src/group/group_mode_tests.rs::every_owner_commit_raises_the_round",
 ]
-note = ""
-
-["test_succession.py::test_a_vote_for_another_candidate_waits_out_the_delay"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
-    "harness/tests/test_succession.py::test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay",
-    "testdata/succession-votes.json",
-]
-note = ""
-
-["test_succession.py::test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/succession.rs::a_received_vote_that_fails_its_checks_is_dropped_and_audited",
-    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
-    "testdata/succession-votes.json",
-]
-note = ""
-
-["test_succession.py::test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
-    "core/src/group/group_mode_tests.rs::a_present_commit_voids_every_standing_vote",
-    "harness/tests/test_succession.py::test_an_own_vote_commits_the_pair_it_completes_not_the_first",
-]
-note = ""
-
-["test_succession.py::test_an_older_vote_delivered_late_doesnt_replace_a_newer_one"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/succession-votes.json",
-    "harness/tests/test_succession.py::test_two_admins_replace_a_lost_owner",
-    "runtime/tests/succession_store_vectors.rs::a_vote_that_isnt_a_blob_is_corrupt",
-]
-note = ""
-
-["test_succession.py::test_other_commits_keep_votes_and_the_owners_end_them"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
-    "harness/tests/test_succession.py::test_an_own_vote_commits_the_pair_it_completes_not_the_first",
-    "runtime/src/node/succession.rs::a_commit_lets_the_kept_votes_that_no_longer_pass_go",
-]
-note = ""
-
-["test_succession.py::test_the_human_api_votes_withdraws_and_shows_votes"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_sas_mismatch.py::test_the_api_operation_is_human_only",
-    "testdata/succession-votes.json",
-    "runtime/src/errors.rs::an_api_error_shows_its_message",
-]
-note = ""
-
-["test_succession.py::test_the_voters_are_told_when_the_follow_up_runs_late"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/succession.rs::a_commits_follow_up_stops_on_the_store_or_a_seam",
-    "runtime/src/node/succession.rs::a_succession_commit_is_told_to_the_human",
-    "runtime/src/node/succession.rs::an_admins_vote_is_kept_told_and_audited",
-]
-note = ""
-
-["test_succession.py::test_two_instances_votes_in_one_second_keep_the_same_one_everywhere"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/succession-votes.json",
-    "core/src/policy.rs::only_instances_from_before_the_commit_keep_a_role",
-    "runtime/tests/succession_store_vectors.rs::a_vote_that_isnt_a_blob_is_corrupt",
-]
-note = ""
-
-["test_succession.py::test_two_votes_in_one_second_keep_the_second_everywhere"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/succession-votes.json",
-    "runtime/tests/succession_store_vectors.rs::a_vote_that_isnt_a_blob_is_corrupt",
-    "runtime/tests/succession_vectors.rs::a_clock_before_1970_is_an_error_not_an_unexpired_vote",
-]
-note = ""
-
-["test_succession.py::test_votes_survive_a_restart_and_another_admin_commits_after_its_delay"]
-area = "freshness"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/succession.rs::an_admins_vote_relayed_by_another_member_is_dropped",
-    "harness/tests/test_succession.py::test_the_owners_present_commit_voids_votes",
-    "runtime/src/node/succession.rs::an_admins_vote_is_kept_told_and_audited",
-]
-note = ""
+note = "Its queued markers for a pair without the quorum and for no pair: with the marker kept, the vector test fails."
