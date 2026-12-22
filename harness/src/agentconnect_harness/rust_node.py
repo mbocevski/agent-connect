@@ -473,6 +473,14 @@ class RustNode:
             request["to"] = to
         await self.api("POST", f"/v0/groups/{group_id}/messages", request, scope="agent")
 
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the
+        route takes (``text`` or ``body``, ``to``, ``kind``, ``reply_to``,
+        ``addressee``, ``instance``); its ``msg_id``. A refusal raises
+        :class:`ApiCallError`."""
+        path = f"/v0/groups/{group_id}/messages"
+        return str((await self.api("POST", path, fields, scope=scope))["msg_id"])
+
     async def grant_floor(
         self, group_id: str, holder: str | None, *, scope: str = "agent"
     ) -> dict[str, Any]:
