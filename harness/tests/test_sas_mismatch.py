@@ -230,13 +230,14 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     assert [d["transfer"] for d in alerts] == [{"new_owner": b.me, "confirmed": False}]
 
 
+@pytest.mark.parametrize("ends", ["wait", "restart"])
 async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
-    cluster: Cluster, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy, ends: str
 ) -> None:
     """The hand-over reached the group and the relay's answer is late. The
     new owner removes this instance and invites it again, and it rejoins
-    while it still waits: the alert is raised once, and the wait's end
-    touches nothing of the new membership."""
+    while it still waits: the alert is raised once, and neither the wait's
+    end nor a restart before it touches the new membership."""
     a = await cluster.node("a", serve_api=True)
     b, gid = await _pair(cluster, a, owns=False)
     # b made the group: a rust node doesn't rejoin one it made itself.
@@ -272,8 +273,16 @@ async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
 
     told = [{"new_owner": b.me, "confirmed": False}]
     assert await alerts() == told
-    await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, request.done)
-    assert await request == {"status": "left"}
+    if ends == "wait":
+        await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, request.done)
+        assert await request == {"status": "left"}
+    else:
+        stopping = asyncio.ensure_future(a.stop())
+        if not isinstance(a, RustNode):  # its stop lets the request finish
+            await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, stopping.done)
+        await stopping
+        await asyncio.gather(request, return_exceptions=True)
+        await a.start()
     assert await alerts() == told, "once"
     info = _info(a, gid)
     assert (info["status"], info["out_of_sync"]) == ("active", False)
