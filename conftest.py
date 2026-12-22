@@ -16,10 +16,12 @@ Provides the deterministic-testing toolkit described in TESTING.md:
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import secrets
 import shutil
+import sys
 import tempfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -234,6 +236,17 @@ def no_fsync(monkeypatch: pytest.MonkeyPatch) -> None:
     happened, so none runs it; a test of the sync patches ``os.fsync``
     itself. Processes the tests start are not affected."""
     monkeypatch.setattr(os, "fsync", lambda _fd: None)
+
+
+@pytest.fixture(autouse=True)
+def log_level() -> Iterator[None]:
+    """The log level is the process's, and a test may leave it raised (the
+    vector generators do). The info lines then went missing in every later
+    test of the same xdist worker, so each test puts the default back."""
+    yield
+    log = sys.modules.get("agentconnect.log")  # most tests never load it
+    if log is not None:
+        log._state["level"] = logging.INFO
 
 
 # A Unix socket's path is limited to about 100 bytes (bytes, not characters), and the tests nest a
