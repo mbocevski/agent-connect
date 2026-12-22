@@ -793,6 +793,29 @@ async def test_an_adapter_withdraws_its_own_held_send_by_its_receipt(tmp_path: P
     assert stopped.value.code == "busy"
 
 
+async def test_a_send_is_taken_until_the_stop_has_closed_the_adapters(tmp_path: Path) -> None:
+    """The stop still waits for a handler's answer, and closes the adapters
+    last. A send refused by then would lose the answer of a message that is
+    done and doesn't come again."""
+
+    class Late(Face):
+        receipt: Any = None
+
+        @override
+        async def _close(self) -> None:
+            self.receipt = self.send(gid, BODY)
+            self.receipt.withdraw()  # nothing was held: nothing to take back
+
+    face = Late()
+    node, _, gid = await _in_a_group(tmp_path, face)
+    await node.stop()
+    assert face.receipt is not None, "the send was refused while the adapter closed"
+    assert face.receipt.msg_id
+    with pytest.raises(ac.AdapterSendError) as stopped:
+        face.send(gid, BODY)
+    assert stopped.value.code == "busy"
+
+
 class Closes(Face):
     """An adapter noting its close and how it ended."""
 

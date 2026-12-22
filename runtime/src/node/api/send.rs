@@ -225,13 +225,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// adapter sees (a restricted tier's endpoint, its tier's groups only;
     /// any other, the groups the agent sees), recording in the send's own
     /// transaction that `adapter` sent it (`sent_via`), so a reply to it
-    /// triggers that adapter. Tracked: the node's stop waits for it.
+    /// triggers that adapter.
+    ///
+    /// It is taken while the node stops, until the stop has closed the
+    /// adapters: a message whose handler ends in the stop's grace is done,
+    /// so an answer refused then would be lost. Queued, it goes out after
+    /// the next start. The stop waits for the call.
     ///
     /// # Errors
     ///
     /// `404 not_found` for a group the adapter doesn't see; the queue's
     /// refusals, as the agent's send meets them; `503 busy` once the
-    /// node is stopping; `500 internal`.
+    /// node has stopped; `500 internal`.
     #[allow(clippy::too_many_arguments)]
     pub fn adapter_send(
         self: &std::sync::Arc<Self>,
@@ -245,9 +250,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         addressee: Option<Vec<String>>,
         instance: Option<String>,
     ) -> Result<Receipt, ApiError> {
-        let Some(_tracked) = self.track() else {
-            return Err(refuse(503, "busy", "the node is stopping"));
-        };
         let message = Message {
             group_id: group_id.to_owned(),
             body,
@@ -261,43 +263,45 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             daemon_control: false,
             instance,
         };
-        self.route(|t| {
-            let seen = t
-                .stored(|tx| groups::flags(&*tx, group_id))
-                .map(|flags| {
-                    if restricted {
-                        groups::restricted(flags)
-                    } else {
-                        !groups::hidden(flags)
-                    }
-                })
-                .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)));
-            match seen {
-                Ok(true) => {}
-                Ok(false) => {
-                    let gone = refuse(404, "not_found", "no such active group");
-                    return (Err(Stop::Refused(gone)), None);
-                }
-                Err(e) => return (Err(e), None),
-            }
-            let (queued, seam) = t.queue_message_seamed(&message);
-            let answer = match queued {
-                Ok(Queued::Done(msg_id, status)) => t
-                    .stored(|tx| {
-                        crate::store::tasks::record_sent_via(
-                            tx,
-                            group_id,
-                            &msg_id,
-                            adapter,
-                            t.now_secs(),
-                        )
+        self.adapter_call(|| {
+            self.route(|t| {
+                let seen = t
+                    .stored(|tx| groups::flags(&*tx, group_id))
+                    .map(|flags| {
+                        if restricted {
+                            groups::restricted(flags)
+                        } else {
+                            !groups::hidden(flags)
+                        }
                     })
-                    .map(|()| Receipt::of(group_id, msg_id, status))
-                    .map_err(|f| Stop::Storage(StorageError::Backend(f.reason))),
-                Ok(Queued::Refused(e)) => Err(Stop::Refused(e)),
-                Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
-            };
-            (answer, seam)
+                    .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)));
+                match seen {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let gone = refuse(404, "not_found", "no such active group");
+                        return (Err(Stop::Refused(gone)), None);
+                    }
+                    Err(e) => return (Err(e), None),
+                }
+                let (queued, seam) = t.queue_message_seamed(&message);
+                let answer = match queued {
+                    Ok(Queued::Done(msg_id, status)) => t
+                        .stored(|tx| {
+                            crate::store::tasks::record_sent_via(
+                                tx,
+                                group_id,
+                                &msg_id,
+                                adapter,
+                                t.now_secs(),
+                            )
+                        })
+                        .map(|()| Receipt::of(group_id, msg_id, status))
+                        .map_err(|f| Stop::Storage(StorageError::Backend(f.reason))),
+                    Ok(Queued::Refused(e)) => Err(Stop::Refused(e)),
+                    Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
+                };
+                (answer, seam)
+            })
         })
     }
 
