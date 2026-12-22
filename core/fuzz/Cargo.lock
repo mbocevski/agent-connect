@@ -50,6 +50,7 @@ dependencies = [
  "openmls_memory_storage",
  "openmls_sqlite_storage",
  "openmls_traits",
+ "openssl-src",
  "openssl-sys",
  "rand_chacha",
  "rusqlite",

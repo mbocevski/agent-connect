@@ -58,7 +58,7 @@ upstream docs.
   - `openmls_traits` 0.7.0-rc.1
   - `openmls_sqlite_storage` 0.4.0-rc.1 (alternatively `openmls_sqlx_storage`),
     on SQLCipher through `rusqlite` 0.41's
-    `bundled-sqlcipher-vendored-openssl` feature (SQLCipher on OpenSSL 3.6
+    `bundled-sqlcipher-vendored-openssl` feature (SQLCipher on OpenSSL 4.1
     built from `openssl-src`, no system library). See ADR-002.
 - **Ciphersuite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`
   (TBD1 of `draft-ietf-mls-pq-ciphersuites`, provisional codepoint

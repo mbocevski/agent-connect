@@ -48,13 +48,25 @@ statically built OpenSSL from `openssl-src`.
   one SQLite in the graph and OpenMLS's connection is the SQLCipher one. No
   fork of the storage provider is needed.
 - **Licences:** SQLCipher is BSD-3-Clause (Zetetic), shipped inside
-  `libsqlite3-sys` (MIT). OpenSSL 3.x is Apache-2.0; `openssl-src`
-  300.6.0+3.6.2 and `openssl-sys` 0.9.117 are MIT/Apache-2.0. `cargo deny
+  `libsqlite3-sys` (MIT). OpenSSL 4.1 is Apache-2.0; `openssl-src`
+  400.1.0+4.1.0 and `openssl-sys` 0.9.119 are MIT/Apache-2.0. `cargo deny
   check` passes with **no new exception**.
 - **Crypto backend:** `libsqlite3-sys` supports OpenSSL/LibreSSL (system or
   vendored) and, on Apple targets only, CommonCrypto. It has no libtomcrypt
   option. We use the vendored OpenSSL, so neither build nor runtime needs a
   system `libcrypto`.
+- **OpenSSL's config file:** OpenSSL reads one when it starts, from its default
+  place (`/usr/local/ssl/openssl.cnf`) or where `OPENSSL_CONF` says, and a
+  config can name a module (a shared library) to load. Another user who can
+  write to that place could so have their code run in the daemon, which the
+  separate-OS-user mode is there to prevent. The vendored OpenSSL is built
+  without the means to load one (`openssl-src`'s `no-dso`), in every host. The
+  file is still read: its other settings change nothing in an encrypted
+  database, or leave OpenSSL without an algorithm SQLCipher needs, and then the
+  database doesn't open. Not reading it at all needs an `unsafe` call before
+  the first open (`OPENSSL_INIT_NO_LOAD_CONFIG`) or a build option
+  `openssl-src` doesn't offer (`no-autoload-config`). Python's own OpenSSL, in
+  the same process, is another copy and reads its config as before.
 - **Rotation:** `PRAGMA rekey` re-encrypts the file in one transaction.
 - **Costs:** a C dependency of roughly 500k lines (OpenSSL) in the daemon's
   and relay's builds; a clean build of `core` takes about a minute longer

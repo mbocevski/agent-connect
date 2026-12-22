@@ -482,6 +482,164 @@ mod tests {
         );
     }
 
+    /// Nothing outside the process names code for it to load: a config file
+    /// that names an OpenSSL module (`OPENSSL_CONF`, `OPENSSL_MODULES`)
+    /// loads none of it when the core opens a database. Each open runs in a
+    /// child process, as OpenSSL starts once in each. The module's
+    /// constructor writes a file, so a load shows whatever OpenSSL makes of
+    /// the module afterwards; a program that loads it by hand shows first
+    /// that it does.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn a_module_the_openssl_config_names_isnt_loaded() {
+        const CHILD: &str = "AC_TEST_OPENSSL_CONFIG_CHILD";
+        const LOADED: &str = "AC_TEST_MODULE_LOADED";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let file = std::path::Path::new(&dir).join("db.sqlite3");
+            let db = EncryptedDb::open(&file, &key("config")).unwrap();
+            db.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1)")
+                .unwrap();
+            println!("opened");
+            std::process::exit(0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let source = format!(
+            "#include <stdio.h>\n#include <stdlib.h>\n\
+             __attribute__((constructor)) static void loaded(void) {{\n\
+             const char *p = getenv(\"{LOADED}\");\n\
+             FILE *f = p ? fopen(p, \"w\") : NULL;\n\
+             if (f) fclose(f);\n}}\n"
+        );
+        std::fs::write(at("module.c"), source).unwrap();
+        let run = |command: &mut std::process::Command| {
+            let out = command.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{command:?}: {said}{err}");
+            said
+        };
+        run(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(at("named.so"))
+            .arg(at("module.c")));
+        let loader = "#include <dlfcn.h>\n\
+             int main(int n, char **a) { return n > 1 && dlopen(a[1], RTLD_NOW) ? 0 : 1; }\n";
+        std::fs::write(at("loader.c"), loader).unwrap();
+        run(std::process::Command::new("cc")
+            .arg("-o")
+            .arg(at("loader"))
+            .arg(at("loader.c"))
+            .arg("-ldl"));
+        run(std::process::Command::new(at("loader"))
+            .arg(at("named.so"))
+            .env(LOADED, at("loaded")));
+        std::fs::remove_file(at("loaded")).expect("a load shows");
+        std::fs::write(
+            at("openssl.cnf"),
+            format!(
+                "openssl_conf = init\n[init]\nproviders = provs\n[provs]\n\
+                 default = base\nnamed = module\n[base]\nactivate = 1\n\
+                 [module]\nmodule = {}\nactivate = 1\n",
+                at("named.so").display()
+            ),
+        )
+        .unwrap();
+        let said = run(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "db::tests::a_module_the_openssl_config_names_isnt_loaded",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, dir.path())
+            .env(LOADED, at("loaded"))
+            .env("OPENSSL_CONF", at("openssl.cnf"))
+            .env("OPENSSL_MODULES", dir.path()));
+        assert!(said.contains("opened"), "{said}");
+        assert!(!at("loaded").exists(), "the config's module was loaded");
+    }
+
+    /// What a config file says of OpenSSL's algorithms never weakens a
+    /// database. A broken file, or one that prefers other algorithms, changes
+    /// nothing: the database from before opens and a new one has the same
+    /// cipher settings. One that leaves OpenSSL without the algorithms
+    /// SQLCipher needs has both opens refused. Either way what was written
+    /// opens afterwards without the config.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn an_openssl_config_never_weakens_a_database() {
+        const CHILD: &str = "AC_TEST_OPENSSL_DEFAULTS_CHILD";
+        let open = |file: &Path| EncryptedDb::open(file, &key("defaults"));
+        let settings =
+            |db: &EncryptedDb| format!("{:?}", db.query("PRAGMA cipher_settings", &[]).unwrap());
+        let rows = |db: &EncryptedDb| db.query("SELECT body FROM t", &[]).unwrap().len();
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let at = |name: &str| Path::new(&dir).join(name);
+            match open(&at("before.db")) {
+                Ok(db) => println!("before: {}", rows(&db)),
+                Err(e) => println!("before: {e}"),
+            }
+            match open(&at("new.db")) {
+                Ok(db) => {
+                    fill(&db);
+                    println!("new: {}", settings(&db));
+                }
+                Err(e) => println!("new: {e}"),
+            }
+            std::process::exit(0);
+        }
+        let section = |name: &str, line: &str| {
+            format!("openssl_conf = init\n[init]\n{name} = named\n[named]\n{line}\n")
+        };
+        for (config, opens) in [
+            ("openssl_conf = init\n[init\nproviders".to_owned(), true),
+            (
+                section("alg_section", "default_properties = ?provider=legacy"),
+                true,
+            ),
+            (
+                section("alg_section", "default_properties = provider=legacy"),
+                false,
+            ),
+            (section("providers", "null = on\n[on]\nactivate = 1"), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            let db = open(&at("before.db")).unwrap();
+            fill(&db);
+            let usual = settings(&db);
+            drop(db);
+            std::fs::write(at("openssl.cnf"), &config).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "db::tests::an_openssl_config_never_weakens_a_database",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, dir.path())
+                .env("AC_TEST_SEED", crate::rng::test_seed().to_string())
+                .env("OPENSSL_CONF", at("openssl.cnf"))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{config}: {said}");
+            assert_eq!(rows(&open(&at("before.db")).unwrap()), 50, "{config}");
+            if opens {
+                assert!(said.contains("before: 50"), "{config}: {said}");
+                assert!(said.contains(&format!("new: {usual}")), "{config}: {said}");
+                assert_eq!(rows(&open(&at("new.db")).unwrap()), 50, "{config}");
+            } else {
+                for file in ["before", "new"] {
+                    let refused =
+                        format!("{file}: storage error: SQLCipher could not set up its key");
+                    assert!(said.contains(&refused), "{config}: {said}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_value_comes_back_exactly() {
         let dir = tempfile::tempdir().unwrap();
