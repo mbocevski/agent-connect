@@ -602,8 +602,10 @@ class Node:
         except Exception as e:
             raise _api_call_error(e) from e
 
-    async def create_group(self, name: str, purpose: str = "") -> str:
-        return self.daemon.create_group(name, purpose)
+    async def create_group(
+        self, name: str, purpose: str = "", policy: dict[str, Any] | None = None
+    ) -> str:
+        return self.daemon.create_group(name, purpose, policy)
 
     async def create_invite(self, group_id: str, **kwargs: Any) -> dict[str, Any]:
         return await self.daemon.create_invite(group_id, **kwargs)
@@ -660,15 +662,26 @@ class Node:
 
     async def change_policy(self, group_id: str, fields: dict[str, Any]) -> str:
         """The human's policy change: the commit's status."""
-        return self.daemon.change_policy(group_id, fields)
+        try:
+            return self.daemon.change_policy(group_id, fields)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     async def set_role(self, group_id: str, identity: str, role: str) -> str:
         """The human's role change for a member: the commit's status."""
-        return self.daemon.set_role(group_id, identity, role)
+        try:
+            return self.daemon.set_role(group_id, identity, role)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
-    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+    async def transfer_ownership(
+        self, group_id: str, identity: str, *, keep_admin: bool = True
+    ) -> str:
         """The owner's human hands the group to ``identity``: the commit's status."""
-        return self.daemon.transfer_ownership(group_id, identity)
+        try:
+            return self.daemon.transfer_ownership(group_id, identity, keep_admin=keep_admin)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
         """The data of the human's events of ``kind`` in the group, as
@@ -910,6 +923,16 @@ async def converged(nodes: list[Node], group_id: str) -> None:
     await nodes[0].wait(same)
 
 
+def share_identity(original: Node, data_dir: Path) -> None:
+    """Give the node of ``data_dir`` the identity of ``original``, before its
+    first start: it becomes another instance of it."""
+    secret = FileKeystore(original.data_dir / "keys").get("identity")
+    if secret is None:
+        msg = "the original node has no identity"
+        raise RuntimeError(msg)
+    FileKeystore(data_dir / "keys").put("identity", secret)
+
+
 class Cluster:
     def __init__(  # noqa: PLR0913
         self,
@@ -977,13 +1000,12 @@ class Cluster:
         if (host or self.host) == "rust":
             if (
                 not self.rust_wired
-                or identity_of is not None
                 or options is not None
                 or {k for k in overrides if not k.startswith(("policy_", "groups_"))}
                 - {"directories", "sdk_handler_timeout", "api_tcp_port", "drive_api_clock"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, Options seams and other config.
+                # Options seams and other config.
                 # It always serves its local API, so ``serve_api`` asks for
                 # nothing more there.
                 raise RustRuntimeMissingError
@@ -994,17 +1016,14 @@ class Cluster:
                 data_dir,
                 python_adapter=python_adapter or make_adapters is not None,
                 make_adapters=make_adapters,
+                identity_of=identity_of,
                 **overrides,
             )
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
         if identity_of is not None:
-            secret = FileKeystore(identity_of.config.data_dir / "keys").get("identity")
-            if secret is None:
-                msg = "the original node has no identity"
-                raise RuntimeError(msg)
-            FileKeystore(data_dir / "keys").put("identity", secret)
+            share_identity(identity_of, data_dir)
         config = Config(
             relay_url=proxy.url,
             relay_host=self.relay.host,
@@ -1067,6 +1086,7 @@ class Cluster:
         sdk_handler_timeout: int = 120,
         api_tcp_port: int = 0,
         drive_api_clock: bool = False,
+        identity_of: Node | None = None,
         **settings: Any,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
@@ -1075,6 +1095,8 @@ class Cluster:
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
+        if identity_of is not None:
+            share_identity(identity_of, data_dir)
 
         def table(section: str) -> dict[str, Any]:
             """``<section>_<key>`` settings, as the Python config names them."""

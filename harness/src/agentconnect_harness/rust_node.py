@@ -200,6 +200,8 @@ class ApiCallError(Exception):
         super().__init__(f"{status} {body.get('code')}: {body.get('message')}")
         self.status = status
         self.body = body
+        #: The refusal's code, as a ``DaemonError`` carries it.
+        self.code = str(body.get("code"))
 
 
 class ApiClock:
@@ -442,8 +444,13 @@ class RustNode:
         """The human rejects a request; a refusal raises :class:`ApiCallError`."""
         return await self.api("POST", f"/v0/approvals/{request_id}/reject")
 
-    async def create_group(self, name: str, purpose: str = "") -> str:
-        answer = await self.api("POST", "/v0/groups", {"name": name, "purpose": purpose})
+    async def create_group(
+        self, name: str, purpose: str = "", policy: dict[str, Any] | None = None
+    ) -> str:
+        body: dict[str, Any] = {"name": name, "purpose": purpose}
+        if policy is not None:
+            body["policy"] = policy
+        answer = await self.api("POST", "/v0/groups", body)
         return str(answer["group_id"])
 
     async def create_invite(self, group_id: str, **body: Any) -> dict[str, Any]:
@@ -490,9 +497,12 @@ class RustNode:
         )
         return str(answer["status"])
 
-    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+    async def transfer_ownership(
+        self, group_id: str, identity: str, *, keep_admin: bool = True
+    ) -> str:
         """The owner's human hands the group to ``identity``: the commit's status."""
-        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", {"identity": identity})
+        body = {"identity": identity, "keep_admin": keep_admin}
+        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", body)
         return str(answer["status"])
 
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
