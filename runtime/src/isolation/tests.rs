@@ -650,6 +650,26 @@ fn a_checked_setup_with_a_tier_serves_it() {
     assert_eq!(any.restricted_socket(), gate.restricted_socket());
 }
 
+/// A node derives what counts from the checked gate alone: rules only with
+/// a config file root owns, the tier only when it is set up, and neither
+/// with the mode off.
+#[test]
+fn what_counts_on_a_node_is_what_the_gate_found() {
+    use crate::node::api::Isolation;
+    for (root_owned, tier) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut gate = PeerGate::new(users(), dirs(Path::new("/r"), 0, tier.then_some(9)));
+        gate.config_locked = root_owned;
+        assert_eq!(
+            Isolation::found(Some(&gate)),
+            Isolation {
+                rules_active: root_owned,
+                serves_restricted: tier,
+            }
+        );
+    }
+    assert_eq!(Isolation::found(None), Isolation::default());
+}
+
 #[test]
 fn with_the_mode_off_the_gate_is_the_open_one() {
     let a = Files::none();

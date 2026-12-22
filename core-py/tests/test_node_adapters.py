@@ -84,8 +84,6 @@ def _start(
     node: ac.Node, *adapters: object, deliveries: bool = False, sse: bool = False
 ) -> Awaitable[None]:
     return node.start_with_adapters(
-        rules_active=False,
-        serves_restricted=False,
         adapters=cast("Any", list(adapters)),
         deliveries=deliveries,
         sse=sse,

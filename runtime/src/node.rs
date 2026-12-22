@@ -48,6 +48,7 @@ use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::data_dir::{DAEMON_DB, DataDir, DataDirLock, Holder, LockError, MLS_DB};
 use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_instance};
+use crate::isolation::{self, IsolationError, PeerGate, SystemAccounts};
 use crate::platform::{
     Clock, CoreHeld, KeyStore, Spawn, SqlCipherStorage, Storage as _, StorageError, Task, Timer,
     Transport,
@@ -165,6 +166,9 @@ pub enum NodeError {
     /// Another runtime holds the data directory.
     #[error(transparent)]
     Lock(#[from] LockError),
+    /// The separate-OS-user setup isn't safe ([`PeerGate::from_config`]).
+    #[error(transparent)]
+    Isolation(#[from] IsolationError),
     /// The config names no relay (`Config.require_relay`).
     #[error("no relay is configured")]
     NoRelay,
@@ -330,6 +334,11 @@ pub struct Node<T: Transport, M: Timer> {
     tokens: Tokens,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
     card_keys: crate::card_keys::CardKeys,
+    /// The separate-OS-user mode's gate, as the open's check made it; `None`
+    /// with the mode off. The rules and the server both go by this one.
+    gate: Option<PeerGate>,
+    /// What a test says the check found, in place of `gate`'s.
+    #[cfg(any(test, feature = "testing"))]
     isolation: std::sync::OnceLock<api::Isolation>,
     /// Whether the rules that count for nothing here were told this start
     /// (`rules_inert_told`).
@@ -407,6 +416,12 @@ fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
     }
 }
 
+/// The gate the separate-OS-user setup makes, checked for the user this
+/// process runs as; `None` with the mode off.
+fn checked_gate(config: &Config) -> Result<Option<PeerGate>, IsolationError> {
+    PeerGate::from_config(config, isolation::euid(), &SystemAccounts)
+}
+
 /// The node's clock, sized, for the generic workers.
 pub(crate) struct ClockRef(pub(crate) Arc<dyn Clock>);
 
@@ -424,7 +439,9 @@ fn child(rng: &Rng) -> Rng {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Open the node on `config`'s data directory, its keys in `keys`.
+    /// Open the node on `config`'s data directory, its keys in `keys`. The
+    /// separate-OS-user setup is checked first, before the data directory's
+    /// lock is taken or a key, token or database is made or opened.
     ///
     /// # Errors
     ///
@@ -437,16 +454,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         transport: Arc<T>,
         options: Options,
     ) -> Result<Self, NodeError> {
+        let gate = checked_gate(config)?;
         // Released by its drop if the rest fails: after what was opened,
         // which `open_locked` dropped as it failed.
         let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
-        Self::open_locked(config, keys, clock, timer, transport, options, held)
+        Self::open_locked(config, keys, clock, timer, transport, options, (held, gate))
     }
 
     /// Open the node on `config`'s data directory, its keys in the keystore
     /// the config names (`daemon.keystore`, [`crate::platform::open_keystore`]),
-    /// as a production host opens it. The data directory's lock is taken
-    /// first, before any key is touched, as the Python's `Engine` takes it.
+    /// as a production host opens it. The separate-OS-user setup is checked
+    /// first, as [`Node::open`] checks it; then the data directory's lock is
+    /// taken, before any key is touched, as the Python's `Engine` takes it.
     /// `options.keystore_kind` becomes the kind that was opened. A keystore
     /// that can't be opened is the error: nothing else is opened in its
     /// place.
@@ -483,6 +502,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         keyring_usable: bool,
         keyring: crate::platform::OpenKeyring<'_>,
     ) -> Result<Self, NodeError> {
+        let gate = checked_gate(config)?;
         let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
         let (keys, kind) = crate::platform::open_keystore_with(
             &config.keystore,
@@ -491,7 +511,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             keyring,
         )?;
         options.keystore_kind = kind;
-        Self::open_locked(config, keys, clock, timer, transport, options, held)
+        Self::open_locked(config, keys, clock, timer, transport, options, (held, gate))
     }
 
     /// The relay's REST client. Its `ts` starts at the last one a request
@@ -548,7 +568,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         timer: Arc<M>,
         transport: Arc<T>,
         options: Options,
-        held: DataDirLock,
+        (held, gate): (DataDirLock, Option<PeerGate>),
     ) -> Result<Self, NodeError> {
         let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
         let rest_base = config.relay_http().ok_or(NodeError::NoRelay)?;
@@ -649,6 +669,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
             card_keys,
+            gate,
+            #[cfg(any(test, feature = "testing"))]
             isolation: std::sync::OnceLock::new(),
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
@@ -898,8 +920,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Box::pin(async move { node.group_timer().await })
         });
         // SPEC 11.8's notices for the human: rules that count for nothing
-        // here (`announce_inert`), read from the isolation the host set
-        // before this start (`Node::set_isolation`).
+        // here (`announce_inert`), read from what the open's check found.
         self.announce_inert();
         // The queued rows, sealed and sent.
         let node = Arc::clone(self);

@@ -32,8 +32,6 @@ use agentconnect_runtime::data_dir::Holder;
 use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
-use agentconnect_runtime::isolation::{self, SystemAccounts};
-use agentconnect_runtime::node::api::Isolation;
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
@@ -50,7 +48,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use self::calls::Calls;
 use crate::runtime::lock_attached;
-use crate::{CallInterruptedError, DataDirLockedError, SchemaTooNewError};
+use crate::{CallInterruptedError, DataDirLockedError, IsolationError, SchemaTooNewError};
 
 pub(crate) mod adapters;
 mod calls;
@@ -87,6 +85,8 @@ fn open_error(e: &NodeError) -> PyErr {
         NodeError::Identity(IdentityError::DbKeyMissing) => {
             PyValueError::new_err("the database key isn't among the keys")
         }
+        // What isn't safe, in the Python runtime's words.
+        NodeError::Isolation(e) => IsolationError::new_err(e.to_string()),
         NodeError::NoRelay => PyValueError::new_err("the config names no relay"),
         NodeError::Identity(_) => PyRuntimeError::new_err("the identity didn't load"),
         NodeError::Storage(_) => PyRuntimeError::new_err("a database didn't open"),
@@ -360,16 +360,21 @@ impl Node {
     /// Open the data directory the config names, from the config file's
     /// tables as the host parsed them (`tables_json`, a JSON object),
     /// `config_path` and `environ` as the config reads them, and whether a
-    /// root-owned file gave them (`root_owned`).
+    /// root-owned file gave them (`root_owned`). The host vouches for
+    /// `root_owned`, which standing rules need: it is a fact of the file as
+    /// the host read it, and the node has only the tables. A later look at
+    /// `config_path` could find another file put there since.
     ///
     /// Its keys are in the keystore the config names (`daemon.keystore`),
-    /// opened once the data directory's lock is held; a keystore that can't
+    /// opened once the data directory's lock is held, which is taken only
+    /// after the separate-OS-user setup was checked; a keystore that can't
     /// be opened raises `RuntimeError` saying its kind, and nothing else is
     /// opened in its place.
     ///
     /// Raises `DataDirLockedError` when another runtime holds the data
     /// directory, `SchemaTooNewError` for a database newer than this
-    /// runtime, `ValueError` for a config or keys it can't use, and
+    /// runtime, `IsolationError` (a `ValueError`) for a separate-OS-user
+    /// setup that isn't safe, `ValueError` for a config or keys it can't use, and
     /// `RuntimeError` otherwise. The node's errors say their kind only; a
     /// config the node refuses says why as the Python's config does, which
     /// may quote the host's own value (a relay URL, say).
@@ -578,10 +583,9 @@ impl Node {
         lock_attached(py, &self.node).is_some()
     }
 
-    /// Start the node: set what the host's start-up check found (the
-    /// rules count, a restricted tier is served), then run its workers and
-    /// its listing manager. The isolation is set first, as the start reads
-    /// it (rules that count for nothing here are told to the human). With
+    /// Start the node: run its workers and its listing manager. Whether
+    /// rules count and whether a restricted tier is served is what the open
+    /// found of the config, nothing a host says. With
     /// `deliveries`, the node's delivery queue is its adapter (`mcp`, the
     /// MCP host's), and its delivery workers hand it each message; without
     /// it, no adapter runs. A host with Python adapters calls
@@ -598,17 +602,9 @@ impl Node {
     /// to the delivery queue only, or to nothing.
     ///
     /// Raises `RuntimeError` when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false, sse=false))]
-    fn start(
-        &self,
-        py: Python<'_>,
-        rules_active: bool,
-        serves_restricted: bool,
-        deliveries: bool,
-        sse: bool,
-    ) -> PyResult<()> {
-        self.launch(py, rules_active, serves_restricted, (deliveries, sse), None)
-            .map(drop)
+    #[pyo3(signature = (*, deliveries=false, sse=false))]
+    fn start(&self, py: Python<'_>, deliveries: bool, sse: bool) -> PyResult<()> {
+        self.launch(py, (deliveries, sse), None).map(drop)
     }
 
     /// `start`, with the host's Python adapters. The node starts in the
@@ -636,24 +632,16 @@ impl Node {
     /// not they start, or two adapters of one name, the queue's included,
     /// before anything starts; `RuntimeError` without a running loop, and
     /// when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, adapters, *, deliveries=false, sse=false))]
+    #[pyo3(signature = (adapters, *, deliveries=false, sse=false))]
     fn start_with_adapters<'py>(
         &self,
         py: Python<'py>,
-        rules_active: bool,
-        serves_restricted: bool,
         adapters: Vec<Py<PyAny>>,
         deliveries: bool,
         sse: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (boundary, starts) = self
-            .launch(
-                py,
-                rules_active,
-                serves_restricted,
-                (deliveries, sse),
-                Some(&adapters),
-            )?
+            .launch(py, (deliveries, sse), Some(&adapters))?
             .ok_or_else(|| PyRuntimeError::new_err("the adapters didn't start"))?;
         boundary.starts(py, starts)
     }
@@ -680,25 +668,23 @@ impl Node {
     /// The socket is bound as the Python daemon binds it: mode 0600, in a
     /// private directory where its path is too long, never over a file
     /// that isn't a socket; with the mode on, each connection is let in by
-    /// the peer gate the config sets up. Each request is admitted by its
+    /// the peer gate the open checked and made. Each request is admitted by its
     /// token. Stopping the node stops the server and removes the socket.
     ///
     /// Raises `RuntimeError` before the node started, after it stopped, or
-    /// when it serves already; `OSError` for a socket it can't bind; and
-    /// `ValueError` for a separate-OS-user setup that isn't safe.
+    /// when it serves already; and `OSError` for a socket it can't bind.
     fn serve(&self, py: Python<'_>) -> PyResult<()> {
         // The server's lock first, as `stop` takes it: a stop can't slip in
         // between reading the node and keeping the server it starts.
         let mut server = lock_attached(py, &self.server);
-        let router = self.opened(py)?.router;
+        let Open { node, router } = self.opened(py)?;
         if !*lock_attached(py, &self.started) {
             return Err(PyRuntimeError::new_err("the node serves once it started"));
         }
         if server.is_some() {
             return Err(PyRuntimeError::new_err("the node serves already"));
         }
-        let gate = isolation::gate(&self.config, isolation::euid(), &SystemAccounts)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let gate = node.gate();
         let tcp_port = u16::try_from(self.config.api_tcp_port)
             .map_err(|_| PyValueError::new_err("api.tcp_port must be 0..65535"))?;
         let (socket, data_dir) = (self.config.socket_path(), self.config.data_dir.clone());
@@ -972,8 +958,6 @@ impl Node {
     fn launch(
         &self,
         py: Python<'_>,
-        rules_active: bool,
-        serves_restricted: bool,
         (deliveries, sse): (bool, bool),
         adapters: Option<&[Py<PyAny>]>,
     ) -> PyResult<Option<(Arc<adapters::Boundary>, Vec<adapters::Start>)>> {
@@ -1023,11 +1007,6 @@ impl Node {
         if let Some((boundary, _)) = &python {
             *lock_attached(py, &self.boundary) = Some(Arc::clone(boundary));
         }
-        node.set_isolation(Isolation {
-            rules_active,
-            serves_restricted,
-        })
-        .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))?;
         let spawn = TokioSpawn::new(rt().handle().clone());
         let _entered = rt().enter();
         // Before the workers: a journalled or arriving Welcome that answers a
@@ -1177,18 +1156,6 @@ impl Drop for Node {
             Python::attach(|py| py.detach(|| boundary.close()));
         }
     }
-}
-
-/// **Tests only**: set `node`'s isolation before its start, so the start's
-/// own setting of it fails after the start began, as a start that fails
-/// part way does. Only with the `test-hooks` feature, which the release
-/// wheel leaves off.
-#[cfg(feature = "test-hooks")]
-#[pyfunction]
-pub(crate) fn _set_isolation_for_testing(py: Python<'_>, node: &Node) -> PyResult<()> {
-    node.running(py)?
-        .set_isolation(Isolation::default())
-        .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))
 }
 
 /// **Tests only**: call `f` on a thread inside the binding's runtime, where

@@ -56,7 +56,7 @@ async def test_a_node_opens_starts_and_stops(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
     assert node.is_open
     assert node.me.startswith("ac:v0:")
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     assert repr(node) == "Node(running)"
     await node.stop()
     assert not node.is_open
@@ -109,6 +109,102 @@ def test_a_keystore_that_cant_open_fails_the_node(tmp_path: Path) -> None:
         )
 
 
+def _isolated(data: Path, **isolation: Any) -> dict[str, Any]:
+    """``_tables`` with the separate-OS-user mode on: agents under a UID that
+    isn't this process's, in this process's own group."""
+    tables = _tables(data)
+    tables["isolation"] = {
+        "enabled": True,
+        "agent_dir": str(data.parent / "agent"),
+        "group": str(os.getgid()),
+        "agent_users": [str(os.geteuid() + 1)],
+        **isolation,
+    }
+    return tables
+
+
+def _open_tables(tables: dict[str, Any], data: Path, *, root_owned: bool) -> ac.Node:
+    return ac.Node.open(
+        json.dumps(tables),
+        config_path=data.parent / "config.toml",
+        root_owned=root_owned,
+        environ={},
+    )
+
+
+def _contents(root: Path) -> dict[str, tuple[int, bytes | None]]:
+    return {
+        str(p.relative_to(root)): (p.lstat().st_mode, p.read_bytes() if p.is_file() else None)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+async def test_an_unsafe_separate_os_user_setup_is_refused_before_anything_is_opened(
+    short_tmp: Path,
+) -> None:
+    """A setup the mode can't run safely with (an agent user that doesn't
+    exist) fails the open with the Python runtime's message, as an error of
+    its own type that is also a ``ValueError``, before the data directory is
+    made; one an earlier run left is unchanged."""
+    data = short_tmp / "data"
+    tables = _isolated(data, agent_users=["no-such-user-ac"])
+    with pytest.raises(ac.IsolationError, match=r"^isolation: no such user 'no-such-user-ac'$"):
+        _open_tables(tables, data, root_owned=True)
+    assert _contents(short_tmp) == {}
+    assert issubclass(ac.IsolationError, ValueError)
+
+    await _open(data).stop()
+    before = _contents(short_tmp)
+    assert "data/human-token" in before
+    with pytest.raises(ac.IsolationError, match="no such user"):
+        _open_tables(tables, data, root_owned=True)
+    assert _contents(short_tmp) == before
+    # Checked before the lock: refused for what is wrong with the setup, even
+    # while another node holds the directory.
+    other = _open(data)
+    try:
+        with pytest.raises(ac.IsolationError, match="no such user"):
+            _open_tables(tables, data, root_owned=True)
+    finally:
+        await other.stop()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
+@pytest.mark.parametrize("root_owned", [True, False])
+async def test_whether_rules_count_is_the_configs_to_say(short_tmp: Path, root_owned: bool) -> None:
+    """Standing rules count with the mode on and a config file root owns, and
+    not otherwise. A host can't say anything else: the start takes no word
+    of it."""
+    data = short_tmp / "data"
+    node = _open_tables(_isolated(data), data, root_owned=root_owned)
+    try:
+        for said in ({"rules_active": not root_owned}, {"serves_restricted": True}):
+            with pytest.raises(TypeError, match="unexpected keyword"):
+                cast(Any, node).start(**said)
+        node.start()
+        human = (data / "human-token").read_text().strip()
+        body = {
+            "action": "create",
+            "name": "partners",
+            "kind": "owner_domain",
+            "fields": {"domains": ["example.org"]},
+        }
+        status, answer = await asyncio.to_thread(
+            node.call,
+            "POST",
+            "/v0/trust/rules/preview",
+            token=human,
+            restricted_socket=False,
+            body=json.dumps(body).encode(),
+        )
+        if root_owned:
+            assert status == 200, answer
+        else:
+            assert (status, json.loads(answer)["code"]) == (409, "needs_isolation")
+    finally:
+        await node.stop()
+
+
 async def test_a_node_keeps_to_the_keystore_it_first_chose(tmp_path: Path) -> None:
     """The data directory records the keystore its first open chose; a
     later open that names another kind is refused, naming both, rather than
@@ -136,7 +232,7 @@ async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Pat
     lock is released, with both databases closed, before stop resolves."""
     data = tmp_path / "data"
     node = _open(data)
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     with pytest.raises(ac.DataDirLockedError):
         _open(data)
     await node.stop()
@@ -202,7 +298,7 @@ async def test_a_node_dropped_without_a_stop_releases_the_data_directory(
 ) -> None:
     data = tmp_path / "data"
     node = _open(data)
-    node.start(rules_active=True, serves_restricted=False)
+    node.start()
     del node
     gc.collect()
     # The lock is free: a node opens on the data directory again.
@@ -212,12 +308,12 @@ async def test_a_node_dropped_without_a_stop_releases_the_data_directory(
 
 async def test_a_node_starts_once(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     with pytest.raises(RuntimeError, match="starts once"):
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
     await node.stop()
     with pytest.raises(RuntimeError, match="stopped"):
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
 
 
 async def test_a_database_newer_than_the_runtime_is_refused(
@@ -414,7 +510,7 @@ def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:
     gate gives up and says so."""
     native = ac._native
     node = _open(tmp_path / "data")
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     native._arm_drop_gate_for_testing()
 
     def let_it_through() -> None:
@@ -442,23 +538,9 @@ async def test_a_start_whose_listings_fail_is_never_run_again(
     db.execute_script("DROP TABLE doors;")
     db.close()
     with pytest.raises(RuntimeError, match="listings didn't start"):
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
     with pytest.raises(RuntimeError, match="starts once"):
-        node.start(rules_active=False, serves_restricted=False)
-    await node.stop()
-    assert not node.is_open
-
-
-async def test_a_start_that_fails_part_way_is_never_run_again(tmp_path: Path) -> None:
-    """A start that fails after it began (here its setting of the isolation,
-    which was set already) is never run a second time, so nothing it may
-    have spawned is spawned twice, and the node still stops."""
-    node = _open(tmp_path / "data")
-    ac._native._set_isolation_for_testing(node)
-    with pytest.raises(RuntimeError, match="isolation is set once"):
-        node.start(rules_active=False, serves_restricted=False)
-    with pytest.raises(RuntimeError, match="starts once"):
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
     await node.stop()
     assert not node.is_open
 
@@ -471,7 +553,7 @@ tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
           "daemon": {"data_dir": data, "keystore": "file"}}
 node = ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
                     root_owned=False, environ={})
-node.start(rules_active=False, serves_restricted=False)
+node.start()
 print("started", flush=True)
 """
 
@@ -487,7 +569,7 @@ tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
 node = ac.Node._open_for_testing(json.dumps(tables), config_path=data + "-config.toml",
                     root_owned=False, environ={}, volatile_keys={},
                     seed=7, now_secs=1_000_000_000)
-node.start(rules_active=False, serves_restricted=False, deliveries=True)
+node.start(deliveries=True)
 print("started", flush=True)
 """
 
@@ -589,7 +671,7 @@ async def test_a_test_nodes_stop_ends_on_its_test_clock(tmp_path: Path) -> None:
         seed=7,
         now_secs=1_000_000_000,
     )
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     await asyncio.wait_for(node.stop(), 10)
     assert not node.is_open
 
@@ -624,7 +706,7 @@ async def test_the_delivery_queue_takes_acks_and_releases_only(tmp_path: Path) -
     release. Nothing on the Python side withdraws: a sender's messages
     leave the queue only in the node's step that ends its connection."""
     node = _open(tmp_path / "data", holder="mcp")
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     queue = node.delivery_queue()
     public = {name for name in dir(queue) if not name.startswith("_")}
     assert public == {"take", "ack", "release", "waiting"}
@@ -649,7 +731,7 @@ async def _waiting(queue: ac.DeliveryQueue, n: int) -> None:
 
 async def test_a_waiting_take_answers_empty_when_the_node_stops(tmp_path: Path) -> None:
     node = _open(tmp_path / "data", holder="mcp")
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     queue = node.delivery_queue()
     take = asyncio.ensure_future(queue.take(wait_secs=60))
     await _waiting(queue, 1)
@@ -659,7 +741,7 @@ async def test_a_waiting_take_answers_empty_when_the_node_stops(tmp_path: Path) 
 
 async def test_a_cancelled_take_leases_nothing_and_stops_waiting(tmp_path: Path) -> None:
     node = _open(tmp_path / "data", holder="mcp")
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     queue = node.delivery_queue()
     take = asyncio.ensure_future(queue.take(wait_secs=60))
     await _waiting(queue, 1)

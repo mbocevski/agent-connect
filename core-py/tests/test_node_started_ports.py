@@ -85,7 +85,7 @@ async def test_no_route_of_a_started_node_finds_its_port_empty(
     data: Path, rng: random.Random
 ) -> None:
     node = _open(data, rng)
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     node.serve()
     empty: dict[str, Any] = {}
     try:
@@ -108,7 +108,7 @@ async def test_no_route_of_a_started_node_finds_its_port_empty(
 async def test_the_knockers_routes_answer(data: Path, rng: random.Random) -> None:
     """Each of them gets as far as its port: past its body's reading."""
     node = _open(data, rng)
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     node.serve()
     listing = {"listing": "dir.example/a/helper"}
     try:
@@ -146,7 +146,7 @@ async def test_the_knockers_routes_answer(data: Path, rng: random.Random) -> Non
 
 async def test_knocking_follows_agent_may_knock(data: Path, rng: random.Random) -> None:
     node = _open(data, rng, knock={"agent_may_knock": False})
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     node.serve()
     body = {"listing": "dir.example/a/helper"}
     try:
@@ -180,15 +180,15 @@ async def test_a_start_that_fails_after_the_knocker_leaves_nothing_once_stopped(
     )
     node = _open(data, rng)
     with pytest.raises(RuntimeError, match="the listings didn't start"):
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
     with pytest.raises(RuntimeError, match="a node starts once"):
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
     await node.stop()
     DataDirLock(data).release()  # nothing holds it
 
     in_the_database("DELETE FROM doors")
     node = _open(data, rng)
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     node.serve()
     try:
         status, _ = await _ask(data, "GET", "/v0/knocks")

@@ -74,6 +74,13 @@ create_exception!(
 
 create_exception!(
     _native,
+    IsolationError,
+    PyValueError,
+    "The separate-OS-user mode can't run safely with this setup."
+);
+
+create_exception!(
+    _native,
     CoreError,
     PyException,
     "An internal failure (a panic) inside the AgentConnect core. The operation \
@@ -2460,6 +2467,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<CallInterruptedError>(),
     )?;
     m.add("AdapterSendError", m.py().get_type::<AdapterSendError>())?;
+    m.add("IsolationError", m.py().get_type::<IsolationError>())?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<node::Node>()?;
@@ -2515,7 +2523,6 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(node::drop_gate::_arm_drop_gate_for_testing, m)?,
         wrap_pyfunction!(node::drop_gate::_drop_gate_for_testing, m)?,
         wrap_pyfunction!(node::drop_gate::_open_drop_gate_for_testing, m)?,
-        wrap_pyfunction!(node::_set_isolation_for_testing, m)?,
         wrap_pyfunction!(node::_in_the_runtime_for_testing, m)?,
         wrap_pyfunction!(node::adapters::_node_dispatchers_for_testing, m)?,
     ] {

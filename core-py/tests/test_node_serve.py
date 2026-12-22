@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import socket
 import stat
@@ -93,7 +94,7 @@ def short(tmp_path: Path) -> Iterator[Path]:
 async def served(short: Path) -> AsyncIterator[tuple[ac.Node, Path, Path]]:
     data = short / "data"
     node = _open(data)
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     node.serve()
     try:
         yield node, data, data / "agentconnectd.sock"
@@ -129,7 +130,7 @@ async def test_a_timestamped_route_follows_the_test_clock(short: Path, relay: Re
     start = int(time.time())
     data = short / "data"
     node = _open(data, now=start, relay=(relay.ws_url, relay.host))
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     node.serve()
     sock = data / "agentconnectd.sock"
     human = (data / "human-token").read_text().strip()
@@ -169,7 +170,7 @@ async def test_a_test_nodes_timers_wait_for_its_clock(tmp_path: Path) -> None:
     node's delivery queue answers only once the test has advanced the clock
     5 s, and at once then."""
     node = _open(tmp_path / "data")
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     try:
         queue = node.delivery_queue()
         taking = asyncio.ensure_future(queue.take(wait_secs=5.0))
@@ -196,7 +197,7 @@ async def test_a_test_nodes_next_wake_is_its_earliest_sleeper(tmp_path: Path) ->
     node = _open(tmp_path / "data")
     try:
         assert node._next_wake_for_testing() is None
-        node.start(rules_active=False, serves_restricted=False, deliveries=True)
+        node.start(deliveries=True)
         queue = node.delivery_queue()
         taking = asyncio.ensure_future(queue.take(wait_secs=5.0))
 
@@ -248,7 +249,7 @@ async def test_serving_is_refused_out_of_turn_and_stopping_removes_the_socket(
     node = _open(data)
     with pytest.raises(RuntimeError, match="once it started"):
         node.serve()
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     node.serve()
     with pytest.raises(RuntimeError, match="serves already"):
         node.serve()
@@ -265,7 +266,7 @@ async def test_a_file_where_the_socket_goes_is_never_replaced(short: Path) -> No
     Python daemon refuses it, and left as it was."""
     data = short / "data"
     node = _open(data)
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     sock = bind_path(data / "agentconnectd.sock")
     sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     sock.write_text("not a socket")
@@ -277,14 +278,19 @@ async def test_a_file_where_the_socket_goes_is_never_replaced(short: Path) -> No
         await node.stop()
 
 
-async def test_a_separate_os_user_setup_that_isnt_safe_is_never_served_open(short: Path) -> None:
-    """In the separate-OS-user mode the socket is served only through its
-    peer gate: a setup the gate refuses (a user that doesn't exist) refuses
-    to serve, and no socket is bound. Nothing a host passes picks an open
-    gate instead."""
-    data = short / "data"
+@pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
+async def test_the_separate_os_user_mode_serves_through_its_gate(short: Path) -> None:
+    """In the separate-OS-user mode the socket is served through the gate
+    the open checked, never an open one: in the agents' directory and open to
+    its group, with the agent's token beside it and not the human's."""
+    data, agent = short / "data", short / "agent"
     tables = json.loads(_tables(data))
-    tables["isolation"] = {"enabled": True, "agent_users": ["no-such-user-ac"]}
+    tables["isolation"] = {
+        "enabled": True,
+        "agent_dir": str(agent),
+        "group": str(os.getgid()),
+        "agent_users": [str(os.geteuid() + 1)],
+    }
     node = ac.Node._open_for_testing(
         json.dumps(tables),
         config_path=short / "config.toml",
@@ -294,11 +300,17 @@ async def test_a_separate_os_user_setup_that_isnt_safe_is_never_served_open(shor
         seed=7,
         now_secs=START,
     )
-    node.start(rules_active=False, serves_restricted=False)
     try:
-        with pytest.raises(ValueError, match="isolation"):
-            node.serve()
-        assert not bind_path(data / "agentconnectd.sock").exists()
+        node.start()
+        node.serve()
+        sock = agent / "agentconnectd.sock"
+        assert node.address == str(sock)
+        assert stat.S_IMODE(sock.stat().st_mode) == 0o660
+        assert (agent / "api-token").read_bytes() == (data / "api-token").read_bytes()
+        assert not (agent / "human-token").exists()
+        human = (data / "human-token").read_text().strip()
+        code, status = await _request(sock, "GET", "/v0/status", human)
+        assert code == 200, status
     finally:
         await node.stop()
 
@@ -339,7 +351,7 @@ async def _open_tcp(data: Path) -> tuple[ac.Node, int]:
             seed=7,
             now_secs=START,
         )
-        node.start(rules_active=False, serves_restricted=False)
+        node.start()
         try:
             node.serve()
         except OSError:
@@ -409,7 +421,7 @@ async def test_a_call_and_a_socket_request_share_the_nodes_caps(short: Path) -> 
     refused either way; once they answer, one is let in again."""
     data = short / "data"
     node = _open(data)
-    node.start(rules_active=False, serves_restricted=False, deliveries=True)
+    node.start(deliveries=True)
     node.serve()
     sock = data / "agentconnectd.sock"
     agent = (data / "api-token").read_text().strip()
@@ -472,7 +484,7 @@ async def test_a_node_started_with_sse_streams_its_events_until_it_stops(short: 
     node's stop ends it."""
     data = short / "data"
     node = _open(data)
-    node.start(rules_active=False, serves_restricted=False, sse=True)
+    node.start(sse=True)
     node.serve()
     sock = data / "agentconnectd.sock"
     human = (data / "human-token").read_text().strip()
@@ -506,29 +518,41 @@ async def test_a_node_started_without_sse_refuses_the_event_stream(
     assert json.loads(refused.partition(b"\r\n\r\n")[2])["code"] == "no_sse_adapter"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 @pytest.mark.parametrize("tier", [False, True])
 async def test_sse_adds_the_restricted_tiers_hub_when_the_config_has_its_users(
-    tmp_path: Path, tier: bool
+    short: Path, tier: bool
 ) -> None:
     """The restricted tier's stream, on a feed of its own, is registered
     beside the main one when ``isolation.restricted_users`` is set, as the
     Python daemon's adapters are, and only then. A group delivers to the
     adapters the config lists, and can't be bound to the tier's."""
-    data = tmp_path / "data"
+    data = short / "data"
     tables = json.loads(_tables(data))
     tables["daemon"]["adapters"] = ["sse"]
     if tier:
-        tables["isolation"] = {"enabled": True, "restricted_users": ["tier-user"]}
+        others = [g for g in os.getgroups() if g != os.getgid()]
+        if not others:
+            pytest.skip("needs a second group")
+        tables["isolation"] = {
+            "enabled": True,
+            "agent_dir": str(short / "agent"),
+            "group": str(os.getgid()),
+            "agent_users": [str(os.geteuid() + 1)],
+            "restricted_dir": str(short / "restricted"),
+            "restricted_group": str(others[0]),
+            "restricted_users": [str(os.geteuid() + 2)],
+        }
     node = ac.Node._open_for_testing(
         json.dumps(tables),
-        config_path=tmp_path / "config.toml",
+        config_path=short / "config.toml",
         root_owned=False,
         environ={},
         volatile_keys={},
         seed=7,
         now_secs=START,
     )
-    node.start(rules_active=False, serves_restricted=tier, sse=True)
+    node.start(sse=True)
     human = (data / "human-token").read_text().strip()
 
     def call(method: str, path: str, body: Any = None) -> tuple[int, dict[str, Any]]:

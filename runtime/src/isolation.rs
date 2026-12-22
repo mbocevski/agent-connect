@@ -854,10 +854,17 @@ impl Gate for PeerGate {
 ///
 /// As [`PeerGate::from_config`]'s.
 pub fn gate(cfg: &Config, euid: u32, accounts: &dyn Accounts) -> Result<Arc<dyn Gate>> {
-    Ok(match PeerGate::from_config(cfg, euid, accounts)? {
-        Some(gate) => Arc::new(gate),
+    Ok(served(PeerGate::from_config(cfg, euid, accounts)?.as_ref()))
+}
+
+/// The gate a server asks, given what the start-up check made: that
+/// [`PeerGate`], or [`OpenGate`] with the mode off.
+#[must_use]
+pub fn served(checked: Option<&PeerGate>) -> Arc<dyn Gate> {
+    match checked {
+        Some(gate) => Arc::new(gate.clone()),
         None => Arc::new(OpenGate),
-    })
+    }
 }
 
 #[cfg(test)]

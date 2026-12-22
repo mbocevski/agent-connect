@@ -26,6 +26,7 @@ class AdapterSendError(Exception):
     status: int
 
 class SchemaTooNewError(RuntimeError): ...
+class IsolationError(ValueError): ...
 
 @final
 class Identity:
@@ -234,8 +235,6 @@ class Node:
     def is_open(self) -> bool: ...
     def start(
         self,
-        rules_active: bool,
-        serves_restricted: bool,
         *,
         deliveries: bool = False,
         sse: bool = False,
@@ -246,8 +245,6 @@ class Node:
         users."""
     def start_with_adapters(
         self,
-        rules_active: bool,
-        serves_restricted: bool,
         adapters: Sequence[NodeAdapterFace],
         *,
         deliveries: bool = False,
@@ -825,7 +822,6 @@ def _authorize_for_testing(
 def _arm_drop_gate_for_testing() -> None: ...
 def _drop_gate_for_testing() -> str: ...
 def _open_drop_gate_for_testing() -> None: ...
-def _set_isolation_for_testing(node: Node) -> None: ...
 def _in_the_runtime_for_testing(f: Callable[[], object]) -> object: ...
 def _node_dispatchers_for_testing() -> int: ...
 def join_request_mac(
