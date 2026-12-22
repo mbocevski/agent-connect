@@ -202,7 +202,7 @@ class WebhookAdapter:
         the event unnotified and sends it again after a reconnect or restart.
         The receiver dedupes by ``event_id``, so the repeat is harmless."""
         payload = event_payload(group, event)
-        key = None if group is None else group.group_id
+        key = event.group_id  # the engine passes no view for a group without a row
         if key not in self._events and await self._post(payload):
             return
         queue = self._events.get(key, ())
@@ -240,3 +240,5 @@ class WebhookAdapter:
                 queue.popleft()
                 if not queue:
                     del self._events[group]
+        # No await since the queue ran out, so none can have been added.
+        del self._workers[group]

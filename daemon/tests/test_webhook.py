@@ -264,6 +264,38 @@ async def test_a_refused_event_holds_up_its_own_group_only(
     await adapter.close()
 
 
+async def test_events_without_a_view_are_queued_by_their_group(
+    secret: str, fake_clock: FakeClock
+) -> None:
+    """The engine passes no view when it has no row for the event's group."""
+    receiver = Refusing()
+    adapter = WebhookAdapter(
+        "http://127.0.0.1:9/hook", secret, fake_clock, transport=httpx.MockTransport(receiver)
+    )
+    receiver.refused = {"c1", "d1"}
+    for group_id, event_id in (("gone1", "c1"), ("gone2", "d1")):
+        with contextlib.suppress(ConnectionError):
+            await adapter.on_event(None, Event("x", group_id, {}, event_id))
+    receiver.refused = {"c1"}
+    await retries(fake_clock, lambda: receiver.taken == ["d1"])
+    await adapter.close()
+
+
+async def test_a_group_with_nothing_left_keeps_no_worker(
+    secret: str, fake_clock: FakeClock
+) -> None:
+    receiver = Refusing()
+    adapter = WebhookAdapter(
+        "http://127.0.0.1:9/hook", secret, fake_clock, transport=httpx.MockTransport(receiver)
+    )
+    receiver.refused = {"a1"}
+    await offer(adapter, GROUP, "a1")
+    receiver.refused = set()
+    await retries(fake_clock, lambda: receiver.taken == ["a1"] and not adapter._workers)
+    assert not adapter._events
+    await adapter.close()
+
+
 async def test_the_longest_queue_loses_its_oldest_when_full(
     secret: str, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
