@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-import agentconnect.runtime
 from agentconnect.runtime import NodeRuntime
 from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.python_nodes import (
@@ -29,30 +28,23 @@ pytest_plugins = ["pytester"]
 HERE = Path(__file__).parent
 
 
-class Switched(PythonRuntime):
-    """Stands for the runtime a host was switched to."""
-
-
 @pytest.mark.parametrize("host", ["daemon", "embedded"])
 @pytest.mark.parametrize("python_nodes", [True, False])
-async def test_a_switched_host_reaches_only_the_scenarios_about_it(  # noqa: PLR0913
+async def test_a_switched_host_reaches_only_the_scenarios_about_it(
     *,
     relay: RelayProcess,
     tmp_path: Path,
     rng: random.Random,
-    monkeypatch: pytest.MonkeyPatch,
     host: str,
     python_nodes: bool,
 ) -> None:
-    monkeypatch.setattr(agentconnect.runtime, "Runtime", Switched)
     cluster = Cluster(relay, tmp_path, rng, host=host, python_nodes=python_nodes)
     try:
         node = await cluster.node("a")
-        ships = NodeRuntime if host == "embedded" else Switched
         python = PythonEmbeddedRuntime if host == "embedded" else PythonRuntime
-        assert type(node.runtime) is (python if python_nodes else ships)
+        assert type(node.runtime) is (python if python_nodes else NodeRuntime)
         await node.restart()
-        assert type(node.runtime) is (python if python_nodes else ships)
+        assert type(node.runtime) is (python if python_nodes else NodeRuntime)
     finally:
         await cluster.close()
 
