@@ -299,16 +299,26 @@ class RustNode:
                     await recording
             shutil.rmtree(self._sockdir, ignore_errors=True)
 
+    def _running(self) -> bool:
+        return self.native is not None
+
     async def _record(self, queue: ac.DeliveryQueue) -> None:
         """Take what the node queues for its agent, record it and ack it,
         as an attached MCP session would, until the node stops."""
-        while self.native is not None:
+        while self._running():
             lease, items, _more = await queue.take(wait_secs=TAKE_WAIT)
             if not lease:
                 continue  # the wait ran out, or the queue closed
             for _, payload in items:
                 self.adapter.deliveries.append(delivery_of(json.loads(payload)))
-            queue.ack(lease, [i for i, _ in items])
+            try:
+                queue.ack(lease, [i for i, _ in items])
+            except RuntimeError as e:
+                # The node stopped since the take: what it handed over stays
+                # recorded, and it keeps the unacked rows. Any other refusal
+                # fails the test.
+                if self._running() or not str(e).endswith("the node is stopped"):
+                    raise
             self.adapter._poke()
 
     async def wait_texts(self, group_id: str, n: int) -> list[str]:
