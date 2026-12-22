@@ -54,6 +54,7 @@ use crate::{
     CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, SchemaTooNewError,
 };
 
+mod a2a;
 pub(crate) mod adapters;
 mod calls;
 mod deliverable;
@@ -65,6 +66,7 @@ mod send;
 mod testing;
 mod timer;
 
+pub use a2a::{A2AStore, CapabilitiesChanged};
 pub use deliverable::DeliverableCheck;
 pub use events::EventQueue;
 pub use handled::HandledIds;

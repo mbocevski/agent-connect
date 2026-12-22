@@ -226,6 +226,18 @@ candidates = [
 ]
 note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
 
+["test_a2a_adapter.py::test_a_message_the_node_couldnt_record_goes_again_with_its_context"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "covered"
+covered_by = ["runtime/src/node/a2a.rs::a_told_that_fails_half_way_records_nothing"]
+candidates = [
+    "harness/tests/test_a2a_rust_host.py::test_context_goes_with_the_next_call_and_only_that_one",
+    "runtime/src/node/a2a.rs::a_told_agents_context_is_forgotten_with_its_message_seen",
+    "runtime/tests/a2a_context_vectors.rs::the_node_keeps_and_withdraws_the_context_as_the_python_adapter_does",
+]
+note = ""
+
 ["test_a2a_adapter.py::test_a_msg_id_from_another_sender_is_not_a_redelivery"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -271,6 +283,18 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_dropped",
 ]
 note = "Leans on normalize from agentconnect.schemas (runtime); pins that a signed rich card still verifies after normalising drops an unknown field. The normaliser half is pinned in Rust; rewrite the verify half by feeding a card normalised by the Rust normaliser (over the binding or a recorded vector) to cards.signature_status."
+
+["test_a2a_adapter.py::test_a_task_the_node_couldnt_keep_still_answers"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "runtime/tests/a2a_context_vectors.rs::the_node_keeps_and_withdraws_the_context_as_the_python_adapter_does",
+    "harness/tests/test_a2a_rust_host.py::test_a_local_agent_answers_a_group_through_the_rust_node",
+    "runtime/src/node/floor.rs::the_host_answers_for_the_node",
+]
+note = "The adapter's own handling of a store that fails: its stand-in for the node's store subclasses the Python Store."
 
 ["test_a2a_adapter.py::test_a_withdrawn_senders_context_never_reaches_the_local_agent"]
 area = "a2a_adapter"
@@ -12101,6 +12125,20 @@ candidates = [
     "testdata/runtime-store-schema.json",
 ]
 note = "A new file holds the current version."
+
+["test_store_schema.py::test_a_version_3_files_a2a_context_is_made_again_with_its_adapter"]
+area = "store_schema"
+reaches = "uses SCHEMA_VERSION from agentconnect.store"
+status = "covered"
+covered_by = [
+    "runtime/tests/store_schema_vectors.rs::a_version_3_files_a2a_context_is_made_again_with_its_adapter",
+]
+candidates = [
+    "runtime/tests/store_schema_vectors.rs::a_version_3_files_a2a_context_is_made_again_with_its_adapter",
+    "runtime/tests/store_schema_vectors.rs::a_version_2_file_gains_the_a2a_context_table_on_open",
+    "runtime/tests/store_schema_vectors.rs::files_are_made_and_migrated_by_name_in_a_vfs",
+]
+note = ""
 
 ["test_store_schema.py::test_the_data_dir_fixture_is_at_this_version_and_holds_its_rows"]
 area = "store_schema"

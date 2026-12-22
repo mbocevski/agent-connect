@@ -276,6 +276,61 @@ def test_the_callback_adapter_times_its_own_deliveries() -> None:
     assert _face(CallbackAdapter(callback, callback, FakeClock())).times_deliveries
 
 
+class Keeps(Receiver):
+    """An adapter that keeps messages, in the node's store when it runs there,
+    and whose capabilities change after its start."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.store: Any = None
+        self.notify: Any = None
+        self.card: dict[str, Any] | None = None
+
+    @override
+    def capabilities(self) -> Capabilities:
+        return Capabilities(accepts=["text"], agent_card=self.card)
+
+    def withdraw(self, *_: object) -> list[dict[str, Any]]:
+        raise AssertionError("the node withdraws what it keeps")
+
+    def bind_store(self, _: object) -> None:
+        raise AssertionError("the daemon's store isn't the node's")
+
+    def bind_clock(self, _: object) -> None:
+        raise AssertionError("the node's store has its own time")
+
+    def bind_node_store(self, store: Any) -> None:
+        self.store = store
+
+    def bind_capabilities_changed(self, notify: Any) -> None:
+        self.notify = notify
+
+
+def test_an_adapter_that_keeps_in_the_nodes_store_is_taken_and_given_it() -> None:
+    adapter = Keeps()
+    face = _face(adapter)
+    for hook in REFUSED:
+        assert not hasattr(face, hook), "the binding refuses these by name"
+    store = cast("Any", object())
+    face._bind_a2a_store(store)
+    assert adapter.store is store
+
+
+def test_changed_capabilities_reach_the_node_whole() -> None:
+    adapter = Keeps()
+    told: list[dict[str, Any]] = []
+    _face(adapter)._bind_capabilities_changed(lambda text: told.append(json.loads(text)))
+    adapter.card = {"name": "late"}
+    adapter.notify()
+    assert told == [{"accepts": ["text"], "agent_card": {"name": "late"}, "answers": True}]
+
+
+def test_an_adapter_without_those_hooks_is_bound_neither() -> None:
+    face = _face(Receiver())
+    face._bind_a2a_store(cast("Any", object()))  # nothing to bind, and no error
+    face._bind_capabilities_changed(lambda _: None)
+
+
 def test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook() -> None:
     adapter = Receiver()
     _face(adapter).ignored_cancel("g1")

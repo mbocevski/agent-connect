@@ -12,7 +12,7 @@ import socket
 import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import pytest
 import pytest_asyncio
@@ -364,6 +364,25 @@ async def test_peer_metadata_cannot_override_the_framing(
     await adapter.aclose()
 
 
+def test_the_kept_senders_are_read_from_the_nodes_store_too(tmp_path: Path) -> None:
+    """Whose messages are kept, wherever the context is."""
+
+    class Kept:
+        def now(self) -> int:
+            return 0
+
+        def a2a_seen_last(self) -> int:
+            return 0
+
+        def a2a_context(self, group_id: str) -> list[str]:
+            return [json.dumps({"sender": s}) for s in (PEER, PEER, "b")] if group_id == GID else []
+
+    adapter = A2AAdapter(A2AOptions(local_agent_url="http://127.0.0.1:1/", data_dir=tmp_path))
+    adapter.bind_node_store(cast("Any", Kept()))
+    assert adapter.kept_senders(GID) == {PEER, "b"}
+    assert adapter.kept_senders("another-group") == set()
+
+
 async def test_a_withdrawn_senders_context_never_reaches_the_local_agent(
     hello: AgentServer, tmp_path: Path
 ) -> None:
@@ -388,6 +407,86 @@ async def test_a_withdrawn_senders_context_never_reaches_the_local_agent(
     context = convert.to_json(received(hello)[0].message)["metadata"]["context_messages"]
     assert [m["msg_id"] for m in context] == ["k1", "k2"]
     await adapter.aclose()
+
+
+class BusyNode(Store):
+    """The node's store over a real one, which can't take a task or tell of a
+    message the agent took while ``busy``."""
+
+    busy = False
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path, secrets.token_bytes(32))
+        self.kept: list[str] = []
+
+    def now(self) -> int:
+        return 1
+
+    def a2a_context_keep(  # noqa: PLR0913, PLR0917
+        self, group_id: str, sender: str, instance: str, msg_id: str, entry: str, cap: int
+    ) -> bool:
+        self.kept.append(entry)
+        return True
+
+    def a2a_context(self, group_id: str) -> list[str]:
+        return list(self.kept)
+
+    def a2a_context_forget(self, group_id: str) -> None:
+        self.kept.clear()
+
+    def a2a_told(self, group_id: str, h: str, n: int) -> None:
+        if self.busy:
+            raise RuntimeError("the store is busy")
+        self.a2a_seen_add(h, n)
+        self.a2a_context_forget(group_id)
+
+    @override
+    def a2a_task_put(self, *_: Any, **__: Any) -> None:
+        raise RuntimeError("the store is busy")
+
+
+async def test_a_message_the_node_couldnt_record_goes_again_with_its_context(
+    hello: AgentServer, tmp_path: Path
+) -> None:
+    store = BusyNode(tmp_path / "daemon.db")
+    adapter = A2AAdapter(A2AOptions(local_agent_url=hello.url))
+    adapter.bind_node_store(store)
+    sent = Sent()
+    await adapter.on_outbound(sent)
+    aside = delivery("c1", text("aside"), addressed=False)
+    await adapter.deliver(view(), aside.sender, aside.to, aside)
+    d = delivery("m1", text("now you"))
+    store.busy = True
+    with pytest.raises(RuntimeError, match="busy"):  # the node hands it over again
+        await adapter.deliver(view(), d.sender, d.to, d)
+    store.busy = False
+    assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+    await sent.wait_for(2)  # the answer to the first call reaches the group too
+    for got in received(hello):
+        meta = convert.to_json(got.message)["metadata"]
+        assert [m["msg_id"] for m in meta["context_messages"]] == ["c1"]
+    assert store.kept == []
+    assert adapter.handled(PEER, "m1")
+    with pytest.raises(RuntimeError, match="the node withdraws"):
+        adapter.withdraw(GID, PEER)
+    await adapter.aclose()
+
+
+async def test_a_task_the_node_couldnt_keep_still_answers(tmp_path: Path) -> None:
+    agent = AgentServer(ScriptedExecutor(), "scripted")
+    await agent.start()
+    try:
+        adapter = A2AAdapter(A2AOptions(local_agent_url=agent.url))
+        adapter.bind_node_store(BusyNode(tmp_path / "daemon.db"))
+        sent = Sent()
+        await adapter.on_outbound(sent)
+        d = delivery("m1", text("stream"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        calls = await sent.wait_for(5)
+        assert calls[-1]["body"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        await adapter.aclose()
+    finally:
+        await agent.stop()
 
 
 async def test_context_is_batched_and_bounded(hello: AgentServer, tmp_path: Path) -> None:

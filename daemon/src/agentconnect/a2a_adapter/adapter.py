@@ -38,7 +38,7 @@ import hashlib
 import json
 import logging
 import secrets
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +69,7 @@ from jwt import PyJWK
 
 from agentconnect import log
 from agentconnect.a2a_adapter import cards, convert
+from agentconnect.a2a_adapter.context import Context, MemoryContext, NodeContext, NodeStore
 from agentconnect.a2a_adapter.facade import Facade
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import (
@@ -252,13 +253,13 @@ class A2AAdapter:
         self._groups: dict[str, GroupView] = {}
         self._cards: dict[str, dict[str, tuple[AgentCard, str]]] = {}
         self._peers: dict[str, set[str]] = {}
-        # Per group: (the sending instance, the entry the agent gets).
-        self._context: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
+        # What each group's next message to the agent takes along.
+        self._context: Context = MemoryContext()
         self._tasks: OrderedDict[str, TaskRef] = OrderedDict()
-        # The daemon's encrypted store, where the task map outlives a restart,
-        # and the runtime's clock for its entries.
-        self._store: Store | None = None
-        self._clock: Clock | None = None
+        # The daemon's encrypted store, or the Rust node's, where the task map
+        # outlives a restart, and the runtime's time for its entries.
+        self._store: Store | NodeStore | None = None
+        self._now: Callable[[], int] | None = None
         # Per group: the cancel being delivered and how often it was sent.
         self._cancel_tries: dict[str, tuple[str, int]] = {}
         # The groups whose last cancel was given up: the next ones are sent
@@ -289,7 +290,17 @@ class A2AAdapter:
 
     def bind_clock(self, clock: Clock) -> None:
         """The runtime's clock, which stamps the task map's entries."""
-        self._clock = clock
+        self._now = lambda: unix_seconds(clock)
+
+    def bind_node_store(self, store: NodeStore) -> None:
+        """Called instead of :meth:`bind_store` and :meth:`bind_clock` when the
+        adapter runs on the Rust node: the node's store keeps the context
+        too, and the node withdraws from it itself, so it never calls
+        :meth:`withdraw`. The entries are stamped with the node's time."""
+        self._store = store
+        self._seen_store = Seen(store)
+        self._context = NodeContext(store)
+        self._now = store.now
 
     def _task(self, task_id: str) -> TaskRef | None:
         """One of the local agent's tasks, in memory or, after a restart,
@@ -325,14 +336,14 @@ class A2AAdapter:
         self._tasks.move_to_end(task_id)
         while len(self._tasks) > MAX_TASKS:
             self._tasks.popitem(last=False)
-        if self._store is not None and self._clock is not None:
+        if self._store is not None and self._now is not None:
             self._store.a2a_task_put(
                 self._task_key(task_id),
                 group_id=ref.group_id,
                 requester=ref.requester,
                 instance=ref.instance,
                 msg_id=ref.trigger,
-                now=unix_seconds(self._clock),
+                now=self._now(),
                 keep=TASKS_PER_PEER,
             )
 
@@ -368,7 +379,7 @@ class A2AAdapter:
             return DeliveryResult.ACK  # redelivered (at least once)
         self._peers.setdefault(group.group_id, set()).add(sender.identity)
         result = await self._handle(group, inner)
-        if result is DeliveryResult.ACK:
+        if result is DeliveryResult.ACK and not self.handled(sender.identity, inner.msg_id):
             self._seen.add("m", _seen_key(sender.identity, inner.msg_id))
         return result
 
@@ -542,9 +553,7 @@ class A2AAdapter:
         }
         if len(json.dumps(entry)) > MAX_CONTEXT_ENTRY:
             entry = {k: v for k, v in entry.items() if k != "parts"} | {"omitted": "too_large"}
-        limit = max(self.options.context_messages, 0)
-        context = self._context.setdefault(d.group_id, deque(maxlen=limit))
-        context.append((d.sender.instance_id, entry))
+        self._context.keep(d, entry, max(self.options.context_messages, 0))
 
     def withdraw(
         self, group_id: str, identity: str, instances: Collection[str] | None = None
@@ -552,20 +561,7 @@ class A2AAdapter:
         """Forget ``identity``'s messages (only its ``instances``', when
         given) kept as context for the next message to the local agent in
         ``group_id`` (:class:`~agentconnect.adapter.Withdraws`)."""
-        context = self._context.get(group_id)
-        if context is None:
-            return []
-
-        def theirs(item: tuple[str, dict[str, Any]]) -> bool:
-            instance, entry = item
-            return bool(entry["sender"] == identity) and (
-                instances is None or instance in instances
-            )
-
-        gone = [item[1] for item in context if theirs(item)]
-        kept = [item for item in context if not theirs(item)]
-        context.clear()
-        context.extend(kept)
+        gone = self._context.withdraw(group_id, identity, instances)
         return [
             {"msg_id": str(e["msg_id"]), "kind": "a2a.message", "size": len(json.dumps(e))}
             for e in gone
@@ -574,7 +570,7 @@ class A2AAdapter:
     def kept_senders(self, group_id: str) -> set[str]:
         """Whose messages are kept as context in ``group_id``
         (:class:`~agentconnect.adapter.KeepsInMemory`)."""
-        return {str(entry["sender"]) for _, entry in self._context.get(group_id, ())}
+        return {str(entry["sender"]) for entry in self._context.entries(group_id)}
 
     def _local_message(self, d: Delivery) -> Message:
         peer = convert.parse_message(d.body)
@@ -609,9 +605,9 @@ class A2AAdapter:
             "hop": d.hop,
             "origin": d.origin,
         }
-        context = self._context.get(d.group_id)
-        if context is not None and len(context) > 0:
-            meta["context_messages"] = [entry for _, entry in context]
+        context = self._context.entries(d.group_id)
+        if context:
+            meta["context_messages"] = context
         peer_meta = convert.to_json(peer).get("metadata")
         if peer_meta:
             meta["peer_metadata"] = peer_meta
@@ -658,10 +654,12 @@ class A2AAdapter:
             # retrying would block every later delivery.
             LOG.warning("a2a_local_refused", group=log.hid(group.group_id), error=type(e).__name__)
             return DeliveryResult.ACK
-        self._context.pop(d.group_id, None)
         LOG.info("a2a_triggered", group=log.hid(group.group_id), msg=log.hid(d.msg_id))
+        # The answer first: it is the group's even when the message can't be
+        # recorded as handled, and comes again.
         if first is not None:
             self._spawn(self._forward(d, first, stream))
+        self._context.told(d.group_id, self._seen, _seen_key(d.sender.identity, d.msg_id))
         return DeliveryResult.ACK
 
     @staticmethod
@@ -702,9 +700,13 @@ class A2AAdapter:
     async def _emit(self, d: Delivery, addressee: list[str], resp: StreamResponse) -> None:
         task_id = convert.task_id_of(resp)
         if task_id and task_id not in self._tasks:
-            self._keep_task(
-                task_id, TaskRef(d.group_id, d.sender.identity, d.sender.instance_id, d.msg_id)
-            )
+            ref = TaskRef(d.group_id, d.sender.identity, d.sender.instance_id, d.msg_id)
+            try:
+                self._keep_task(task_id, ref)
+            except RuntimeError as e:  # the Rust node can't take it now
+                # In memory it is kept: only a restart forgets this task. What
+                # the agent answered still goes out.
+                LOG.warning("a2a_task_not_kept", group=log.hid(d.group_id), error=type(e).__name__)
         if self._send is None:
             return
         for kind, body in convert.stream_to_inner(resp, d.group_id):
@@ -874,8 +876,9 @@ class A2AAdapter:
         return True
 
     def _forget(self, group_id: str) -> None:
-        for table in (self._groups, self._cards, self._peers, self._context):
+        for table in (self._groups, self._cards, self._peers):
             table.pop(group_id, None)
+        self._context.forget(group_id)
 
 
 def _refusal(e: BaseException) -> PeerMismatchError | None:

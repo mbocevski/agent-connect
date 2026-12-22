@@ -540,7 +540,11 @@ What A2A keeps, and where each part goes:
   keeps them in memory, per group, up to `a2a.context_messages`. On the
   node they become rows of the runtime's store, written and read by the
   node, and cleared at the node's start, so that, as in Python, none
-  outlives a restart.
+  outlives a restart. Each row names the adapter that kept it, and an adapter
+  reads only its own: the restricted tier's agent has an A2A adapter of its
+  own, and a group can move between the tiers while the node runs. Once the
+  local agent took a message, the context that went with it is forgotten in
+  the transaction that records the message as handled.
 - **Its task map and seen set**: already tables of the shared store
   (`a2a_agent_tasks`, `a2a_seen`). They hold references and hashes, not
   message content, and the Python side reaches them through node methods.

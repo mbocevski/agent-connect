@@ -20,7 +20,7 @@ use crate::platform::{SqlValue, Storage, StorageError, Tx};
 pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// The version this code leaves a file at (`store.SCHEMA_VERSION`).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The one-time reset of verified flags (SPEC §11.8): its kv marker.
 pub const SAS_RUN_MARKER: (&str, &str) = ("schema/sas_run", "1");
@@ -87,6 +87,12 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
             found,
             known: SCHEMA_VERSION,
         });
+    }
+    // Before version 4 the A2A context didn't say which adapter kept it. Its
+    // rows don't outlive a node's start: the table is made again.
+    let context = columns(db, "a2a_context")?;
+    if !context.is_empty() && !context.iter().any(|c| c == "adapter") {
+        run(db, "DROP TABLE a2a_context")?;
     }
     for statement in statements() {
         run(db, statement)?;

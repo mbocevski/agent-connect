@@ -144,8 +144,9 @@ every 20 ms as well as on a recorded delivery. With `python_adapter=True`, `Clus
 adapter on the node as a Python adapter instead (`Node.start_with_adapters`,
 through `agentconnect._node_adapter`), and it records the deliveries and
 events the node hands it, as on a Python host, with its send on the node in
-`node.adapter.send`. The node takes only an adapter that keeps nothing. Its
-local API is
+`node.adapter.send`. The adapters `make_adapters` builds are registered after
+it (`node.extra`, by name). The node takes only an adapter that keeps nothing,
+or, for the A2A adapter, keeps it in the node's store. Its local API is
 served on its socket (`Node.serve`), and a scenario calls it with the
 human or agent token, as a client does (`node.api`). It has no change
 pulse, so its waits read the node again every 20 ms, and on any

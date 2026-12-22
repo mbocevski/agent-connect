@@ -26,6 +26,7 @@ from typing import Any, override
 import agentconnect_core as ac
 from agentconnect._node_adapter import NodeAdapter
 from agentconnect.adapter import (
+    Adapter,
     Delivery,
     Event,
     RecordingAdapter,
@@ -199,6 +200,10 @@ class RustNode:
     #: (``recording``, when given one), in place of its delivery queue.
     python_adapter: bool = False
     recording: RecordingAdapter | None = field(default=None, repr=False)
+    #: Builds the Python adapters registered after the recording one, fresh
+    #: at each start; :attr:`extra` holds the running ones by name.
+    make_extra: Callable[[], list[Adapter]] | None = field(default=None, repr=False)
+    extra: dict[str, Adapter] = field(default_factory=dict, repr=False)
     _recording: asyncio.Task[None] | None = field(default=None, repr=False)
     # A short directory for the API socket: pytest's paths can be too long.
     _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
@@ -241,7 +246,9 @@ class RustNode:
             relay_rest_url=self.rest_url,
         )
         if self.python_adapter:
-            await self.native.start_with_adapters([NodeAdapter(self.adapter)])
+            extra = [] if self.make_extra is None else self.make_extra()
+            self.extra = {a.name: a for a in extra}
+            await self.native.start_with_adapters([NodeAdapter(a) for a in (self.adapter, *extra)])
             self.native.serve()
         else:
             self.native.start(deliveries=True)

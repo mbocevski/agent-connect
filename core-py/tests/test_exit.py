@@ -99,6 +99,12 @@ class Face:
     def _bind_events(self, events):
         pass
 
+    def _bind_a2a_store(self, store):
+        pass
+
+    def _bind_capabilities_changed(self, changed):
+        pass
+
     async def _outbound(self, send):
         pass
 

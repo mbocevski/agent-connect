@@ -72,6 +72,38 @@ def test_a_file_from_before_the_version_is_migrated_and_stamped(
     assert _user_version(path, db_key) == SCHEMA_VERSION
 
 
+def test_a_version_3_files_a2a_context_is_made_again_with_its_adapter(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """It didn't say which adapter kept a row. The rows don't outlive a
+    node's start, so the table is made again, as a new file's."""
+    made = "SELECT sql FROM sqlite_master WHERE tbl_name = 'a2a_context' ORDER BY name"
+    db_key = rng.randbytes(ac.DB_KEY_LEN)
+    path = tmp_path / "daemon.sqlite3"
+    Store(path, db_key).close()
+    db = ac.Database(str(path), db_key)
+    fresh = db.query(made, [])
+    db.execute_script(
+        """DROP TABLE a2a_context;
+        CREATE TABLE a2a_context (seq INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL,
+            sender TEXT NOT NULL, instance TEXT NOT NULL, msg_id TEXT NOT NULL,
+            entry TEXT NOT NULL);
+        CREATE INDEX a2a_context_group ON a2a_context (group_id, seq);
+        INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry)
+            VALUES ('g', 's', 'i', 'm', '{}');
+        PRAGMA user_version = 3;"""
+    )
+    db.close()
+    Store(path, db_key).close()
+    db = ac.Database(str(path), db_key)
+    try:
+        assert db.query(made, []) == fresh
+        assert db.query("SELECT seq FROM a2a_context", []) == []
+    finally:
+        db.close()
+    assert _user_version(path, db_key) == SCHEMA_VERSION
+
+
 def _files(path: Path) -> dict[str, bytes]:
     """The database and the files SQLite keeps beside it."""
     return {p.name: p.read_bytes() for p in sorted(path.parent.glob(path.name + "*"))}

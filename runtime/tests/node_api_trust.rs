@@ -1051,18 +1051,10 @@ fn entry(msg_id: &str, sender: &str) -> String {
     )
 }
 
-/// What the node keeps of the group's A2A context: each entry's message.
-fn context(node: &Native, group: &str) -> Vec<String> {
-    node.a2a_context(group)
-        .unwrap()
-        .iter()
-        .map(|e| {
-            serde_json::from_str::<Value>(e).unwrap()["msg_id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect()
+/// What the main A2A adapter keeps of the group's context: each entry's
+/// message.
+fn context(node: &Arc<Native>, group: &str) -> Vec<String> {
+    kept_by(node, "a2a", group)
 }
 
 /// The A2A adapter's context of the connection's sender, as the node keeps
@@ -1078,7 +1070,15 @@ async fn a_revoke_withdraws_the_a2a_context_its_sender_kept() {
         ("m-other", OTHER, BROUGHT),
     ] {
         let kept = node
-            .a2a_context_keep(&group, sender, instance, msg_id, &entry(msg_id, sender), 20)
+            .a2a_context_keep(
+                "a2a",
+                &group,
+                sender,
+                instance,
+                msg_id,
+                &entry(msg_id, sender),
+                20,
+            )
             .unwrap();
         assert!(kept, "{msg_id}");
     }
@@ -1098,6 +1098,122 @@ async fn a_revoke_withdraws_the_a2a_context_its_sender_kept() {
     node.stop().await;
 }
 
+/// The ids `adapter` keeps of the group's context.
+fn kept_by(node: &Arc<Native>, adapter: &str, group: &str) -> Vec<String> {
+    node.a2a_context(adapter, group)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let entry: Value = serde_json::from_str(e).unwrap();
+            entry["msg_id"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// `adapter` keeps the message `msg_id` of the fixture's peer.
+fn keep_as(node: &Arc<Native>, adapter: &str, group: &str, msg_id: &str, instance: &str) {
+    let text = entry(msg_id, PEER);
+    let kept = node
+        .a2a_context_keep(adapter, group, PEER, instance, msg_id, &text, 20)
+        .unwrap();
+    assert!(kept, "{adapter} keeps {msg_id}");
+}
+
+/// Whether the group is the restricted tier's.
+fn in_tier(node: &Native, group: &str) -> bool {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| agentconnect_runtime::store::groups::get(tx, group))
+        .unwrap()
+        .unwrap()
+        .tier
+}
+
+/// Pinning a peer takes its group out of the restricted tier while the node
+/// runs. The main agent's adapter reads nothing the restricted one kept
+/// before, nor what that one keeps after the move of a message it was handed
+/// before it.
+#[tokio::test]
+async fn a_group_pinned_out_of_the_tier_shows_the_main_agent_no_context_of_it() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    run_sql(
+        &node,
+        &[
+            ("DELETE FROM trust_rules", Vec::new()),
+            rule_row(
+                "open",
+                "open",
+                r#"{"directory": "directory.example.org", "name": "a-listing"}"#,
+            ),
+            ("UPDATE auto_connections SET rule = 'open'", Vec::new()),
+            (
+                "UPDATE groups SET tier = 1 WHERE group_id = ?",
+                vec![txt(&group)],
+            ),
+        ],
+    );
+    keep_as(&node, "restricted-a2a", &group, "m-brought", BROUGHT);
+
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let mut body = json!({
+        "action": "create", "name": "pinned", "kind": "pinned",
+        "fields": {"entries": [{"identity": PEER, "label": null}]},
+    });
+    let preview = node
+        .trust_rule_preview(&human, &Json::from(&body))
+        .expect("previewed");
+    let Some(Json::String(hash)) = preview.get("hash") else {
+        panic!("a hash");
+    };
+    body["hash"] = json!(hash);
+    assert!(in_tier(&node, &group));
+    node.trust_rule_commit(&human, &Json::from(&body))
+        .expect("pinned");
+    assert!(!in_tier(&node, &group), "the group is the main agent's now");
+
+    // Handed over before the move, kept after it.
+    keep_as(&node, "restricted-a2a", &group, "m-own", "0000000000000001");
+    assert_eq!(kept_by(&node, "a2a", &group), Vec::<String>::new());
+    // The main agent taking a message doesn't touch the other's either.
+    node.a2a_told("a2a", &group, "h1", 1).unwrap();
+    assert_eq!(
+        kept_by(&node, "restricted-a2a", &group),
+        ["m-brought", "m-own"]
+    );
+    // What the restricted one kept still goes with its sender's connection.
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    assert_eq!(kept_by(&node, "restricted-a2a", &group), ["m-own"]);
+    node.stop().await;
+}
+
+/// The other direction, which no route takes an existing group: were it in
+/// the tier from one message to the next, the restricted agent's adapter
+/// would read nothing the main one kept, before the move or after it.
+#[tokio::test]
+async fn a_group_put_in_the_tier_shows_the_restricted_agent_no_context_of_the_main() {
+    let (_dir, node, _token, group) = revoking(Vec::new()).await;
+    keep_as(&node, "a2a", &group, "m-brought", BROUGHT);
+    run_sql(
+        &node,
+        &[(
+            "UPDATE groups SET tier = 1 WHERE group_id = ?",
+            vec![txt(&group)],
+        )],
+    );
+    keep_as(&node, "a2a", &group, "m-own", "0000000000000001");
+    assert_eq!(
+        kept_by(&node, "restricted-a2a", &group),
+        Vec::<String>::new()
+    );
+    assert_eq!(kept_by(&node, "a2a", &group), ["m-brought", "m-own"]);
+    node.stop().await;
+}
+
 /// A message remembered after the revoke that ended its sender's
 /// connection committed is kept nowhere: the keep's own transaction finds
 /// the connection ended and the message no longer pending.
@@ -1112,6 +1228,7 @@ async fn a_keep_after_the_revoke_committed_stores_nothing() {
         .expect("revoked");
     let kept = node
         .a2a_context_keep(
+            "a2a",
             &group,
             PEER,
             BROUGHT,
@@ -1132,6 +1249,7 @@ async fn a_keep_after_the_revoke_committed_stores_nothing() {
 async fn a_revoke_whose_a2a_context_cant_go_rolls_back_whole() {
     let (_dir, node, token, group) = revoking(Vec::new()).await;
     node.a2a_context_keep(
+        "a2a",
         &group,
         PEER,
         BROUGHT,
@@ -1169,7 +1287,7 @@ async fn a_revoke_whose_a2a_context_cant_go_rolls_back_whole() {
 async fn a_revoke_that_fails_after_the_context_went_keeps_the_context() {
     let (_dir, node, token, group) = revoking(Vec::new()).await;
     let text = entry("m-brought", PEER);
-    node.a2a_context_keep(&group, PEER, BROUGHT, "m-brought", &text, 20)
+    node.a2a_context_keep("a2a", &group, PEER, BROUGHT, "m-brought", &text, 20)
         .unwrap();
     let size = i64::try_from(text.chars().count()).unwrap();
     // Only the context's audit row: the inbox row's has another size.

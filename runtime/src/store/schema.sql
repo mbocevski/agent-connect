@@ -279,13 +279,14 @@ CREATE TABLE IF NOT EXISTS a2a_seen (
 CREATE INDEX IF NOT EXISTS a2a_seen_n ON a2a_seen (n);
 CREATE TABLE IF NOT EXISTS a2a_context (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    adapter TEXT NOT NULL,
     group_id TEXT NOT NULL,
     sender TEXT NOT NULL,
     instance TEXT NOT NULL,
     msg_id TEXT NOT NULL,
     entry TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS a2a_context_group ON a2a_context (group_id, seq);
+CREATE INDEX IF NOT EXISTS a2a_context_group ON a2a_context (group_id, adapter, seq);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

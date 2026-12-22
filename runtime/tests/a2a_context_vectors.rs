@@ -20,6 +20,9 @@ fn s(v: &Value) -> &str {
     v.as_str().unwrap()
 }
 
+/// The adapter that keeps it.
+const ADAPTER: &str = "a2a";
+
 /// The groups that have a row, and each group's entries.
 fn groups(db: &MemoryStorage) -> BTreeSet<String> {
     db.transaction(|tx| tx.query("SELECT DISTINCT group_id FROM a2a_context", &[]))
@@ -46,6 +49,7 @@ fn the_node_keeps_and_withdraws_the_context_as_the_python_adapter_does() {
                 db.transaction(|tx| {
                     a2a_context::keep(
                         tx,
+                        ADAPTER,
                         s(&d["group"]),
                         s(&d["sender"]),
                         s(&d["instance"]),
@@ -93,7 +97,7 @@ fn the_node_keeps_and_withdraws_the_context_as_the_python_adapter_does() {
                     .map(|e| s(e).to_owned())
                     .collect();
                 let got = db
-                    .transaction(|tx| a2a_context::entries(tx, group))
+                    .transaction(|tx| a2a_context::entries(tx, ADAPTER, group))
                     .unwrap();
                 assert_eq!(got, want, "{label}: {group}");
             }
@@ -110,8 +114,8 @@ fn clearing_forgets_every_groups_context() {
     let db = MemoryStorage::new();
     schema::prepare(&db).unwrap();
     db.transaction(|tx| {
-        a2a_context::keep(tx, "g1", "ac:v0:a", "i", "m1", "{}", 5)?;
-        a2a_context::keep(tx, "g2", "ac:v0:a", "i", "m2", "{}", 5)?;
+        a2a_context::keep(tx, ADAPTER, "g1", "ac:v0:a", "i", "m1", "{}", 5)?;
+        a2a_context::keep(tx, ADAPTER, "g2", "ac:v0:a", "i", "m2", "{}", 5)?;
         a2a_context::clear(tx)
     })
     .unwrap();

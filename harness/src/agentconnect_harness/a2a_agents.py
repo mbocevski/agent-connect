@@ -54,6 +54,7 @@ from starlette.responses import JSONResponse, Response
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
 from agentconnect.a2a_adapter.serve import LoopbackServer
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.rust_node import RustNode
 
 
 @dataclass
@@ -398,7 +399,7 @@ async def a2a_node(
 
 def a2a_of(node: Node) -> A2AAdapter:
     """The node's A2A adapter."""
-    adapter = node.daemon.adapters["a2a"]
+    adapter = node.extra["a2a"] if isinstance(node, RustNode) else node.daemon.adapters["a2a"]
     if not isinstance(adapter, A2AAdapter):
         msg = "not an A2A node"
         raise TypeError(msg)

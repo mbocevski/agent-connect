@@ -69,6 +69,12 @@ class Face:
     def _bind_deliverable(self, check: Any) -> None:
         self.check = check
 
+    def _bind_a2a_store(self, store: Any) -> None:
+        self.store = store
+
+    def _bind_capabilities_changed(self, changed: Any) -> None:
+        self.changed = changed
+
     async def _outbound(self, send: Any) -> None:
         self.send = send
 
@@ -133,6 +139,8 @@ async def test_an_adapter_with_a_hook_the_node_cant_honour_is_refused_by_name(
         "event_json",
         "_bind_deliverable",
         "_bind_events",
+        "_bind_a2a_store",
+        "_bind_capabilities_changed",
         "_outbound",
         "_close",
     ],
@@ -236,6 +244,84 @@ async def test_an_adapter_never_has_the_delivery_queues_name(tmp_path: Path) -> 
         await _start(node, Face("mcp"))
     assert _dispatchers() == 0
     await node.stop()
+
+
+async def test_an_adapter_keeps_its_tasks_and_seen_set_in_the_nodes_store(tmp_path: Path) -> None:
+    """The A2A adapter's tables are the node's: what they keep is there after
+    a restart, stamped with the node's time, and once the node has stopped
+    every call raises."""
+    face = Face()
+    node = _open_on_test_clock(tmp_path / "data")
+    await _start(node, face)
+    store = face.store
+    assert repr(store) == "A2AStore"
+    assert store.now() == 1_800_000_000
+    assert store.a2a_task("t1") is None
+    task = {"group_id": "g", "requester": "ac:v0:peer", "instance": "00", "msg_id": "m1"}
+    store.a2a_task_put("t1", **task, now=store.now(), keep=64)
+    store.a2a_seen_add("h1", 1)
+    await node.stop()
+    for call in (
+        store.now,
+        lambda: store.a2a_task("t1"),
+        lambda: store.a2a_seen_has("h1"),
+        lambda: store.a2a_context("g"),
+    ):
+        with pytest.raises(RuntimeError, match="stopped"):
+            call()
+
+    again = Face()
+    node = _open_on_test_clock(tmp_path / "data")
+    await _start(node, again)
+    assert again.store.a2a_task("t1") == ("g", "ac:v0:peer", "00", "m1")
+    assert again.store.a2a_seen_has("h1") is True
+    assert again.store.a2a_seen_last() == 1
+    again.store.a2a_seen_prune(1)
+    assert again.store.a2a_seen_has("h1") is False
+    assert again.store.request_asks("g", "m1", "ac:v0:peer", "00") is False
+    await node.stop()
+
+
+async def test_no_context_is_kept_of_a_message_that_isnt_due(tmp_path: Path) -> None:
+    """A message the node doesn't have pending (its sender's connection ended,
+    say) leaves nothing for the agent."""
+    face = Face()
+    node = _open(tmp_path / "data")
+    await _start(node, face)
+    assert face.store.a2a_context_keep("g", "ac:v0:peer", "00", "gone", "{}", 5) is False
+    assert face.store.a2a_context("g") == []
+    face.store.a2a_context_forget("g")
+    await node.stop()
+
+
+async def test_an_adapter_refused_for_its_name_gets_nothing_that_goes_by_it(
+    tmp_path: Path,
+) -> None:
+    """The A2A adapter's store and the way to tell of new capabilities would
+    be the other adapter's."""
+    node = _open(tmp_path / "data")
+    first, second = Face("a"), Face("a")
+    with pytest.raises(ValueError, match="two adapters are named 'a'"):
+        await _start(node, first, second)
+    for refused in (first, second):
+        for given in ("store", "changed"):
+            assert not hasattr(refused, given)
+    await _start(node, first)
+    assert first.store.a2a_context("g") == []
+    await node.stop()
+
+
+async def test_changed_capabilities_are_taken_only_by_a_started_node(tmp_path: Path) -> None:
+    face = Face()
+    node = _open(tmp_path / "data")
+    starting = _start(node, face)
+    face.changed(json.dumps({"accepts": ["text"], "agent_card": {"name": "late"}}))
+    await starting
+    with pytest.raises(ValueError, match="JSON object"):
+        face.changed("[]")
+    await node.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        face.changed("{}")
 
 
 @pytest.mark.parametrize(
@@ -431,10 +517,16 @@ def test_adapters_need_the_hosts_running_loop(tmp_path: Path) -> None:
 async def test_a_second_start_with_adapters_is_refused_and_leaves_no_thread(
     tmp_path: Path,
 ) -> None:
+    """And the refused adapter, by the running one's name, gets nothing that
+    goes by it: neither its store nor the way to tell of its capabilities."""
     node = _open(tmp_path / "data")
-    await _start(node, Face())
+    first, second = Face("a2a"), Face("a2a")
+    await _start(node, first)
     with pytest.raises(RuntimeError, match="starts once"):
-        await _start(node, Face())
+        await _start(node, second)
+    assert not hasattr(second, "store")
+    assert not hasattr(second, "changed")
+    assert first.store.a2a_context("g") == []
     assert _dispatchers() == 1
     await node.stop()
     assert _dispatchers() == 0

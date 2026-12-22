@@ -8,8 +8,10 @@ runtime builds them, and answers in JSON text again.
 
 Only an adapter that keeps nothing runs on the node. An adapter that keeps
 what it acknowledged (``withdraw``, ``bind_store``, ``bind_clock``) is
-refused here, with an error naming it and the hook: the node can't yet take
+refused here, with an error naming it and the hook: the node can't take
 back what a Python adapter keeps inside the step that ends a connection. The
+A2A adapter keeps messages too, but on the node it keeps them in the node's
+store (``bind_node_store``), which takes them back itself, so it runs. The
 binding refuses the same hooks on the face. An adapter that waits before
 handing a delivery over (``bind_deliverable``) gets the node's check of
 whether it is still due, one that keeps its events until a callback took them
@@ -44,7 +46,7 @@ from .adapter import (
 from .runtime import ApiError
 
 if TYPE_CHECKING:
-    from agentconnect_core._native import AdapterSend
+    from agentconnect_core._native import A2AStore, AdapterSend
 
 #: The hooks the node can't honour yet, each with why.
 REFUSED: dict[str, str] = {
@@ -58,6 +60,7 @@ REFUSED: dict[str, str] = {
 class Receives(Protocol):
     """What the node needs of an adapter. It may also have
     ``on_outbound(send)``, ``close()``, ``bind_deliverable(check)``,
+    ``bind_node_store(store)``, ``bind_capabilities_changed(notify)``,
     ``ignored_cancel(group)``, a ``restricted`` flag and a
     ``times_deliveries`` flag: it bounds its own ``deliver``, which the node
     then cancels only as it stops."""
@@ -129,8 +132,9 @@ class NodeAdapter:
         if not isinstance(name, str):
             msg = "an adapter's name is a string"
             raise ValueError(msg)
+        in_the_node = hasattr(adapter, "bind_node_store")
         for hook, why in REFUSED.items():
-            if hasattr(adapter, hook):
+            if hasattr(adapter, hook) and not in_the_node:
                 msg = f"adapter {name!r} has {hook}: it {why}, so it can't run on the Rust node yet"
                 raise ValueError(msg)
         self._adapter = adapter
@@ -183,6 +187,26 @@ class NodeAdapter:
         hook = getattr(self._adapter, "bind_events", None)
         if hook is not None:
             hook(EventQueue(queue))
+
+    def _bind_a2a_store(self, store: A2AStore) -> None:
+        """The node's tables for the A2A adapter (``bind_node_store``), which
+        keeps its context, tasks and seen set there.
+
+        Having that hook lifts the refusal of :data:`REFUSED`: this class
+        takes the adapter although it keeps messages, on its author's promise
+        that on the node it keeps them in this store only. The node takes
+        back what is there when a connection ends, and can't see what is
+        kept anywhere else."""
+        hook = getattr(self._adapter, "bind_node_store", None)
+        if hook is not None:
+            hook(store)
+
+    def _bind_capabilities_changed(self, changed: Callable[[str], None]) -> None:
+        """The node keeps the capabilities it read at registration: an adapter
+        whose own change later (``bind_capabilities_changed``) tells it."""
+        hook = getattr(self._adapter, "bind_capabilities_changed", None)
+        if hook is not None:
+            hook(lambda: changed(self.capabilities_json()))
 
     async def _outbound(self, send: AdapterSend) -> None:
         """The adapter's own start (``on_outbound``), with its send on the

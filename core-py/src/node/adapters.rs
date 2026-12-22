@@ -29,12 +29,14 @@
 //! ([`super::deliverable`]), through its face's `_bind_deliverable`; one that
 //! keeps its events until a callback took them gets a queue of its own in the
 //! node's store ([`super::events`]), through `_bind_events`. Events only: a
-//! message it keeps is refused as before (`bind_store`). Each gets its send
-//! ([`super::send`]) at its own start, the face's `_outbound(send)`
-//! ([`PyNodeAdapter::starts`]), after both. No delivery or event is
-//! handed to any of them before the last of those starts has returned: the
-//! node's workers run already, and an adapter that isn't ready could
-//! acknowledge what it can't act on yet.
+//! message it keeps is refused as before (`bind_store`). The A2A adapter keeps
+//! messages, but in the node's store, through `_bind_a2a_store`
+//! ([`super::a2a`]), where the node takes them back itself: its face has none
+//! of the refused hooks. Each gets its send ([`super::send`]) at its own
+//! start, the face's `_outbound(send)` ([`PyNodeAdapter::starts`]), after
+//! those. No delivery or event is handed to any of them before the last of
+//! those starts has returned: the node's workers run already, and an adapter
+//! that isn't ready could acknowledge what it can't act on yet.
 //!
 //! The refusal goes by hook name only. An adapter that keeps deliveries some
 //! other way (a list of its own, say) has none of those hooks and registers:
@@ -99,6 +101,8 @@ const REQUIRED: &[&str] = &[
     "deliver_json",
     "event_json",
     "_bind_deliverable",
+    "_bind_a2a_store",
+    "_bind_capabilities_changed",
     "_outbound",
     "_close",
     "_bind_events",
@@ -504,7 +508,7 @@ fn notified(r: &Reported) -> Outcome {
 
 /// The capabilities the host's face of an adapter gave as JSON text, as
 /// the node reads them; Python's defaults for what it leaves out.
-fn capabilities(text: &str) -> Option<Capabilities> {
+pub(super) fn capabilities(text: &str) -> Option<Capabilities> {
     let Json::Object(fields) = pyjson::loads(text.as_bytes(), MAX_DEPTH).ok()? else {
         return None;
     };
@@ -853,9 +857,11 @@ pub(super) fn register_all(
     Ok(registered)
 }
 
-/// Give each adapter its event queue, by the name it registered with: no
-/// call on the queue takes one. Only once no two of them have one name, so an
-/// adapter refused for its name never holds another's queue.
+/// Give each adapter what goes by the name it registered with: its event
+/// queue, the A2A adapter's store and the way to tell of new capabilities
+/// (the face hands each only to an adapter that has its hook). No call on
+/// them takes a name. Only once no two of them have one name, so an adapter
+/// refused for its name never holds what is another's.
 pub(super) fn bind_named(
     py: Python<'_>,
     registered: &Registered,
@@ -866,6 +872,22 @@ pub(super) fn bind_named(
             py,
             "_bind_events",
             (super::events::EventQueue {
+                node: node.clone(),
+                adapter: adapter.name().to_owned(),
+            },),
+        )?;
+        face.call_method1(
+            py,
+            "_bind_a2a_store",
+            (super::a2a::A2AStore {
+                node: node.clone(),
+                adapter: adapter.name().to_owned(),
+            },),
+        )?;
+        face.call_method1(
+            py,
+            "_bind_capabilities_changed",
+            (super::a2a::CapabilitiesChanged {
                 node: node.clone(),
                 adapter: adapter.name().to_owned(),
             },),

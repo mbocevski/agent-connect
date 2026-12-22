@@ -181,7 +181,9 @@ instructions.
 `metadata.context_messages`, then cleared. Each entry has `msg_id`, `sender`,
 `sender_name`, `to`, `hop` and `parts`. An entry over 64 KiB keeps its
 fields but loses its `parts` (`"omitted": "too_large"`). The context is
-kept in memory: a restart loses it. When a standing rule's connection ends
+kept in memory: a restart loses it. The restricted tier's agent has a
+context of its own: when a group leaves the tier, the main agent isn't shown
+what was kept for the restricted one. When a standing rule's connection ends
 (see [Safety](../safety.md)), the entries from the instances it brought in
 are taken out of the group's context, and a message of theirs that was
 waiting for the local agent's card isn't sent once the card arrives. When you
@@ -430,6 +432,8 @@ the data directory is moved into the database and deleted the first time
 the adapter needs it.
 If the daemon stops after the agent accepted a message but before the
 adapter recorded it, the agent can get it again with the same `messageId`.
+The same happens when the database can't take the record at that moment;
+then the group gets the agent's answer to each of the two calls.
 
 A delivery is acknowledged once the agent sent its first event. Until then:
 

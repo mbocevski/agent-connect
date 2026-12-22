@@ -262,5 +262,39 @@ fn a_version_2_file_gains_the_a2a_context_table_on_open() {
         ),
         vec![vec![json!("a2a_context")]]
     );
-    assert_eq!(schema::version(&db).unwrap(), 3);
+    assert_eq!(schema::version(&db).unwrap(), 4);
+}
+
+/// A version-3 file's A2A context doesn't say which adapter kept it: the
+/// table is made again, empty, as a new file's.
+#[test]
+fn a_version_3_files_a2a_context_is_made_again_with_its_adapter() {
+    let made = "SELECT sql FROM sqlite_master WHERE tbl_name = 'a2a_context' ORDER BY name";
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    let fresh = query(&db, made);
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE a2a_context", &[])?;
+        tx.execute(
+            "CREATE TABLE a2a_context (seq INTEGER PRIMARY KEY AUTOINCREMENT, \
+             group_id TEXT NOT NULL, sender TEXT NOT NULL, instance TEXT NOT NULL, \
+             msg_id TEXT NOT NULL, entry TEXT NOT NULL)",
+            &[],
+        )?;
+        tx.execute(
+            "CREATE INDEX a2a_context_group ON a2a_context (group_id, seq)",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry) \
+             VALUES ('g', 's', 'i', 'm', '{}')",
+            &[],
+        )?;
+        tx.execute("PRAGMA user_version = 3", &[])
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(query(&db, made), fresh);
+    assert!(query(&db, "SELECT seq FROM a2a_context").is_empty());
+    assert_eq!(schema::version(&db).unwrap(), 4);
 }
