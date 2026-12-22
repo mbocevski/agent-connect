@@ -5,7 +5,8 @@ when the cluster's does."""
 from __future__ import annotations
 
 import asyncio
-from typing import cast, override
+from collections.abc import Callable
+from typing import Any, cast, override
 
 import pytest
 
@@ -302,3 +303,61 @@ async def test_the_rust_nodes_api_takes_only_its_tokens(cluster: Cluster) -> Non
     with pytest.raises(ApiCallError) as refusal:
         await node.api("GET", "/v0/nowhere")
     assert refusal.value.status == 404
+
+
+def _hold_accepted(node: RustNode) -> tuple[list[dict[str, Any]], Callable[[], None]]:
+    """Hold back the relay's answers to ``node``'s sends: those held, and
+    what lets later ones through again."""
+    held: list[dict[str, Any]] = []
+
+    def hold(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "accepted":
+            return [frame]
+        held.append(frame)
+        return []
+
+    node.proxy.server_filters.append(hold)
+    return held, lambda: node.proxy.server_filters.remove(hold)
+
+
+async def _stopping_with_a_send_unanswered(
+    cluster: Cluster,
+) -> tuple[RustNode, asyncio.Future[None], list[dict[str, Any]], Callable[[], None]]:
+    """A node whose stop waits for a send the relay took but whose answer
+    is held back."""
+    (first, b), gid = await cluster.group(2)
+    a = cast("RustNode", first)
+    await a.idle()
+    held, release = _hold_accepted(a)
+    await a.send(gid, {"text": "last words"})
+    assert await b.wait_texts(gid, 1) == ["last words"]
+    await a.wait(lambda: bool(held))
+    assert a.native is not None
+    stopping = asyncio.ensure_future(a.native.stop())
+    done, _ = await asyncio.wait({stopping}, timeout=0.2)
+    assert not done, "the stop waits for the send"
+    return a, stopping, held, release
+
+
+async def test_a_rust_nodes_stop_waits_for_a_queued_send_while_its_api_answers(
+    cluster: Cluster,
+) -> None:
+    """The local API still answers while the stop waits, and the relay's
+    answer lets the stop end."""
+    a, stopping, held, release = await _stopping_with_a_send_unanswered(cluster)
+    assert (await a.status())["relay"]["connected"]
+    release()
+    for frame in held:
+        await a.proxy.inject(frame)
+    await asyncio.wait_for(stopping, 10)
+    await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)
+
+
+async def test_a_stop_cancelled_while_it_waits_still_stops_the_rust_node(cluster: Cluster) -> None:
+    """Cancelled, the stop goes on by itself: the node leaves the relay,
+    its answer to the send never having come."""
+    a, stopping, _held, _release = await _stopping_with_a_send_unanswered(cluster)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)

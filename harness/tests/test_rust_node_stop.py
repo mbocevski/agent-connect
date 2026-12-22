@@ -17,7 +17,7 @@ from agentconnect_harness.rust_node import RustNode
 class StopFails:
     """A node whose stop raises."""
 
-    async def stop(self) -> None:
+    async def stop(self, *, flush: float) -> None:
         msg = "the node failed to stop"
         raise RuntimeError(msg)
 

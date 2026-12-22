@@ -134,7 +134,10 @@ pub(crate) fn open_at<M: crate::platform::Timer + 'static>(
 /// [`open_at`] with `keys` as its keystore (the database key is put in it),
 /// over `transport`, and `configure` given the config before the node
 /// opens.
-fn open_at_keys<T: crate::platform::Transport + 'static, M: crate::platform::Timer + 'static>(
+pub(crate) fn open_at_keys<
+    T: crate::platform::Transport + 'static,
+    M: crate::platform::Timer + 'static,
+>(
     dir: &Path,
     clock: Arc<FakeClock>,
     timer: Arc<M>,

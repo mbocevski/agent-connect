@@ -195,7 +195,11 @@ class Node:
     def address(self) -> str | None:
         """Where the local API is served: the socket's path, or
         ``https://127.0.0.1:<port>``; ``None`` while it isn't served."""
-    def stop(self) -> Awaitable[None]: ...
+    def stop(self, *, flush: float = 3.0) -> Awaitable[None]:
+        """Give queued sends up to ``flush`` seconds to go out while the
+        relay is connected, then stop the local API and the node, and
+        release the data directory. Cancelled, the stop goes on without
+        the rest of the flush."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,

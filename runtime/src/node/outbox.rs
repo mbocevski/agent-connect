@@ -849,18 +849,11 @@ pub(super) mod tests {
         connected_holding(false).await
     }
 
-    /// [`connected`], with its application messages still held for the
-    /// drain when `held` (the clock not moved past `APP_HOLD_SECS`).
-    pub(in crate::node) async fn connected_holding(
-        held: bool,
-    ) -> (tempfile::TempDir, Memory, String, Peer) {
-        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
-        let (transport, mut incoming) =
-            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
-        // The timer follows the fake clock: the link's request timeouts
-        // fire only when a test moves it.
-        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-        let (dir, node, group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+    /// The node's link run and its handshake answered; the relay's end.
+    pub(in crate::node) async fn incoming_peer(
+        node: &Memory,
+        incoming: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Peer)>,
+    ) -> Peer {
         let link = Arc::clone(&node.link);
         tokio::spawn(async move { link.run().await });
         let (_, mut peer) = incoming.recv().await.unwrap();
@@ -874,6 +867,22 @@ pub(super) mod tests {
         assert_eq!(next(&mut peer).await["t"], "auth");
         say(&peer, &json!({"t": "ready", "mailbox_id": node.mailbox()}));
         node.link.wait_connected().await;
+        peer
+    }
+
+    /// [`connected`], with its application messages still held for the
+    /// drain when `held` (the clock not moved past `APP_HOLD_SECS`).
+    pub(in crate::node) async fn connected_holding(
+        held: bool,
+    ) -> (tempfile::TempDir, Memory, String, Peer) {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        // The timer follows the fake clock: the link's request timeouts
+        // fire only when a test moves it.
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+        let peer = incoming_peer(&node, &mut incoming).await;
         // The wait for the drain starts with the connection, and is past
         // after `APP_HOLD_SECS`.
         let (now, connections) = (node.now_f64(), node.link.connections());
@@ -907,7 +916,7 @@ pub(super) mod tests {
         }
     }
 
-    fn queue(node: &Memory, group: &str) -> String {
+    pub(in crate::node) fn queue(node: &Memory, group: &str) -> String {
         match node.queue_message(&message(group)).unwrap() {
             Queued::Done(msg_id, "queued") => msg_id,
             other => panic!("{other:?}"),

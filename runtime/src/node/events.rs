@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use agentconnect_core::rng::Rng;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use super::Node;
 use crate::emit::{self, Causes, Recording};
@@ -29,7 +29,7 @@ pub(super) struct EventsState {
     /// Wakes the events worker (`_event_wake`, N4).
     wake: Notify,
     /// Something changed (`_pulse`), for the node's own checks.
-    pulses: AtomicU64,
+    pulses: watch::Sender<u64>,
     /// The events worker's wake-ups, for the node's own checks.
     wakes: AtomicU64,
 }
@@ -40,7 +40,7 @@ impl EventsState {
             causes: Mutex::new(Causes::default()),
             rng,
             wake: Notify::new(),
-            pulses: AtomicU64::new(0),
+            pulses: watch::Sender::new(0),
             wakes: AtomicU64::new(0),
         }
     }
@@ -154,12 +154,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// How many times something changed (`_pulse`).
     #[must_use]
     pub fn pulses(&self) -> u64 {
-        self.events.pulses.load(Ordering::SeqCst)
+        *self.events.pulses.borrow()
+    }
+
+    /// The same count, to wait on: each pulse from here on.
+    pub(super) fn pulse_changes(&self) -> watch::Receiver<u64> {
+        self.events.pulses.subscribe()
     }
 
     /// Something changed for the events worker (`_pulse`).
     pub(super) fn pulse_events(&self) {
-        self.events.pulses.fetch_add(1, Ordering::SeqCst);
+        self.events.pulses.send_modify(|n| *n += 1);
     }
 
     /// Wait for an event to be recorded: what wakes the events worker.
@@ -224,7 +229,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Node<T, M> {
     }
 
     fn pulse(&self) {
-        self.events.pulses.fetch_add(1, Ordering::SeqCst);
+        self.events.pulses.send_modify(|n| *n += 1);
     }
 }
 
