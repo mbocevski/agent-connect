@@ -27,7 +27,6 @@ from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.deliveries import DeliveryQueue
 from agentconnect.identity import Seeded
-from agentconnect.keystore import FileKeystore
 from agentconnect.mcp import McpServer
 from agentconnect.mcp.backend import HostBackend
 from agentconnect.runtime.engine import Engine, Options
@@ -195,7 +194,6 @@ class McpInstance:
         self.server = McpServer(
             self.config,
             clock=self.clock,
-            keystore=FileKeystore(self.config.data_dir / "keys"),
             options=self._options(),
             stdin=to_server_r,
             stdout=from_server_w,

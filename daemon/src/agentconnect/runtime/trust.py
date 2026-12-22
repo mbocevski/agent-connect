@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 import agentconnect_core as ac
 from agentconnect.isolation import PeerGate
+from agentconnect.rule_kinds import DEFAULT_CAPS, Caps
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.tier import restricted_limits
 from agentconnect.store import auto_instances
@@ -48,17 +49,6 @@ CAP_LIMITS = ("new_per_hour", "new_per_day", "open_at_once")
 RULE_FIELDS = frozenset({"kind", "caps", "profile", "purpose", "fields"})
 NOT_ONE_LINE = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn"})
 HOW = "`agentconnect trust rule`, with the human token"
-
-
-@dataclass(frozen=True)
-class Caps:
-    """What a rule may approve (ADR-007 Decision 7). ``lifetime_secs`` ``None``:
-    a connection has no lifetime."""
-
-    new_per_hour: int
-    new_per_day: int
-    open_at_once: int
-    lifetime_secs: int | None
 
 
 #: The most any rule may set: no setting goes past these.
@@ -245,7 +235,7 @@ def _pinned(fields: Mapping[str, Any], request: Request) -> Anchor:
 #: ADR-007 Decision 4: exact identities, one rule per daemon named `pinned`.
 PINNED = KindSpec(
     name="pinned",
-    default_caps=Caps(new_per_hour=10, new_per_day=20, open_at_once=50, lifetime_secs=None),
+    default_caps=DEFAULT_CAPS["pinned"],
     validate=_pins,
     narrows=_fewer_pins,
     anchor="pinned",
@@ -309,7 +299,7 @@ def _vouched(fields: Mapping[str, Any], request: Request) -> Anchor:
 #: ADR-007 Decision 3: exact owner domains whose file vouches for the knocker.
 OWNER_DOMAIN = KindSpec(
     name="owner_domain",
-    default_caps=Caps(new_per_hour=5, new_per_day=20, open_at_once=20, lifetime_secs=30 * 86_400),
+    default_caps=DEFAULT_CAPS["owner_domain"],
     validate=_domains,
     narrows=_fewer_domains,
     anchor="owner_domain",
@@ -374,7 +364,7 @@ def _introduced(fields: Mapping[str, Any], request: Request) -> Anchor:
 #: ADR-007 Decision 5: identities chosen peers introduce, one hop only.
 INTRODUCTIONS = KindSpec(
     name="introductions",
-    default_caps=Caps(new_per_hour=2, new_per_day=5, open_at_once=10, lifetime_secs=7 * 86_400),
+    default_caps=DEFAULT_CAPS["introductions"],
     validate=_introducers,
     narrows=_fewer_introducers,
     anchor=INTRODUCTION_ANCHOR,
@@ -428,7 +418,7 @@ def _open(fields: Mapping[str, Any], request: Request) -> Anchor:
 #: ADR-007 Decision 6: any knock on one listing, into the restricted tier.
 OPEN = KindSpec(
     name="open",
-    default_caps=Caps(new_per_hour=4, new_per_day=24, open_at_once=16, lifetime_secs=86_400),
+    default_caps=DEFAULT_CAPS["open"],
     validate=_listing_fields,
     narrows=_same_listing,
     ceilings=Caps(new_per_hour=80, new_per_day=80, open_at_once=64, lifetime_secs=7 * 86_400),

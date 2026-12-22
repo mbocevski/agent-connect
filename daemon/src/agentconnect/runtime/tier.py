@@ -11,10 +11,8 @@ every connection in a tier group, whatever rule made it.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
-
-from agentconnect.policy import Settings
 
 KIB = 1024
 MIB = 1024 * KIB
@@ -48,10 +46,6 @@ LIMITS = (
 )
 LIMIT = {x.name: x for x in LIMITS}
 
-#: The safety policy's limits a tier group's profile caps, for the group and
-#: for every sender's overrides.
-_CLAMPED = ("max_message_bytes", "sender_per_minute", "task_per_minute")
-
 
 def restricted_limits(raw: Mapping[str, Any] | None = None) -> dict[str, int]:
     """The profile's values: the defaults, with ``raw``'s changes. Raises
@@ -68,18 +62,3 @@ def restricted_limits(raw: Mapping[str, Any] | None = None) -> dict[str, int]:
             raise ValueError(msg)
         out[name] = value
     return out
-
-
-def clamp_settings(settings: Settings, limits: Mapping[str, int]) -> Settings:
-    """A tier group's safety settings: no limit above its profile's, no
-    ``file`` parts, and the §10.1 notice always on, for the group and for
-    every sender's overrides."""
-    caps = {name: min(getattr(settings, name), limits[name]) for name in _CLAMPED}
-    senders: dict[str, dict[str, Any]] = {}
-    for sender, values in settings.senders.items():
-        kept = {k: v for k, v in values.items() if k not in ("allow_files", "max_file_bytes")}
-        for name in _CLAMPED:
-            if name in kept:
-                kept[name] = min(kept[name], limits[name])
-        senders[sender] = kept
-    return replace(settings, **caps, allow_files=False, frame_text=True, senders=senders)

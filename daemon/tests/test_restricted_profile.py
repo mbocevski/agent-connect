@@ -20,10 +20,10 @@ from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
 from agentconnect.payloads import message_payload
-from agentconnect.policy import Inbound, Outbound, Settings, Verdict
+from agentconnect.policy import Inbound, Outbound, Settings, Verdict, clamp_settings
 from agentconnect.runtime import ApiError, Options, Runtime
 from agentconnect.runtime.engine import _max_turns
-from agentconnect.runtime.tier import LIMITS, clamp_settings, restricted_limits
+from agentconnect.runtime.tier import LIMITS, restricted_limits
 from agentconnect.runtime.trust import PINNED, _caps, widens
 from agentconnect.store import Store
 from agentconnect_sdk.models import Message, parse_payload

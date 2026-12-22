@@ -35,11 +35,11 @@ from agentconnect.runtime import (
     ConfigError,
     DataDirLockedError,
     HandledIds,
-    Keystore,
     Options,
     Runtime,
     SystemClock,
     error_reply,
+    host_options,
     load_config,
 )
 from agentconnect.store import SchemaTooNewError
@@ -163,9 +163,10 @@ class _Operations:
 class EmbeddedHost:
     """One runtime in this process, for one :class:`AgentConnect`.
 
-    ``extra_adapters``, ``wrap``, ``clock``, ``keystore``, ``options`` and
-    ``serve_api`` are for tests and special setups; the defaults are what
-    :meth:`AgentConnect.embedded` uses.
+    ``extra_adapters``, ``wrap``, ``clock``, ``options`` and ``serve_api`` are
+    for tests and special setups; the defaults are what
+    :meth:`AgentConnect.embedded` uses. The keys are in the keystore the
+    config's ``daemon.keystore`` names.
     """
 
     def __init__(  # noqa: PLR0913
@@ -175,7 +176,6 @@ class EmbeddedHost:
         extra_adapters: Iterable[Adapter] = (),
         wrap: Wrap | None = None,
         clock: Clock | None = None,
-        keystore: Keystore | None = None,
         options: Options | None = None,
         serve_api: bool = True,
         flush: float = STOP_FLUSH_SECS,
@@ -190,8 +190,8 @@ class EmbeddedHost:
         self._extra = list(extra_adapters)
         self._wrap = wrap
         self._clock = clock or SystemClock()
-        self._keystore, self._serve_api, self._flush = keystore, serve_api, flush
-        self._options = replace(options or Options(), lock_owner="embedded")
+        self._serve_api, self._flush = serve_api, flush
+        self._options = replace(host_options(options), lock_owner="embedded")
         self._runtime: Runtime | None = None
         self._adapter: CallbackAdapter | None = None
         self._stopped = asyncio.Event()
@@ -324,7 +324,6 @@ class EmbeddedHost:
                 config,
                 adapters=[registered, *self._extra],
                 clock=self._clock,
-                keystore=self._keystore,
                 options=self._options,
                 serve_api=self._serve_api,
             )

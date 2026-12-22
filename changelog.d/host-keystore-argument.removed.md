@@ -1,0 +1,1 @@
+- The `keystore` argument of the SDK's `EmbeddedHost` and of the MCP server's `McpServer`, session and backend: each runtime now opens the keystore its config's `daemon.keystore` names (`auto`, `keyring` or `file`).

@@ -33,6 +33,7 @@ import agentconnect_core as ac
 from agentconnect import log
 from agentconnect.relay import b64, unb64
 from agentconnect.runtime.errors import ApiError
+from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 
 if TYPE_CHECKING:
     from agentconnect.runtime.engine import Engine
@@ -50,15 +51,6 @@ DELAY_MIN_SECS, DELAY_MAX_SECS = 30, 120
 #: policy's per-sender rates.
 VOTES_PER_MINUTE = 10
 MINUTE = 60
-#: What a vote's human is told when it casts one.
-VOTE_NOTICE = (
-    "This vote stays usable until you withdraw it or the owner commits anything, "
-    "whatever its expiry: the expiry only decides which votes daemons keep."
-)
-#: What the human is told about a quorum of 1 before it sets one.
-QUORUM_ONE_WARNING = (
-    "With a quorum of 1, any single admin can take the group from its owner, whenever it wants to."
-)
 DELAY_INFO = "agentconnect/succession-delay"
 
 

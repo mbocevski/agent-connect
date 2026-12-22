@@ -325,14 +325,14 @@ class Node:
     async def start(self) -> None:
         await self._stop_serving()
         if self.host == "embedded":
-            await self._start_embedded(FileKeystore(self.config.data_dir / "keys"))
+            await self._start_embedded()
         else:
             self.runtime = self._make()
             await self.runtime.start()
         self.daemon = self.runtime._engine
         await self.connected()
 
-    async def _start_embedded(self, keystore: FileKeystore) -> None:
+    async def _start_embedded(self) -> None:
         tap = self.adapter
         if not isinstance(tap, EmbeddedTap):
             msg = "an embedded node records through an EmbeddedTap"
@@ -342,7 +342,6 @@ class Node:
             extra_adapters=self._extra_adapters(),
             wrap=tap.attach,
             clock=self.clock,
-            keystore=keystore,
             options=self._options(),
             serve_api=self.serve_api,
             flush=0,

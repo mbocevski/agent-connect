@@ -30,10 +30,10 @@ from agentconnect.runtime import (
     Clock,
     Config,
     DeliveryQueue,
-    Keystore,
     Options,
     Runtime,
     error_reply,
+    host_options,
 )
 from agentconnect.sockets import (
     PeerMismatchError,
@@ -153,7 +153,6 @@ class HostBackend:
         config: Config,
         clock: Clock,
         *,
-        keystore: Keystore | None = None,
         options: Options | None = None,
     ) -> HostBackend:
         """Take the lock (``DataDirLockedError`` if another runtime has it),
@@ -164,8 +163,7 @@ class HostBackend:
             config,
             adapters=[queue],
             clock=clock,
-            keystore=keystore,
-            options=replace(options or Options(), lock_owner="mcp"),
+            options=replace(host_options(options), lock_owner="mcp"),
         )
         await runtime.start()  # stops it again itself if this fails
         return cls(runtime, queue)

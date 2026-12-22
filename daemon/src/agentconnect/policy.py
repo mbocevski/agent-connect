@@ -487,6 +487,26 @@ def apply_changes(
     return out
 
 
+#: The safety policy's limits a tier group's profile caps, for the group and
+#: for every sender's overrides.
+_CLAMPED = ("max_message_bytes", "sender_per_minute", "task_per_minute")
+
+
+def clamp_settings(settings: Settings, limits: Mapping[str, int]) -> Settings:
+    """A tier group's safety settings: no limit above its profile's, no
+    ``file`` parts, and the §10.1 notice always on, for the group and for
+    every sender's overrides."""
+    caps = {name: min(getattr(settings, name), limits[name]) for name in _CLAMPED}
+    senders: dict[str, dict[str, Any]] = {}
+    for sender, values in settings.senders.items():
+        kept = {k: v for k, v in values.items() if k not in ("allow_files", "max_file_bytes")}
+        for name in _CLAMPED:
+            if name in kept:
+                kept[name] = min(kept[name], limits[name])
+        senders[sender] = kept
+    return replace(settings, **caps, allow_files=False, frame_text=True, senders=senders)
+
+
 def task_of(inner: dict[str, Any]) -> str | None:
     """The ``taskId`` of a task status or artifact update, else None."""
     body = inner.get("body")
@@ -676,8 +696,6 @@ class SafetyPolicy:
         limits = self.tier_limits(group_id)
         if limits is None:
             return settings
-        from agentconnect.runtime.tier import clamp_settings  # noqa: PLC0415 - no cycle at import
-
         return clamp_settings(settings, limits)
 
     def overrides(self, group_id: str) -> dict[str, Any]:
