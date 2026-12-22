@@ -24,13 +24,14 @@ from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError, ConfigSource, config_tables
 from agentconnect.deliveries import DeliveryQueue
-from agentconnect.isolation import PeerGate
+from agentconnect.isolation import IsolationError
 from agentconnect.keystore import FileKeystore, Keystore
 from agentconnect.runtime.engine import Options
 from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.runtime import STOP_FLUSH_SECS, host_options
 from agentconnect.sse import SseAdapter
+from agentconnect.store import SchemaTooNewError
 from agentconnect.tokens import API_TOKEN_FILE
 
 __all__ = [
@@ -310,12 +311,14 @@ class Runtime:
             msg = "a clock of the host's own is for tests only: the node reads the system's"
             raise ValueError(msg)
         _check_keystore(config, keystore)
-        # Separate-OS-user mode: refuse a loose setup before any key is opened.
-        self._gate = PeerGate.from_config(config)
         try:
             self._node = open_node(
                 config, _source(config), clock, options, holder=options.lock_owner
             )
+        except ac.IsolationError as e:
+            raise IsolationError(str(e)) from None
+        except ac.SchemaTooNewError as e:
+            raise SchemaTooNewError(e.path, e.found, e.known) from None
         except ValueError as e:
             raise ConfigError(str(e)) from None
         token = (config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
@@ -354,13 +357,9 @@ class Runtime:
             raise RuntimeError(msg)
         self._started = True
         self.adapters.close()
-        # Rules count only as the gate's checks found the mode (ADR-007).
-        active = self._gate.enabled and self._gate.config_locked
         try:
             registered = self.adapters.values()
             await self._node.start_with_adapters(
-                active,
-                active and self._gate.serves_restricted,
                 _faces(self.adapters),
                 deliveries=any(isinstance(a, DeliveryQueue) for a in registered),
                 sse=any(isinstance(a, SseAdapter) for a in registered),

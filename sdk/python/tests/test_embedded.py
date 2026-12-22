@@ -14,6 +14,7 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.identity import Seeded
 from agentconnect.runtime import Config, HandledIds, Options
+from agentconnect.runtime.node import Runtime
 from agentconnect_sdk import (
     AgentConnect,
     AgentConnectError,
@@ -287,25 +288,26 @@ def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
     assert ids.kept == {f"m{n}" for n in range(43)}
 
 
-async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The store refuses it before writing anything (the daemon's
-    test_store_schema.py): start() says so as the SDK's own error."""
-    from agentconnect.store import SchemaTooNewError as StoreTooNew  # noqa: PLC0415
-    from agentconnect_sdk import embedded  # noqa: PLC0415
-
-    def refused(*_a: object, **_k: object) -> None:
-        raise StoreTooNew(tmp_path / "daemon.sqlite3", 9, 1)
-
-    monkeypatch.setattr(embedded, "NodeRuntime", refused)
-    ac = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(tmp_path: Path) -> None:
+    """The node refuses it before writing anything: start() says so as the
+    SDK's own error."""
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    host = agent._host
+    assert host is not None
+    host.config = config = host.config.with_overrides(keystore="file")
+    await Runtime(config).stop()  # makes the databases; it never connects
+    data = config.data_dir
+    made_by_newer = data / "daemon.sqlite3"
+    db = ac.Database(str(made_by_newer), (data / "keys" / "db_key").read_bytes())
+    ((known,),) = db.query("PRAGMA user_version", [])
+    db.execute_script(f"PRAGMA user_version = {known + 1};")
+    db.close()
     with pytest.raises(SchemaTooNewError) as e:
-        await ac.start()
+        await agent.start()
     assert e.value.code == "schema_too_new"
-    assert "schema 9" in e.value.message
+    assert f"schema {known + 1}" in e.value.message
     assert isinstance(e.value, AgentConnectError)
-    await ac.aclose()
+    await agent.aclose()
 
 
 def test_attach_is_the_daemon_client(isolated_env: None, data_dir: Path) -> None:

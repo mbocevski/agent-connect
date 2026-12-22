@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 import agentconnect.runtime as python
+import agentconnect_core as ac
 from agentconnect.adapter import Adapter, RecordingAdapter
 from agentconnect.apiclient import ApiClient
 from agentconnect.clock import FakeClock, SystemClock
@@ -25,6 +26,7 @@ from agentconnect.runtime import DataDirLockedError, DeliveryQueue, IsolationErr
 from agentconnect.runtime.node import AgentApi, ApiError, Runtime
 from agentconnect.runtime.runtime import Runtime as PythonRuntime
 from agentconnect.sse import SseAdapter
+from agentconnect.store import SchemaTooNewError
 
 
 @pytest.fixture
@@ -120,6 +122,22 @@ async def test_the_separate_user_setup_is_checked_before_anything_is_written(
     with pytest.raises(IsolationError, match="no-such-user-ac"):
         made(loose, options)
     assert not config.data_dir.exists()
+
+
+async def test_a_database_newer_than_the_runtime_is_refused(
+    config: Config, options: Options
+) -> None:
+    async with made(config, options):
+        pass
+    data = config.data_dir
+    made_by_newer = data / "daemon.sqlite3"
+    db = ac.Database(str(made_by_newer), (data / "keys" / "db_key").read_bytes())
+    ((known,),) = db.query("PRAGMA user_version", [])
+    db.execute_script(f"PRAGMA user_version = {known + 1};")
+    db.close()
+    with pytest.raises(SchemaTooNewError, match=f"schema {known + 1}") as e:
+        made(config, options)
+    assert (e.value.found, e.value.known) == (known + 1, known)
 
 
 async def test_a_held_directory_names_its_holder(config: Config, options: Options) -> None:
