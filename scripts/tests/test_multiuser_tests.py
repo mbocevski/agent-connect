@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,28 @@ def test_a_failing_test_fails_it(tmp_path: Path) -> None:
 
 def test_a_skipped_test_fails_it(tmp_path: Path) -> None:
     done = _run(tmp_path, 'echo "SKIPPED [1] daemon/tests/test_x.py:1: needs root"')
+    assert done.returncode == 1
+    assert "a test was skipped" in done.stderr
+
+
+@pytest.mark.parametrize("colour", ["0", "1"])
+def test_a_test_the_real_pytest_skips_fails_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, colour: str
+) -> None:
+    """As pytest itself reports the skip, also where colours are forced."""
+    monkeypatch.setenv("PY_COLORS", colour)
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\nmarkers = multiuser: needs a second user\n", encoding="utf-8"
+    )
+    test = (
+        "import pytest\n\n\n@pytest.mark.multiuser\n"
+        "@pytest.mark.skipif(True, reason='no')\ndef test_x(): ...\n"
+    )
+    done = _run(
+        tmp_path,
+        f'cat > daemon/test_marked.py <<\'END\'\n{test}END\nexec "{sys.executable}" "$@"',
+    )
+    assert "1 skipped" in done.stdout, done.stdout + done.stderr
     assert done.returncode == 1
     assert "a test was skipped" in done.stderr
 
