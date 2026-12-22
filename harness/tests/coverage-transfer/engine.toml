@@ -555,8 +555,10 @@ note = ""
 ["test_daemon_failures.py::test_a_cadence_updates_refusals_count_toward_its_own_row"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/send_app_vectors.rs::an_application_message_is_sealed_and_sent_as_the_python_does",
+]
 candidates = [
     "runtime/src/limits/tests.rs::task_updates_have_their_own_budget",
     "runtime/src/node/outbox.rs::a_due_cadence_update_goes_before_the_message",
@@ -567,8 +569,11 @@ note = ""
 ["test_daemon_failures.py::test_a_dead_worker_is_restarted"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node.rs::a_worker_that_returns_is_started_again_after_a_backoff",
+    "runtime/src/node.rs::a_worker_that_panics_is_restarted_and_its_neighbour_runs_on",
+]
 candidates = [
     "runtime/src/node.rs::a_worker_ending_with_the_node_isnt_restarted",
     "runtime/src/node.rs::a_worker_that_panics_is_restarted_and_its_neighbour_runs_on",
@@ -579,8 +584,11 @@ note = ""
 ["test_daemon_failures.py::test_a_joiner_sends_its_capabilities_whatever_its_adapter"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/joiner/tests.rs::a_join_sends_its_capabilities_and_card",
+    "runtime/tests/capabilities_vectors.rs::the_capabilities_and_the_card_go_as_the_python_sends_them",
+]
 candidates = [
     "testdata/runtime-adapter-send.json",
     "runtime/src/delivery/tests.rs::an_adapters_capabilities_default_to_the_pythons",
@@ -591,8 +599,11 @@ note = ""
 ["test_daemon_failures.py::test_a_rate_limited_frame_is_sent_again"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/frames/tests.rs::not_now_keeps_the_frame_queued",
+    "runtime/tests/send_frame_vectors.rs::a_frame_is_sent_as_the_python_sends_it",
+]
 candidates = [
     "runtime/tests/send_frame_vectors.rs::a_frame_is_sent_as_the_python_sends_it",
     "runtime/src/journal/tests.rs::an_entry_counted_by_the_replay_isnt_counted_again_in_the_same_frame",
@@ -615,8 +626,8 @@ note = ""
 ["test_daemon_failures.py::test_a_send_refused_for_now_holds_up_only_its_group"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/outbox_schedule_vectors.rs::the_next_row_and_its_time_are_the_pythons"]
 candidates = [
     "runtime/src/delivery/tests.rs::a_stuck_group_holds_up_only_itself",
     "runtime/src/node/frames/tests.rs::a_refused_group_send_goes_through_the_groups_refusal",
@@ -627,8 +638,11 @@ note = ""
 ["test_daemon_failures.py::test_a_welcome_that_cant_go_out_in_time_removes_the_joiner_again"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+    "runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does",
+]
 candidates = [
     "core/src/provider.rs::a_restore_stops_at_a_journal_it_cant_remove",
     "runtime/src/api_server/tcp/tests.rs::a_renewal_that_cant_write_is_tried_again",
@@ -639,8 +653,11 @@ note = ""
 ["test_daemon_failures.py::test_a_welcome_the_relay_refuses_for_now_is_sent_again"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+    "runtime/src/node/commits.rs::a_welcome_refused_for_now_goes_again_under_its_id",
+]
 candidates = [
     "harness/tests/test_group_release.py::test_a_release_the_relay_cant_take_now_is_tried_again",
     "runtime/src/node/joiner/tests.rs::a_welcome_the_core_refuses_fails_its_join",
@@ -651,8 +668,13 @@ note = ""
 ["test_daemon_failures.py::test_bad_outbox_rows_fail_cleanly"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/commits.rs::a_commit_not_built_ends_its_row_by_its_class",
+    "runtime/tests/outbox_worker_vectors.rs::the_workers_turns_are_the_pythons",
+    "runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it",
+    "runtime/src/node/api/group_create/tests.rs::a_name_or_purpose_the_core_refuses_is_a_bad_request",
+]
 candidates = [
     "core/src/db.rs::a_wrong_key_fails_cleanly",
     "core/src/provider.rs::a_missing_key_fails_cleanly",
@@ -663,8 +685,11 @@ note = ""
 ["test_daemon_failures.py::test_broken_adapters_do_not_stop_the_daemon"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
+    "runtime/src/runner/tests.rs::a_raising_adapter_is_retried_after_its_backoff_and_holds_up_only_itself",
+]
 candidates = [
     "testdata/runtime-older-daemon.json",
     "runtime/src/node/deliveries/tests.rs::an_adapters_send_after_the_stop_answers_busy",
@@ -687,8 +712,10 @@ note = "Under the relay's per-mailbox send limit, busy groups' fresh messages do
 ["test_daemon_failures.py::test_commit_epoch_hint_mismatch"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
+]
 candidates = [
     "runtime/src/node/groups.rs::the_epoch_a_commit_enters_is_recorded",
     "runtime/tests/freshness_timer_vectors.rs::a_commit_for_a_group_gone_or_without_its_epoch",
@@ -699,8 +726,10 @@ note = ""
 ["test_daemon_failures.py::test_daemon_without_adapters"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
+]
 candidates = [
     "testdata/runtime-older-daemon.json",
     "runtime/src/api_server/handlers/deliveries.rs::without_the_queue_as_an_adapter_every_route_answers_no_deliveries",
@@ -711,8 +740,8 @@ note = ""
 ["test_daemon_failures.py::test_invite_registration_failures_keep_no_secret"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/invites.rs::a_refused_registration_leaves_nothing_behind"]
 candidates = [
     "runtime/src/node/groups.rs::a_floor_failure_keeps_its_kind",
     "runtime/src/node/floor.rs::the_send_paths_failure_keeps_its_kind",
@@ -723,8 +752,12 @@ note = ""
 ["test_daemon_failures.py::test_join_and_proposal_errors"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/frames/tests.rs::a_refused_join_fails_and_forgets_its_secret",
+    "runtime/tests/group_proposal_vectors.rs::a_leave_proposal_runs_as_the_python_runs_it",
+    "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
+]
 candidates = [
     "harness/tests/test_api.py::test_api_errors",
     "harness/tests/test_api.py::test_cli_errors",
@@ -735,8 +768,11 @@ note = ""
 ["test_daemon_failures.py::test_join_request_rejections"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::a_wrong_mac_leaves_no_row_and_is_counted",
+    "runtime/tests/join_receive_vectors.rs::join_requests_are_received_as_the_python_does",
+]
 candidates = [
     "testdata/join-requests.json",
     "core/src/vectors.rs::join_request_vectors",
@@ -747,8 +783,11 @@ note = ""
 ["test_daemon_failures.py::test_no_welcome_goes_out_after_the_joiner_gave_up"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+    "runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does",
+]
 candidates = [
     "core/src/group/knock_tests.rs::a_knock_welcome_after_gives_up_at_is_refused",
     "core/src/group/tests.rs::joiner_rejects_a_real_welcome_whose_tree_has_a_short_hpke_key",
@@ -759,8 +798,12 @@ note = ""
 ["test_daemon_failures.py::test_over_budget_holds_up_only_its_group_and_costs_no_try"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/outbox_schedule_vectors.rs::the_next_row_and_its_time_are_the_pythons",
+    "runtime/tests/send_app_vectors.rs::an_application_message_is_sealed_and_sent_as_the_python_does",
+    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+]
 candidates = [
     "runtime/src/delivery/tests.rs::a_stuck_group_holds_up_only_itself",
     "runtime/src/delivery/tests.rs::a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails",
@@ -771,8 +814,11 @@ note = ""
 ["test_daemon_failures.py::test_rate_limited_pauses_every_group_and_costs_no_try"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
+    "runtime/tests/outbox_schedule_vectors.rs::the_next_row_and_its_time_are_the_pythons",
+]
 candidates = [
     "runtime/src/policy/tests.rs::the_group_rate",
     "runtime/src/limits/tests.rs::rates_per_sender_and_group",
@@ -782,8 +828,16 @@ note = ""
 ["test_daemon_failures.py::test_relay_errors_on_sends"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
+    "runtime/tests/outbox_schedule_vectors.rs::the_next_row_and_its_time_are_the_pythons",
+    "runtime/tests/send_app_vectors.rs::an_application_message_is_sealed_and_sent_as_the_python_does",
+    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+    "runtime/tests/outbox_worker_vectors.rs::the_workers_turns_are_the_pythons",
+    "runtime/src/node/commits.rs::a_commit_refused_for_good_goes_through_the_groups_refusal",
+    "runtime/src/node/outbox.rs::an_agents_message_is_sealed_stored_sent_and_done",
+]
 candidates = [
     "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
     "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
@@ -794,8 +848,11 @@ note = ""
 ["test_daemon_failures.py::test_storage_full_pauses_every_group_until_the_relay_takes_messages_again"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/outbox_schedule_vectors.rs::the_next_row_and_its_time_are_the_pythons",
+    "runtime/tests/send_app_vectors.rs::an_application_message_is_sealed_and_sent_as_the_python_does",
+]
 candidates = [
     "runtime/src/node/api/send/tests.rs::only_a_group_the_caller_sees_takes_its_message",
     "runtime/src/node/delivery_queue/tests.rs::a_take_waits_for_a_message_until_its_deadline",
@@ -806,8 +863,11 @@ note = ""
 ["test_daemon_failures.py::test_welcome_failures_and_parked_messages"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/joiner/tests.rs::a_welcome_the_core_refuses_fails_its_join",
+    "runtime/src/node/joiner/tests.rs::parked_frames_follow_the_welcome_that_joins_their_group",
+]
 candidates = [
     "runtime/src/node/decide.rs::a_failure_of_the_policy_fails_the_message",
     "core/tests/journal.rs::a_welcome_survives_a_failure_at_every_step_and_a_restart",
