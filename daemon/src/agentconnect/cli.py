@@ -329,6 +329,7 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     if log_file is not None:
         sys.stderr = log_file.expanduser().open("a", encoding="utf-8", buffering=1)
     log.configure()
+    log.forward_node_logs()
     fds = mcp_host.claim_stdio()
     with guard(False):
         try:

@@ -430,6 +430,59 @@ def test_a_call_the_relay_never_answers_does_not_hold_up_the_exit(
     DataDirLock(config.data_dir).release()
 
 
+def test_what_the_node_logs_goes_to_the_log_file(tmp_path: Path) -> None:
+    """The real command: the runtime it hosts logs where the server does
+    (``--log-file``, else stderr), one JSON line per record."""
+    log = tmp_path / "mcp.log"
+    config = tmp_path / "config.toml"
+    config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
+    run = "from agentconnect.cli import app; app()"
+    command = [sys.executable, "-c", run, "mcp", "--data-dir", str(tmp_path / "data")]
+    command += ["--relay", "ws://127.0.0.1:9/", "--config", str(config), "--log-file", str(log)]
+    env = {**os.environ, "AC_DATA_DIR": "", "AC_TEST_NODE_LOG": ""}
+    client = {"name": "test", "version": "0"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+
+    def records() -> list[dict[str, Any]]:
+        lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return [json.loads(line) for line in lines if line.startswith("{")]
+
+    def started() -> list[dict[str, Any]]:
+        return [r for r in records() if r["event"] == "daemon_started"]
+
+    with subprocess.Popen(
+        command,
+        env=env,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        to, back = proc.stdin, proc.stdout
+        assert to is not None
+        assert back is not None
+
+        def ask(n: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            asked = {"jsonrpc": "2.0", "id": n, "method": method, "params": params}
+            to.write(json.dumps(asked) + "\n")
+            to.flush()
+            return json.loads(back.readline())
+
+        ask(0, "initialize", hello)
+        to.write('{"jsonrpc": "2.0", "method": "notifications/initialized"}\n')
+        # The records are written on a thread of their own: each call gives it time.
+        for n in range(1, 500):
+            answer = ask(n, "tools/call", {"name": "agentconnect_groups"})
+            assert not answer["result"].get("isError"), answer
+            if started():
+                break
+        _, err = proc.communicate()
+    assert proc.returncode == 0, err
+    (record,) = started()
+    assert (record["logger"], record["level"]) == ("agentconnect.node", "info")
+    assert "daemon_started" not in err
+
+
 #: ``agentconnect mcp`` with a panic on another thread once its node runs.
 PANICS = """
 import random, threading
