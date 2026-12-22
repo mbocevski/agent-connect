@@ -219,6 +219,9 @@ daemon closes every door at the relay first: from then on every knock gets
 The door keys are deleted at once. Then it sends the signed withdrawal for
 the highest `seq` it ever signed, which also covers a publish whose answer
 was lost. A refused publish whose listing was signed can be withdrawn too.
+While a publish or a renewal is running, the withdrawal waits for it and
+then takes the listing back. It is stored when you ask, so it is still
+carried out if the command is cut off or the daemon restarts.
 If the directory doesn't answer, the command fails with `withdraw_pending`
 and the daemon keeps trying with a fresh timestamp; a door the relay
 couldn't be told about is closed later too. After an hour you get
@@ -647,7 +650,8 @@ agentconnect trust rule disable front-door --end-connections --withdraw-listing
 - **The kill switch.** `trust rule disable <name> --end-connections` stops the
   rule and every connection it made at once. The door goes back to asking you
   and stays registered; with `--withdraw-listing` the listing is withdrawn too, and the
-  relay then refuses knocks (`door_not_open`). Knocks the rule let in that
+  relay then refuses knocks (`door_not_open`). That withdrawal is stored with the
+  rule's change, so a restart in between doesn't lose it. Knocks the rule let in that
   aren't connected yet come to you, unless `--withdraw` ends them too
   ([safety.md](safety.md#oversight)).
 

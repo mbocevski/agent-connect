@@ -692,6 +692,113 @@ async fn a_started_node_connects_to_the_relay_and_logs_its_start_and_stop() {
     assert!(!records.iter().any(|r| r.event == "worker_died"));
 }
 
+/// A revoke the human asked for is stored before the relay is asked: cut
+/// off there, by a stop or by a crash (the data directory as it was while
+/// the call still waited), the invite takes no more joins, its secret is
+/// gone, and the next start finishes it at the relay.
+#[tokio::test]
+async fn a_revoke_cut_off_at_the_relay_is_finished_by_the_next_start() {
+    use agentconnect_runtime::node::api::Caller;
+    use agentconnect_runtime::platform::{ManualTimer, SqlValue, Storage as _};
+
+    let status = |node: &Node<NativeTransport, ManualTimer>, invite_id: &str| {
+        let rows = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT status FROM invites WHERE invite_id = ?",
+                    &[SqlValue::Text(invite_id.to_owned())],
+                )
+            })
+            .unwrap();
+        match &rows[0][0] {
+            SqlValue::Text(status) => status.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for crash in [false, true] {
+        let clock = clock();
+        let relay = Relay::new(
+            SqliteStore::in_memory().await.unwrap(),
+            clock.clone(),
+            HOST,
+            Limits::default(),
+        )
+        .with_quotas(Quotas::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            Server::new(Arc::new(relay), ServerLimits::default())
+                .serve(listener, std::future::pending()),
+        );
+        // A relay that takes the connection and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let (dir, keys) = fixture();
+        let open = |dir: &Path, addr: std::net::SocketAddr| {
+            Node::open(
+                &config(dir, Some(&format!("ws://{addr}"))),
+                Arc::clone(&keys) as Arc<dyn KeyStore>,
+                clock.clone() as Arc<dyn Clock>,
+                Arc::new(ManualTimer::new(Arc::clone(&clock))),
+                Arc::new(NativeTransport::new().unwrap()),
+                options(),
+            )
+            .unwrap()
+        };
+        let node = open(dir.path(), addr);
+        let group = expected()["group_id"].as_str().unwrap().to_owned();
+        let made = node
+            .create_invite(
+                &Caller::Agent,
+                &group,
+                &agentconnect_runtime::pyjson::Json::Object(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let id = Value::from(&made)["invite_id"].as_str().unwrap().to_owned();
+        node.stop().await;
+
+        let node = open(dir.path(), silent_addr);
+        let after = tempfile::tempdir().unwrap();
+        {
+            let mut revoke = Box::pin(node.revoke_invite(&Caller::Agent, &id));
+            tokio::select! {
+                answer = &mut revoke => panic!("the relay never answered: {answer:?}"),
+                asked = silent.accept() => drop(asked.unwrap()),
+            }
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    std::fs::copy(entry.path(), after.path().join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        assert_eq!(status(&node, &id), "revoking");
+        assert_eq!(keys.get(&format!("invite/{id}")).unwrap(), None);
+        node.stop().await;
+
+        let node = Arc::new(open(if crash { after.path() } else { dir.path() }, addr));
+        assert_eq!(status(&node, &id), "revoking");
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while status(&node, &id) != "revoked" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("revoked once the link is up");
+        assert_eq!(
+            node.rest().invite_meta(&id).await.unwrap()["status"],
+            "revoked",
+            "revoked at the relay"
+        );
+        node.stop().await;
+    }
+}
+
 /// The group timer revokes an invite a commit closed (`revoking`) at the
 /// relay once the link is up: its secret is gone from the keystore, the
 /// relay has it revoked, and so does the row.

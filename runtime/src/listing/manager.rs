@@ -17,7 +17,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use agentconnect_core::Identity;
@@ -276,6 +276,19 @@ pub struct ListingManager<H> {
     /// `asyncio.Event`: set until the next pass clears it).
     woken: AtomicBool,
     wake: tokio::sync::Notify,
+    /// Counts the withdrawals asked for: a publish that waited sees whether
+    /// one came after it.
+    withdrawals: AtomicU64,
+}
+
+/// Wakes the worker when it goes, also with a request that is cut off:
+/// what is left of it is the worker's.
+struct Waking<'a, H: ListingHost>(&'a ListingManager<H>);
+
+impl<H: ListingHost> Drop for Waking<'_, H> {
+    fn drop(&mut self) {
+        self.0.wake();
+    }
 }
 
 impl<H> std::fmt::Debug for ListingManager<H> {
@@ -294,6 +307,7 @@ impl<H: ListingHost> ListingManager<H> {
             lock: tokio::sync::Mutex::new(()),
             woken: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
+            withdrawals: AtomicU64::new(0),
         }
     }
 
@@ -990,23 +1004,41 @@ impl<H: ListingHost> ListingManager<H> {
     /// withdrawal the directory hasn't taken) ends it here only. Who may
     /// force, and what can be withdrawn, is [`plan::withdraw_target`]'s.
     ///
+    /// The request is stored before it waits for a publish or a renewal
+    /// that is running, so it is carried out even if it is cut off.
+    ///
     /// # Errors
     ///
     /// An [`ApiError`] for the local API (`human_only`, `not_found`,
     /// `not_withdrawing`, `unknown_directory`); the store's, the relay's, the
     /// core's and the failpoints' failures.
     pub async fn withdraw(&self, force: bool, human: bool) -> Result<Withdrawn> {
+        let mut asked = None;
+        if !force {
+            asked = self.store().transaction(|tx| {
+                let row = plan::withdrawable(&listings::all(tx)?).cloned();
+                if let Some(row) = &row {
+                    plan::request_withdrawal(tx, row)?;
+                }
+                Ok(row)
+            })?;
+            self.withdrawals.fetch_add(1, Ordering::SeqCst);
+        }
+        let waking = Waking(self);
         let (answer, unknown_directory) = {
             let _pass = self.lock.lock().await;
+            if let Some(answer) = self.withdrawn_meanwhile(asked.as_ref())? {
+                return Ok(answer);
+            }
             let all = self.store().transaction(|tx| listings::all(tx))?;
             let row = plan::withdraw_target(&all, force, human)?.clone();
-            if let Some(start) = plan::withdrawing(&row, self.now()) {
-                self.update(&row, &start.fields)?;
-            }
+            let now = self.now();
+            self.store()
+                .transaction(|tx| plan::begin_withdrawal(tx, &row, now))?;
             self.withdraw_round(&self.refresh(&row)?, force, true)
                 .await?
         };
-        self.wake();
+        drop(waking);
         if unknown_directory {
             let message = "the doors are closed, but the directory is no longer configured, \
                            so the withdrawal can't be sent: add its [[directory]] table back, \
@@ -1014,6 +1046,37 @@ impl<H: ListingHost> ListingManager<H> {
             return Err(ApiError::new(400, "unknown_directory", message).into());
         }
         Ok(answer)
+    }
+
+    /// The answer for a withdrawal of `asked` that the worker took up and
+    /// ended while the request waited, with nothing else to withdraw.
+    fn withdrawn_meanwhile(&self, asked: Option<&ListingRow>) -> Result<Option<Withdrawn>> {
+        let Some(asked) = asked else {
+            return Ok(None);
+        };
+        let all = self.store().transaction(|tx| listings::all(tx))?;
+        let done = self.refresh(asked)?;
+        if plan::withdrawable(&all).is_some() || done.state != "withdrawn" {
+            return Ok(None);
+        }
+        let pending = self.doors_of(Some(&done.directory), Some(&done.name))?;
+        Ok(Some(Withdrawn {
+            directory: done.directory,
+            name: done.name,
+            seq: done.max_signed_seq,
+            state: done.state,
+            doors_closed: 0,
+            doors_close_pending: pending.len(),
+            forced: false,
+        }))
+    }
+
+    /// Take up the withdrawals asked for. Under the lock.
+    fn take_withdrawals(&self) -> Result<()> {
+        let now = self.now();
+        Ok(self
+            .store()
+            .transaction(|tx| plan::take_withdrawals(tx, now))?)
     }
 
     /// When the door `door_id` is tried again, and how many tries failed.
@@ -1149,6 +1212,7 @@ impl<H: ListingHost> ListingManager<H> {
     /// The first failure; the pass stops there.
     pub async fn step(&self) -> Result<Option<i64>> {
         let _pass = self.lock.lock().await;
+        self.take_withdrawals()?;
         self.sweep_doors().await?;
         for row in self.store().transaction(|tx| listings::all(tx))? {
             self.tend(&row).await?;
@@ -1333,11 +1397,16 @@ impl<H: ListingHost> ListingManager<H> {
                 "the card, the token or the directory changed since it was shown; preview again";
             return Err(ApiError::new(409, "card_changed", message).into());
         }
+        let withdrawals = self.withdrawals.load(Ordering::SeqCst);
         let (row, outcome) = {
             let _pass = self.lock.lock().await;
+            // Asked for before this publish, which is the later word.
+            self.take_withdrawals()?;
             let all = self.store().transaction(|tx| listings::all(tx))?;
             super::single(&all, &draft)?;
-            let row = self.begin(&draft).await?;
+            // One asked for while this waited comes after it: stored again.
+            let withdraw = withdrawals != self.withdrawals.load(Ordering::SeqCst);
+            let row = self.begin(&draft, withdraw).await?;
             let outcome = self.round_locked(&row, true).await?;
             (self.refresh(&row)?, outcome)
         };
@@ -1372,8 +1441,9 @@ impl<H: ListingHost> ListingManager<H> {
 
     /// Record the approved text and token as `publishing`, with the state
     /// to go back to if this publish fails (`_begin`); a door still waiting
-    /// from an earlier attempt is closed.
-    async fn begin(&self, draft: &Draft) -> Result<ListingRow> {
+    /// from an earlier attempt is closed. `withdraw` stores a withdrawal to
+    /// follow it ([`plan::request_withdrawal`]).
+    async fn begin(&self, draft: &Draft, withdraw: bool) -> Result<ListingRow> {
         let (host, name, now) = (draft.entry.host.as_str(), draft.name.as_str(), self.now());
         let prev = self
             .store()
@@ -1423,7 +1493,13 @@ impl<H: ListingHost> ListingManager<H> {
             owner_state: prev.as_ref().and_then(|p| p.owner_state.clone()),
             stale_since: prev.as_ref().and_then(|p| p.stale_since),
         };
-        self.store().transaction(|tx| listings::put(tx, &row))?;
+        self.store().transaction(|tx| {
+            listings::put(tx, &row)?;
+            if withdraw {
+                plan::request_withdrawal(tx, &row)?;
+            }
+            Ok(())
+        })?;
         for door in &stale {
             self.close_door(door).await?;
         }

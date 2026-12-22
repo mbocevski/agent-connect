@@ -108,8 +108,10 @@ class AgentApi:
         )
 
     async def revoke_invite(self, invite_id: str) -> dict[str, Any]:
-        await self._engine.revoke_invite(invite_id)
-        return {"revoked": invite_id}
+        """``{"revoked": id}`` once the relay confirmed it, else
+        ``{"revoking": id}``: stored, and finished when the relay answers."""
+        confirmed = await self._engine.revoke_invite(invite_id)
+        return {"revoked" if confirmed else "revoking": invite_id}
 
     async def inspect_invite(self, url: str) -> dict[str, Any]:
         return await self._engine.inspect_invite(url)

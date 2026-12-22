@@ -17,10 +17,11 @@ use serde_json::{Map, Number, Value, json};
 use crate::config::DirectoryConfig;
 use crate::directory;
 use crate::errors::ApiError;
-use crate::platform::SqlValue;
+use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::doors::DoorRow;
-use crate::store::listings::ListingRow;
+use crate::store::kv;
+use crate::store::listings::{self, ListingRow};
 
 use super::{HOLDING, TOKEN_WARNING_SECS};
 
@@ -507,10 +508,61 @@ pub fn door_checks(row: &ListingRow, doors: &[DoorRow], now: i64) -> Option<Plan
 /// may be listed).
 #[must_use]
 pub fn withdrawable(listings: &[ListingRow]) -> Option<&ListingRow> {
-    listings.iter().find(|row| {
-        WITHDRAWABLE.contains(&row.state.as_str())
-            || (row.state == "refused" && row.max_signed_seq > 0)
-    })
+    listings.iter().find(|row| can_withdraw(row))
+}
+
+/// Whether a withdrawal has something to take back in `row`
+/// ([`withdrawable`]).
+#[must_use]
+pub fn can_withdraw(row: &ListingRow) -> bool {
+    WITHDRAWABLE.contains(&row.state.as_str()) || (row.state == "refused" && row.max_signed_seq > 0)
+}
+
+/// The key a withdrawal that was asked for is stored under.
+fn withdrawal_key(row: &ListingRow) -> String {
+    format!("listing_withdraw/{}/{}", row.directory, row.name)
+}
+
+/// Store that `row`'s listing is to be withdrawn, before anything waits
+/// (`request_withdrawal`). Whoever has the manager's lock next takes it up
+/// ([`take_withdrawals`]): the row can't say so itself, because a publish
+/// that is running writes it when it ends.
+///
+/// # Errors
+///
+/// The store's.
+pub fn request_withdrawal(tx: &mut dyn Tx, row: &ListingRow) -> Result<(), StorageError> {
+    kv::set(tx, &withdrawal_key(row), "1")
+}
+
+/// Turn the stored requests into rows `withdrawing` (`_take_withdrawals`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn take_withdrawals(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
+    for row in listings::all(tx)? {
+        if kv::get(tx, &withdrawal_key(&row))?.is_some() {
+            begin_withdrawal(tx, &row, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The row is `withdrawing` from here on, and its request is taken
+/// (`_withdrawing`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn begin_withdrawal(tx: &mut dyn Tx, row: &ListingRow, now: i64) -> Result<(), StorageError> {
+    kv::delete(tx, &withdrawal_key(row))?;
+    match withdrawing(row, now) {
+        Some(start) if can_withdraw(row) => {
+            listings::update(tx, &row.directory, &row.name, &start.fields)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The listing a withdrawal takes back. Either token may withdraw (it only

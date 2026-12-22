@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 import agentconnect_core as ac
+from agentconnect import log
 from agentconnect.isolation import PeerGate
 from agentconnect.rule_kinds import DEFAULT_CAPS, Caps
 from agentconnect.runtime.errors import ApiError
@@ -38,6 +39,8 @@ from agentconnect.store import auto_instances
 
 if TYPE_CHECKING:
     from agentconnect.runtime.engine import Engine
+
+LOG = log.get("agentconnect.rules")
 
 #: Rules together may approve this many new connections a day, below the relay's
 #: 100 groups per mailbox (SPEC 8.3), so the human's own approvals still get groups.
@@ -1531,19 +1534,32 @@ class RuleService:
         for the human; a listing's door stays registered, unless
         ``withdraw_listing`` (an open rule's only): then, once the rule is off, its
         listing is withdrawn too, and the relay answers knocks
-        ``door_not_open``. Approvals of the rule's not carried out yet go to
-        the human at their next check, unless ``withdraw``: then they end in
-        the same transaction (:meth:`_withdraw_in_flight`)."""
+        ``door_not_open``. The withdrawal is stored with the rule's change, so
+        one that is cut off is finished by the listing worker. Approvals of
+        the rule's not carried out yet go to the human at their next check,
+        unless ``withdraw``: then they end in the same transaction
+        (:meth:`_withdraw_in_flight`)."""
         before = self._existing(name)
         if withdraw_listing and before["kind"] != OPEN.name:
             raise _bad("withdraw_listing takes an open rule: its listing is the one withdrawn")
         after = {**before, "enabled": False}
-        await self._record(
-            "disable", name, before, after, end_connections=end_connections, withdraw=withdraw
-        )
-        rule = self._existing(name)
-        if withdraw_listing:
-            rule["withdrawal"] = await self._withdraw(before["fields"])
+        listing = before["fields"] if withdraw_listing else None
+        try:
+            await self._record(
+                "disable",
+                name,
+                before,
+                after,
+                end_connections=end_connections,
+                withdraw=withdraw,
+                withdraw_listing=listing,
+            )
+            rule = self._existing(name)
+            if listing is not None:
+                rule["withdrawal"] = await self._withdraw(listing)
+        finally:
+            if listing is not None:
+                self._engine.listings.wake()  # stored: the worker finishes one cut off
         return rule
 
     def _withdraw_in_flight(self, name: str, reason: str = "rule_disabled") -> None:
@@ -1577,14 +1593,29 @@ class RuleService:
     async def _withdraw(self, listing: Mapping[str, Any]) -> dict[str, Any] | None:
         """Withdraw this daemon's listing if it is the open rule's; ``None``
         when there is none to withdraw."""
-        manager = self._engine.listings
-        row = manager.withdrawable()
-        if row is None or (row["directory"], row["name"]) != (
-            listing["directory"],
-            listing["name"],
-        ):
+        if self._own_listing(listing) is None:
             return None
-        return await manager.withdraw(human=True)
+        return await self._engine.listings.withdraw(human=True)
+
+    def _request_withdrawal(self, listing: Mapping[str, Any]) -> None:
+        """Store the withdrawal with the rule's change, in its transaction. A
+        listing that can't be read never keeps the rule on."""
+        manager = self._engine.listings
+        try:
+            row = self._own_listing(listing)
+            if row is not None:
+                manager.request_withdrawal(row)
+                self._engine._defer(manager.withdrawal_asked)
+        except Exception as e:
+            LOG.warning("rule_disabled_withdrawal_not_stored", error=type(e).__name__)
+
+    def _own_listing(self, listing: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The listing a withdrawal would take back, if it is ``listing``."""
+        row = self._engine.listings.withdrawable()
+        if row is None:
+            return None
+        same = (row["directory"], row["name"]) == (listing["directory"], listing["name"])
+        return row if same else None
 
     async def remove(self, name: str) -> dict[str, Any]:
         """Removing a rule ends the approvals it decided that aren't carried
@@ -1604,6 +1635,7 @@ class RuleService:
         *,
         end_connections: bool = False,
         withdraw: bool = False,
+        withdraw_listing: Mapping[str, Any] | None = None,
         moves: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         engine = self._engine
@@ -1637,6 +1669,8 @@ class RuleService:
                 for c in engine.store.open_auto_connections():
                     if c["rule"] == name:
                         self._end_now(c, "rule_disabled")
+            if withdraw_listing is not None:
+                self._request_withdrawal(withdraw_listing)
             before_hash, after_hash = rule_hash(before), rule_hash(after)
             await engine.emit(
                 None,

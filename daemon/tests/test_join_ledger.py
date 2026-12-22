@@ -39,6 +39,7 @@ from agentconnect.runtime.engine import (
 )
 from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect.runtime.trust import PINNED as REAL_PINNED
+from agentconnect.tasks import cancel_and_wait
 
 RELAY = "127.0.0.1:1"
 
@@ -942,6 +943,86 @@ async def test_closed_invites_drop_their_secrets_and_are_revoked_when_the_relay_
     assert await groups.revoke_closed_invites() is None
     assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
     assert answers == []
+
+
+@pytest.mark.parametrize("cut", ["stop", "crash"])
+async def test_a_revoke_cut_off_at_the_relay_is_kept_and_finished(
+    owner: Owner, rng: random.Random, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    """The human's revoke is stored before the relay is asked: from then on
+    the invite takes no join here, and the next start finishes it."""
+    url = await owner.invite()
+    iid = invite_id(url)
+    asked = asyncio.Event()
+
+    async def unanswered(_invite_id: str) -> None:
+        asked.set()
+        if cut == "crash":
+            raise SimulatedCrash("the relay never answered")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", unanswered)
+    if cut == "crash":
+        with pytest.raises(SimulatedCrash):
+            await owner.engine.revoke_invite(iid)
+    else:
+        revoke = asyncio.ensure_future(owner.engine.revoke_invite(iid))
+        await asked.wait()
+        await cancel_and_wait(revoke)
+    bob = Joiner(rng, owner.now)
+    await owner.deliver(bob.request(url), bob.mailbox)
+    assert owner.engine.join_approvals() == []
+    await owner.restart()
+    revoked: list[str] = []
+
+    async def revoke_again(invite: str) -> None:
+        revoked.append(invite)
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke_again)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert revoked == [iid]
+    assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (None, "revoked"),
+        (RelayError("invite_not_open", "gone"), "revoked"),  # the relay holds none
+        (RelayError("relay_unreachable", "down"), "revoking"),
+        (RelayError("rate_limited", "later"), "revoking"),
+    ],
+)
+async def test_a_revoke_says_whether_the_relay_confirmed_it(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch, answer: RelayError | None, status: str
+) -> None:
+    iid = invite_id(await owner.invite())
+
+    async def revoke(_invite_id: str) -> None:
+        if answer is not None:
+            raise answer
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke)
+    assert await owner.rt.agent.revoke_invite(iid) == {status: iid}
+    assert owner.engine.store.invite(iid)["status"] == status  # ty: ignore[not-subscriptable]
+    assert owner.engine.keystore.get(f"invite/{iid}") is None
+    # What isn't confirmed is the timer's to finish.
+    assert owner.engine.groups._wake.is_set() is (status == "revoking")
+
+
+async def test_a_refused_revoke_is_an_error_and_the_invite_still_takes_no_join(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iid = invite_id(await owner.invite())
+
+    async def refused(_invite_id: str) -> None:
+        raise RelayError("auth_failed", "ts is off")
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", refused)
+    with pytest.raises(RelayError, match="auth_failed"):
+        await owner.rt.agent.revoke_invite(iid)
+    assert owner.engine.store.invite(iid)["status"] == "revoking"  # ty: ignore[not-subscriptable]
 
 
 async def test_a_gone_groups_invite_is_revoked_then_forgotten(

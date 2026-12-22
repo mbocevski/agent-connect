@@ -835,6 +835,152 @@ async def test_a_crash_while_withdrawing_resumes_on_restart(world: World) -> Non
     assert len(world.events("listing_withdrawn")) == 1
 
 
+async def _withdraw_behind_a_publish(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> tuple[asyncio.Future[Any], asyncio.Future[Any], asyncio.Event]:
+    """A listing published, a second publish that waits for the directory
+    until the event is set, and a withdrawal asked for meanwhile."""
+    await world.publish()
+    posting, release, post = asyncio.Event(), asyncio.Event(), world.mgr._post
+
+    async def held(*args: Any, **kw: Any) -> str:
+        posting.set()
+        await release.wait()
+        return await post(*args, **kw)
+
+    monkeypatch.setattr(world.mgr, "_post", held)
+    publish = asyncio.ensure_future(world.publish())
+    await posting.wait()
+    withdrawal = asyncio.ensure_future(world.mgr.withdraw())
+    for _ in range(20):  # turns of the loop: the withdrawal waits
+        await asyncio.sleep(0)
+    assert not withdrawal.done()
+    return publish, withdrawal, release
+
+
+@pytest.mark.parametrize("cut", ["stop", "crash"])
+async def test_a_withdrawal_cut_off_behind_a_publish_is_kept_and_finished(
+    world: World, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    publish, withdrawal, release = await _withdraw_behind_a_publish(world, monkeypatch)
+    await cancel_and_wait(withdrawal)
+    if cut == "crash":  # the directory took the publish; nothing here knows
+        world.engine.failpoints.arm("listing.after_post", "crash")
+        release.set()
+        with pytest.raises(SimulatedCrash):
+            await publish
+    else:
+        await cancel_and_wait(publish)
+    await world.restart()
+    await world.mgr.step()
+    assert world.row()["state"] == "withdrawn"
+    assert world.directory.listing(NAME) is None
+    assert len(world.directory.withdrawals) == 1
+    assert len(world.events("listing_withdrawn")) == 1
+
+
+async def test_a_withdrawal_asked_for_during_a_publish_wins(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish, withdrawal, release = await _withdraw_behind_a_publish(world, monkeypatch)
+    release.set()
+    await publish
+    assert (await withdrawal)["state"] == "withdrawn"
+    await world.mgr.step()
+    assert world.row()["state"] == "withdrawn"
+    assert world.directory.listing(NAME) is None
+
+
+async def test_no_withdrawal_request_outlives_its_withdrawal(world: World) -> None:
+    """Withdrawn, then published again on purpose: nothing left over from
+    the withdrawal takes the new listing back, after a restart either."""
+    await world.publish()
+    await world.mgr.withdraw()
+    await world.publish()
+    await world.restart()
+    await world.mgr.step()
+    assert world.row()["state"] == "published"
+    assert world.directory.listing(NAME) is not None
+    left = world.engine.store._db.execute("SELECT key FROM kv WHERE key LIKE 'listing_withdraw/%'")
+    assert left.fetchall() == []
+
+
+async def test_a_publish_that_was_waiting_doesnt_bring_the_listing_back(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two publishes, the second waiting for the first, then a withdrawal
+    that is cut off: asked for last, it wins over both."""
+    first, withdrawal, release = await _withdraw_behind_a_publish(world, monkeypatch)
+    await cancel_and_wait(withdrawal)
+    second = asyncio.ensure_future(world.publish())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    withdrawal = asyncio.ensure_future(world.mgr.withdraw())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    await cancel_and_wait(withdrawal)
+    release.set()
+    await first
+    assert (await second)["state"] == "published"
+    await world.mgr.step()
+    assert world.row()["state"] == "withdrawn"
+    assert world.directory.listing(NAME) is None
+
+
+async def test_a_withdrawal_the_worker_took_up_first_is_answered(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker was waiting before the request: it takes the request up,
+    and the request answers what the worker did."""
+    await world.publish()
+    async with world.mgr._lock:
+        step = asyncio.ensure_future(world.mgr.step())
+        await asyncio.sleep(0)
+        withdrawal = asyncio.ensure_future(world.mgr.withdraw())
+        await asyncio.sleep(0)
+    await step
+    answer = await withdrawal
+    assert answer == {
+        "directory": DIR,
+        "name": NAME,
+        "seq": world.row()["seq"],
+        "state": "withdrawn",
+        "doors_closed": 0,
+        "doors_close_pending": 0,
+        "forced": False,
+    }
+    assert len(world.directory.withdrawals) == 1
+
+
+async def test_a_withdrawal_whose_caller_went_away_is_the_workers(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a restart: the caller of a waiting withdrawal goes away, and
+    the worker, woken for it, withdraws once the publish ends."""
+    publish, withdrawal, release = await _withdraw_behind_a_publish(world, monkeypatch)
+    world.mgr._wake.clear()
+    await cancel_and_wait(withdrawal)
+    assert world.mgr._wake.is_set()
+    release.set()
+    await publish
+    await world.mgr.step()
+    assert world.row()["state"] == "withdrawn"
+    assert world.directory.listing(NAME) is None
+
+
+async def test_a_publish_after_a_cut_off_withdrawal_is_the_later_word(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish, withdrawal, release = await _withdraw_behind_a_publish(world, monkeypatch)
+    await cancel_and_wait(withdrawal)
+    release.set()
+    await publish
+    assert (await world.publish())["state"] == "published"
+    await world.mgr.step()
+    assert world.row()["state"] == "published"
+    assert world.directory.listing(NAME) is not None
+
+
 async def test_the_worker_renews_on_its_own(
     tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:

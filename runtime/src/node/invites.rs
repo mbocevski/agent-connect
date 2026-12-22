@@ -620,6 +620,44 @@ mod tests {
         );
     }
 
+    /// The answer says whether the relay confirmed the revoke. A relay that
+    /// can't be asked now, or refuses it for now, leaves it stored for the
+    /// group timer, which is woken; another refusal is the error it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revoke_says_whether_the_relay_confirmed_it() {
+        let cases = [
+            (404, "invite_not_open", Ok("revoked")), // the relay holds none
+            (429, "rate_limited", Ok("revoking")),
+            (500, "internal", Ok("revoking")),
+            (403, "forbidden", Err("forbidden")),
+        ];
+        for (http, code, want) in cases {
+            let w = world();
+            let made = created(&w, &Caller::Agent, json!({})).await;
+            let id = made["invite_id"].as_str().unwrap();
+            answer(&w, http, json!({"code": code, "detail": "no"}));
+            let done = w.node.revoke_invite(&Caller::Agent, id).await;
+            let kept = match want {
+                Ok(state) => {
+                    assert_eq!(Value::from(&done.unwrap()), json!({state: id}), "{code}");
+                    state
+                }
+                Err(refusal) => {
+                    let e = done.unwrap_err();
+                    assert_eq!((e.status, e.code.as_str()), (502, refusal));
+                    "revoking"
+                }
+            };
+            assert_eq!(status(&w, id).as_deref(), Some(kept), "{code}");
+            assert!(!secret_kept(&w, id));
+            let woken =
+                tokio::time::timeout(std::time::Duration::ZERO, w.node.group_wake.notified())
+                    .await
+                    .is_ok();
+            assert_eq!(woken, kept == "revoking", "{code}");
+        }
+    }
+
     /// Revoking an invite frees its requests' room in the join ledger: its
     /// rows leave the store and the ledger held in memory is read again, so
     /// another invite's request finds the room they took. The other

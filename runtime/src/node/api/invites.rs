@@ -255,8 +255,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         ]))
     }
 
-    /// `DELETE /v0/invites/{invite_id}` (`_revoke`): revoke an invite at
-    /// the relay, then forget its secret and its join requests.
+    /// `DELETE /v0/invites/{invite_id}` (`_revoke`): revoke an invite.
+    /// `{"revoked": id}` once the relay confirmed it, else
+    /// `{"revoking": id}`: stored, and finished when the relay answers.
     ///
     /// # Errors
     ///
@@ -270,11 +271,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if matches!(caller, Caller::Restricted) {
             return Err(not_for_the_tier());
         }
-        invites::revoke_invite(&self.invites_host(), invite_id)
+        let confirmed = invites::revoke_invite(&self.invites_host(), invite_id)
             .await
             .map_err(answered)?;
         Ok(Json::Object(vec![(
-            "revoked".into(),
+            if confirmed { "revoked" } else { "revoking" }.into(),
             Json::String(invite_id.to_owned()),
         )]))
     }

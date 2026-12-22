@@ -207,6 +207,7 @@ fn a_store_failure_is_retried_and_debug_shows_nothing() {
         lock: tokio::sync::Mutex::new(()),
         woken: std::sync::atomic::AtomicBool::new(false),
         wake: tokio::sync::Notify::new(),
+        withdrawals: std::sync::atomic::AtomicU64::new(0),
     };
     assert_eq!(format!("{manager:?}"), "ListingManager { .. }");
 }

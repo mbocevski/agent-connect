@@ -532,8 +532,10 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "DELETE",
         "/v0/invites/{invite_id}",
         "_revoke",
-        "Revoke an invite you created.",
-        response={"revoked": "str"},
+        "Revoke an invite you created. From then on it takes no join here. `revoked` "
+        "once the relay confirmed it; `revoking` when the relay couldn't be asked: the "
+        "revoke is stored, and finished once the relay answers, also after a restart.",
+        response={"revoked?": "str", "revoking?": "str"},
     ),
     RouteSpec(
         "POST",
@@ -1300,7 +1302,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "deleted at once), then the signed withdrawal goes to the directory. Either "
         "token may: withdrawing only reduces exposure (SPEC 13.2.3). `state` is "
         "`withdrawing` while the directory hasn't answered; the runtime keeps trying, "
-        "and gives up after 7 days (`withdraw_failed`). `force: true` (the human token "
+        "and gives up after 7 days (`withdraw_failed`). A withdrawal asked for while a "
+        "publish or a renewal runs is stored and follows it, even if this call is cut off "
+        "or the runtime restarts. `force: true` (the human token "
         "only, and only while a withdrawal is `withdrawing` or `withdraw_failed`; else "
         "`409 not_withdrawing`) ends it here without the directory, after the doors are "
         "closed: `state` is then `withdrawn_locally` and `forced` is true, and the "

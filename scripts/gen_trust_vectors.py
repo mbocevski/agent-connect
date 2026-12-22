@@ -1831,7 +1831,12 @@ class ServiceEngine:
             audit=lambda *_a, **kw: calls.append(["audit", kw["decision"], kw["reason"]])
         )
         self.listings = types.SimpleNamespace(
-            withdrawable=lambda: world.get("listing"), withdraw=self._withdraw_listing
+            withdrawable=lambda: world.get("listing"),
+            withdraw=self._withdraw_listing,
+            # The stored request is a row the daemon's and the node's own tests check.
+            request_withdrawal=lambda _row: None,
+            withdrawal_asked=lambda: None,
+            wake=lambda: None,
         )
 
     def now(self) -> int:
@@ -1843,6 +1848,9 @@ class ServiceEngine:
     async def _apply(self, _path: str, body: Any) -> str:
         with self.store.tx():
             return str(await body())
+
+    def _defer(self, action: Any) -> None:
+        action()
 
     async def _withdraw_listing(self, *, human: bool) -> dict[str, Any]:
         self.calls.append(["withdraw_listing", human])

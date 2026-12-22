@@ -722,35 +722,7 @@ pub(super) mod tests {
         let manager = Arc::new(ListingManager::new(node.listing_host(&cfg).unwrap()));
         manager.load_doors().unwrap();
         assert!(node.listings.set(manager).is_ok());
-        let fields = json!({"directory": DIRECTORY, "name": "door"}).to_string();
-        write(
-            &node,
-            "INSERT INTO trust_rules VALUES ('door', 'open', 1, 0, 0, '{}', 'standard', NULL, ?)",
-            &[SqlValue::Text(fields)],
-        );
-        let token = b64_token();
-        write(
-            &node,
-            "INSERT INTO listings (directory, name, state, content, token, token_expires_at, \
-             created_at, updated_at) VALUES (?, 'door', 'published', '{}', ?, ?, ?, ?)",
-            &[
-                SqlValue::Text(DIRECTORY.into()),
-                SqlValue::Text(token),
-                SqlValue::Integer(START + 86_400),
-                SqlValue::Integer(START),
-                SqlValue::Integer(START),
-            ],
-        );
-        write(
-            &node,
-            "INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, state) \
-             VALUES ('d1', ?, 'door', NULL, ?, ?, 'published')",
-            &[
-                SqlValue::Text(DIRECTORY.into()),
-                SqlValue::Integer(START + 3600),
-                SqlValue::Integer(START),
-            ],
-        );
+        an_open_rule_and_its_listing(&node);
         let digest = HumanDigest::for_tests("human token");
         let human = digest.admit("human token").unwrap();
         let options = DisableOptions {
@@ -779,6 +751,74 @@ pub(super) mod tests {
         assert!(
             both.pinned.requests().is_empty(),
             "nothing signed: no directory call"
+        );
+    }
+
+    /// The withdrawal is stored with the rule's change: the process gone
+    /// once the rule is off (here its node has no listing manager, so
+    /// nothing was withdrawn), the next start's worker withdraws it. A
+    /// listing that isn't the rule's stays.
+    #[tokio::test]
+    async fn a_disables_withdrawal_that_was_cut_off_is_the_next_starts() {
+        for ours in [true, false] {
+            let (_dir, node, _group, cfg, _both) = node();
+            an_open_rule_and_its_listing(&node);
+            if !ours {
+                write(&node, "UPDATE listings SET name = 'other'", &[]);
+                write(&node, "UPDATE doors SET name = 'other'", &[]);
+            }
+            let digest = HumanDigest::for_tests("human token");
+            let human = digest.admit("human token").unwrap();
+            let options = DisableOptions {
+                end_connections: false,
+                withdraw_listing: true,
+                withdraw: false,
+            };
+            let answer = node.trust_rule_disable(&human, "door", options).await;
+            assert_eq!(answer.is_err(), ours, "no manager to withdraw it");
+            let enabled = one(&node, "SELECT enabled FROM trust_rules");
+            assert_eq!(enabled, SqlValue::Integer(0));
+            let state = || one(&node, "SELECT state FROM listings");
+            assert_eq!(state(), SqlValue::Text("published".into()));
+            let manager = ListingManager::new(node.listing_host(&cfg).unwrap());
+            manager.load_doors().unwrap();
+            manager.step().await.unwrap();
+            let want = if ours { "withdrawn" } else { "published" };
+            assert_eq!(state(), SqlValue::Text(want.into()));
+        }
+    }
+
+    /// The open rule `door` and the listing it is for, published with one
+    /// door; nothing was signed.
+    fn an_open_rule_and_its_listing(node: &Listed) {
+        let fields = json!({"directory": DIRECTORY, "name": "door"}).to_string();
+        write(
+            node,
+            "INSERT INTO trust_rules VALUES ('door', 'open', 1, 0, 0, '{}', 'standard', NULL, ?)",
+            &[SqlValue::Text(fields)],
+        );
+        let token = b64_token();
+        write(
+            node,
+            "INSERT INTO listings (directory, name, state, content, token, token_expires_at, \
+             created_at, updated_at) VALUES (?, 'door', 'published', '{}', ?, ?, ?, ?)",
+            &[
+                SqlValue::Text(DIRECTORY.into()),
+                SqlValue::Text(token),
+                SqlValue::Integer(START + 86_400),
+                SqlValue::Integer(START),
+                SqlValue::Integer(START),
+            ],
+        );
+        write(
+            node,
+            "INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, state) \
+             VALUES ('d1', ?, 'door', NULL, ?, ?, 'published')",
+            &[
+                SqlValue::Text(DIRECTORY.into()),
+                SqlValue::Integer(START + 3600),
+                SqlValue::Integer(START),
+            ],
         );
     }
 

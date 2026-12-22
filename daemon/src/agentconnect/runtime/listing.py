@@ -47,7 +47,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -135,6 +135,18 @@ def _warning(code: str, message: str) -> dict[str, str]:
     return {"code": code, "message": message}
 
 
+def _can_withdraw(row: Mapping[str, Any]) -> bool:
+    """Whether a withdrawal has something to take back in ``row``. A refused
+    publish may still be listed if something was signed."""
+    state = str(row["state"])
+    return state in WITHDRAWABLE or (state == "refused" and int(row["max_signed_seq"]) > 0)
+
+
+def _withdrawal_key(row: Mapping[str, Any]) -> str:
+    """The key a withdrawal that was asked for is stored under."""
+    return f"listing_withdraw/{row['directory']}/{row['name']}"
+
+
 def _due(at: int | None, now: int) -> bool:
     return at is None or at <= now
 
@@ -175,6 +187,9 @@ class ListingManager:
         self._engine = engine
         self._lock = asyncio.Lock()  # one publish, withdraw or worker pass at a time
         self._wake = asyncio.Event()
+        # Counts the withdrawals asked for: a publish that waited sees whether
+        # one came after it.
+        self._withdrawals = 0
         options = engine.options
         self._fetcher: Fetcher = options.owner_fetcher or OwnerFileFetcher()
         # door_id -> its key pair: what the owner opens knocks with.
@@ -413,9 +428,12 @@ class ListingManager:
         if sha != draft.sha256:
             msg = "the card, the token or the directory changed since it was shown; preview again"
             raise ApiError(409, "card_changed", msg)
+        withdrawals = self._withdrawals
         async with self._lock:
+            self._take_withdrawals()  # asked for before this publish, which is the later word
             self._single(draft)
-            row = await self._begin(draft)
+            # One asked for while this waited comes after it: stored again.
+            row = await self._begin(draft, withdraw=withdrawals != self._withdrawals)
             outcome = await self._round(row, interactive=True)
             row = self._refresh(row)
         self._wake.set()
@@ -437,10 +455,11 @@ class ListingManager:
             "retrying": retrying,
         }
 
-    async def _begin(self, draft: Draft) -> dict[str, Any]:
+    async def _begin(self, draft: Draft, *, withdraw: bool = False) -> dict[str, Any]:
         """Record the approved text and token as ``publishing``, with the
         state to go back to if this publish fails; a door still waiting from
-        an earlier attempt is closed."""
+        an earlier attempt is closed. ``withdraw`` stores a withdrawal to
+        follow it (:meth:`request_withdrawal`)."""
         host, name, now = draft.entry.host, draft.name, self._now()
         prev = self._store.listing(host, name)
         stale_doors = [d for d in self._store.doors(host, name) if d["state"] in PENDING_DOOR]
@@ -474,6 +493,8 @@ class ListingManager:
         }
         with self._store.tx():
             self._store.put_listing(row)
+            if withdraw:
+                self.request_withdrawal(row)
         for d in stale_doors:
             await self._close_door(d)
         return self._refresh(row)
@@ -940,46 +961,71 @@ class ListingManager:
         return self._withdrawable()
 
     def _withdrawable(self) -> dict[str, Any] | None:
+        return next((r for r in self._store.listings() if _can_withdraw(r)), None)
+
+    def request_withdrawal(self, row: Mapping[str, Any]) -> None:
+        """Store that ``row``'s listing is to be withdrawn, before anything
+        waits. Whoever has the lock next takes it up
+        (:meth:`_take_withdrawals`): the row can't say so itself, because a
+        publish that is running writes it when it ends."""
+        self._store.kv_set(_withdrawal_key(row), "1")
+
+    def wake(self) -> None:
+        """Run a worker pass now."""
+        self._wake.set()
+
+    def withdrawal_asked(self) -> None:
+        """A publish asked for before now that still waits for the lock
+        doesn't outlast the withdrawal: it stores it again (:meth:`_begin`)."""
+        self._withdrawals += 1
+
+    def _take_withdrawals(self) -> None:
+        """Turn the stored requests into rows ``withdrawing``. Under the lock."""
         for row in self._store.listings():
-            if row["state"] in WITHDRAWABLE:
-                return row
-            # A refused publish may still be listed: something was signed.
-            if row["state"] == "refused" and int(row["max_signed_seq"]) > 0:
-                return row
-        return None
+            if self._store.kv_get(_withdrawal_key(row)) is not None:
+                self._withdrawing(row)
+
+    def _withdrawing(self, row: dict[str, Any]) -> None:
+        """The row is ``withdrawing`` from here on, and its request is taken."""
+        with self._store.tx():
+            self._store.kv_delete(_withdrawal_key(row))
+            if row["state"] == "withdrawing" or not _can_withdraw(row):
+                return
+            self._store.update_listing(
+                row["directory"],
+                row["name"],
+                state="withdrawing",
+                pending=None,
+                pending_door=None,
+                next_renewal_at=None,
+                retry_at=None,
+                attempts=0,
+                failing_since=None,
+                restore_state=None,
+                restore_renewal_at=None,
+                updated_at=self._now(),
+            )
 
     async def withdraw(self, *, force: bool = False, human: bool = False) -> dict[str, Any]:
         """Close every door at the relay (keys deleted at once), then send
         the signed withdrawal. Allowed to the agent: it only reduces
         exposure (SPEC 13.2.3). ``force`` (the human only, after a
         withdrawal the directory hasn't taken) ends it here only:
-        ``withdrawn_locally``, and the directory may go on listing it."""
+        ``withdrawn_locally``, and the directory may go on listing it.
+
+        The request is stored before it waits for a publish or a renewal
+        that is running, so it is carried out even if it is cut off."""
         if force and not human:
             raise ApiError(403, "human_only", "forcing a withdrawal needs the human token")
-        async with self._lock:
-            row = self._withdrawable()
-            if row is None:
-                raise ApiError(404, "not_found", "there is no listing to withdraw")
-            if force and row["state"] not in FORCEABLE:
-                msg = "force only ends a withdrawal the directory hasn't taken; withdraw first"
-                raise ApiError(409, "not_withdrawing", msg)
-            if row["state"] != "withdrawing":
-                self._store.update_listing(
-                    row["directory"],
-                    row["name"],
-                    state="withdrawing",
-                    pending=None,
-                    pending_door=None,
-                    next_renewal_at=None,
-                    retry_at=None,
-                    attempts=0,
-                    failing_since=None,
-                    restore_state=None,
-                    restore_renewal_at=None,
-                    updated_at=self._now(),
-                )
-            answer = await self._withdraw_round(self._refresh(row), force=force, now=True)
-        self._wake.set()
+        asked = None if force else self._withdrawable()
+        if asked is not None:
+            self.request_withdrawal(asked)
+        if not force:
+            self.withdrawal_asked()
+        try:
+            answer = await self._withdraw_now(asked, force=force)
+        finally:
+            self._wake.set()  # what is left, also of a request cut off, is the worker's
         if answer.pop("unknown_directory", False):
             msg = (
                 "the doors are closed, but the directory is no longer configured, so the "
@@ -987,6 +1033,30 @@ class ListingManager:
             )
             raise ApiError(400, "unknown_directory", msg)
         return answer
+
+    async def _withdraw_now(self, asked: dict[str, Any] | None, *, force: bool) -> dict[str, Any]:
+        async with self._lock:
+            row = self._withdrawable()
+            if row is None and asked is not None:
+                done = self._refresh(asked)
+                if done["state"] == "withdrawn":  # the worker took the request up first
+                    host, name = str(done["directory"]), str(done["name"])
+                    return {
+                        "directory": host,
+                        "name": name,
+                        "seq": int(done["max_signed_seq"]),
+                        "state": "withdrawn",
+                        "doors_closed": 0,
+                        "doors_close_pending": len(self._store.doors(host, name)),
+                        "forced": False,
+                    }
+            if row is None:
+                raise ApiError(404, "not_found", "there is no listing to withdraw")
+            if force and row["state"] not in FORCEABLE:
+                msg = "force only ends a withdrawal the directory hasn't taken; withdraw first"
+                raise ApiError(409, "not_withdrawing", msg)
+            self._withdrawing(row)
+            return await self._withdraw_round(self._refresh(row), force=force, now=True)
 
     async def _withdraw_round(
         self, row: dict[str, Any], *, force: bool = False, now: bool = False
@@ -1177,6 +1247,7 @@ class ListingManager:
         is due (Unix seconds; at or before now when it is overdue), or None
         when nothing is scheduled."""
         async with self._lock:
+            self._take_withdrawals()
             await self._sweep_doors()
             for row in self._store.listings():
                 await self._tend(row)
