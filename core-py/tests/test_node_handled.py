@@ -4,8 +4,10 @@ redelivery after a restart doesn't reach user code again."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -53,3 +55,59 @@ async def test_the_handled_ids_of_a_stopped_node_raise(tmp_path: Path) -> None:
         handled.add("m1")
     with pytest.raises(RuntimeError, match="stopped"):
         _ = node.handled
+
+
+class _FinishesAsItCloses:
+    """An adapter whose handlers finish only when it closes, one on the
+    host's loop and one on a thread of its own."""
+
+    name = "agent"
+    restricted = False
+
+    def __init__(self, handled: ac.HandledIds) -> None:
+        self.handled = handled
+        self.saw: list[bool] = []
+
+    def capabilities_json(self) -> str:
+        return "{}"
+
+    async def deliver_json(self, view: str, delivery: str) -> str:
+        return "ack"
+
+    async def event_json(self, view: str | None, event: str) -> None:
+        return None
+
+    def _bind_deliverable(self, check: Any) -> None:
+        return None
+
+    async def _outbound(self, send: Any) -> None:
+        return None
+
+    async def _close(self) -> None:
+        self.saw.append("before" in self.handled)
+        self.handled.add("on the loop")
+        await asyncio.to_thread(self.handled.add, "on a thread")
+
+
+async def test_the_handled_ids_answer_while_an_adapter_closes(tmp_path: Path) -> None:
+    """The stop closes the adapters before it takes the store: what their
+    handlers finish with last is kept too, and the next run finds it."""
+    node = _open(tmp_path / "data")
+    adapter = _FinishesAsItCloses(node.handled)
+    await node.start_with_adapters(
+        rules_active=False,
+        serves_restricted=False,
+        adapters=cast("Any", [adapter]),
+        deliveries=False,
+        sse=False,
+    )
+    node.handled.add("before")
+    await node.stop()
+    assert adapter.saw == [True]
+    with pytest.raises(RuntimeError, match="stopped"):
+        adapter.handled.add("too late")
+
+    again = _open(tmp_path / "data")
+    kept = [key in again.handled for key in ("on the loop", "on a thread", "too late")]
+    assert kept == [True, True, False]
+    await again.stop()
