@@ -164,6 +164,30 @@ fn an_introduction_from_before_a_rejoin_no_longer_counts() {
     assert_eq!(found(), 0, "and not after");
 }
 
+/// What was held for the old membership is dropped with it, and the human is
+/// told: deleting the rows alone would drop it unseen.
+#[test]
+fn a_rejoin_tells_what_it_drops_from_the_held() {
+    let (_dir, node, group) = node();
+    set_up(
+        &node,
+        &json!([[
+            "INSERT INTO held (hold_id, group_id, direction, sender, msg_id, kind, size, \
+             created_at, expires_at) \
+             VALUES ('held-old', ?, 'out', 'ac:v0:peer-before', 'm-old', 'a2a.message', 1, 0, \
+             9999999999)",
+            [group]
+        ]]),
+    );
+    rejoin(&node, &group, "Again", "", "");
+    let told = rows(
+        &node,
+        "SELECT COUNT(*) FROM events WHERE data LIKE '%group_gone%'",
+        &[],
+    );
+    assert_eq!(told, [json!([1])]);
+}
+
 /// Each case does to the group's record what the Python engine recorded.
 #[test]
 fn a_rejoin_does_what_the_python_records() {
