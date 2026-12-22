@@ -446,7 +446,7 @@ async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: 
         environ={},
     )
     with pytest.raises(ValueError, match="has no capabilities_json"):
-        node.start_with_adapters(cast("Any", [Receiver()]))
+        _ = node.start_with_adapters(cast("Any", [Receiver()]))  # raises at the call
     await node.start_with_adapters([_face(Receiver())])
     await node.stop()
 
