@@ -14,8 +14,8 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.relay import unb64
-from agentconnect.runtime.engine import UPDATE_AFTER_SECS, canonical
+from agentconnect.relay import b64, unb64
+from agentconnect.runtime.engine import UPDATE_AFTER_SECS, canonical, new_msg_id
 from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of, on_the_store
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -489,6 +489,124 @@ async def test_a_relabelled_commit_isnt_followed_and_the_real_one_is(
     await a.wait(lambda: a.epoch(gid) >= epoch + 1)
     await _gone(cluster, a, gid, c)
     await c.wait(lambda: _told(c, gid) == ["through"])
+
+
+def _sends_as(m: Node, group_id: str, kind: str, ct: bytes, epoch: int) -> str:
+    """The member ``m`` sends ``ct`` to the group in an envelope of ``kind``;
+    its message id."""
+    msg_id = new_msg_id()
+    env = {
+        "v": 0,
+        "kind": kind,
+        "group_id": group_id,
+        "epoch": epoch,
+        "msg_id": msg_id,
+        "sender": m.mailbox,
+        "ct": b64(ct),
+    }
+    m.daemon._enqueue("frame", None, {"frame": {"t": "send", "env": env}, "msg_id": msg_id})
+    return msg_id
+
+
+async def _with_a_member_of_its_own_mind(cluster: Cluster) -> tuple[Node, Node, Node, str]:
+    """The owner, a member whose core the test drives, the leaver, whose
+    proposals are lost for now, and their group."""
+    a = await cluster.node()
+    gid = await a.create_group("Harness", "Exercise the daemon")
+    await a.idle()
+    m = await cluster.node(host=cluster.python_host)
+    c = await cluster.node()
+    await cluster.invite(a, m, gid)
+    await cluster.invite(a, c, gid)
+    await cluster.settle(gid, a.epoch(gid))
+    c.proxy.client_filters.append(
+        lambda f: [] if (f.get("env") or {}).get("kind") == "proposal" else [f]
+    )
+    await _leave(c, gid, "mismatch")
+    return a, m, c, gid
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["valid", "broken"])
+async def test_a_commit_under_another_label_isnt_followed(cluster: Cluster, broken: bool) -> None:
+    """SPEC 7.1: a member labels its commit an application message, so the
+    relay passes it on outside its order and every member drops it. The
+    leaver does too, and its leave goes through."""
+    a, m, c, gid = await _with_a_member_of_its_own_mind(cluster)
+    epoch = m.epoch(gid)
+    out = m.daemon.client._commit_unchecked_for_testing(unb64(gid), [], [], None, None)
+    ct = bytearray(out["commit"])
+    if broken:
+        ct[-1] ^= 1
+    acks: list[str] = []
+
+    def acked(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acks.append(json.dumps(frame))
+        return [frame]
+
+    c.proxy.client_filters.append(acked)
+    msg_id = _sends_as(m, gid, "application", bytes(ct), epoch)
+    await c.wait(lambda: any(msg_id in ack for ack in acks))
+    assert _leave_state(c, gid) == "pending"
+    c.proxy.client_filters.clear()
+    await _gone(cluster, a, gid, c)
+    await c.wait(lambda: _told(c, gid) == ["through"])
+
+
+async def test_other_content_labelled_a_commit_ends_the_leave(cluster: Cluster) -> None:
+    """The relay took it as the epoch's commit, and nobody can merge it: the
+    leaver is told now, not after a day."""
+    _a, m, c, gid = await _with_a_member_of_its_own_mind(cluster)
+    epoch = m.epoch(gid)
+    _sends_as(m, gid, "commit", m.daemon.client.propose_leave(unb64(gid)), epoch)
+    await c.wait(lambda: _told(c, gid) == ["cannot_follow"])
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["before", "right after the removal"])
+async def test_a_core_that_cant_be_read_isnt_a_removal(cluster: Cluster, merged: bool) -> None:
+    """A failure that may pass says nothing about the membership: the human
+    isn't told the leave went through until it did."""
+    a = await cluster.node()
+    gid = await a.create_group("Harness", "Exercise the daemon")
+    await a.idle()
+    c = await cluster.node(host=cluster.python_host)
+    await cluster.invite(a, c, gid)
+    await c.proxy.cut()
+    await c.proxy.wait_no_sessions()
+    await _leave(c, gid, "mismatch")
+    real = c.daemon.client
+
+    class Failing:
+        """The core, whose list of members can't be read once."""
+
+        armed = not merged
+        failed = False
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def process(self, *args: Any, **kwargs: Any) -> Any:
+            out = real.process(*args, **kwargs)
+            self.armed = True
+            return out
+
+        def members(self, group_id: bytes) -> Any:
+            if self.armed and not self.failed:
+                self.failed = True
+                error = ac.AgentConnectError("the store is locked")
+                error.kind = "transient"
+                raise error
+            return real.members(group_id)
+
+    failing = Failing()
+    c.daemon.client = failing  # ty: ignore[invalid-assignment]
+    c.proxy.heal()
+    await advance_until(cluster.advance, 20, lambda: _told(c, gid) != [])
+    assert failing.failed
+    assert _told(c, gid) == ["through"]
+    # The owner may merge its own commit a moment after the leaver; the
+    # clock stands still, so nothing else removes the leaver meanwhile.
+    await a.wait(lambda: not _lists(a, gid, c))
 
 
 async def test_a_commit_the_policy_forbids_isnt_followed(cluster: Cluster) -> None:

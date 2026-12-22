@@ -440,9 +440,13 @@ async fn nothing_else_the_relay_delivers_ends_the_leave() {
         let mut other = w.them.create_group("Other", "None").unwrap();
         other.update(&w.them).unwrap().commit
     };
-    for ct in [&application, &foreign, &b"not MLS".to_vec()] {
-        // The relay writes the kind.
-        let env = w.forwarded("commit", epoch, "m-other", ct);
+    for (kind, ct) in [
+        ("application", &application),
+        ("proposal", &application),
+        ("commit", &foreign),
+        ("commit", &b"not MLS".to_vec()),
+    ] {
+        let env = w.forwarded(kind, epoch, "m-other", ct);
         w.follow(&env);
     }
     let not_base64 = json!({"ct": "?", "sender": "s"});
@@ -454,6 +458,46 @@ async fn nothing_else_the_relay_delivers_ends_the_leave() {
     assert_eq!((w.state().as_str(), w.epoch()), ("pending", epoch));
     w.follow(&update);
     assert_eq!((w.state().as_str(), w.epoch()), ("pending", epoch + 1));
+}
+
+/// SPEC 7.1: a commit whose envelope names another kind took no place in
+/// the relay's order, and every member drops it: so does the leaver, broken
+/// or not. Other content labelled a commit did take the epoch's place, so
+/// nobody can follow past it; one of an earlier epoch changes nothing.
+#[tokio::test]
+async fn a_message_whose_kind_is_wrong_isnt_followed() {
+    let mut w = World::reported().await;
+    let epoch = w.epoch();
+    let update = w.update();
+    let ct = b64_decode(update["ct"].as_str().unwrap(), "ct").unwrap();
+    let mut broken = ct.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    for ct in [&ct, &broken] {
+        for kind in ["application", "proposal"] {
+            let env = w.forwarded(kind, epoch, "m-kind", ct);
+            w.follow(&env);
+        }
+    }
+    assert_eq!((w.state().as_str(), w.epoch()), ("pending", epoch));
+    w.follow(&update);
+    assert_eq!(w.epoch(), epoch + 1, "the real one is followed");
+
+    let instance = w.them.instance();
+    let inner = json!({
+        "v": 0, "seq": 1, "sender": instance.identity(),
+        "instance_id": format!("{:016x}", instance.instance_id()),
+        "to": ["*"], "hop": 0, "origin": "agent", "kind": "a2a.message", "body": {},
+    });
+    let sealed = w
+        .theirs
+        .seal(&w.them, inner.to_string().as_bytes())
+        .unwrap();
+    let old = w.forwarded("commit", epoch, "m-old", &sealed);
+    w.follow(&old);
+    assert_eq!(w.state(), "pending");
+    let now = w.forwarded("commit", epoch + 1, "m-now", &sealed);
+    w.follow(&now);
+    w.over("cannot_follow");
 }
 
 /// A failure of the core that may pass has the message tried again.

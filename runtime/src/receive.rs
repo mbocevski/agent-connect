@@ -155,18 +155,22 @@ pub enum BeforeCore {
     },
 }
 
+/// The envelope `kind` a message of this content type has.
+pub(crate) fn kind_name(content: MessageKind) -> &'static str {
+    match content {
+        MessageKind::Application => "application",
+        MessageKind::Proposal => "proposal",
+        MessageKind::Commit => "commit",
+    }
+}
+
 /// How a group envelope disagrees with its MLS header, or `None`
 /// (`_header_mismatch`).
 fn header_mismatch(env: &Value, group_id: &[u8], head: &MessageHeader) -> Option<&'static str> {
     if head.group_id != group_id {
         return Some("group_mismatch");
     }
-    let content = match head.content_type {
-        MessageKind::Application => "application",
-        MessageKind::Proposal => "proposal",
-        MessageKind::Commit => "commit",
-    };
-    if text(env, "kind") != Some(content) {
+    if text(env, "kind") != Some(kind_name(head.content_type)) {
         // The relay queues by kind (a handshake message may use its
         // reserve, SPEC §8.3) and can't see the content: they must agree.
         return Some("kind_mismatch");

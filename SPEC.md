@@ -3121,7 +3121,9 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   - It proposes its removal once in an epoch, and again after each commit it
     merges and after an answer that may pass or none.
   - It processes the group's commits with every check of §7.1 and §9.2. It
-    opens no application message, and nothing of this reaches the agent. A
+    opens no application message, and nothing it receives reaches the agent
+    (how the leave stands is part of the group's details in the local API,
+    which the agent can read). A
     message of an epoch that has ended changes nothing.
   - It MUST delete the state once its removal is committed, and at the latest
     24 hours after the report by its own clock. Nothing extends this, a

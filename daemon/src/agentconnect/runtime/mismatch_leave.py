@@ -218,7 +218,9 @@ class MismatchLeaves:
 
     # -- following the group ------------------------------------------------------
 
-    async def follow(self, group: GroupRow, env: dict[str, Any]) -> None:
+    async def follow(  # noqa: PLR0911, PLR0912
+        self, group: GroupRow, env: dict[str, Any]
+    ) -> None:
         """A frame of the group, for the core alone: no event, no delivery, no
         journal entry. Application messages aren't opened. A frame of an
         epoch that ended (an old commit delivered again) changes nothing.
@@ -236,9 +238,16 @@ class MismatchLeaves:
         except (ac.AgentConnectError, ac.CoreError, ValueError, KeyError) as err:
             self._raise_if_transient(group.group_id, err)
             return
-        # By what the message is, never by the envelope's kind: the relay
-        # writes that.
-        if head["group_id"] != gid or head["content_type"] == "application":
+        if head["group_id"] != gid:
+            return
+        if head["content_type"] != env.get("kind"):
+            # SPEC 7.1: every member drops it, so nobody merges a commit under
+            # another label. Anything else labelled a commit took the epoch's
+            # place in the relay's order: nobody can follow past it.
+            if env.get("kind") == "commit" and env.get("epoch") == epoch:
+                await self._end(group.group_id, CANNOT_FOLLOW)
+            return
+        if head["content_type"] == "application":
             return
         if int(head["epoch"]) < epoch:
             return
@@ -257,12 +266,18 @@ class MismatchLeaves:
                 await self._end(group.group_id, CANNOT_FOLLOW)
             return
         if commit:
-            if self._removed(gid):
-                await self._end(group.group_id, THROUGH)
-                return
+            # First, as the check below may fail for now: the next step then
+            # finds the member removed, or goes on in the new epoch.
             self._update(group.group_id, commit=None, refused=False)
             self._retry_at.pop(group.group_id, None)
             self.wake()
+            try:
+                removed = self._removed(gid)
+            except ac.AgentConnectError as err:
+                self._raise_if_transient(group.group_id, err)
+                raise
+            if removed:
+                await self._end(group.group_id, THROUGH)
 
     @staticmethod
     def _raise_if_transient(group_id: str, err: Exception) -> None:
@@ -270,10 +285,13 @@ class MismatchLeaves:
             raise TransientError(group_id, type(err).__name__) from None
 
     def _removed(self, gid: bytes) -> bool:
-        """Whether the core's group no longer has this instance."""
+        """Whether the core's group no longer has this instance. A failure
+        that may pass says nothing about it, and is raised."""
         try:
             members = self._engine.client.members(gid)
-        except ac.AgentConnectError:
+        except ac.AgentConnectError as err:
+            if _core_error(err) == "transient":
+                raise
             return True
         return all(m["mailbox_id"] != self._engine.mailbox for m in members)
 

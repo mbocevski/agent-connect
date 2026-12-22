@@ -519,12 +519,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let epoch = core_epoch_strict(&client, &gid).map_err(|_| transient())?;
-        // By what the message is, never by the envelope's kind: the relay
-        // writes that.
-        if head.group_id != gid
-            || head.content_type == MessageKind::Application
-            || head.epoch < epoch
-        {
+        if head.group_id != gid {
+            return Ok(());
+        }
+        if text("kind") != crate::receive::kind_name(head.content_type) {
+            // SPEC 7.1: every member drops it, so nobody merges a commit
+            // under another label. Anything else labelled a commit took the
+            // epoch's place in the relay's order: nobody can follow past it.
+            drop(client);
+            let moved =
+                text("kind") == "commit" && env.get("epoch").and_then(Value::as_u64) == Some(epoch);
+            return if moved {
+                self.end_leave(group_id, State::CannotFollow)
+            } else {
+                Ok(())
+            };
+        }
+        if head.content_type == MessageKind::Application || head.epoch < epoch {
             return Ok(());
         }
         let commit = head.content_type == MessageKind::Commit;
