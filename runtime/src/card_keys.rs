@@ -24,8 +24,8 @@
 //!
 //! The keys verify with `aws-lc-rs`, which has no Ed448: a pinned Ed448 key
 //! is kept (so a card it signed is `invalid`, never `unverified`) but never
-//! verifies, and nor does an RSA key under 2048 bits or over 8192, which the
-//! Python accepts. A key file holding private key material (`d`) is refused.
+//! verifies, and nor does an RSA key under 2048 bits or over 8192, or with an
+//! exponent over 33 bits, which the Python accepts. A key file holding private key material (`d`) is refused.
 //! Those differences are deliberate, and each fails closed.
 
 use std::collections::BTreeMap;
@@ -45,6 +45,10 @@ const PRIVATE: [&str; 7] = ["d", "p", "q", "dp", "dq", "qi", "k"];
 pub const ALGORITHMS: [&str; 9] = [
     "ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "EdDSA",
 ];
+
+/// The longest RSA exponent `aws-lc` verifies with: it refuses a longer one,
+/// which would let a key make each check slow.
+const MAX_EXPONENT_BITS: usize = 33;
 
 /// `PyJWT`'s default algorithms (`get_default_algorithms`, with
 /// `cryptography`): a `PyJWK` names one of these, or isn't built.
@@ -256,6 +260,12 @@ impl CardKeys {
         }
         let keys = keys.into_iter().map(|(kid, (_, key))| (kid, key)).collect();
         Ok(Self { keys, unused })
+    }
+
+    /// The entries no card's signature is verified with, in the file's order.
+    #[must_use]
+    pub fn unused(&self) -> &[Unused] {
+        &self.unused
     }
 
     /// Whether no key is pinned: then no card's signature is checked.
@@ -526,7 +536,8 @@ fn inferred(jwk: &serde_json::Map<String, Value>) -> Option<&'static str> {
 }
 
 /// An RSA public key as `cryptography` takes its numbers (`e` at least 3,
-/// below `n`, odd; `n` odd); usable here only from 2048 to 8192 bits.
+/// below `n`, odd; `n` odd); usable here only from 2048 to 8192 bits, with
+/// an exponent of at most [`MAX_EXPONENT_BITS`].
 /// `None` when `PyJWT` can't build it; `Some(None)` when it can but this
 /// runtime can't verify with it.
 fn rsa(jwk: &serde_json::Map<String, Value>) -> Option<Loaded> {
@@ -541,8 +552,8 @@ fn rsa(jwk: &serde_json::Map<String, Value>) -> Option<Loaded> {
     if less(&e, &[3]) || !less(&e, &n) || !odd(&e) || !odd(&n) {
         return None;
     }
-    let bits = n.len() * 8 - n.first().map_or(8, |b| b.leading_zeros() as usize);
-    if !(2048..=8192).contains(&bits) {
+    let bits = |v: &[u8]| v.len() * 8 - v.first().map_or(8, |b| b.leading_zeros() as usize);
+    if !(2048..=8192).contains(&bits(&n)) || bits(&e) > MAX_EXPONENT_BITS {
         return Some(Loaded::Unusable);
     }
     Some(Loaded::Usable(Verifier::Rsa { n, e }))

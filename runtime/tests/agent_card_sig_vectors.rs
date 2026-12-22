@@ -87,6 +87,32 @@ fn the_pinned_keys_load_as_the_python_loads_them() {
     assert!(sets.len() >= 10, "the keysets are there");
 }
 
+/// A key counts as usable exactly when a card signed with it verifies: one of
+/// each kind, each with a card it signed alone.
+#[test]
+fn a_key_is_usable_exactly_when_a_card_it_signed_verifies() {
+    let v = vectors();
+    let entries = v["keysets"]["kinds"]["keys"].as_array().unwrap();
+    let keys = CardKeys::parse(&v["keysets"]["kinds"].to_string()).unwrap();
+    let unused: Vec<usize> = keys.unused().iter().map(|u| u.entry).collect();
+    let cases = v["cases"].as_array().unwrap();
+    let cards: Vec<_> = cases.iter().filter(|c| c["keyset"] == "kinds").collect();
+    assert_eq!(cards.len(), entries.len(), "one card for each key");
+    for ((entry, key), case) in (1..).zip(entries).zip(cards) {
+        let kid = key["kid"].as_str().unwrap();
+        let card = parse_card(&body(case["body"].as_str().unwrap())).unwrap();
+        let (protected, _) = &card.signatures()[0];
+        let header = agentconnect_core::encoding::b64_decode(protected, "header").unwrap();
+        let header: Value = serde_json::from_slice(&header).unwrap();
+        assert_eq!(header["kid"], kid, "the card of this key");
+        let verified = keys.status(&card) == Status::Verified;
+        assert_eq!(verified, !unused.contains(&entry), "{kid}: {unused:?}");
+        // Alone in a file, it is refused exactly when it isn't usable.
+        let alone = serde_json::json!({"keys": [key]}).to_string();
+        assert_eq!(CardKeys::parse(&alone).is_ok(), verified, "{kid} alone");
+    }
+}
+
 #[test]
 fn a_cards_signatures_are_checked_as_the_python_checks_them() {
     let v = vectors();

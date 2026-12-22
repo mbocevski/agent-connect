@@ -13,9 +13,10 @@ unverified or invalid; ``null`` with no keys pinned, when nothing is
 checked), ``problem`` (``Engine._card_problem``: ``""``, ``malformed`` or
 ``bad_signature``), or ``raises`` (the exception a2a's verifier lets out for
 a signature header it can't decode). ``rust`` gives the Rust runtime's
-answer where it deliberately differs: an Ed448 key and an RSA key under 2048
-bits are unusable there (``bad_signature``), and a header the Python raises
-on is the sender's own bytes (``bad_signature``).
+answer where it deliberately differs: an Ed448 key, an RSA key under 2048
+bits and one whose exponent is over 33 bits are unusable there
+(``bad_signature``), and a header the Python raises on is the sender's own
+bytes (``bad_signature``).
 
 Every key comes from the seed (EC and EdDSA keys from seeded scalars and
 bytes, RSA keys from a seeded prime search), and every signature is
@@ -31,6 +32,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import random
 from pathlib import Path
 from typing import Any, cast
@@ -118,6 +120,20 @@ def rsa_key(rng: random.Random, bits: int) -> rsa.RSAPrivateKey:
         p, q, d, d % (p - 1), d % (q - 1), pow(q, -1, p), rsa.RSAPublicNumbers(e, n)
     )
     return numbers.private_key()
+
+
+def with_exponent(key: rsa.RSAPrivateKey, bits: int) -> rsa.RSAPrivateKey:
+    """``key`` with the smallest public exponent of ``bits`` bits it can have."""
+    numbers = key.private_numbers()
+    p, q, phi = numbers.p, numbers.q, (numbers.p - 1) * (numbers.q - 1)
+    e = (1 << (bits - 1)) | 1
+    while math.gcd(e, phi) != 1:
+        e += 2
+    d = pow(e, -1, phi)
+    public = rsa.RSAPublicNumbers(e, numbers.public_numbers.n)
+    return rsa.RSAPrivateNumbers(
+        p, q, d, d % (p - 1), d % (q - 1), numbers.iqmp, public
+    ).private_key()
 
 
 def ec_key(rng: random.Random, curve: ec.EllipticCurve) -> ec.EllipticCurvePrivateKey:
@@ -438,6 +454,22 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
         "alg-list": {"keys": [{**jwks[0], "kid": "list", "alg": ["RS256"]}]},
         "alg-empty": {"keys": [{**jwks[0], "kid": "empty", "alg": ""}]},
     }
+    # One key of each kind the Python builds, for the cards at the end: what
+    # `pinned` has, an algorithm outside the allowlist, and RSA exponents at
+    # the longest this runtime verifies with and past it.
+    kinds = dict(signers)
+    base = signers["rs256"].key
+    kinds["ps512"] = Signer("PS512", base, rng)
+    kinds["rsa-e33"] = Signer("RS256", with_exponent(base, 33), rng)
+    kinds["rsa-e34"] = Signer("RS256", with_exponent(base, 34), rng)
+    keysets["kinds"] = {
+        "keys": [
+            *jwks,
+            rsa_jwk(kinds["ps512"].key, "ps512", "PS512"),
+            rsa_jwk(kinds["rsa-e33"].key, "rsa-e33", None),
+            rsa_jwk(kinds["rsa-e34"].key, "rsa-e34", None),
+        ]
+    }
     loaded_sets = {name: load(doc) for name, doc in keysets.items()}
     started = {name: keys for name, keys in loaded_sets.items() if isinstance(keys, dict)}
 
@@ -577,6 +609,12 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
     case(signed("rs256", {"alg": "RS256", "kid": "empty"}), "alg-empty")
     # A malformed body is malformed, signed or not.
     case({"name": 1, "signatures": signed("rs256")["signatures"]})
+    # A card signed with each kind of key, alone: it verifies in the Rust
+    # runtime exactly when that runtime counts the key as usable.
+    for kid, signer in kinds.items():
+        card = dict(BASE)
+        header = {"alg": signer.alg, "kid": kid}
+        case({**card, "signatures": [signature(card, header, signer.sign)]}, "kinds")
 
     signing_log = logging.getLogger("a2a.utils.signing")
     level = signing_log.level
@@ -627,7 +665,8 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
 def _rust(text: str, keyset: str, got: dict[str, Any]) -> dict[str, Any] | None:
     """The Rust runtime's answer where it deliberately differs from the
     Python's: a raise is ``bad_signature``; a card the Python verified only
-    with an Ed448 key or an RSA key under 2048 bits is ``bad_signature``."""
+    with an Ed448 key, or an RSA key under 2048 bits or with an exponent over
+    33, is ``bad_signature``."""
     if "raises" in got:
         return {"status": "invalid", "problem": "bad_signature"}
     kids = []
@@ -643,9 +682,9 @@ def _rust(text: str, keyset: str, got: dict[str, Any]) -> dict[str, Any] | None:
     checked = got.get("status") in ("verified", "invalid")
     if checked and any(isinstance(k, (list, dict)) for k in kids):
         return {"status": "invalid", "problem": "bad_signature"}
-    if got.get("status") != "verified" or keyset != "pinned":
+    if got.get("status") != "verified" or keyset not in ("pinned", "kinds"):
         return None
-    weak = {"ed448", "rsa1024"}
+    weak = {"ed448", "rsa1024", "rsa-e34"}
     if kids and all(k in weak or k is None for k in kids):
         return {"status": "invalid", "problem": "bad_signature"}
     return None
