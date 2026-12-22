@@ -201,18 +201,6 @@ candidates = [
 ]
 note = ""
 
-["test_api_shapes.py::test_membership_routes_match_the_declared_shapes"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_api_shapes.py::test_safety_routes_match_the_declared_shapes",
-    "harness/tests/test_api_shapes.py::test_role_and_policy_routes_match_the_declared_shapes",
-    "harness/tests/test_api_shapes.py::test_responses_and_requests_match_the_declared_shapes",
-]
-note = ""
-
 ["test_cancellation.py::test_await_epoch_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
 why = "not wired"
@@ -838,23 +826,13 @@ covered_by = []
 candidates = []
 note = ""
 
-["test_expiry.py::test_expired_invites_and_joins_lose_their_secrets"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::join_request_for_another_invite_or_expired_is_rejected",
-    "runtime/tests/expire_vectors.rs::an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays",
-    "runtime/src/node/frames/tests.rs::a_refused_join_fails_and_forgets_its_secret",
-]
-note = ""
-
 ["test_expiry.py::test_parked_frames_are_bounded_and_deduplicated"]
 area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = [
+    "runtime/src/welcome/tests.rs::past_its_bounds_a_frame_is_refused_never_another_pushed_out",
+]
 candidates = [
     "runtime/src/welcome/tests.rs::frames_are_released_in_the_order_parked",
     "runtime/src/node/joiner/tests.rs::parked_frames_go_once_no_join_can_come",

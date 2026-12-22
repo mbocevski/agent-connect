@@ -145,58 +145,58 @@ note = ""
 ["test_twin.py::test_a_run_that_differs_fails_with_the_diff"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_marks.py::test_fails",
     "runtime/src/node/invites.rs::a_check_that_fails_still_lets_the_abandoning_run",
     "runtime/src/node/sas.rs::a_rolled_back_step_that_spent_a_nonce_fails_its_run",
 ]
-note = ""
+note = "The comparison of the Python runtime with the node goes with the Python runtime."
 
 ["test_twin.py::test_byte_columns_compare_by_length"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = ["runtime/src/tokens.rs::the_compare_is_sha256_of_the_token_and_sees_every_byte"]
-note = ""
+note = "The comparison of the Python runtime with the node goes with the Python runtime."
 
 ["test_twin.py::test_random_ids_compare_by_where_they_appear"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "The comparison of the Python runtime with the node goes with the Python runtime."
 
 ["test_twin.py::test_seeded_ids_are_compared_as_they_are"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "The comparison of the Python runtime with the node goes with the Python runtime."
 
 ["test_twin.py::test_the_python_hosts_leave_the_same_trace"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/tests/group_leave_routes_vectors.rs::a_leave_decides_as_the_pythons",
     "runtime/src/node/failed.rs::a_failure_leaves_what_the_python_engine_leaves",
     "runtime/tests/group_proposal_vectors.rs::a_leave_proposal_runs_as_the_python_runs_it",
 ]
-note = ""
+note = "The comparison of the Python runtime with the node goes with the Python runtime."
 
 ["test_twin.py::test_two_agents_talking_leave_the_same_trace_on_daemon_and_rust"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_host.py::test_a_rust_member_leaves_through_the_local_api",
     "runtime/src/node/api/group_admin/tests.rs::the_human_stays_and_the_agent_may_leave_again",
 ]
-note = ""
+note = "The comparison of the Python runtime with the node goes with the Python runtime."
