@@ -502,6 +502,19 @@ pub(super) mod tests {
     pub(in crate::node) fn node_with(
         pinned: MemoryPinnedTransport,
     ) -> (tempfile::TempDir, Arc<Listed>, String, Config, Arc<Both>) {
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(
+            u64::try_from(START).unwrap(),
+        )));
+        node_at(pinned, clock, |_| {})
+    }
+
+    /// [`node_with`] on `clock`, for a test that moves the time on, its
+    /// config changed by `configure` before it opens.
+    pub(in crate::node) fn node_at(
+        pinned: MemoryPinnedTransport,
+        clock: Arc<FakeClock>,
+        configure: impl FnOnce(&mut Config),
+    ) -> (tempfile::TempDir, Arc<Listed>, String, Config, Arc<Both>) {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata");
         let expected: Value =
             serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
@@ -531,14 +544,12 @@ pub(super) mod tests {
             keys: vec![Sha256::digest(b"agentconnect/test/listing-dk").into()],
             url: format!("https://{DIRECTORY}"),
         }];
+        configure(&mut cfg);
         let (rest, _incoming) = MemoryTransport::new(|r: &HttpRequest| match r.method.as_str() {
             "POST" => Ok(answer(201, r#"{"door_id": "d"}"#)),
             _ => Ok(answer(200, "")),
         });
         let both = Arc::new(Both { rest, pinned });
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Duration::from_secs(
-            u64::try_from(START).unwrap(),
-        )));
         let node = Node::open(
             &cfg,
             keys as Arc<dyn crate::platform::KeyStore>,

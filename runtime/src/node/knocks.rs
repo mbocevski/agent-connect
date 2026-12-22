@@ -3410,3 +3410,6 @@ mod tests {
         assert!(logged("rule_cap_tell_failed"));
     }
 }
+
+#[cfg(test)]
+mod scenarios;
