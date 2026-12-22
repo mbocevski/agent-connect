@@ -444,14 +444,14 @@ async def test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart(
     keys = FileKeystore(cluster.tmp / "m1-twin" / "keys")
     keys.put("identity", secret)
     load_instance(keys, load_identity(keys), seed)
-    bob = await cluster.node("bob")
+    # Bob himself stays offline: the same seed is the same mailbox too, and the
+    # relay would hand one of the two what is for the other.
     twin = await cluster.node("m1-twin", identity_of=m1)
     g1 = await alice.node.create_group("Plans", "p")
     await alice.node.idle()
     await cluster.invite(alice.node, m1, g1)
     await cluster.invite(alice.node, twin, g1)
     a_id = instance_id(alice.node, g1)
-    assert instance_id(bob, await bob.create_group("Notes")) == b_id
     shown = (alice.node.group_info(g1) or {})["members"]
     (mallory,) = [m for m in shown if m["identity"] == m1.me]
     assert b_id in {i["instance_id"] for i in mallory["instances"]}

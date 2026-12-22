@@ -392,8 +392,9 @@ async def test_a_wrong_token_is_refused(cluster: Cluster, sockdir: Path) -> None
     await bob.close()
 
 
-# It publishes on the Python stream hub itself; the node's is tested in Rust, by
-# a_client_too_slow_to_keep_up_is_ended_and_resumes_where_it_was.
+# It publishes on the Python stream hub itself. On the node, Rust tests cover it: the
+# hub in a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed, the
+# connection in a_client_that_stops_reading_loses_its_stream_at_the_write_deadline.
 @pytest.mark.hosts("daemon")
 async def test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch

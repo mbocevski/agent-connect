@@ -791,8 +791,11 @@ note = ""
 ["test_headless.py::test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/sse/tests.rs::a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed",
+    "runtime/src/api_server.rs::a_client_that_stops_reading_loses_its_stream_at_the_write_deadline",
+]
 candidates = ["runtime/src/api_server.rs::a_request_too_slow_is_answered_408"]
 note = ""
 
