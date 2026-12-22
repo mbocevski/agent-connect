@@ -200,7 +200,9 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     data = a.data_dir if isinstance(a, RustNode) else a.config.data_dir
     crashed = cluster.tmp / "crashed"
     if cut == "crash":  # what a crash now would leave on disk
-        await asyncio.to_thread(shutil.copytree, data, crashed)
+        # Its socket lies there too when the path is short enough for one.
+        no_socket = shutil.ignore_patterns("*.sock")
+        await asyncio.to_thread(shutil.copytree, data, crashed, ignore=no_socket)
     if isinstance(a, RustNode):
         # The clock stands still, so the wait doesn't run out first: a request
         # over the socket is dropped after the server's own 5 s, in real time.
