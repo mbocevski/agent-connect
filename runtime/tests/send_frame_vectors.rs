@@ -108,6 +108,16 @@ impl FrameHost for Host<'_> {
         self.done(format!("on_group_refused:{group_id}:{code}"))
     }
 
+    fn keep_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        self.call(format!("update_outbox:{seq}:{}", pyjson::dumps(payload)));
+        Ok(())
+    }
+
+    fn await_welcome(&self, invite_id: &str) -> Result<(), Stop> {
+        self.call(format!("await_welcome:{invite_id}"));
+        Ok(())
+    }
+
     fn finish_join(&self, invite_id: &str, status: &str) -> Result<(), Stop> {
         self.call(format!("finish_join:{invite_id}:{status}"));
         Ok(())
@@ -242,6 +252,8 @@ fn the_vectors_reach_every_path() {
         "on_group_create_refused",
         "on_group_refused",
         "finish_join",
+        "update_outbox",
+        "await_welcome",
         "emit:None:join_failed",
         "set_invite_status",
         "forget_invite_requests",
@@ -338,7 +350,7 @@ fn ids_of_other_types_are_printed_as_python_prints_them() {
             "{id}: {calls:?}"
         );
         assert!(
-            calls[0].ends_with(&format!(":{printed}:bad_request")),
+            calls[1].ends_with(&format!(":{printed}:bad_request")),
             "{id}: {calls:?}"
         );
     }

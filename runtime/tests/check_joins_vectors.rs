@@ -153,6 +153,9 @@ fn the_pending_joins_are_checked_as_the_python_checks_them() {
         if case["raised"].is_null() || waiting_bad {
             assert_eq!(&calls, expected, "{name}: the calls");
             assert_eq!(answer.is_err(), !case["raised"].is_null(), "{name}: raised");
+            if let Ok(due) = answer {
+                assert_eq!(json!(due), case["due"], "{name}: when to check again");
+            }
         } else {
             // Deliberately unlike the Python, which raises at a join whose
             // kept first sight isn't a number and leaves every join after it

@@ -1,11 +1,21 @@
 //! The node's frame rows, sent over a link the test answers as the relay.
 
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use super::Frames;
 use crate::frame::FrameHost as _;
-use crate::node::outbox::tests::{Memory, connected, next, query, say, step, write};
-use crate::platform::{Peer, SqlValue, Storage as _};
+use crate::node::outbox::tests::{Memory, connected, incoming_peer, next, query, say, step, write};
+use crate::node::test_support::node_with;
+use crate::platform::{
+    FakeClock, HttpResponse, ManualTimer, MemoryTransport, Peer, SqlValue, Storage as _,
+    TransportError,
+};
 use crate::pyjson::{self, Json};
 use crate::send::Ran;
 use crate::store::invites::{self, NewApproval, NewInvite};
@@ -175,6 +185,109 @@ async fn a_refused_join_fails_and_forgets_its_secret() {
     let event: Value = serde_json::from_str(&event).unwrap();
     assert_eq!(event["invite_id"], "inv-b");
     assert_eq!(event["reason"], "invite_not_open");
+}
+
+/// Run the row's send until the relay's end has the frame, and cut it off
+/// there, as a stop or a lost connection does; the frame.
+async fn cut_off(node: &Memory, peer: &mut Peer) -> Value {
+    tokio::select! {
+        () = step(node) => panic!("the send waits for its answer"),
+        frame = next(peer) => frame,
+    }
+}
+
+/// One poll: how far the future gets without waiting.
+fn poll<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn join_state(node: &Memory, invite_id: &str) -> String {
+    text(
+        node,
+        &format!("SELECT status FROM joins WHERE invite_id = '{invite_id}'"),
+    )
+    .unwrap()
+}
+
+/// A join whose answer was lost goes again, and the relay refuses it: its
+/// invite is used, by this join itself maybe. The join stays pending, with
+/// its secret, for its Welcome. None comes: once the grace is over the
+/// joins are checked, again a grace later while the relay can't tell, and
+/// the join ends with the warning, on the same connection.
+#[tokio::test]
+async fn a_join_refused_when_sent_again_ends_only_after_the_grace() {
+    let closed = Arc::new(AtomicBool::new(false));
+    let tells = Arc::clone(&closed);
+    let (transport, mut incoming) = MemoryTransport::new(move |_| {
+        if !tells.load(Ordering::SeqCst) {
+            return Err(TransportError::Request("none".into()));
+        }
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({"status": "exhausted"}).to_string().into_bytes(),
+        })
+    });
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::new(transport));
+    let mut peer = incoming_peer(&node, &mut incoming).await;
+    write(&node, "DELETE FROM outbox");
+    join(&node, "inv-r");
+    secret(&node, "join/inv-r");
+    let mut worker = pin!(node.connect_worker());
+    assert!(poll(worker.as_mut()).is_pending());
+
+    let seq = frame_row(&node, &join_frame("inv-r", "m-join"), "m-join");
+    let first = cut_off(&node, &mut peer).await;
+    assert_eq!(state(&node, seq), "queued");
+    let relay = answer(&mut peer, refusal("invite_not_open"));
+    let ((), again) = tokio::join!(step(&node), relay);
+    assert_eq!(again, first, "the same frame, the same msg_id");
+    assert_eq!(state(&node, seq), "failed");
+    assert_eq!(join_state(&node, "inv-r"), "pending");
+    assert!(has_secret(&node, "join/inv-r"));
+
+    assert!(poll(worker.as_mut()).is_pending());
+    // The grace is over, but the relay's REST side doesn't answer.
+    timer.advance(Duration::from_secs(60));
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "pending");
+    closed.store(true, Ordering::SeqCst);
+    timer.advance(Duration::from_secs(59));
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "pending");
+    timer.advance(Duration::from_secs(1));
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "failed");
+    assert!(!has_secret(&node, "join/inv-r"));
+    let told = text(&node, "SELECT data FROM events WHERE type = 'join_failed'").unwrap();
+    let told: Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(told["reason"], "invite_used");
+    assert_eq!(told["warning"], crate::invites::INVITE_WARNING);
+}
+
+/// The Welcome came before the join was sent again: the refusal changes
+/// nothing about the group this instance is in.
+#[tokio::test]
+async fn a_join_that_has_joined_isnt_ended_by_a_refusal() {
+    let (_dir, node, group, mut peer) = connected().await;
+    join(&node, "inv-j");
+    let seq = frame_row(&node, &join_frame("inv-j", "m-join"), "m-join");
+    cut_off(&node, &mut peer).await;
+    node.tx(|tx| invites::finish_join(tx, "inv-j", "joined", Some(&group)))
+        .unwrap();
+    let relay = answer(&mut peer, refusal("invite_not_open"));
+    tokio::join!(step(&node), relay);
+    assert_eq!(state(&node, seq), "failed");
+    assert_eq!(join_state(&node, "inv-j"), "joined");
+    assert_eq!(
+        query(
+            &node,
+            "SELECT COUNT(*) FROM events WHERE type = 'join_failed'"
+        ),
+        [[SqlValue::Integer(0)]]
+    );
 }
 
 /// The join ledger's entries as the node holds them in memory.

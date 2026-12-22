@@ -6,16 +6,22 @@
 //!
 //! The relay marks an invite used only once the inviter sent the Welcome, so
 //! a join fails only once its invite has been seen closed for
-//! [`JOIN_CLOSED_GRACE_SECS`]: its Welcome may still be on the way. Nothing
-//! is checked while a Welcome waits for a locked keystore: it may be this
-//! join's.
+//! [`JOIN_CLOSED_GRACE_SECS`]: its Welcome may still be on the way. The
+//! check answers when it is due again, so a grace ends on a connection that
+//! stays up too. Nothing is checked while a Welcome waits for a locked
+//! keystore: it may be this join's.
+//!
+//! A join sent again (its first answer was lost) that the relay refuses
+//! because the invite is closed waits the same grace ([`await_welcome`]).
 
 use crate::expire::{JOIN_CLOSED_GRACE_SECS, WELCOME_WAITING};
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::invites::INVITE_WARNING;
+use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::retention::HOP_MEMORY_SECS;
+use crate::store::{invites, kv};
 
 /// Where the time an invite was first seen closed is kept.
 const SEEN_CLOSED: &str = "join_closed";
@@ -105,7 +111,36 @@ fn welcome_waiting<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<bool, Failure
     Ok(host.now() - seconds(&since)? < HOP_MEMORY_SECS)
 }
 
-/// Check each pending join's invite at the relay (`check_joins`).
+/// The relay refused a join sent again because its invite is closed
+/// (`_await_welcome`). It may have taken the first one, whose answer was
+/// lost: this instance's own Add closes a single-use invite. So the join
+/// stays pending for [`JOIN_CLOSED_GRACE_SECS`], for its Welcome, and
+/// [`check_joins`] ends it if none came: when that is due, or `None` if the
+/// join is no longer pending. A kept first sight that isn't a number counts
+/// from now.
+///
+/// # Errors
+///
+/// The store's.
+pub fn await_welcome(
+    tx: &mut dyn Tx,
+    invite_id: &str,
+    now: i64,
+) -> Result<Option<i64>, StorageError> {
+    if invites::join_status(tx, invite_id)? != Some(("pending".to_owned(), None)) {
+        return Ok(None); // joined, or over
+    }
+    let key = format!("{SEEN_CLOSED}/{invite_id}");
+    let kept = kv::get(tx, &key)?.and_then(|seen| seconds(&seen).ok());
+    if kept.is_none() {
+        kv::set(tx, &key, &now.to_string())?;
+    }
+    Ok(Some(kept.unwrap_or(now) + JOIN_CLOSED_GRACE_SECS))
+}
+
+/// Check each pending join's invite at the relay (`check_joins`). Answers
+/// when to check again: when the first join seen closed is due (a grace
+/// from now for one the relay couldn't tell about), `None` with none.
 ///
 /// A relay that can't answer for an invite skips that join, and so does a
 /// join whose kept first sight isn't a number (logged by its kind), where
@@ -116,25 +151,36 @@ fn welcome_waiting<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<bool, Failure
 /// # Errors
 ///
 /// The store's, or a kept Welcome-waiting time that isn't a number.
-pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<(), Failure> {
+pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<Option<i64>, Failure> {
     if welcome_waiting(host)? {
-        return Ok(());
+        return Ok(None);
     }
+    let mut due: Option<i64> = None;
+    let mut again = |at: i64| due = Some(due.map_or(at, |d| d.min(at)));
     for invite_id in host.pending_joins()? {
         let status = match host.invite_meta(&invite_id).await {
             Ok(meta) => match meta.get("status") {
                 Some(Json::String(status)) => Some(status.clone()),
-                _ => None,
+                None | Some(Json::Null) => None,
+                Some(_) => Some(String::new()), // no state that ends a join
             },
             Err(e) if e.code() == "invite_not_open" => Some("revoked".to_owned()),
             Err(_) => None,
         };
-        if !status.is_some_and(|s| CLOSED.contains(&s.as_str())) {
+        if status.as_deref().is_some_and(|s| !CLOSED.contains(&s)) {
             continue;
         }
         let key = format!("{SEEN_CLOSED}/{invite_id}");
-        let Some(seen) = host.kv_get(&key)? else {
+        let seen = host.kv_get(&key)?;
+        if status.is_none() {
+            if seen.is_some() {
+                again(host.now() + JOIN_CLOSED_GRACE_SECS);
+            }
+            continue;
+        }
+        let Some(seen) = seen else {
             host.kv_set(&key, &host.now().to_string())?;
+            again(host.now() + JOIN_CLOSED_GRACE_SECS);
             continue;
         };
         let seen = match seconds(&seen) {
@@ -145,6 +191,7 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<(), Fai
             }
         };
         if host.now() - seen < JOIN_CLOSED_GRACE_SECS {
+            again(seen + JOIN_CLOSED_GRACE_SECS);
             continue;
         }
         if host.join_status(&invite_id)? != Some(("pending".to_owned(), None)) {
@@ -162,5 +209,5 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<(), Fai
         ]))
         .await?;
     }
-    Ok(())
+    Ok(due)
 }
