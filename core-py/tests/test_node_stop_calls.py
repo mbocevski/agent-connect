@@ -251,3 +251,32 @@ async def test_a_stop_cancelled_at_once_still_ends_the_calls(
             await first
         await asyncio.wait_for(host.node.stop(), PROMPT_SECS)
         _interrupted(call)
+
+
+def _until_it_waits() -> None:
+    """Until something waits at the armed gate."""
+    while ac._native._drop_gate_for_testing() == "armed":
+        pass
+
+
+async def test_a_call_that_has_the_node_as_it_stops_keeps_nothing_of_it(
+    tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
+) -> None:
+    """A call has taken the node, and goes on only once a stop has taken it
+    too. The stop waits for it, and once both have ended the data directory
+    opens again, though the stopped ``Node`` still exists."""
+    native = ac._native
+    data = tmp_path / "data"
+    host = Host(data, relay)
+    native._arm_drop_gate_for_testing()
+    call = callers.submit(host.call, "GET", "/v0/groups")
+    await asyncio.to_thread(_until_it_waits)
+    stopping = asyncio.ensure_future(host.node.stop())
+    assert not host.node.is_open
+    native._open_drop_gate_for_testing()
+    await asyncio.wait_for(stopping, PROMPT_SECS)
+    assert native._drop_gate_for_testing() == "opened"
+    # It had nothing to wait for, so it answered.
+    assert call.result(timeout=PROMPT_SECS) is not None
+    again = Host(data, relay)
+    await again.node.stop()

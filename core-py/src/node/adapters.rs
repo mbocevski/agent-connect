@@ -57,6 +57,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyList, PyTuple};
 use tokio::sync::{Notify, oneshot};
 
+use crate::runtime::lock_attached;
+
 const BRIDGE: &str = include_str!("../bridge.py");
 
 /// The hooks of an adapter that keeps what it acknowledged, or sends: none
@@ -554,7 +556,8 @@ fn prepare<'py>(
             } else {
                 Some(value.str()?.to_string())
             };
-            if let Some((tx, stopped)) = lock(&reported).take() {
+            let taken = lock_attached(a.py(), &reported).take();
+            if let Some((tx, stopped)) = taken {
                 let _ = tx.send((kind, value));
                 let _ = stopped.send(());
             }

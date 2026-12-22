@@ -46,11 +46,20 @@ use agentconnect_runtime::platform::{TokioSpawn, TokioTimer};
 use agentconnect_runtime::pyjson::Json;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt as _;
 use pyo3::types::{PyCFunction, PyDict, PyList, PyTuple};
 use tokio::sync::{Notify, oneshot};
 
 const BRIDGE: &str = include_str!("bridge.py");
 
+/// `m`'s lock, for a thread that holds the GIL: it lets the GIL go while it
+/// waits, so the lock's holder can take it.
+pub(crate) fn lock_attached<'m, T>(py: Python<'_>, m: &'m Mutex<T>) -> MutexGuard<'m, T> {
+    m.lock_py_attached(py)
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `m`'s lock, for a thread without the GIL.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -175,7 +184,8 @@ fn prepare<'py>(
             } else {
                 Some(value.str()?.to_string())
             };
-            if let Some((tx, stopped)) = lock(&reported).take() {
+            let taken = lock_attached(args.py(), &reported).take();
+            if let Some((tx, stopped)) = taken {
                 let _ = tx.send((kind, value));
                 let _ = stopped.send(());
             }

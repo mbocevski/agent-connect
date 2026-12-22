@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 #[cfg(feature = "test-hooks")]
@@ -48,6 +48,7 @@ use tokio::sync::{oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use self::calls::Calls;
+use crate::runtime::lock_attached;
 use crate::{CallInterruptedError, DataDirLockedError, SchemaTooNewError};
 
 pub(crate) mod adapters;
@@ -66,10 +67,6 @@ type Native = RustNode<NativeTransport, NodeTimer>;
 
 fn rt() -> &'static tokio::runtime::Runtime {
     pyo3_async_runtimes::tokio::get_runtime()
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why the node didn't open, by kind: never a key, a path's content or a
@@ -202,10 +199,21 @@ fn volatile(keys: &Bound<'_, PyDict>) -> PyResult<MemoryKeyStore> {
     Ok(store)
 }
 
+/// An open node.
+#[derive(Clone)]
+struct Open {
+    node: Arc<Native>,
+    /// Its one router: the server and [`Node::call`] both route through it,
+    /// so a request through either counts against the same caps. It holds
+    /// the node, so the two go together.
+    router: Router<NativeTransport, NodeTimer>,
+}
+
 /// A node, as a Python host opens it.
 #[pyclass(module = "agentconnect_core._native")]
 pub struct Node {
-    node: Mutex<Option<Arc<Native>>>,
+    /// The node while it is open: the stop takes it.
+    node: Mutex<Option<Open>>,
     config: Config,
     started: Mutex<bool>,
     /// The local API's server, once [`Node::serve`] started it.
@@ -213,11 +221,6 @@ pub struct Node {
     /// The host's Python adapters' boundary, once [`Node::start`] registered
     /// any: closed, and its dispatcher thread joined, when the node stops.
     boundary: Mutex<Option<Arc<adapters::Boundary>>>,
-    /// The node's one router, made on first use: the server and
-    /// [`Node::call`] both route through it, so a request through either
-    /// counts against the same caps. It holds the node, so it goes when the
-    /// node does.
-    router: Mutex<Option<Router<NativeTransport, NodeTimer>>>,
     /// The stop under way or done, once [`Node::stop`] began one: `true`
     /// once it ended. Its sender dropped without that is a stop that failed.
     stop: Mutex<Option<watch::Receiver<bool>>>,
@@ -295,13 +298,14 @@ impl Opening<'_> {
             Err(Some(e)) => return Err(open_error(&e)),
             Err(None) => return Err(PyRuntimeError::new_err("no transport")),
         };
+        let node = Arc::new(node);
+        let router = Router::new(Arc::clone(&node));
         Ok(Node {
-            node: Mutex::new(Some(Arc::new(node))),
+            node: Mutex::new(Some(Open { node, router })),
             config,
             started: Mutex::new(false),
             server: Mutex::new(None),
             boundary: Mutex::new(None),
-            router: Mutex::new(None),
             stop: Mutex::new(None),
             calls: Calls::new(),
             #[cfg(feature = "test-hooks")]
@@ -439,7 +443,7 @@ impl Node {
         sender: &str,
         msg_id: &str,
     ) -> PyResult<Option<String>> {
-        let node = self.running()?;
+        let node = self.running(py)?;
         py.detach(|| testing::inbox_state(&node, sender, msg_id))
     }
 
@@ -460,7 +464,7 @@ impl Node {
                 .map_err(|_| PyValueError::new_err("not JSON"))
         };
         let (view, delivery) = (parse(view)?, parse(delivery)?);
-        let adapter = lock(&self.python_adapters)
+        let adapter = lock_attached(py, &self.python_adapters)
             .iter()
             .find(|a| a.name() == name)
             .cloned()
@@ -484,7 +488,7 @@ impl Node {
         py: Python<'py>,
         group_id: &str,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let node = self.running()?;
+        let node = self.running(py)?;
         // The core's lock can be held by the node's own work: wait for it
         // without the GIL, so the test's other Python threads run meanwhile.
         let fingerprint = py.detach(|| testing::state_fingerprint(&node, group_id))?;
@@ -493,22 +497,24 @@ impl Node {
 
     /// This node's identity.
     #[getter]
-    fn me(&self) -> PyResult<String> {
-        Ok(self.running()?.me())
+    fn me(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.running(py)?.me())
     }
 
     /// Where the local API is served (`ApiServer.address`): the socket's
     /// path, or `https://127.0.0.1:<port>` on loopback TCP; `None` while it
     /// isn't served.
     #[getter]
-    fn address(&self) -> Option<String> {
-        lock(&self.server).as_ref().map(Server::address)
+    fn address(&self, py: Python<'_>) -> Option<String> {
+        lock_attached(py, &self.server)
+            .as_ref()
+            .map(Server::address)
     }
 
     /// Whether the node is open: started or not, and not yet stopped.
     #[getter]
-    fn is_open(&self) -> bool {
-        lock(&self.node).is_some()
+    fn is_open(&self, py: Python<'_>) -> bool {
+        lock_attached(py, &self.node).is_some()
     }
 
     /// Start the node: set what the host's start-up check found (the
@@ -543,7 +549,7 @@ impl Node {
         deliveries: bool,
         adapters: Vec<Py<PyAny>>,
     ) -> PyResult<()> {
-        let node = self.running()?;
+        let node = self.running(py)?;
         // The host's adapters are read and refused before anything starts,
         // so a refused one leaves the node as it was, startable; and before
         // the start's lock is taken, as reading them calls into Python, which
@@ -589,7 +595,7 @@ impl Node {
                 }
             }
         };
-        let mut started = lock(&self.started);
+        let mut started = lock_attached(py, &self.started);
         if *started {
             drop(started);
             if let Some((boundary, _)) = python {
@@ -603,7 +609,7 @@ impl Node {
         // fails below.
         *started = true;
         let python = python.map(|(boundary, registered)| {
-            *lock(&self.boundary) = Some(Arc::clone(&boundary));
+            *lock_attached(py, &self.boundary) = Some(Arc::clone(&boundary));
             registered
         });
         node.set_isolation(Isolation {
@@ -628,7 +634,7 @@ impl Node {
         };
         if let Some(registered) = python {
             #[cfg(feature = "test-hooks")]
-            lock(&self.python_adapters).clone_from(&registered);
+            lock_attached(py, &self.python_adapters).clone_from(&registered);
             adapters.extend(registered);
             names = self.config.adapter_names();
         }
@@ -648,9 +654,9 @@ impl Node {
     /// step that ends a connection.
     ///
     /// Raises `RuntimeError` when the node is stopped.
-    fn delivery_queue(&self) -> PyResult<DeliveryQueue> {
+    fn delivery_queue(&self, py: Python<'_>) -> PyResult<DeliveryQueue> {
         Ok(DeliveryQueue {
-            queue: self.running()?.delivery_queue(),
+            queue: self.running(py)?.delivery_queue(),
         })
     }
 
@@ -674,9 +680,9 @@ impl Node {
     fn serve(&self, py: Python<'_>) -> PyResult<()> {
         // The server's lock first, as `stop` takes it: a stop can't slip in
         // between reading the node and keeping the server it starts.
-        let mut server = lock(&self.server);
-        let node = self.running()?;
-        if !*lock(&self.started) {
+        let mut server = lock_attached(py, &self.server);
+        let router = self.opened(py)?.router;
+        if !*lock_attached(py, &self.started) {
             return Err(PyRuntimeError::new_err("the node serves once it started"));
         }
         if server.is_some() {
@@ -687,7 +693,6 @@ impl Node {
         let tcp_port = u16::try_from(self.config.api_tcp_port)
             .map_err(|_| PyValueError::new_err("api.tcp_port must be 0..65535"))?;
         let (socket, data_dir) = (self.config.socket_path(), self.config.data_dir.clone());
-        let router = self.router(&node);
         // The bind, and on loopback TCP the certificate (a key made, files
         // written), without the GIL.
         let started = py
@@ -742,8 +747,8 @@ impl Node {
         // Both taken under the server's lock, as `serve` reads them.
         // Whether a stop is under way is read and set under it too: of two
         // at once, one stops the node and the other waits for it.
-        let mut taken = lock(&self.server);
-        let mut stop = lock(&self.stop);
+        let mut taken = lock_attached(py, &self.server);
+        let mut stop = lock_attached(py, &self.stop);
         if let Some(ended) = stop.clone() {
             // Let go before Python runs: it may give another thread the GIL.
             drop((stop, taken));
@@ -751,16 +756,15 @@ impl Node {
         }
         let (end, ended) = watch::channel(false);
         *stop = Some(ended.clone());
-        let (server, node) = (taken.take(), lock(&self.node).take());
+        let open = lock_attached(py, &self.node).take();
+        // Its router goes now, so the stop's last reference is the node's own.
+        let (server, node) = (taken.take(), open.map(|open| open.node));
         drop((stop, taken));
-        // It holds the node: gone now, so the stop's last reference is the
-        // node's own.
-        drop(lock(&self.router).take());
         self.calls.stop();
         let calls = Arc::clone(&self.calls);
         #[cfg(feature = "test-hooks")]
         let manual = self.manual.clone();
-        let boundary = lock(&self.boundary).take();
+        let boundary = lock_attached(py, &self.boundary).take();
         let (waiting, cancelled) = oneshot::channel::<()>();
         // A task of its own: a cancelled awaitable drops its future, and a
         // stop dropped part way would leave the workers running and the
@@ -839,10 +843,12 @@ impl Node {
                 "Node.call runs on a Python thread, not inside the binding's runtime",
             ));
         }
-        let node = self.running()?;
+        // Counted before it takes the node: a stop waits for every call that
+        // has it, whichever of them comes first.
         let under_way = self.calls.begin().ok_or_else(stopped_error)?;
-        let router = self.router(&node);
-        drop(node);
+        let router = self.opened(py)?.router;
+        #[cfg(feature = "test-hooks")]
+        py.detach(drop_gate::wait);
         let request = Call {
             method,
             target,
@@ -870,10 +876,10 @@ impl Node {
         ))
     }
 
-    fn __repr__(&self) -> String {
-        let state = if lock(&self.node).is_none() {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let state = if !self.is_open(py) {
             "stopped"
-        } else if *lock(&self.started) {
+        } else if *lock_attached(py, &self.started) {
             "running"
         } else {
             "open"
@@ -952,16 +958,14 @@ async fn routed(router: &Router<NativeTransport, NodeTimer>, call: Call<'_>) -> 
 }
 
 impl Node {
-    /// The node's one router (made on first use), for `node`, the running
-    /// node: a handle on it, sharing its caps.
-    fn router(&self, node: &Arc<Native>) -> Router<NativeTransport, NodeTimer> {
-        lock(&self.router)
-            .get_or_insert_with(|| Router::new(Arc::clone(node)))
+    fn opened(&self, py: Python<'_>) -> PyResult<Open> {
+        lock_attached(py, &self.node)
             .clone()
+            .ok_or_else(stopped_error)
     }
 
-    fn running(&self) -> PyResult<Arc<Native>> {
-        lock(&self.node).clone().ok_or_else(stopped_error)
+    fn running(&self, py: Python<'_>) -> PyResult<Arc<Native>> {
+        Ok(self.opened(py)?.node)
     }
 }
 
@@ -972,6 +976,11 @@ async fn stop_ended(mut ended: watch::Receiver<bool>) -> PyResult<()> {
         .await
         .map(drop)
         .map_err(|_| PyRuntimeError::new_err("the node's stop failed"))
+}
+
+/// What `m` holds, for its only user.
+fn unlocked<T>(m: &mut Mutex<T>) -> &mut T {
+    m.get_mut().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn stopped_error() -> PyErr {
@@ -1030,11 +1039,12 @@ impl Drop for Node {
     /// drop returns: no worker is left inside SQLCipher when the
     /// interpreter exits. Queued sends aren't waited for.
     fn drop(&mut self) {
-        if let Some(server) = lock(&self.server).take() {
+        // Nothing else has the node here, so its locks are free.
+        if let Some(server) = unlocked(&mut self.server).take() {
             Python::attach(|py| py.detach(|| rt().block_on(server.stop())));
         }
-        drop(lock(&self.router).take());
-        if let Some(node) = lock(&self.node).take() {
+        // Its router goes now, so the stop's last reference is the node's own.
+        if let Some(node) = unlocked(&mut self.node).take().map(|open| open.node) {
             #[cfg(feature = "test-hooks")]
             let manual = self.manual.clone();
             // Without the GIL while it waits: the runtime's other tasks
@@ -1050,7 +1060,7 @@ impl Drop for Node {
                 });
             });
         }
-        if let Some(boundary) = lock(&self.boundary).take() {
+        if let Some(boundary) = unlocked(&mut self.boundary).take() {
             // Without the GIL: the dispatcher takes it for its last batch.
             Python::attach(|py| py.detach(|| boundary.close()));
         }
@@ -1063,8 +1073,8 @@ impl Drop for Node {
 /// wheel leaves off.
 #[cfg(feature = "test-hooks")]
 #[pyfunction]
-pub(crate) fn _set_isolation_for_testing(node: &Node) -> PyResult<()> {
-    node.running()?
+pub(crate) fn _set_isolation_for_testing(py: Python<'_>, node: &Node) -> PyResult<()> {
+    node.running(py)?
         .set_isolation(Isolation::default())
         .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))
 }
@@ -1079,7 +1089,8 @@ pub(crate) fn _in_the_runtime_for_testing(py: Python<'_>, f: Py<PyAny>) -> PyRes
 }
 
 /// **Tests only**: a gate a node's drop waits at, where it has let the GIL
-/// go, until another Python thread opens it. The gate opens only from
+/// go, until another Python thread opens it; a [`Node::call`] waits there
+/// too, once it has the node. The gate opens only from
 /// Python, so it opens only if the drop doesn't hold the GIL; otherwise it
 /// gives up after [`drop_gate::PATIENCE`] and says so. Only with the
 /// `test-hooks` feature, which the release wheel leaves off.
@@ -1090,7 +1101,7 @@ pub(crate) mod drop_gate {
 
     use pyo3::prelude::*;
 
-    use super::lock;
+    use super::lock_attached;
 
     static STATE: Mutex<&'static str> = Mutex::new("off");
     static CHANGED: Condvar = Condvar::new();
@@ -1100,7 +1111,7 @@ pub(crate) mod drop_gate {
     /// Waits here if the gate is armed, until it is opened or
     /// [`PATIENCE`] runs out.
     pub(super) fn wait() {
-        let mut state = lock(&STATE);
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         if *state != "armed" {
             return;
         }
@@ -1113,22 +1124,22 @@ pub(crate) mod drop_gate {
         }
     }
 
-    /// Arms the gate: the next node dropped waits at it.
+    /// Arms the gate: the next node dropped, or called, waits at it.
     #[pyfunction]
-    pub(crate) fn _arm_drop_gate_for_testing() {
-        *lock(&STATE) = "armed";
+    pub(crate) fn _arm_drop_gate_for_testing(py: Python<'_>) {
+        *lock_attached(py, &STATE) = "armed";
     }
 
     /// The gate's state: off, armed, waiting, opened or timed out.
     #[pyfunction]
-    pub(crate) fn _drop_gate_for_testing() -> &'static str {
-        *lock(&STATE)
+    pub(crate) fn _drop_gate_for_testing(py: Python<'_>) -> &'static str {
+        *lock_attached(py, &STATE)
     }
 
     /// Lets a waiting drop through; does nothing otherwise.
     #[pyfunction]
-    pub(crate) fn _open_drop_gate_for_testing() {
-        let mut state = lock(&STATE);
+    pub(crate) fn _open_drop_gate_for_testing(py: Python<'_>) {
+        let mut state = lock_attached(py, &STATE);
         if *state == "waiting" {
             *state = "opened";
             CHANGED.notify_all();
