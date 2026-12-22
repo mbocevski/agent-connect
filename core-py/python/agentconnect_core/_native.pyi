@@ -1,6 +1,7 @@
 import builtins
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from pathlib import Path
 from typing import Any, Protocol, final, override
 
 PROTOCOL_VERSION: int
@@ -17,7 +18,6 @@ class AgentConnectError(ValueError):
 
 class CoreError(Exception): ...
 class CallInterruptedError(RuntimeError): ...
-class DataDirLockedError(RuntimeError): ...
 
 class AdapterSendError(Exception):
     """The node refused an adapter's send or its withdrawal."""
@@ -25,7 +25,18 @@ class AdapterSendError(Exception):
     code: str
     status: int
 
-class SchemaTooNewError(RuntimeError): ...
+class DataDirLockedError(RuntimeError):
+    holder: str | None
+    pid: int | None
+    path: Path
+
+class DataDirAccessError(OSError): ...
+
+class SchemaTooNewError(RuntimeError):
+    path: Path
+    found: int
+    known: int
+
 class IsolationError(ValueError): ...
 
 @final

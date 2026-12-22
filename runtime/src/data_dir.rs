@@ -96,7 +96,9 @@ pub enum Holder {
 }
 
 impl Holder {
-    fn word(self) -> &'static str {
+    /// The kind's name, as the lock's note has it.
+    #[must_use]
+    pub fn word(self) -> &'static str {
         match self {
             Self::Daemon => "daemon",
             Self::Embedded => "embedded",
@@ -133,17 +135,26 @@ pub enum LockError {
         holder: String,
         /// The kind of runtime its note names.
         kind: Option<Holder>,
+        /// The process its note names.
+        pid: Option<u32>,
     },
+    /// The data directory is another user's.
+    #[error("{0}: the data directory belongs to another user")]
+    OtherUser(String),
     /// This OS user can't open the lock (another user's data directory).
     #[error("{0} is not accessible to this user")]
     Access(String),
-    /// The file system failed.
+    /// The file system failed: the file it failed on, and why.
     #[error("{0}")]
     Io(String),
 }
 
-fn io(e: &std::io::Error) -> LockError {
-    LockError::Io(e.to_string())
+/// `e` on `path`: the system's own errors don't say which file; ours do.
+fn io(path: &Path, e: &std::io::Error) -> LockError {
+    LockError::Io(match e.raw_os_error() {
+        Some(_) => format!("{}: {e}", path.display()),
+        None => e.to_string(),
+    })
 }
 
 /// Where the lock touches its file: a point a test can make fail
@@ -256,12 +267,9 @@ fn open_lock(path: &Path, create: bool, owner: Option<u32>) -> std::io::Result<s
 /// user's, or the file system's own error.
 fn dir_error(dir: &Path, e: &std::io::Error) -> LockError {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
-        LockError::Io(format!(
-            "{}: the data directory belongs to another user",
-            dir.display()
-        ))
+        LockError::OtherUser(dir.display().to_string())
     } else {
-        io(e)
+        io(dir, e)
     }
 }
 
@@ -301,7 +309,8 @@ impl DataDirLock {
     ///
     /// # Errors
     ///
-    /// [`LockError::Locked`] if another runtime holds it, or
+    /// [`LockError::Locked`] if another runtime holds it,
+    /// [`LockError::OtherUser`] for another user's directory, or
     /// [`LockError::Io`].
     pub fn acquire(dir: &Path, kind: Holder, note: bool) -> Result<Self, LockError> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
@@ -310,13 +319,14 @@ impl DataDirLock {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .map_err(|e| io(&e))?;
+            .map_err(|e| io(dir, &e))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| dir_error(dir, &e))?;
         // Only the directory's owner (or root) could chmod it: its uid is
         // this user's.
-        let me = std::fs::metadata(dir).map_err(|e| io(&e))?.uid();
-        let file = open_lock(&dir.join(LOCK_FILE), true, Some(me)).map_err(|e| io(&e))?;
+        let me = std::fs::metadata(dir).map_err(|e| io(dir, &e))?.uid();
+        let path = dir.join(LOCK_FILE);
+        let file = open_lock(&path, true, Some(me)).map_err(|e| io(&path, &e))?;
         match try_lock(&file, LockFault::Lock) {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -327,18 +337,19 @@ impl DataDirLock {
                         || "unknown".to_owned(),
                         |(k, pid)| format!("{}, pid {pid}", k.described()),
                     ),
-                    kind: held.map(|(k, _)| k),
+                    kind: held.as_ref().map(|(k, _)| *k),
+                    pid: held.and_then(|(_, pid)| pid.parse().ok()),
                 });
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(io(&e)),
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(&path, &e)),
         }
         if note {
-            file.set_len(0).map_err(|e| io(&e))?;
+            file.set_len(0).map_err(|e| io(&path, &e))?;
             write_note(
                 &file,
                 format!("{} {}\n", kind.word(), std::process::id()).as_bytes(),
             )
-            .map_err(|e| io(&e))?;
+            .map_err(|e| io(&path, &e))?;
         }
         Ok(Self { file: Some(file) })
     }
@@ -352,22 +363,23 @@ impl DataDirLock {
     /// [`LockError::Access`] if this user can't open the lock file, or
     /// [`LockError::Io`].
     pub fn probe(dir: &Path) -> Result<(bool, Option<Holder>), LockError> {
-        let file = match open_lock(&dir.join(LOCK_FILE), false, None) {
+        let path = dir.join(LOCK_FILE);
+        let file = match open_lock(&path, false, None) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 return Err(LockError::Access(dir.display().to_string()));
             }
-            Err(e) => return Err(io(&e)),
+            Err(e) => return Err(io(&path, &e)),
         };
         let kind = note_of(&file).map(|(k, _)| k);
         match try_lock(&file, LockFault::Probe) {
             Ok(()) => {
-                file.unlock().map_err(|e| io(&e))?;
+                file.unlock().map_err(|e| io(&path, &e))?;
                 Ok((false, kind))
             }
             Err(std::fs::TryLockError::WouldBlock) => Ok((true, kind)),
-            Err(std::fs::TryLockError::Error(e)) => Err(io(&e)),
+            Err(std::fs::TryLockError::Error(e)) => Err(io(&path, &e)),
         }
     }
 

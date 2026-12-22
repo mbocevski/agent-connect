@@ -203,7 +203,8 @@ pub enum TokenError {
     /// or write.
     #[error("{0} must be owned by this user with mode 0600")]
     NotPrivate(String),
-    /// The file system's, or the randomness for a new token's.
+    /// The file system's, with the file it failed on, or the randomness for
+    /// a new token's.
     #[error("{0}")]
     Io(String),
 }
@@ -223,7 +224,7 @@ impl Tokens {
         // The data directory is this user's: the node's lock made it 0700,
         // which only its owner could.
         let me = std::fs::metadata(dir)
-            .map_err(|e| TokenError::Io(e.to_string()))?
+            .map_err(|e| TokenError::Io(format!("{}: {e}", dir.display())))?
             .uid();
         let human = load_token(&dir.join(HUMAN_TOKEN_FILE), me, os_bytes)?;
         let agent = load_token(&dir.join(API_TOKEN_FILE), me, os_bytes)?;
@@ -258,13 +259,13 @@ fn load_token(
     let name = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let io = |e: std::io::Error| TokenError::Io(format!("{name}: {e}"));
     match std::fs::metadata(path) {
         Ok(meta) => {
             if meta.mode() & 0o077 != 0 || meta.uid() != me {
                 return Err(TokenError::NotPrivate(name));
             }
-            let raw =
-                Zeroizing::new(std::fs::read(path).map_err(|e| TokenError::Io(e.to_string()))?);
+            let raw = Zeroizing::new(std::fs::read(path).map_err(io)?);
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| TokenError::Io(format!("{name} is not text")))?;
             Ok(Zeroizing::new(text.trim().to_owned()))
@@ -272,10 +273,10 @@ fn load_token(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let bytes = fresh().map_err(|e| TokenError::Io(e.to_string()))?;
             let token = Zeroizing::new(agentconnect_core::encoding::b64(&*bytes));
-            write_private(path, token.as_bytes()).map_err(|e| TokenError::Io(e.to_string()))?;
+            write_private(path, token.as_bytes()).map_err(io)?;
             Ok(token)
         }
-        Err(e) => Err(TokenError::Io(e.to_string())),
+        Err(e) => Err(io(e)),
     }
 }
 
@@ -421,10 +422,11 @@ mod tests {
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
         private(&folder, 0o700);
-        assert!(matches!(
-            load_token(&folder, me, os_bytes),
-            Err(TokenError::Io(_))
-        ));
+        let got = load_token(&folder, me, os_bytes).map(|_| ());
+        assert!(
+            matches!(&got, Err(TokenError::Io(why)) if why.starts_with("folder: ")),
+            "{got:?}"
+        );
 
         let through = binary.join("token");
         assert!(matches!(
