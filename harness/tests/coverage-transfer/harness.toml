@@ -95,52 +95,16 @@ candidates = [
 ]
 note = ""
 
-["test_rust_node_stop.py::test_a_failed_stop_still_ends_the_recorder"]
-area = "harness"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_rust_host.py::test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped",
-    "runtime/src/api_server/tcp/tests.rs::the_stop_ends_the_renewal_and_keeps_the_files",
-    "runtime/src/node/knocks.rs::a_failed_approval_ends_its_group_after_the_commit",
-]
-note = ""
-
-["test_rust_node_stop.py::test_a_node_that_stops_before_the_ack_keeps_what_was_taken"]
-area = "harness"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_rust_host.py::test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped",
-    "harness/tests/test_rust_host.py::test_a_test_nodes_own_stop_cancels_a_delivery_that_never_returns",
-    "runtime/tests/node.rs::a_started_node_connects_to_the_relay_and_logs_its_start_and_stop",
-]
-note = ""
-
-["test_rust_node_stop.py::test_any_other_refused_ack_still_fails"]
-area = "harness"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_rust_marks.py::test_fails",
-    "harness/tests/test_rust_marks.py::test_fails_on_rust",
-    "runtime/src/node/frames/tests.rs::a_refused_join_fails_and_forgets_its_secret",
-]
-note = ""
-
 ["test_timeout_policy.py::test_harness_tests_get_the_larger_timeout"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "testdata/runtime-group-leave-timeout.json",
     "runtime/tests/ownerfile_vectors.rs::a_transport_timeout_is_a_timeout",
 ]
-note = ""
+note = "It stays as it is: it checks the harness's test timeout and runs no node."
 
 ["test_twin.py::test_a_run_that_differs_fails_with_the_diff"]
 area = "harness"

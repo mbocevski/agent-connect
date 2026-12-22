@@ -134,42 +134,42 @@ note = ""
 ["test_cancellation.py::test_await_epoch_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "It cancels a Python task inside its own cleanup; a Rust wait that is cancelled is dropped and has no cleanup to be cancelled in."
 
 ["test_cancellation.py::test_ownership_transfer_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "It cancels a Python task inside its own cleanup; a Rust wait that is cancelled is dropped and has no cleanup to be cancelled in."
 
 ["test_cancellation.py::test_ownership_transfer_cancelled_while_waiting_stops_the_send"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/src/node/deliveries/tests.rs::an_adapters_send_after_the_stop_answers_busy",
     "runtime/src/api_server.rs::a_waiting_route_answers_at_once_when_the_server_stops",
     "runtime/src/delivery/tests.rs::a_cancelled_handler_that_stops_in_time_isnt_reported",
 ]
-note = ""
+note = "It cancels the Python task that sends the hand-over; on the Rust node the send is part of the wait and is dropped with it."
 
 ["test_cancellation.py::test_stop_can_be_cancelled_and_still_releases_everything"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/node.rs::stop_waits_for_the_workers_before_it_releases_the_directory"]
 candidates = [
     "runtime/tests/node.rs::stop_waits_for_the_workers_before_it_releases_the_directory",
     "runtime/src/delivery/tests.rs::a_cancelled_handler_that_stops_in_time_isnt_reported",
     "harness/tests/test_rust_host.py::test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped",
 ]
-note = ""
+note = "Only read: a stop releases the directory once its workers ended; that a cancelled stop does is in core-py/tests/test_node_stop_calls.py (test_a_stop_cancelled_at_once_still_ends_the_calls)."
 
 ["test_cli_lifecycle.py::test_a_revoked_invite_raises_the_same_warning"]
 area = "delivery"
@@ -1418,14 +1418,14 @@ note = "The first three fail when a received message isn't counted, when the cou
 ["test_review_t60.py::test_the_relay_holds_no_knock_in_clear"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["harness/tests/test_rust_knocks.py::test_the_relay_holds_no_knock_in_clear"]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_rust_knocks.py::test_a_knock_the_relay_refuses_fails_and_says_why",
     "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
 ]
-note = ""
+note = "The same check of the relay's files and log, with a Rust knocker."
 
 ["test_sdk_attach_fallback.py::test_an_agent_with_adapters_of_its_own_doesnt_attach"]
 area = "delivery"

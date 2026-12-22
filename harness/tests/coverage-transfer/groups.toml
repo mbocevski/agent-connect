@@ -108,26 +108,31 @@ note = ""
 ["test_group_release.py::test_a_crash_in_a_sole_members_leave_releases_with_the_leave"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/api/group_admin/tests.rs::a_sole_members_leave_and_its_release_are_stored_together",
+]
 candidates = [
     "harness/tests/test_group_release.py::test_a_sole_members_leave_releases_the_group_at_once",
     "runtime/src/node/mismatch/tests.rs::a_sole_member_leaves_at_once",
     "core/src/group/group_mode_tests.rs::removing_a_leaving_member_reports_a_leave",
 ]
-note = ""
+note = "Fails when the leave is kept though its release isn't queued."
 
 ["test_group_release.py::test_the_relays_answers_to_a_release"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/send_frame_vectors.rs::a_frame_is_sent_as_the_python_sends_it",
+    "runtime/src/node/frames/tests.rs::a_refused_release_waits_ends_or_fails_by_its_code",
+]
 candidates = [
     "harness/tests/test_group_release.py::test_a_release_the_relay_cant_take_now_is_tried_again",
     "runtime/src/node/invites.rs::a_link_is_inspected_as_its_relay_answers",
     "runtime/tests/group_invite_api_vectors.rs::the_vectors_reach_every_answer",
 ]
-note = ""
+note = "The first fails when not_member doesn't end the release, both when any other refusal does."
 
 ["test_group_roles.py::test_a_change_queued_behind_an_own_commit_is_checked_when_built"]
 area = "groups"
@@ -299,26 +304,29 @@ note = "Fails when pending, held or unacked rows are purged."
 ["test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked"]
 area = "groups"
 why = "hosts embedded"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "testdata/instance-cert.json",
     "runtime/src/node/api/held.rs::a_release_triggers_only_what_addressed_this_instance",
     "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
 ]
-note = ""
+note = "The SDK stays: run it on the Rust node once the SDK opens one."
 
 ["test_introductions.py::test_the_agent_introduces_four_a_day_where_its_human_allowed_it"]
 area = "groups"
 why = "rust_pending"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/introductions_vectors.rs::the_introductions_are_the_pythons_step_by_step",
+    "runtime/tests/introductions_agent_limits.rs::a_fifth_introduction_that_lands_meanwhile_isnt_queued",
+]
 candidates = [
     "runtime/tests/introductions_agent_limits.rs::without_a_race_the_agent_introduces_and_counts_it",
     "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
     "runtime/tests/status_vectors.rs::the_status_is_the_pythons_for_the_human_and_the_agent",
 ]
-note = ""
+note = "The first fails when an agent introduces without its human's leave and when a rule for humans' introductions takes an agent's, both when the day's limit is raised."
 
 ["test_invite_uses.py::test_check_joins_tolerates_relay_trouble"]
 area = "groups"
