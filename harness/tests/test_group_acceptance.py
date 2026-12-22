@@ -441,7 +441,7 @@ def policy(by: str, **changes: Any) -> tuple[str, dict[str, Any]]:
 
 
 # Driven through the CLI and the SDK on each node's socket, with a replica.
-@pytest.mark.rust_pending("the rust host doesn't serve the CLI's socket or take a replica yet")
+@pytest.mark.rust_pending("the rust host doesn't serve the CLI's socket yet")
 async def test_a_group_of_five_lives_through_every_change_and_converges(
     cluster: Cluster,
 ) -> None:

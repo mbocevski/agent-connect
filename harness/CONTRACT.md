@@ -130,7 +130,7 @@ On `rust`, `Cluster.node` starts a node on the Rust runtime through
 core-py's `agentconnect_core.Node` (`agentconnect_harness/rust_node.py`).
 It gets the config tables a Python host's config gives (the node's relay
 proxy, data directory, display name, `auto_approve`,
-the other `policy_*` settings and `sdk_handler_timeout`), the cluster's seed, and a clock that starts at the cluster's and moves when
+the other `policy_*` settings, the `groups_*` settings and `sdk_handler_timeout`), the cluster's seed, and a clock that starts at the cluster's and moves when
 `Cluster.advance` moves the cluster's. It starts with its delivery queue
 as its adapter, which takes the recording adapter's place: the harness
 takes from the queue, records each message in `node.adapter.deliveries` as
@@ -162,7 +162,7 @@ answers). One cluster can hold nodes on both runtimes (`host=` on
 node keeps its keys in its data directory, so a scenario can restart it
 (`restart`), or open its files while it is stopped. A
 node that asks for what the Rust node doesn't take
-yet (a replica, extra adapters, the Python API server, `Options` seams or
+yet (extra adapters, the Python API server, `Options` seams or
 other config) raises `RustRuntimeMissingError`.
 
 Scenario files are wired to the `rust` host one by one:
@@ -207,7 +207,10 @@ compare both kinds through the group view. `state`, the view's fingerprint
 (`Node._state_fingerprint_for_testing`).
 The human's decisions on join requests go through `approvals`, `approve` and
 `reject`. What no route shows (the join ledger, a failed approval), `stored`
-in `twin.py` reads from a node's database, which it stops the node for.
+in `twin.py` reads from a node's database, which it stops the node for;
+`kept_until` does so until the node has written what is expected.
+`identity_of` makes a node a replica on every host: it starts with a copy of
+the other node's identity key.
 A group's events read the same whether or not the node still holds it,
 so a test that asserts an event is absent first checks the node holds, or
 held, the group.

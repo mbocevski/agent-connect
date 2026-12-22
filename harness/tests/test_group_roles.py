@@ -12,9 +12,11 @@ import random
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
 import pytest
 
 import agentconnect_core as ac
+from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.groups import membership_events
@@ -22,15 +24,21 @@ from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
     Node,
+    advance_until,
     converged,
     status,
     unpaired,
     verify,
 )
 from agentconnect_harness.proxy import Frame, RelayProxy
+from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.twin import kept_until, stored
+
+pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
+Cut = Callable[[Node], Awaitable[None]]
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -52,8 +60,14 @@ def data(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
 
 
+def info(node: Node, gid: str) -> dict[str, Any]:
+    held = node.group_info(gid)
+    assert held is not None
+    return held
+
+
 def policy(node: Node, gid: str) -> dict[str, Any]:
-    return dict(json.loads(node.daemon.client.policy(raw(gid))))
+    return dict(info(node, gid)["policy"])
 
 
 def canonical(obj: Any) -> bytes:
@@ -73,60 +87,66 @@ async def test_three_members_join_by_one_multi_use_invite_and_converge(
     (a, b, c), gid = await group(3, invite="multi")
     await converged([a, b, c], gid)
     assert policy(a, gid)["floor"] == "mention"  # the third identity switched it
-    (invite,) = a.daemon.store.invites("exhausted")
-    assert invite["max_uses"] == 2
-    assert len(a.daemon.store.approvals("approved")) == 2
+    kept = await stored(a, "invites", "approvals")
+    assert [(i["status"], i["max_uses"]) for i in kept["invites"]] == [("exhausted", 2)]
+    assert [r["status"] for r in kept["approvals"]] == ["approved", "approved"]
 
 
 async def test_a_multi_use_invite_needs_one_human_approval_per_join(cluster: Cluster) -> None:
     a = await cluster.node(auto_approve=False)
-    gid = a.daemon.create_group("Approvals", "One decision per joiner")
+    gid = await a.create_group("Approvals", "One decision per joiner")
     await a.idle()
-    url = (await a.daemon.create_invite(gid, max_uses=2))["url"]
+    url = (await a.create_invite(gid, max_uses=2))["url"]
     b, c = await cluster.node(), await cluster.node()
-    await b.daemon.accept_invite(url)
-    await c.daemon.accept_invite(url)
-    await a.wait(lambda: len(a.daemon.join_approvals()) == 2)
-    by = {x["identity"]: x["request_id"] for x in a.daemon.join_approvals()}
-    a.daemon.approve(by[b.me])
-    a.daemon.reject(by[c.me])
-    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    await b.accept_invite(url)
+    await c.accept_invite(url)
+    await a.wait(lambda: len(a.approvals()) == 2)
+    by = {x["identity"]: x["request_id"] for x in a.approvals()}
+    await a.approve(by[b.me])
+    await a.reject(by[c.me])
+    await b.wait(lambda: b.has_group(gid))
     await converged([a, b], gid)
-    assert a.daemon.join_approvals() == []
-    assert c.daemon.store.group(gid) is None
-    assert [x["identity"] for x in a.daemon.store.approvals("rejected")] == [c.me]
+    assert a.approvals() == []
+    assert not c.has_group(gid)
+    kept = {r["identity"]: r["status"] for r in (await stored(a, "approvals"))["approvals"]}
+    assert kept == {b.me: "approved", c.me: "rejected"}
 
 
-async def test_a_full_group_keeps_a_join_waiting_for_the_human(cluster: Cluster) -> None:
+async def test_a_full_group_keeps_a_join_waiting_for_the_human(
+    cluster: Cluster, partition: Cut, heal: Cut
+) -> None:
     """G10: an approval whose Add would pass ``max_members`` is refused
     (``group_full``) and stays pending, even with auto-approve; after a
     removal the human approves it."""
     a = await cluster.node()
-    gid = a.daemon.create_group("Small", "Two instances at most", {"max_members": 2})
+    gid = await a.create_group("Small", "Two instances at most", {"max_members": 2})
     await a.idle()
-    url = (await a.daemon.create_invite(gid, max_uses=2))["url"]
+    url = (await a.create_invite(gid, max_uses=2))["url"]
     b, c = await cluster.node(), await cluster.node()
-    await b.daemon.accept_invite(url)
-    await b.wait(lambda: b.daemon.store.group(gid) is not None)
+    await b.accept_invite(url)
+    await b.wait(lambda: b.has_group(gid))
     await converged([a, b], gid)
-    await c.daemon.accept_invite(url)
-    await a.wait(lambda: len(a.daemon.join_approvals()) == 1)
-    (waiting,) = a.daemon.join_approvals()
-    with pytest.raises(DaemonError) as e:
-        a.daemon.approve(waiting["request_id"])
+    await c.accept_invite(url)
+    await a.wait(lambda: len(a.approvals()) == 1)
+    (waiting,) = a.approvals()
+    with pytest.raises(ApiCallError) as e:
+        await a.approve(waiting["request_id"])
     assert e.value.code == "group_full"
-    assert a.daemon.join_approvals() == [waiting]
-    a.daemon.remove_member(gid, b.me)
+    assert a.approvals() == [waiting]
     # Until a has merged the removal, its view is still full: the answer
-    # says a removal is on its way, not that the group is full.
-    with pytest.raises(DaemonError) as e:
-        a.daemon.approve(waiting["request_id"])
+    # says a removal is on its way, not that the group is full. Cut off, it
+    # can't merge one before the human asks.
+    await partition(a)
+    await a.remove_member(gid, b.me)
+    with pytest.raises(ApiCallError) as e:
+        await a.approve(waiting["request_id"])
     assert e.value.code == "removal_pending"
-    assert a.daemon.join_approvals() == [waiting]
+    assert a.approvals() == [waiting]
+    await heal(a)
     await b.wait(lambda: status(b, gid) == "removed")
-    await a.wait(lambda: b.me not in {m.identity for m in a.daemon.store.members(gid)})
-    assert a.daemon.approve(waiting["request_id"]) == {"status": "approving"}
-    await c.wait(lambda: c.daemon.store.group(gid) is not None)
+    await a.wait(lambda: b.me not in {m["identity"] for m in info(a, gid)["members"]})
+    assert await a.approve(waiting["request_id"]) == {"status": "approving"}
+    await c.wait(lambda: c.has_group(gid))
     await converged([a, c], gid)
 
 
@@ -140,7 +160,7 @@ async def test_the_lifecycle_converges_after_every_step(group: GroupFixture, siz
     removed = nodes[-1]
     staying = nodes[:-1]
 
-    assert a.daemon.set_role(gid, b.me, "admin") == "committing"
+    assert await a.set_role(gid, b.me, "admin") == "committing"
     await converged(nodes, gid)
     for n in nodes:
         assert data(n, "role_changed") == [
@@ -153,11 +173,11 @@ async def test_the_lifecycle_converges_after_every_step(group: GroupFixture, siz
                 "by": a.me,
             }
         ]
-    assert a.daemon.set_role(gid, b.me, "admin") == "unchanged"
-    assert a.daemon.set_policy(gid, remove="admins") == "committing"
+    assert await a.set_role(gid, b.me, "admin") == "unchanged"
+    assert await a.change_policy(gid, {"remove": "admins"}) == "committing"
     await converged(nodes, gid)
 
-    b.daemon.remove_member(gid, removed.me)
+    await b.remove_member(gid, removed.me)
     await removed.wait(lambda: status(removed, gid) == "removed")
     await converged(staying, gid)
     assert data(removed, "removed") == [{"by": b.me}]
@@ -166,7 +186,7 @@ async def test_the_lifecycle_converges_after_every_step(group: GroupFixture, siz
 
     if size == 5:
         leaver = nodes[3]
-        assert await leaver.daemon.leave(gid) == "leaving"
+        assert await leaver.leave(gid) == {"status": "leaving"}
         await leaver.wait(lambda: status(leaver, gid) == "left")
         staying = nodes[:3]
         await converged(staying, gid)
@@ -174,7 +194,7 @@ async def test_the_lifecycle_converges_after_every_step(group: GroupFixture, siz
             assert data(n, "member_left") == [{"identity": leaver.me, "by": a.me}]
 
     new_owner = staying[-1]
-    assert a.daemon.transfer_ownership(gid, new_owner.me) == "committing"
+    assert await a.transfer_ownership(gid, new_owner.me) == "committing"
     await converged(staying, gid)
     assert policy(a, gid)["owner"] == new_owner.me
     expected = sorted(
@@ -187,7 +207,7 @@ async def test_the_lifecycle_converges_after_every_step(group: GroupFixture, siz
     for n in staying:
         assert roles(n, gid) == expected
 
-    assert await a.daemon.leave(gid) == "leaving"
+    assert await a.leave(gid) == {"status": "leaving"}
     await a.wait(lambda: status(a, gid) == "left")
     rest = staying[1:]
     await converged(rest, gid)
@@ -198,22 +218,22 @@ async def test_the_lifecycle_converges_after_every_step(group: GroupFixture, siz
 
 async def test_the_owners_last_instance_hands_over_then_leaves(group: GroupFixture) -> None:
     (a, b, c), gid = await group(3)
-    with pytest.raises(DaemonError) as e:
-        await a.daemon.leave(gid)
+    with pytest.raises(ApiCallError) as e:
+        await a.leave(gid)
     assert e.value.code == "forbidden"
     for target, code in ((a.me, "bad_request"), ("ac:v0:nobody", "not_found")):
-        with pytest.raises(DaemonError) as e:
-            a.daemon.transfer_ownership(gid, target)
+        with pytest.raises(ApiCallError) as e:
+            await a.transfer_ownership(gid, target)
         assert e.value.code == code
-    with pytest.raises(DaemonError) as e:
-        b.daemon.transfer_ownership(gid, c.me)
+    with pytest.raises(ApiCallError) as e:
+        await b.transfer_ownership(gid, c.me)
     assert e.value.code == "not_permitted"
-    assert a.daemon.transfer_ownership(gid, c.me, keep_admin=False) == "committing"
+    assert await a.transfer_ownership(gid, c.me, keep_admin=False) == "committing"
     await converged([a, b, c], gid)
     assert policy(b, gid)["owner"] == c.me
     assert policy(b, gid)["admins"] == []
     assert sorted(roles(b, gid)) == sorted([(c.me, "member", "owner"), (a.me, "owner", "member")])
-    assert await a.daemon.leave(gid) == "leaving"
+    assert await a.leave(gid) == {"status": "leaving"}
     await a.wait(lambda: status(a, gid) == "left")
     await converged([b, c], gid)
     assert data(c, "member_left") == [{"identity": a.me, "by": b.me}]
@@ -226,21 +246,21 @@ async def test_a_transfer_unblocks_a_leave_waiting_for_it(
     owner's last instance (``leave_blocked``); handing ownership on lets
     the leave go on."""
     a = await cluster.node()
-    gid = a.daemon.create_group("Unblock", "A leave that waits for a transfer")
+    gid = await a.create_group("Unblock", "A leave that waits for a transfer")
     await a.idle()
     b, c = await cluster.node(), await cluster.node()
     for joiner in (b, c):
         await cluster.invite(a, joiner, gid)
     for n in (a, c):
         malicious_relay(n).drop_deliveries(lambda env: env.get("kind") == "proposal")
-    assert await b.daemon.leave(gid) == "leaving"
+    assert await b.leave(gid) == {"status": "leaving"}
     await b.idle()
-    assert a.daemon.transfer_ownership(gid, b.me) == "committing"
-    await b.wait(lambda: b.daemon.group_info(gid)["leaving"]["blocked"])
+    assert await a.transfer_ownership(gid, b.me) == "committing"
+    await b.wait(lambda: info(b, gid)["leaving"]["blocked"])
     assert [d["reason"] for d in data(b, "leave_blocked")] == ["owner_must_transfer"]
     for n in (a, c):
         malicious_relay(n).server_filters.clear()
-    assert b.daemon.transfer_ownership(gid, a.me) == "committing"
+    assert await b.transfer_ownership(gid, a.me) == "committing"
     await b.wait(lambda: status(b, gid) == "left")
     await converged([a, c], gid)
     assert policy(c, gid)["owner"] == a.me
@@ -253,15 +273,15 @@ async def test_a_transfer_to_a_member_on_its_way_out_is_refused(
     a member whose every instance is leaving is refused before it is
     queued, instead of leaving the group with an owner on its way out."""
     (a, b, c), gid = await group(3)
-    assert a.daemon.transfer_ownership(gid, b.me) == "committing"
+    assert await a.transfer_ownership(gid, b.me) == "committing"
     await converged([a, b, c], gid)
     await partition(a)  # the lowest leaf, which would commit the leave at once
-    assert await c.daemon.leave(gid) == "leaving"
-    await b.wait(lambda: len(b.daemon.client.pending_leaves(raw(gid))) == 1)
-    with pytest.raises(DaemonError) as e:
-        b.daemon.transfer_ownership(gid, c.me)
+    assert await c.leave(gid) == {"status": "leaving"}
+    await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
+    with pytest.raises(ApiCallError) as e:
+        await b.transfer_ownership(gid, c.me)
     assert e.value.code == "not_permitted"
-    assert b.daemon.store.outbox() == []
+    assert b.outbox_queued == 0
 
 
 # -- what each role may do, and commits the policy forbids -------------------------------------
@@ -269,45 +289,48 @@ async def test_a_transfer_to_a_member_on_its_way_out_is_refused(
 
 async def test_an_admin_changes_the_floor_only(group: GroupFixture) -> None:
     (a, b, c), gid = await group(3)
-    assert a.daemon.set_role(gid, b.me, "admin") == "committing"
+    assert await a.set_role(gid, b.me, "admin") == "committing"
     await converged([a, b, c], gid)
     for field, value in (("invite", "members"), ("max_members", 10)):
-        with pytest.raises(DaemonError) as e:
-            b.daemon.change_policy(gid, {field: value})
+        with pytest.raises(ApiCallError) as e:
+            await b.change_policy(gid, {field: value})
         assert e.value.code == "not_permitted"
-    with pytest.raises(DaemonError) as e:
-        b.daemon.set_role(gid, c.me, "admin")
+    with pytest.raises(ApiCallError) as e:
+        await b.set_role(gid, c.me, "admin")
     assert e.value.code == "not_permitted"
-    with pytest.raises(DaemonError) as e:
-        c.daemon.change_policy(gid, {"require_verified": True})
+    with pytest.raises(ApiCallError) as e:
+        await c.change_policy(gid, {"require_verified": True})
     assert e.value.code == "not_permitted"
-    assert b.daemon.store.outbox() == []
-    assert b.daemon.change_policy(gid, {"floor": "moderated", "floor_moderator": b.me}) == (
+    assert b.outbox_queued == 0
+    assert await b.change_policy(gid, {"floor": "moderated", "floor_moderator": b.me}) == (
         "committing"
     )
     await converged([a, b, c], gid)
     p = policy(c, gid)
     assert (p["floor"], p["floor_pinned"], p["floor_moderator"]) == ("moderated", True, b.me)
     assert data(c, "policy_changed")[-1]["by"] == b.me
-    with pytest.raises(DaemonError) as e:
-        b.daemon.change_policy(gid, {"owner": b.me})
+    with pytest.raises(ApiCallError) as e:
+        await b.change_policy(gid, {"owner": b.me})
     assert e.value.code == "bad_request"
 
 
 @pytest.mark.parametrize("grab", ["owner", "admin", "invite"])
 async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_member(
-    group: GroupFixture, grab: str
+    cluster: Cluster, grab: str
 ) -> None:
     """A member that skips its own core's checks (a modified daemon) commits
     a policy change its role doesn't allow: making itself the owner or an
     admin, or, as an admin, widening who may invite. The honest members
     reject it, stay where they were and say so."""
-    (a, b, m), gid = await group(3)
+    (a, b), gid = await cluster.group(2)
+    m = await cluster.node(host=cluster.python_host)  # it needs a modified daemon
+    await cluster.invite(a, m, gid)
+    await converged([a, b, m], gid)
     if grab == "invite":
-        assert a.daemon.set_role(gid, m.me, "admin") == "committing"
+        assert await a.set_role(gid, m.me, "admin") == "committing"
         await converged([a, b, m], gid)
     before = policy(a, gid)
-    epoch, state = a.epoch(gid), a.state(gid)
+    epoch, state, changes = a.epoch(gid), a.state(gid), data(a, "role_changed")
     bad = {
         "owner": {**before, "owner": m.me},
         "admin": {**before, "admins": [m.me]},
@@ -316,12 +339,12 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
     m.unchecked_commit(gid, policy=canonical(bad), meta=m.daemon.client.meta(raw(gid)))
     for honest in (a, b):
         await honest.wait(lambda h=honest: bool(data(h, "unauthorized_commit")))
-        info = honest.daemon.group_info(gid)
-        assert (info["epoch"], honest.state(gid)) == (epoch, state)
-        assert "sas" not in info
-        assert info["out_of_sync_reason"] == "commit_rejected"
+        view = info(honest, gid)
+        assert (view["epoch"], honest.state(gid)) == (epoch, state)
+        assert "sas" not in view
+        assert view["out_of_sync_reason"] == "commit_rejected"
         assert policy(honest, gid) == before
-        assert data(honest, "role_changed")[len(data(honest, "role_changed")) :] == []
+        assert data(honest, "role_changed") == changes
     # The committer alone moved on: a SAS run with it shows the fork, as
     # codes that differ or a run that never pairs (SPEC 12).
     assert m.state(gid) != state
@@ -331,19 +354,14 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
 # -- concurrent changes ----------------------------------------------------------------------
 
 
-async def test_a_policy_change_rebuilt_after_a_conflict_keeps_the_concurrent_one(
-    group: GroupFixture, malicious_relay: Proxy
-) -> None:
-    """The owner's change and an admin's floor change are built in the same
-    epoch. The relay takes the owner's; the admin's is rebuilt against the
-    policy that commit made, so both survive."""
-    (a, b, c), gid = await group(3)
-    assert a.daemon.set_role(gid, b.me, "admin") == "committing"
-    await converged([a, b, c], gid)
+def hold_until_the_conflict(proxy: RelayProxy) -> tuple[list[Frame], list[bool]]:
+    """Keep the next commits from the node behind ``proxy`` until its own
+    commit is refused for its epoch, so both are built in one epoch: the
+    commits kept back, and whether the refusal came."""
     held: list[Frame] = []
     released: list[bool] = []
 
-    def hold_until_the_conflict(frame: Frame) -> list[Frame]:
+    def hold(frame: Frame) -> list[Frame]:
         env = frame.get("env") or {}
         if released:
             return [frame]
@@ -355,10 +373,23 @@ async def test_a_policy_change_rebuilt_after_a_conflict_keeps_the_concurrent_one
             return [frame, *held]
         return [frame]
 
-    malicious_relay(b).server_filters.append(hold_until_the_conflict)
-    assert a.daemon.change_policy(gid, {"invite": "members"}) == "committing"
+    proxy.server_filters.append(hold)
+    return held, released
+
+
+async def test_a_policy_change_rebuilt_after_a_conflict_keeps_the_concurrent_one(
+    group: GroupFixture, malicious_relay: Proxy
+) -> None:
+    """The owner's change and an admin's floor change are built in the same
+    epoch. The relay takes the owner's; the admin's is rebuilt against the
+    policy that commit made, so both survive."""
+    (a, b, c), gid = await group(3)
+    assert await a.set_role(gid, b.me, "admin") == "committing"
+    await converged([a, b, c], gid)
+    held, released = hold_until_the_conflict(malicious_relay(b))
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
     await until(lambda: bool(held))
-    assert b.daemon.change_policy(gid, {"floor": "moderated"}) == "committing"
+    assert await b.change_policy(gid, {"floor": "moderated"}) == "committing"
     await until(lambda: bool(released))
     await converged([a, b, c], gid)
     p = policy(c, gid)
@@ -367,20 +398,28 @@ async def test_a_policy_change_rebuilt_after_a_conflict_keeps_the_concurrent_one
     assert [d["by"] for d in data(c, "policy_changed")][-2:] == [a.me, b.me]
 
 
-async def test_a_change_the_policy_already_has_fails_quietly(group: GroupFixture) -> None:
+async def test_a_change_the_policy_already_has_fails_quietly(
+    group: GroupFixture, malicious_relay: Proxy
+) -> None:
     """Two members ask for the same change at once: the second, rebuilt,
     finds nothing to do and tells nobody."""
     (a, b), gid = await group(2)
-    assert a.daemon.set_role(gid, b.me, "admin") == "committing"
+    assert await a.set_role(gid, b.me, "admin") == "committing"
     await converged([a, b], gid)
-    assert a.daemon.change_policy(gid, {"floor": "mention"}) == "committing"
-    assert b.daemon.change_policy(gid, {"floor": "mention"}) == "committing"
+    held, released = hold_until_the_conflict(malicious_relay(b))
+    assert await a.change_policy(gid, {"floor": "mention"}) == "committing"
+    await until(lambda: bool(held))
+    assert await b.change_policy(gid, {"floor": "mention"}) == "committing"
+    await until(lambda: bool(released))
     await converged([a, b], gid)
     assert policy(a, gid)["floor"] == "mention"
     assert data(a, "commit_failed") == data(b, "commit_failed") == []
-    assert a.daemon.change_policy(gid, {"floor": "mention"}) == "unchanged"
+    assert await a.change_policy(gid, {"floor": "mention"}) == "unchanged"
 
 
+# It holds a commit back inside the Python core; a node's rule is held by
+# runtime/tests/group_policy_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_change_queued_behind_an_own_commit_is_checked_when_built(
     group: GroupFixture,
 ) -> None:
@@ -390,15 +429,18 @@ async def test_a_change_queued_behind_an_own_commit_is_checked_when_built(
     (a, b), gid = await group(2)
     pending = a.daemon.client.update(raw(gid))
     assert pending["epoch"] == a.epoch(gid)
-    with pytest.raises(DaemonError) as e:
-        a.daemon.change_policy(gid, {"max_members": 0})
+    with pytest.raises(ApiCallError) as e:
+        await a.change_policy(gid, {"max_members": 0})
     assert e.value.code == "bad_request"
-    assert a.daemon.change_policy(gid, {"invite": "admins"}) == "committing"
+    assert await a.change_policy(gid, {"invite": "admins"}) == "committing"
     a.daemon.client.discard_pending_commit(raw(gid))
     await converged([a, b], gid)
     assert policy(b, gid)["invite"] == "admins"
 
 
+# It puts a failing core in the Python runtime; a node's rule is held by
+# runtime/tests/group_policy_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_dry_run_that_fails_otherwise_is_not_a_refusal(group: GroupFixture) -> None:
     """Only the core's policy kinds are `not_permitted`: another failure is
     an error of its own, and nothing is queued."""
@@ -415,10 +457,10 @@ async def test_a_dry_run_that_fails_otherwise_is_not_a_refusal(group: GroupFixtu
     a.daemon.client = Failing()  # ty: ignore[invalid-assignment]
     try:
         with pytest.raises(ac.AgentConnectError, match="storage error"):
-            a.daemon.change_policy(gid, {"invite": "members"})
+            await a.change_policy(gid, {"invite": "members"})
     finally:
         a.daemon.client = real
-    assert a.daemon.store.outbox() == []
+    assert a.outbox_queued == 0
 
 
 # -- departed roles --------------------------------------------------------------------------
@@ -427,18 +469,18 @@ async def test_a_dry_run_that_fails_otherwise_is_not_a_refusal(group: GroupFixtu
 @pytest.mark.parametrize("cleanup", [True, False])
 async def test_a_departed_admin_loses_the_role(cluster: Cluster, cleanup: bool) -> None:
     a = await cluster.node(groups_cleanup_departed_roles=cleanup)
-    gid = a.daemon.create_group("Roles", "Departed admins")
+    gid = await a.create_group("Roles", "Departed admins")
     await a.idle()
     b, c = await cluster.node(), await cluster.node()
     for joiner in (b, c):
         await cluster.invite(a, joiner, gid)
-    assert a.daemon.set_role(gid, b.me, "admin") == "committing"
+    assert await a.set_role(gid, b.me, "admin") == "committing"
     await converged([a, b, c], gid)
-    assert a.daemon.change_policy(gid, {"floor": "moderated", "floor_moderator": b.me}) == (
+    assert await a.change_policy(gid, {"floor": "moderated", "floor_moderator": b.me}) == (
         "committing"
     )
     await converged([a, b, c], gid)
-    assert await b.daemon.leave(gid) == "leaving"
+    assert await b.leave(gid) == {"status": "leaving"}
     await b.wait(lambda: status(b, gid) == "left")
     await converged([a, c], gid)
     p = policy(c, gid)
@@ -459,12 +501,12 @@ async def test_a_departed_admin_loses_the_role(cluster: Cluster, cleanup: bool) 
     back = await cluster.node(identity_of=b)
     await cluster.invite(a, back, gid)
     await converged([a, c, back], gid)
-    assert (
-        next(m for m in c.daemon.group_info(gid)["members"] if m["identity"] == b.me)["role"]
-        == "member"
-    )
+    assert next(m for m in info(c, gid)["members"] if m["identity"] == b.me)["role"] == "member"
 
 
+# It calls the Python runtime's own follow-up of a commit; a node's rule is held by
+# runtime/tests/group_members_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_only_the_owners_first_instance_in_sync_drops_departed_roles(
     group: GroupFixture, rng: random.Random
 ) -> None:
@@ -474,10 +516,10 @@ async def test_only_the_owners_first_instance_in_sync_drops_departed_roles(
     await converged([a, b], gid)
     gone = {"removed": [{"identity": ghost}], "epoch": a.epoch(gid)}
     b.daemon.groups._follow_policy(gid, gone)  # not the owner's
-    assert b.daemon.store.outbox() == []
+    assert b.outbox_queued == 0
     await a.daemon.mark_out_of_sync(gid, "commit_rejected")
     a.daemon.groups._follow_policy(gid, gone)
-    assert a.daemon.store.outbox() == []
+    assert a.outbox_queued == 0
     a.daemon.store.update_group(gid, out_of_sync=False, out_of_sync_reason=None)
     a.daemon.groups._follow_policy(gid, gone)
     (row,) = a.daemon.store.outbox()
@@ -489,36 +531,48 @@ async def test_only_the_owners_first_instance_in_sync_drops_departed_roles(
 # -- invites and the view --------------------------------------------------------------------
 
 
+async def revoked_at_relay(cluster: Cluster, invite_id: str) -> None:
+    """Wait until the relay answers that the invite is revoked."""
+    url = f"{cluster.relay.http_url}/v0/invites/{invite_id}"
+    async with asyncio.timeout(WAIT), httpx.AsyncClient() as relay:
+        while (await relay.get(url)).json()["status"] != "revoked":  # noqa: ASYNC110 - it announces nothing
+            await asyncio.sleep(0.01)
+
+
 async def test_an_inviter_that_may_no_longer_invite_closes_its_invites(
-    group: GroupFixture,
+    cluster: Cluster,
 ) -> None:
-    (a, b), gid = await group(2)
-    assert a.daemon.change_policy(gid, {"invite": "members"}) == "committing"
+    (a, b), gid = await cluster.group(2)
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
     await converged([a, b], gid)
-    made = await b.daemon.create_invite(gid, max_uses=3)
-    assert a.daemon.change_policy(gid, {"invite": "owner"}) == "committing"
+    made = await b.create_invite(gid, max_uses=3)
+    assert await a.change_policy(gid, {"invite": "owner"}) == "committing"
     await converged([a, b], gid)
-    await b.wait(lambda: b.daemon.store.invite(made["invite_id"])["status"] == "revoked")  # ty: ignore[not-subscriptable]
-    assert b.daemon.keystore.get(f"invite/{made['invite_id']}") is None
-    meta = await b.daemon.rest.invite_meta(made["invite_id"])
-    assert meta["status"] == "revoked"
+    await revoked_at_relay(cluster, made["invite_id"])
+    await kept_until(
+        b, lambda kept: [i["status"] for i in kept["invites"]] == ["revoked"], "invites"
+    )
+    assert FileKeystore(b.data_dir / "keys").get(f"invite/{made['invite_id']}") is None
+    await b.start()
     # The owner may still invite: its invites stay open.
-    mine = await a.daemon.create_invite(gid)
-    assert a.daemon.change_policy(gid, {"remove": "admins"}) == "committing"
+    mine = await a.create_invite(gid)
+    assert await a.change_policy(gid, {"remove": "admins"}) == "committing"
     await converged([a, b], gid)
-    assert a.daemon.store.invite(mine["invite_id"])["status"] == "open"  # ty: ignore[not-subscriptable]
+    kept = {i["invite_id"]: i["status"] for i in (await stored(a, "invites"))["invites"]}
+    assert kept[mine["invite_id"]] == "open"
 
 
-async def test_a_removed_member_closes_its_invites(group: GroupFixture) -> None:
-    (a, b), gid = await group(2)
-    assert a.daemon.change_policy(gid, {"invite": "members"}) == "committing"
+async def test_a_removed_member_closes_its_invites(cluster: Cluster) -> None:
+    (a, b), gid = await cluster.group(2)
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
     await converged([a, b], gid)
-    made = await b.daemon.create_invite(gid)
-    a.daemon.remove_member(gid, b.me)
+    made = await b.create_invite(gid)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: status(b, gid) == "removed")
     # Revoked at the relay, then forgotten with the group it was for.
-    await b.wait(lambda: b.daemon.store.invite(made["invite_id"]) is None)
-    assert b.daemon.keystore.get(f"invite/{made['invite_id']}") is None
+    await revoked_at_relay(cluster, made["invite_id"])
+    await kept_until(b, lambda kept: kept["invites"] == [], "invites")
+    assert FileKeystore(b.data_dir / "keys").get(f"invite/{made['invite_id']}") is None
 
 
 async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cluster) -> None:
@@ -526,53 +580,54 @@ async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cl
     epoch; a new instance of a verified member flagged, the flag kept (SPEC
     11); pending leaves."""
     a = await cluster.node()
-    gid = a.daemon.create_group("View", "What the human sees", {"floor": "mention"})
+    gid = await a.create_group("View", "What the human sees", {"floor": "mention"})
     await a.idle()
     b = await cluster.node()
     await cluster.invite(a, b, gid)
     await verify(a, b, gid)
     b2 = await cluster.node(identity_of=b)
     await cluster.invite(a, b2, gid)
-    info = a.daemon.group_info(gid)
-    assert info["policy_summary"] == {
+    view = info(a, gid)
+    assert view["policy_summary"] == {
         "invite": "owner",
         "remove": "owner",
         "max_members": 50,
         "max_agent_turns": 20,
         "freshness": None,
     }
-    assert info["floor"] == {
+    assert view["floor"] == {
         "mode": "mention",
         "pinned": True,
         "moderator": None,
         "effective_moderator": a.me,
         "holder": None,
     }
-    bob = next(m for m in info["members"] if m["identity"] == b.me)
+    bob = next(m for m in view["members"] if m["identity"] == b.me)
     assert bob["verified"] is True
-    first = b.daemon.instance.instance_id_hex
-    second = b2.daemon.instance.instance_id_hex
+    first = b.instance_id
+    second = b2.instance_id
     epochs = {i["instance_id"]: i["joined_epoch"] for i in bob["instances"]}
     assert epochs == {first: 1, second: 2}
     assert bob["instances_since_verified"] == [second]
     # The verification is per epoch: verifying again covers the new instance.
     await verify(a, b, gid)
-    bob = next(m for m in a.daemon.group_info(gid)["members"] if m["identity"] == b.me)
+    bob = next(m for m in info(a, gid)["members"] if m["identity"] == b.me)
     assert bob["instances_since_verified"] == []
-    assert info["pending_leaves"] == []
-    me = next(m for m in info["members"] if m["self"])
+    assert view["pending_leaves"] == []
+    me = next(m for m in view["members"] if m["self"])
     assert [i["joined_epoch"] for i in me["instances"]] == [0]
 
 
 # -- review 52 regressions --------------------------------------------------------------------
 
-Cut = Callable[[Node], Awaitable[None]]
-
 
 def member_view(node: Node, gid: str, identity: str) -> dict[str, Any]:
-    return next(m for m in node.daemon.group_info(gid)["members"] if m["identity"] == identity)
+    return next(m for m in info(node, gid)["members"] if m["identity"] == identity)
 
 
+# It feeds the Python runtime a member list no core gives; a node's rule is held by
+# runtime/tests/group_members_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_leaf_repeating_an_instance_id_never_passes_for_that_instance(
     cluster: Cluster,
 ) -> None:
@@ -581,7 +636,7 @@ async def test_a_leaf_repeating_an_instance_id_never_passes_for_that_instance(
     first epoch, the new-since-verified flag and the events go by id and
     mailbox. (The twin is fed in as the core's member list would show it.)"""
     a = await cluster.node()
-    gid = a.daemon.create_group("View", "Twin instance")
+    gid = await a.create_group("View", "Twin instance")
     await a.idle()
     b, c = await cluster.node(), await cluster.node()
     await cluster.invite(a, b, gid)
@@ -614,11 +669,13 @@ async def test_a_leaf_repeating_an_instance_id_never_passes_for_that_instance(
     assert [k for k, _ in events] == ["instance_joined"]
 
 
+# It edits the running store; a node's rule is held by runtime/tests/api_routes_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_verification_from_before_the_upgrade_is_unknown(cluster: Cluster) -> None:
     """F3: a member verified by a daemon that didn't record the epoch: what
     joined since can't be told, so the view says unknown (null), not "none"."""
     a = await cluster.node()
-    gid = a.daemon.create_group("View", "Legacy verification")
+    gid = await a.create_group("View", "Legacy verification")
     await a.idle()
     b = await cluster.node()
     await cluster.invite(a, b, gid)
@@ -640,22 +697,22 @@ async def test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role(
     present when the owner builds the cleanup. It departed all the same: its
     instances are newer than the departure, so the role goes."""
     a = await cluster.node()
-    gid = a.daemon.create_group("Roles", "Back before the owner looked")
+    gid = await a.create_group("Roles", "Back before the owner looked")
     await a.idle()
     b, c = await cluster.node(), await cluster.node()
     for joiner in (b, c):
         await cluster.invite(a, joiner, gid)
-    assert a.daemon.change_policy(gid, {"invite": "admins", "remove": "admins"}) == "committing"
+    assert await a.change_policy(gid, {"invite": "admins", "remove": "admins"}) == "committing"
     await converged([a, b, c], gid)
     for who in (b, c):
-        assert a.daemon.set_role(gid, who.me, "admin") == "committing"
+        assert await a.set_role(gid, who.me, "admin") == "committing"
         await converged([a, b, c], gid)
     await partition(a)
-    b.daemon.remove_member(gid, c.me)
+    await b.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
     back = await cluster.node(identity_of=c)
     await cluster.invite(b, back, gid, approve=False)
-    await back.wait(lambda: back.daemon.store.group(gid) is not None)
+    await back.wait(lambda: back.has_group(gid))
     await heal(a)
     await a.wait(lambda: c.me not in policy(a, gid)["admins"])
     await converged([a, b, back], gid)
@@ -663,10 +720,11 @@ async def test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role(
     assert member_view(b, gid, c.me)["role"] == "member"
     assert data(a, "commit_failed") == []
     # Granted again on purpose, it keeps the role.
-    assert a.daemon.set_role(gid, c.me, "admin") == "committing"
+    assert await a.set_role(gid, c.me, "admin") == "committing"
     await converged([a, b, back], gid)
-    assert a.daemon.groups._departed(gid) == {}
     assert c.me in policy(b, gid)["admins"]
+    kv = {r["key"]: r["value"] for r in (await stored(a, "kv"))["kv"]}
+    assert json.loads(kv.get(f"departed_roles/{gid}") or "{}") == {}
 
 
 async def test_a_role_for_a_member_gone_before_the_build_is_not_given(
@@ -676,14 +734,12 @@ async def test_a_role_for_a_member_gone_before_the_build_is_not_given(
     left before the commit was built, is refused as it is built."""
     (a, b, c), gid = await group(3)
     await partition(a)
-    assert a.daemon.set_role(gid, c.me, "admin") == "committing"
-    assert await c.daemon.leave(gid) == "leaving"
-    await b.wait(lambda: len(b.daemon.client.pending_leaves(raw(gid))) == 1)
-    for _ in range(3):  # a, the lowest leaf, is away: b commits after the grace
-        await advance(60)
-        if status(c, gid) == "left":
-            break
-    await c.wait(lambda: status(c, gid) == "left")
+    assert await a.set_role(gid, c.me, "admin") == "committing"
+    assert await c.leave(gid) == {"status": "leaving"}
+    await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
+    # a, the lowest leaf, is away: b commits after the grace.
+    await advance_until(advance, 60, lambda: status(c, gid) == "left")
+    await b.idle()  # its commit is answered: `heal` moves the clock
     await heal(a)
     await a.wait(lambda: bool(data(a, "commit_failed")))
     await converged([a, b], gid)
@@ -691,6 +747,9 @@ async def test_a_role_for_a_member_gone_before_the_build_is_not_given(
     assert c.me not in policy(b, gid)["admins"]
 
 
+# It queues a row as an older Python daemon did; a node's rule is held by
+# runtime/tests/group_policy_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_legacy_whole_policy_row_changes_only_require_verified(
     group: GroupFixture,
 ) -> None:
@@ -699,7 +758,7 @@ async def test_a_legacy_whole_policy_row_changes_only_require_verified(
     applied, so a transfer that landed meanwhile stays."""
     (a, b, c), gid = await group(3)
     stale = {**policy(b, gid), "require_verified": True}  # cached while a was the owner
-    assert a.daemon.transfer_ownership(gid, b.me, keep_admin=False) == "committing"
+    assert await a.transfer_ownership(gid, b.me, keep_admin=False) == "committing"
     await converged([a, b, c], gid)
     b.daemon._enqueue("commit", gid, {"intent": {"type": "policy", "policy": stale}})
     await converged([a, b, c], gid)
@@ -714,7 +773,7 @@ async def test_an_add_whose_welcome_is_on_its_way_counts_once(
     its approval still `approving`: it counts once, so at max_members - 1
     the next join is approved."""
     a = await cluster.node()
-    gid = a.daemon.create_group("Small", "Room for four", {"max_members": 4})
+    gid = await a.create_group("Small", "Room for four", {"max_members": 4})
     await a.idle()
     b = await cluster.node()
     await cluster.invite(a, b, gid)
@@ -728,23 +787,30 @@ async def test_an_add_whose_welcome_is_on_its_way_counts_once(
         return [frame]
 
     malicious_relay(a).client_filters.append(hold_welcomes)
-    url = (await a.daemon.create_invite(gid, max_uses=2))["url"]
+    url = (await a.create_invite(gid, max_uses=2))["url"]
     c, d = await cluster.node(), await cluster.node()
-    await c.daemon.accept_invite(url)
+    await c.accept_invite(url)
     await until(lambda: bool(held))
-    assert len(a.daemon.client.members(raw(gid))) == 3
-    assert a.daemon.groups.room(gid) == 1
-    await d.daemon.accept_invite(url)
+    await a.wait(lambda: len(info(a, gid)["members"]) == 3)
+    await d.accept_invite(url)
 
-    def decided() -> list[str]:
-        return [x["status"] for x in a.daemon.store.approvals("approving") if x["identity"] == d.me]
+    def request() -> Frame | None:
+        asked = (f["env"] for f in malicious_relay(a).delivered if f["env"]["sender"] == d.mailbox)
+        return next((e for e in asked if e["kind"] == "join_request"), None)
 
+    await a.wait(lambda: request() is not None)
+    msg_id = (request() or {})["msg_id"]
+    await a.wait(lambda: a.inbox_state(f"join:{d.mailbox}", msg_id) == "done")
     # Auto-approved (it would wait for the human, refused `group_full`, if
     # c counted twice); its Add queues behind c's Welcome.
-    await a.wait(lambda: decided() == ["approving"])
-    assert a.daemon.join_approvals() == []
+    assert a.approvals() == []
+    kept = {r["identity"]: r["status"] for r in (await stored(a, "approvals"))["approvals"]}
+    assert kept[d.me] == "approving"
 
 
+# It answers in the relay's place in the Python client; a node's rule is held by
+# runtime/tests/group_invites_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_revocation_the_relay_refuses_for_now_is_tried_again(
     group: GroupFixture,
     monkeypatch: pytest.MonkeyPatch,
@@ -754,9 +820,9 @@ async def test_a_revocation_the_relay_refuses_for_now_is_tried_again(
     backoff, when the relay answered `rate_limited` or `internal`, with
     no other wake-up."""
     (a, b), gid = await group(2)
-    assert a.daemon.change_policy(gid, {"invite": "members"}) == "committing"
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
     await converged([a, b], gid)
-    made = await b.daemon.create_invite(gid)
+    made = await b.create_invite(gid)
     calls: list[str] = []
     real = b.daemon.rest.revoke_invite
 
@@ -769,7 +835,7 @@ async def test_a_revocation_the_relay_refuses_for_now_is_tried_again(
         await real(invite_id)
 
     monkeypatch.setattr(b.daemon.rest, "revoke_invite", refuse_twice)
-    assert a.daemon.change_policy(gid, {"invite": "owner"}) == "committing"
+    assert await a.change_policy(gid, {"invite": "owner"}) == "committing"
     await converged([a, b], gid)
 
     def revoked() -> bool:
@@ -787,6 +853,9 @@ async def test_a_revocation_the_relay_refuses_for_now_is_tried_again(
     assert (await b.daemon.rest.invite_meta(made["invite_id"]))["status"] == "revoked"
 
 
+# It writes the departure into the running store; a node's rule is held by
+# runtime/tests/group_policy_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_grant_to_a_departed_admin_that_came_back_sticks(group: GroupFixture) -> None:
     """Review 52 N4: an admin recorded as departed that came back still holds
     the role until the owner's cleanup lands. The human granting it admin
@@ -794,13 +863,13 @@ async def test_a_grant_to_a_departed_admin_that_came_back_sticks(group: GroupFix
     grant is committed (after dropping the stale role), which every member
     reads as a grant, so their departure records go and the role stays."""
     (a, b, c), gid = await group(3)
-    assert a.daemon.set_role(gid, c.me, "admin") == "committing"
+    assert await a.set_role(gid, c.me, "admin") == "committing"
     await converged([a, b, c], gid)
     # As the owner's instance sees c after a removal and a re-add it hadn't
     # cleaned up yet: departed at epoch 0, every instance newer.
     for n in (a, b):
         n.daemon.store.kv_set(f"departed_roles/{gid}", json.dumps({c.me: 0}))
-    assert a.daemon.set_role(gid, c.me, "admin") == "committing"
+    assert await a.set_role(gid, c.me, "admin") == "committing"
     await converged([a, b, c], gid)
     assert c.me in policy(b, gid)["admins"]
     for n in (a, b):
@@ -811,9 +880,11 @@ async def test_a_grant_to_a_departed_admin_that_came_back_sticks(group: GroupFix
     changes = [(d["from"], d["to"]) for d in data(b, "role_changed") if d["identity"] == c.me]
     assert changes == [("member", "admin"), ("admin", "member"), ("member", "admin")]
     # Without a departure record, the same grant is just unchanged.
-    assert a.daemon.set_role(gid, c.me, "admin") == "unchanged"
+    assert await a.set_role(gid, c.me, "admin") == "unchanged"
 
 
+# No route sends a close; a node's rule is held by runtime/tests/queue_message_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_only_the_owner_queues_a_close(cluster: Cluster) -> None:
     """SPEC 7.3: control.close is the owner's. A member that isn't the
     owner is refused at once, instead of sending one every receiver drops;

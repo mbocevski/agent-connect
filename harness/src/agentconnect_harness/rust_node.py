@@ -172,6 +172,8 @@ class ApiCallError(Exception):
         super().__init__(f"{status} {body.get('code')}: {body.get('message')}")
         self.status = status
         self.body = body
+        #: The refusal's code, as a ``DaemonError`` carries it.
+        self.code = str(body.get("code"))
 
 
 @dataclass
@@ -373,8 +375,13 @@ class RustNode:
         """The human rejects a request; a refusal raises :class:`ApiCallError`."""
         return await self.api("POST", f"/v0/approvals/{request_id}/reject")
 
-    async def create_group(self, name: str, purpose: str = "") -> str:
-        answer = await self.api("POST", "/v0/groups", {"name": name, "purpose": purpose})
+    async def create_group(
+        self, name: str, purpose: str = "", policy: dict[str, Any] | None = None
+    ) -> str:
+        body: dict[str, Any] = {"name": name, "purpose": purpose}
+        if policy is not None:
+            body["policy"] = policy
+        answer = await self.api("POST", "/v0/groups", body)
         return str(answer["group_id"])
 
     async def create_invite(self, group_id: str, **body: Any) -> dict[str, Any]:
@@ -409,9 +416,12 @@ class RustNode:
         )
         return str(answer["status"])
 
-    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+    async def transfer_ownership(
+        self, group_id: str, identity: str, *, keep_admin: bool = True
+    ) -> str:
         """The owner's human hands the group to ``identity``: the commit's status."""
-        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", {"identity": identity})
+        body = {"identity": identity, "keep_admin": keep_admin}
+        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", body)
         return str(answer["status"])
 
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
@@ -538,11 +548,19 @@ class RustNode:
     @property
     def mailbox(self) -> str:
         """This instance's mailbox id, as the daemon's status gives it."""
+        return str(self._status_now()["mailbox_id"])
+
+    @property
+    def instance_id(self) -> str:
+        """This instance's id, as the daemon's status gives it."""
+        return str(self._status_now()["instance_id"])
+
+    def _status_now(self) -> dict[str, Any]:
         status = self.api_now("GET", "/v0/status")
         if status is None:
             msg = "the node answered no status"
             raise RuntimeError(msg)
-        return str(status["mailbox_id"])
+        return status
 
     def epoch(self, group_id: str) -> int:
         info = self.group_info(group_id)
