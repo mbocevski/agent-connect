@@ -2363,18 +2363,22 @@ def _leave_seen(rng: random.Random, epoch: int) -> str:
     tried or not, and the shapes a corrupt one could have."""
     at = START - rng.choice([0, 30, 60, 90, 200])
     tried = START - rng.choice([0, 30, 59, 61, 120])
+    # Two of the members' mailboxes, and one that is gone.
+    first = {"m2": at, "m3": at + 20, "gone": at}
     return rng.choice(
         [
             "",
             "",
+            json.dumps({"epoch": epoch, "first": first}),
+            json.dumps({"epoch": epoch, "first": first}),
+            json.dumps({"epoch": epoch, "first": first, "tried": tried}),
+            json.dumps({"epoch": epoch, "first": first, "tried": tried}),
+            json.dumps({"epoch": epoch - 1, "first": first, "tried": tried}),
+            json.dumps({"epoch": epoch - 1, "first": first, "tried": tried}),
+            json.dumps({"epoch": float(epoch), "first": {"m2": str(at)}, "x": 1}),
+            json.dumps({"epoch": epoch, "first": {"m3": at + 0.5}, "tried": float(tried)}),
+            json.dumps({"epoch": epoch, "first": first, "tried": True}),
             json.dumps({"epoch": epoch, "at": at}),
-            json.dumps({"epoch": epoch, "at": at}),
-            json.dumps({"epoch": epoch, "at": at, "tried": tried}),
-            json.dumps({"epoch": epoch, "at": at, "tried": tried}),
-            json.dumps({"epoch": epoch - 1, "at": at, "tried": tried}),
-            json.dumps({"epoch": float(epoch), "at": str(at), "x": 1}),
-            json.dumps({"epoch": epoch, "at": at + 0.5, "tried": float(tried)}),
-            json.dumps({"epoch": epoch, "at": at, "tried": True}),
             "[1]",
             "null",
         ]
@@ -2418,7 +2422,10 @@ def _scripted_leaves(base: dict[str, Any]) -> list[dict[str, Any]]:
     """Paths the random cases rarely reach: the lowest staying instance
     committing at once, the second one waiting out its grace and then
     committing, a commit tried already, and the owner's kept instance,
-    whose own leave was dropped, committing and blocked."""
+    whose own leave was dropped, committing and blocked. And a leave seen in
+    an earlier epoch: its wait goes on, a try in that epoch doesn't count, it
+    is remembered between two proposals and forgotten with its leaf, and one
+    seen later than now waits from now."""
     leaves = [
         {
             "identity": "ac:v0:alice",
@@ -2440,7 +2447,8 @@ def _scripted_leaves(base: dict[str, Any]) -> list[dict[str, Any]]:
         "now": START,
     }
     kv = {f"leaving/{GROUP}": "", f"leave_blocked/{GROUP}": "", f"leaving_since/{GROUP}": "7"}
-    seen = {"epoch": 3, "at": START - 60}
+    seen: dict[str, Any] = {"epoch": 3, "first": {"m3": START - 60}}
+    before = seen | {"epoch": 2}
     owner_kv = kv | {f"leaving/{GROUP}": "1", f"leave_seen/{GROUP}": json.dumps(seen)}
     owner_kept = common | {
         "op": "leave_proposed",
@@ -2456,15 +2464,29 @@ def _scripted_leaves(base: dict[str, Any]) -> list[dict[str, Any]]:
     twin = {**leaves[0], "mailbox_id": "m5", "leaf_index": 1}
     bad_intent = {"kind": "commit", "group_id": GROUP, "payload": {"intent": "x"}}
     proposals = {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "proposals"}}}
-    no_at = json.dumps({"epoch": 3, "tried": START})
+    unseen = json.dumps({"epoch": 3, "tried": START})
     due = common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen)}}
+
+    def with_seen(pending: list[int], record: dict[str, Any]) -> dict[str, Any]:
+        text = json.dumps(record)
+        return common | {"pending_leaves": pending, "kv": kv | {f"leave_seen/{GROUP}": text}}
+
     return [
+        with_seen([2], before),
+        with_seen([2], before | {"tried": START - 10}),
+        with_seen([2], before | {"first": {"m3": START - 30}}),
+        with_seen([0, 2], before | {"first": {"m3": START - 90, "m2": START - 5}}),
+        with_seen([], before),
+        with_seen([], before | {"first": {"gone": START - 60}}),
+        with_seen([], before | {"first": {"gone": START - 60, "m2": START - 60}}),
+        with_seen([2], before | {"first": {"m3": START + 9000}}),
+        with_seen([2], seen | {"tried": START + 9000}),
         # A leaf index the core repeats: this instance's turn is its first.
         common
         | {
             "leaves": [twin, *leaves],
             "pending_leaves": [2],
-            "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen | {"at": START - 70})},
+            "kv": kv | {f"leave_seen/{GROUP}": json.dumps(seen | {"first": {"m3": START - 70}})},
         },
         # An old try doesn't bring this instance's turn forward.
         common
@@ -2473,7 +2495,7 @@ def _scripted_leaves(base: dict[str, Any]) -> list[dict[str, Any]]:
             "kv": kv
             | {
                 f"leave_seen/{GROUP}": json.dumps(
-                    {"epoch": 3, "at": START - 30, "tried": START - 200}
+                    {"epoch": 3, "first": {"m3": START - 30}, "tried": START - 200}
                 )
             },
         },
@@ -2482,12 +2504,12 @@ def _scripted_leaves(base: dict[str, Any]) -> list[dict[str, Any]]:
         due | {"outbox": [bad_intent]},
         due | {"outbox": [proposals, bad_intent]},
         due | {"outbox": [{**bad_intent, "group_id": "g2"}]},
-        common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": no_at}},
+        common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": unseen}},
         common | {"pending_leaves": [2], "kv": kv | {f"leave_seen/{GROUP}": "{"}},
         common
         | {
             "pending_leaves": [2],
-            "kv": kv | {f"leave_seen/{GROUP}": json.dumps({"epoch": 3, "at": "x"})},
+            "kv": kv | {f"leave_seen/{GROUP}": json.dumps({"epoch": 3, "first": "x"})},
         },
         common
         | {

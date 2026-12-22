@@ -2006,7 +2006,12 @@ Notes on the table:
   of its next commit, and members SHOULD commit pending leaves promptly. So
   that members don't race each other into conflicts, the member that
   commits them is the one with the lowest leaf index among those not
-  themselves leaving. A
+  themselves leaving. If it doesn't, the others SHOULD step in one after the
+  other, by leaf index (the reference daemon has each wait 60 s for the one
+  before it). Each member counts that wait from when it first saw the leave,
+  not from the start of the epoch: a leave proposed again after a commit is
+  the same leave until its leaf is gone. Otherwise a member that commits
+  often, without the leave, could hold it up for good. A
   self-Remove is allowed for any member, except the owner's last instance.
   The leaving member sends `control.leave` (§7.3) immediately before its
   proposal; membership changes only with the commit.

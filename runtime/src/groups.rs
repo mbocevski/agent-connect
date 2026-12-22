@@ -2025,10 +2025,6 @@ fn proposals_queued<H: FollowupHost + ?Sized>(
     Ok(false)
 }
 
-fn corrupt_seen() -> GroupError {
-    GroupError::Corrupt("kv.leave_seen".into())
-}
-
 /// A commit summary's epoch, as the Python's `int(summary["epoch"])`: one
 /// missing or not an integer is a corrupt summary, which fails alone.
 fn summary_epoch(summary: &Json) -> Result<i64, GroupError> {
@@ -2044,15 +2040,95 @@ fn leaf_of(m: &Json) -> Result<i64, GroupError> {
         .ok_or_else(|| GroupError::Corrupt("a leaf without its index".into()))
 }
 
+/// The `leave_seen` record (`leaves_seen`).
+struct LeavesSeen {
+    epoch: i64,
+    /// When this instance first saw each leave, by the leaver's mailbox. A
+    /// leave whose proposal ended with its epoch is kept, since it may be
+    /// proposed again, until its leaf is gone.
+    first: Vec<(String, i64)>,
+    /// This instance's last try to commit them, in `epoch` only.
+    tried: Option<i64>,
+}
+
+impl LeavesSeen {
+    /// The record in `text`, brought up to date. What can't be read was
+    /// never seen.
+    fn read(
+        text: &str,
+        leaves: &[Json],
+        leaving: &[i64],
+        epoch: i64,
+        now: i64,
+    ) -> Result<Self, GroupError> {
+        // Python's `type(v) is int`: neither a bool nor a float is one. And
+        // never later than now: a clock set back must not hold a leave up.
+        let time = |v: &Json| match v {
+            Json::Number(n) => n.as_i64().map(|at| at.min(now)),
+            _ => None,
+        };
+        let mailbox = |m: &Json| match m.get("mailbox_id") {
+            Some(Json::String(who)) => Ok(who.clone()),
+            _ => Err(GroupError::Corrupt("a leaf without its mailbox".into())),
+        };
+        let here: Vec<String> = leaves.iter().map(mailbox).collect::<Result<_, _>>()?;
+        let old =
+            crate::pyjson::loads(text.as_bytes(), crate::limits::MAX_DEPTH).unwrap_or(Json::Null);
+        let mut first: Vec<(String, i64)> = match old.get("first") {
+            Some(Json::Object(before)) => before
+                .iter()
+                .filter(|(who, _)| here.contains(who))
+                .filter_map(|(who, at)| Some((who.clone(), time(at)?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (m, who) in leaves.iter().zip(here) {
+            if leaving.contains(&leaf_of(m)?) && !first.iter().any(|(w, _)| *w == who) {
+                first.push((who, now));
+            }
+        }
+        let current = old
+            .get("epoch")
+            .is_some_and(|e| py_eq(e, &Json::Number(epoch.into())));
+        let tried = old.get("tried").filter(|_| current).and_then(time);
+        Ok(Self {
+            epoch,
+            first,
+            tried,
+        })
+    }
+
+    /// As it is stored: empty once no leave is remembered.
+    fn record(&self) -> String {
+        if self.first.is_empty() {
+            return String::new();
+        }
+        let first = self
+            .first
+            .iter()
+            .map(|(who, at)| (who.clone(), Json::Number((*at).into())))
+            .collect();
+        let mut seen = object(vec![
+            ("epoch", Json::Number(self.epoch.into())),
+            ("first", Json::Object(first)),
+        ]);
+        if let Some(tried) = self.tried {
+            set(&mut seen, "tried", Json::Number(tried.into()));
+        }
+        crate::pyjson::dumps(&seen)
+    }
+}
+
 /// Commit the group's pending leaves if this instance is the one to
 /// (`check_leaves`): the lowest leaf not itself leaving at once, the next
-/// one after [`LEAVE_COMMIT_GRACE_SECS`], and so on, counted from when the
-/// epoch's first leave proposal reached this instance. When to check
-/// again, or `None`.
+/// one after [`LEAVE_COMMIT_GRACE_SECS`], and so on, counted from when this
+/// instance first saw one of them, in whatever epoch: a member that commits
+/// often without the leave can't restart the wait. When to check again, or
+/// `None`.
 ///
 /// # Errors
 ///
-/// The store's or the core's, or a `leave_seen` record that can't be read.
+/// The store's or the core's.
 pub fn check_leaves<H: FollowupHost + ?Sized>(
     host: &H,
     group_id: &str,
@@ -2064,32 +2140,22 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
     }
     let key = format!("leave_seen/{group_id}");
     let pending = host.pending_leaves(group_id)?;
-    if pending.is_empty() {
-        if !host.kv(&key)?.unwrap_or_default().is_empty() {
-            host.kv_set(&key, "")?;
-        }
+    let text = host.kv(&key)?.unwrap_or_default();
+    if pending.is_empty() && text.is_empty() {
         return Ok(None);
     }
     let now = InviteHost::now(host);
     let epoch = host.epoch(group_id)?;
-    let text = host.kv(&key)?.filter(|t| !t.is_empty());
-    let mut seen = match text {
-        Some(t) => crate::pyjson::loads(t.as_bytes(), crate::limits::MAX_DEPTH)
-            .map_err(|_| corrupt_seen())?,
-        None => Json::Null,
-    };
-    let current = seen
-        .get("epoch")
-        .is_some_and(|e| py_eq(e, &Json::Number(epoch.into())));
-    if !current {
-        seen = object(vec![
-            ("epoch", Json::Number(epoch.into())),
-            ("at", Json::Number(now.into())),
-        ]);
-        host.kv_set(&key, &crate::pyjson::dumps(&seen))?;
-    }
-    let leaving_leaves: Vec<i64> = pending.iter().map(leaf_of).collect::<Result<_, _>>()?;
     let leaves = host.leaves(group_id)?;
+    let leaving_leaves: Vec<i64> = pending.iter().map(leaf_of).collect::<Result<_, _>>()?;
+    let mut seen = LeavesSeen::read(&text, &leaves, &leaving_leaves, epoch, now)?;
+    let kept = seen.record();
+    if kept != text {
+        host.kv_set(&key, &kept)?;
+    }
+    if pending.is_empty() {
+        return Ok(None);
+    }
     let mut candidates: Vec<i64> = Vec::new();
     for m in &leaves {
         let leaf = leaf_of(m)?;
@@ -2107,16 +2173,21 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
         // (The owner's kept instance, whose leave was dropped, commits.)
         return Ok(None);
     }
-    let at = seen.get("at").and_then(py_int).ok_or_else(corrupt_seen)?;
-    let turn = i64::try_from(position).map_err(|_| corrupt_seen())?;
-    let mut due = at.saturating_add(turn.saturating_mul(LEAVE_COMMIT_GRACE_SECS));
-    // Python's isinstance(tried, int): a bool is one, a float isn't.
-    let tried = match seen.get("tried") {
-        Some(Json::Bool(b)) => Some(i64::from(*b)),
-        Some(Json::Number(n)) => n.as_i64(),
-        _ => None,
-    };
-    if let Some(tried) = tried {
+    let mut first = now;
+    for m in &leaves {
+        if leaving_leaves.contains(&leaf_of(m)?)
+            && let Some((_, at)) = seen
+                .first
+                .iter()
+                .find(|(who, _)| is(m.get("mailbox_id"), who))
+        {
+            first = first.min(*at);
+        }
+    }
+    let turn = i64::try_from(position)
+        .map_err(|_| GroupError::Corrupt("more leaves than turns".into()))?;
+    let mut due = first.saturating_add(turn.saturating_mul(LEAVE_COMMIT_GRACE_SECS));
+    if let Some(tried) = seen.tried {
         due = due.max(tried.saturating_add(LEAVE_COMMIT_GRACE_SECS));
     }
     if now < due {
@@ -2125,8 +2196,8 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
     if !proposals_queued(host, group_id)? {
         let intent = object(vec![("type", Json::String("proposals".into()))]);
         host.enqueue("commit", Some(group_id), &object(vec![("intent", intent)]))?;
-        set(&mut seen, "tried", Json::Number(now.into()));
-        host.kv_set(&key, &crate::pyjson::dumps(&seen))?;
+        seen.tried = Some(now);
+        host.kv_set(&key, &seen.record())?;
     }
     // Check again later: the commit may lose a race or fail.
     Ok(Some(now.saturating_add(LEAVE_COMMIT_GRACE_SECS)))
