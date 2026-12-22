@@ -73,7 +73,7 @@ from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLockedError, KeystoreError
 from agentconnect.relay import unb64
-from agentconnect.store import SchemaTooNewError
+from agentconnect.runtime import SchemaTooNewError
 from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.

@@ -59,7 +59,7 @@ from agentconnect.limits import (
 from agentconnect.schemas import NON_CONTENT_KINDS
 
 if TYPE_CHECKING:
-    from agentconnect.store import Store
+    from agentconnect.store import Store  # noqa: TID251 - the type the runtime hands it
 
 # SPEC 7.3: controls only a human-originated message may carry.
 HUMAN_ONLY_KINDS = frozenset({"control.resume"})

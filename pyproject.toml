@@ -41,7 +41,8 @@ known-first-party = [
 # ADR-005: everything outside the runtime (the CLI, agentconnectd, the SDK,
 # the MCP host, the safety policy) uses it through its package root only.
 # The runtime itself, tests, the harness and the reference generator may
-# reach into it.
+# reach into it. The Python store is the runtime's too: an adapter or a host
+# that opened daemon.sqlite3 itself would write past the runtime that owns it.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "agentconnect.runtime.agent".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.api".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
@@ -63,6 +64,7 @@ known-first-party = [
 "agentconnect.runtime.succession".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.tier".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.trust".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
+"agentconnect.store".msg = "the store is the runtime's: an adapter takes what it needs through its hooks, a host from agentconnect.runtime"
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S101", "S603", "S607", "PLR2004", "TID251"]
