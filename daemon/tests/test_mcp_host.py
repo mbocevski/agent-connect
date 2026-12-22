@@ -414,6 +414,41 @@ def test_a_call_the_relay_never_answers_does_not_hold_up_the_exit(
     DataDirLock(config.data_dir).release()
 
 
+@pytest.mark.parametrize("relay", ["wss://relay.example.org", "ws://127.0.0.1:9/"])
+def test_without_ca_certificates_only_a_relay_that_needs_them_is_refused(
+    tmp_path: Path, relay: str
+) -> None:
+    """The real command on a system without root certificates, such as a slim
+    container: one line that says what to do, and exit 2. A plain relay on this
+    machine needs none, so there the session starts, as it ends with stdin."""
+    config = tmp_path / "config.toml"
+    config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
+    nowhere = str(tmp_path / "none")
+    command = [sys.executable, "-c", "from agentconnect.cli import app; app()", "mcp"]
+    command += ["--data-dir", str(tmp_path / "data"), "--relay", relay, "--config", str(config)]
+    done = subprocess.run(
+        command,
+        env={**os.environ, "AC_DATA_DIR": "", "SSL_CERT_FILE": nowhere, "SSL_CERT_DIR": nowhere},
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    lines = done.stderr.splitlines()
+    if relay.startswith("ws://"):
+        assert done.returncode == 0, done.stderr
+        assert "no_ca_certificates" in {json.loads(line)["event"] for line in lines}
+    else:
+        assert done.returncode == 2, done.stderr
+        assert lines[-1].endswith(
+            "refusing to start: no CA certificates found: "
+            "install ca-certificates or set SSL_CERT_FILE"
+        )
+        assert "Traceback" not in done.stderr
+        DataDirLock(tmp_path / "data").release()
+
+
 def test_what_the_node_logs_goes_to_the_log_file(tmp_path: Path) -> None:
     """The real command: the runtime it hosts logs where the server does
     (``--log-file``, else stderr), one JSON line per record."""

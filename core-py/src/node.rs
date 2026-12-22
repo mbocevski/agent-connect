@@ -394,7 +394,7 @@ impl Opening<'_> {
         };
         let opened = py.detach(|| {
             let _entered = rt().enter();
-            let transport = NativeTransport::new().map_err(|_| None)?;
+            let transport = NativeTransport::for_relay(&config.relay_url).map_err(Err)?;
             let (timer, transport) = (Arc::new(timer), Arc::new(transport));
             match keys {
                 Some(keys) => RustNode::open(&config, keys, clock, timer, transport, options),
@@ -402,12 +402,13 @@ impl Opening<'_> {
                 // directory's lock; never anything in its place.
                 None => RustNode::open_configured(&config, clock, timer, transport, options),
             }
-            .map_err(Some)
+            .map_err(Ok)
         });
         let node = match opened {
             Ok(node) => node,
-            Err(Some(e)) => return Err(open_error(py, &e, &config.data_dir)),
-            Err(None) => return Err(PyRuntimeError::new_err("no transport")),
+            Err(Ok(e)) => return Err(open_error(py, &e, &config.data_dir)),
+            // What to do about it, as for a config the node refuses.
+            Err(Err(e)) => return Err(PyValueError::new_err(e.to_string())),
         };
         let node = Arc::new(node);
         let router = Router::new(Arc::clone(&node));

@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use agentconnect_runtime::ownerfile::public_addresses;
 use agentconnect_runtime::platform::{
-    HttpRequest, MemoryPinnedTransport, NativeTransport, PinnedTransport, TransportError,
+    HttpRequest, MemoryPinnedTransport, NativeTransport, PinnedTransport, Transport, TransportError,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -373,4 +373,36 @@ async fn the_native_resolver_answers_an_address_literal_without_a_lookup() {
         net.resolve("::1", 443).await.unwrap(),
         ["::1".parse::<IpAddr>().unwrap()]
     );
+}
+
+/// Without a root certificate to trust, nothing that needs TLS is dialled,
+/// by any of the three ways, and the refusal says what to do; plain HTTP on
+/// loopback goes on.
+#[tokio::test]
+async fn without_roots_a_tls_connection_is_refused_before_it_is_dialled() {
+    let net = NativeTransport::with_roots(rustls::RootCertStore::empty());
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = silent.local_addr().unwrap();
+    let localhost = at.ip();
+    // An upper-case scheme is one too.
+    for scheme in ["https", "HTTPS"] {
+        let url = format!("{scheme}://{at}/");
+        let direct = net.request(get(url.clone())).await;
+        let pinned = net.request_to(get(url), localhost, 1024, LONG).await;
+        assert_eq!(direct.unwrap_err(), TransportError::NoRoots);
+        assert_eq!(pinned.unwrap_err(), TransportError::NoRoots);
+    }
+    let ws = net.connect(&format!("wss://{at}/")).await;
+    assert_eq!(ws.map(|_| ()).unwrap_err(), TransportError::NoRoots);
+    let dialled = tokio::time::timeout(std::time::Duration::from_millis(1), silent.accept()).await;
+    assert!(dialled.is_err(), "nothing was dialled");
+
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = plain.local_addr().unwrap().port();
+    let _heard = serve(plain, ok("{}"));
+    let answer = net
+        .request(get(format!("http://127.0.0.1:{port}/")))
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 200);
 }

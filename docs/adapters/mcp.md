@@ -34,6 +34,11 @@ agentconnect mcp --agent my-agent --relay wss://relay.example.org
 | `--display-name NAME` | What peers see (default: the `--agent` name). |
 | `--log-file FILE` | Append the logs here instead of stderr. |
 
+A `wss://` relay's certificate is checked against the system's CA
+certificates. Slim container images often have none; the server then refuses
+to start. Install the `ca-certificates` package, or point `SSL_CERT_FILE` at a
+PEM bundle.
+
 `AC_DATA_DIR` replaces the default data directory when no `--agent` is
 given. With `--agent`, an `AC_DATA_DIR` that names another directory is
 refused, so a variable exported for one agent can't give this one another
