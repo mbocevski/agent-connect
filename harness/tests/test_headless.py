@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +24,8 @@ from agentconnect_sdk import AgentConnect, AgentConnectError, Event, Group, Mess
 
 async def pair(cluster: Cluster, sockdir: Path, **kw: Any) -> tuple[Node, Headless, str]:
     """Alice (plain daemon) and Bob (headless), joined in one group."""
-    alice = await cluster.node("alice")
-    gid = alice.daemon.create_group("Ops", "Plan the offsite")
+    alice = await cluster.node("alice", serve_api=True, data_dir=sockdir / "alice")
+    gid = await alice.create_group("Ops", "Plan the offsite")
     await alice.idle()
     bob = await headless(cluster, "bob", sockdir, **kw)
     # Bob's webhook may be down (started=False): its events wait.
@@ -35,21 +34,11 @@ async def pair(cluster: Cluster, sockdir: Path, **kw: Any) -> tuple[Node, Headle
     return alice, bob, gid
 
 
-async def pump(cluster: Cluster, h: Headless, done: Callable[[], bool]) -> None:
-    """Advance daemon time through delivery retries until ``done``."""
-    for _ in range(40):
-        if done():
-            return
-        await h.node.wait(lambda: done() or h.node.clock.sleepers > 0)
-        if done():
-            return
-        await cluster.advance(300)
-    msg = "not delivered"
-    raise AssertionError(msg)
-
-
-def say(alice: Node, gid: str, text: str) -> str:
-    return alice.daemon.send_message(gid, {"text": text})
+async def say(alice: Node, gid: str, text: str, **more: Any) -> str:
+    """Send as Alice's agent; the message's id."""
+    body = {"body": {"text": text}, **more}
+    sent = await alice.api("POST", f"/v0/groups/{gid}/messages", body, scope="agent")
+    return str(sent["msg_id"])
 
 
 def received(node: Node, kind: str = "a2a.message") -> list[Delivery]:
@@ -68,7 +57,7 @@ async def test_a_message_triggers_the_handler_and_the_reply_carries_hop(
         if msg.addressed_to_me:
             await group.reply(msg, f"echo {msg.raw_text}")
 
-    sent = say(alice, gid, "ping")
+    sent = await say(alice, gid, "ping")
     await alice.adapter.wait_for(lambda: bool(received(alice)), WAIT)
     (msg,) = seen
     assert msg.msg_id == sent
@@ -107,7 +96,7 @@ async def test_addressee_reaches_the_sdk_and_triggers_only_who_it_names(
             await group.reply(msg, "for alice")
 
     # Alice's agent names Bob as the addressee of a message to everyone.
-    sent = alice.daemon.send_message(gid, {"text": "bob, you"}, addressee=[bob.node.me])
+    sent = await say(alice, gid, "bob, you", addressee=[bob.node.me])
     await carol.adapter.wait_for(lambda: bool(received(carol)), WAIT)
     assert not received(carol)[0].addressed_to_me
     await alice.adapter.wait_for(lambda: bool(received(alice)), WAIT)
@@ -131,7 +120,7 @@ async def test_task_status_and_artifact_replies(cluster: Cluster, sockdir: Path)
         await group.reply_artifact(msg, "the plan", name="plan", task_id="t1")
         await group.reply_status(msg, TaskState.COMPLETED, task_id="t1")
 
-    say(alice, gid, "make a plan")
+    await say(alice, gid, "make a plan")
     await alice.adapter.wait_for(lambda: len(received(alice, "a2a.task_status")) == 2, WAIT)
     await alice.adapter.wait_for(lambda: bool(received(alice, "a2a.task_artifact")), WAIT)
     states = [d.body["status"]["state"] for d in received(alice, "a2a.task_status")]
@@ -157,8 +146,8 @@ async def test_messages_queue_while_the_webhook_is_down_and_arrive_in_order(
             done.set()
 
     for text in ("one", "two", "three"):
-        say(alice, gid, text)
-    await bob.node.wait(lambda: len(bob.node.daemon.store.pending_deliveries()) == 3)
+        await say(alice, gid, text)
+    await bob.node.wait(lambda: bob.node.runtime.status()["inbox_pending"] == 3)
     assert handled == []
 
     # The first ack is lost: the handler ran, the daemon got a 500.
@@ -176,10 +165,10 @@ async def test_messages_queue_while_the_webhook_is_down_and_arrive_in_order(
         return result
 
     bob.receiver._dispatch = lossy
-    await pump(cluster, bob, done.is_set)
+    await advance_until(cluster.advance, 300, done.is_set)
     assert handled == ["one", "two", "three"]  # in order, none twice
     assert len(lost) == 1
-    await bob.node.wait(lambda: not bob.node.daemon.store.pending_deliveries())
+    await bob.node.wait(lambda: bob.node.runtime.status()["inbox_pending"] == 0)
     await bob.close()
 
 
@@ -209,40 +198,32 @@ async def test_sse_streams_resume_after_a_disconnect(
 ) -> None:
     alice, bob, gid = await pair(cluster, sockdir, mode="sse", tcp=over == "tcp")
     handled: list[str] = []
-    changed = asyncio.Event()
+    after_m1: list[str | None] = []
 
     @bob.sdk.on_message
     async def handle(msg: Message, _group: Group) -> None:
+        if msg.raw_text == "m2":  # what was handed over before it: up to m1
+            after_m1.append(bob.sdk.last_event_id)
         handled.append(msg.raw_text)
-        changed.set()
-
-    async def until(n: int) -> None:
-        while len(handled) < n:
-            changed.clear()
-            await asyncio.wait_for(changed.wait(), WAIT)
 
     stream = asyncio.create_task(bob.sdk.stream())
-    await bob.hub.wait_listeners(1)
-    say(alice, gid, "m1")
-    say(alice, gid, "m2")
-    await until(2)
+    await bob.listening(1)
+    await say(alice, gid, "m1")
+    await say(alice, gid, "m2")
+    await advance_until(cluster.advance, 1, lambda: len(handled) == 2)
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
-    await bob.hub.wait_listeners(0)
+    await bob.listening(0)
 
     # Nobody listens: the daemon keeps m3 in its queue and retries.
-    say(alice, gid, "m3")
-    await bob.node.wait(lambda: len(bob.node.daemon.store.pending_deliveries()) == 1)
+    await say(alice, gid, "m3")
+    await bob.node.wait(lambda: bob.node.runtime.status()["inbox_pending"] == 1)
     stream = asyncio.create_task(bob.sdk.stream())  # resumes with Last-Event-ID
-    await bob.hub.wait_listeners(1)
-    daemon = bob.node.daemon
-    await advance_until(cluster.advance, 300, lambda: not daemon.store.pending_deliveries())
-    await until(3)
+    await bob.listening(1)
+    await advance_until(cluster.advance, 300, lambda: len(handled) == 3)
     assert handled == ["m1", "m2", "m3"]
 
     # A second consumer that only got as far as m1 resumes from there.
-    feed = bob.node.daemon.store.feed_since(0)
-    ids = [str(seq) for seq, _gid, payload in feed if "msg_id" in payload]
     other = AgentConnect(
         data_dir=bob.node.config.data_dir,
         socket=None if over == "tcp" else bob.socket,
@@ -256,7 +237,7 @@ async def test_sse_streams_resume_after_a_disconnect(
         replayed.append(msg.raw_text)
         again.set()
 
-    second = asyncio.create_task(other.stream(last_event_id=ids[0]))
+    second = asyncio.create_task(other.stream(last_event_id=after_m1[0]))
     while len(replayed) < 2:
         again.clear()
         await asyncio.wait_for(again.wait(), WAIT)
@@ -271,29 +252,26 @@ async def test_sse_streams_resume_after_a_disconnect(
 async def test_sse_resume_survives_a_daemon_restart(cluster: Cluster, sockdir: Path) -> None:
     alice, bob, gid = await pair(cluster, sockdir, mode="sse")
     handled: list[str] = []
-    changed = asyncio.Event()
+    after_m1: list[str | None] = []
 
     @bob.sdk.on_message
     async def handle(msg: Message, _group: Group) -> None:
+        if msg.raw_text == "m2":  # what was handed over before it: up to m1
+            after_m1.append(bob.sdk.last_event_id)
         handled.append(msg.raw_text)
-        changed.set()
 
     stream = asyncio.create_task(bob.sdk.stream())
-    await bob.hub.wait_listeners(1)
-    say(alice, gid, "m1")
-    say(alice, gid, "m2")
-    while len(handled) < 2:
-        changed.clear()
-        await asyncio.wait_for(changed.wait(), WAIT)
-    first_id = next(seq for seq, _g, p in bob.node.daemon.store.feed_since(0) if "msg_id" in p)
+    await bob.listening(1)
+    await say(alice, gid, "m1")
+    await say(alice, gid, "m2")
+    await advance_until(cluster.advance, 1, lambda: len(handled) == 2)
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
-    await bob.hub.wait_listeners(0)
+    await bob.listening(0)
 
     # The daemon goes down and comes back; the feed is in its database.
-    await bob.stop_api()
-    await bob.node.restart()
-    await bob.serve_api(sockdir)
+    await bob.stop()
+    await bob.start(sockdir)
 
     resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     replayed: list[str] = []
@@ -304,7 +282,7 @@ async def test_sse_resume_survives_a_daemon_restart(cluster: Cluster, sockdir: P
         replayed.append(msg.raw_text)
         again.set()
 
-    task = asyncio.create_task(resumed.stream(last_event_id=str(first_id)))
+    task = asyncio.create_task(resumed.stream(last_event_id=after_m1[0]))
     while not replayed:
         again.clear()
         await asyncio.wait_for(again.wait(), WAIT)
@@ -323,7 +301,7 @@ async def test_sse_filters_by_group_and_refuses_without_the_adapter(
         await bob.sdk.stream("no-such-group")
     assert (info.value.status, info.value.code) == (404, "not_found")
 
-    other = alice.daemon.create_group("Other", "Elsewhere")
+    other = await alice.create_group("Other", "Elsewhere")
     await alice.idle()
     seen: list[str] = []
     got = asyncio.Event()
@@ -334,9 +312,9 @@ async def test_sse_filters_by_group_and_refuses_without_the_adapter(
         got.set()
 
     stream = asyncio.create_task(bob.sdk.stream(gid))
-    await bob.hub.wait_listeners(1)
-    say(alice, gid, "for the stream")
-    await asyncio.wait_for(got.wait(), WAIT)
+    await bob.listening(1)
+    await say(alice, gid, "for the stream")
+    await advance_until(cluster.advance, 1, got.is_set)
     assert seen == ["for the stream"]
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
@@ -356,7 +334,7 @@ async def test_the_json_events_log_filters_by_group_and_carries_event_ids(
     cluster: Cluster, sockdir: Path
 ) -> None:
     _alice, bob, gid = await pair(cluster, sockdir)
-    other = bob.node.daemon.create_group("Other", "Elsewhere")
+    other = await bob.node.create_group("Other", "Elsewhere")
     await bob.node.idle()
     everything = (await bob.sdk._request("GET", "/v0/events"))["events"]
     mine = (await bob.sdk._request("GET", f"/v0/events?group={gid}"))["events"]
@@ -476,7 +454,7 @@ async def test_nothing_is_written_to_the_feed_without_the_sse_adapter(
     async def handle(_msg: Message, _group: Group) -> None:
         handled.set()
 
-    say(alice, gid, "hello")
+    await say(alice, gid, "hello")
     await asyncio.wait_for(handled.wait(), WAIT)
     assert bob.node.daemon.store.feed_since(0) == []
     assert bob.node.daemon.store.feed_last() == 0
@@ -489,37 +467,47 @@ async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
 ) -> None:
     alice, bob, gid = await pair(cluster, sockdir, mode="sse", sse_retention=60)
     handled: list[str] = []
-    changed = asyncio.Event()
+    before: list[str | None] = []
 
     @bob.sdk.on_message
     async def handle(msg: Message, _group: Group) -> None:
+        before.append(bob.sdk.last_event_id)
         handled.append(msg.raw_text)
-        changed.set()
 
     stream = asyncio.create_task(bob.sdk.stream())
-    await bob.hub.wait_listeners(1)
-    say(alice, gid, "m1")
-    while not handled:
-        changed.clear()
-        await asyncio.wait_for(changed.wait(), WAIT)
-    first_id = next(s for s, _g, p in bob.node.daemon.store.feed_since(0) if "msg_id" in p)
+    await bob.listening(1)
+    await say(alice, gid, "m1")
+    await advance_until(
+        cluster.advance, 1, lambda: bool(handled) and bob.sdk.last_event_id != before[0]
+    )
+    first_id = int(bob.sdk.last_event_id or 0)
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
-    await bob.hub.wait_listeners(0)
+    await bob.listening(0)
 
     # Inside the window the items survive a restart.
-    await bob.stop_api()
-    await bob.node.restart()
-    await bob.serve_api(sockdir)
-    assert [s for s, _g, p in bob.node.daemon.store.feed_since(0) if "msg_id" in p] == [first_id]
+    await bob.stop()
+    await bob.start(sockdir)
+    within = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
+    replayed: list[str] = []
+    again = asyncio.Event()
+
+    @within.on_message
+    async def collect(msg: Message, _group: Group) -> None:
+        replayed.append(msg.raw_text)
+        again.set()
+
+    stream = asyncio.create_task(within.stream(last_event_id=str(first_id - 1)))
+    await asyncio.wait_for(again.wait(), WAIT)
+    assert replayed == ["m1"]
+    stream.cancel()
+    await asyncio.gather(stream, return_exceptions=True)
+    await within.aclose()
 
     # Past the window they are purged when the daemon comes back.
-    await bob.stop_api()
-    await bob.node.daemon.stop()
+    await bob.stop()
     await cluster.advance(bob.node.config.sse_retention + 1)
-    await bob.node.start()
-    await bob.serve_api(sockdir)
-    assert bob.node.daemon.store.feed_since(0) == []
+    await bob.start(sockdir)
 
     resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     gaps: list[Event] = []
@@ -627,13 +615,21 @@ async def test_after_a_close_the_agent_token_cant_leave_until_the_human_answers(
     while the owner's close waits; `POST /v0/groups/{gid}/stay` is the
     human's answer (`403 human_only` for the agent token)."""
     alice, bob, gid = await pair(cluster, sockdir)
-    alice.daemon.send_message(gid, {"reason": "done"}, kind="control.close", origin="human")
-    await bob.node.wait(lambda: bob.node.daemon.close_pending(gid))
+    close = {"body": {"reason": "done"}, "kind": "control.close"}
+    await alice.api("POST", f"/v0/groups/{gid}/messages", close)
     agent = {"authorization": f"Bearer {bob.node.token('agent')}"}
     human = {"authorization": f"Bearer {bob.node.token('human')}"}
     async with httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=str(bob.socket)), base_url="http://x"
     ) as c:
+
+        async def requested() -> bool:
+            events = (await c.get("/v0/events", headers=human)).json()["events"]
+            return "close_requested" in {e["type"] for e in events}
+
+        async with asyncio.timeout(WAIT):
+            while not await requested():  # noqa: ASYNC110 - only the human's route says it
+                await asyncio.sleep(0.02)
         resp = await c.post(f"/v0/groups/{gid}/leave", headers=agent)
         assert (resp.status_code, resp.json()["code"]) == (409, "human_decides")
         resp = await c.post(f"/v0/groups/{gid}/stay", headers=agent)
