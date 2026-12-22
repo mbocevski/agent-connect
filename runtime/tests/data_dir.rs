@@ -320,3 +320,54 @@ fn the_fixtures_identity_loads_from_its_seed() {
     let again = load_identity(&keys, None).unwrap();
     assert_eq!(again.id(), identity.id());
 }
+
+/// A group written into the fixture's MLS database is there when the data
+/// directory is opened again, beside the one it came with, and another key is
+/// still refused.
+#[test]
+fn it_writes_to_an_older_mls_database_and_opens_it_again() {
+    let (dir, keys) = fixture();
+    let want = expected();
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    // Any instance writes and reads: the fixture's own keys aren't committed.
+    let client = |mls, label: &str| {
+        let rng = Rng::for_test(label);
+        let instance = Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, clock.as_ref())
+            .unwrap();
+        Client::new(mls, rng, instance, Arc::clone(&clock) as _).unwrap()
+    };
+    let old = b64_decode(want["group_id"].as_str().unwrap(), "group id").unwrap();
+
+    let writer = client(DataDir::open(dir.path(), &keys).unwrap().mls, "writer");
+    let written = writer
+        .create_group("Written", "to an older database")
+        .unwrap()
+        .group_id()
+        .to_vec();
+    drop(writer);
+
+    let reader = client(DataDir::open(dir.path(), &keys).unwrap().mls, "reader");
+    let new = reader
+        .load_group(&written)
+        .unwrap()
+        .expect("the group written");
+    assert_eq!(new.epoch(), 0);
+    let kept = reader
+        .load_group(&old)
+        .unwrap()
+        .expect("the group it came with");
+    assert_eq!(Some(kept.epoch()), want["epoch"].as_u64());
+    drop(reader);
+
+    keys.put(
+        DB_KEY,
+        DbKey::generate(&Rng::for_test("other")).unwrap().as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        DataDir::open(dir.path(), &keys).err(),
+        Some(StorageError::WrongKey)
+    );
+}
