@@ -11,9 +11,14 @@ use agentconnect_core::rng::Rng;
 use agentconnect_core::{Identity, Invite, InviteMeta, MemoryStore};
 
 use super::*;
+use crate::commit::Refusal;
+use crate::groups::proposal::{ProposalHost, run_proposal};
 use crate::node::outbox::tests::{Memory, connected, next, query, say, write};
-use crate::platform::{Peer, SqlValue};
+use crate::node::proposals::Proposer;
+use crate::outbox::Refused;
+use crate::platform::{ManualTimer, MemoryTransport, Peer, SqlValue, Storage as _};
 use crate::receive::{Dispatching as _, Lookups as _};
+use crate::send::{BoxFuture, Ran, Stop};
 use crate::tokens::HumanDigest;
 
 const TOKEN: &str = "the human's token";
@@ -520,6 +525,136 @@ async fn a_message_whose_kind_is_wrong_isnt_followed() {
     let now = w.forwarded("commit", epoch + 1, "m-now", &sealed);
     w.follow(&now);
     w.over("cannot_follow");
+}
+
+/// The proposal's host, with another member's commit followed at one point
+/// of the build: as the proposal was made, or as it is about to be stored.
+struct Overtaken<'a> {
+    node: &'a Memory,
+    host: Proposer<'a, MemoryTransport, ManualTimer>,
+    gid: Vec<u8>,
+    commit: Mutex<Option<Vec<u8>>>,
+    at_store: bool,
+}
+
+impl Overtaken<'_> {
+    fn point(&self, store: bool) {
+        if store != self.at_store {
+            return;
+        }
+        if let Some(ct) = self.commit.lock().unwrap().take() {
+            let databases = self.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let mut group = core.load_group(&self.gid).unwrap().unwrap();
+            group.process(&core, &ct).unwrap();
+        }
+    }
+}
+
+impl ProposalHost for Overtaken<'_> {
+    fn mailbox(&self) -> &str {
+        self.host.mailbox()
+    }
+    fn epoch(&self, group_id: &str) -> Result<i64, Stop> {
+        self.host.epoch(group_id)
+    }
+    fn leaving(&self, group_id: &str) -> Result<bool, Stop> {
+        self.host.leaving(group_id)
+    }
+    fn owner_must_transfer(&self, group_id: &str) -> Result<bool, Stop> {
+        self.host.owner_must_transfer(group_id)
+    }
+    fn blocked<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
+        self.host.blocked(group_id)
+    }
+    fn members(&self, group_id: &str) -> Result<Vec<Json>, Stop> {
+        self.host.members(group_id)
+    }
+    fn pending_leaves(&self, group_id: &str) -> Result<Vec<Json>, Stop> {
+        self.host.pending_leaves(group_id)
+    }
+    fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop> {
+        let proposed = self.host.propose_leave(group_id);
+        self.point(false);
+        proposed
+    }
+    fn left_epoch(&self, group_id: &str, epoch: i64) -> Result<bool, Stop> {
+        self.host.left_epoch(group_id, epoch)
+    }
+    fn new_msg_id(&self) -> Result<String, Stop> {
+        self.host.new_msg_id()
+    }
+    fn update_outbox(&self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        self.point(true);
+        self.host.update_outbox(seq, payload)
+    }
+    fn request<'a>(
+        &'a self,
+        frame: Json,
+        msg_id: &'a str,
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
+        self.host.request(frame, msg_id)
+    }
+    fn refused(&self, seq: i64, code: &str) -> Refused {
+        self.host.refused(seq, code)
+    }
+    fn on_group_refused<'a>(
+        &'a self,
+        group_id: &'a str,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        self.host.on_group_refused(group_id, code)
+    }
+}
+
+/// An ordinary leave overtaken by a commit while its proposal is built: the
+/// commit asks for no other proposal, as this row isn't built yet, so what
+/// the row sends is made in the new epoch, and says so.
+#[tokio::test]
+async fn an_ordinary_leave_overtaken_while_it_is_built_is_proposed_in_the_new_epoch() {
+    for at_store in [false, true] {
+        let mut w = World::new().await;
+        write(
+            &w.node,
+            &format!(
+                "INSERT INTO kv (key, value) VALUES ('leaving/{}', '1')",
+                w.id
+            ),
+        );
+        let epoch = w.epoch();
+        let ct = w.update()["ct"].as_str().unwrap().to_owned();
+        let (row, group) = {
+            let databases = w.node.databases().unwrap();
+            let read = databases.store().transaction(|tx| {
+                let empty = Json::Object(Vec::new());
+                let seq = outbox::enqueue(tx, "proposal", Some(&w.id), &empty, 0)?;
+                Ok((outbox::get(tx, seq)?, crate::store::groups::get(tx, &w.id)?))
+            });
+            let (row, group) = read.unwrap();
+            (row.unwrap(), group.unwrap())
+        };
+        let host = Overtaken {
+            node: &w.node,
+            host: Proposer::new(&w.node),
+            gid: w.theirs.group_id().to_vec(),
+            commit: Mutex::new(Some(b64_decode(&ct, "ct").unwrap())),
+            at_store,
+        };
+        let relay = async {
+            let frame = next(&mut w.peer).await;
+            let msg_id = &frame["env"]["msg_id"];
+            say(&w.peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            frame["env"].clone()
+        };
+        let (ran, env) = tokio::join!(run_proposal(&host, &row, &group), relay);
+        assert_eq!(ran, Ok(Ran::Done));
+        let ct = b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
+        let sent = (
+            env["epoch"].as_u64().unwrap(),
+            peek_header(&ct).unwrap().epoch,
+        );
+        assert_eq!(sent, (epoch + 1, epoch + 1), "at_store: {at_store}");
+    }
 }
 
 /// A failure of the core that may pass has the message tried again.

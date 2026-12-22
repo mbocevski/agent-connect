@@ -113,19 +113,26 @@ impl ProposalHost for Host<'_> {
             .collect())
     }
 
-    fn propose_leave(&self, group_id: &str) -> Result<Option<Vec<u8>>, Stop> {
+    fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop> {
         self.call(format!("propose_leave:{group_id}"));
         match self.case["propose"].as_str().unwrap() {
             "refused" => Ok(None),
             "transient" => Err(Stop::Transient),
-            _ => Ok(Some(
-                agentconnect_core::encoding::b64_decode(
+            _ => {
+                let proposal = agentconnect_core::encoding::b64_decode(
                     self.case["proposal"].as_str().unwrap(),
                     "proposal",
                 )
-                .unwrap(),
-            )),
+                .unwrap();
+                // The Python reads the epoch next, with nothing in between.
+                Ok(Some((proposal, self.epoch(group_id)?)))
+            }
         }
+    }
+
+    /// Never on the Python's one loop: `node/mismatch_leave/tests.rs` has it.
+    fn left_epoch(&self, _group_id: &str, _epoch: i64) -> Result<bool, Stop> {
+        Ok(false)
     }
 
     fn new_msg_id(&self) -> Result<String, Stop> {

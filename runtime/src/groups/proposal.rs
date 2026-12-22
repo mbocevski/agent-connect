@@ -66,7 +66,16 @@ pub trait ProposalHost {
     /// # Errors
     ///
     /// A failure of the core that may pass (`CoreError`), as a stop.
-    fn propose_leave(&self, group_id: &str) -> Result<Option<Vec<u8>>, Stop>;
+    fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop>;
+
+    /// Whether the core has left `epoch`. A commit may be followed on another
+    /// task between any two of these calls, which Python's one loop rules
+    /// out.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProposalHost::epoch`].
+    fn left_epoch(&self, group_id: &str, epoch: i64) -> Result<bool, Stop>;
 
     /// A new message id (`new_msg_id`).
     ///
@@ -113,52 +122,58 @@ fn epoch_of(env: &Json) -> Option<i64> {
 }
 
 /// Build this epoch's proposal into the row's payload `fields` and store
-/// them (row `seq`): the envelope, or what the row ends with instead.
+/// them (row `seq`): the envelope, or what the row ends with instead. A
+/// commit followed before they were stored found a row that would still
+/// propose in its epoch, and asked for no other: so the row does.
 async fn build<H: ProposalHost + ?Sized>(
     host: &H,
     seq: i64,
     group_id: &str,
     mut fields: Vec<(String, Json)>,
 ) -> Result<Result<Json, Ran>, Stop> {
-    if !host.leaving(group_id)? {
-        return Ok(Err(failed())); // the leave ended meanwhile
-    }
-    if host.owner_must_transfer(group_id)? {
-        host.blocked(group_id).await?;
-        return Ok(Err(failed()));
-    }
-    let own = own_leaf(&host.members(group_id)?, host.mailbox());
-    let pending = host.pending_leaves(group_id)?;
-    if own.is_some()
-        && pending
-            .iter()
-            .any(|m| m.get("leaf_index").and_then(super::py_int) == own)
-    {
-        return Ok(Err(Ran::Done)); // proposed in this epoch already: once is enough
-    }
-    let Some(proposal) = host.propose_leave(group_id)? else {
-        tracing::info!("leave_not_possible");
+    loop {
+        if !host.leaving(group_id)? {
+            return Ok(Err(failed())); // the leave ended meanwhile
+        }
         if host.owner_must_transfer(group_id)? {
             host.blocked(group_id).await?;
+            return Ok(Err(failed()));
         }
-        return Ok(Err(failed()));
-    };
-    let epoch = host.epoch(group_id)?;
-    let env = Json::Object(vec![
-        ("v".into(), Json::Number(0.into())),
-        ("kind".into(), Json::String("proposal".into())),
-        ("group_id".into(), Json::String(group_id.into())),
-        ("epoch".into(), Json::Number(epoch.into())),
-        ("msg_id".into(), Json::String(host.new_msg_id()?)),
-        ("sender".into(), Json::String(host.mailbox().into())),
-        (
-            "ct".into(),
-            Json::String(agentconnect_core::encoding::b64(&proposal)),
-        ),
-    ]);
-    fields.push(("env".into(), env.clone()));
-    host.update_outbox(seq, &Json::Object(fields))?;
-    Ok(Ok(env))
+        let own = own_leaf(&host.members(group_id)?, host.mailbox());
+        let pending = host.pending_leaves(group_id)?;
+        if own.is_some()
+            && pending
+                .iter()
+                .any(|m| m.get("leaf_index").and_then(super::py_int) == own)
+        {
+            return Ok(Err(Ran::Done)); // proposed in this epoch already: once is enough
+        }
+        let Some((proposal, epoch)) = host.propose_leave(group_id)? else {
+            tracing::info!("leave_not_possible");
+            if host.owner_must_transfer(group_id)? {
+                host.blocked(group_id).await?;
+            }
+            return Ok(Err(failed()));
+        };
+        let env = Json::Object(vec![
+            ("v".into(), Json::Number(0.into())),
+            ("kind".into(), Json::String("proposal".into())),
+            ("group_id".into(), Json::String(group_id.into())),
+            ("epoch".into(), Json::Number(epoch.into())),
+            ("msg_id".into(), Json::String(host.new_msg_id()?)),
+            ("sender".into(), Json::String(host.mailbox().into())),
+            (
+                "ct".into(),
+                Json::String(agentconnect_core::encoding::b64(&proposal)),
+            ),
+        ]);
+        fields.push(("env".into(), env.clone()));
+        host.update_outbox(seq, &Json::Object(fields.clone()))?;
+        if !host.left_epoch(group_id, epoch)? {
+            return Ok(Ok(env));
+        }
+        fields.pop();
+    }
 }
 
 /// Send this instance's leave proposal from its outbox row `row` of

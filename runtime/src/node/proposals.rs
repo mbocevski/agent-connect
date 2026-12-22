@@ -124,8 +124,22 @@ impl<T: Transport + 'static, M: Timer + 'static> ProposalHost for Proposer<'_, T
         self.groups(group_id, |h| h.pending_leaves(group_id))
     }
 
-    fn propose_leave(&self, group_id: &str) -> Result<Option<Vec<u8>>, Stop> {
-        Ok(self.core(group_id, |c, g| g.propose_leave(c))?.ok())
+    fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop> {
+        // Both under one lock: the envelope names the epoch the proposal is
+        // made in, whatever commit is followed next.
+        let proposed = self.core(group_id, |c, g| {
+            let epoch = g.epoch();
+            Ok((g.propose_leave(c)?, epoch))
+        })?;
+        let Ok((proposal, epoch)) = proposed else {
+            return Ok(None);
+        };
+        let epoch = i64::try_from(epoch).map_err(|_| Stop::Error("epoch".into()))?;
+        Ok(Some((proposal, epoch)))
+    }
+
+    fn left_epoch(&self, group_id: &str, epoch: i64) -> Result<bool, Stop> {
+        Ok(self.epoch(group_id)? != epoch)
     }
 
     fn new_msg_id(&self) -> Result<String, Stop> {
