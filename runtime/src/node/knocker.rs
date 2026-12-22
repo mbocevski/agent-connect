@@ -853,6 +853,39 @@ mod tests {
         host.wake();
     }
 
+    /// A lapse whose event can't be recorded ends nothing: the knock still
+    /// waits, and the next pass ends it and tells it once.
+    #[tokio::test]
+    async fn a_lapse_that_cant_be_told_ends_nothing() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocker(&cfg);
+        write(
+            &node,
+            "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+             listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, created_at, \
+             status) VALUES ('k-1', 'directory.example.org', 'planner', 'ac:v0:x', 'd', x'00', \
+             'sha', 'unclaimed', 'Me', 'm-1', 0, 3900, 0, 'sent')",
+            &[],
+        );
+        let status = || one(&node, "SELECT status FROM knocks");
+        let told = || {
+            one(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'knock_lapsed'",
+            )
+        };
+        write(&node, "ALTER TABLE events RENAME TO events_away", &[]);
+        node.lapse_sent().unwrap_err();
+        write(&node, "ALTER TABLE events_away RENAME TO events", &[]);
+        assert_eq!(status(), SqlValue::Text("sent".into()), "still waits");
+        node.lapse_sent().unwrap();
+        assert_eq!(status(), SqlValue::Text("lapsed".into()));
+        assert_eq!(told(), SqlValue::Integer(1));
+        node.lapse_sent().unwrap();
+        assert_eq!(told(), SqlValue::Integer(1), "told once");
+        node.stop().await;
+    }
+
     /// A sent knock's row the store can't read is refused, never read as
     /// something else: a listing or a secret that isn't bytes is a corrupt
     /// row, and a knock with no row has no secret.

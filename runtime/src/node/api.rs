@@ -29,6 +29,8 @@ mod send;
 pub use send::Receipt;
 pub mod status;
 pub mod trust;
+#[cfg(test)]
+mod unreadable;
 
 use std::cell::Cell;
 

@@ -184,5 +184,31 @@ mod tests {
         assert_eq!(linked, Err(unreadable()));
         let directory = refused(&|d: &Path| fs::create_dir(d.join(RECORD)).unwrap());
         assert_eq!(directory, Err(unreadable()));
+        let bytes = refused(&|d: &Path| {
+            fs::write(d.join(RECORD), b"file\xff\n").unwrap();
+            fs::set_permissions(d.join(RECORD), fs::Permissions::from_mode(0o600)).unwrap();
+        });
+        assert_eq!(bytes, Err(unreadable()));
+    }
+
+    /// A record that can't be written says so without a path, and leaves
+    /// what was there: whether its temporary name or the record's own is
+    /// taken by a directory, which neither a removal nor a rename replaces.
+    #[test]
+    fn a_record_that_cant_be_written_leaves_what_was_there() {
+        let tmp = format!(".{RECORD}.{}.tmp", std::process::id());
+        for taken in [tmp.as_str(), RECORD] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join(taken)).unwrap();
+            let KeyStoreError::Backend(said) = write(dir.path(), FILE).unwrap_err() else {
+                panic!("{taken}: not the keystore's failure")
+            };
+            assert_eq!(said, "the keystore record couldn't be written", "{taken}");
+            let left: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(left, [taken], "no temporary file is left");
+        }
     }
 }
