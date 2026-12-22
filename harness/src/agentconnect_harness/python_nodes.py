@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from typing import Any, cast, override
 
 from agentconnect.runtime import (
+    STOP_FLUSH_SECS,
     CallbackAdapter,
     DataDirLockedError,
     NodeRuntime,
@@ -82,6 +83,15 @@ def host_label(host: str, *, shipped: bool) -> str:
     return host if shipped or host not in {"daemon", "embedded"} else f"python-{host}"
 
 
+class PythonEmbeddedRuntime(PythonRuntime):
+    """The Python runtime, stopped as the host stops the node."""
+
+    @override
+    async def stop(self, *, flush: float = STOP_FLUSH_SECS, grace: float | None = None) -> None:
+        """It gives no delivery a grace: it cancels them after the flush."""
+        await super().stop(flush=flush)
+
+
 class PythonEmbeddedHost(EmbeddedHost):
     """The SDK's embedded host with the Python runtime under it. Its start is
     a copy of the host's, since the host gives no choice of runtime."""
@@ -111,7 +121,7 @@ class PythonEmbeddedHost(EmbeddedHost):
             default_adapter=one if one in names else registered.name, adapters=()
         )
         try:
-            runtime = PythonRuntime(
+            runtime = PythonEmbeddedRuntime(
                 config,
                 adapters=[registered, *self._extra],
                 clock=self._clock,

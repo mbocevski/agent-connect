@@ -419,6 +419,8 @@ class EmbeddedHost:
             shutdown.cancel()
             await asyncio.wait({shutdown})
             raise
+        if not shutdown.cancelled():
+            shutdown.result()  # a stop that failed says so to every caller
 
     async def _shutdown(self, window: float) -> None:
         """Pause, drain, flush, stop. Cancelled, it skips what is left of the

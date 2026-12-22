@@ -4,6 +4,7 @@ is in harness/tests/test_embedded.py and every harness scenario."""
 
 from __future__ import annotations
 
+import asyncio
 import random
 from collections.abc import Callable
 from pathlib import Path
@@ -167,6 +168,25 @@ def test_a_release_build_refuses_options_that_choose_the_keys(
             EmbeddedHost(cfg, options=options)
     EmbeddedHost(cfg, options=Options(backoff_rng=random.Random(rng.getrandbits(63))))  # noqa: S311
     assert not (tmp_path / "bot").exists()
+
+
+async def test_a_stop_that_fails_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """To whoever stops the agent: every caller of the one shutdown."""
+    config = tmp_path / "c.toml"
+    config.write_text(f'[daemon]\nkeystore = "file"\n[relay]\nurl = "{RELAY}"\n')
+    ac = AgentConnect.embedded(data_dir=tmp_path / "bot", config=config)
+    stop = Runtime.stop
+
+    async def fails(runtime: Runtime, **waits: Any) -> None:
+        await stop(runtime, **waits)
+        msg = "the disk is gone"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(Runtime, "stop", fails)
+    await ac.start()
+    ends = await asyncio.gather(ac.aclose(), ac.aclose(), return_exceptions=True)
+    assert [str(e) for e in ends] == ["the disk is gone"] * 2
+    await ac.aclose()  # stopped all the same
 
 
 async def test_an_unstarted_embedded_client(tmp_path: Path) -> None:
