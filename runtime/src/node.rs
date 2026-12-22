@@ -58,6 +58,7 @@ use crate::relay::{
 use crate::tokens::{TokenError, Tokens};
 
 mod a2a;
+mod adapter_events;
 mod adapters;
 pub mod api;
 mod apply;

@@ -1,0 +1,228 @@
+//! An in-process adapter's event queue on the node: the rows of
+//! `adapter_events` the callback adapter keeps its events in until a
+//! callback took them (`agentconnect.callback.EventQueue`), each call one
+//! transaction of the node's store. The adapter decides when to add, read
+//! and finish them; the queue outlives a stop, so an event no callback took
+//! is handed over again after a restart.
+//!
+//! The table also holds the MCP host's delivery queue
+//! ([`crate::delivery_queue`]), so every call here names the adapter it is
+//! for and reaches that adapter's rows only.
+
+use super::Node;
+use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::store::queue;
+
+/// Events an adapter keeps queued, the newest (`Store.adapter_event_add`'s
+/// `keep`).
+const EVENTS_KEEP: i64 = 10_000;
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// One transaction of the node's store, for an adapter's event queue.
+    fn events_tx<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let databases = self
+            .databases()
+            .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
+        databases.store().transaction(f)
+    }
+
+    /// Queue the event `event_id` for `adapter` (`Store.adapter_event_add`);
+    /// `false` if it is queued already. Only the newest `EVENTS_KEEP` of
+    /// the adapter's stay.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn adapter_event_add(
+        &self,
+        adapter: &str,
+        event_id: &str,
+        payload: &Json,
+    ) -> Result<bool, StorageError> {
+        self.events_tx(|tx| queue::add(tx, adapter, event_id, payload, EVENTS_KEEP, false))
+    }
+
+    /// `adapter`'s queued events for `group_id` (`None`: about no group),
+    /// oldest first, at most `limit` (`Store.adapter_events`).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn adapter_events(
+        &self,
+        adapter: &str,
+        group_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<(i64, Json)>, StorageError> {
+        self.events_tx(|tx| queue::of(&*tx, adapter, group_id, limit))
+    }
+
+    /// The groups (`None`: no group) `adapter` has queued events for, by
+    /// their oldest (`Store.adapter_event_groups`).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn adapter_event_groups(&self, adapter: &str) -> Result<Vec<Option<String>>, StorageError> {
+        self.events_tx(|tx| queue::groups(&*tx, adapter))
+    }
+
+    /// Take `adapter`'s event `seq` off its queue, once a callback took it.
+    /// Another adapter's row of that number stays (the Python's
+    /// `Store.adapter_event_done` takes it whoever's it is).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn adapter_event_done(&self, adapter: &str, seq: i64) -> Result<(), StorageError> {
+        self.events_tx(|tx| queue::done_by(tx, adapter, seq))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::node::test_support::{Native, node, open_at, query};
+    use crate::platform::{FakeClock, TokioTimer};
+    use crate::pyjson;
+
+    /// An event's payload, about `group` or about none.
+    fn payload(n: i64, group: Option<&str>) -> Json {
+        let text = match group {
+            Some(g) => format!(r#"{{"group": {{"id": "{g}"}}, "n": {n}}}"#),
+            None => format!(r#"{{"group": null, "n": {n}}}"#),
+        };
+        pyjson::loads(text.as_bytes(), 8).unwrap()
+    }
+
+    /// The `n` of each of `adapter`'s events queued for `group`, in order.
+    fn queued(node: &Native, adapter: &str, group: Option<&str>) -> Vec<i64> {
+        node.adapter_events(adapter, group, 100)
+            .unwrap()
+            .iter()
+            .map(|(_, p)| match p.get("n") {
+                Some(Json::Number(n)) => n.as_i64().unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Events wait in order within their group, the groups by their oldest;
+    /// one queued already isn't queued again; a read takes at most its
+    /// limit, and one taken is gone.
+    #[tokio::test]
+    async fn an_adapters_events_wait_in_order_per_group_until_taken() {
+        let (_dir, node, _) = node();
+        for (n, group) in [(1, Some("g1")), (2, None), (3, Some("g2")), (4, Some("g1"))] {
+            let id = format!("e{n}");
+            assert!(
+                node.adapter_event_add("sdk", &id, &payload(n, group))
+                    .unwrap()
+            );
+        }
+        assert!(
+            !node
+                .adapter_event_add("sdk", "e1", &payload(9, Some("g1")))
+                .unwrap()
+        );
+        assert_eq!(
+            node.adapter_event_groups("sdk").unwrap(),
+            [Some("g1".to_owned()), None, Some("g2".to_owned())]
+        );
+        assert_eq!(queued(&node, "sdk", Some("g1")), [1, 4]);
+        assert_eq!(queued(&node, "sdk", None), [2]);
+        let first = node.adapter_events("sdk", Some("g1"), 1).unwrap();
+        assert_eq!(first.len(), 1);
+        node.adapter_event_done("sdk", first[0].0).unwrap();
+        assert_eq!(queued(&node, "sdk", Some("g1")), [4]);
+        node.stop().await;
+    }
+
+    /// An adapter reads and takes its own rows only: the same event is
+    /// queued for each, and one adapter's `done` leaves another's, the MCP
+    /// host's queued messages among them, where it is.
+    #[tokio::test]
+    async fn an_adapter_reaches_no_other_adapters_rows() {
+        let (_dir, node, _) = node();
+        for adapter in ["sdk", crate::delivery_queue::ADAPTER_NAME] {
+            assert!(
+                node.adapter_event_add(adapter, "e1", &payload(1, None))
+                    .unwrap()
+            );
+        }
+        let theirs = node
+            .adapter_events(crate::delivery_queue::ADAPTER_NAME, None, 1)
+            .unwrap()[0]
+            .0;
+        node.adapter_event_done("sdk", theirs).unwrap();
+        assert_eq!(
+            queued(&node, crate::delivery_queue::ADAPTER_NAME, None),
+            [1]
+        );
+        assert_eq!(queued(&node, "sdk", None), [1]);
+        assert_eq!(node.adapter_event_groups("other").unwrap().len(), 0);
+        node.stop().await;
+    }
+
+    /// The queue keeps an adapter's newest `EVENTS_KEEP`, and another
+    /// adapter's rows don't count towards it.
+    #[tokio::test]
+    async fn an_adapters_queue_keeps_its_newest_events() {
+        let (_dir, node, _) = node();
+        node.adapter_event_add("other", "e0", &payload(0, None))
+            .unwrap();
+        let sql = format!(
+            "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < {EVENTS_KEEP}) \
+             INSERT INTO adapter_events (adapter, event_id, payload, group_id, addressed) \
+             SELECT 'sdk', 'e' || n, '{{\"n\": ' || n || '}}', NULL, 0 FROM i"
+        );
+        node.events_tx(|tx| tx.execute(&sql, &[]).map(drop))
+            .unwrap();
+        assert!(
+            node.adapter_event_add("sdk", "new", &payload(-1, None))
+                .unwrap()
+        );
+        assert_eq!(queued(&node, "sdk", None)[..2], [2, 3], "the oldest went");
+        let kept = query(
+            &node,
+            "SELECT COUNT(*) FROM adapter_events WHERE adapter = 'sdk'",
+        );
+        assert_eq!(kept, [[crate::platform::SqlValue::Integer(EVENTS_KEEP)]]);
+        assert_eq!(queued(&node, "other", None), [0]);
+        node.stop().await;
+    }
+
+    /// An event no callback took before the stop is there after a restart
+    /// on the same data directory; one taken isn't. A stopped node's queue
+    /// is refused, not read as empty.
+    #[tokio::test]
+    async fn an_event_not_taken_outlives_a_restart() {
+        let (dir, node, _) = node();
+        for n in [1, 2] {
+            node.adapter_event_add("sdk", &format!("e{n}"), &payload(n, None))
+                .unwrap();
+        }
+        let taken = node.adapter_events("sdk", None, 1).unwrap()[0].0;
+        node.adapter_event_done("sdk", taken).unwrap();
+        node.stop().await;
+        assert!(node.adapter_events("sdk", None, 1).is_err());
+        assert!(
+            node.adapter_event_add("sdk", "e3", &payload(3, None))
+                .is_err()
+        );
+        assert!(node.adapter_event_groups("sdk").is_err());
+        assert!(node.adapter_event_done("sdk", 1).is_err());
+        drop(node);
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let node = open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap();
+        assert_eq!(queued(&node, "sdk", None), [2]);
+        node.stop().await;
+    }
+}

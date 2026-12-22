@@ -165,6 +165,20 @@ pub fn done(tx: &mut dyn Tx, seq: i64) -> Result<(), StorageError> {
         .map(drop)
 }
 
+/// Take `adapter`'s queued item `seq` off the queue; another adapter's
+/// item of that number stays.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn done_by(tx: &mut dyn Tx, adapter: &str, seq: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM adapter_events WHERE adapter = ? AND seq = ?",
+        &[t(adapter), n(seq)],
+    )
+    .map(drop)
+}
+
 /// Queued items of `adapter` (the delivery queue's), oldest first, without
 /// the `skip` seqs: of `group_id` (`None`: every group), only addressed
 /// ones with `addressed`. With `before`, the newest `limit` older than
