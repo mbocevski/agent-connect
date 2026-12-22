@@ -409,6 +409,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let me = self.me();
         let trust = trust_state(&**tx, group_id, &me).map_err(stored)?;
         let leaving = leave_state(&**tx, group_id)?;
+        let mismatch_leave = crate::node::mismatch_leave::view(&**tx, group_id).map_err(stored)?;
         let summary = policy_summary(&policy);
         let listed = member_views(&**tx, group_id, &me, &self.mailbox())?;
         let cards = membership::cards(&**tx, group_id).map_err(stored)?;
@@ -465,6 +466,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("delivery_held".into(), Json::Bool(held)),
             ("trust_state".into(), trust),
             ("leaving".into(), leaving),
+            ("mismatch_leave".into(), mismatch_leave),
             ("policy_summary".into(), summary),
             ("floor".into(), floor),
             ("pending_leaves".into(), Json::Array(pending)),

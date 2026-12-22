@@ -19,6 +19,7 @@ use super::tx::InTx;
 use crate::commit::Refusal;
 use crate::groups::proposal::ProposalHost;
 use crate::groups::{FollowupHost as _, MemberHost as _};
+use crate::outbox::Refused;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Stop};
@@ -142,6 +143,10 @@ impl<T: Transport + 'static, M: Timer + 'static> ProposalHost for Proposer<'_, T
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
         Box::pin(async move { self.node.outbox_request(&frame, msg_id).await })
+    }
+
+    fn refused(&self, seq: i64, code: &str) -> Refused {
+        self.node.outbox_refused(seq, code)
     }
 
     fn on_group_refused<'a>(

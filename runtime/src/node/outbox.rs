@@ -240,6 +240,7 @@ fn stop_code(stop: &Stop) -> &'static str {
         Stop::NotConnected => "not_connected",
         Stop::RateLimited => "rate_limited",
         Stop::Transient => "transient",
+        Stop::LeftMeanwhile => "left_meanwhile",
         Stop::Error(_) => "error",
     }
 }
@@ -1142,12 +1143,19 @@ pub(super) mod tests {
                 Stop::NotConnected,
                 Stop::RateLimited,
                 Stop::Transient,
+                Stop::LeftMeanwhile,
                 Stop::Error(String::new())
             ]
             .iter()
             .map(stop_code)
             .collect::<Vec<_>>(),
-            ["not_connected", "rate_limited", "transient", "error"]
+            [
+                "not_connected",
+                "rate_limited",
+                "transient",
+                "left_meanwhile",
+                "error"
+            ]
         );
     }
 

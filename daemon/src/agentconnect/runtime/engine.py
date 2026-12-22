@@ -6321,7 +6321,7 @@ class Engine:
     async def _send_commit(self, group_id: str, env: dict[str, Any]) -> None:
         """Send an own commit. A mismatch reported while its answer was
         waited for ends the row whatever the answer is: the leave settles
-        the commit (SPEC 11.5), and nothing of it is told or rebuilt."""
+        the commit (SPEC 11.5), and it is never built again."""
         refused = None
         try:
             await self._request({"t": "send", "env": env}, str(env["msg_id"]))

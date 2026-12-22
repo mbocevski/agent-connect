@@ -41,6 +41,8 @@ struct World {
     fails: RefCell<HashSet<String>>,
     state: RefCell<Value>,
     entry: Entry,
+    /// The ended group's leave after a mismatch is under way.
+    leaving: bool,
 }
 
 impl World {
@@ -163,6 +165,10 @@ impl Settle for World {
             .map(|g| g["status"].as_str().unwrap().to_owned())
     }
 
+    fn kept_for_leave(&self, _: &str) -> bool {
+        self.leaving
+    }
+
     fn delete_group(&self, group_id: &[u8]) -> Result<(), String> {
         self.fail("delete")?;
         self.state.borrow_mut()["deleted"]
@@ -199,6 +205,7 @@ fn settling_leaves_what_the_python_runtime_leaves() {
         let world = World {
             fails: RefCell::default(),
             state: RefCell::new(case["before"].clone()),
+            leaving: case["start"]["leaving"].as_bool().unwrap_or(false),
             entry: Entry {
                 key: e["key"].as_str().unwrap().to_owned(),
                 welcome: e["welcome"].as_bool().unwrap(),

@@ -131,7 +131,7 @@ fn caught<R>(call: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
 
 /// The next per-instance inner `seq` (SPEC §7.2, `Store.next_seq`),
 /// persisted in the transaction.
-fn next_seq(tx: &mut dyn Tx) -> Result<i64, StorageError> {
+pub(super) fn next_seq(tx: &mut dyn Tx) -> Result<i64, StorageError> {
     let n = kv::get(tx, "inner_seq")?
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0)

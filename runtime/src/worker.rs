@@ -339,6 +339,7 @@ pub async fn step<H: WorkerHost + ?Sized>(
             sched.postpone(row.seq);
             return Ok(());
         }
+        Err(Stop::LeftMeanwhile) => ("failed", "failed".to_owned()),
         Err(Stop::Error(_)) => {
             // Its kind only: the error's text can hold what the row does.
             tracing::error!(kind = %row.kind, "outbox_failed");

@@ -101,6 +101,32 @@ async fn a_proposal_built_in_this_epoch_goes_out_as_stored() {
     );
 }
 
+/// A refusal that says "not now" keeps the row, which sends the same bytes
+/// again: one for the mailbox's budget pauses the outbox, any other
+/// postpones the row, and past the bound the row fails.
+#[tokio::test]
+async fn a_proposal_refused_for_now_is_sent_again() {
+    let (_dir, node, group, mut peer) = connected().await;
+    let env = json!({"v": 0, "kind": "proposal", "group_id": group,
+        "epoch": epoch(&node, &group), "msg_id": "m-p", "sender": node.mailbox(), "ct": "Y3Q"});
+    let seq = queue(&node, &group, &json!({"env": env}));
+    let sent = [json!({"t": "send", "env": env})];
+    let paused = run_once(&node, &mut peer, seq, &group, refused("rate_limited")).await;
+    assert_eq!(paused, (Err(Stop::RateLimited), sent.to_vec()));
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        assert!(tries < 100, "bounded");
+        let (ran, again) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+        assert_eq!(again, sent, "the same bytes");
+        if ran == Ok(Ran::Failed("failed".into())) {
+            break;
+        }
+        assert_eq!(ran, Err(Stop::Transient));
+    }
+    assert!(tries > 1, "tried again first");
+}
+
 /// A proposal built in an epoch that ended is dropped, and nothing is
 /// sent unless a leave is under way: with none, the row fails. The owner's
 /// last instance doesn't propose; the human is told once that the leave

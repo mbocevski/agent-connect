@@ -2,12 +2,13 @@
 //! (`GroupService.run_proposal`, SPEC 9.1): built in the epoch it runs
 //! in, once per epoch, and only while the leave is under way and this
 //! instance isn't the owner's last one (SPEC 9.2). A proposal built in an
-//! epoch that ended is dropped and built again; one the relay refuses goes
-//! through the group's refusal (`Engine.on_group_refused`), and the next
-//! commit processed proposes again.
+//! epoch that ended is dropped and built again; one the relay refuses for now
+//! is sent again after a backoff; any other refusal goes through the group's
+//! (`Engine.on_group_refused`), and the next commit processed proposes again.
 
 use super::own_leaf;
 use crate::commit::Refusal;
+use crate::outbox::{Refused, retryable};
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
@@ -89,6 +90,10 @@ pub trait ProposalHost {
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>>;
 
+    /// The relay answered row `seq`'s send "not now" with `code`: whether
+    /// the row waits and is tried again (`_refused_for_now`).
+    fn refused(&self, seq: i64, code: &str) -> Refused;
+
     /// What the relay's refusal of a send does to the group
     /// (`Engine.on_group_refused`).
     fn on_group_refused<'a>(
@@ -160,7 +165,8 @@ async fn build<H: ProposalHost + ?Sized>(
 /// `group` (`GroupService.run_proposal`): `done` once the relay took it,
 /// or once this epoch already holds it; `failed` when the leave ended,
 /// this instance must hand ownership over first, the core refuses to
-/// propose, or the relay refuses the send.
+/// propose, or the relay refuses the send. A refusal that says "not now"
+/// keeps the row for another try, up to the outbox's bound.
 ///
 /// # Errors
 ///
@@ -204,6 +210,14 @@ pub async fn run_proposal<H: ProposalHost + ?Sized>(
         Err(refusal) => {
             // A stale proposal: the next commit processed proposes again.
             tracing::info!(code = refusal.code.known(), "proposal_failed");
+            if retryable(&refusal.code) {
+                // Not now: the same proposal again after a backoff.
+                match host.refused(row.seq, &refusal.code) {
+                    Refused::Pause => return Err(Stop::RateLimited),
+                    Refused::Postpone => return Err(Stop::Transient),
+                    Refused::Fail => {}
+                }
+            }
             host.on_group_refused(group_id, &refusal.code).await?;
             Ok(failed())
         }

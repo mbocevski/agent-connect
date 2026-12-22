@@ -156,6 +156,12 @@ fn approval_of(a: &Value) -> Approval {
 }
 
 impl CommitHost for Host<'_> {
+    /// The human reports the mismatch while the commit's answer is waited
+    /// for.
+    fn left_by_mismatch(&self, _: &str) -> Result<bool, Stop> {
+        Ok(self.case["reported"] == true && self.sent.lock().unwrap().is_some())
+    }
+
     fn mailbox(&self) -> &str {
         MAILBOX
     }
@@ -554,6 +560,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
         Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
         Err(Stop::Transient) => json!({"raised": "TransientError"}),
         Err(Stop::NotConnected) => json!({"raised": "NotConnectedError"}),
+        Err(Stop::LeftMeanwhile) => json!({"raised": "LeftMeanwhileError"}),
         Err(Stop::Error(e)) => json!({"raised": e}),
     }
 }

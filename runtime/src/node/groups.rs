@@ -609,8 +609,8 @@ fn refusal(e: &agentconnect_core::Error) -> CoreRefusal {
     }
 }
 
-/// The SAS mismatch's commit and proposal, built in the core under the
-/// client lock, in the route's transaction.
+/// The SAS mismatch's hand-over commit, built in the core under the client
+/// lock, and the start of its leave, in the route's transaction.
 impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_, '_, T, M> {
     fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError> {
         self.stored(|tx| super::deliveries::drop_waiting(self.t, tx, group_id, "sas_mismatch"))
@@ -639,9 +639,11 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
         })
     }
 
-    fn propose_leave(&self, group_id: &str) -> Result<Vec<u8>, CoreRefusal> {
-        self.in_core_mut(group_id, agentconnect_core::Group::propose_leave)
-            .map_err(|e| refusal(&e))
+    fn begin_leave(&self, group_id: &str, since: i64) -> Result<(), GroupError> {
+        self.stored(|tx| super::mismatch_leave::begin(tx, group_id, since))?;
+        self.t.node.mismatch_leaves.forget(group_id);
+        self.t.node.wake_mismatch_leaves();
+        Ok(())
     }
 }
 

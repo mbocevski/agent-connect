@@ -559,15 +559,9 @@ impl MismatchHost for Host<'_> {
         })
     }
 
-    fn propose_leave(&self, group_id: &str) -> Result<Vec<u8>, CoreRefusal> {
-        self.call(format!("propose_leave:{group_id}"));
-        if self.case["propose"] == "raise" {
-            return Err(CoreRefusal {
-                kind: "not_permitted".into(),
-                message: "scripted propose".into(),
-            });
-        }
-        Ok(b"proposal".to_vec())
+    fn begin_leave(&self, group_id: &str, since: i64) -> Result<(), GroupError> {
+        self.call(format!("begin_leave:{group_id}:{since}"));
+        Ok(())
     }
 }
 

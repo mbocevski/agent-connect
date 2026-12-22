@@ -105,6 +105,7 @@ mod knocker;
 mod knocks;
 mod listing;
 mod mismatch;
+mod mismatch_leave;
 mod notify;
 mod outbox;
 mod proposals;
@@ -325,6 +326,8 @@ pub struct Node<T: Transport, M: Timer> {
     introductions: Arc<Mutex<crate::introductions::Introductions>>,
     /// Wakes the group timer (`GroupService.wake`).
     group_wake: Arc<tokio::sync::Notify>,
+    /// The leaves after a mismatch (`MismatchLeaves`).
+    mismatch_leaves: mismatch_leave::Leaves,
     /// The received succession votes' rates (`Succession`).
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
@@ -648,6 +651,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             fresh: fresh::FreshState::default(),
             introductions: Arc::new(Mutex::new(crate::introductions::Introductions::new())),
             group_wake: Arc::new(tokio::sync::Notify::new()),
+            mismatch_leaves: mismatch_leave::Leaves::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
             card_keys,
@@ -840,6 +844,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         // A human's mismatch that a crash cut off: its leave ends here.
         self.finish_mismatches();
+        // And a leave after one ends if its time is over: no relay is
+        // needed for it.
+        if let Err(failure) = self.expire_mismatch_leaves() {
+            tracing::warn!(reason = %failure.reason, "mismatch_leaves_expire_failed");
+        }
         // Before the relay connects: a knock it delivers finds its service,
         // and a rule's connection that lapsed while the node was down ends
         // before anything is delivered or sent.
@@ -899,6 +908,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "group_timer", move || {
             let node = Arc::clone(&node);
             Box::pin(async move { node.group_timer().await })
+        });
+        // The leaves after a mismatch, tried until a member commits them.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "mismatch_leave_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.mismatch_leave_timer().await })
         });
         // SPEC 11.8's notices for the human: rules that count for nothing
         // here (`announce_inert`), read from the isolation the host set

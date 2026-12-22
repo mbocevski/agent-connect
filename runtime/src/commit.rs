@@ -170,6 +170,14 @@ pub enum CoreError {
 /// What [`run_commit`] asks of the rest of the runtime.
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHost: Sync {
+    /// Whether this instance reported a mismatch in the group and its leave
+    /// is under way (`MismatchLeaves.keeps`).
+    ///
+    /// # Errors
+    ///
+    /// The store's, as a stop.
+    fn left_by_mismatch(&self, group_id: &str) -> Result<bool, Stop>;
+
     /// This instance's mailbox.
     fn mailbox(&self) -> &str;
 
@@ -940,11 +948,22 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
             // Not sent if it already merged: a crash came after the relay
             // accepted it (ADR-004), and it is finished from the journal.
             if !own_commit_landed(host, &env)? {
+                if host.left_by_mismatch(&group.group_id)? {
+                    // Reported between its build and here: the leave found
+                    // no envelope in the row, and discards it.
+                    return Err(Stop::LeftMeanwhile);
+                }
                 let frame = Json::Object(vec![
                     ("t".into(), Json::String("send".into())),
                     ("env".into(), env.clone()),
                 ]);
-                if let Err(refusal) = host.request(frame, &py_str(env.get("msg_id"))).await? {
+                let answer = host.request(frame, &py_str(env.get("msg_id"))).await?;
+                if host.left_by_mismatch(&group.group_id)? {
+                    // Whatever the answer is: the leave settles the commit
+                    // (SPEC 11.5), which is never built again.
+                    return Err(Stop::LeftMeanwhile);
+                }
+                if let Err(refusal) = answer {
                     let (mut merged, ct) = own_commit_landed_with(host, &env)?;
                     if retryable(&refusal.code) && !merged {
                         // SPEC 8.3: the same bytes under the same msg_id,
