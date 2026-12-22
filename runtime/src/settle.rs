@@ -81,6 +81,8 @@ fn journal_entry<S: Settle>(host: &S, env: &Value) -> Option<S::Entry> {
 /// pending) (`_unrecorded_join`).
 async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> bool {
     let Ok(pending) = host.pending() else {
+        // Not its text: the core's own error.
+        tracing::warn!(error = "CoreError", "welcome_settle_deferred");
         return true;
     };
     let Some(entry) = pending.into_iter().find(|e| host.key(e) == key) else {
