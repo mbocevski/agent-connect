@@ -166,3 +166,54 @@ fn calls_send_and_read_what_the_python_sends_and_reads() {
         );
     }
 }
+
+/// Every code a directory answers with comes through a refused publish or
+/// search as itself, with its status; only `conflict` and `rate_limited`
+/// make a 4xx worth trying again.
+#[test]
+fn every_directory_code_comes_through_a_refusal() {
+    // Spelled out, so a code dropped from the runtime's list shows here.
+    let codes = [
+        "bad_door",
+        "bad_listing",
+        "bad_request",
+        "bad_signature",
+        "bad_token",
+        "conflict",
+        "internal",
+        "name_held",
+        "not_found",
+        "not_vouched",
+        "owner_revoked",
+        "rate_limited",
+        "stale_seq",
+        "stale_ts",
+        "token_revoked",
+        "too_large",
+        "unavailable",
+        "unknown_key",
+        "withdrawn",
+        "wrong_directory",
+        "wrong_identity",
+        "wrong_relay",
+    ];
+    for code in codes {
+        for status in [409, 503] {
+            let refused = agentconnect_runtime::platform::HttpResponse {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: format!(r#"{{"code": "{code}"}}"#).into_bytes(),
+            };
+            let transient = status == 503 || matches!(code, "conflict" | "rate_limited");
+            for e in [
+                directory::write_answer(&refused).unwrap_err(),
+                directory::search_answer(&refused).unwrap_err(),
+            ] {
+                assert_eq!(
+                    (e.code.as_str(), e.status, e.transient()),
+                    (code, status, transient)
+                );
+            }
+        }
+    }
+}

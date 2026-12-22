@@ -937,13 +937,16 @@ note = "The Python's refused words (empty, upper case, a space, a plus, 65 chara
 ["test_control_words.py::test_every_word_this_code_sends_is_a_control_word"]
 area = "control_words"
 reaches = "uses CONTROL_WORD from agentconnect.schemas"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/guard/tests.rs::every_word_this_code_sends_is_a_control_word",
+    "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
+]
 candidates = [
     "runtime/src/schemas/tests.rs::control_words_are_lowercase_ascii_and_a_few_marks",
     "runtime/src/errors.rs::an_unknown_code_is_409",
 ]
-note = "The capabilities vectors show only control words are sent; missing: a test that every word the node itself sends (loop_guard among them) is a control word the schema accepts."
+note = ""
 
 ["test_deliveries.py::test_a_cancelled_take_leases_nothing"]
 area = "deliveries"
@@ -1153,14 +1156,17 @@ note = ""
 ["test_directory_client.py::test_a_search_the_directory_refuses_or_garbles_is_an_error"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::every_directory_code_comes_through_a_refusal",
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = [
     "testdata/runtime-directory.json",
     "core/src/provider.rs::a_directory_that_cant_be_flushed_is_an_error",
     "runtime/tests/directory_vectors.rs::errors_are_classified_as_the_python_classifies_them",
 ]
-note = "The directory vectors pin a search answer that is not a JSON object, or not application/json, as unreadable, and a search refusal keeping the code for the first six known codes only. A search refused with internal keeping that code is not pinned. The generator should draw every known directory code in a refusal body, internal included."
+note = ""
 
 ["test_directory_client.py::test_an_https_directory_is_dialled_at_a_public_address_only"]
 area = "directory_client"
@@ -1207,10 +1213,13 @@ note = ""
 ["test_directory_client.py::test_only_known_codes_come_through"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::every_directory_code_comes_through_a_refusal",
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = ["runtime/src/errors.rs::an_unknown_code_is_409"]
-note = "The directory vectors pin unknown, malformed and over-long codes read as directory, the detail cleaned and cut to 200 characters, a malformed kind dropped and maybe_accepted false. owner_revoked coming through a refusal as itself is not pinned, because the generator draws only the first six known codes. A new case must refuse with owner_revoked and show the code kept."
+note = ""
 
 ["test_directory_client.py::test_owner_states_are_the_specs_or_unknown"]
 area = "directory_client"
@@ -1227,14 +1236,17 @@ note = ""
 ["test_directory_client.py::test_refusals_carry_the_code_of_the_directory"]
 area = "directory_client"
 reaches = "uses DirectoryError from agentconnect.directory_client"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/directory_vectors.rs::every_directory_code_comes_through_a_refusal",
+    "runtime/tests/directory_vectors.rs::calls_send_and_read_what_the_python_sends_and_reads",
+]
 candidates = [
     "testdata/runtime-directory.json",
     "runtime/src/directory.rs::a_refusal_doesnt_echo_the_url",
     "runtime/tests/join_add.rs::a_refusal_is_taken_by_its_code_as_the_commit_runner_takes_it",
 ]
-note = "The directory vectors pin conflict and rate_limited kept, a body with no code read as unreadable, a detail that is not a string emptied, the kind kept, and the transient flag for every code and status. name_held, token_revoked and unavailable coming through a refusal as themselves are not pinned, because the generator draws only the first six known codes. A new case must send each known code in a refusal body and show it kept with its status."
+note = ""
 
 ["test_directory_client.py::test_writes_return_the_answer_of_the_directory"]
 area = "directory_client"
@@ -1817,14 +1829,14 @@ note = "With expiry failing, approving a task's update leaves its other held upd
 ["test_held_set_aside.py::test_the_agents_approvals_answer_when_expiry_fails"]
 area = "held_set_aside"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/api/held.rs::the_agents_approvals_answer_when_expiry_fails"]
 candidates = [
     "runtime/tests/held_routes_vectors.rs::an_approval_that_fails_releases_nothing",
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/src/ownerfile.rs::the_first_check_that_fails_answers",
 ]
-note = "The node's approvals route for the agent logs held_expiry_failed and goes on (node/api/held.rs held_route); a test must make expiry fail and read the agent's list."
+note = ""
 
 ["test_held_set_aside.py::test_the_held_routes_answer_when_expiry_fails"]
 area = "held_set_aside"
@@ -1870,14 +1882,17 @@ note = "The held timer's pass sets a row that can't be read aside at once, whate
 ["test_housekeeping.py::test_a_failing_pass_on_reconnect_still_checks_the_joins"]
 area = "housekeeping"
 reaches = "reads private runtime._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/invites.rs::a_failing_pass_still_checks_the_joins",
+    "runtime/src/node/invites.rs::a_connect_checks_the_joins_then_abandons_unregistered_invites",
+]
 candidates = [
     "harness/tests/test_invite_uses.py::test_check_joins_tolerates_relay_trouble",
     "harness/tests/test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass",
     "runtime/src/node/inbound.rs::a_frame_that_keeps_failing_reconnects_at_a_backoff_never_in_a_loop",
 ]
-note = "Missing on the node: (re)connect doesn't run check_joins or abandon unregistered invites: a test must show, after a failing housekeeping pass on reconnect, a pending join whose invite the relay shows used or revoked failed with the warning, and an unregistered invite abandoned."
+note = ""
 
 ["test_housekeeping.py::test_a_step_failing_for_good_holds_up_none_after_it"]
 area = "housekeeping"
@@ -10965,14 +10980,14 @@ note = "The outbox dropped, a create answers 500 and leaves no core group and no
 ["test_runtime.py::test_errors_map_to_one_answer_in_every_host"]
 area = "runtime"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/invites.rs::errors_map_to_one_answer"]
 candidates = [
     "runtime/src/node/sas.rs::the_host_answers_for_the_node",
     "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
     "harness/tests/test_api.py::test_api_errors",
 ]
-note = "Partly pinned (runtime/src/errors.rs status_for, a relay refusal answering 502 relay); missing: one mapping of the runtime's own errors to a status and code, with the \"code: detail\" text and none for other errors."
+note = ""
 
 ["test_sse.py::test_a_gap_is_signalled_when_the_count_limit_dropped_items"]
 area = "sse"

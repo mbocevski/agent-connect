@@ -129,6 +129,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::node::api::Caller;
     use crate::node::holds::hold_inbound;
     use crate::node::test_support::{Native, node_on, query};
     use crate::platform::{FakeClock, SqlValue, Storage as _, TokioTimer};
@@ -323,6 +324,42 @@ mod tests {
             one(&node, "SELECT status FROM held WHERE msg_id = 'm-2'"),
             SqlValue::Text("rejected".into())
         );
+    }
+
+    /// The agent's approvals run expiry first too: a pass that fails is
+    /// only logged, and its own held sends are still listed.
+    #[tokio::test]
+    async fn the_agents_approvals_answer_when_expiry_fails() {
+        let (_dir, node, group, clock) = fixture();
+        hold(&node, &group, "m-1");
+        clock.advance(Duration::from_hours(2));
+        let until = node.now_secs() + 3600;
+        node.tx(|tx| {
+            tx.execute(
+                "CREATE TRIGGER stuck BEFORE UPDATE ON held WHEN old.msg_id = 'm-1' \
+                 BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+                &[],
+            )?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO held (hold_id, group_id, direction, sender, msg_id, kind, \
+                     size, payload, created_at, expires_at) VALUES ('h-out', '{group}', 'out', \
+                     'me', 'm-out', 'a2a.message', 2, '{{}}', 0, {until})"
+                ),
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        assert!(node.expire_held().is_err(), "the pass does fail");
+        let listed = Value::from(&node.approvals_list(&Caller::Agent).unwrap());
+        let ids: Vec<&Value> = listed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["hold_id"])
+            .collect();
+        assert_eq!(ids, [&json!("h-out")]);
     }
 
     /// A task's other update that is past its window, but whose drop
