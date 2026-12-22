@@ -221,10 +221,16 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     owner, k, gid = await _knocked_by_rule(cluster, directory, rng)
     # The removal's own commit is the next one the owner confirms; the close
     # and its release at the relay are in its transaction. The relay writes the
-    # fan-out copy of an own commit before the answer (SPEC 8.3), so the copy
-    # confirms it (`receive.*`, the usual path). For `confirm.*` the copy is
-    # dropped: only the answer confirms it.
-    if point.startswith("confirm"):
+    # fan-out copy of an own commit before the answer (SPEC 8.3), but the node
+    # queues what it is delivered and may still handle the answer first. So
+    # for `receive.*` the answer is held back: only the copy confirms it. For
+    # `confirm.*` the copy is dropped: only the answer does.
+    crashed = False
+    if point.startswith("receive"):
+        owner.proxy.server_filters.append(
+            lambda fr: [] if fr.get("t") == "accepted" and not crashed else [fr]
+        )
+    else:
         mailbox = owner.daemon.mailbox
         owner.proxy.drop_deliveries(
             lambda env: env.get("kind") == "commit" and env.get("sender") == mailbox
@@ -232,6 +238,7 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     owner.daemon.failpoints.arm(point, "crash")
     await owner.daemon.rules.revoke(gid)
     await owner.wait(lambda: point in owner.daemon.failpoints.fired)
+    crashed = True  # the commit, sent again after the restart, is answered
     owner.events_may_fail = True
     await owner.restart()
     await owner.wait(lambda: _status(owner, gid) == "left")

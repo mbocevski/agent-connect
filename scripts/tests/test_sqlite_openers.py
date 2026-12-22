@@ -11,6 +11,7 @@ code that opens an sqlx SQLite pool calls it before connecting.
 
 from __future__ import annotations
 
+import functools
 import re
 import tomllib
 from pathlib import Path
@@ -132,6 +133,7 @@ def test_init_sqlite_finishes_sqlcipher_initialisation_before_any_thread_opens()
         assert "initialised()?;" in fn, helper
 
 
+@functools.cache  # asked for a file's text once per function in it
 def _code(text: str) -> str:
     """The text without its comment lines: a call named in one makes no call."""
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
