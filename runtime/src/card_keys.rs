@@ -470,6 +470,9 @@ fn pyjwk(jwk: &serde_json::Map<String, Value>) -> Result<Option<Pinned>, KeysErr
                 return Ok(None);
             }
             match rsa(jwk) {
+                // PS512 isn't in the allowlist: no card's signature is
+                // checked with it.
+                Some(_) if !ALGORITHMS.contains(&alg.as_str()) => None,
                 Some(loaded) => loaded.verifier(),
                 None => return Ok(None),
             }
@@ -790,6 +793,26 @@ mod tests {
                 reason: "a later entry has the same `kid`"
             })
         );
+    }
+
+    /// An RSA key bound to an algorithm outside the allowlist can't verify any
+    /// card, however good the key: alone in a file, it is no usable key. The
+    /// same key is one under each RSA algorithm of the allowlist.
+    #[test]
+    fn a_key_for_an_algorithm_no_card_may_use_isnt_usable() {
+        let n = b64url(&[&[0x81_u8][..], &[1; 255]].concat());
+        for alg in PYJWT.iter().filter(|a| a.starts_with(['R', 'P'])) {
+            let doc = json!({"keys": [
+                {"kty": "RSA", "kid": "k", "alg": alg, "n": n, "e": "AQAB"},
+            ]});
+            let refused = CardKeys::parse(&doc.to_string()).err();
+            let expected = (!ALGORITHMS.contains(alg)).then_some(KeysError::NoUsableKey(Unused {
+                entry: 1,
+                reason: "its algorithm or size isn't supported",
+            }));
+            assert_eq!(refused, expected, "{alg}");
+        }
+        assert!(!ALGORITHMS.contains(&"PS512"), "one of them is refused");
     }
 
     /// The keys' debug output names their algorithms, never their material.
