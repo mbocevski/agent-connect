@@ -17,12 +17,11 @@ both turn a refused operation into :class:`ToolError` with the API's code.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, override
 from urllib.parse import quote, urlencode
@@ -30,12 +29,11 @@ from urllib.parse import quote, urlencode
 import httpx
 
 import agentconnect_core as ac
+from agentconnect._node import open_node, to_its_end
 from agentconnect.config import ConfigSource
-from agentconnect.keystore import DataDirLock
 from agentconnect.runtime import (
     Clock,
     Config,
-    DataDirLockedError,
     Options,
     host_options,
 )
@@ -227,61 +225,11 @@ class _Routes(ABC):
         return await self._request("GET", "/v0/listing")
 
 
-async def _to_its_end(work: Awaitable[None]) -> None:
-    """Await ``work`` until it is done even if the caller is cancelled
-    meanwhile; that cancellation propagates then."""
-    task = asyncio.ensure_future(work)
-    cancelled: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as e:
-            if task.cancelled():
-                raise
-            cancelled = e
-    task.result()
-    if cancelled is not None:
-        raise cancelled
-
-
 def _open_node(config: Config, source: ConfigSource, clock: Clock, options: Options) -> ac.Node:
-    """The node on the config's data directory, holding its lock. Another
-    runtime's hold is a ``DataDirLockedError`` naming it; one that ended
-    before it could be named is tried again, once."""
+    """The node on the config's data directory; a config it refuses is a
+    ``bad_config``."""
     try:
-        return _open_once(config, source, clock, options)
-    except ac.DataDirLockedError:
-        held, holder = DataDirLock.probe(config.data_dir)
-    if not held:
-        holder = None  # the note is the last holder's, not one that holds it now
-        with contextlib.suppress(ac.DataDirLockedError):
-            return _open_once(config, source, clock, options)
-    msg = f"another runtime holds {config.data_dir}"
-    raise DataDirLockedError(msg, holder)
-
-
-def _open_once(config: Config, source: ConfigSource, clock: Clock, options: Options) -> ac.Node:
-    tables = json.dumps(source.tables, default=str)
-    try:
-        if options.testing is None:
-            return ac.Node.open(
-                tables,
-                config_path=source.path,
-                root_owned=source.root_owned,
-                environ=dict(source.environ),
-                holder="mcp",
-            )
-        # The test-hooks build only (host_options refused it elsewhere).
-        return ac.Node._open_for_testing(
-            tables,
-            config_path=source.path,
-            root_owned=source.root_owned,
-            environ=dict(source.environ),
-            seed=options.testing.seed,
-            now_secs=clock.now().timestamp(),
-            holder="mcp",
-            relay_rest_url=config.relay_rest_url,
-        )
+        return open_node(config, source, clock, options, holder="mcp")
     except ValueError as e:
         raise ToolError("bad_config", str(e)) from None
 
@@ -319,7 +267,7 @@ class HostBackend(_Routes):
             token = (config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
             return cls(node, token)
         except BaseException:
-            await _to_its_end(node.stop())
+            await to_its_end(node.stop())
             raise
 
     @override
@@ -358,7 +306,7 @@ class HostBackend(_Routes):
     async def close(self) -> None:
         """Stop the node: queued sends get its bounded flush, the lock is
         released. It stops even if the caller is cancelled meanwhile."""
-        await _to_its_end(self.node.stop())
+        await to_its_end(self.node.stop())
 
 
 class AttachBackend(_Routes):
