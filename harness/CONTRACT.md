@@ -153,7 +153,7 @@ answers). One cluster can hold nodes on both runtimes (`host=` on
 node keeps its keys in its data directory, so a scenario can restart it
 (`restart`), or open its files while it is stopped. A
 node that asks for what the Rust node doesn't take
-yet (a replica, extra adapters, the Python API server, `Options` seams or
+yet (extra adapters, the Python API server, `Options` seams or
 other config) raises `RustRuntimeMissingError`.
 
 Scenario files are wired to the `rust` host one by one:

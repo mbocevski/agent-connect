@@ -1122,33 +1122,9 @@ candidates = [
 ]
 note = ""
 
-["test_invite_uses.py::test_a_human_cannot_approve_more_than_max_uses"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/invite.rs::invite_expiry_uses_the_clock",
-    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
-    "runtime/src/node/invites.rs::the_human_accepts_and_asks_to_rejoin_through_the_route",
-]
-note = ""
-
-["test_invite_uses.py::test_a_replayed_join_request_yields_one_approval"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/join-requests.json",
-    "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
-    "runtime/tests/debug_redaction.rs::a_join_request_awaiting_approval_hides_the_request",
-]
-note = ""
-
 ["test_invite_uses.py::test_check_joins_tolerates_relay_trouble"]
 area = "groups"
-why = "not wired"
+why = "hosts daemon, embedded"
 status = "unreviewed"
 covered_by = []
 candidates = [
@@ -1158,119 +1134,15 @@ candidates = [
 ]
 note = ""
 
-["test_invite_uses.py::test_two_concurrent_redemptions_of_a_single_use_link"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::a_link_is_inspected_as_its_relay_answers",
-    "core/src/invite.rs::loopback_hosts_may_use_http",
-    "runtime/src/invites.rs::a_created_invite_never_shows_its_link",
-]
-note = ""
-
-["test_join_replay.py::test_a_flooded_invite_tells_the_human_and_not_the_agent"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
-    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
-    "runtime/tests/status_vectors.rs::the_status_is_the_pythons_for_the_human_and_the_agent",
-]
-note = ""
-
-["test_join_replay.py::test_a_forward_clock_jump_doesnt_purge_live_entries"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["runtime/tests/store.rs::purge_marks_move_only_forward_and_only_for_what_went"]
-note = ""
-
 ["test_join_replay.py::test_a_full_ledger_drops_new_requests_and_keeps_live_ones"]
 area = "groups"
-why = "not wired"
+why = "hosts daemon, embedded"
 status = "unreviewed"
 covered_by = []
 candidates = [
     "core/tests/join_ledger.rs::a_full_join_ledger_refuses_without_evicting",
     "runtime/tests/join_record_vectors.rs::every_store_or_rules_failure_fails_the_request_and_rebuilds_the_ledger",
     "testdata/join-requests.json",
-]
-note = ""
-
-["test_join_replay.py::test_a_lapsed_request_replayed_is_dropped"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/join_requests/tests.rs::a_replayed_request_is_dropped_silently",
-    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
-    "testdata/join-requests.json",
-]
-note = ""
-
-["test_join_replay.py::test_a_rejected_request_replayed_is_dropped_silently"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/join_requests/tests.rs::a_replayed_request_is_dropped_silently",
-    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
-    "testdata/join-requests.json",
-]
-note = ""
-
-["test_join_replay.py::test_a_replay_after_a_restart_is_dropped"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
-    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
-    "core/src/knock.rs::a_knock_seen_before_is_a_replay",
-]
-note = ""
-
-["test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/join_requests/tests.rs::a_replayed_request_is_dropped_silently",
-    "core/tests/join_request_sig.rs::a_request_without_a_signature_is_refused",
-    "harness/tests/test_join_sender.py::test_a_request_carrying_someone_elses_key_package_is_dropped",
-]
-note = ""
-
-["test_join_replay.py::test_a_used_up_invite_forgets_its_requests"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/join_add.rs::only_an_approving_request_with_its_invites_secret_builds",
-    "testdata/join-requests.json",
-    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
-]
-note = ""
-
-["test_join_replay.py::test_past_the_ledgers_window_the_invite_refuses_the_replay"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/join_ledger.rs::a_full_join_ledger_refuses_without_evicting",
-    "runtime/src/node/join_requests/tests.rs::a_key_package_a_pending_approval_holds_is_a_replay_past_the_ledger",
-    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
 ]
 note = ""
 
@@ -1638,40 +1510,6 @@ candidates = [
     "core/src/db.rs::a_failed_first_open_is_the_failure_of_every_open_after_it",
     "testdata/introductions.json",
     "runtime/src/node/commits.rs::a_failed_read_of_a_policy_build_keeps_the_first_cause",
-]
-note = ""
-
-["test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/group_admin/tests.rs::the_human_stays_and_the_agent_may_leave_again",
-]
-note = ""
-
-["test_replica_provisioning.py::test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::multi_replica_identity_joins_and_is_removed_together",
-    "runtime/tests/invites_vectors.rs::invites_approvals_the_join_ledger_and_joins_are_the_pythons",
-    "core/src/group/knock_tests.rs::an_invite_journal_entry_does_not_replay_as_a_knock_join",
-]
-note = ""
-
-["test_replica_provisioning.py::test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_the_human"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::the_agent_is_refused_each_of_the_humans_invites",
-    "runtime/src/node/join_requests/tests.rs::a_valid_request_waits_for_the_human",
-    "runtime/src/policy/tests.rs::drops",
 ]
 note = ""
 

@@ -43,6 +43,18 @@ covered_by = []
 candidates = []
 note = ""
 
+["test_mcp.py::test_an_approved_message_is_returned_after_a_newer_one"]
+area = "mcp"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_mismatch.py::test_a_message_held_for_approval_cant_be_approved_after_a_mismatch",
+    "runtime/src/node/deliveries/tests.rs::a_message_approved_mid_delivery_comes_next",
+    "runtime/src/node/deliveries/tests.rs::a_wait_on_the_queue_returns_an_approved_older_message",
+]
+note = ""
+
 ["test_mcp.py::test_attaches_to_a_running_daemon"]
 area = "mcp"
 why = "not wired"
@@ -72,6 +84,18 @@ why = "not wired"
 status = "unreviewed"
 covered_by = []
 candidates = []
+note = ""
+
+["test_mcp.py::test_ending_a_session_lets_queued_sends_go_out"]
+area = "mcp"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/flush.rs::a_queued_send_goes_out_before_the_flush_ends",
+    "runtime/tests/node_api_trust.rs::a_floor_grant_is_queued_by_the_send_path",
+    "runtime/tests/capabilities_vectors.rs::the_capabilities_and_the_card_go_as_the_python_sends_them",
+]
 note = ""
 
 ["test_mcp.py::test_knocks_follow_agent_may_knock"]

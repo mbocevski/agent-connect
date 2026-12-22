@@ -856,6 +856,16 @@ async def converged(nodes: list[Node], group_id: str) -> None:
     await nodes[0].wait(same)
 
 
+def _share_identity(of: Node, data_dir: Path) -> None:
+    """Give a new node at ``data_dir`` the identity key of ``of``, whose
+    keystore is the file one on either runtime."""
+    secret = FileKeystore(of.data_dir / "keys").get("identity")
+    if secret is None:
+        msg = "the original node has no identity"
+        raise RuntimeError(msg)
+    FileKeystore(data_dir / "keys").put("identity", secret)
+
+
 class Cluster:
     def __init__(  # noqa: PLR0913
         self,
@@ -910,20 +920,22 @@ class Cluster:
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
+        data_dir = data_dir or self.tmp / name
         if (host or self.host) == "rust":
             if (
                 not self.rust_wired
-                or identity_of is not None
                 or make_adapters
                 or options is not None
                 or {k for k in overrides if not k.startswith("policy_")}
                 - {"directories", "sdk_handler_timeout"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, extra adapters, Options seams and other config.
+                # extra adapters, Options seams and other config.
                 # It always serves its local API, so ``serve_api`` asks for
                 # nothing more there.
                 raise RustRuntimeMissingError
+            if identity_of is not None:
+                _share_identity(identity_of, data_dir)
             return await self._rust_node(
                 name,
                 auto_approve,
@@ -932,15 +944,10 @@ class Cluster:
                 python_adapter=python_adapter,
                 **overrides,
             )
+        if identity_of is not None:
+            _share_identity(identity_of, data_dir)
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
-        data_dir = data_dir or self.tmp / name
-        if identity_of is not None:
-            secret = identity_of.daemon.keystore.get("identity")
-            if secret is None:
-                msg = "the original node has no identity"
-                raise RuntimeError(msg)
-            FileKeystore(data_dir / "keys").put("identity", secret)
         config = Config(
             relay_url=proxy.url,
             relay_host=self.relay.host,
@@ -975,7 +982,7 @@ class Cluster:
         name: str,
         auto_approve: bool,
         default_adapter: str,
-        data_dir: Path | None,
+        data_dir: Path,
         *,
         python_adapter: bool | RecordingAdapter = False,
         directories: Sequence[DirectoryConfig] = (),
@@ -987,7 +994,6 @@ class Cluster:
         (harness/CONTRACT.md)."""
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
-        data_dir = data_dir or self.tmp / name
         if default_adapter != "recording":
             listed = default_adapter
         elif python_adapter is not False:

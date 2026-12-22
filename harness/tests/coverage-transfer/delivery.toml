@@ -201,18 +201,6 @@ candidates = [
 ]
 note = ""
 
-["test_api_shapes.py::test_membership_routes_match_the_declared_shapes"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_api_shapes.py::test_safety_routes_match_the_declared_shapes",
-    "harness/tests/test_api_shapes.py::test_role_and_policy_routes_match_the_declared_shapes",
-    "harness/tests/test_api_shapes.py::test_responses_and_requests_match_the_declared_shapes",
-]
-note = ""
-
 ["test_cancellation.py::test_await_epoch_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
 why = "not wired"
