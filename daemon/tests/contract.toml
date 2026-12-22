@@ -1407,6 +1407,7 @@
 "test_mcp_host.py::test_a_config_the_node_refuses_is_a_bad_config" = ""
 "test_mcp_host.py::test_a_holder_gone_before_it_is_named_is_tried_again_once" = ""
 "test_mcp_host.py::test_a_host_that_loses_the_lock_says_who_holds_it" = ""
+"test_mcp_host.py::test_a_panic_in_the_hosts_process_is_reported_without_its_text" = ""
 "test_mcp_host.py::test_a_start_that_fails_lets_everything_go" = ""
 "test_mcp_host.py::test_an_attached_session_reads_what_the_host_holds" = ""
 "test_mcp_host.py::test_busy_exits_repeat_cleanly" = ""

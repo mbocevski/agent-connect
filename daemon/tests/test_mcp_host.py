@@ -7,10 +7,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import random
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -425,3 +427,90 @@ def test_a_call_the_relay_never_answers_does_not_hold_up_the_exit(
         relay.close()
     assert time.monotonic() - started < 8  # a request waits 30 s for its answer
     DataDirLock(config.data_dir).release()
+
+
+#: ``agentconnect mcp`` with a panic on another thread once its node runs.
+PANICS = """
+import random, threading
+import agentconnect_core as ac
+from agentconnect.cli import app
+from agentconnect.mcp.backend import HostBackend
+
+start = HostBackend.start
+
+def panic():
+    bits = random.SystemRandom().getrandbits
+    identity = ac.Identity._generate_for_testing(bits(64))
+    instance = identity._create_instance_for_testing(seed=bits(64))
+    client = ac.Client._for_testing(None, instance.to_secret_bytes(), bits(64))
+    try:
+        client._panic_for_testing()
+    except ac.CoreError:
+        pass
+
+async def start_then_panic(*args, **kwargs):
+    host = await start(*args, **kwargs)
+    thread = threading.Thread(target=panic)
+    thread.start()
+    thread.join()
+    return host
+
+HostBackend.start = start_then_panic
+app()
+"""
+
+
+@pytest.mark.parametrize("collected", [False, True])
+def test_a_panic_in_the_hosts_process_is_reported_without_its_text(
+    tmp_path: Path, *, collected: bool
+) -> None:
+    """The real command: a panic's text, which can carry data, reaches
+    neither stderr nor the log file; that it happened, and where, does. The
+    same when a collector takes the node's records (``AC_TEST_NODE_LOG``)."""
+    log = tmp_path / "mcp.log"
+    config = tmp_path / "config.toml"
+    config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
+    command = [sys.executable, "-c", PANICS, "mcp", "--data-dir", str(tmp_path / "data")]
+    command += ["--relay", "ws://127.0.0.1:9/", "--config", str(config), "--log-file", str(log)]
+    env = {**os.environ, "AC_DATA_DIR": "", "AC_TEST_NODE_LOG": "1" if collected else ""}
+    asked = [
+        {
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"},
+            },
+        },
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "agentconnect_groups"}},
+    ]
+    with subprocess.Popen(
+        command,
+        env=env,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        for message in asked:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        proc.stdin.flush()
+        answers = [json.loads(proc.stdout.readline()) for _ in range(2)]
+        _, err = proc.communicate()
+    assert proc.returncode == 0, err
+    assert answers[1]["id"] == 2
+    assert not answers[1]["result"].get("isError"), answers[1]
+    for written in (err, log.read_text(encoding="utf-8")):
+        assert "requested by a test" not in written
+        assert "panicked at" not in written
+    records = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    # The host's logger has it, and so has the collector, when there is one.
+    panics = [r for r in records if r["event"] == "panic"]
+    assert len(panics) == (2 if collected else 1)
+    for panic in panics:
+        assert panic["file"].endswith("lib.rs")
+        assert panic["line"] > 0
