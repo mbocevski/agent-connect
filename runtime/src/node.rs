@@ -314,6 +314,10 @@ pub struct Node<T: Transport, M: Timer> {
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
     running: watch::Sender<usize>,
+    /// The host's calls holding the databases ([`Node::host_tx`]): counted
+    /// apart, as they are still taken while [`Node::stop`] waits for the
+    /// work in `running`.
+    host_calls: watch::Sender<usize>,
     inbound: inbound::InboundState,
     events: events::EventsState,
     /// Queueing's wake-ups of the outbox.
@@ -640,6 +644,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             backoff_rng,
             stop: watch::Sender::new(false),
             running: watch::Sender::new(0),
+            host_calls: watch::Sender::new(0),
             inbound: inbound::InboundState::new(frames_in),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             send: Arc::default(),
@@ -1040,7 +1045,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Before anything takes the databases: an adapter may still use the
         // store while it closes, so this order has to stay.
         self.release_adapters().await;
-        drop(lock(&self.databases).take());
+        // Taken first, so no further call of the host's gets them, then those
+        // that have them are waited for: calls that keep coming can't hold
+        // the stop.
+        let databases = lock(&self.databases).take();
+        let mut calls = self.host_calls.subscribe();
+        let _ = calls.wait_for(|n| *n == 0).await;
+        drop(databases);
         tracing::info!("daemon_stopped");
     }
 }
