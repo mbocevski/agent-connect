@@ -671,6 +671,24 @@ class Hangs(RecordingAdapter):
         self._poke()
 
 
+class Gated(RecordingAdapter):
+    """A recording adapter that takes a delivery only once ``go`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = 0
+        self.go = asyncio.Event()
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        self.entered += 1
+        self._poke()
+        await self.go.wait()
+        return await super().deliver(group, sender, to, inner)
+
+
 async def _joined(
     cluster: Cluster, adapter: RecordingAdapter, handler_timeout: int = 120
 ) -> tuple[Node, Node, str]:
@@ -703,6 +721,37 @@ async def test_a_delivery_whose_adapter_raises_is_retried(cluster: Cluster) -> N
     await adapter.wait_for(lambda: adapter.raised == 1)
     assert adapter.texts(gid) == []
     await advance_until(cluster.advance, 1, lambda: adapter.texts(gid) == ["hi b"])
+
+
+async def test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery(
+    cluster: Cluster,
+) -> None:
+    """Approving a held message makes an older row pending: an adapter busy
+    with a later message when it is approved still gets it, once."""
+    adapter = Gated()
+    a, b, gid = await _joined(cluster, adapter)
+
+    async def approval(value: str) -> None:
+        changed = {"set": {"require_approval": value}}
+        await b.api("POST", f"/v0/groups/{gid}/safety", changed)
+
+    def held() -> list[dict[str, Any]]:
+        answer = cast("RustNode", b).api_now("GET", "/v0/approvals")
+        return list((answer or {})["messages"])
+
+    await approval("inbound")
+    await a.send(gid, {"text": "held"})
+    await b.wait(lambda: len(held()) == 1)
+    (item,) = held()
+    await approval("off")
+    await a.send(gid, {"text": "x1"})
+    await adapter.wait_for(lambda: adapter.entered == 1)  # in flight on x1
+    await b.api("POST", f"/v0/approvals/messages/{item['hold_id']}/approve")
+    assert adapter.texts(gid) == []
+    adapter.go.set()
+    assert await b.wait_texts(gid, 2) == ["x1", "held"]
+    await a.send(gid, {"text": "x2"})
+    assert await b.wait_texts(gid, 3) == ["x1", "held", "x2"]
 
 
 # The longer limit is 30 moves of the clock, each with its pause: 7.5 s before

@@ -1040,7 +1040,9 @@ class Cluster:
         ``python_adapter`` registers a rust node's recording adapter (this
         one, when given one) on the node as a Python adapter, in place of its
         delivery queue; a Python host registers it so anyway. A rust node
-        with ``make_adapters`` registers its recording adapter so too."""
+        with ``make_adapters`` registers its recording adapter so too, and one
+        with ``default_adapter="mcp"`` records nothing: its queue is left to
+        the :meth:`mcp` sessions attached to its data directory."""
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
@@ -1197,6 +1199,7 @@ class Cluster:
                 Config(relay_url=proxy.url, relay_host=self.relay.host, data_dir=data_dir),
                 self.clock,
             ),
+            for_sessions=default_adapter == "mcp",
         )
         try:
             await node.start()
