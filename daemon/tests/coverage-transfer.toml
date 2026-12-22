@@ -238,6 +238,18 @@ candidates = [
 ]
 note = "Leans on the module-level Store import only; pins that the adapter's dedup key is (sender, msg_id), so another member reusing a msg_id neither hides a message nor yields a shared messageId. Keep it through the adapter interface with the in-memory seen set."
 
+["test_a2a_adapter.py::test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "runtime/src/node/a2a.rs::a_stopped_node_refuses_the_adapters_calls",
+    "harness/tests/test_a2a_facade.py::test_a_rejected_or_expired_held_send_ends_the_task",
+    "harness/tests/test_a2a_facade.py::test_cancelling_a_held_facade_request_withdraws_the_send",
+]
+note = "Leans on the module-level Store import; pins that a cancel or an Agent Card request that never gets an answer ends by the HTTP request's own timeout when the cancellation of the call's is swallowed. Keep it, with a store of its own in place of the runtime's."
+
 ["test_a2a_adapter.py::test_a_server_that_took_over_the_socket_gets_no_delivery"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"

@@ -319,17 +319,21 @@ class Silent(Response):
         await asyncio.Event().wait()
 
 
-@pytest.mark.parametrize("answer", ["silent", "later"])
+@pytest.mark.parametrize(
+    "unsettled", [("silent", 1), ("later", 1), ("silent", 10)], ids=["silent", "later", "silent-10"]
+)
 async def test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group(
     cluster: Cluster,
     scripted: AgentServer,
     advance: Callable[[float], Awaitable[None]],
     monkeypatch: pytest.MonkeyPatch,
-    answer: str,
+    unsettled: tuple[str, int],
 ) -> None:
     """The agent works, but it never answers a cancel, or says to try later
     each time: after a few tries another member's message gets through, and
-    nobody hears that the task was canceled."""
+    nobody hears that the task was canceled. More cancels ahead of it get no
+    tries of their own: each is sent once."""
+    answer, cancels = unsettled
     monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
     a, b, gid = await one_to_one(cluster, scripted)
     c = await cluster.node("c")
@@ -343,13 +347,15 @@ async def test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group(
     await a.adapter.wait_for(lambda: bool(from_peer(a, b, "a2a.task_status")), WAIT)
     task_id = from_peer(a, b, "a2a.task_status")[0].body["taskId"]
     scripted.refuse_cancels(Silent() if answer == "silent" else PlainTextResponse("later", 503))
-    await send_a(gid, convert.cancel_body(task_id), to=[b.me], kind="a2a.task_cancel")
-    await b.wait(lambda: scripted.refused_cancels > 0)
+    for _ in range(cancels):
+        await send_a(gid, convert.cancel_body(task_id), to=[b.me], kind="a2a.task_cancel")
+    await a.idle()  # they are ahead of c's message
     await send_c(gid, body("echo from c", gid), to=[b.me])
     await advance_until(advance, 60, lambda: len(executor.received) == 2)
     parts = convert.to_json(executor.received[1].message)["parts"]
     assert parts[-1] == {"text": "echo from c"}
-    assert scripted.refused_cancels == CANCEL_TRIES
+    # One whose time runs out before the agent has read it isn't counted.
+    assert 0 < scripted.refused_cancels <= CANCEL_TRIES + cancels - 1
     states = [d.body["status"]["state"] for d in from_peer(a, b, "a2a.task_status")]
     assert "TASK_STATE_CANCELED" not in states
 

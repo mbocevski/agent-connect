@@ -4,6 +4,7 @@ retry and refusal, untrusted framing, context batching and Agent Cards."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -1084,6 +1085,31 @@ async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
     logged = capsys.readouterr().err
     assert "a2a_cancel_given_up" in logged
     assert "a2a_task_canceled" not in logged
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("silent", ["cancel", "card"])
+async def test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    silent: str,
+) -> None:
+    """A cancellation that comes just as the connection opens is swallowed
+    under the HTTP client, and the call goes on: here every one is. The
+    request must end all the same, or the group waits for good."""
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CARD_TIMEOUT", 0.05)
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    if silent == "card":
+        agent._holder["app"] = _Silent()
+    else:
+        agent.refuse_cancels(_Silent())
+    monkeypatch.setattr(asyncio, "timeout", lambda _delay: contextlib.nullcontext())
+    assert await asyncio.wait_for(_cancel(adapter, task), 5) is DeliveryResult.RETRY
+    monkeypatch.undo()
     await adapter.aclose()
 
 

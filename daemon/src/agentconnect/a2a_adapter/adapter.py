@@ -46,7 +46,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
-from a2a.client import A2ACardResolver, A2AClientError, Client, ClientConfig, ClientFactory
+from a2a.client import (
+    A2ACardResolver,
+    A2AClientError,
+    Client,
+    ClientCallContext,
+    ClientConfig,
+    ClientFactory,
+)
 from a2a.types import (
     AgentCard,
     CancelTaskRequest,
@@ -90,6 +97,9 @@ SEEN_FILE = "a2a-seen.db"
 MAX_CONTEXT_ENTRY = 64 * 1024  # bytes of JSON; bigger context entries are summarised
 MAX_TASKS = 1024  # local agent tasks kept in memory (a cache of the database's)
 TASKS_PER_PEER = 64  # tasks kept per requesting instance in the database
+# Each limit below is set for the call and for its HTTP request: a
+# cancellation that comes just as the connection opens is swallowed under the
+# HTTP client, whose own reads have no limit, and the call would never end.
 CARD_TIMEOUT = 5.0
 # How long the local agent has to answer a cancel, and how often one it
 # doesn't settle is sent while the agent is up.
@@ -758,7 +768,10 @@ class A2AAdapter:
         self._cancel_tries[d.group_id] = (key, tries + 1)
         try:
             async with asyncio.timeout(CANCEL_TIMEOUT):
-                await client.cancel_task(CancelTaskRequest(id=request.id))
+                await client.cancel_task(
+                    CancelTaskRequest(id=request.id),
+                    context=ClientCallContext(timeout=CANCEL_TIMEOUT),
+                )
         except (A2AError, httpx.HTTPError, ParseError, TimeoutError) as e:
             # A client closed under the call (the adapter is stopping) sent
             # nothing.
@@ -790,7 +803,9 @@ class A2AAdapter:
             return False
         try:
             async with asyncio.timeout(CARD_TIMEOUT):
-                await A2ACardResolver(self._http, self.options.local_agent_url).get_agent_card()
+                await A2ACardResolver(self._http, self.options.local_agent_url).get_agent_card(
+                    http_kwargs={"timeout": CARD_TIMEOUT}
+                )
         except (A2AError, httpx.HTTPError, TimeoutError) as e:
             return _refusal(e) is None and _answered(e)
         return True
@@ -803,7 +818,7 @@ class A2AAdapter:
         resolver = A2ACardResolver(self._http, self.options.local_agent_url)
         try:
             async with asyncio.timeout(CARD_TIMEOUT):
-                card = await resolver.get_agent_card()
+                card = await resolver.get_agent_card(http_kwargs={"timeout": CARD_TIMEOUT})
         except (A2AError, httpx.HTTPError, TimeoutError) as e:
             refused = _refusal(e)
             if refused is not None:
