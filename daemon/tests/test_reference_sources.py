@@ -63,8 +63,10 @@ def test_config_keys_are_section_dot_name_and_documented() -> None:
 
 
 def test_config_env_overrides_are_read_by_the_loader() -> None:
-    # load_config reads the file, then config_from_tables applies the rest.
-    source = inspect.getsource(config.load_config) + inspect.getsource(config.config_from_tables)
+    # load_config finds the file and reads it, then config_from_tables applies
+    # the rest.
+    readers = (config.load_config, config._config_path, config.config_from_tables)
+    source = "".join(inspect.getsource(f) for f in readers)
     for key in config.CONFIG_KEYS:
         if key.env:
             assert f'"{key.env}"' in source
