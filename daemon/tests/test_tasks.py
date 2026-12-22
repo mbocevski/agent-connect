@@ -118,7 +118,7 @@ async def test_webhook_close_lets_the_caller_be_cancelled(fake_clock: FakeClock)
     )
 
     def install(t: asyncio.Task[Any]) -> None:
-        adapter._worker = t
+        adapter._workers["g"] = t
 
     await stuck_closing(adapter.close, install)
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -202,6 +204,84 @@ async def test_a_failed_event_raises_and_is_retried_in_order(
     await adapter.close()
 
 
+OTHER = GroupView("g2", "Docs", "Manual", 1, "free")
+
+
+class Refusing:
+    """A receiver that answers 500 to the events it is told to refuse."""
+
+    def __init__(self) -> None:
+        self.refused: set[str] = set()
+        self.tries: list[str] = []
+        self.taken: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        event_id = json.loads(request.content)["event_id"]
+        self.tries.append(event_id)
+        if event_id in self.refused:
+            return httpx.Response(500)
+        self.taken.append(event_id)
+        return httpx.Response(200)
+
+
+async def retries(clock: FakeClock, done: Callable[[], bool]) -> None:
+    """Let the retry workers run, past their backoff, until ``done``."""
+    for _ in range(100):  # bounded by loop turns on the fake clock, not a poll
+        if done():
+            return
+        clock.advance(300)
+        for _ in range(10):
+            await asyncio.sleep(0)
+    raise AssertionError("the retries didn't get there")
+
+
+async def offer(adapter: WebhookAdapter, group: GroupView, event_id: str) -> None:
+    with contextlib.suppress(ConnectionError):
+        await adapter.on_event(group, Event("x", group.group_id, {}, event_id))
+
+
+async def test_a_refused_event_holds_up_its_own_group_only(
+    secret: str, fake_clock: FakeClock
+) -> None:
+    receiver = Refusing()
+    adapter = WebhookAdapter(
+        "http://127.0.0.1:9/hook", secret, fake_clock, transport=httpx.MockTransport(receiver)
+    )
+    receiver.refused = {"a1", "b1"}
+    await offer(adapter, GROUP, "a1")
+    await offer(adapter, OTHER, "b1")
+    await offer(adapter, OTHER, "b2")
+    await offer(adapter, GROUP, "a2")
+    receiver.refused = {"a1"}  # b's receiver recovers; a1 stays refused
+    await retries(fake_clock, lambda: receiver.taken == ["b1", "b2"])
+    await adapter.on_event(None, Event("relay_misbehaviour", None, {}, "n1"))  # posted at once
+    tries = len(receiver.tries)
+    await retries(fake_clock, lambda: len(receiver.tries) > tries + 2)
+    assert receiver.taken == ["b1", "b2", "n1"]  # a2 stays behind a1
+    receiver.refused = set()
+    await retries(fake_clock, lambda: len(receiver.taken) == 5)
+    assert receiver.taken == ["b1", "b2", "n1", "a1", "a2"]
+    await adapter.close()
+
+
+async def test_the_longest_queue_loses_its_oldest_when_full(
+    secret: str, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agentconnect.webhook.EVENT_QUEUE_LIMIT", 3)
+    receiver = Refusing()
+    adapter = WebhookAdapter(
+        "http://127.0.0.1:9/hook", secret, fake_clock, transport=httpx.MockTransport(receiver)
+    )
+    receiver.refused = {"a1", "a2", "a3", "b1"}
+    await offer(adapter, OTHER, "b1")
+    for event_id in ("a1", "a2", "a3"):
+        await offer(adapter, GROUP, event_id)
+    receiver.refused = set()
+    await retries(fake_clock, lambda: len(receiver.taken) == 3)
+    assert sorted(receiver.taken) == ["a2", "a3", "b1"]
+    await adapter.close()
+
+
 async def adapter_idle(adapter: WebhookAdapter) -> None:
     for _ in range(50):  # bounded by loop turns, not a poll
         if not adapter._events:
@@ -221,7 +301,7 @@ async def test_the_event_queue_is_bounded(
     for i in range(4):
         with pytest.raises(ConnectionError):
             await adapter.on_event(GROUP, Event("x", "g1", {}, f"e{i}"))
-    assert [p["event_id"] for p in adapter._events] == ["e2", "e3"]
+    assert [p["event_id"] for q in adapter._events.values() for p in q] == ["e2", "e3"]
     await adapter.close()
 
 

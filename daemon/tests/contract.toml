@@ -1564,6 +1564,7 @@
 "test_unusable_cwd.py::test_the_entry_module_imports_nothing_that_calls_getcwd" = ""
 "test_webhook.py::test_a_2xx_response_acks_and_the_body_has_the_framing" = ""
 "test_webhook.py::test_a_failed_event_raises_and_is_retried_in_order" = ""
+"test_webhook.py::test_a_refused_event_holds_up_its_own_group_only" = ""
 "test_webhook.py::test_an_event_is_posted_at_once_with_its_id" = ""
 "test_webhook.py::test_build_adapters_builds_every_listed_adapter_in_order" = ""
 "test_webhook.py::test_build_adapters_follows_the_config" = ""
@@ -1575,4 +1576,5 @@
 "test_webhook.py::test_repr_hides_the_secret" = ""
 "test_webhook.py::test_requests_are_signed_over_timestamp_and_body" = ""
 "test_webhook.py::test_the_event_queue_is_bounded" = ""
+"test_webhook.py::test_the_longest_queue_loses_its_oldest_when_full" = ""
 "test_webhook.py::test_unreachable_receivers_retry" = ""
