@@ -990,7 +990,7 @@ wait_for_train() {
 # One batch: build, test, merge. Succeeds when every PR given has merged; fails
 # when the train branch's run failed (nothing merged). Anything else stops.
 try_batch() {
-    local name
+    local name why
     pin_batch "$@"
     build_train "$@"
     if [[ -z "$built" ]]; then
@@ -1013,7 +1013,11 @@ try_batch() {
             # It may have merged and then found main somewhere else.
             if view && [[ "$state" == "MERGED" ]]; then
                 landed "$pr"
-                stop_batch "INCIDENT: an untested tree may have landed on main; stop all merges. #$pr merged, but main is not the tree CI tested on $name: the ci run of the last push to main decides whether main is good or needs a revert"
+                # `just merge` says which it is: main differs, or couldn't be read.
+                why="$(grep -m1 -E "^(INCIDENT:|couldn't confirm )" "$log" || true)"
+                [[ -n "$why" ]] \
+                    || why="couldn't confirm what landed on main; stop all merges. #$pr merged, but just merge failed afterwards: check main against the tree CI tested on $name before any other merge"
+                stop_batch "$why"
             fi
             stop_batch "just merge refused #$pr of $name; main is at a step of the tested branch if a PR of this batch merged before it"
         fi

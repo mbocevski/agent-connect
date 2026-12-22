@@ -218,6 +218,12 @@ repeats it when it stops). Treat that as an incident: whoever runs the train mus
 be told at once, nothing else merges, and the `ci` run of that push to `main`
 decides whether `main` is good or needs a revert.
 
+That check needs `main` fetched, and `just merge` tries the fetch four times. If
+it still can't, it shows git's error and exits with status 3 and a message that
+starts with `couldn't confirm`: nothing is known to be wrong, but nothing else
+merges until someone has fetched `main` and checked that it is one commit after
+the old one, with the tree the message names.
+
 A batch needs a ruleset on `main` that doesn't require an up-to-date branch:
 GitHub would otherwise refuse every PR of it but the first, so the train reads
 the rules first and doesn't start a batch while they do. `just merge` refuses a
