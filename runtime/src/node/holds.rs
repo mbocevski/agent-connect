@@ -211,7 +211,7 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     }
 
     /// `_release_inbound`: the inbox row still held goes back to the
-    /// adapters' queue, sets this instance's trigger if it addressed it, as
+    /// adapters' queue, before the newer ones they took meanwhile, sets this instance's trigger if it addressed it, as
     /// it would have when it arrived, and goes into the transcript. A row
     /// gone, decided, or without its message is left alone.
     fn release_inbound(&self, item: &HeldRow) -> Result<(), Failure> {
@@ -223,6 +223,7 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             return Ok(());
         };
         self.stored(|tx| inbox::set_state(tx, seq, "pending"))?;
+        self.t.rewind_delivery(&item.group_id);
         if delivery.get("addressed_to_me") == Some(&Json::Bool(true)) {
             // The delivery's hop, as the decision wrote it: a whole number.
             let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);

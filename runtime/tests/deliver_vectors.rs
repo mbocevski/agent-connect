@@ -74,7 +74,7 @@ impl<'a> Fake<'a> {
             .collect();
         let cursors = Cursors::default();
         if let Some(after) = case["cursor"].as_i64().filter(|a| *a != 0) {
-            cursors.advance("g", "a", after);
+            assert!(cursors.advance("g", "a", after, 0));
         }
         Self {
             case,

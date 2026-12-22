@@ -50,6 +50,9 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     batch: RefCell<Vec<emit::Event>>,
     /// Whether to wake the delivery workers once it commits.
     wake: Cell<bool>,
+    /// The groups whose delivery workers read from the start once it
+    /// commits: an older row of theirs turned pending.
+    rewind: RefCell<Vec<String>>,
     /// Where the SAS runs were when this transaction first changed them
     /// ([`Node::sas_settling`]): its own, never another transaction's.
     pub(super) sas_mark: RefCell<Option<crate::sas::run::Mark>>,
@@ -118,6 +121,14 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
         self.wake.set(true);
     }
 
+    /// Wake the delivery workers once it commits, and have `group_id`'s read
+    /// from the start: a row older than some they took turned pending.
+    /// Nothing if it rolls back.
+    pub(super) fn rewind_delivery(&self, group_id: &str) {
+        self.rewind.borrow_mut().push(group_id.to_owned());
+        self.wake_delivery();
+    }
+
     /// Forget `group_id`, which is gone, once it commits
     /// ([`Node::forget_group`]); nothing if it rolls back.
     pub(super) fn forget_group_later(&self, group_id: &str) {
@@ -165,6 +176,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
             now,
             batch: RefCell::new(Vec::new()),
             wake: Cell::new(false),
+            rewind: RefCell::new(Vec::new()),
             outbox: Cell::new(false),
             sas_mark: RefCell::new(None),
             forget: RefCell::new(Vec::new()),
@@ -198,6 +210,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     pub(super) fn raised_nothing(&self) -> bool {
         self.batch.borrow().is_empty()
             && !self.wake.get()
+            && self.rewind.borrow().is_empty()
             && self.forget.borrow().is_empty()
             && self.secrets.borrow().is_empty()
             && self.sas_mark.borrow().is_none()
@@ -278,6 +291,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
 struct Deferred {
     raised: usize,
     wake: bool,
+    rewind: usize,
     outbox: bool,
     forget: usize,
     secrets: usize,
@@ -295,6 +309,7 @@ impl Deferred {
             now: _,
             batch,
             wake,
+            rewind,
             sas_mark,
             forget,
             secrets,
@@ -304,6 +319,7 @@ impl Deferred {
         Self {
             raised: batch.borrow().len(),
             wake: wake.get(),
+            rewind: rewind.borrow().len(),
             outbox: outbox.get(),
             forget: forget.borrow().len(),
             secrets: secrets.borrow().len(),
@@ -320,6 +336,7 @@ impl Deferred {
     ) {
         t.batch.borrow_mut().truncate(self.raised);
         t.wake.set(self.wake);
+        t.rewind.borrow_mut().truncate(self.rewind);
         t.outbox.set(self.outbox);
         t.forget.borrow_mut().truncate(self.forget);
         t.secrets.borrow_mut().truncate(self.secrets);
@@ -509,6 +526,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // A body that succeeded leaves its SAS mark here, for a COMMIT that
         // fails after the store's lock is released.
         let kept = RefCell::new(None);
+        let rewind = RefCell::new(Vec::new());
         let forget = RefCell::new(Vec::new());
         let secrets = RefCell::new(Vec::new());
         let saved = scope.map(|scope| self.enter_scope(scope));
@@ -521,6 +539,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     now: self.now_secs(),
                     batch: RefCell::new(Vec::new()),
                     wake: Cell::new(false),
+                    rewind: RefCell::new(Vec::new()),
                     sas_mark: RefCell::new(None),
                     forget: RefCell::new(Vec::new()),
                     secrets: RefCell::new(Vec::new()),
@@ -537,6 +556,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 }
                 batch.replace(t.batch.take());
                 wake.set(t.wake.get());
+                rewind.replace(t.rewind.take());
                 forget.replace(t.forget.take());
                 secrets.replace(t.secrets.take());
                 outbox.set(t.outbox.get());
@@ -590,6 +610,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     "event_not_handed_on"
                 );
             }
+        }
+        // Before the wake: a worker it starts reads from the start.
+        for group_id in rewind.take() {
+            self.adapters.cursors.rewind(&group_id);
         }
         if wake.get() {
             settle::Settle::wake_delivery(self);
@@ -985,6 +1009,61 @@ pub(super) mod step_tests {
         .unwrap();
         assert!(node.delivery_wakes() > delivery, "asked before the step");
         assert!(node.outbox_wakes() > outbox, "asked before the step");
+    }
+
+    /// The delivery workers read a group from the start once the transaction
+    /// that made an older row pending commits, not before, and never for a
+    /// step, a body or a commit that failed.
+    #[test]
+    fn a_group_is_rewound_only_by_a_commit() {
+        let (_dir, node, group) = node();
+        let cursors = &node.adapters.cursors;
+        assert!(cursors.advance(&group, "a", 7, 0));
+        node.transact(None, |t| {
+            let out: Result<(), Failure> = t.step(|| {
+                t.rewind_delivery(&group);
+                Err(failed())
+            });
+            assert!(out.is_err());
+            assert!(t.raised_nothing());
+            Ok(())
+        })
+        .unwrap();
+        let rolled_back: Result<(), Failure> = node.transact(None, |t| {
+            t.rewind_delivery(&group);
+            assert!(!t.raised_nothing(), "a lent transaction refuses it");
+            Err(failed())
+        });
+        assert!(rolled_back.is_err());
+        let mut done = false;
+        let not_committed = node.transact(None, |t| {
+            t.rewind_delivery(&group);
+            t.stored(|tx| {
+                tx.execute("PRAGMA defer_foreign_keys = ON", &[])?;
+                tx.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)", &[])?;
+                tx.execute("CREATE TABLE c (p INTEGER REFERENCES p (id))", &[])?;
+                tx.execute("INSERT INTO c VALUES (1)", &[]).map(drop)
+            })?;
+            done = true;
+            Ok(())
+        });
+        assert!(done && not_committed.is_err(), "only the commit fails");
+        assert_eq!(
+            (cursors.after(&group, "a"), cursors.generation(&group)),
+            (7, 0)
+        );
+        let wakes = node.delivery_wakes();
+        node.transact(None, |t| {
+            t.rewind_delivery(&group);
+            assert_eq!(cursors.after(&group, "a"), 7, "not before the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            (cursors.after(&group, "a"), cursors.generation(&group)),
+            (0, 1)
+        );
+        assert_eq!(node.delivery_wakes(), wakes + 1);
     }
 
     /// A step that panics, caught by its caller inside the transaction,
