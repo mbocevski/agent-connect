@@ -1167,6 +1167,49 @@ pub(super) mod tests {
         assert!(!node.transact(None, |t| node.sas_defer(t, &group)).unwrap());
     }
 
+    /// A commit that merged but whose bookkeeping failed ends the earlier
+    /// epoch's run all the same (SPEC 11.3), and a message that failed
+    /// leaves it: a code is never compared over a group that moved on.
+    #[tokio::test]
+    async fn a_merged_commit_that_fails_ends_the_run_under_way() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let run = start(&node, &group)["run"].as_str().unwrap().to_owned();
+        let running = view_of(&node, &group, &run)["state"].clone();
+        assert_ne!(running, json!("aborted"));
+        let fail = |kind: &str, msg_id: &str, event: &Value| {
+            let env = json!({"v": 0, "kind": kind, "msg_id": msg_id, "sender": "mbox-peer",
+                "group_id": group, "epoch": 0, "ct": "Y3Q"});
+            let failure = Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "ValueError".into(),
+            };
+            let state = node.fail_message(&env, &failure, Some(event), None, true);
+            assert_eq!(state, Ok("failed".into()), "{msg_id}");
+        };
+        let message = json!({"type": "application", "sender": {"identity": peer()}});
+        fail("application", "m-1", &message);
+        assert_eq!(view_of(&node, &group, &run)["state"], running);
+        // The core merged the commit: the group is in its next epoch.
+        {
+            let gid = b64_decode(&group, "group_id").unwrap();
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.update(&client).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        let commit = json!({"type": "commit", "committer": {"identity": peer()}});
+        fail("commit", "m-2", &commit);
+        let view = view_of(&node, &group, &run);
+        assert_eq!(
+            (&view["state"], &view["reason"]),
+            (&json!("aborted"), &json!("epoch_changed")),
+            "{view}"
+        );
+    }
+
     /// A body that panics after a SAS call puts the runs back as a rollback
     /// does: no run kept, and the next transaction starts afresh.
     #[tokio::test]
