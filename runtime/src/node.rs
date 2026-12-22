@@ -380,6 +380,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// Wakes the held-items timer ([`Node::held_worker`]): a new hold, or a
     /// decision, once its transaction commits.
     held_wake: Arc<tokio::sync::Notify>,
+    /// When a join seen closed is next checked ([`Node::connect_worker`]).
+    joins_due: housekeeping::JoinsDue,
     /// The knock services: the `[knock]` limits, and the owner's and the
     /// knocker's sides once started.
     knocking: knocks::KnockState,
@@ -668,6 +670,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             adapters: adapters::State::default(),
             invites: invites::InviteState::of(config),
             held_wake: Arc::new(tokio::sync::Notify::new()),
+            joins_due: housekeeping::JoinsDue::default(),
             knocking: knocks::KnockState::of(config),
             joins: join_requests::JoinState::of(config),
             housekeeping: housekeeping::HousekeepingState::of(config),

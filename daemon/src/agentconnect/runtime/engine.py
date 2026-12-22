@@ -1202,6 +1202,9 @@ class Engine:
         self._throttle = Backoff(base=1.0, cap=60.0, rng=self.options.backoff_rng)
         self._throttled_until = 0.0
         self._delivery_wake = asyncio.Event()
+        # When a join seen closed is next checked (check_joins), Unix seconds.
+        self._joins_due: int | None = None
+        self._joins_wake = asyncio.Event()
         self._changed = asyncio.Event()
         self._parked: dict[str, list[dict[str, Any]]] = {}
         # Parked frames released by a join, handled after its Welcome, each
@@ -1339,6 +1342,7 @@ class Engine:
             "delivery": self._delivery,
             "events": self._events,
             "held_timer": self._held_timer,
+            "joins_timer": self._joins_timer,
             "discovery": self.listings.run,
             "knock_timer": self.knocks.run,
             "group_timer": self.groups.run,
@@ -1547,7 +1551,7 @@ class Engine:
         try:
             # A failing pass is logged and holds up nothing that follows.
             await self._housekeeping()
-            await self.check_joins()
+            self._check_joins_at(await self.check_joins())
             await self._abandon_unregistered_invites()
         except Exception as e:  # never let the reconnect hook die
             LOG.warning("check_joins_failed", error=type(e).__name__)
@@ -4802,7 +4806,50 @@ class Engine:
         those being added or added (outside the share)."""
         return replay.join_quota(max_uses, self.config.policy_join_ledger_per_invite) + max_uses
 
-    async def check_joins(self) -> None:
+    def _check_joins_at(self, due: int | None) -> None:
+        """Run :meth:`check_joins` at ``due`` too, if it is before the time
+        already set."""
+        if due is not None and (self._joins_due is None or due < self._joins_due):
+            self._joins_due = due
+            self._joins_wake.set()
+
+    async def _joins_timer(self) -> None:
+        """Check the joins whose invite was seen closed again once their
+        grace is over, on a connection that stays up too. While the link is
+        down nothing is asked: the next connect checks them all."""
+        while True:
+            self._joins_wake.clear()
+            due = self._joins_due
+            if due is None:
+                await self._joins_wake.wait()
+                continue
+            if self.now() < due:
+                timer = asyncio.ensure_future(self.clock.sleep_until(due))
+                waker = asyncio.ensure_future(self._joins_wake.wait())
+                try:
+                    await asyncio.wait({timer, waker}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    await cancel_and_wait(timer, waker)
+                continue
+            self._joins_due = None
+            if self.link.connected:
+                self._check_joins_at(await self.check_joins())
+                self._pulse()
+
+    def _await_welcome(self, invite_id: str) -> None:
+        """The relay refused a join sent again because its invite is closed.
+        It may have taken the first one, whose answer was lost: this
+        instance's own Add closes a single-use invite. So the join stays
+        pending for :data:`JOIN_CLOSED_GRACE_SECS`, for its Welcome, and
+        :meth:`check_joins` ends it if none came."""
+        if self.store.join_status(invite_id) != ("pending", None):
+            return  # joined, or over
+        key = f"join_closed/{invite_id}"
+        if self.store.kv_get(key) is None:
+            self.store.kv_set(key, str(self.now()))
+        self._check_joins_at(int(self.store.kv_get(key) or 0) + JOIN_CLOSED_GRACE_SECS)
+
+    async def check_joins(self) -> int | None:
         """SPEC 4.3: a pending join whose invite was used up or revoked
         lapses with the "already used" warning, so a joiner beaten to a
         single-use link (perhaps by whoever intercepted it) hears about it.
@@ -4810,11 +4857,15 @@ class Engine:
         The relay marks an invite used only after the inviter sent the
         Welcome, so a join is failed only once the invite has been seen
         closed for :data:`JOIN_CLOSED_GRACE_SECS` (its Welcome may still be
-        on the way). Runs on every (re)connect. Not while a Welcome waits for
-        a locked keystore (``WELCOME_WAITING``): it may be this join's.
+        on the way). Runs on every (re)connect, and at the time it returns:
+        when the first join seen closed is due (a grace from now for one the
+        relay couldn't tell about), ``None`` with none. Not while a Welcome
+        waits for a locked keystore (``WELCOME_WAITING``): it may be this
+        join's.
         """
         if self._welcome_waiting():
-            return  # a Welcome came that the locked keyring kept us from opening
+            return None  # a Welcome came that the locked keyring kept us from opening
+        due: list[int] = []
         for pending in self.store.pending_joins():
             invite_id = pending["invite_id"]
             try:
@@ -4822,13 +4873,19 @@ class Engine:
             except RelayError as e:
                 status = "revoked" if e.code == "invite_not_open" else None
             key = f"join_closed/{invite_id}"
-            if status not in ("exhausted", "revoked", "expired"):
+            if status is not None and status not in ("exhausted", "revoked", "expired"):
                 continue
             seen = self.store.kv_get(key)
+            if status is None:
+                if seen is not None:
+                    due.append(self.now() + JOIN_CLOSED_GRACE_SECS)
+                continue
             if seen is None:
                 self.store.kv_set(key, str(self.now()))
+                due.append(self.now() + JOIN_CLOSED_GRACE_SECS)
                 continue
             if self.now() - int(seen) < JOIN_CLOSED_GRACE_SECS:
+                due.append(int(seen) + JOIN_CLOSED_GRACE_SECS)
                 continue
             if self.store.join_status(invite_id) != ("pending", None):
                 continue  # the Welcome arrived meanwhile
@@ -4841,6 +4898,7 @@ class Engine:
                 reason="invite_used",
                 warning=INVITE_WARNING,
             )
+        return min(due, default=None)
 
     async def _on_welcome(self, env: dict[str, Any]) -> str | None:
         """Join from a wrapped Welcome; returns the group id (recorded and
@@ -6008,10 +6066,28 @@ class Engine:
             self._refused_for_now(row.seq, group_id, code)
         return "done" if code in ("unknown_group", "not_member") else "failed"
 
+    def _sent_before(self, row: OutboxRow) -> bool:
+        """Whether a join's row may have been sent before; from now on, it
+        has. Kept before it goes: whatever cuts off its answer, the next run
+        knows that the relay may have taken it."""
+        if row.payload.get("sent"):
+            return True
+        self.store.update_outbox(row.seq, payload={**row.payload, "sent": True})
+        return False
+
+    async def _join_refused(self, invite_id: str, code: str, *, resent: bool) -> None:
+        if resent and code == "invite_not_open":
+            self._await_welcome(invite_id)
+            return
+        self.store.finish_join(invite_id, "failed")
+        self._forget_secret(f"join/{invite_id}")
+        await self.emit(None, "join_failed", invite_id=invite_id, reason=code)
+
     async def _run_frame(self, row: OutboxRow) -> str:
         frame, msg_id = row.payload["frame"], row.payload["msg_id"]
         if frame.get("t") == "knock":
             return await self.knocks.send_frame(row.payload)
+        resent = frame.get("t") == "join" and self._sent_before(row)
         try:
             await self._request(frame, msg_id)
         except RelayError as e:
@@ -6039,9 +6115,7 @@ class Engine:
                 return self._release_refused(row, str(frame.get("group_id")), e.code)
             if frame.get("t") == "join":
                 invite_id = str(frame.get("invite_id"))
-                self.store.finish_join(invite_id, "failed")
-                self._forget_secret(f"join/{invite_id}")
-                await self.emit(None, "join_failed", invite_id=invite_id, reason=e.code)
+                await self._join_refused(invite_id, e.code, resent=resent)
             return "failed"
         if frame.get("t") == "invite.consume":
             invite = self.store.invite(str(frame["invite_id"]))

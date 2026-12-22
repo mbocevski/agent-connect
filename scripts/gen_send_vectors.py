@@ -1575,6 +1575,12 @@ def _frame_engine(script: _Script) -> Any:
 
         return call
 
+    def update_outbox(seq: int, payload: Any) -> None:
+        script.call(f"update_outbox:{seq}:{json.dumps(payload)}")
+
+    def await_welcome(invite_id: str) -> None:
+        script.call(f"await_welcome:{invite_id}")
+
     def finish_join(invite_id: str, status: str) -> None:
         script.call(f"finish_join:{invite_id}:{status}")
 
@@ -1601,6 +1607,7 @@ def _frame_engine(script: _Script) -> Any:
 
     e = types.SimpleNamespace(
         store=types.SimpleNamespace(
+            update_outbox=update_outbox,
             finish_join=finish_join,
             invite=invite,
             approvals=approvals,
@@ -1613,10 +1620,11 @@ def _frame_engine(script: _Script) -> Any:
         _forget_secret=forget_secret,
         emit=emit,
         _forget_invite_requests=forget_requests,
+        _await_welcome=await_welcome,
         _fail_codes={},
         _refusals=dict(case["refusals"]),
     )
-    for name in ("_release_refused", "_refused_for_now"):
+    for name in ("_release_refused", "_refused_for_now", "_sent_before", "_join_refused"):
         setattr(e, name, types.MethodType(getattr(Engine, name), e))
     return e
 
@@ -1669,6 +1677,16 @@ def send_frame_vectors() -> dict[str, Any]:
         case = _frame_case(rng)
         text = {"payload_text": json.dumps(case["payload"])}
         cases.append({"case": {**case, **text}, **_frame_run(json.loads(json.dumps(case)))})
+    # A join, sent for the first time or again, for each answer.
+    for answer in ["ok", "invite_not_open", *dict.fromkeys(FRAME_CODES)]:
+        for mark in ({}, {"sent": True}):
+            frame = {"t": "join", "invite_id": "inv1"}
+            case = {
+                **{"payload": {"frame": frame, "msg_id": "f1", **mark}, "answers": [answer]},
+                **{"refusals": [], "knock": "done", "invite": None, "approved": []},
+            }
+            text = {"payload_text": json.dumps(case["payload"])}
+            cases.append({"case": {**case, **text}, **_frame_run(json.loads(json.dumps(case)))})
     return {"cases": cases}
 
 

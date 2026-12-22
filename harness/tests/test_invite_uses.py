@@ -15,6 +15,7 @@ from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError
 from agentconnect.runtime.engine import INVITE_WARNING, JOIN_CLOSED_GRACE_SECS, new_msg_id
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.proxy import Frame
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_harness.twin import stored
 
@@ -85,6 +86,114 @@ async def test_two_concurrent_redemptions_of_a_single_use_link(
     kept = await stored(a, "approvals", "invites")
     assert [r["identity"] for r in kept["approvals"] if r["status"] == "approved"] == [won]
     assert [i["status"] for i in kept["invites"]] == ["exhausted"]
+
+
+async def test_a_join_whose_answer_was_lost_takes_its_welcome_after_a_restart(
+    cluster: Cluster,
+) -> None:
+    """SPEC 4.3: the relay took the join, and the joiner went down before it
+    recorded the answer. The join it sends again finds the single-use invite
+    used, by itself: it waits for its Welcome instead of ending."""
+    a = await cluster.node("a", auto_approve=True)
+    gid = await a.create_group("One use")
+    await a.idle()
+    b = await cluster.node("b")
+    invite = await a.create_invite(gid, max_uses=1)
+    joins: list[str] = []
+    refused: list[str] = []
+    welcomes: list[Frame] = []
+
+    def sent(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "join":
+            joins.append(frame["env"]["msg_id"])
+        return [frame]
+
+    def lose(frame: Frame) -> list[Frame]:
+        """The join's `accepted` is lost, and the Welcome comes after the
+        answer to the join sent again."""
+        if frame.get("t") == "accepted" and frame.get("msg_id") in joins:
+            return []
+        if frame.get("t") == "error" and frame.get("msg_id") in joins:
+            refused.append(str(frame["code"]))
+        if frame.get("t") == "deliver" and frame["env"].get("kind") == "welcome_wrapped":
+            welcomes.append(frame)
+            return []
+        return [frame]
+
+    b.proxy.client_filters.append(sent)
+    b.proxy.server_filters.append(lose)
+    await b.accept_invite(invite["url"])
+    await a.wait(lambda: b.me in member_ids(a, gid))
+    await a.idle()
+    assert [i["status"] for i in (await stored(a, "invites"))["invites"]] == ["exhausted"]
+    await a.start()
+    await b.stop()
+    welcomes.clear()
+    await b.start()
+    await b.wait(lambda: bool(refused and welcomes))
+    await b.idle()
+    assert refused == ["invite_not_open"]
+    assert joins == [joins[0]] * 2
+    assert not b.adapter.of_type("join_failed")
+    b.proxy.server_filters.remove(lose)
+    await b.proxy.inject(welcomes[0])
+    await b.wait(lambda: b.has_group(gid))
+    await b.send(gid, {"text": "made it"}, to=[a.me])
+    assert await a.wait_texts(gid, 1) == ["made it"]
+    (join,) = (await stored(b, "joins"))["joins"]
+    assert (join["status"], join["group_id"]) == ("joined", gid)
+
+
+async def test_a_joiner_beaten_to_the_invite_is_warned_without_a_reconnect(
+    cluster: Cluster, advance: Advance
+) -> None:
+    """A join that may have been sent before, and never was: another joiner
+    used the invite. No Welcome comes, and the grace over, the warning does,
+    on the connection the join was refused on."""
+    a = await cluster.node("a", auto_approve=True)
+    gid = await a.create_group("One use")
+    await a.idle()
+    b = await cluster.node("b")
+    c = await cluster.node("c")
+    invite = await a.create_invite(gid, max_uses=1)
+    lost: list[Frame] = []
+    refused: list[str] = []
+
+    def lose(frame: Frame) -> list[Frame]:
+        if frame.get("t") != "join":
+            return [frame]
+        lost.append(frame)
+        return []
+
+    def answered(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "error" and frame.get("msg_id") == lost[0]["env"]["msg_id"]:
+            refused.append(str(frame["code"]))
+        return [frame]
+
+    b.proxy.client_filters.append(lose)
+    await b.accept_invite(invite["url"])
+    await b.wait(lambda: bool(lost))
+    await c.accept_invite(invite["url"])
+    await a.wait(lambda: c.me in member_ids(a, gid))
+    await a.idle()
+    await b.stop()
+    b.proxy.client_filters.remove(lose)
+    b.proxy.server_filters.append(answered)
+    await b.start()
+    await b.wait(lambda: bool(refused))
+    await b.idle()
+    assert refused == ["invite_not_open"]
+    await advance(JOIN_CLOSED_GRACE_SECS - 1)
+    await b.idle()
+    assert not b.adapter.of_type("join_failed")
+    await advance(1)
+    await b.wait(lambda: bool(b.adapter.of_type("join_failed")))
+    (failed,) = b.adapter.of_type("join_failed")
+    assert failed.data["warning"] == INVITE_WARNING
+    assert failed.data["reason"] == "invite_used"
+    (join,) = (await stored(b, "joins"))["joins"]
+    assert (join["status"], join["group_id"]) == ("failed", None)
+    assert FileKeystore(b.data_dir / "keys").get(f"join/{invite['invite_id']}") is None
 
 
 async def test_a_human_cannot_approve_more_than_max_uses(cluster: Cluster) -> None:

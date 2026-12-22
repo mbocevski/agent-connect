@@ -9,18 +9,21 @@
 //! again, with its own `msg_id`, and the relay answers each as a repeat
 //! (SPEC §8.3, §8.4): a join's envelope is dropped, a group's registration
 //! is `accepted` and changes nothing, and an invite's use isn't spent
-//! twice.
+//! twice. A join whose invite closed meanwhile is refused instead: it stays
+//! pending a while, for the Welcome its first request may have brought.
 
 use super::Node;
 use super::outbox::stop_of;
 use crate::commit::Refusal;
 use crate::frame::FrameHost;
 use crate::groups::GroupError;
+use crate::joins::check;
 use crate::outbox::Refused;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::invites::{self, InviteRow};
+use crate::store::outbox;
 
 fn ready<'a, R: Send + 'a>(value: R) -> BoxFuture<'a, R> {
     Box::pin(async move { value })
@@ -76,6 +79,20 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameHost for Frames<'_, T, M> 
         code: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>> {
         ready(self.node.on_group_refused(group_id, code).map_err(stop_of))
+    }
+
+    fn keep_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        self.node
+            .outbox_stored(|tx| outbox::update(tx, seq, Some(payload), None))
+    }
+
+    fn await_welcome(&self, invite_id: &str) -> Result<(), Stop> {
+        let now = self.node.now_secs();
+        let due = self
+            .node
+            .outbox_stored(|tx| check::await_welcome(tx, invite_id, now))?;
+        self.node.check_joins_at(due);
+        Ok(())
     }
 
     fn finish_join(&self, invite_id: &str, status: &str) -> Result<(), Stop> {

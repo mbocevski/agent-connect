@@ -53,6 +53,22 @@ pub trait FrameHost: Sync {
         code: &'a str,
     ) -> BoxFuture<'a, Result<(), Stop>>;
 
+    /// Keep the queued row `seq`'s payload (`update_outbox`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn keep_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop>;
+
+    /// A join sent again was refused because its invite is closed: it stays
+    /// pending for the Welcome its first request may have brought
+    /// ([`crate::joins::check::await_welcome`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn await_welcome(&self, invite_id: &str) -> Result<(), Stop>;
+
     /// End a join with `invite_id` in `status`.
     ///
     /// # Errors
@@ -137,6 +153,17 @@ fn release_refused<H: FrameHost + ?Sized>(host: &H, seq: i64, code: &str) -> Res
     })
 }
 
+/// The payload of a join about to go out, marked `sent`.
+fn marked(payload: &Json) -> Json {
+    let mut members = match payload {
+        Json::Object(members) => members.clone(),
+        _ => Vec::new(),
+    };
+    members.retain(|(k, _)| k != "sent");
+    members.push(("sent".into(), Json::Bool(true)));
+    Json::Object(members)
+}
+
 /// Send a frame row (`_run_frame`).
 ///
 /// # Errors
@@ -157,6 +184,12 @@ pub async fn run_frame<H: FrameHost + ?Sized>(host: &H, row: &OutboxRow) -> Resu
     let is = |name: &str| t == Some(&Json::String(name.into()));
     if is("knock") {
         return host.knock_send_frame(&row.payload).await;
+    }
+    let resent = row.payload.get("sent") == Some(&Json::Bool(true));
+    if is("join") && !resent {
+        // Kept before it goes: whatever cuts off its answer, the next run
+        // knows that the relay may have taken it.
+        host.keep_payload(row.seq, &marked(&row.payload))?;
     }
     if let Err(refusal) = host.request(frame, &msg_id).await? {
         let code = refusal.code.as_str();
@@ -190,6 +223,10 @@ pub async fn run_frame<H: FrameHost + ?Sized>(host: &H, row: &OutboxRow) -> Resu
         }
         if is("join") {
             let invite_id = py_str(frame.get("invite_id"));
+            if resent && code == "invite_not_open" {
+                host.await_welcome(&invite_id)?;
+                return Ok(failed());
+            }
             host.finish_join(&invite_id, "failed")?;
             host.forget_secret(&format!("join/{invite_id}"))?;
             host.emit(

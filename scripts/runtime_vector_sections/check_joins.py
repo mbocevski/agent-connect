@@ -137,12 +137,12 @@ def _join(rng: random.Random, n: int) -> dict[str, Any]:
 
 def _run(case: dict[str, Any]) -> dict[str, Any]:
     calls: list[list[Any]] = []
-    raised = None
+    raised, due = None, None
     try:
-        asyncio.run(Engine.check_joins(_engine(case, calls)))
+        due = asyncio.run(Engine.check_joins(_engine(case, calls)))
     except Exception as e:  # whatever the Python raises, by its type
         raised = type(e).__name__
-    return {**case, "calls": calls, "raised": raised}
+    return {**case, "calls": calls, "raised": raised, "due": due}
 
 
 def _scripted() -> list[dict[str, Any]]:
@@ -161,6 +161,7 @@ def _scripted() -> list[dict[str, Any]]:
         ("past_the_grace_fails", "", [join({"status": "expired"}, late, pending)]),
         ("refused_not_open_reads_revoked", "", [join({"error": "invite_not_open"}, late, pending)]),
         ("another_refusal_skips", "", [join({"error": "network"}, late, pending)]),
+        ("no_answer_never_seen_closed", "", [join({"error": "network"}, None, pending)]),
         ("welcome_came_meanwhile", "", [join({"status": "revoked"}, late, ["pending", "Z3JvdXA"])]),
         ("join_over_meanwhile", "", [join({"status": "revoked"}, late, ["joined", "Z3JvdXA"])]),
         (
@@ -196,7 +197,8 @@ def vectors(gen: Any) -> dict[str, Any]:
             "The Python engine's reconnect check of pending joins (Engine.check_joins, "
             "SPEC 4.3), on a stand-in engine: the waiting Welcome's mark, each pending join's "
             "invite answer at the relay, when it was first seen closed and its state when "
-            "checked again; every call the engine made, in order, and what it raised. The "
+            "checked again; every call the engine made, in order, what it raised and when it "
+            "is due again. The "
             f"clock is {NOW}; the grace is {JOIN_CLOSED_GRACE_SECS} s."
         ),
         "now": NOW,

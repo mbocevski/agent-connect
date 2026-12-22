@@ -22,9 +22,11 @@
 //! The node parks no frame (a message for a group it doesn't hold is left
 //! unacked), so the parked step has nothing to drop.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
+use tokio::sync::Notify;
 
 use super::Node;
 use super::inbound::storage;
@@ -61,6 +63,21 @@ pub(super) struct HousekeepingState {
     event_retention_days: i64,
 }
 
+/// When a join whose invite was seen closed is next checked, in unix
+/// seconds, and the wake of the worker that checks it
+/// ([`Node::connect_worker`]).
+#[derive(Default)]
+pub(super) struct JoinsDue {
+    at: Mutex<Option<i64>>,
+    wake: Notify,
+}
+
+impl JoinsDue {
+    fn at(&self) -> MutexGuard<'_, Option<i64>> {
+        self.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl HousekeepingState {
     pub(super) fn of(config: &Config) -> Self {
         Self {
@@ -90,9 +107,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// next connect (where the Python's one `try` around the two does).
     pub(super) async fn on_connected(&self) {
         self.housekeep().await;
-        if let Err(failure) = check_joins(&Housekeeper(self)).await {
-            tracing::warn!(kind = ?failure.kind, "check_joins_failed");
-        }
+        self.check_joins().await;
         if let Err(e) = crate::invites::abandon_unregistered_invites(&self.invites_host()).await {
             // By its kind alone: its text may carry a relay's detail.
             let kind = match e {
@@ -105,17 +120,72 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Check the pending joins at the relay ([`check_joins`]), and set when
+    /// to check again. A failure is logged by its kind.
+    async fn check_joins(&self) {
+        match check_joins(&Housekeeper(self)).await {
+            Ok(due) => self.check_joins_at(due),
+            Err(failure) => tracing::warn!(kind = ?failure.kind, "check_joins_failed"),
+        }
+    }
+
+    /// Check the pending joins at `due` too, if it is before the time
+    /// already set (`_check_joins_at`).
+    pub(super) fn check_joins_at(&self, due: Option<i64>) {
+        let Some(due) = due else { return };
+        let mut at = self.joins_due.at();
+        if at.is_none_or(|set| due < set) {
+            *at = Some(due);
+            self.joins_due.wake.notify_one();
+        }
+    }
+
+    /// Wait for the time a join seen closed is due (`_joins_timer`).
+    async fn joins_due(&self) {
+        loop {
+            let due = *self.joins_due.at();
+            let sleep = async {
+                match due.map(|at| u64::try_from(at).unwrap_or(0)) {
+                    Some(at) => {
+                        let at = UNIX_EPOCH + Duration::from_secs(at);
+                        self.timer.sleep_until(at).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = self.joins_due.wake.notified() => {}
+                () = sleep => return,
+            }
+        }
+    }
+
     /// The connect worker: [`Node::on_connected`] once the link is up, and
-    /// again each time it comes back.
+    /// again each time it comes back. While it stays up, the joins whose
+    /// invite was seen closed are checked again once their grace is over;
+    /// while it is down nothing is asked, and the next connect checks them.
     pub(super) async fn connect_worker(&self) {
         let mut link = self.link.connected_changes();
         loop {
             if *link.borrow_and_update() {
                 self.on_connected().await;
             }
-            // The link lives as long as the node: it never ends.
-            if link.changed().await.is_err() {
-                return;
+            loop {
+                tokio::select! {
+                    changed = link.changed() => {
+                        // The link lives as long as the node: it never ends.
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    () = self.joins_due() => {
+                        *self.joins_due.at() = None;
+                        if self.link_connected() {
+                            self.check_joins().await;
+                        }
+                    }
+                }
             }
         }
     }

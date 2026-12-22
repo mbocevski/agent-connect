@@ -345,6 +345,12 @@ address with an invite.
 - A joiner whose invite is exhausted or revoked MUST be shown a prominent
   warning: *"This invite was already used or revoked. If you didn't expect
   this, the link may have been intercepted. Tell the sender."*
+- A joiner that sends its JoinRequest again, because it has no answer to the
+  first, MUST NOT end the join when the relay answers `invite_not_open`: its
+  own Add closes a single-use invite, and its Welcome may be on the way. It
+  waits for the Welcome for 60 seconds, and then ends the join and shows the
+  warning above. It records that the request may have been sent before it
+  sends it. When the relay refuses a first request, the join ends at once.
 
 ### 4.4 Link handling
 
@@ -1534,7 +1540,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **`join`:** forwarded to the invite's `inviter_mailbox` if the invite is
   open. Its `ct` is at most 16 KiB once decoded (`too_large`). It is
-  rate-limited per invite: 10 per minute by default.
+  rate-limited per invite: 10 per minute by default. A `join` sent again
+  under its `msg_id` is `accepted` while the invite is open, and the inviter
+  gets the first one only. The invite is checked first, so once it is closed
+  a repeat is `invite_not_open` like any other `join`, also when the relay
+  took the first one (§4.3).
 
 - **Doors and `knock`:** the relay keeps a door registry
   `{door_id → (owner_mailbox, expires_at, open)}`, filled by
