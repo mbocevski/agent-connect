@@ -507,11 +507,16 @@ your handler sees each message and each event once.
   cancelled first. Handlers must let that cancellation through: one that
   catches `CancelledError` and goes on gets five more seconds, then is left
   running on its own (logged `handler_ignored_cancel`) while its message is
-  delivered again. A group keeps at most one such handler; a second one
-  holds its group until it ends. A handler running when the runtime
+  delivered again. A second one in the same group is left running too. While
+  two run, the group is blocked: no new handler starts in it, and its
+  messages and events wait in order, retried with the same backoff, so the
+  group can take up to five minutes to go on after one of them ends. None of
+  these tries counts against a message. The runtime logs
+  `group_blocked_by_handlers` once when that begins and `group_unblocked`
+  once when it ends. A handler running when the runtime
   restarts its delivery workers is cancelled the same way, and one that
   ignores that is kept and logged too, its message held as in progress
-  until it ends; while two run, nothing new starts in that group. A handler that ends with `CancelledError`
+  until it ends. A handler that ends with `CancelledError`
   without having been cancelled (it awaited a task something else
   cancelled) is a failure like any other: retried, logged by type. A message
   waiting for its next try is dropped only when your human reports a

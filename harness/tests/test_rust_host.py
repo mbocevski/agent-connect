@@ -368,6 +368,107 @@ async def test_a_stubborn_event_callback_is_given_up_on_and_its_event_handed_ove
         release.set()  # nothing is left running
 
 
+class CountsRefusals(CallbackAdapter):
+    """A callback adapter that counts the deliveries it answers with "try
+    again"."""
+
+    refused = 0
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        result = await super().deliver(group, sender, to, inner)
+        self.refused += result is DeliveryResult.RETRY
+        return result
+
+
+class StubbornMessages:
+    """Callbacks for a :class:`CallbackAdapter`. The first ``stuck`` calls
+    for a message ignore their cancellation until :attr:`release` is set;
+    :attr:`handled` has the texts the other calls got, in order."""
+
+    def __init__(self, cluster: Cluster, stuck: int) -> None:
+        self.started, self.stuck = 0, stuck
+        self.handled: list[str] = []
+        self.release = asyncio.Event()
+        self.tap = EmbeddedTap()
+        self.callback = CountsRefusals(self.on_message, self.on_event, cluster.clock, timeout=10)
+        self.tap.attach(self.callback)
+        self.callback.open()
+
+    async def on_message(self, payload: dict[str, Any]) -> None:
+        self.started += 1
+        if self.started > self.stuck:
+            self.handled.append(payload["a2a"]["text"])
+            return
+        while not self.release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.release.wait()
+
+    async def on_event(self, _payload: dict[str, Any]) -> None:
+        return None
+
+
+async def test_a_group_blocked_by_stuck_callbacks_loses_no_message_and_keeps_their_order(
+    cluster: Cluster, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """While two callbacks that ignored their cancellation run, no third one
+    starts, however long it takes. The messages wait, the first one first,
+    and arrive once each when the callbacks have stopped."""
+    stubborn = StubbornMessages(cluster, stuck=2)
+    a, b, gid = await _joined(cluster, stubborn.tap)
+    texts = ["one", "two", "three"]
+    try:
+        for text in texts:
+            await a.send(gid, {"text": text}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: stubborn.started == 2)
+        # Both calls given up on, then refused without a call.
+        await advance_until(cluster.advance, 30, lambda: stubborn.callback.refused >= 6)
+        assert (stubborn.started, stubborn.handled) == (2, [])
+        stubborn.release.set()
+        await advance_until(cluster.advance, 30, lambda: len(stubborn.handled) == 3)
+        assert stubborn.handled == texts
+    finally:
+        stubborn.release.set()  # nothing is left running
+    err = capfd.readouterr().err
+    assert err.count("group_blocked_by_handlers") == 1
+    assert err.count("group_unblocked") == 1
+
+
+@pytest.mark.parametrize("stuck", [1, 2])
+async def test_a_member_removed_and_back_gets_messages_after_its_callbacks_got_stuck(
+    cluster: Cluster, stuck: int
+) -> None:
+    """Leaving and joining again work while callbacks of the group are stuck.
+    One of them doesn't hold up what is sent afterwards; two do, until they
+    stop."""
+    stubborn = StubbornMessages(cluster, stuck=stuck)
+    a, b, gid = await _joined(cluster, stubborn.tap)
+
+    def status() -> str:
+        return str((b.group_info(gid) or {"status": "gone"})["status"])
+
+    try:
+        await a.send(gid, {"text": "before"}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: stubborn.started == stuck)
+        await a.remove_member(gid, b.me)
+        await b.wait(lambda: status() == "removed")
+        url = (await a.create_invite(gid))["url"]
+        await b.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
+        await b.wait(lambda: status() == "active")
+        await cluster.settle(gid, a.epoch(gid))
+        await a.send(gid, {"text": "after"}, to=[b.me])
+        if stuck == 2:
+            await advance_until(cluster.advance, 30, lambda: stubborn.callback.refused >= 4)
+            assert (stubborn.started, stubborn.handled) == (2, [])
+            stubborn.release.set()
+        await advance_until(cluster.advance, 5, lambda: "after" in stubborn.handled)
+        assert stubborn.handled == ["before", "after"]
+    finally:
+        stubborn.release.set()  # nothing is left running
+
+
 class Asks(RecordingAdapter):
     """A recording adapter whose agent answers nothing: only a reply to its
     own message is for it."""

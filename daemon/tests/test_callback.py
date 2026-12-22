@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import random
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -310,21 +311,24 @@ async def test_a_handler_past_the_timeout_is_cancelled_and_retried(
     assert cancelled == ["message"]
 
 
-async def test_a_handler_that_ignores_cancellation_is_left_running_once_per_group(
+async def test_two_handlers_that_ignore_cancellation_block_their_group_and_no_delivery_hangs(
     fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    # The first stubborn handler is abandoned (and the host told, so the
-    # redelivery isn't refused as in progress); a second one in the same
-    # group isn't abandoned too: the delivery waits for it.
-    release = asyncio.Event()
+    """A handler that ignores its cancellation is left running and the host
+    told, so the redelivery isn't refused as in progress. A second one is
+    too: its delivery ends all the same. While both run, the group's
+    messages are refused at once and no handler starts; other groups go on.
+    The block is logged when it begins and when it ends, not per refusal."""
+    release = {"m1": asyncio.Event(), "m2": asyncio.Event()}
     started: list[str] = []
     abandoned: list[str] = []
 
     async def stubborn(payload: dict[str, Any]) -> None:
         started.append(payload["msg_id"])
-        while not release.is_set():
+        until_released = release.get(payload["msg_id"])
+        while until_released is not None and not until_released.is_set():
             with contextlib.suppress(asyncio.CancelledError):
-                await release.wait()
+                await until_released.wait()
 
     a = CallbackAdapter(
         stubborn,
@@ -336,32 +340,98 @@ async def test_a_handler_that_ignores_cancellation_is_left_running_once_per_grou
     )
     a.open()
 
-    async def past_timeout_and_grace(pending: asyncio.Future[DeliveryResult]) -> None:
+    async def past_timeout_and_grace() -> None:
         for step in (31, GRACE_SECS + 1):
             for _ in range(10):  # the timer starts in its own task
                 await asyncio.sleep(0)
             fake_clock.advance(step)
-        for _ in range(10):  # loop turns, not a poll: what the advance woke runs
-            await asyncio.sleep(0)
 
-    first = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
-    await until(lambda: started == ["m1"])
-    await past_timeout_and_grace(first)
-    assert await first is DeliveryResult.RETRY
-    assert abandoned == ["m1"]
-    assert a.busy()  # still running, abandoned
+    try:
+        for held in (["m1"], ["m1", "m2"]):
+            pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery(held[-1])))
+            await until(lambda held=held: started == held)
+            await past_timeout_and_grace()
+            assert await asyncio.wait_for(pending, 5) is DeliveryResult.RETRY
+            assert abandoned == held
 
-    second = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m2")))
-    await until(lambda: started == ["m1", "m2"])
-    await past_timeout_and_grace(second)
-    assert not second.done()  # waits for its own handler: one abandoned per group
-    release.set()
-    assert await second is DeliveryResult.RETRY
-    assert abandoned == ["m1"]
-    await until(lambda: not a.busy())
-    logs = capfd.readouterr().err
-    assert "handler_ignored_cancel" in logs
-    assert "handler_ignores_cancel" in logs
+        for _ in range(3):
+            refused = a.deliver(GROUP, SENDER, ["*"], delivery("m3"))
+            assert await asyncio.wait_for(refused, 5) is DeliveryResult.RETRY
+        assert started == ["m1", "m2"]
+        other = GroupView("g2", "Other", "", 2, "free")
+        assert await a.deliver(other, SENDER, ["*"], delivery("m4")) is DeliveryResult.ACK
+
+        release["m1"].set()
+        await until(lambda: len(a._held("g1")) == 1)
+        assert await a.deliver(GROUP, SENDER, ["*"], delivery("m3")) is DeliveryResult.ACK
+        release["m2"].set()
+        await until(lambda: not a.busy())
+    finally:  # a handler still held would hold the test's loop
+        for event in release.values():
+            event.set()
+
+    lines = [json.loads(x) for x in capfd.readouterr().err.splitlines() if x.startswith("{")]
+    assert [x["event"] for x in lines] == [
+        "handler_ignored_cancel",
+        "callback_failed",
+        "handler_ignored_cancel",
+        "group_blocked_by_handlers",
+        "callback_failed",
+        "group_unblocked",
+    ]
+    assert BODY_TEXT not in json.dumps(lines)
+
+
+async def test_an_event_waits_out_a_blocked_group_without_a_log_line_per_try(
+    fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The group's queued events stay queued, in order, while two handlers
+    are left running, and are handed over after one has stopped."""
+    release = asyncio.Event()
+    events: list[str] = []
+
+    async def stubborn(_payload: dict[str, Any]) -> None:
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    async def on_event(payload: dict[str, Any]) -> None:
+        events.append(payload["event_id"])
+
+    a = CallbackAdapter(stubborn, on_event, fake_clock, timeout=30, rng=rng)
+    a.bind_events(FlakyQueue())
+    a.open()
+    handed: list[asyncio.Future[DeliveryResult]] = []
+    for n in (1, 2):
+        pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery(f"m{n}")))
+        for _ in range(3):  # the timeout, then the grace
+            for _ in range(10):  # loop turns, not a poll: the timers start
+                await asyncio.sleep(0)
+            fake_clock.advance(31)
+        handed.append(pending)
+    await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+    try:
+        for pending in handed:
+            assert await asyncio.wait_for(asyncio.shield(pending), 5) is DeliveryResult.RETRY
+        for n in (1, 2):
+            await a.on_event(GROUP, Event("member_joined", "g1", {"n": n}, f"e{n}"))
+        for _ in range(5):
+            for _ in range(20):  # loop turns, not a poll: a try and its backoff
+                await asyncio.sleep(0)
+            fake_clock.advance(301)
+        assert events == []
+        release.set()
+        for _ in range(20):
+            for _ in range(20):  # loop turns, not a poll: a try and its backoff
+                await asyncio.sleep(0)
+            fake_clock.advance(301)
+        assert events == ["e1", "e2"]
+    finally:
+        release.set()  # a handler still held would hold the test's loop
+        await a.close()
+    err = capfd.readouterr().err
+    assert err.count("group_blocked_by_handlers") == 1
+    assert '"kind": "event"' not in err
 
 
 async def test_handler_tasks_are_known_while_they_run(
@@ -433,13 +503,9 @@ async def test_a_handler_a_cancelled_worker_leaves_running_is_kept_and_logged(
     for n in (1, 2):
         await cancel_mid_call(a, "m1", lambda n=n: handler.started == n)
     assert (handler.started, handler.running) == (2, 2)
-    third = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
-    for _ in range(20):  # loop turns, not a poll: it waits before starting one
-        await asyncio.sleep(0)
+    third = a.deliver(GROUP, SENDER, ["*"], delivery("m1"))
+    assert await asyncio.wait_for(third, 5) is DeliveryResult.RETRY
     assert handler.started == 2
-    third.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await third
     assert abandoned == []
     assert capfd.readouterr().err.count("handler_ignored_cancel") == 2
     handler.release.set()

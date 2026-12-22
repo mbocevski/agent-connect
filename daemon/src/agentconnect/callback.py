@@ -61,8 +61,8 @@ LOG = log.get("agentconnect.callback")
 DEFAULT_TIMEOUT = 120.0  # seconds a callback may run; agent turns call models
 GRACE_SECS = 5.0  # after the timeout's cancellation, before a handler is abandoned
 STOP_GRACE_SECS = 1.0  # real seconds a stopping runtime waits for a cancelled handler
-# Handlers left running after ignoring their cancellation, per group, at most;
-# while that many run, no new handler of the group starts.
+# While this many handlers of a group, left running after ignoring their
+# cancellation, still run, the group is blocked: no new handler of it starts.
 MAX_ABANDONED = 2
 
 # One payload in; returning means handled, raising means try again later.
@@ -123,6 +123,11 @@ class HandlerCancelledError(Exception):
     that handler, retried like any other, not the end of the delivery."""
 
 
+class GroupBlockedError(Exception):
+    """:data:`MAX_ABANDONED` handlers of the group ignored their cancellation
+    and still run: nothing was handed over, and it is to be tried again."""
+
+
 def _group_of(payload: dict[str, Any]) -> str | None:
     group = payload.get("group")
     return str(group["id"]) if isinstance(group, dict) and "id" in group else None
@@ -149,9 +154,9 @@ class CallbackAdapter:
         self.name = name
         self._on_abandon = on_abandon
         # Handlers per group that ignored their cancellation and were left
-        # running: one after a timeout, two only when a worker is cancelled
-        # meanwhile (:meth:`_call`).
+        # running (:meth:`_call`), and the groups they block.
         self._abandoned: dict[str | None, list[asyncio.Future[None]]] = {}
+        self._blocked: set[str | None] = set()
         self._on_message, self._on_event = on_message, on_event
         self._clock = clock
         self._timeout = timeout
@@ -243,8 +248,8 @@ class CallbackAdapter:
         * Past the timeout it is cancelled and gets :data:`GRACE_SECS` to
           stop (``TimeoutError``). One that ignores the cancellation is left
           running (logged ``handler_ignored_cancel``), and ``on_abandon`` is
-          told, so the redelivery isn't refused as a duplicate in progress;
-          a group keeps at most one such handler and otherwise waits for it.
+          told, so the redelivery isn't refused as a duplicate in progress.
+          The call ends then, whatever the handler does.
         * If this caller is cancelled (the runtime stops, or the delivery
           loop restarts its workers), the handler is cancelled too and
           waited for, at most :data:`STOP_GRACE_SECS`. One that ignores that
@@ -252,11 +257,12 @@ class CallbackAdapter:
           caller didn't give up on the delivery, so a host's dedupe keeps
           refusing the redelivery as in progress until the handler stops.
         * While :data:`MAX_ABANDONED` kept handlers of the group still run,
-          no handler starts: the call waits for one of them to stop.
+          no handler starts: :class:`GroupBlockedError`. That is logged once,
+          when the group is blocked, and once when it no longer is.
         """
         group = _group_of(payload)
-        while len(held := self._held(group)) >= MAX_ABANDONED:
-            await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
+        if len(self._held(group)) >= MAX_ABANDONED:
+            raise GroupBlockedError
         task: asyncio.Future[None] = asyncio.ensure_future(callback(payload))
         self._track(task)
         timer = asyncio.ensure_future(self._clock.sleep(self._timeout, deadline=True))
@@ -279,13 +285,9 @@ class CallbackAdapter:
             finally:
                 grace.cancel()
             if not task.done():
-                if self._held(group):
-                    LOG.warning("handler_ignores_cancel", group=log.hid(group), waiting=True)
-                    await asyncio.wait({task})
-                else:
-                    self._keep(group, task)
-                    if self._on_abandon is not None:
-                        self._on_abandon(payload)
+                self._keep(group, task)
+                if self._on_abandon is not None:
+                    self._on_abandon(payload)
             settled = True
             raise TimeoutError
         finally:
@@ -316,6 +318,16 @@ class CallbackAdapter:
         """Keep a handler that ignored its cancellation until it stops."""
         LOG.warning("handler_ignored_cancel", group=log.hid(group))
         self._abandoned[group] = [*self._held(group), task]
+        task.add_done_callback(lambda _: self._unblock(group))
+        if len(self._abandoned[group]) >= MAX_ABANDONED and group not in self._blocked:
+            self._blocked.add(group)
+            LOG.warning("group_blocked_by_handlers", group=log.hid(group))
+
+    def _unblock(self, group: str | None) -> None:
+        """A kept handler stopped: log it if that frees the group."""
+        if len(self._held(group)) < MAX_ABANDONED and group in self._blocked:
+            self._blocked.discard(group)
+            LOG.info("group_unblocked", group=log.hid(group))
 
     async def deliver(
         self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
@@ -329,6 +341,8 @@ class CallbackAdapter:
             return DeliveryResult.ACK  # dropped meanwhile: the handler never sees it
         try:
             await self._call(self._on_message, message_payload(group, inner))
+        except GroupBlockedError:
+            return DeliveryResult.RETRY  # logged as the group was blocked
         except Exception as e:
             LOG.warning("callback_failed", kind="message", error=type(e).__name__)
             return DeliveryResult.RETRY
@@ -402,7 +416,8 @@ class CallbackAdapter:
                 try:
                     await self._call(self._on_event, payload)
                 except Exception as e:
-                    LOG.warning("callback_failed", kind="event", error=type(e).__name__)
+                    if not isinstance(e, GroupBlockedError):  # logged as it was blocked
+                        LOG.warning("callback_failed", kind="event", error=type(e).__name__)
                     await self._clock.sleep(backoff.next())
                     break  # retry from the head, in order
                 backoff.reset()
