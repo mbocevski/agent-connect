@@ -267,6 +267,11 @@ jobs:
         run: just cov-py
       - if: matrix.python != '3.14'
         run: just test-py
+      # The tests that start a program as another OS user; the runs above skip
+      # them. A test that is skipped here fails the step.
+      - name: tests with a second OS user
+        if: ${{ !cancelled() && matrix.python == '3.14' }}
+        run: just test-multiuser
 
   # The small checks, one step each, in one job: each used to take a runner of
   # its own for a few seconds of work and then wait its turn for one. Python

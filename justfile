@@ -88,6 +88,10 @@ test-build:
 test-py: build-relay-dev
     scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations="${AC_PYTEST_DURATIONS:-15}"
 
+# The tests that need a second OS user (TESTING.md), as root of a user namespace, or with sudo where there is none
+test-multiuser:
+    scripts/multiuser-tests.sh
+
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
 vectors:
     AC_REGENERATE_VECTORS=1 cargo test -p agentconnect-core --lib --locked vectors
