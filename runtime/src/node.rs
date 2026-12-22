@@ -318,9 +318,9 @@ pub struct Node<T: Transport, M: Timer> {
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
     running: watch::Sender<usize>,
-    /// The host's calls holding the databases ([`Node::host_tx`]): counted
-    /// apart, as they are still taken while [`Node::stop`] waits for the
-    /// work in `running`.
+    /// The calls from outside the workers holding the databases
+    /// ([`Node::lend`]): counted apart, as they are still taken while
+    /// [`Node::stop`] waits for the work in `running`.
     host_calls: watch::Sender<usize>,
     inbound: inbound::InboundState,
     events: events::EventsState,
@@ -843,6 +843,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.databases).clone()
     }
 
+    /// The databases for one call from outside the node's workers, which
+    /// may come at any moment until the stop takes them: [`Node::stop`]
+    /// waits for the call to let go. Counted as they are handed out, under
+    /// their lock, so the stop sees each call that got them.
+    fn lend(&self) -> Option<Lent<'_>> {
+        let slot = lock(&self.databases);
+        Some(Lent {
+            databases: Arc::clone(slot.as_ref()?),
+            _counted: Counted::new(&self.host_calls),
+        })
+    }
+
     /// The relay link.
     #[must_use]
     pub fn link(&self) -> &Arc<RelayLink<T, M>> {
@@ -1054,8 +1066,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Stop the workers and the relay link, wait for the workers to end,
     /// have each adapter release what it holds
     /// ([`crate::delivery::Adapter::close`]), then
-    /// let go of the databases (`Engine.stop`): they close, and then
-    /// the data directory is released, unless something still holds them;
+    /// let go of the databases (`Engine.stop`) and wait for the calls still
+    /// inside them, of the delivery queue, an SSE hub or a host's in-process
+    /// agent ([`Node::lend`]): they close, and then the data directory is
+    /// released, unless a caller of [`Node::databases`] still holds them;
     /// then both wait for it. Nothing queued is waited for: a host that
     /// stops gives its sends time with [`Node::flush`] first.
     pub async fn stop(&self) {
@@ -1069,7 +1083,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Before anything takes the databases: an adapter may still use the
         // store while it closes, so this order has to stay.
         self.release_adapters().await;
-        // Taken first, so no further call of the host's gets them, then those
+        // Taken first, so no further call gets them ([`Node::lend`]), then those
         // that have them are waited for: calls that keep coming can't hold
         // the stop.
         let databases = lock(&self.databases).take();
@@ -1077,6 +1091,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let _ = calls.wait_for(|n| *n == 0).await;
         drop(databases);
         tracing::info!("daemon_stopped");
+    }
+}
+
+/// The databases as one call holds them ([`Node::lend`]): let go of when
+/// dropped, however the call ends, and only then off the count, as fields
+/// drop in the order they are declared.
+struct Lent<'a> {
+    databases: Arc<Databases>,
+    _counted: Counted<'a>,
+}
+
+/// A call counted while it lives, off the count however it ends.
+struct Counted<'a>(&'a watch::Sender<usize>);
+
+impl<'a> Counted<'a> {
+    fn new(calls: &'a watch::Sender<usize>) -> Self {
+        calls.send_modify(|n| *n += 1);
+        Self(calls)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 

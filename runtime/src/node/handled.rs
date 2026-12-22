@@ -5,29 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
-
+use super::Node;
 use super::deliveries::DELIVERABLE_WAIT;
-use super::{Node, lock};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::retention::HANDLED_KEEP;
 use crate::store::queue;
-
-/// A call counted while it lives, off the count however it ends.
-struct Counted<'a>(&'a watch::Sender<usize>);
-
-impl<'a> Counted<'a> {
-    fn new(calls: &'a watch::Sender<usize>) -> Self {
-        calls.send_modify(|n| *n += 1);
-        Self(calls)
-    }
-}
-
-impl Drop for Counted<'_> {
-    fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
-    }
-}
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// One transaction of the node's store for a host's in-process agent,
@@ -45,20 +27,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         limit: Duration,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        // Counted under the lock the stop takes the databases under: it
-        // either sees this call, or this call finds them gone.
-        let (counted, databases) = {
-            let open = lock(&self.databases);
-            let databases = open
-                .clone()
-                .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
-            (Counted::new(&self.host_calls), databases)
-        };
-        let done = databases.store().transaction_within(limit, f);
-        // Let go of before the call is off the count (as an unwind does).
-        drop(databases);
-        drop(counted);
-        done
+        let lent = self
+            .lend()
+            .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
+        lent.databases.store().transaction_within(limit, f)
     }
 
     /// Whether a handler finished with `key` (`Store.handled_has`).
