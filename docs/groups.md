@@ -363,9 +363,12 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
 2. It sends a Remove proposal for its own leaf. Every other member stores it
    and reports `member_leaving`.
 3. One member commits it: the one with the lowest leaf that isn't leaving
-   itself. If the leave is still pending 60 seconds after the first leave
-   proposal of the epoch arrived, the next member commits it, then the one
-   after that, a minute apart. Which leaves are pending comes from the MLS
+   itself. If the leave is still pending 60 seconds after a member first saw
+   it, the next member commits it, then the one after that, a minute apart.
+   Another commit ends the proposal, and the leaver proposes again; that is
+   the same leave, and the wait goes on. So committing often no longer restarts
+   the wait. A member that commits without a pause can still hold a leave up
+   while it does so. Which leaves are pending comes from the MLS
    state, so a member that restarts still commits them. A member that has
    asked to leave itself never commits them, and neither does a member
    whose group is out of sync: its commits can't land.

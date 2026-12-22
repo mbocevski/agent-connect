@@ -20,9 +20,11 @@ a Remove proposal for its own leaf; membership changes only with the
 commit that carries it. Which leaves are pending comes from the core
 (``Client.pending_leaves``), never from memory, so a restart loses nothing:
 the member with the lowest leaf that isn't itself leaving commits them, and
-if they are still pending :data:`LEAVE_COMMIT_GRACE_SECS` after the first
-proposal of the epoch arrived, the next one does, and so on. The check runs
-when a proposal arrives, on every (re)connect and on a timer.
+if they are still pending :data:`LEAVE_COMMIT_GRACE_SECS` after this instance
+first saw one of them, the next one does, and so on. A leave proposed again
+after a commit is the same leave: a new epoch doesn't restart the wait, or a
+member that commits often, and leaves the leave out, could hold it up for good.
+The check runs when a proposal arrives, on every (re)connect and on a timer.
 
 A leave can end without a commit, and the leaver can tell: when every
 instance of the owner proposes a leave at once, the one with the lowest leaf
@@ -353,6 +355,41 @@ def policy_events(
             }
             out.append(("role_changed", data))
     return out
+
+
+def leaves_seen(
+    kept: str,
+    members: list[dict[str, Any]],
+    pending: list[dict[str, Any]],
+    epoch: int,
+    now: int,
+) -> dict[str, Any]:
+    """The ``leave_seen`` record brought up to date: ``first``, when this
+    instance first saw each leave, by the leaver's mailbox. A leave whose
+    proposal ended with its epoch is kept, since it may be proposed again,
+    until its leaf is gone. ``tried``, this instance's last try to commit
+    them, counts in its own ``epoch`` only. What can't be read was never
+    seen."""
+    old: object = None
+    with contextlib.suppress(ValueError):
+        old = json.loads(kept)
+    old = old if isinstance(old, dict) else {}
+    before = old.get("first")
+    here = {str(m["mailbox_id"]) for m in members}
+    # Never later than now: a clock set back must not hold a leave up.
+    first = {
+        who: min(at, now)
+        for who, at in (before.items() if isinstance(before, dict) else ())
+        if who in here and type(at) is int
+    }
+    leaving = {int(m["leaf_index"]) for m in pending}
+    for m in members:
+        if m["leaf_index"] in leaving:
+            first.setdefault(str(m["mailbox_id"]), now)
+    seen: dict[str, Any] = {"epoch": epoch, "first": first}
+    if type(old.get("tried")) is int and old.get("epoch") == epoch:
+        seen["tried"] = min(old["tried"], now)
+    return seen
 
 
 class GroupService:
@@ -1206,8 +1243,8 @@ class GroupService:
     def check_leaves(self, group_id: str) -> float | None:
         """Commit the group's pending leaves if this instance is the one to:
         the lowest leaf not itself leaving at once, the next one after
-        :data:`LEAVE_COMMIT_GRACE_SECS`, and so on, counted from when the
-        epoch's first leave proposal reached this instance. Returns when to
+        :data:`LEAVE_COMMIT_GRACE_SECS`, and so on, counted from when this
+        instance first saw one of them, in whatever epoch. Returns when to
         check again, or ``None``."""
         e = self._engine
         group = e.store.group(group_id)
@@ -1216,28 +1253,36 @@ class GroupService:
         gid = unb64(group_id)
         key = f"leave_seen/{group_id}"
         pending = self._client.pending_leaves(gid)
-        if not pending:
-            if self._kv(key):
-                e.store.kv_set(key, "")
+        text = self._kv(key)
+        if not pending and not text:
             return None
         now, epoch = self._now(), int(self._client.epoch(gid))
-        seen = json.loads(self._kv(key) or "null")
-        if not isinstance(seen, dict) or seen.get("epoch") != epoch:
-            seen = {"epoch": epoch, "at": now}
-            e.store.kv_set(key, json.dumps(seen))
-        leaving = {int(m["leaf_index"]) for m in pending}
         members = self._client.members(gid)
+        seen = leaves_seen(text or "", members, pending, epoch, now)
+        kept = json.dumps(seen) if seen["first"] else ""
+        if kept != (text or ""):
+            e.store.kv_set(key, kept)
+        if not pending:
+            return None
+        leaving = {int(m["leaf_index"]) for m in pending}
         candidates = sorted(int(m["leaf_index"]) for m in members if m["leaf_index"] not in leaving)
         own = self._own_leaf(members)
-        if own is None or own not in candidates:
+        # While its own leave is queued or pending the core refuses its commits.
+        # (The owner's kept instance, whose leave was dropped, commits.)
+        if (
+            own is None
+            or own not in candidates
+            or (self.leaving(group_id) and not self.owner_must_transfer(gid))
+        ):
             return None
-        if self.leaving(group_id) and not self.owner_must_transfer(gid):
-            # Its own leave is queued or pending: the core refuses its commits.
-            # (The owner's kept instance, whose leave was dropped, commits.)
-            return None
-        due = int(seen["at"]) + candidates.index(own) * LEAVE_COMMIT_GRACE_SECS
+        first = [
+            seen["first"][str(m["mailbox_id"])]
+            for m in members
+            if m["leaf_index"] in leaving and str(m["mailbox_id"]) in seen["first"]
+        ]
+        due = min(first, default=now) + candidates.index(own) * LEAVE_COMMIT_GRACE_SECS
         tried = seen.get("tried")
-        if isinstance(tried, int):
+        if tried is not None:
             due = max(due, tried + LEAVE_COMMIT_GRACE_SECS)
         if now < due:
             return float(due)
