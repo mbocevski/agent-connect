@@ -981,7 +981,7 @@ class Cluster:
         else:
             # The recording adapter's place is the node's delivery queue.
             listed = "mcp"
-        tables = {
+        tables: dict[str, Any] = {
             "relay": {"url": proxy.url, "host": self.relay.host},
             "daemon": {
                 "data_dir": str(data_dir),
