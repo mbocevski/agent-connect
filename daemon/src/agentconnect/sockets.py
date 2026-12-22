@@ -318,22 +318,26 @@ def local_async_transport(
 
 
 def receiver_async_transport(
-    socket: Path, uids: Iterable[int], *, credentials: CredentialProvider | None = None
+    socket: Path,
+    uids: Iterable[int],
+    *,
+    credentials: CredentialProvider | None = None,
+    limits: httpx.Limits = _LIMITS,
 ) -> httpx.AsyncBaseTransport:
     """The daemon's transport to a receiver it delivers to (the webhook, the
     local A2A agent) on the Unix socket at ``socket``: every request goes
     there, whatever its URL names, and each connection's server must run as
     one of ``uids`` before a byte is written (:class:`PeerMismatchError`
     otherwise; the caller retries). ``credentials`` replaces the kernel's
-    answer in tests."""
+    answer in tests; ``limits`` are the connection pool's."""
     path = str(socket)
     unused = _unused_context()
     transport = httpx.AsyncHTTPTransport(uds=path, verify=unused, trust_env=False)
     transport._pool = httpcore.AsyncConnectionPool(
         ssl_context=unused,
-        max_connections=_LIMITS.max_connections,
-        max_keepalive_connections=_LIMITS.max_keepalive_connections,
-        keepalive_expiry=_LIMITS.keepalive_expiry,
+        max_connections=limits.max_connections,
+        max_keepalive_connections=limits.max_keepalive_connections,
+        keepalive_expiry=limits.keepalive_expiry,
         uds=path,
         network_backend=_AsyncBackend(_Check(uids, "a user this daemon delivers to", credentials)),
     )

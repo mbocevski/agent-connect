@@ -1,0 +1,157 @@
+"""How many messages the local agent works on at once, and for whom.
+
+Each one holds a connection to the agent until the agent is done with it,
+which may be never. So one peer, in however many groups, and one group have a
+share each, and past a total only a group with nothing open gets one more. A
+message over a limit waits for one that ends. What a member that is gone, or a
+group that is, still has open ends then.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+
+from agentconnect import log
+
+LOG = log.get("a2a")
+PER_PEER = 16  # over all the groups the peer shares with this agent
+PER_GROUP = 32
+TOTAL = 64  # past it a group with nothing open still gets one
+
+
+class Turn:
+    """One message for the local agent: from :meth:`begin`, in the task that
+    sends it, until that task has sent it and what forwards the agent's
+    answer, if anything does, has ended."""
+
+    __slots__ = ("_answer", "_dropped", "_open", "_sending", "group_id", "peer")
+
+    def __init__(self, open_: OpenTasks, group_id: str, peer: str) -> None:
+        self._open, self.group_id, self.peer = open_, group_id, peer
+        self._sending: asyncio.Task[object] | None = None
+        self._answer: asyncio.Task[None] | None = None
+        self._dropped = False
+
+    async def begin(self) -> None:
+        """Wait until the limits allow one more, and count it."""
+        self._sending = asyncio.current_task()
+        await self._open.admit(self)
+
+    def answered(self, answer: asyncio.Task[None]) -> None:
+        """The agent took it, and ``answer`` forwards what it says."""
+        self._answer = answer
+
+    def sent(self) -> None:
+        """The task that began it goes on to something else."""
+        self._sending = None
+        if self._answer is None:
+            self._open.end(self)
+        else:
+            self._answer.add_done_callback(lambda _: self._open.end(self))
+
+    def is_sending(self) -> bool:
+        """Whether it holds up its group's next messages."""
+        return self._sending is not None
+
+    def drop(self) -> None:
+        """End it now, which closes its connection."""
+        if self._sending is not None and not self._dropped:
+            self._sending.cancel()
+        self._dropped = True
+        if self._answer is not None:
+            self._answer.cancel()
+
+    def was_dropped(self) -> bool:
+        """Whether the ``CancelledError`` the sending task just caught is
+        :meth:`drop`'s alone. It is taken back then, as ``asyncio.timeout``
+        takes back its own."""
+        return self._dropped and self._sending is not None and self._sending.uncancel() == 0
+
+
+class OpenTasks:
+    """The messages the local agent hasn't finished, by group and peer."""
+
+    def __init__(self) -> None:
+        self._counted: set[Turn] = set()
+        self._groups: Counter[str] = Counter()
+        self._peers: Counter[str] = Counter()
+        # Those over a limit, the longest waiting first.
+        self._waiting: dict[Turn, asyncio.Future[None]] = {}
+        # The groups whose last message had to wait: said once, until one
+        # of theirs doesn't.
+        self._told: set[str] = set()
+        self._gone: set[tuple[str, str]] = set()
+
+    def turn(self, group_id: str, peer: str) -> Turn:
+        return Turn(self, group_id, peer)
+
+    def _limit(self, turn: Turn) -> str | None:
+        """The limit one more message would pass, if any."""
+        if self._peers[turn.peer] >= PER_PEER:
+            return "peer"
+        if self._groups[turn.group_id] >= PER_GROUP:
+            return "group"
+        if self._groups[turn.group_id] and len(self._counted) >= TOTAL:
+            return "total"
+        return None
+
+    def _count(self, turn: Turn) -> None:
+        self._counted.add(turn)
+        self._groups[turn.group_id] += 1
+        self._peers[turn.peer] += 1
+
+    async def admit(self, turn: Turn) -> None:
+        limit = self._limit(turn)
+        if limit is None:
+            self._told.discard(turn.group_id)
+            self._count(turn)
+            return
+        if turn.group_id not in self._told:
+            self._told.add(turn.group_id)
+            LOG.warning("a2a_open_tasks_full", group=log.hid(turn.group_id), limit=limit)
+        may_go = asyncio.Future[None]()
+        self._waiting[turn] = may_go
+        try:
+            await may_go
+        finally:
+            self._waiting.pop(turn, None)
+
+    def end(self, turn: Turn) -> None:
+        """Nothing of ``turn`` is open any more, if it ever was. Whoever may
+        go now goes."""
+        if turn not in self._counted:
+            return
+        self._counted.discard(turn)
+        for counts, key in ((self._groups, turn.group_id), (self._peers, turn.peer)):
+            counts[key] -= 1
+            if counts[key] <= 0:
+                del counts[key]
+        for waiting, may_go in list(self._waiting.items()):
+            if not may_go.done() and self._limit(waiting) is None:
+                self._count(waiting)
+                may_go.set_result(None)
+
+    def drop(self, group_id: str, peer: str | None = None) -> None:
+        """``peer``, or without one everybody, is gone from ``group_id``:
+        what they have open or waiting there ends. If the group was held up,
+        by a limit or an agent that doesn't answer, ``peer``'s messages that
+        come next would hold it up again (:meth:`gone`)."""
+        turns = [t for t in (*self._waiting, *self._counted) if t.group_id == group_id]
+        if peer is None:
+            self._told.discard(group_id)
+            self._gone = {g for g in self._gone if g[0] != group_id}
+        elif any(t.is_sending() for t in turns):
+            self._gone.add((group_id, peer))
+        for turn in turns:
+            if peer in (None, turn.peer):
+                turn.drop()
+
+    def back(self, group_id: str, peer: str) -> None:
+        """``peer`` is a member of ``group_id`` again."""
+        self._gone.discard((group_id, peer))
+
+    def gone(self, group_id: str, peer: str) -> bool:
+        """Whether ``peer`` went while the group was held up, and what it had
+        sent before that is to be dropped."""
+        return (group_id, peer) in self._gone

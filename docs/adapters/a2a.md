@@ -455,6 +455,38 @@ The daemon sets no limit on how long the agent takes to answer a message:
 the agent's first answer, which is at once for one that streams, the group's
 later messages to this adapter wait.
 
+A message counts as open from when it goes to the agent until the agent is
+done with it, which for a long task is when the task ends or its stream does.
+How many can be open at once is limited, so that no peer and no group keeps
+the agent from the others:
+
+| Limit | Open messages |
+|---|---|
+| One peer, over all the groups it shares with this agent | 16 |
+| One group | 32 |
+| All groups together | 64; a group with none open still gets one |
+
+A message over a limit isn't dropped: it waits, and the group's later
+messages wait behind it, a cancel too. It goes to the agent when one that is
+open ends. Other groups don't wait for it, unless the same peer has a
+message waiting there too, and neither does the daemon's stop. The log says
+`a2a_open_tasks_full` with the group and the limit that was reached (`peer`,
+`group` or `total`), once until a message of that group goes out without
+waiting. After a restart nothing counts as open.
+
+If the agent never finishes, you can free a group without a restart: remove
+the member whose messages are open, or leave the group. What that member, or
+the group, has open ends then: its connections are closed, it no longer counts,
+and what the agent still says about those tasks reaches nobody. The agent isn't
+told to stop working on them. If the group was waiting, for a limit or for an
+agent that doesn't answer, what the member had sent before it went is dropped
+(`a2a_message_dropped` in the log), and the group's next messages go on.
+
+Several peers together can still reach the total. The agent then stays
+reachable, but the groups that have a message open share what comes free, the
+longest waiting first. A peer counts by its identity, so someone who gets
+several identities into groups with the agent has a share for each.
+
 Stopping the daemon cancels calls to the agent that are still running and
 stops the facade, even if the daemon is interrupted again while the adapter
 closes. A message the agent hadn't answered yet comes again after the next
