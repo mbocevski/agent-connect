@@ -10,6 +10,8 @@ Provides the deterministic-testing toolkit described in TESTING.md:
 * Hypothesis profiles: ``dev`` (default), ``ci`` (derandomized) and ``nightly``.
 * A failing test is named the moment it fails (``FAILED <nodeid>``), so a run that
   is cut off before the summary still says which tests failed.
+* On Linux a test that reaches the OS keyring fails, and never gets there
+  (``KeyringGuard``).
 * ``@pytest.mark.quarantine``: such tests are skipped unless
   ``AC_RUN_QUARANTINE=1`` (the nightly run sets it).
 """
@@ -21,8 +23,10 @@ import os
 import random
 import secrets
 import shutil
+import socket
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,7 @@ from agentconnect.clock import FakeClock
 SEED_ENV = "AC_TEST_SEED"
 QUARANTINE_ENV = "AC_RUN_QUARANTINE"
 _SEED_KEY = pytest.StashKey[int]()
+_KEYRING_KEY = pytest.StashKey["KeyringGuard"]()
 
 
 def resolve_seed(environ: Mapping[str, str]) -> int:
@@ -120,8 +125,57 @@ def _check_core_py_build() -> None:
         raise pytest.UsageError(problem)
 
 
+class KeyringGuard:
+    """Stands where the session's D-Bus is, so that no test reaches the
+    keyring of whoever runs it: a node or daemon whose test names no keystore
+    is on ``auto``, and with a keyring there it would leave its keys in it.
+
+    The Secret Service is found through ``DBUS_SESSION_BUS_ADDRESS``, by the
+    Rust node, by Python's ``keyring`` and by the processes a test starts.
+    This is a socket there which counts each connection and closes it at
+    once: no keyring is usable, and the test that asked for one fails.
+    The Rust node asks once in a process and keeps the answer, so only the
+    first test of a process that asks is named: a test that has to ask does
+    it in a process of its own, or it would hide the others.
+    Linux only: the macOS Keychain has no address to stand at. The tests are
+    the same ones there, so the Linux run finds one that would reach it."""
+
+    def __init__(self) -> None:
+        self.reached = 0
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # An empty address: the kernel picks a free abstract one (no file).
+        self._socket.bind("")
+        self._socket.listen()
+        name = self._socket.getsockname()[1:].decode("ascii")
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:abstract={name}"
+        threading.Thread(target=self._refuse, name="keyring-guard", daemon=True).start()
+
+    def _refuse(self) -> None:
+        while True:
+            connection, _ = self._socket.accept()
+            # Counted before the close, which is what the caller waits for.
+            self.reached += 1
+            connection.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_os_keyring(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail a test that reached the OS keyring (``KeyringGuard``)."""
+    guard = request.config.stash.get(_KEYRING_KEY, None)
+    before = 0 if guard is None else guard.reached
+    yield
+    if guard is not None and guard.reached != before:
+        pytest.fail(
+            "the test looked for the OS keyring, which on a desktop is the real one: "
+            'name the keystore it opens (keystore = "file"), or hand it a stand-in',
+            pytrace=False,
+        )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     _check_core_py_build()
+    if sys.platform == "linux":
+        config.stash[_KEYRING_KEY] = KeyringGuard()
     # Under pytest-xdist every worker takes the controller's seed, so one
     # run has one seed whichever worker ran a test.
     workerinput = getattr(config, "workerinput", None)

@@ -205,6 +205,35 @@ async def test_whether_rules_count_is_the_configs_to_say(short_tmp: Path, root_o
         await node.stop()
 
 
+_OPEN_ON_THE_KEYRING = """
+import json, sys
+import agentconnect_core as ac
+data = sys.argv[1]
+tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+          "daemon": {"data_dir": data, "keystore": "keyring"}}
+try:
+    ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
+                 root_owned=False, environ={})
+except RuntimeError as refused:
+    print(refused)
+"""
+
+
+def _refused_on_the_keyring(data: Path) -> str:
+    """Why a node on ``data`` with ``keystore = "keyring"`` is refused: in a
+    process of its own, with no bus, since it asks whether there is one."""
+    done = subprocess.run(
+        [sys.executable, "-c", _OPEN_ON_THE_KEYRING, str(data)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={data / 'no-bus'}"},
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
 async def test_a_node_keeps_to_the_keystore_it_first_chose(tmp_path: Path) -> None:
     """The data directory records the keystore its first open chose; a
     later open that names another kind is refused, naming both, rather than
@@ -214,17 +243,58 @@ async def test_a_node_keeps_to_the_keystore_it_first_chose(tmp_path: Path) -> No
     await node.stop()
     assert (data / "keystore-kind").read_text() == "file\n"
     assert (data / "keystore-kind").stat().st_mode & 0o777 == 0o600
-    tables = _tables(data)
-    tables["daemon"]["keystore"] = "keyring"
-    with pytest.raises(RuntimeError, match="keeps its keys in key files"):
-        ac.Node.open(
-            json.dumps(tables),
-            config_path=tmp_path / "config.toml",
-            root_owned=False,
-            environ={},
-        )
+    assert "keeps its keys in key files" in _refused_on_the_keyring(data)
     again = _open(data)
     await again.stop()
+
+
+#: Opens a node on the keystore named, with a socket of its own where the
+#: session's D-Bus would be, and says how often the node connected there and
+#: which keystore it took.
+_OPEN_AND_COUNT_THE_KEYRING_CALLS = """
+import json, os, socket, sys, threading
+bus = socket.socket(socket.AF_UNIX)
+bus.bind("")
+bus.listen()
+os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:abstract=" + bus.getsockname()[1:].decode()
+calls = []
+def refuse():
+    while True:
+        connection, _ = bus.accept()
+        calls.append(1)
+        connection.close()
+threading.Thread(target=refuse, daemon=True).start()
+import agentconnect_core as ac
+data = sys.argv[1]
+tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+          "daemon": {"data_dir": data, "keystore": sys.argv[2]}}
+node = ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
+                    root_owned=False, environ={})
+print(bool(calls), open(data + "/keystore-kind").read().strip())
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the Secret Service is Linux's keyring")
+@pytest.mark.parametrize(("keystore", "asked"), [("file", False), ("auto", True)])
+def test_a_node_on_key_files_never_asks_the_secret_service(
+    tmp_path: Path, keystore: str, asked: bool
+) -> None:
+    """``file`` opens no keyring, so nothing is asked of one; ``auto`` asks,
+    and takes key files when there is none to use."""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _OPEN_AND_COUNT_THE_KEYRING_CALLS,
+            str(tmp_path / "data"),
+            keystore,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, f"{asked} file"), done.stderr
 
 
 async def test_the_data_directory_is_locked_while_the_node_is_open(tmp_path: Path) -> None:
@@ -249,7 +319,7 @@ def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
     keys.write_text("not json, and a secret-looking word: hunter2")
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data)},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
         "a2a": {"card_keys_file": str(keys)},
     }
     with pytest.raises(ValueError, match="card keys file didn't load: it isn't JSON") as caught:
@@ -273,7 +343,7 @@ def test_a_card_keys_file_holding_a_private_key_says_so_without_its_kid_or_key(
     keys.write_text(json.dumps({"keys": [jwk]}))
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(tmp_path / "data")},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
         "a2a": {"card_keys_file": str(keys)},
     }
     with pytest.raises(ValueError, match="private key material") as caught:
@@ -445,7 +515,7 @@ def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:
         )
     with pytest.raises(ValueError, match="holder"):
         _open(data, holder="someone")
-    tables = {"daemon": {"data_dir": str(data)}}
+    tables = {"daemon": {"data_dir": str(data), "keystore": "file"}}
     with pytest.raises(ValueError, match="no relay"):
         ac.Node.open(
             json.dumps(tables),

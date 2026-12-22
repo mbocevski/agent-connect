@@ -493,7 +493,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             config,
             (clock, timer, transport),
             options,
-            crate::platform::keyring_usable(),
+            crate::platform::usable_for(&config.keystore, crate::platform::keyring_usable),
             &|dir| Ok(Arc::new(crate::platform::KeyringKeyStore::open(dir)?)),
         )
     }

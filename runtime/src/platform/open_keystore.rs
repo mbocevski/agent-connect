@@ -114,9 +114,19 @@ pub fn open_keystore(
     kind: &str,
     data_dir: &Path,
 ) -> Result<(Arc<dyn KeyStore>, &'static str), KeyStoreError> {
-    open_keystore_with(kind, data_dir, keyring_usable(), &|dir| {
+    let usable = usable_for(kind, keyring_usable);
+    open_keystore_with(kind, data_dir, usable, &|dir| {
         Ok(Arc::new(KeyringKeyStore::open(dir)?))
     })
+}
+
+/// Whether a keyring is usable, as `usable` says, for a node whose config
+/// names `kind`: asked only for the kinds that may open one, so a node that
+/// keeps key files doesn't reach the OS keyring at all (as the Python's
+/// `open_keystore` doesn't).
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn usable_for(kind: &str, usable: impl FnOnce() -> bool) -> bool {
+    matches!(kind, "auto" | "keyring") && usable()
 }
 
 /// A keyring opener: the store for a data directory.
@@ -183,6 +193,37 @@ mod tests {
                     );
                 }
                 _ => panic!("{case}"),
+            }
+        }
+    }
+
+    /// A node on key files never asks whether there is a keyring, nor does an
+    /// unknown kind; the kinds that may open one take the answer.
+    #[test]
+    fn a_node_on_key_files_never_asks_for_a_keyring() {
+        for kind in ["file", "memory"] {
+            assert!(!usable_for(kind, || panic!("{kind} asked for the keyring")));
+        }
+        for kind in ["auto", "keyring"] {
+            assert!(usable_for(kind, || true), "{kind}");
+            assert!(!usable_for(kind, || false), "{kind}");
+        }
+    }
+
+    /// Not asking changes no choice: every kind
+    /// opens, or is refused, as it does when the keyring is always asked for,
+    /// whatever the data directory recorded.
+    #[test]
+    fn not_asking_for_a_keyring_changes_no_choice() {
+        for kind in ["auto", "keyring", "file", "memory"] {
+            for recorded in [None, Some(FILE), Some(KEYRING)] {
+                for usable in [true, false] {
+                    assert_eq!(
+                        resolve_keystore(kind, recorded, usable_for(kind, || usable)),
+                        resolve_keystore(kind, recorded, usable),
+                        "{kind}, recorded {recorded:?}, usable {usable}"
+                    );
+                }
             }
         }
     }
