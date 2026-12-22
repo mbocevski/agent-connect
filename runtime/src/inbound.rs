@@ -99,6 +99,31 @@ pub struct Failure {
 /// ([`Failure::of_storage`]).
 pub const CORRUPT_ROW: &str = "CorruptRow";
 
+/// The reason of a message whose handlings never finished
+/// ([`Cause::Exhausted`]), as the human reads it (`RetriesExhausted`).
+pub const RETRIES_EXHAUSTED: &str = "RetriesExhausted";
+
+/// The reason of what waits for a locked keystore, as the human reads it.
+pub const KEYSTORE_LOCKED: &str = "KeystoreError";
+
+/// The longest reason an event carries.
+const MAX_REASON: usize = 64;
+
+/// `reason` as an event may carry it: a code as it is, and for anything
+/// else, such as an error's own text, only what failed. An event is kept,
+/// and the agent may read it.
+#[must_use]
+pub fn reported(reason: &str) -> &str {
+    let code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.');
+    if !reason.is_empty() && reason.len() <= MAX_REASON && reason.chars().all(code) {
+        reason
+    } else if reason.starts_with("core") {
+        "CoreError"
+    } else {
+        "InternalError"
+    }
+}
+
 impl Failure {
     /// Whether it came from a row the store can't read
     /// ([`crate::platform::StorageError::Corrupt`]), and from nothing else:

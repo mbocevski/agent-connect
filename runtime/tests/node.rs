@@ -2784,6 +2784,7 @@ async fn an_entry_that_fails_for_good_fails_alone_and_the_replay_goes_on() {
 #[tokio::test]
 async fn a_transient_failure_stops_the_replay_and_an_exhausted_entry_fails_alone() {
     use agentconnect_runtime::inbound::{Attempts as _, Frames, Kind, MAX_ENTRY_ATTEMPTS};
+    use agentconnect_runtime::platform::Storage as _;
     use agentconnect_runtime::receive::Dispatching;
 
     let (dir, keys) = fixture();
@@ -2817,6 +2818,23 @@ async fn a_transient_failure_stops_the_replay_and_an_exhausted_entry_fails_alone
     node.replay_journal().await.unwrap();
     assert_eq!(pending_keys(&node), Vec::<String>::new());
     assert_eq!(inbox_state(&node, "m-exhausted").as_deref(), Some("failed"));
+    let reasons = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT json_extract(data, '$.reason') FROM events WHERE type = 'message_failed'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        reasons,
+        [vec![agentconnect_runtime::platform::SqlValue::Text(
+            "RetriesExhausted".into()
+        )]]
+    );
     node.stop().await;
 }
 

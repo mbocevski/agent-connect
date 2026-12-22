@@ -907,7 +907,7 @@ fn join_failure(e: GroupError) -> Failure {
         GroupError::Locked => Failure {
             kind: Kind::WaitsUnbounded,
             group_id: None,
-            reason: "keystore".into(),
+            reason: crate::inbound::KEYSTORE_LOCKED.into(),
         },
     }
 }

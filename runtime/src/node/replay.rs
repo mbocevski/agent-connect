@@ -186,7 +186,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Node<T, M> {
             Cause::Exhausted => Failure {
                 kind: Kind::Fails,
                 group_id: None,
-                reason: "exhausted".into(),
+                reason: crate::inbound::RETRIES_EXHAUSTED.into(),
             },
         };
         let went = Node::fail_entry(self, entry, &failure);

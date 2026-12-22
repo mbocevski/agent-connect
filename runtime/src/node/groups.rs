@@ -429,7 +429,7 @@ pub(super) fn group_failure(seam: Option<&str>, group_id: &str, e: GroupError) -
         GroupError::Locked => Failure {
             kind: Kind::WaitsUnbounded,
             group_id: Some(group_id.to_owned()),
-            reason: "keystore".into(),
+            reason: crate::inbound::KEYSTORE_LOCKED.into(),
         },
     }
 }
@@ -1242,9 +1242,12 @@ mod tests {
         let refused = crate::errors::ApiError::new(409, "gone", "x");
         let failed = group_failure(None, &group, GroupError::Refused(refused));
         assert_eq!((failed.kind, failed.reason.as_str()), (Kind::Fails, "gone"));
-        // A locked keystore is nobody's failure: it waits without end.
-        let locked = group_failure(None, &group, GroupError::Locked);
-        assert_eq!(locked.kind, Kind::WaitsUnbounded);
+        // A locked keystore is waited for, by the reason the human reads.
+        let failed = group_failure(None, &group, GroupError::Locked);
+        assert_eq!(
+            (failed.kind, failed.reason.as_str()),
+            (Kind::WaitsUnbounded, "KeystoreError")
+        );
         // Only what the groups answer with decides: a core refusal a
         // service met and got past doesn't make a later store failure
         // fail the message for good.

@@ -216,7 +216,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let etype = event.and_then(|e| e.get("type")).and_then(Value::as_str);
         let who = failed::sender(&labels.identity, checked);
         // The failure's kind only: its text may quote what it handled.
-        let reason = failure.reason.as_str();
+        let reason = crate::inbound::reported(&failure.reason);
         {
             // Said once it is recorded: a failure that waits on a seam and
             // rolls back isn't one yet.
@@ -735,6 +735,25 @@ mod tests {
         let clean = failed::sanitized(&env);
         assert_eq!(rows, [vec![text(&envelope::unchecked_sender(&clean))]]);
         assert!(!format!("{rows:?}").contains("forged"));
+    }
+
+    /// The human reads why by a code: an error's own text, which can quote
+    /// what it handled, never gets into the event.
+    #[test]
+    fn a_failures_own_text_never_reaches_the_event() {
+        let (_dir, node, group) = node();
+        let inner = json!({"v": 1, "kind": "a2a.message", "body": {}});
+        let (env, event) = application(&group, "mbox-peer", "m-1", &inner);
+        let quoting = Failure {
+            reason: "near \"secret words\": syntax error".into(),
+            ..failure()
+        };
+        node.fail_message(&env, &quoting, Some(&event), None, true)
+            .unwrap();
+        assert_eq!(
+            events(&node, "message_failed")[0]["reason"],
+            "InternalError"
+        );
     }
 
     /// A row of the store as JSON, the way the vectors write it.
