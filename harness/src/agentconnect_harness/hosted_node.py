@@ -9,6 +9,7 @@ scenario that needs that can't run on it.
 from __future__ import annotations
 
 import asyncio
+import errno
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from agentconnect.identity import Seeded
 from agentconnect.runtime import NodeRuntime, Options
 from agentconnect.sockets import bind_path
 from agentconnect.tasks import cancel_and_wait
+from agentconnect_harness.relay import on_free_port
 from agentconnect_harness.rust_node import RustNode, _wait
 from agentconnect_sdk import AgentConnect
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -52,6 +54,25 @@ class HostedNode(RustNode):
     @override
     def socket(self) -> Path:
         return bind_path(self.config.socket_path)
+
+    async def serve_tcp(self) -> None:
+        """Start again with the local API on a free loopback port, over TLS
+        (``config.api_tcp_port``), as the host reads it from its config."""
+        await self.stop()
+        await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
+
+        async def start(port: int) -> None:
+            self.config = self.config.with_overrides(api_tcp_port=port)
+            self.api_tcp_port = port
+            try:
+                await self.start()
+            except OSError as e:
+                # The node's error has the system's text and no number.
+                if "in use" in str(e):
+                    raise OSError(errno.EADDRINUSE, str(e)) from e
+                raise
+
+        await on_free_port(start)
 
     def _options(self) -> Options:
         # A fresh seed per start: a restarted runtime must not replay the
