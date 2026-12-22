@@ -72,6 +72,12 @@ separate daemon and an embedded agent can't share one identity; replicas of
 one identity are separate instances (SPEC
 [§9.4](../SPEC.md#94-multi-instance-members)).
 
+Don't fork a process while an embedded agent runs in it. The child has the
+agent's object but none of the threads behind it: a call may never return,
+and the child may hang as it exits. Fork first and start the agent in the
+child, or start another program instead (`subprocess`, or `multiprocessing`
+with the `spawn` method).
+
 To use the runtime that holds the directory instead, pass
 `on_locked="attach"`: `start()` then attaches to it through its local API
 (the socket that the data directory and `config` name, with the agent

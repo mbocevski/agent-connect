@@ -33,6 +33,7 @@ use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use zeroize::Zeroizing;
 
 mod discovery;
+mod exit;
 mod node;
 mod runtime;
 
@@ -2404,7 +2405,7 @@ fn forward_node_logs(sink: Py<PyAny>) -> bool {
     forward_to(tracing::Level::INFO, move |forwarder| {
         loop {
             let batch = forwarder.take();
-            let written = Python::try_attach(|py| {
+            let written = exit::attach(exit::Doing::Logs, |py| {
                 for record in batch {
                     let fields: serde_json::Map<String, serde_json::Value> =
                         record.fields.into_iter().collect();
@@ -2436,6 +2437,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     agentconnect_runtime::log::install_panic_hook();
     #[cfg(feature = "test-hooks")]
     log_nodes_to_stderr_if_asked();
+    exit::register(m)?;
     m.add("PROTOCOL_VERSION", core::PROTOCOL_VERSION)?;
     m.add("CIPHERSUITE_V0", core::CIPHERSUITE_V0)?;
     m.add("PADDING_BUCKETS", core::padding::BUCKETS.to_vec())?;
@@ -2513,6 +2515,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_authorize_for_testing, m)?)?;
     #[cfg(feature = "test-hooks")]
     m.add_function(wrap_pyfunction!(_log_for_testing, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(exit::_exit_limit_for_testing, m)?)?;
     #[cfg(feature = "test-hooks")]
     for f in [
         wrap_pyfunction!(node::drop_gate::_arm_drop_gate_for_testing, m)?,

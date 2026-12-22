@@ -237,7 +237,7 @@ fn dispatcher(weak: Weak<Boundary>, rx: mpsc::Receiver<Job>) {
             return;
         };
         boundary.batches.fetch_add(1, Ordering::SeqCst);
-        Python::attach(|py| {
+        crate::exit::attach(crate::exit::Doing::Adapters, |py| {
             let starts = PyList::empty(py);
             let cancels = PyList::empty(py);
             for job in batch {
@@ -666,9 +666,9 @@ impl Runtime {
         };
         if from_handler {
             rt().spawn(shutdown);
-            pyo3_async_runtimes::tokio::future_into_py(py, async { Ok(false) })
+            crate::exit::future_into_py(py, async { Ok(false) })
         } else {
-            pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(shutdown.await) })
+            crate::exit::future_into_py(py, async move { Ok(shutdown.await) })
         }
     }
 }

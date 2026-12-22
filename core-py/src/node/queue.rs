@@ -128,7 +128,7 @@ impl DeliveryQueue {
             limit,
         };
         let _entered = rt().enter();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::exit::future_into_py(py, async move {
             let batch = queue
                 .take(&ask, std::future::pending())
                 .await

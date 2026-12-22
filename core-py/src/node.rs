@@ -251,7 +251,7 @@ struct Open {
 }
 
 /// A node, as a Python host opens it.
-#[pyclass(module = "agentconnect_core._native")]
+#[pyclass(module = "agentconnect_core._native", weakref)]
 pub struct Node {
     /// The node while it is open: the stop takes it.
     node: Mutex<Option<Open>>,
@@ -420,14 +420,14 @@ impl Node {
     #[staticmethod]
     #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, holder="daemon"))]
     #[allow(clippy::needless_pass_by_value)]
-    fn open(
-        py: Python<'_>,
+    fn open<'py>(
+        py: Python<'py>,
         tables_json: &str,
         config_path: PathBuf,
         root_owned: bool,
         environ: BTreeMap<String, String>,
         holder: &str,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let opening = Opening {
             tables_json,
             config_path,
@@ -436,13 +436,14 @@ impl Node {
             holder,
             rest_url: None,
         };
-        opening.open(
+        let node = opening.open(
             py,
             None,
             Arc::new(SystemClock),
             NodeTimer::System(TokioTimer),
             None,
-        )
+        )?;
+        crate::exit::opened(py, node)
     }
 
     /// **Tests only** (the `test-hooks` build): [`Node::open`] with seeded
@@ -459,8 +460,8 @@ impl Node {
     #[staticmethod]
     #[pyo3(signature = (tables_json, *, config_path, root_owned, environ, seed, now_secs, volatile_keys=None, holder="daemon", relay_rest_url=None))]
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-    fn _open_for_testing(
-        py: Python<'_>,
+    fn _open_for_testing<'py>(
+        py: Python<'py>,
         tables_json: &str,
         config_path: PathBuf,
         root_owned: bool,
@@ -470,7 +471,7 @@ impl Node {
         volatile_keys: Option<&Bound<'_, PyDict>>,
         holder: &str,
         relay_rest_url: Option<String>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let start = std::time::Duration::try_from_secs_f64(now_secs)
             .map_err(|_| PyValueError::new_err("now_secs is a time after the Unix epoch"))?;
         let clock = Arc::new(FakeClock::new(start));
@@ -493,7 +494,7 @@ impl Node {
             Some(agentconnect_runtime::identity::Seeded::new(seed)),
         )?;
         node.manual = Some(manual);
-        Ok(node)
+        crate::exit::opened(py, node)
     }
 
     /// **Tests only** (the `test-hooks` build): move the clock of a node
@@ -553,7 +554,7 @@ impl Node {
             .cloned()
             .ok_or_else(|| PyValueError::new_err("no Python adapter of that name"))?;
         let outcome = adapter.deliver(&view, &delivery).outcome;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::exit::future_into_py(py, async move {
             Ok(match outcome.await {
                 agentconnect_runtime::delivery::Outcome::Ack => "ack",
                 agentconnect_runtime::delivery::Outcome::Retry => "retry",
@@ -809,67 +810,9 @@ impl Node {
             Duration::try_from_secs_f64(flush)
                 .map_err(|_| PyValueError::new_err("flush must be a number of seconds"))?
         };
-        // Both taken under the server's lock, as `serve` reads them.
-        // Whether a stop is under way is read and set under it too: of two
-        // at once, one stops the node and the other waits for it.
-        let mut taken = lock_attached(py, &self.server);
-        let mut stop = lock_attached(py, &self.stop);
-        if let Some(ended) = stop.clone() {
-            // Let go before Python runs: it may give another thread the GIL.
-            drop((stop, taken));
-            return pyo3_async_runtimes::tokio::future_into_py(py, stop_ended(ended));
-        }
-        let (end, ended) = watch::channel(false);
-        *stop = Some(ended.clone());
-        let open = lock_attached(py, &self.node).take();
-        // Its router goes now, so the stop's last reference is the node's own.
-        let (server, node) = (taken.take(), open.map(|open| open.node));
-        drop((stop, taken));
-        self.calls.stop();
-        let calls = Arc::clone(&self.calls);
-        #[cfg(feature = "test-hooks")]
-        let manual = self.manual.clone();
-        let boundary = lock_attached(py, &self.boundary).take();
         let (waiting, cancelled) = oneshot::channel::<()>();
-        // A task of its own: a cancelled awaitable drops its future, and a
-        // stop dropped part way would leave the workers running and the
-        // data directory locked.
-        rt().spawn(async move {
-            // The calls before anything they use: one ended part way still
-            // has the node to let go of what it holds.
-            calls.ended().await;
-            // The flush before the server: what the API answers meanwhile
-            // is as true as before the stop.
-            if let Some(node) = &node {
-                #[cfg(feature = "test-hooks")]
-                let flushed = flush_test_node(node, manual.as_deref(), flush);
-                #[cfg(not(feature = "test-hooks"))]
-                let flushed = node.flush(flush);
-                tokio::select! {
-                    () = flushed => {}
-                    _ = cancelled => {}
-                }
-            }
-            // Then the server, before the node: no request reaches a node
-            // whose workers are ending.
-            if let Some(server) = server {
-                server.stop().await;
-            }
-            if let Some(node) = node {
-                #[cfg(feature = "test-hooks")]
-                stop_test_node(node, manual).await;
-                #[cfg(not(feature = "test-hooks"))]
-                stopped(node).await;
-            }
-            // Its handlers have stopped, or were given up on by the gate's
-            // deadlines: the dispatcher's thread ends and is joined, off the
-            // runtime's workers.
-            if let Some(boundary) = boundary {
-                let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
-            }
-            end.send_replace(true);
-        });
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let ended = self.begin_stop(py, flush, cancelled);
+        crate::exit::future_into_py(py, async move {
             let _waiting = waiting; // dropped with this future: cancelled
             stop_ended(ended).await
         })
@@ -1023,6 +966,89 @@ async fn routed(router: &Router<NativeTransport, NodeTimer>, call: Call<'_>) -> 
 }
 
 impl Node {
+    /// Begin the stop, or join the one under way: what this returns turns
+    /// `true` once it ended. `cancelled` resolving cuts the flush short.
+    fn begin_stop(
+        &self,
+        py: Python<'_>,
+        flush: Duration,
+        cancelled: oneshot::Receiver<()>,
+    ) -> watch::Receiver<bool> {
+        // Both taken under the server's lock, as `serve` reads them.
+        // Whether a stop is under way is read and set under it too: of two
+        // at once, one stops the node and the other waits for it.
+        let mut taken = lock_attached(py, &self.server);
+        let mut stop = lock_attached(py, &self.stop);
+        if let Some(ended) = stop.clone() {
+            // Let go before Python runs: it may give another thread the GIL.
+            drop((stop, taken));
+            return ended;
+        }
+        let (end, ended) = watch::channel(false);
+        *stop = Some(ended.clone());
+        let open = lock_attached(py, &self.node).take();
+        // Its router goes now, so the stop's last reference is the node's own.
+        let (server, node) = (taken.take(), open.map(|open| open.node));
+        drop((stop, taken));
+        self.calls.stop();
+        let calls = Arc::clone(&self.calls);
+        #[cfg(feature = "test-hooks")]
+        let manual = self.manual.clone();
+        let boundary = lock_attached(py, &self.boundary).take();
+        let stopping = crate::exit::stopping();
+        // A task of its own: a cancelled awaitable drops its future, and a
+        // stop dropped part way would leave the workers running and the
+        // data directory locked.
+        rt().spawn(async move {
+            // The calls before anything they use: one ended part way still
+            // has the node to let go of what it holds.
+            calls.ended().await;
+            // The flush before the server: what the API answers meanwhile
+            // is as true as before the stop.
+            if let Some(node) = &node {
+                #[cfg(feature = "test-hooks")]
+                let flushed = flush_test_node(node, manual.as_deref(), flush);
+                #[cfg(not(feature = "test-hooks"))]
+                let flushed = node.flush(flush);
+                tokio::select! {
+                    () = flushed => {}
+                    _ = cancelled => {}
+                }
+            }
+            // Then the server, before the node: no request reaches a node
+            // whose workers are ending.
+            if let Some(server) = server {
+                server.stop().await;
+            }
+            if let Some(node) = node {
+                #[cfg(feature = "test-hooks")]
+                stop_test_node(node, manual).await;
+                #[cfg(not(feature = "test-hooks"))]
+                stopped(node).await;
+            }
+            // Its handlers have stopped, or were given up on by the gate's
+            // deadlines: the dispatcher's thread ends and is joined, off the
+            // runtime's workers.
+            if let Some(boundary) = boundary {
+                let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
+            }
+            end.send_replace(true);
+            drop(stopping);
+        });
+        ended
+    }
+
+    /// Begin the stop as the interpreter exits, for a host that didn't:
+    /// without a flush, and with the adapters' closes only started, as no
+    /// loop runs them any more. The exit waits for it to end.
+    pub(crate) fn stop_at_exit(&self, py: Python<'_>) {
+        if let Some(boundary) = lock_attached(py, &self.boundary).as_ref() {
+            boundary.leave();
+        }
+        let (_, cancelled) = oneshot::channel();
+        self.begin_stop(py, Duration::ZERO, cancelled);
+    }
+
     /// Start the node, for `start` and `start_with_adapters`: with
     /// `adapters`, their boundary and their own starts, still to be run.
     fn launch(
