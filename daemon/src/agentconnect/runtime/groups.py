@@ -589,11 +589,16 @@ class GroupService:
         """Build a policy intent's commit against the policy in force now; a
         change it already has fails as :data:`UNCHANGED` (nothing to tell)."""
         current = self._policy(gid)
-        present = self._identities(gid)
         if intent["type"] == "drop_roles":
             # One that came back since it departed is new: it doesn't keep
-            # the role (only a later grant gives it one again).
-            present -= self._returned(b64(gid), set(intent.get("identities") or []))
+            # the role (only a later grant gives it one again). Both are read
+            # from the store: the core may have merged a commit the store
+            # hasn't recorded yet, and would show one back that isn't known
+            # as returned.
+            back = self._returned(b64(gid), set(intent.get("identities") or []))
+            present = {m.identity for m in self._engine.store.members(b64(gid))} - back
+        else:
+            present = self._identities(gid)
         new = planned_policy(current, intent, present)
         if new == current:
             raise DaemonError(UNCHANGED, "the policy already says so")

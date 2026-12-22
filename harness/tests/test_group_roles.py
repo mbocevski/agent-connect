@@ -814,6 +814,27 @@ async def test_a_grant_to_a_departed_admin_that_came_back_sticks(group: GroupFix
     assert a.daemon.set_role(gid, c.me, "admin") == "unchanged"
 
 
+# It sets a Python node's store back by hand; a node's build is held by
+# runtime/src/node/commits.rs, in a test of the same name.
+@pytest.mark.hosts("daemon", "embedded")
+async def test_a_departed_admin_the_store_doesnt_show_back_yet_loses_the_role(
+    group: GroupFixture,
+) -> None:
+    """The core merged the commit that brought a departed admin back, and
+    the store hasn't recorded it yet: a cleanup built in between drops the
+    role all the same."""
+    (a, b, c), gid = await group(3)
+    assert a.daemon.set_role(gid, c.me, "admin") == "committing"
+    await converged([a, b, c], gid)
+    store = a.daemon.store
+    store.kv_set(f"departed_roles/{gid}", json.dumps({c.me: 0}))
+    store._db.execute("DELETE FROM members WHERE group_id = ? AND identity = ?", (gid, c.me))
+    a.daemon._enqueue("commit", gid, {"intent": {"type": "drop_roles", "identities": [c.me]}})
+    await b.wait(lambda: policy(b, gid)["admins"] == [])
+    await converged([a, b, c], gid)
+    assert data(a, "commit_failed") == []
+
+
 async def test_only_the_owner_queues_a_close(cluster: Cluster) -> None:
     """SPEC 7.3: control.close is the owner's. A member that isn't the
     owner is refused at once, instead of sending one every receiver drops;

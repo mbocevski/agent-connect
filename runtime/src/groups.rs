@@ -593,14 +593,18 @@ pub fn build_policy_commit<H: PolicyHost + ?Sized>(
     intent: &Json,
 ) -> Result<Vec<u8>, GroupError> {
     let current = host.policy(group_id)?;
-    let mut present = host.identities(group_id)?;
-    if is(intent.get("type"), "drop_roles") {
+    let present = if is(intent.get("type"), "drop_roles") {
         // One that came back since it departed is new: it doesn't keep the
-        // role (only a later grant gives it one again).
+        // role (only a later grant gives it one again). Both are read from
+        // the store: the core may have merged a commit the store hasn't
+        // recorded yet, and would show one back that isn't known as returned.
         let named = identities_of(intent)?;
         let back = returned(host, group_id, &named)?;
-        present.retain(|p| !back.contains(p));
-    }
+        let members = host.members(group_id)?.into_iter().map(|m| m.identity);
+        members.filter(|p| !back.contains(p)).collect()
+    } else {
+        host.identities(group_id)?
+    };
     let new = planned_policy(&current, intent, &present)?;
     if py_eq(&new, &current) {
         return Err(refused(UNCHANGED, "the policy already says so").into());
