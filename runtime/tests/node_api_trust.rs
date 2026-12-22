@@ -35,6 +35,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::rules::DisableOptions;
+use agentconnect_runtime::sse::{SseHub, Subscription};
 use agentconnect_runtime::store::policy::AuditKeep;
 use agentconnect_runtime::tokens::{
     API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
@@ -1235,6 +1236,168 @@ async fn a_delivery_handed_over_after_its_senders_revoke_isnt_queued() {
         .transaction(|tx| tx.query("SELECT seq FROM adapter_events WHERE adapter = 'mcp'", &[]))
         .unwrap();
     assert!(queued.is_empty(), "a revoked sender's message was queued");
+    node.stop().await;
+}
+
+/// The node's SSE hub, registered, and a subscriber that listens to every
+/// group, with an item of the peer's brought instance and one of another
+/// sender's in its feed and unread.
+async fn revoking_with_a_stream() -> (
+    tempfile::TempDir,
+    Arc<Native>,
+    String,
+    String,
+    Arc<SseHub>,
+    Arc<Subscription>,
+) {
+    let mut hub = None;
+    let (dir, node, token, group) = revoking_with(|node| {
+        let made = node.sse_hub(false);
+        hub = Some(Arc::clone(&made));
+        vec![made as Arc<dyn Adapter>]
+    })
+    .await;
+    let hub = hub.unwrap();
+    let sub = hub.subscribe(None, None).unwrap();
+    let view = Json::from(&serde_json::json!({
+        "group_id": group, "name": "g", "purpose": "p", "epoch": 1,
+        "floor": "open", "floor_holder": null,
+    }));
+    // The revoke fixture's pending rows, handed over as the worker would.
+    for (msg_id, sender) in [("m-brought", PEER), ("m-other", OTHER)] {
+        let delivery = Json::from(&serde_json::json!({
+            "group_id": group, "msg_id": msg_id, "kind": "a2a.message",
+            "body": {"parts": [{"text": "hi"}]},
+            "sender": {"identity": sender, "instance_id": BROUGHT, "display_name": null,
+                       "verified": false, "trust": "unverified", "anchor": null},
+            "to": ["*"], "addressed_to_me": false, "scope": "g", "trust_state": {},
+            "origin": "agent", "hop": 0, "inner": {}, "untrusted": true,
+            "frame_text": true, "tier": null,
+        }));
+        assert_eq!(hub.deliver(&view, &delivery).outcome.await, Outcome::Ack);
+    }
+    assert_eq!(sub.unread().len(), 2);
+    (dir, node, token, group, hub, sub)
+}
+
+fn feed_ids(node: &Native) -> Vec<String> {
+    let rows = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT key FROM feed ORDER BY seq", &[]))
+        .unwrap();
+    rows.iter()
+        .map(|r| match &r[0] {
+            SqlValue::Text(k) => k.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// A revoke takes the brought instance's items out of the SSE feed, so a
+/// consumer that resumes never gets them, and out of what a connected
+/// subscriber hasn't read, in the revoke's own step; each audited as
+/// `connection_ending`. Another sender's item stays in both.
+#[tokio::test]
+async fn a_revoke_takes_the_senders_items_out_of_the_event_stream() {
+    let (_dir, node, token, group, hub, sub) = revoking_with_a_stream().await;
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    assert_eq!(feed_ids(&node), ["m-other"]);
+    let unread: Vec<String> = sub
+        .drain()
+        .iter()
+        .map(|i| match i.payload.get("msg_id") {
+            Some(Json::String(id)) => id.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(unread, ["m-other"]);
+    assert!(
+        ending_audit(&node)
+            .iter()
+            .any(|(sender, msg, _)| sender == PEER && msg == "m-brought"),
+        "{:?}",
+        ending_audit(&node)
+    );
+    drop(hub);
+    node.stop().await;
+}
+
+/// A revoke that fails after the hub withdrew (here, the audit of what it
+/// gave back) rolls back whole: the feed keeps the sender's item, and the
+/// subscriber has it unread again, in its place.
+#[tokio::test]
+async fn a_revoke_that_fails_after_the_stream_withdrew_leaves_it_as_it_was() {
+    let (_dir, node, token, group, hub, sub) = revoking_with_a_stream().await;
+    run_sql(
+        &node,
+        &[(
+            "CREATE TRIGGER fail_withdrawn_audit BEFORE INSERT ON audit \
+             WHEN NEW.msg_id = 'm-brought' BEGIN SELECT RAISE(ABORT, 'audit refused'); END",
+            Vec::new(),
+        )],
+    );
+    let unread = sub.unread();
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("the audit failed");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(store_tables(&node), before, "nothing kept");
+    assert_eq!(feed_ids(&node), ["m-brought", "m-other"]);
+    assert_eq!(sub.unread(), unread, "put back, in order");
+    drop(hub);
+    node.stop().await;
+}
+
+/// A delivery the worker checked before its sender's revoke committed, and
+/// hands to the SSE hub after it: the revoke's withdraw found nothing of it
+/// in the feed, so the hub must not append it now, or a subscriber would
+/// read a revoked sender's message.
+#[tokio::test]
+async fn a_delivery_handed_over_after_its_senders_revoke_isnt_streamed() {
+    let mut hub = None;
+    let (_dir, node, token, group) = revoking_with(|node| {
+        let made = node.sse_hub(false);
+        hub = Some(Arc::clone(&made));
+        vec![made as Arc<dyn Adapter>]
+    })
+    .await;
+    let hub = hub.unwrap();
+    let sub = hub.subscribe(None, None).unwrap();
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    let view = Json::from(&serde_json::json!({
+        "group_id": group, "name": "g", "purpose": "p", "epoch": 1,
+        "floor": "open", "floor_holder": null,
+    }));
+    let delivery = Json::from(&serde_json::json!({
+        "group_id": group, "msg_id": "m-brought", "kind": "a2a.message",
+        "body": {"parts": [{"text": "hi"}]},
+        "sender": {"identity": PEER, "instance_id": BROUGHT, "display_name": null,
+                   "verified": false, "trust": "unverified", "anchor": null},
+        "to": ["*"], "addressed_to_me": true, "scope": "g", "trust_state": {},
+        "origin": "agent", "hop": 0, "inner": {}, "untrusted": true,
+        "frame_text": true, "tier": null,
+    }));
+    // Acknowledged (its inbox row was dropped), and nothing streamed.
+    assert_eq!(hub.deliver(&view, &delivery).outcome.await, Outcome::Ack);
+    assert_eq!(feed_ids(&node), Vec::<String>::new());
+    assert_eq!(sub.unread(), Vec::<i64>::new());
     node.stop().await;
 }
 

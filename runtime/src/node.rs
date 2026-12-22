@@ -112,6 +112,7 @@ mod route;
 mod safety;
 mod sas;
 mod send;
+mod sse;
 mod storage;
 mod succession;
 pub use capabilities::CapabilitiesError;
@@ -337,6 +338,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// The delivery queue the MCP host registers as its adapter
     /// ([`Node::delivery_queue`]).
     delivery_queue: Arc<crate::delivery_queue::DeliveryQueue<M>>,
+    /// The SSE hubs the hosts register as adapters, the main agent's and
+    /// the restricted tier's ([`Node::sse_hub`]).
+    sse_hubs: [Arc<crate::sse::SseHub>; 2],
     /// Wakes the SAS timer ([`Node::sas_worker`]), and the groups whose
     /// mismatch action is under way.
     sas_state: sas::SasState,
@@ -607,6 +611,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Arc::clone(&timer),
             rng(options.testing, "delivery-queue")?,
         ));
+        let sse_hubs = [false, true].map(|restricted| {
+            Arc::new(crate::sse::SseHub::new(
+                restricted,
+                Arc::clone(&clock),
+                config.sse_retention,
+            ))
+        });
         Ok(Self {
             identity: Arc::new(identity),
             keys,
@@ -639,6 +650,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
             delivery_queue,
+            sse_hubs,
             sas_state: sas::SasState::default(),
             safety: policy,
             kept: safety::Kept::of(config),
