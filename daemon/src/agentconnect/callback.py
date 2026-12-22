@@ -325,13 +325,16 @@ class CallbackAdapter:
 
     async def _stop(self, group: str | None, task: asyncio.Future[None]) -> None:
         """This caller is cancelled: the handler goes too, waited for at most
-        :data:`STOP_GRACE_SECS`, or is kept if it ignores that."""
+        :data:`STOP_GRACE_SECS`, or is kept if it ignores that, or if the
+        caller is cancelled once more meanwhile."""
         if task.done():
             return
         task.cancel()
-        stopped, _ = await asyncio.wait({task}, timeout=STOP_GRACE_SECS)
-        if not stopped:
-            self._keep(group, task)
+        try:
+            await asyncio.wait({task}, timeout=STOP_GRACE_SECS)
+        finally:
+            if not task.done():
+                self._keep(group, task)
 
     def _held(self, group: str | None) -> list[asyncio.Future[None]]:
         """The kept handlers of ``group`` still running."""

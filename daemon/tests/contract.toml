@@ -1031,6 +1031,7 @@
 "test_callback.py::test_a_failing_message_callback_is_retry_and_logs_no_body" = ""
 "test_callback.py::test_a_handler_a_cancelled_worker_leaves_running_is_kept_and_logged" = ""
 "test_callback.py::test_a_handler_past_the_timeout_is_cancelled_and_retried" = ""
+"test_callback.py::test_a_handler_whose_delivery_is_cancelled_twice_is_kept_all_the_same" = ""
 "test_callback.py::test_a_message_and_an_event_run_side_by_side_while_no_handler_is_stuck" = ""
 "test_callback.py::test_a_message_dropped_while_it_waits_for_its_turn_is_never_handled" = ""
 "test_callback.py::test_an_event_waits_out_a_blocked_group_without_a_log_line_per_try" = ""

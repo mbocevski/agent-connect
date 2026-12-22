@@ -587,6 +587,29 @@ async def test_a_message_dropped_while_it_waits_for_its_turn_is_never_handled(
         await one.close()
 
 
+async def test_a_handler_whose_delivery_is_cancelled_twice_is_kept_all_the_same(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """The second cancellation comes while the handler still has its moment to
+    stop. It counts as stuck then too: with the one stuck before it the group
+    is blocked, and the next delivery ends instead of waiting for either."""
+    one = OneStuck(fake_clock, rng)
+    try:
+        await one.stick()
+        pending = asyncio.ensure_future(one.deliver("stuck"))
+        await one.turns()
+        for _ in range(2):
+            pending.cancel()
+            await one.turns()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        after = one.deliver("m1")
+        assert await asyncio.wait_for(after, 5) is DeliveryResult.RETRY
+        assert one.handled == []
+    finally:
+        await one.close()
+
+
 async def test_a_message_and_an_event_run_side_by_side_while_no_handler_is_stuck(
     fake_clock: FakeClock, rng: random.Random
 ) -> None:
