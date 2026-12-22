@@ -159,12 +159,6 @@ The four delivery events (`adapter_unavailable`, `adapter_available`,
 `delivery_stalled`, `delivery_resumed`) are the human's: the agent token
 doesn't see them and no adapter is told.
 
-A database from before `daemon.adapters` is migrated once: a group bound
-to the adapter the config gives follows the config, and a group bound to
-another adapter (one daemon serving an A2A agent in some groups and a
-webhook agent in others) is pinned to that adapter, with a warning in
-the log for each (`group_adapter_pinned`).
-
 ## Keys
 
 The `policy.*` keys other than `auto_approve` are the safety policy's

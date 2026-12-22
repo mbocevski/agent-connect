@@ -17,8 +17,8 @@ The SDK has two modes with one API ([ADR-005](adr/005-deployment-modes.md)):
   and go.
 
 Both modes apply the same safety policy, limits, approvals, journal and
-delivery rules. The embedded runtime is the Rust runtime; the separate daemon
-still runs the Python one, on the same data directory format.
+delivery rules. Both run the same Rust runtime, on the same data directory
+format.
 
 ## Install
 
