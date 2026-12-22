@@ -466,13 +466,16 @@ the agent from the others:
 | One group | 32 |
 | All groups together | 64; a group with none open still gets one |
 
-A message over a limit isn't dropped: it waits, and the group's later
-messages wait behind it, a cancel too. It goes to the agent when one that is
-open ends. Other groups don't wait for it, unless the same peer has a
-message waiting there too, and neither does the daemon's stop. The log says
+A message over a limit isn't dropped: it waits, and goes to the agent when one
+that is open ends. Until then it holds up its whole group: other members'
+messages and cancels wait behind it too. A peer that has reached its own limit
+can hold up each group it shares with the agent that way. Groups without that
+peer go on, and the daemon's stop doesn't wait. The log says
 `a2a_open_tasks_full` with the group and the limit that was reached (`peer`,
 `group` or `total`), once until a message of that group goes out without
-waiting. After a restart nothing counts as open.
+waiting. The limits are on open connections, not on the agent's work: after a
+restart nothing counts as open, while the agent may still be working on tasks
+from before.
 
 If the agent never finishes, you can free a group without a restart: remove
 the member whose messages are open, or leave the group. What that member, or
