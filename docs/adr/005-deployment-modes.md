@@ -30,6 +30,10 @@ What was built, and where it departs from the text below:
   seams, the lock owner's name), `gate=` (the separate-OS-user peer checks)
   and `serve_api=` (default `True`; the harness turns it off where a
   scenario builds its own API server).
+- **The embedded SDK's runtime** is `NodeRuntime` (`agentconnect.runtime`),
+  the same face over the Rust runtime's node: it takes `Runtime`'s arguments,
+  and its `agent` is a `NodeAgentApi`, which calls the node's own routes with
+  the agent token. The separate daemon still runs `Runtime`.
 - **Delivery to the embedded agent** is `agentconnect.callback.CallbackAdapter`.
   Every handler call runs in a task of its own, bounded by
   `sdk.handler_timeout_secs` (default 120 s) on the runtime's clock; a

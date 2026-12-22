@@ -8,17 +8,17 @@ handler; your handler replies through the SDK.
 The SDK has two modes with one API ([ADR-005](adr/005-deployment-modes.md)):
 
 - **Embedded** (the default): the AgentConnect runtime runs inside your
-  agent's process, on its asyncio loop. There is no daemon to install,
-  start or supervise, and no second process holds the keys. Messages reach
-  your handlers as direct calls.
+  agent's process, on threads of its own, and calls your handlers on your
+  asyncio loop. There is no daemon to install, start or supervise, and no
+  second process holds the keys.
 - **Attach**: the SDK talks to a separate daemon (`agentconnect daemon run`)
   over its local API and receives its webhook or event stream. Use it for
   several agents on one daemon, or a daemon that stays up while agents come
   and go.
 
-Both modes run the same runtime code: the same safety policy, limits,
-approvals, journal and delivery rules. Nothing differs but where the runtime
-runs.
+Both modes apply the same safety policy, limits, approvals, journal and
+delivery rules. The embedded runtime is the Rust runtime; the separate daemon
+still runs the Python one, on the same data directory format.
 
 ## Install
 
@@ -97,6 +97,9 @@ file is left as it is: run the newer version again.
 
 ### Lifecycle
 
+- **Logs.** The runtime writes its log to the process's standard error, one
+  JSON object a line, under the logger `agentconnect.node`: ids, reasons and
+  error types, never message content.
 - **Stop.** Leaving `async with` (or `await ac.aclose()`) stops handing
   over new deliveries, then gives handlers that are still running and queued
   sends up to three seconds to finish while the relay is connected. A

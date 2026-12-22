@@ -1,11 +1,12 @@
 """The embedded host: the AgentConnect runtime inside the agent's process.
 
 :meth:`AgentConnect.embedded <agentconnect_sdk.AgentConnect.embedded>` builds
-an :class:`EmbeddedHost`. It runs one :class:`agentconnect.runtime.Runtime`
-on the agent's asyncio loop, with an in-process callback adapter in place
-of a webhook, and answers the SDK's operations through the runtime's
-agent-scope :class:`~agentconnect.runtime.AgentApi`. Every check, limit and
-approval path is the runtime's own, the same code the separate daemon runs.
+an :class:`EmbeddedHost`. It runs one
+:class:`agentconnect.runtime.NodeRuntime`, the Rust runtime on threads of its
+own, with an in-process callback adapter in place of a webhook, whose handlers
+run on the agent's asyncio loop, and answers the SDK's operations through the
+runtime's agent-scope :class:`~agentconnect.runtime.NodeAgentApi`. Every check,
+limit and approval path is the runtime's own.
 
 What agent code gets here is the agent scope only. The runtime also serves
 the local API socket with the agent/human token split, so the human runs
@@ -25,6 +26,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, Protocol, override
 
+from agentconnect import log
 from agentconnect.config import named_data_dir
 from agentconnect.runtime import (
     STOP_FLUSH_SECS,
@@ -349,6 +351,8 @@ class EmbeddedHost:
         config = self.config.with_overrides(
             default_adapter=one if one in names else registered.name, adapters=()
         )
+        # The process's first agent sets it; False when the records go elsewhere already.
+        log.forward_node_logs()
         try:
             runtime = NodeRuntime(
                 config,

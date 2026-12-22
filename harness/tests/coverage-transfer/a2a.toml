@@ -146,6 +146,30 @@ candidates = [
 ]
 note = ""
 
+["test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group"]
+area = "a2a"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/delivery/tests.rs::a_stuck_group_holds_up_only_itself",
+    "runtime/src/node/capabilities/tests.rs::a_tier_groups_card_is_never_the_main_agents",
+    "runtime/src/delivery/tests.rs::a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails",
+]
+note = ""
+
+["test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group"]
+area = "a2a"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/delivery/tests.rs::a_stuck_group_holds_up_only_itself",
+    "runtime/src/delivery/tests.rs::a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails",
+    "runtime/src/node/api/safety.rs::the_agent_reads_only_a_group_it_sees",
+]
+note = ""
+
 ["test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task"]
 area = "a2a"
 why = "not wired"

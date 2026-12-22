@@ -23,18 +23,6 @@ candidates = [
 ]
 note = ""
 
-["test_api.py::test_a_failed_renewal_keeps_the_certificate_and_is_tried_again"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server/tcp/tests.rs::a_failed_renewal_keeps_the_old_and_is_tried_again",
-    "runtime/src/api_server/tcp/tests.rs::a_renewal_that_cant_write_is_tried_again",
-    "runtime/src/node/fresh.rs::a_failed_pass_is_tried_again_after_a_backoff",
-]
-note = ""
-
 ["test_api.py::test_a_file_at_the_socket_path_is_not_replaced"]
 area = "delivery"
 why = "rust_pending"
@@ -59,18 +47,6 @@ candidates = [
 ]
 note = ""
 
-["test_api.py::test_an_honest_client_closed_mid_handshake_is_told_busy_not_impostor"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server.rs::a_route_that_doesnt_wait_answers_a_client_that_half_closed",
-    "runtime/src/api_server.rs::a_waiting_route_is_told_its_client_left_and_answers_nothing",
-    "runtime/tests/api_router.rs::a_scope_past_its_cap_is_answered_busy",
-]
-note = ""
-
 ["test_api.py::test_api_hardening"]
 area = "delivery"
 why = "rust_pending"
@@ -80,29 +56,6 @@ candidates = [
     "harness/tests/test_api.py::test_api_errors",
     "testdata/runtime-api.json",
     "harness/tests/test_api.py::test_api_drives_the_one_to_one_lifecycle",
-]
-note = ""
-
-["test_api.py::test_api_over_loopback_tcp_and_cli_status"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-api-tcp.json",
-    "testdata/runtime-api-routes-listing-status.json",
-    "harness/tests/test_api.py::test_api_errors",
-]
-note = ""
-
-["test_api.py::test_connects_behind_a_whole_request_dont_close_it"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server.rs::a_request_is_timed_on_its_timers_time",
-    "runtime/src/api_server.rs::a_request_too_slow_is_answered_408",
 ]
 note = ""
 
@@ -142,17 +95,6 @@ candidates = [
 ]
 note = ""
 
-["test_api.py::test_past_the_hard_limit_a_stalled_connection_goes_not_a_fresh_one"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server/pending.rs::past_a_hard_limit_the_oldest_stalled_goes_whatever_its_wait",
-    "runtime/tests/api_head_cases.rs::a_head_is_refused_at_exactly_its_limits",
-]
-note = ""
-
 ["test_api.py::test_quiet_connections_past_the_limit_give_way_once_they_have_waited"]
 area = "delivery"
 why = "rust_pending"
@@ -174,30 +116,6 @@ candidates = [
     "runtime/src/api_server.rs::a_request_is_timed_on_its_timers_time",
     "runtime/src/api_server.rs::a_request_too_slow_is_answered_408",
     "runtime/tests/relay_proxy.rs::a_rest_request_goes_through_the_proxy",
-]
-note = ""
-
-["test_api.py::test_tcp_api_refuses_browser_requests"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-api-tcp.json",
-    "runtime/src/api_server.rs::what_isnt_a_request_is_refused_as_the_python_refuses_it",
-    "harness/tests/test_api.py::test_api_errors",
-]
-note = ""
-
-["test_api.py::test_the_tcp_certificate_is_renewed_while_running"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server/tcp/tests.rs::the_certificate_is_renewed_while_running",
-    "testdata/runtime-api-tcp.json",
-    "runtime/tests/api_tcp_vectors.rs::the_tcp_listener_answers_before_routing_as_the_python_does",
 ]
 note = ""
 
@@ -578,12 +496,16 @@ candidates = [
 ]
 note = ""
 
-["test_embedded.py::test_a_restart_hands_nothing_to_user_code_twice"]
+["test_embedded.py::test_a_message_not_recorded_as_handled_is_recorded_with_the_next"]
 area = "delivery"
 why = "not wired"
 status = "unreviewed"
 covered_by = []
-candidates = []
+candidates = [
+    "runtime/src/node/route.rs::a_message_failing_alone_is_recorded_failed",
+    "runtime/tests/node.rs::a_recorded_message_is_never_recorded_again_as_unchecked",
+    "runtime/tests/node.rs::a_recorded_or_dropped_message_is_acked_by_its_state",
+]
 note = ""
 
 ["test_embedded.py::test_agent_code_has_no_way_to_the_human_operations"]
@@ -622,14 +544,6 @@ covered_by = []
 candidates = [
     "harness/tests/test_rust_host.py::test_cancelling_a_stop_that_waits_for_another_leaves_that_one_alone",
 ]
-note = ""
-
-["test_embedded.py::test_engine_crashes_propagate_out_of_the_embedded_host"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["runtime/src/node/invites.rs::the_host_is_this_instances"]
 note = ""
 
 ["test_embedded.py::test_one_runtime_per_data_directory"]
