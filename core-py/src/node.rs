@@ -675,7 +675,11 @@ impl Node {
     /// nothing.
     ///
     /// Cancelled, the awaitable ends at once, and the stop goes on without
-    /// it: the rest of the flush is skipped, and every later step runs.
+    /// it: the rest of the flush is skipped, and every later step runs. So
+    /// the databases may still be open and the data directory locked when a
+    /// cancelled stop's caller goes on, where `Runtime.stop` ends only once
+    /// both are let go; and a second stop, which returns at once, doesn't
+    /// wait for the first either.
     ///
     /// Raises `ValueError` for a `flush` that is no length of time; none is
     /// waited for at 0 or below.

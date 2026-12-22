@@ -198,8 +198,10 @@ class Node:
     def stop(self, *, flush: float = 3.0) -> Awaitable[None]:
         """Give queued sends up to ``flush`` seconds to go out while the
         relay is connected, then stop the local API and the node, and
-        release the data directory. Cancelled, the stop goes on without
-        the rest of the flush."""
+        release the data directory. Cancelled, it ends at once and the stop
+        goes on in the background without the rest of the flush: the data
+        directory may stay locked a little longer. A second stop returns at
+        once, without waiting for the first."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,
