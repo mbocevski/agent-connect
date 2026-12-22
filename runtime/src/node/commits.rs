@@ -973,6 +973,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use agentconnect_core::Rng;
     use agentconnect_core::clock::FakeClock;
     use serde_json::json;
 
@@ -980,9 +981,12 @@ mod tests {
     use crate::platform::TokioTimer;
 
     use super::super::outbox::tests::{Memory, connected, next, query, say};
+    use super::super::test_support::open_at_keys;
     use super::*;
     use crate::inbound::Kind;
-    use crate::platform::Peer;
+    use crate::platform::{
+        ManualTimer, MemoryKeyStore, MemoryTransport, Peer, TokioSpawn, TransportError,
+    };
     use crate::platform::{SqlValue, Storage as _};
 
     /// Queue a commit row for `intent`; its seq.
@@ -1173,6 +1177,124 @@ mod tests {
         assert_eq!(c.journal_confirms(&key), Ok(true));
         let other = crate::envelope::journal_key(&node.mailbox(), "another");
         assert_eq!(c.journal_confirms(&other), Ok(false));
+        node.stop().await;
+    }
+
+    /// The node of `dir` after a crash, on a new link of its own.
+    async fn started_again(dir: &std::path::Path) -> (Arc<Memory>, Peer) {
+        let clock = Arc::new(FakeClock::new(
+            Duration::from_hours(482_136) + Duration::from_secs(61),
+        ));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let node = Arc::new(
+            open_at_keys(
+                dir,
+                clock,
+                timer,
+                Arc::new(MemoryKeyStore::new()),
+                Arc::new(transport),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        let nonce = Rng::for_test("recover-relay")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        say(
+            &peer,
+            &json!({"t": "challenge", "nonce": agentconnect_core::encoding::b64(&nonce)}),
+        );
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(&peer, &json!({"t": "ready", "mailbox_id": node.mailbox()}));
+        (node, peer)
+    }
+
+    /// A crash after the core built a commit and before its row kept the
+    /// envelope: the commit was never sent, so the start discards it (SPEC
+    /// §8.3, `Engine._recover`) and the row is built and sent. Left pending,
+    /// the core refuses every later commit of this member.
+    #[tokio::test]
+    async fn a_commit_built_and_never_stored_is_discarded_at_the_start() {
+        let (dir, node, group, peer) = connected().await;
+        let before = epoch(&node, &group);
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let intent = pyjson::loads(br#"{"type": "update"}"#, 16).unwrap();
+        assert!(Committer::new(&node).build(&group, &intent).is_ok());
+        drop(peer);
+        node.stop().await;
+        drop(node);
+
+        let (node, mut peer) = started_again(dir.path()).await;
+        // The relay takes what is sent until the row ends; the wait is only
+        // the test's guard.
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while state(&node, seq) == SqlValue::Text("queued".into()) {
+                tokio::select! {
+                    frame = next(&mut peer) => {
+                        if frame["t"] == "send" {
+                            say(&peer, &accepted(&frame));
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the row never ended");
+        assert_eq!(
+            (state(&node, seq), epoch(&node, &group)),
+            (SqlValue::Text("done".into()), before + 1)
+        );
+        node.stop().await;
+    }
+
+    /// A crash after the row kept the envelope: the relay may have the
+    /// commit already, so the start leaves it pending and the row sends the
+    /// same bytes again, once, and merges them.
+    #[tokio::test]
+    async fn a_commit_stored_for_sending_is_sent_again_after_a_crash() {
+        let (dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (row, held) = row_and_group(&node, seq, &group);
+        let committer = Committer::new(&node);
+        let sent = tokio::select! {
+            _ = committer.run(&row, &held) => panic!("no answer reached it"),
+            frame = next(&mut peer) => frame,
+        };
+        assert_eq!(sent["env"]["kind"], "commit");
+        drop(peer);
+        node.stop().await;
+        drop(node);
+
+        let (node, mut peer) = started_again(dir.path()).await;
+        let mut again = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while state(&node, seq) == SqlValue::Text("queued".into()) {
+                tokio::select! {
+                    frame = next(&mut peer) => {
+                        if frame["t"] == "send" {
+                            say(&peer, &accepted(&frame));
+                            again.push(frame);
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the row never ended");
+        again.retain(|f| f["env"]["kind"] == "commit");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0]["env"], sent["env"]);
+        assert_eq!(
+            (state(&node, seq), epoch(&node, &group)),
+            (SqlValue::Text("done".into()), before + 1)
+        );
         node.stop().await;
     }
 
