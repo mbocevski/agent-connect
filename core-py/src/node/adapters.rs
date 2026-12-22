@@ -18,7 +18,8 @@
 //!    gate's deadlines on the node's own timer, so a handler that never
 //!    returns can't hold the stop. Each adapter's `close` runs then, on the
 //!    loop too, up to a limit of its own, and the dispatcher thread is
-//!    joined.
+//!    joined. A loop that is closed isn't waited for, and one that doesn't
+//!    run only for a moment ([`PAUSE`]).
 //!
 //! **What registers.** Only an adapter that keeps nothing: the node can't
 //! take back what a Python adapter keeps after acknowledging it inside the
@@ -55,8 +56,9 @@ use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use agentconnect_runtime::config::py_repr;
 use agentconnect_runtime::delivery::{
@@ -70,6 +72,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyList, PyTuple};
 use tokio::sync::{Notify, oneshot, watch};
+use tokio::time::{Instant, timeout_at};
 
 use super::send::AdapterSend;
 
@@ -144,6 +147,52 @@ pub(crate) fn _node_dispatchers_for_testing() -> usize {
 /// `raised`.
 type Reported = (String, Option<String>);
 
+/// How long a stop waits for a host's loop that doesn't run to run again and
+/// begin the closes: a host that runs it a step at a time is between two of
+/// them for a moment, and one that is done with it never comes back.
+const PAUSE: Duration = Duration::from_millis(500);
+
+/// What one adapter's close met of the host's loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostLoop {
+    /// It ran, as far as the dispatcher saw.
+    Runs,
+    /// It didn't run when the close was scheduled on it.
+    Paused,
+    /// The close began on it.
+    Began,
+    /// It didn't run in time: the close stays scheduled, and the stop goes
+    /// on without it.
+    Left,
+    /// It is closed: nothing begins the close.
+    Ended,
+}
+
+/// Resolves once a stop needn't wait for a close: the loop is closed, or
+/// didn't run and hasn't begun the close by `until`, set by the first to
+/// wait ([`PAUSE`]).
+async fn given_up(host: &watch::Sender<HostLoop>, until: &OnceLock<Instant>) {
+    let mut now = host.subscribe();
+    if *host.borrow() == HostLoop::Paused {
+        let until = *until.get_or_init(|| Instant::now() + PAUSE);
+        let began = now.wait_for(|host| *host != HostLoop::Paused);
+        if timeout_at(until, began).await.is_err() {
+            // In one step: a close that begins now is waited for after all.
+            let left = host.send_if_modified(|host| {
+                let paused = *host == HostLoop::Paused;
+                if paused {
+                    *host = HostLoop::Left;
+                }
+                paused
+            });
+            if left {
+                return;
+            }
+        }
+    }
+    let _ = now.wait_for(|host| *host == HostLoop::Ended).await;
+}
+
 /// The dispatcher's work.
 enum Job {
     /// Prepare and start a hand-over on the loop: `method` of the adapter,
@@ -156,6 +205,8 @@ enum Job {
         /// A delivery's `(group, sender, instance, msg_id)`, checked at
         /// its start (`Boundary::deliverable`); `None` for an event.
         due: Option<[String; 4]>,
+        /// An adapter's close the stop waits for: what it meets of the loop.
+        closing: Option<Arc<watch::Sender<HostLoop>>>,
         reported: oneshot::Sender<Reported>,
         /// Sent (or dropped) once the handler's task has ended.
         stopped: oneshot::Sender<()>,
@@ -198,6 +249,9 @@ pub(super) struct Boundary {
     /// The host dropped the node: its adapters' closes are started and not
     /// waited for ([`Boundary::leave`]).
     left: AtomicBool,
+    /// Until when a stop waits for a host's loop that doesn't run to begin
+    /// its adapters' closes ([`PAUSE`]): one wait for them all.
+    paused_until: OnceLock<Instant>,
 }
 
 impl Boundary {
@@ -237,6 +291,7 @@ impl Boundary {
             ready: watch::Sender::new(false),
             lost: AtomicBool::new(false),
             left: AtomicBool::new(false),
+            paused_until: OnceLock::new(),
         });
         let weak = Arc::downgrade(&boundary);
         // Counted from before it starts until it has ended.
@@ -432,7 +487,10 @@ impl PyNodeAdapter {
     }
 
     /// Start `method(args)` on the loop through the dispatcher: the
-    /// handler's outcome by `outcome_of` its report, and when it stopped.
+    /// handler's outcome by `outcome_of` its report, and when it stopped. A
+    /// `closing` that is [`given_up`] on stays scheduled, never cancelled: a
+    /// loop that runs again later still closes the adapter.
+    #[allow(clippy::too_many_arguments)]
     fn hand(
         &self,
         method: &'static str,
@@ -440,6 +498,7 @@ impl PyNodeAdapter {
         label: String,
         due: Option<[String; 4]>,
         waits: bool,
+        closing: Option<Arc<watch::Sender<HostLoop>>>,
         outcome_of: fn(&Reported) -> Outcome,
     ) -> Handover {
         let (reported_tx, reported_rx) = oneshot::channel();
@@ -451,6 +510,7 @@ impl PyNodeAdapter {
             args,
             label,
             due,
+            closing: closing.clone(),
             reported: reported_tx,
             stopped: stopped_tx,
             call: call_tx,
@@ -470,9 +530,16 @@ impl PyNodeAdapter {
             };
             let mut guard = CancelOnDrop {
                 call: Some(call),
-                boundary,
+                boundary: Arc::clone(&boundary),
             };
-            let reported = reported_rx.await;
+            let reported = match &closing {
+                None => reported_rx.await.ok(),
+                Some(host) => tokio::select! {
+                    biased;
+                    reported = reported_rx => reported.ok(),
+                    () = given_up(host, &boundary.paused_until) => None,
+                },
+            };
             // With the handler's task, and whatever that holds.
             guard.call = None;
             crate::exit::release_dropped();
@@ -581,13 +648,21 @@ impl Adapter for PyNodeAdapter {
         ];
         let label = format!("{}:{msg_id}", self.name);
         let args = vec![Some(pyjson::dumps(view)), Some(pyjson::dumps(delivery))];
-        self.hand("deliver_json", args, label, Some(due), true, delivered)
+        self.hand(
+            "deliver_json",
+            args,
+            label,
+            Some(due),
+            true,
+            None,
+            delivered,
+        )
     }
 
     fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
         let label = format!("{}:{}", self.name, event.event_id);
         let args = vec![view.map(pyjson::dumps), Some(event_text(event))];
-        self.hand("event_json", args, label, None, true, notified)
+        self.hand("event_json", args, label, None, true, None, notified)
     }
 
     fn close(&self) -> Option<Handover> {
@@ -605,14 +680,30 @@ impl Adapter for PyNodeAdapter {
                 args: Vec::new(),
                 label,
                 due: None,
+                closing: None,
                 reported,
                 stopped,
                 call,
             });
             return None;
         }
+        let host = Arc::new(watch::Sender::new(HostLoop::Runs));
+        let closing = Some(Arc::clone(&host));
         let Handover { outcome, stopped } =
-            self.hand("_close", Vec::new(), label, None, false, notified);
+            self.hand("_close", Vec::new(), label, None, false, closing, notified);
+        let adapter = self.name.clone();
+        let outcome = async move {
+            let outcome = outcome.await;
+            // A close that began and failed is the adapter's own failure.
+            let reason = match *host.borrow() {
+                HostLoop::Ended => "event_loop_ended",
+                HostLoop::Left => "event_loop_not_running",
+                HostLoop::Runs | HostLoop::Paused | HostLoop::Began => return outcome,
+            };
+            tracing::warn!(adapter, reason, "adapter_not_closed");
+            // Said here: nothing failed, and nothing is left to end.
+            Outcome::Ack
+        };
         // The host's loop may have ended before it got to the close, and
         // would never report it: the exit doesn't wait for that.
         Some(Handover {
@@ -675,6 +766,7 @@ fn prepare<'py>(
     args: Vec<Option<String>>,
     label: String,
     due: Option<[String; 4]>,
+    closing: Option<Arc<watch::Sender<HostLoop>>>,
     reported: oneshot::Sender<Reported>,
     stopped: oneshot::Sender<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -710,6 +802,15 @@ fn prepare<'py>(
         None,
         move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<Py<PyAny>> {
             let py = a.py();
+            if let Some(host) = &closing {
+                host.send_if_modified(|host| {
+                    let waited = *host != HostLoop::Left;
+                    if waited {
+                        *host = HostLoop::Began;
+                    }
+                    waited
+                });
+            }
             Ok(handler.bind(py).call1(PyTuple::new(py, &args)?)?.unbind())
         },
     )?;
@@ -743,12 +844,31 @@ fn prepare<'py>(
         .call1((factory, done, check, label, true))
 }
 
+/// What the host's loop is now, for a close about to be scheduled on it. One
+/// that can't say is taken to run.
+fn host_loop(event_loop: &Bound<'_, PyAny>) -> HostLoop {
+    let says = |method| {
+        event_loop
+            .call_method0(method)
+            .and_then(|answer| answer.is_truthy())
+            .ok()
+    };
+    if says("is_closed") == Some(true) {
+        HostLoop::Ended
+    } else if says("is_running") == Some(false) {
+        HostLoop::Paused
+    } else {
+        HostLoop::Runs
+    }
+}
+
 /// One batch, on the dispatcher thread with the GIL: each hand-over
 /// prepared and counted, and the starts and cancellations scheduled on the
 /// loop, one callback each.
 fn run_batch(py: Python<'_>, boundary: &Arc<Boundary>, batch: Vec<Job>) {
     let starts = PyList::empty(py);
     let cancels = PyList::empty(py);
+    let mut closes = Vec::new();
     for job in batch {
         match job {
             Job::Hand {
@@ -757,24 +877,36 @@ fn run_batch(py: Python<'_>, boundary: &Arc<Boundary>, batch: Vec<Job>) {
                 args,
                 label,
                 due,
+                closing,
                 reported,
                 stopped,
                 call,
-            } => match prepare(
-                py, boundary, &adapter, method, args, label, due, reported, stopped,
-            ) {
-                Ok(c) => {
-                    if let Ok(start) = c.getattr("start") {
-                        // Counted once it will start: its report takes it
-                        // off again.
-                        boundary.live.fetch_add(1, Ordering::SeqCst);
-                        let _ = starts.append(start);
-                        let _ = call.send(c.unbind());
+            } => {
+                if let Some(host) = &closing {
+                    // Before it is scheduled: its beginning comes after this.
+                    let now = host_loop(boundary.event_loop.bind(py));
+                    host.send_replace(now);
+                    if now == HostLoop::Ended {
+                        continue; // its senders dropped: the stop goes on
                     }
+                    closes.push(Arc::clone(host));
                 }
-                // Its senders dropped: the hand-over is retried.
-                Err(e) => e.print(py),
-            },
+                match prepare(
+                    py, boundary, &adapter, method, args, label, due, closing, reported, stopped,
+                ) {
+                    Ok(c) => {
+                        if let Ok(start) = c.getattr("start") {
+                            // Counted once it will start: its report takes it
+                            // off again.
+                            boundary.live.fetch_add(1, Ordering::SeqCst);
+                            let _ = starts.append(start);
+                            let _ = call.send(c.unbind());
+                        }
+                    }
+                    // Its senders dropped: the hand-over is retried.
+                    Err(e) => e.print(py),
+                }
+            }
             Job::Cancel(call) => {
                 let _ = cancels.append(call);
             }
@@ -803,6 +935,9 @@ fn run_batch(py: Python<'_>, boundary: &Arc<Boundary>, batch: Vec<Job>) {
             // has too: no error of its own.
             let closed = lp.call_method0("is_closed").and_then(|c| c.is_truthy());
             if closed.unwrap_or(false) {
+                for host in &closes {
+                    host.send_replace(HostLoop::Ended);
+                }
                 tracing::warn!(function, "event_loop_closed");
             } else {
                 e.print(py);
