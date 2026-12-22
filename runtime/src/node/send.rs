@@ -1370,6 +1370,42 @@ mod tests {
         );
     }
 
+    /// Naming a message with a lower hop, such as the human's, doesn't start
+    /// the count again: an agent's message is at least one hop past the last
+    /// that triggered this instance, whatever it replies to. Two agents that
+    /// keep naming the human's message would never reach the loop guard's
+    /// limit otherwise.
+    #[tokio::test]
+    async fn replying_to_the_humans_message_doesnt_reset_the_hop() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                inbox::record_hop(tx, &group, "m-human", 0, 0)?;
+                store::kv::set(tx, &format!("trigger_hop/{group}"), "4")?;
+                store::kv::set(tx, &format!("trigger_msg/{group}"), "m-agent")
+            })
+            .unwrap();
+        let mut reply = agents(&group, "a2a.message", &text());
+        reply.reply_to = Some(vec!["m-human".into()]);
+        let m = queued(&node, &reply);
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT json_extract(payload, '$.inner.hop'), \
+                     json_extract(payload, '$.inner.reply_to') FROM outbox \
+                     WHERE json_extract(payload, '$.msg_id') = '{m}'"
+                ),
+            ),
+            [vec![
+                SqlValue::Integer(5),
+                SqlValue::Text(r#"["m-human"]"#.into())
+            ]]
+        );
+    }
+
     /// A store that fails a question that can't fail (whether a task update
     /// triggers its requester) fails the message, nothing queued; a trigger
     /// hop that isn't a number fails it too.

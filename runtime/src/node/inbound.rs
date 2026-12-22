@@ -919,6 +919,56 @@ mod tests {
         );
     }
 
+    /// A message that fails alone is recorded as failed and the relay's copy
+    /// is acked, so it isn't sent again; one that comes again all the same
+    /// is acked too, and not reported twice.
+    #[tokio::test]
+    async fn a_message_that_fails_alone_is_acked() {
+        use crate::backoff::Backoff;
+        use crate::inbound::{Attempts as _, Counter, Inbound, MAX_ENTRY_ATTEMPTS};
+        use crate::node::test_support::query;
+        use crate::platform::SqlValue;
+        use agentconnect_core::clock::Clock as _;
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) =
+            node_on(Arc::clone(&clock), Arc::new(crate::platform::TokioTimer));
+        let sender = agentconnect_core::encoding::b64(
+            &agentconnect_core::Rng::for_test("node-peer-mailbox")
+                .array::<16>()
+                .unwrap(),
+        );
+        let frame = json!({"t": "deliver", "env": {"v": 0, "kind": "application",
+            "group_id": group, "epoch": 0, "msg_id": "m-1", "sender": sender, "ct": "Y3Q"}});
+        let key = Frames::key(&node, &frame).expect("a message's frame");
+        // Its handlings are used up, as of now: housekeeping forgets old ones.
+        let now = i64::try_from(clock.unix_millis() / 1000).unwrap();
+        for _ in 0..MAX_ENTRY_ATTEMPTS {
+            node.attempt(&key, now).unwrap();
+        }
+        let counter = Counter::new(&node, clock.as_ref());
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let backoff =
+            Backoff::new(1.0, 300.0, 2.0, agentconnect_core::Rng::for_test("alone")).unwrap();
+        let mut worker = Inbound::new(&node, &counter, clock.as_ref(), &timer, backoff);
+        for acks in 1..=2 {
+            worker.take(frame.clone()).await;
+            assert_eq!(node.acks_sent(), acks);
+            assert_eq!(node.given_up(), 0);
+            assert_eq!(
+                query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+                [[SqlValue::Text("failed".into())]]
+            );
+            assert_eq!(
+                query(
+                    &node,
+                    "SELECT COUNT(*) FROM events WHERE type = 'message_failed'"
+                ),
+                [[SqlValue::Integer(1)]]
+            );
+        }
+    }
+
     /// A frame that waits on something the node doesn't serve (a path not
     /// ported yet) is tried once: nothing changes within a backoff, and
     /// retrying it in place would hold every frame behind it, so whoever
