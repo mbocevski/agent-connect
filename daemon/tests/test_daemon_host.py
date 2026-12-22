@@ -148,6 +148,31 @@ def test_it_logs_a_panic_without_its_text_and_its_listing_manager_runs(
     assert {r["logger"] for r in records if r not in panics} == {"agentconnect.node"}
 
 
+def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path: Path) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text("not JSON", encoding="utf-8")
+    text = config.read_text(encoding="utf-8")
+    config.write_text(f'{text}[a2a]\ncard_keys_file = "{keys}"\n', encoding="utf-8")
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from agentconnect.cli import app; app()",
+            "daemon",
+            "run",
+            "--config",
+            str(config),
+        ],
+        env={k: v for k, v in os.environ.items() if not k.startswith("AC_")},
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 2, done.stderr
+    assert "refusing to start: the card keys file didn't load" in done.stderr.splitlines()[-1]
+
+
 def test_busy_exits_repeat_cleanly(run: Run, config: Path) -> None:
     """Stopped again and again with an event stream open, a delivery poll
     waiting and sends in flight: it exits with 0 each time, killed by no

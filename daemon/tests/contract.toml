@@ -1337,6 +1337,7 @@
 "test_config_webhook.py::test_defaults" = ""
 "test_config_webhook.py::test_invalid_webhook_settings_are_rejected" = ""
 "test_config_webhook.py::test_loopback_callbacks_are_allowed" = ""
+"test_daemon_host.py::test_a_config_the_node_refuses_is_one_line_and_exit_2" = ""
 "test_daemon_host.py::test_busy_exits_repeat_cleanly" = ""
 "test_daemon_host.py::test_it_logs_a_panic_without_its_text_and_its_listing_manager_runs" = ""
 "test_daemon_host.py::test_it_opens_the_production_way" = ""
