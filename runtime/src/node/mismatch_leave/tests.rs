@@ -18,6 +18,28 @@ use crate::tokens::HumanDigest;
 
 const TOKEN: &str = "the human's token";
 
+/// A point a step waits at while the test holds it there.
+#[derive(Default)]
+pub(super) struct Pause {
+    held: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl Pause {
+    pub(super) async fn here(&self) {
+        if self.held.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.go.notified().await;
+        }
+    }
+
+    /// Hold the next step that comes here.
+    fn hold(&self) {
+        self.held.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The node in a group of another member's, which commits for the test.
 struct World {
     _dir: tempfile::TempDir,
@@ -635,14 +657,19 @@ async fn a_report_ends_the_commit_row_under_way() {
 
 /// `them` hands ownership to the node, which leaves meanwhile.
 fn made_owner(w: &mut World) {
+    let commit = owner_commit(w);
+    w.follow(&commit);
+}
+
+/// `them` hands ownership to the node: the commit, not followed yet.
+fn owner_commit(w: &mut World) -> Value {
     let me = w.node.me();
     let policy = w.theirs.policy().unwrap().to_json().unwrap();
     let mut policy: Value = serde_json::from_slice(&policy).unwrap();
     policy["owner"] = me.into();
     let policy = agentconnect_core::GroupPolicy::from_json(policy.to_string().as_bytes()).unwrap();
     let out = w.theirs.set_policy(&w.them, &policy).unwrap();
-    let commit = w.commit(&out);
-    w.follow(&commit);
+    w.commit(&out)
 }
 
 /// A member made the owner while it leaves hands ownership back, once, and
@@ -651,6 +678,33 @@ fn made_owner(w: &mut World) {
 async fn an_owner_made_meanwhile_hands_over_first() {
     let mut w = World::reported().await;
     made_owner(&mut w);
+    let (sent, _) = w.pass(&["accepted"]).await;
+    assert_eq!(kinds(&sent), ["commit"]);
+    let (sent, _) = w.pass(&["accepted", "accepted"]).await;
+    assert_eq!(kinds(&sent), ["application", "proposal"]);
+}
+
+/// The commit that makes this instance the owner is followed right after a
+/// step asked whether it is: the step starts over and hands over first, and
+/// doesn't tell the group that it leaves.
+#[tokio::test]
+async fn an_owner_made_during_a_step_hands_over_first() {
+    let mut w = World::reported().await;
+    let commit = owner_commit(&mut w);
+    let (node, peer) = (&w.node, &mut w.peer);
+    let pause = &node.mismatch_leaves.asked_owner;
+    pause.hold();
+    let step = async {
+        tokio::select! {
+            done = node.mismatch_leave_step() => done.unwrap(),
+            frame = next(peer) => panic!("sent as the owner: {}", frame["env"]["kind"]),
+        }
+    };
+    tokio::join!(step, async {
+        pause.reached.notified().await;
+        node.follow_for_leave(&w.id, &commit).unwrap();
+        pause.go.notify_one();
+    });
     let (sent, _) = w.pass(&["accepted"]).await;
     assert_eq!(kinds(&sent), ["commit"]);
     let (sent, _) = w.pass(&["accepted", "accepted"]).await;

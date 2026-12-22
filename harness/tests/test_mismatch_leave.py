@@ -346,6 +346,9 @@ async def test_a_member_made_the_owner_while_it_leaves_hands_over_first(
     assert c.epoch(gid) == epoch, "the report comes before the news"
     await _leave(c, gid, "mismatch")
     await held.release()
+    # The hand-over waits a bounded time on the test clock for the relay's
+    # answer: the clock stands still until the leave follows it.
+    await a.wait(lambda: bool(a.adapter.of_type("member_leaving")))
     await _gone(cluster, a, gid, c)
     await c.wait(lambda: _told(c, gid) == ["through"])
 

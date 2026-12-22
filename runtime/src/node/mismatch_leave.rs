@@ -240,6 +240,10 @@ pub(super) fn begin(tx: &mut dyn Tx, group_id: &str, since: i64) -> Result<(), S
 pub(super) struct Leaves {
     wake: Arc<tokio::sync::Notify>,
     retry: Mutex<BTreeMap<String, Retry>>,
+    /// Holds a step right after it asked whether this instance must hand
+    /// the group over.
+    #[cfg(test)]
+    asked_owner: tests::Pause,
 }
 
 struct Retry {
@@ -655,16 +659,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if pending && !self.settle_own_commit(id).await? {
             return Ok(());
         }
+        // The epoch first: a commit followed after it, which may make this
+        // instance the owner, has `next_env` start over.
+        let Some(Left::Here((_, _, epoch))) = survey()? else {
+            return Ok(());
+        };
         let must_transfer = self.transact(None, |t| {
             let host = GroupsHost::new(t);
             groups::owner_must_transfer(&host, id).map_err(|e| host.failure(id, e))
         })?;
+        #[cfg(test)]
+        self.mismatch_leaves.asked_owner.here().await;
         if must_transfer {
             return self.hand_over_once(group).await;
         }
-        let Some(Left::Here((_, _, epoch))) = survey()? else {
-            return Ok(());
-        };
         for step in [Step::Notice, Step::Proposal] {
             let env = match self.next_env(id, epoch, step)? {
                 Next::Nothing => return Ok(()),
