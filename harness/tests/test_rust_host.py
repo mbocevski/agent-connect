@@ -206,11 +206,15 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
         return any(m["identity"] == identity and m["verified"] for m in info["members"])
 
     assert verified(cast("RustNode", a), b.me)
+    # Read before the removal: b can see it before a has merged its own, and
+    # c, which reports below, has to be past it, or its leave is for an epoch
+    # that has ended.
+    before = a.epoch(gid)
     assert await a.remove_member(gid, b.me) == {"status": "removing"}
     await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "removed")
     # c proposes its leave in the epoch it is in: once it has merged b's
     # removal, as a has, or the proposal is another epoch's and dropped.
-    await cluster.settle(gid, a.epoch(gid))
+    await cluster.settle(gid, before + 1)
     assert await c.sas_mismatch(gid) == {"status": "left"}
     # The leave is committed from the group timer, which sleeps on the
     # test clock.
