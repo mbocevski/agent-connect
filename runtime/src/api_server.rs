@@ -1022,6 +1022,134 @@ mod tests {
         up.server.stop().await;
     }
 
+    /// The separate-OS-user mode's gate as the server sees it: each
+    /// connection is of the user set as it is admitted.
+    struct Users(std::sync::atomic::AtomicU32);
+
+    impl gate::Gate for Users {
+        fn admit(&self, _: Option<PeerCred>, _: bool) -> Option<gate::Admitted> {
+            Some(gate::Admitted {
+                uid: Some(self.0.load(Ordering::SeqCst)),
+                human_allowed: true,
+                restricted_allowed: false,
+            })
+        }
+
+        fn restricted_socket(&self) -> Option<PathBuf> {
+            None
+        }
+
+        fn publish(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn publish_restricted(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Refuses every request on its head, and counts them.
+    struct Refusing(Arc<AtomicU64>);
+
+    impl Routes for Refusing {
+        type Route = ();
+
+        fn route(&self, _: &Head, _: &Conn) -> Result<(), Answer> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Answer::error(401, "unauthorized", "no"))
+        }
+
+        fn run(&self, (): (), _: Vec<u8>, _: Watch) -> BoxFuture<'_, Option<Answer>> {
+            unreachable!("every request is refused")
+        }
+    }
+
+    /// A server whose connections are of the user in its gate; how many
+    /// requests it refused.
+    fn of_users() -> (Up, Arc<Users>, Arc<AtomicU64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(500_000)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let users = Arc::new(Users(1.into()));
+        let refused = Arc::new(AtomicU64::new(0));
+        let server = Server::start(
+            &dir.path().join("agentconnectd.sock"),
+            Refusing(Arc::clone(&refused)),
+            Arc::clone(&users) as Arc<dyn gate::Gate>,
+            Arc::clone(&timer),
+        )
+        .unwrap();
+        let up = Up {
+            _dir: dir,
+            server,
+            timer,
+        };
+        (up, users, refused)
+    }
+
+    async fn connect(up: &Up, n: usize) -> Vec<UnixStream> {
+        let mut held = Vec::new();
+        for _ in 0..n {
+            held.push(UnixStream::connect(up.server.path()).await.unwrap());
+        }
+        held
+    }
+
+    /// `gone` is answered 503 busy, and `kept` nothing meanwhile.
+    async fn gives_way(gone: &mut UnixStream, kept: &UnixStream) {
+        let mut answer = String::new();
+        tokio::select! {
+            read = gone.read_to_string(&mut answer) => { read.unwrap(); }
+            _ = kept.readable() => panic!("the wrong connection gave way"),
+        }
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    }
+
+    /// An OS user with as many unfinished connections as it may have closes
+    /// its own oldest with the next one, not an older one of another user,
+    /// who has more: an agent's user can't crowd out the human's.
+    #[tokio::test]
+    async fn a_user_at_its_limit_closes_its_own_connection_not_another_users() {
+        let (up, users, _) = of_users();
+        let others = connect(&up, pending::MAX_PENDING - pending::MAX_PENDING_PER_PEER).await;
+        // Admitted, so counted as the first user's, before the user changes.
+        waiting(&up.timer, others.len()).await;
+        users.0.store(2, Ordering::SeqCst);
+        let mut own = connect(&up, pending::MAX_PENDING_PER_PEER).await;
+        waiting(&up.timer, pending::MAX_PENDING).await;
+        up.timer
+            .advance(Duration::from_millis(pending::EVICT_AFTER_MS));
+        let _newer = connect(&up, 1).await;
+        gives_way(&mut own[0], &others[0]).await;
+        up.server.stop().await;
+    }
+
+    /// At a user's hard limit the connection that began a request and
+    /// stalled goes at once, before older ones that sent nothing (one may
+    /// have sent a request not read yet); with none stalled, the oldest.
+    #[tokio::test]
+    async fn at_the_hard_limit_a_stalled_request_goes_before_an_older_quiet_one() {
+        let (up, _users, refused) = of_users();
+        let mut quiet = connect(&up, pending::MAX_PENDING_PER_PEER_HARD - 1).await;
+        waiting(&up.timer, quiet.len()).await;
+        // Refused on its head, it is unfinished until its body arrives: the
+        // server has read from it once the refusal is counted.
+        let mut stalled = connect(&up, 1).await.remove(0);
+        stalled
+            .write_all(b"POST /v0/x HTTP/1.1\r\nContent-Length: 2\r\n\r\n")
+            .await
+            .unwrap();
+        while refused.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let _newer = connect(&up, 1).await;
+        gives_way(&mut stalled, &quiet[0]).await;
+        let _newest = connect(&up, 1).await;
+        let (oldest, rest) = quiet.split_first_mut().unwrap();
+        gives_way(oldest, &rest[0]).await;
+        up.server.stop().await;
+    }
+
     #[tokio::test]
     async fn stopping_closes_the_connections_and_removes_the_socket() {
         let up = up();

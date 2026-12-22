@@ -393,8 +393,11 @@ note = ""
 ["test_deliveries_api.py::test_a_caller_that_leaves_leases_nothing"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/deliveries.rs::a_client_that_leaves_while_its_poll_waits_leases_nothing_and_is_answered_nothing",
+    "runtime/src/api_server/handlers/deliveries.rs::a_client_gone_as_its_batch_is_taken_has_the_batch_released",
+]
 candidates = [
     "runtime/src/api_server/handlers/deliveries.rs::a_client_that_leaves_while_its_poll_waits_leases_nothing_and_is_answered_nothing",
     "runtime/tests/node_api_trust.rs::a_revoke_leaves_nothing_of_the_sender_for_any_adapter",
@@ -405,8 +408,10 @@ note = ""
 ["test_deliveries_api.py::test_a_long_poll_returns_leases_and_acks"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/deliveries.rs::a_poll_takes_what_is_queued_and_its_lease_acks_it",
+]
 candidates = [
     "runtime/src/api_server/handlers/deliveries.rs::a_poll_takes_what_is_queued_and_its_lease_acks_it",
     "runtime/tests/api_router.rs::a_cancelled_long_poll_frees_its_place",
@@ -417,8 +422,11 @@ note = ""
 ["test_deliveries_api.py::test_a_released_lease_is_queued_again"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+    "runtime/src/node/delivery_queue/tests.rs::takes_at_once_never_share_a_message",
+]
 candidates = [
     "runtime/src/api_server/handlers/deliveries.rs::a_poll_takes_what_is_queued_and_its_lease_acks_it",
     "runtime/src/api_server/handlers/deliveries.rs::a_client_gone_as_its_batch_is_taken_has_the_batch_released",
@@ -429,8 +437,11 @@ note = ""
 ["test_deliveries_api.py::test_a_stopping_server_ends_waiting_polls"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/deliveries.rs::a_stopping_server_answers_a_waiting_poll_at_once_and_empty",
+    "runtime/src/api_server.rs::a_waiting_route_answers_at_once_when_the_server_stops",
+]
 candidates = [
     "runtime/src/api_server/handlers/deliveries.rs::a_stopping_server_answers_a_waiting_poll_at_once_and_empty",
     "runtime/src/api_server.rs::a_waiting_route_answers_at_once_when_the_server_stops",
@@ -441,8 +452,11 @@ note = ""
 ["test_deliveries_api.py::test_agent_requests_leave_room_for_the_human"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_router.rs::a_scope_past_its_cap_is_answered_busy",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+]
 candidates = [
     "runtime/src/node/api/group_admin/tests.rs::the_human_stays_and_the_agent_may_leave_again",
     "runtime/src/node/api/group_admin/tests.rs::the_agents_leave_waits_for_the_human_and_hidden_groups_arent_there",
@@ -453,8 +467,10 @@ note = ""
 ["test_deliveries_api.py::test_an_id_written_with_leading_zeros_is_acked_and_not_refused"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/deliveries.rs::a_poll_takes_what_is_queued_and_its_lease_acks_it",
+]
 candidates = [
     "runtime/tests/api_head_cases.rs::every_ambiguous_head_is_refused",
     "runtime/src/store/policy.rs::a_limit_below_zero_is_refused",
@@ -465,8 +481,11 @@ note = ""
 ["test_deliveries_api.py::test_long_polls_are_capped_and_the_human_gets_through"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/deliveries.rs::a_fifth_poll_of_one_token_is_busy",
+    "runtime/tests/api_router.rs::a_tokens_long_polls_wait_at_most_max_polls_at_once",
+]
 candidates = [
     "runtime/tests/api_router.rs::a_cancelled_long_poll_frees_its_place",
     "runtime/tests/api_router.rs::a_routers_clone_shares_its_long_polls",
@@ -477,8 +496,10 @@ note = ""
 ["test_deliveries_api.py::test_without_a_queue_the_routes_say_so"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/deliveries.rs::without_the_queue_as_an_adapter_every_route_answers_no_deliveries",
+]
 candidates = [
     "runtime/src/api_server/handlers/deliveries.rs::without_the_queue_as_an_adapter_every_route_answers_no_deliveries",
     "runtime/tests/api_routes_vectors.rs::the_succession_routes_answer_a_group_without_core_state_as_the_nodes_failure",
@@ -489,49 +510,49 @@ note = ""
 ["test_delivery_waits.py::test_a_retry_that_keeps_failing_moves_the_clock_at_most_the_horizon"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "core/src/clock.rs::fake_clock_only_moves_when_told",
     "core/src/clock.rs::fake_clock_set_can_move_backwards",
     "runtime/src/node/knocks.rs::a_welcome_keeps_its_id_across_a_retry",
 ]
-note = ""
+note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
 
 ["test_delivery_waits.py::test_a_wait_on_a_delivery_lets_its_retry_run"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "testdata/runtime-delivery-queue.json",
     "harness/tests/test_proxy_waits.py::test_a_wait_wakes_on_a_frame_only_the_proxy_saw",
     "runtime/src/node/invites.rs::a_check_that_fails_still_lets_the_abandoning_run",
 ]
-note = ""
+note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
 
 ["test_delivery_waits.py::test_a_wait_that_never_passes_moves_the_clock_at_most_the_horizon"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "core/src/clock.rs::fake_clock_only_moves_when_told",
     "harness/tests/test_rust_marks.py::test_passes",
     "harness/tests/test_proxy_waits.py::test_a_wait_wakes_on_a_frame_only_the_proxy_saw",
 ]
-note = ""
+note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
 
 ["test_delivery_waits.py::test_without_a_retry_due_the_clock_stays"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/src/node/fresh.rs::a_due_time_is_one_the_clock_can_read",
     "core/src/clock.rs::system_clock_is_after_2025",
 ]
-note = ""
+note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
 
 ["test_directory_write_limit.py::test_a_session_may_write_past_the_production_limit"]
 area = "delivery"
@@ -770,8 +791,8 @@ note = ""
 ["test_event_retention.py::test_unread_human_events_outlive_their_retention"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python"]
 candidates = [
     "runtime/src/node/adapter_events.rs::an_event_not_taken_outlives_a_restart",
     "testdata/runtime-events.json",
@@ -1039,8 +1060,11 @@ note = ""
 ["test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server.rs::a_user_at_its_limit_closes_its_own_connection_not_another_users",
+    "runtime/src/api_server/pending.rs::one_peer_at_its_own_limit_gives_way_among_its_own",
+]
 candidates = [
     "runtime/tests/api_router.rs::a_refused_human_token_is_logged_with_its_user_only",
     "runtime/src/isolation/tests.rs::the_agent_directory_made_for_a_group_this_user_cant_give_is_refused",
@@ -1051,8 +1075,10 @@ note = ""
 ["test_isolation_api.py::test_one_agent_user_cant_hold_every_agent_request"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/handlers/reads.rs::one_os_user_holds_up_to_its_cap_and_leaves_room_for_another",
+]
 candidates = [
     "runtime/tests/group_invite_api_vectors.rs::an_invite_whose_expiry_the_store_cant_hold_isnt_registered",
     "runtime/src/isolation/tests.rs::the_agent_directory_made_for_a_group_this_user_cant_give_is_refused",
@@ -1063,8 +1089,11 @@ note = ""
 ["test_isolation_api.py::test_one_user_past_the_hard_limit_closes_its_own_stalled_one_first"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server.rs::at_the_hard_limit_a_stalled_request_goes_before_an_older_quiet_one",
+    "runtime/src/api_server/pending.rs::past_a_hard_limit_the_oldest_stalled_goes_whatever_its_wait",
+]
 candidates = [
     "runtime/src/api_server/pending.rs::past_a_hard_limit_the_oldest_stalled_goes_whatever_its_wait",
     "runtime/src/api_server.rs::the_gate_is_asked_first_and_the_tier_has_its_own_socket",
@@ -1074,8 +1103,11 @@ note = ""
 ["test_isolation_api.py::test_one_users_requests_that_arrive_together_all_get_through"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server.rs::at_the_hard_limit_a_stalled_request_goes_before_an_older_quiet_one",
+    "runtime/src/api_server/pending.rs::at_the_limit_a_quiet_one_that_waited_gives_way_first",
+]
 candidates = [
     "runtime/src/api_server.rs::a_request_is_timed_on_its_timers_time",
     "runtime/src/api_server.rs::a_request_too_slow_is_answered_408",
@@ -1085,8 +1117,12 @@ note = ""
 ["test_isolation_api.py::test_peer_uid_and_human_uid_gates"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/isolation/tests.rs::the_main_socket_admits_the_runtime_the_agents_and_the_humans_only",
+    "runtime/src/api_server.rs::the_gate_is_asked_first_and_the_tier_has_its_own_socket",
+    "runtime/tests/isolation_vectors.rs::admit_decides_as_the_python",
+]
 candidates = [
     "runtime/tests/api_router.rs::a_refused_human_token_from_an_unknown_peer_is_logged_without_a_uid",
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",

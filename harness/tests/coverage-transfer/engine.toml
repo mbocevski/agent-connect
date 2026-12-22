@@ -1680,8 +1680,11 @@ note = ""
 ["test_poison_messages.py::test_a_body_nested_too_deep_is_malformed"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::inner_bounds",
+    "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
+]
 candidates = [
     "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
     "runtime/src/relay/tests.rs::a_frame_nested_too_deep_is_dropped_and_the_link_stays_up",
@@ -1692,8 +1695,10 @@ note = ""
 ["test_poison_messages.py::test_a_commit_that_fails_in_handling_fails_alone"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_commit_left_unapplied_marks_its_group_and_closes_its_invites",
+]
 candidates = [
     "runtime/src/journal/tests.rs::an_entry_past_its_handlings_fails_alone_unreplayed",
     "runtime/src/inbound/tests.rs::a_message_past_its_handlings_fails_alone_without_another",
@@ -1704,8 +1709,11 @@ note = ""
 ["test_poison_messages.py::test_a_crash_around_failing_a_message_records_it_once"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_failure_that_rolls_back_gives_its_violation_back",
+    "runtime/src/node/inbound.rs::a_message_that_fails_alone_is_acked",
+]
 candidates = [
     "testdata/runtime-queue-message.json",
     "runtime/src/node/route.rs::a_refused_message_does_what_the_python_records",
@@ -1716,16 +1724,21 @@ note = ""
 ["test_poison_messages.py::test_a_hop_outside_u32_is_malformed"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::hop_is_a_u32",
+    "runtime/src/limits/tests.rs::inner_bounds",
+]
 candidates = ["runtime/src/limits/tests.rs::hop_is_a_u32"]
 note = ""
 
 ["test_poison_messages.py::test_a_journal_entry_whose_replay_fails_fails_alone"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/journal/tests.rs::a_failure_that_would_repeat_fails_the_entry_alone_and_the_others_go_on",
+]
 candidates = [
     "runtime/tests/node.rs::an_entry_that_fails_for_good_fails_alone_and_the_replay_goes_on",
     "runtime/src/inbound/tests.rs::a_replay_that_stops_counts_against_its_entry_and_the_entry_fails_alone",
@@ -1736,8 +1749,8 @@ note = ""
 ["test_poison_messages.py::test_a_kind_that_isnt_a_string_is_malformed"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/make_vectors.rs::messages_are_made_into_the_pythons_deliveries"]
 candidates = [
     "runtime/src/node/keystore_choice_tests.rs::an_explicit_kind_that_isnt_the_recorded_one_is_refused",
     "runtime/src/schemas/tests.rs::parts_under_a_non_content_kind_are_malformed",
@@ -1748,8 +1761,11 @@ note = ""
 ["test_poison_messages.py::test_a_lone_surrogate_anywhere_is_malformed"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::a_lone_surrogate_anywhere_is_refused_by_the_parser",
+    "runtime/tests/make_vectors.rs::messages_are_made_into_the_pythons_deliveries",
+]
 candidates = [
     "runtime/src/limits/tests.rs::a_lone_surrogate_anywhere_is_refused_by_the_parser",
     "runtime/tests/envelope_vectors.rs::a_lone_surrogate_in_a_frame_is_refused_as_it_is_read",
@@ -1759,8 +1775,12 @@ note = ""
 ["test_poison_messages.py::test_a_message_that_fails_in_handling_fails_alone"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_checked_failure_is_recorded_audited_counted_and_reported",
+    "runtime/src/node/inbound.rs::a_message_that_fails_alone_is_acked",
+    "runtime/src/inbound/tests.rs::a_failure_that_would_repeat_fails_the_message_alone_and_the_next_goes_on",
+]
 candidates = [
     "runtime/src/inbound/tests.rs::a_message_past_its_handlings_fails_alone_without_another",
     "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
@@ -1771,8 +1791,10 @@ note = ""
 ["test_poison_messages.py::test_a_transient_failure_in_handling_is_retried"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_transient_failure_is_retried_in_place_and_counted_once",
+]
 candidates = [
     "runtime/src/node/floor.rs::a_transient_core_failure_is_retried",
     "runtime/src/inbound/tests.rs::which_failures_are_retried",
@@ -1783,8 +1805,8 @@ note = ""
 ["test_poison_messages.py::test_json_too_deep_to_parse_is_malformed"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::parse_inner_refuses_what_is_too_deep_or_not_an_object"]
 candidates = [
     "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
     "runtime/src/limits/tests.rs::parse_inner_refuses_what_is_too_deep_or_not_an_object",
@@ -1795,8 +1817,11 @@ note = ""
 ["test_poison_messages.py::test_lone_surrogates_count_against_the_sender"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/decide.rs::repeated_violations_alert_the_human_once_the_threshold_is_reached",
+    "runtime/src/limits/tests.rs::a_lone_surrogate_anywhere_is_refused_by_the_parser",
+]
 candidates = [
     "runtime/src/node/failed.rs::an_unchecked_failure_never_counts_against_the_sender_it_claims",
     "runtime/src/send/safety_tests.rs::every_message_counts_against_the_one_limiter",
@@ -1807,8 +1832,8 @@ note = ""
 ["test_poison_messages.py::test_recipients_at_the_limit_pass"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::inner_bounds"]
 candidates = [
     "runtime/tests/directory_vectors.rs::the_limits_are_the_pythons",
     "runtime/tests/expire_vectors.rs::the_limits_are_the_pythons",
@@ -1819,8 +1844,11 @@ note = ""
 ["test_poison_messages.py::test_the_largest_hop_pauses_and_replies_stay_within_u32"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/send.rs::a_task_update_never_carries_a_bystanders_msg_id",
+    "runtime/src/node/guard/tests.rs::the_trip_matches_the_python_vectors",
+]
 candidates = [
     "runtime/src/limits/tests.rs::hop_is_a_u32",
     "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
@@ -1830,8 +1858,8 @@ note = ""
 ["test_poison_messages.py::test_to_and_addressee_are_bounded"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/limits/tests.rs::inner_bounds"]
 candidates = ["runtime/src/limits/tests.rs::the_drain_exemption_is_bounded_per_sender_and_in_all"]
 note = ""
 

@@ -1325,8 +1325,11 @@ note = ""
 ["test_loop_guard.py::test_a_hop_below_the_referenced_messages_is_raised"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/decide.rs::a_dropped_messages_hop_is_read_else_the_claimed_one",
+    "runtime/src/node/guard/tests.rs::the_trip_matches_the_python_vectors",
+]
 candidates = [
     "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
     "runtime/src/node/decide.rs::a_dropped_messages_hop_is_read_else_the_claimed_one",
@@ -1337,8 +1340,8 @@ note = ""
 ["test_loop_guard.py::test_an_agent_resume_is_ignored"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/policy/tests.rs::drops"]
 candidates = [
     "runtime/src/log.rs::spans_are_ignored",
     "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
@@ -1349,8 +1352,8 @@ note = ""
 ["test_loop_guard.py::test_naming_the_humans_message_does_not_reset_the_hop"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/send.rs::replying_to_the_humans_message_doesnt_reset_the_hop"]
 candidates = [
     "runtime/src/node/api/held.rs::the_human_rejects_a_held_message",
     "runtime/src/node/api/held.rs::the_human_reads_and_approves_a_held_message",
@@ -1361,8 +1364,13 @@ note = ""
 ["test_loop_guard.py::test_replies_carry_hop_and_the_guard_pauses"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/decide.rs::a_message_past_the_limit_trips_the_loop_guard_once",
+    "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
+    "runtime/src/node/decide.rs::a_received_human_resume_resets_the_loop_guard",
+    "runtime/src/node/guard/tests.rs::a_group_is_paused_once_until_a_resume",
+]
 candidates = [
     "testdata/runtime-loop-guard.json",
     "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
@@ -1373,8 +1381,11 @@ note = ""
 ["test_loop_guard.py::test_replies_name_what_they_reply_to"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/send.rs::an_agent_request_replies_to_its_trigger_and_records_whom_it_asked",
+    "runtime/src/node/send.rs::an_agent_message_is_one_hop_past_what_it_replies_to",
+]
 candidates = ["core/src/introduction.rs::origin_names"]
 note = ""
 

@@ -1397,6 +1397,102 @@ mod tests {
         }
     }
 
+    /// A group a rule made for a knock closes on the node when the removal
+    /// that ends its only connection leaves this instance alone (ADR-007
+    /// Decision 8): in the commit's own transaction, with its release at the
+    /// relay, and once. A commit that rolls back (a crash before it) closes
+    /// nothing, and the next try closes it. An invite the human has open or
+    /// is registering keeps the group, and so does a group a human made.
+    #[tokio::test]
+    async fn a_rules_group_closes_with_the_removal_that_leaves_this_instance_alone() {
+        let text = |s: &str| SqlValue::Text(s.into());
+        let run = |node: &Native, sql: &str, params: &[SqlValue]| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, params).map(drop))
+                .unwrap();
+        };
+        // The group's status, how often `left` was told and the relay asked
+        // to release the group, and whether the connection ended.
+        let state = |node: &Native| {
+            query(
+                node,
+                "SELECT (SELECT status FROM groups), \
+                 (SELECT COUNT(*) FROM events WHERE type = 'left'), \
+                 (SELECT COUNT(*) FROM outbox \
+                  WHERE json_extract(payload, '$.frame.t') = 'group.delete'), \
+                 (SELECT ended_at IS NOT NULL FROM auto_connections)",
+            )
+            .remove(0)
+        };
+        let shown = |status: &str, closed: i64, ended: i64| {
+            let n = SqlValue::Integer;
+            vec![text(status), n(closed), n(closed), n(ended)]
+        };
+        let removal = json!({
+            "type": "commit", "epoch": 1, "committer": peer(), "added": [], "removed": [peer()],
+            "left": [], "routing": {"add": [], "remove": ["mb-peer"]}, "policy_changed": false,
+        });
+        for (case, origin, invite, closes) in [
+            ("a knock's", r#"{"kind": "knock"}"#, None, true),
+            ("a human's", r#"{"kind": "created"}"#, None, false),
+            ("invited", r#"{"kind": "knock"}"#, Some("open"), false),
+            (
+                "inviting",
+                r#"{"kind": "knock"}"#,
+                Some("registering"),
+                false,
+            ),
+        ] {
+            let (_dir, node, group) = node();
+            run(&node, "UPDATE groups SET origin = ?", &[text(origin)]);
+            run(
+                &node,
+                "INSERT INTO members (group_id, identity, role, instances) VALUES (?, \
+                 'ac:v0:peer', 'member', '[{\"instance_id\": \"0101010101010101\", \
+                 \"mailbox_id\": \"mb-peer\"}]')",
+                &[text(&group)],
+            );
+            run(
+                &node,
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, mailbox_id, ending, instances) VALUES (?, 'ac:v0:peer', \
+                 'partners', 'pinned', 'knock', 'kn-1', 'h', 1, 'mb-peer', 'revoked', \
+                 '[\"0101010101010101\"]')",
+                &[text(&group)],
+            );
+            if let Some(status) = invite {
+                run(
+                    &node,
+                    "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) \
+                     VALUES ('i-1', ?, 9999999999, 1, 1, ?)",
+                    &[text(&group), text(status)],
+                );
+            }
+            let follow = |msg_id: &str, commit: &Value, roll_back: bool| {
+                node.apply("receive", &env(&group, msg_id), false, |a| {
+                    a.record("done", None, None).unwrap();
+                    let done = run_to_end(a.after_commit(commit, false)).unwrap();
+                    Some(if roll_back {
+                        Err(not_ported("test roll back"))
+                    } else {
+                        done.map(|()| "done".to_owned())
+                    })
+                })
+            };
+            follow("m-1", &removal, true).unwrap_err();
+            assert_eq!(state(&node), shown("active", 0, 0), "{case}: rolled back");
+            follow("m-1", &removal, false).unwrap();
+            let after = if closes {
+                shown("left", 1, 1)
+            } else {
+                shown("active", 0, 1)
+            };
+            assert_eq!(state(&node), after, "{case}");
+        }
+    }
+
     /// A removal ends the group on the node (`gone`), and its held items
     /// go in the removal's transaction (`_drop_group_holds`): each is
     /// audited `dropped`, and the agent's own held send fails with

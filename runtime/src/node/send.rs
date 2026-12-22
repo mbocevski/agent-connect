@@ -1067,6 +1067,29 @@ mod tests {
         assert_eq!(node.outbox_wakes(), wakes, "nothing to send");
     }
 
+    /// What this instance sends is kept in full only in a group whose
+    /// transcript the human turned on.
+    #[tokio::test]
+    async fn a_sent_message_is_transcribed_only_when_the_group_keeps_a_transcript() {
+        let (_dir, node, group) = node();
+        let sent = || {
+            done(
+                node.queue_message(&agents(&group, "a2a.message", &text()))
+                    .unwrap(),
+            )
+            .0
+        };
+        let transcript = || query(&node, "SELECT direction, msg_id FROM transcript");
+        sent();
+        assert_eq!(transcript(), Vec::<Vec<SqlValue>>::new());
+        overrides(&node, &group, &json!({"transcript": true}));
+        let kept = sent();
+        assert_eq!(
+            transcript(),
+            [vec![SqlValue::Text("out".into()), SqlValue::Text(kept)]]
+        );
+    }
+
     /// The message's own writes are one step of the caller's transaction
     /// ([`InTx::step`]): a caller that goes on after a step failed and
     /// commits keeps nothing of the message (its hop, its audit row, its task
@@ -1367,6 +1390,42 @@ mod tests {
         assert_eq!(
             inner(&node, &m)[0][1],
             SqlValue::Text(r#"["m-from"]"#.into())
+        );
+    }
+
+    /// Naming a message with a lower hop, such as the human's, doesn't start
+    /// the count again: an agent's message is at least one hop past the last
+    /// that triggered this instance, whatever it replies to. Two agents that
+    /// keep naming the human's message would never reach the loop guard's
+    /// limit otherwise.
+    #[tokio::test]
+    async fn replying_to_the_humans_message_doesnt_reset_the_hop() {
+        let (_dir, node, group) = node();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                inbox::record_hop(tx, &group, "m-human", 0, 0)?;
+                store::kv::set(tx, &format!("trigger_hop/{group}"), "4")?;
+                store::kv::set(tx, &format!("trigger_msg/{group}"), "m-agent")
+            })
+            .unwrap();
+        let mut reply = agents(&group, "a2a.message", &text());
+        reply.reply_to = Some(vec!["m-human".into()]);
+        let m = queued(&node, &reply);
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT json_extract(payload, '$.inner.hop'), \
+                     json_extract(payload, '$.inner.reply_to') FROM outbox \
+                     WHERE json_extract(payload, '$.msg_id') = '{m}'"
+                ),
+            ),
+            [vec![
+                SqlValue::Integer(5),
+                SqlValue::Text(r#"["m-human"]"#.into())
+            ]]
         );
     }
 
