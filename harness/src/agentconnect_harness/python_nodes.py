@@ -20,9 +20,14 @@ shipped hosts build theirs, and their names say ``[daemon]`` or
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, override
+from typing import Any, cast, override
 
-from agentconnect.runtime import CallbackAdapter, DataDirLockedError, SchemaTooNewError
+from agentconnect.runtime import (
+    CallbackAdapter,
+    DataDirLockedError,
+    NodeRuntime,
+    SchemaTooNewError,
+)
 
 # Not the package's name for it, which is what the shipped hosts run.
 from agentconnect.runtime.runtime import Runtime as PythonRuntime
@@ -115,5 +120,5 @@ class PythonEmbeddedHost(EmbeddedHost):
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
         await runtime.start()  # stops it again itself if this fails
-        self._runtime, self._adapter = runtime, adapter
+        self._runtime, self._adapter = cast(NodeRuntime, runtime), adapter
         self._stopped.clear()

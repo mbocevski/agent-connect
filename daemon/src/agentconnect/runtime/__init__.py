@@ -21,6 +21,10 @@ from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.runtime import STOP_FLUSH_SECS, HandledIds, Runtime, host_options
 from agentconnect.store import SchemaTooNewError
 
+# Last: the adapter's face for the node imports this package's ApiError.
+from agentconnect.runtime.node import AgentApi as NodeAgentApi  # isort: skip
+from agentconnect.runtime.node import Runtime as NodeRuntime  # isort: skip
+
 __all__ = [
     "MAX_WAIT_SECS",
     "STOP_FLUSH_SECS",
@@ -37,6 +41,8 @@ __all__ = [
     "HandledIds",
     "IsolationError",
     "Keystore",
+    "NodeAgentApi",
+    "NodeRuntime",
     "Options",
     "PayloadCallback",
     "Runtime",

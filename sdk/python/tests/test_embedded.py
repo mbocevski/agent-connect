@@ -278,7 +278,7 @@ async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(
     def refused(*_a: object, **_k: object) -> None:
         raise StoreTooNew(tmp_path / "daemon.sqlite3", 9, 1)
 
-    monkeypatch.setattr(embedded, "Runtime", refused)
+    monkeypatch.setattr(embedded, "NodeRuntime", refused)
     ac = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
     with pytest.raises(SchemaTooNewError) as e:
         await ac.start()

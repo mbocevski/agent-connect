@@ -23,21 +23,20 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
-from typing import Any, Literal, override
+from typing import Any, Literal, Protocol, override
 
 from agentconnect.config import named_data_dir
 from agentconnect.runtime import (
     STOP_FLUSH_SECS,
     Adapter,
-    AgentApi,
     CallbackAdapter,
     Clock,
     Config,
     ConfigError,
     DataDirLockedError,
-    HandledIds,
+    NodeAgentApi,
+    NodeRuntime,
     Options,
-    Runtime,
     SchemaTooNewError,
     SystemClock,
     error_reply,
@@ -70,6 +69,14 @@ def default_data_dir(name: str, environ: Mapping[str, str] = os.environ) -> Path
 
 class _BusyError(Exception):
     """The same id is being handled now: hand it over again later."""
+
+
+class HandledIds(Protocol):
+    """The ids the handlers finished with, in the runtime's database. Either
+    call raises when the runtime can't answer."""
+
+    def __contains__(self, key: object, /) -> bool: ...
+    def add(self, key: str) -> None: ...
 
 
 class StoredDeduper(Deduper):
@@ -131,7 +138,9 @@ class _Operations:
     def __init__(self, host: EmbeddedHost) -> None:
         self._host = host
 
-    async def _call(self, call: Callable[[AgentApi], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    async def _call(
+        self, call: Callable[[NodeAgentApi], Awaitable[dict[str, Any]]]
+    ) -> dict[str, Any]:
         agent = self._host.agent()
         try:
             return await call(agent)
@@ -213,7 +222,7 @@ class EmbeddedHost:
         self._clock = clock or SystemClock()
         self._serve_api, self._flush = serve_api, flush
         self._options = replace(host_options(options), lock_owner="embedded")
-        self._runtime: Runtime | None = None
+        self._runtime: NodeRuntime | None = None
         self._adapter: CallbackAdapter | None = None
         self._stopped = asyncio.Event()
         self._starting = asyncio.Lock()  # one start at a time
@@ -288,7 +297,7 @@ class EmbeddedHost:
     def operations(self) -> _Operations:
         return _Operations(self)
 
-    def _running(self) -> Runtime:
+    def _running(self) -> NodeRuntime:
         if self._runtime is None:
             msg = "the embedded runtime isn't running: use async with, or await start()"
             raise AgentConnectError("not_running", msg)
@@ -297,11 +306,11 @@ class EmbeddedHost:
     def _handled(self) -> HandledIds:
         return self._running().handled
 
-    def agent(self) -> AgentApi:
+    def agent(self) -> NodeAgentApi:
         return self._running().agent
 
     @property
-    def runtime(self) -> Runtime | None:
+    def runtime(self) -> NodeRuntime | None:
         """The running runtime, for the host's own use (tests, status)."""
         return self._runtime
 
@@ -341,7 +350,7 @@ class EmbeddedHost:
             default_adapter=one if one in names else registered.name, adapters=()
         )
         try:
-            runtime = Runtime(
+            runtime = NodeRuntime(
                 config,
                 adapters=[registered, *self._extra],
                 clock=self._clock,
