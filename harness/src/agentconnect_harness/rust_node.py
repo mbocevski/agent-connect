@@ -240,15 +240,11 @@ class RustNode:
             now_secs=self.clock.now().timestamp(),
             relay_rest_url=self.rest_url,
         )
-        # No separate-OS-user mode here: standing rules don't count, and
-        # there is no restricted tier.
         if self.python_adapter:
-            await self.native.start_with_adapters(
-                rules_active=False, serves_restricted=False, adapters=[NodeAdapter(self.adapter)]
-            )
+            await self.native.start_with_adapters([NodeAdapter(self.adapter)])
             self.native.serve()
         else:
-            self.native.start(rules_active=False, serves_restricted=False, deliveries=True)
+            self.native.start(deliveries=True)
             self.native.serve()
             self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
         self.starts += 1

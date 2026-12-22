@@ -36,15 +36,16 @@ use std::cell::Cell;
 
 use crate::errors::ApiError;
 use crate::inbound::{Failure, Kind};
+use crate::isolation::PeerGate;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::tokens::{Human, Presented};
 
 use super::Node;
 
-/// What the host's start-up check found of the separate-OS-user mode
+/// What the open's check found of the separate-OS-user mode
 /// (`PeerGate`): whether standing rules count (`RuleService.active`: the
 /// mode on, with a config file root owns), and whether there is a
-/// restricted tier to connect into. Until the host sets it, neither.
+/// restricted tier to connect into. Neither with the mode off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Isolation {
     /// Standing rules count.
@@ -53,9 +54,21 @@ pub struct Isolation {
     pub serves_restricted: bool,
 }
 
+impl Isolation {
+    /// What `gate`, the checked one, says; neither with none.
+    #[must_use]
+    pub fn found(gate: Option<&PeerGate>) -> Self {
+        gate.map_or_else(Self::default, |gate| Self {
+            rules_active: gate.config_locked(),
+            serves_restricted: gate.serves_restricted(),
+        })
+    }
+}
+
 /// [`Node::set_isolation`] was called before.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("the isolation is set once, by the start-up check")]
+#[error("a test sets the isolation once")]
 pub struct IsolationSet;
 
 /// Who a route lets in: its `RouteSpec`'s `human` and `restricted`.
@@ -212,23 +225,23 @@ fn internal(reason: &str) -> ApiError {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Set what the start-up check found, once: nothing later in the
-    /// process's life can turn the rules on without it.
+    /// **Tests only**: say what the open's check found, once, in place of
+    /// what it did. No host has this: a node goes by its config alone.
     ///
-    /// A host sets it before [`Node::start`]: the start tells the human of
-    /// rules that count for nothing here, and an isolation not set yet
-    /// counts as the rules inactive.
+    /// Before [`Node::start`], which tells the human of rules that count
+    /// for nothing here.
     ///
     /// # Errors
     ///
     /// [`IsolationSet`] on a second call.
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_isolation(&self, isolation: Isolation) -> Result<(), IsolationSet> {
         self.isolation.set(isolation).map_err(|_| IsolationSet)
     }
 
     /// Tell the human, once per start, of the rules that count for nothing
-    /// here (`RuleService.announce_inert`): when the start-up check left
-    /// the rules inactive (or never ran), a `rules_inert` event with how
+    /// here (`RuleService.announce_inert`): when the open's check left the
+    /// rules inactive, a `rules_inert` event with how
     /// many there are, a disabled one included. Rules the store can't count,
     /// or an event it can't record, are logged, and the start goes on.
     pub(super) fn announce_inert(&self) {
@@ -269,9 +282,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.kept.audit
     }
 
-    /// What the start-up check found; neither until it set it.
+    /// What the open's check found.
     pub(crate) fn isolation(&self) -> Isolation {
-        self.isolation.get().copied().unwrap_or_default()
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(said) = self.isolation.get() {
+            return *said;
+        }
+        Isolation::found(self.gate.as_ref())
+    }
+
+    /// The gate the local API's server asks: the one the open's check made,
+    /// or the open one with the separate-OS-user mode off.
+    #[must_use]
+    pub fn gate(&self) -> std::sync::Arc<dyn crate::api_server::gate::Gate> {
+        crate::isolation::served(self.gate.as_ref())
     }
 
     /// Check the request's token against the route (`ApiServer._authorize`
@@ -530,6 +554,19 @@ mod tests {
         .unwrap();
         node.announce_inert();
         assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
+    }
+
+    /// With the mode off, the local API's gate takes its main socket's
+    /// peers, the human among them, and has no restricted tier.
+    #[tokio::test]
+    async fn the_gate_with_the_mode_off_serves_no_restricted_tier() {
+        let (_dir, node, _group) = node();
+        let gate = node.gate();
+        let admitted = gate.admit(None, false).expect("the main socket's peer");
+        assert!(admitted.human_allowed && !admitted.restricted_allowed);
+        assert!(gate.admit(None, true).is_none());
+        assert_eq!(gate.restricted_socket(), None);
+        node.stop().await;
     }
 
     /// An event the store can't record is logged, and the start goes on.

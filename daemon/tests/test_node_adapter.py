@@ -5,6 +5,7 @@ runtime's delivery does."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -25,6 +26,8 @@ from agentconnect.adapter import (
     Sender,
     SendReceipt,
 )
+from agentconnect.callback import CallbackAdapter
+from agentconnect.clock import FakeClock
 from agentconnect.runtime import ApiError
 
 GROUP = GroupView(group_id="g1", name="Trip", purpose="Plan the offsite", epoch=3, floor="free")
@@ -212,6 +215,67 @@ def test_a_face_says_whether_the_adapter_times_its_deliveries() -> None:
     assert _face(adapter).times_deliveries
 
 
+class Queue:
+    """The binding's event queue, in memory: payloads as JSON text."""
+
+    def __init__(self) -> None:
+        self.rows: dict[int, tuple[str, str]] = {}
+
+    def add(self, event_id: str, payload: str) -> bool:
+        if any(event_id == queued for queued, _ in self.rows.values()):
+            return False
+        self.rows[len(self.rows) + 1] = (event_id, payload)
+        return True
+
+    def events(self, group_id: str | None = None, limit: int = 100) -> list[tuple[int, str]]:
+        rows = [(seq, text) for seq, (_, text) in self.rows.items()]
+        return [r for r in rows if json.loads(r[1])["group"] == group_id][:limit]
+
+    def groups(self) -> list[str | None]:
+        return [json.loads(text)["group"] for _, text in self.rows.values()]
+
+    def done(self, seq: int) -> None:
+        self.rows.pop(seq, None)
+
+
+class Keeping(Receiver):
+    """An adapter that keeps its events until a callback took them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queue: Any = None
+
+    def bind_events(self, queue: Any) -> None:
+        self.queue = queue
+
+
+def test_an_adapter_that_keeps_events_gets_its_queue_with_payloads_as_objects() -> None:
+    adapter = Keeping()
+    _face(adapter)._bind_events(Queue())
+    queue = adapter.queue
+    assert queue.add("e1", {"group": None, "n": 1}) is True
+    assert queue.add("e1", {"group": None, "n": 1}) is False
+    assert queue.add("e2", {"group": "g", "n": 2}) is True
+    assert queue.groups() == [None, "g"]
+    assert queue.events() == [(1, {"group": None, "n": 1})]
+    assert queue.events("g", limit=0) == []
+    queue.done(1)
+    assert queue.events() == []
+    assert queue.events("g") == [(2, {"group": "g", "n": 2})]
+
+
+def test_an_adapter_that_keeps_no_events_is_bound_no_queue() -> None:
+    _face(Receiver())._bind_events(Queue())  # nothing to bind, and no error
+
+
+def test_the_callback_adapter_times_its_own_deliveries() -> None:
+    async def callback(_payload: dict[str, Any]) -> None:
+        return None
+
+    assert not _face(Receiver()).times_deliveries  # the node does, then
+    assert _face(CallbackAdapter(callback, callback, FakeClock())).times_deliveries
+
+
 def test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook() -> None:
     adapter = Receiver()
     _face(adapter).ignored_cancel("g1")
@@ -327,6 +391,47 @@ async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: 
         environ={},
     )
     with pytest.raises(ValueError, match="has no capabilities_json"):
-        node.start_with_adapters(False, False, cast("Any", [Receiver()]))
-    await node.start_with_adapters(False, False, [_face(Receiver())])
+        node.start_with_adapters(cast("Any", [Receiver()]))
+    await node.start_with_adapters([_face(Receiver())])
     await node.stop()
+
+
+async def test_an_event_no_callback_took_is_handed_over_after_the_nodes_restart(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
+    }
+    taken: list[str] = []
+    done = asyncio.Event()
+
+    async def callback(payload: dict[str, Any]) -> None:
+        taken.append(payload["event_id"])
+        done.set()
+
+    async def start() -> tuple[ac.Node, CallbackAdapter]:
+        node = ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+        )
+        adapter = CallbackAdapter(callback, callback, fake_clock)
+        await node.start_with_adapters([NodeAdapter(adapter)])
+        return node, adapter
+
+    node, adapter = await start()
+    await adapter.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
+    await node.stop()  # the adapter never opened
+    assert taken == []
+
+    node, adapter = await start()
+    adapter.open()
+    await asyncio.wait_for(done.wait(), 5)
+    await node.stop()
+    assert taken == ["e1"]
+
+    node, _ = await start()
+    await node.stop()
+    assert taken == ["e1"]

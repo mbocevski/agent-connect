@@ -16,7 +16,7 @@
 //! open a node on them.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,12 +28,10 @@ use agentconnect_runtime::api_server::router::Router;
 use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server, Watch};
 use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
-use agentconnect_runtime::data_dir::Holder;
+use agentconnect_runtime::data_dir::{DAEMON_DB, Holder, LockError};
 use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
-use agentconnect_runtime::isolation::{self, SystemAccounts};
-use agentconnect_runtime::node::api::Isolation;
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
@@ -41,7 +39,9 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::dumps;
 use agentconnect_runtime::sse;
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
+use agentconnect_runtime::tokens::TokenError;
+use pyo3::IntoPyObjectExt as _;
+use pyo3::exceptions::{PyOSError, PyPermissionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde_json::{Map, Value};
@@ -50,11 +50,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 use self::calls::Calls;
 use crate::runtime::lock_attached;
-use crate::{CallInterruptedError, DataDirLockedError, SchemaTooNewError};
+use crate::{
+    CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, SchemaTooNewError,
+};
 
 pub(crate) mod adapters;
 mod calls;
 mod deliverable;
+mod events;
+mod handled;
 mod queue;
 mod send;
 #[cfg(feature = "test-hooks")]
@@ -62,6 +66,8 @@ mod testing;
 mod timer;
 
 pub use deliverable::DeliverableCheck;
+pub use events::EventQueue;
+pub use handled::HandledIds;
 pub use queue::{DeliveryQueue, TakenBatch};
 pub use send::{AdapterReceipt, AdapterSend};
 use timer::NodeTimer;
@@ -110,28 +116,81 @@ fn checked_names(
     Ok(names)
 }
 
-/// Why the node didn't open, by kind: never a key, a path's content or a
-/// message.
-fn open_error(e: &NodeError) -> PyErr {
-    match e {
-        NodeError::Lock(_) => {
-            DataDirLockedError::new_err("another runtime holds the data directory")
+/// `err` with `attributes` set on it.
+fn with_attributes<'py>(
+    py: Python<'py>,
+    err: PyErr,
+    attributes: impl IntoIterator<Item = (&'static str, PyResult<Bound<'py, PyAny>>)>,
+) -> PyErr {
+    let value = err.value(py);
+    for (name, attribute) in attributes {
+        if let Err(e) = attribute.and_then(|a| value.setattr(name, a)) {
+            return e;
         }
+    }
+    err
+}
+
+/// Why the lock on `dir` wasn't taken: who holds it, or what is wrong with
+/// the directory or its lock file.
+fn lock_error(py: Python<'_>, e: &LockError, dir: &Path) -> PyErr {
+    match e {
+        LockError::Locked { kind, pid, .. } => with_attributes(
+            py,
+            DataDirLockedError::new_err(e.to_string()),
+            [
+                ("holder", kind.map(Holder::word).into_bound_py_any(py)),
+                ("pid", pid.into_bound_py_any(py)),
+                ("path", dir.into_bound_py_any(py)),
+            ],
+        ),
+        LockError::OtherUser(_) | LockError::Access(_) => {
+            DataDirAccessError::new_err(e.to_string())
+        }
+        LockError::Io(why) => PyOSError::new_err(why.clone()),
+    }
+}
+
+/// Why the node didn't open on the data directory `dir`: never a key, a
+/// token, what a file holds or a message.
+fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
+    match e {
+        NodeError::Lock(e) => lock_error(py, e, dir),
+        // The Python store's words, with the file.
         NodeError::Storage(StorageError::UnknownSchema { found, known }) => {
-            SchemaTooNewError::new_err(format!(
-                "the database is at schema version {found}, newer than this runtime's {known}"
-            ))
+            let path = dir.join(DAEMON_DB);
+            let err = SchemaTooNewError::new_err(format!(
+                "{} was written by a newer AgentConnect (database schema {found}; this version \
+                 knows {known}): run the newer version, or restore the data directory from \
+                 before the upgrade",
+                path.display()
+            ));
+            with_attributes(
+                py,
+                err,
+                [
+                    ("path", path.into_bound_py_any(py)),
+                    ("found", found.into_bound_py_any(py)),
+                    ("known", known.into_bound_py_any(py)),
+                ],
+            )
         }
         NodeError::Identity(IdentityError::DbKeyMissing) => {
             PyValueError::new_err("the database key isn't among the keys")
         }
+        // What isn't safe, in the Python runtime's words.
+        NodeError::Isolation(e) => IsolationError::new_err(e.to_string()),
         NodeError::NoRelay => PyValueError::new_err("the config names no relay"),
         NodeError::Identity(_) => PyRuntimeError::new_err("the identity didn't load"),
         NodeError::Storage(_) => PyRuntimeError::new_err("a database didn't open"),
         NodeError::Core(e) => PyRuntimeError::new_err(format!("core: {}", e.kind().as_str())),
         NodeError::Relay(_) => PyRuntimeError::new_err("the relay link didn't open"),
         NodeError::Rng(_) => PyRuntimeError::new_err("no randomness"),
-        NodeError::Tokens(_) => PyRuntimeError::new_err("the local API's tokens didn't load"),
+        // The file and what is wrong with it, never what it holds.
+        NodeError::Tokens(e @ TokenError::NotPrivate(_)) => {
+            PyPermissionError::new_err(e.to_string())
+        }
+        NodeError::Tokens(e @ TokenError::Io(_)) => PyOSError::new_err(e.to_string()),
         NodeError::CardKeys(e) => PyValueError::new_err(card_keys_reason(e)),
         // The keystore's own words: its kind, never a key, a name or a path.
         NodeError::Keystore(e) => PyRuntimeError::new_err(e.to_string()),
@@ -250,13 +309,24 @@ struct Open {
     router: Router<NativeTransport, NodeTimer>,
 }
 
+/// How far a node's one start got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Started {
+    No,
+    /// One start has the node, and gives its adapters what goes by their
+    /// names. It may still fail and leave the node startable.
+    Claimed,
+    /// Whatever followed: never run a second time.
+    Yes,
+}
+
 /// A node, as a Python host opens it.
 #[pyclass(module = "agentconnect_core._native", weakref)]
 pub struct Node {
     /// The node while it is open: the stop takes it.
     node: Mutex<Option<Open>>,
     config: Config,
-    started: Mutex<bool>,
+    started: Mutex<Started>,
     /// The local API's server, once [`Node::serve`] started it.
     server: Mutex<Option<Server>>,
     /// The host's Python adapters' boundary, once [`Node::start`] registered
@@ -336,7 +406,7 @@ impl Opening<'_> {
         });
         let node = match opened {
             Ok(node) => node,
-            Err(Some(e)) => return Err(open_error(&e)),
+            Err(Some(e)) => return Err(open_error(py, &e, &config.data_dir)),
             Err(None) => return Err(PyRuntimeError::new_err("no transport")),
         };
         let node = Arc::new(node);
@@ -344,7 +414,7 @@ impl Opening<'_> {
         Ok(Node {
             node: Mutex::new(Some(Open { node, router })),
             config,
-            started: Mutex::new(false),
+            started: Mutex::new(Started::No),
             server: Mutex::new(None),
             boundary: Mutex::new(None),
             stop: Mutex::new(None),
@@ -423,17 +493,25 @@ impl Node {
     /// Open the data directory the config names, from the config file's
     /// tables as the host parsed them (`tables_json`, a JSON object),
     /// `config_path` and `environ` as the config reads them, and whether a
-    /// root-owned file gave them (`root_owned`).
+    /// root-owned file gave them (`root_owned`). The host vouches for
+    /// `root_owned`, which standing rules need: it is a fact of the file as
+    /// the host read it, and the node has only the tables. A later look at
+    /// `config_path` could find another file put there since.
     ///
     /// Its keys are in the keystore the config names (`daemon.keystore`),
-    /// opened once the data directory's lock is held; a keystore that can't
+    /// opened once the data directory's lock is held, which is taken only
+    /// after the separate-OS-user setup was checked; a keystore that can't
     /// be opened raises `RuntimeError` saying its kind, and nothing else is
     /// opened in its place.
     ///
     /// Raises `DataDirLockedError` when another runtime holds the data
-    /// directory, `SchemaTooNewError` for a database newer than this
-    /// runtime, `ValueError` for a config or keys it can't use, and
-    /// `RuntimeError` otherwise. The node's errors say their kind only; a
+    /// directory, saying which; `DataDirAccessError` (an `OSError`) for
+    /// another user's directory; `OSError` for a lock file or a token file
+    /// it can't use, `PermissionError` for a token file that isn't this
+    /// user's alone; `SchemaTooNewError` for a database newer than this
+    /// runtime; `IsolationError` (a `ValueError`) for a separate-OS-user
+    /// setup that isn't safe; `ValueError` for a config or keys it can't
+    /// use; and `RuntimeError` otherwise. No error holds a key or a token. A
     /// config the node refuses says why as the Python's config does, which
     /// may quote the host's own value (a relay URL, say).
     #[staticmethod]
@@ -636,16 +714,26 @@ impl Node {
             .map(Server::address)
     }
 
+    /// The ids an in-process agent's handlers finished with (the Python's
+    /// `Runtime.handled`). Take it while the node is open: it goes on
+    /// answering while the node stops, until its databases close. Raises
+    /// `RuntimeError` once the stop was called.
+    #[getter]
+    fn handled(&self, py: Python<'_>) -> PyResult<HandledIds> {
+        Ok(HandledIds {
+            node: Arc::downgrade(&self.running(py)?),
+        })
+    }
+
     /// Whether the node is open: started or not, and not yet stopped.
     #[getter]
     fn is_open(&self, py: Python<'_>) -> bool {
         lock_attached(py, &self.node).is_some()
     }
 
-    /// Start the node: set what the host's start-up check found (the
-    /// rules count, a restricted tier is served), then run its workers and
-    /// its listing manager. The isolation is set first, as the start reads
-    /// it (rules that count for nothing here are told to the human). With
+    /// Start the node: run its workers and its listing manager. Whether
+    /// rules count and whether a restricted tier is served is what the open
+    /// found of the config, nothing a host says. With
     /// `deliveries`, the node's delivery queue is its adapter (`mcp`, the
     /// MCP host's), and its delivery workers hand it each message; without
     /// it, no adapter runs. A host with Python adapters calls
@@ -662,17 +750,9 @@ impl Node {
     /// to the delivery queue only, or to nothing.
     ///
     /// Raises `RuntimeError` when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false, sse=false))]
-    fn start(
-        &self,
-        py: Python<'_>,
-        rules_active: bool,
-        serves_restricted: bool,
-        deliveries: bool,
-        sse: bool,
-    ) -> PyResult<()> {
-        self.launch(py, rules_active, serves_restricted, (deliveries, sse), None)
-            .map(drop)
+    #[pyo3(signature = (*, deliveries=false, sse=false))]
+    fn start(&self, py: Python<'_>, deliveries: bool, sse: bool) -> PyResult<()> {
+        self.launch(py, (deliveries, sse), None).map(drop)
     }
 
     /// `start`, with the host's Python adapters. The node starts in the
@@ -691,9 +771,10 @@ impl Node {
     /// goes by those names only, and keeping nothing otherwise is the
     /// adapter's author's promise. One that waits before it hands a
     /// delivery over (`bind_deliverable`) is given the node's check of
-    /// whether it is still due. A group delivers to the adapters the config
-    /// lists (`daemon.adapters`, else `daemon.default_adapter`), as the
-    /// Python runtime does.
+    /// whether it is still due, and one that keeps its events until a
+    /// callback took them (`bind_events`) its own queue in the node's store.
+    /// A group delivers to the adapters the config lists (`daemon.adapters`,
+    /// else `daemon.default_adapter`), as the Python runtime does.
     ///
     /// `deliver_to` names the adapters a group goes to, in order, the
     /// host's own names included, which the config can't say. A config that
@@ -704,32 +785,24 @@ impl Node {
     /// A group's own list, and a restricted tier's endpoints, stay above it.
     ///
     /// Raises `ValueError` for an adapter that can't register (naming it,
-    /// and the hook), one named as the node's own SSE hubs are, whether or
-    /// not they start, two adapters of one name, the queue's included, or a
-    /// `deliver_to` name that none of them has, that is a restricted tier's
-    /// endpoint, that is given twice or that the config leaves out, before
-    /// anything starts; `RuntimeError` without a running loop, and
+    /// and the hook, or the delivery queue's name, which none may have), one
+    /// named as the node's own SSE hubs are, whether or not they start, two
+    /// adapters of one name, or a `deliver_to` name that none of them has,
+    /// that is a restricted tier's endpoint, that is given twice or that the
+    /// config leaves out, before anything starts; `RuntimeError` without a
+    /// running loop, and
     /// when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, adapters, *, deliveries=false, sse=false, deliver_to=None))]
-    #[allow(clippy::too_many_arguments)] // the host's options, each by name
+    #[pyo3(signature = (adapters, *, deliveries=false, sse=false, deliver_to=None))]
     fn start_with_adapters<'py>(
         &self,
         py: Python<'py>,
-        rules_active: bool,
-        serves_restricted: bool,
         adapters: Vec<Py<PyAny>>,
         deliveries: bool,
         sse: bool,
         deliver_to: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (boundary, starts) = self
-            .launch(
-                py,
-                rules_active,
-                serves_restricted,
-                (deliveries, sse),
-                Some((&adapters, deliver_to)),
-            )?
+            .launch(py, (deliveries, sse), Some((&adapters, deliver_to)))?
             .ok_or_else(|| PyRuntimeError::new_err("the adapters didn't start"))?;
         boundary.starts(py, starts)
     }
@@ -756,26 +829,24 @@ impl Node {
     /// The socket is bound as the Python daemon binds it: mode 0600, in a
     /// private directory where its path is too long, never over a file
     /// that isn't a socket; with the mode on, each connection is let in by
-    /// the peer gate the config sets up. Each request is admitted by its
+    /// the peer gate the open checked and made. Each request is admitted by its
     /// token. Stopping the node stops the server and removes the socket.
     ///
     /// Raises `RuntimeError` before the node started, after it stopped, or
-    /// when it serves already; `OSError` for a socket it can't bind, with
-    /// the system's `errno` and as its subclass; and `ValueError` for a
-    /// separate-OS-user setup that isn't safe.
+    /// when it serves already; and `OSError` for a socket it can't bind, with
+    /// the system's `errno` and as its subclass.
     fn serve(&self, py: Python<'_>) -> PyResult<()> {
         // The server's lock first, as `stop` takes it: a stop can't slip in
         // between reading the node and keeping the server it starts.
         let mut server = lock_attached(py, &self.server);
-        let router = self.opened(py)?.router;
-        if !*lock_attached(py, &self.started) {
+        let Open { node, router } = self.opened(py)?;
+        if *lock_attached(py, &self.started) != Started::Yes {
             return Err(PyRuntimeError::new_err("the node serves once it started"));
         }
         if server.is_some() {
             return Err(PyRuntimeError::new_err("the node serves already"));
         }
-        let gate = isolation::gate(&self.config, isolation::euid(), &SystemAccounts)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let gate = node.gate();
         let tcp_port = u16::try_from(self.config.api_tcp_port)
             .map_err(|_| PyValueError::new_err("api.tcp_port must be 0..65535"))?;
         let (socket, data_dir) = (self.config.socket_path(), self.config.data_dir.clone());
@@ -912,7 +983,7 @@ impl Node {
     fn __repr__(&self, py: Python<'_>) -> String {
         let state = if !self.is_open(py) {
             "stopped"
-        } else if *lock_attached(py, &self.started) {
+        } else if *lock_attached(py, &self.started) == Started::Yes {
             "running"
         } else {
             "open"
@@ -1079,8 +1150,6 @@ impl Node {
     fn launch(
         &self,
         py: Python<'_>,
-        rules_active: bool,
-        serves_restricted: bool,
         (deliveries, sse): (bool, bool),
         adapters: Option<HostAdapters<'_>>,
     ) -> PyResult<Option<(Arc<adapters::Boundary>, Vec<adapters::Start>)>> {
@@ -1095,25 +1164,24 @@ impl Node {
             // loop thread: the worker's check came earlier, in a step of its
             // own, and a revoke may have committed since.
             let weak = Arc::downgrade(&node);
+            let checked = weak.clone();
             let deliverable: adapters::Deliverable =
                 Arc::new(move |group, sender, instance, msg_id| {
-                    let node = weak.upgrade().ok_or(())?;
+                    let node = checked.upgrade().ok_or(())?;
                     node.deliverable(group, sender, instance, msg_id)
                         .map_err(drop)
                 });
             let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
-                adapters::register_all(py, adapters, &boundary, &Arc::downgrade(&node)).and_then(
-                    |registered| {
-                        let names = named_apart(&registered, deliveries, sse)?;
-                        // An empty list names nothing, as none given.
-                        let named = deliver_to
-                            .filter(|to| !to.is_empty())
-                            .map(|to| checked_names(to, &names, &config))
-                            .transpose()?;
-                        Ok((registered, named))
-                    },
-                );
+                adapters::register_all(py, adapters, &boundary, &weak).and_then(|registered| {
+                    let names = named_apart(&registered, deliveries, sse)?;
+                    // An empty list names nothing, as none given.
+                    let named = deliver_to
+                        .filter(|to| !to.is_empty())
+                        .map(|to| checked_names(to, &names, &config))
+                        .transpose()?;
+                    Ok((registered, named))
+                });
             match registered {
                 Ok((registered, named)) => Some((boundary, registered, named)),
                 Err(e) => {
@@ -1124,27 +1192,45 @@ impl Node {
         } else {
             None
         };
+        // Claimed before the adapters get what goes by their names: a second
+        // start's never hold what is the running ones'. Bound without the
+        // lock, as that calls into Python too.
+        let claimed = {
+            let mut started = lock_attached(py, &self.started);
+            let first = *started == Started::No;
+            if first {
+                *started = Started::Claimed;
+            }
+            first
+        };
+        let bound = if !claimed {
+            Err(PyRuntimeError::new_err("a node starts once"))
+        } else if let Some((_, registered, _)) = &python {
+            // A stop may have taken the node while Python ran.
+            adapters::bind_named(py, registered, &Arc::downgrade(&node))
+                .and_then(|()| self.running(py).map(drop))
+        } else {
+            Ok(())
+        };
         let mut started = lock_attached(py, &self.started);
-        if *started {
+        if let Err(e) = bound {
+            if claimed {
+                *started = Started::No;
+            }
             drop(started);
             if let Some((boundary, _, _)) = python {
                 py.detach(|| boundary.close());
             }
-            return Err(PyRuntimeError::new_err("a node starts once"));
+            return Err(e);
         }
         // Started from here, whatever follows: a start that fails part way
         // may have spawned workers, and is never run a second time. The
         // boundary is kept from here too, so the stop closes it whatever
         // fails below.
-        *started = true;
+        *started = Started::Yes;
         if let Some((boundary, _, _)) = &python {
             *lock_attached(py, &self.boundary) = Some(Arc::clone(boundary));
         }
-        node.set_isolation(Isolation {
-            rules_active,
-            serves_restricted,
-        })
-        .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))?;
         let spawn = TokioSpawn::new(rt().handle().clone());
         let _entered = rt().enter();
         // Before the workers: a journalled or arriving Welcome that answers a
@@ -1299,18 +1385,6 @@ impl Drop for Node {
             Python::attach(|py| py.detach(|| boundary.close()));
         }
     }
-}
-
-/// **Tests only**: set `node`'s isolation before its start, so the start's
-/// own setting of it fails after the start began, as a start that fails
-/// part way does. Only with the `test-hooks` feature, which the release
-/// wheel leaves off.
-#[cfg(feature = "test-hooks")]
-#[pyfunction]
-pub(crate) fn _set_isolation_for_testing(py: Python<'_>, node: &Node) -> PyResult<()> {
-    node.running(py)?
-        .set_isolation(Isolation::default())
-        .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))
 }
 
 /// **Tests only**: call `f` on a thread inside the binding's runtime, where

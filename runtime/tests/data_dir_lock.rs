@@ -103,10 +103,13 @@ fn a_lock_this_user_cant_open_is_an_access_error() {
         return; // root opens anything: nothing to check here
     }
     assert!(matches!(DataDirLock::probe(dir), Err(LockError::Access(_))));
-    assert!(matches!(
-        DataDirLock::acquire(dir, Holder::Daemon, true),
-        Err(LockError::Io(_))
-    ));
+    // The system's reason, with the file it is about.
+    let err = DataDirLock::acquire(dir, Holder::Daemon, true).unwrap_err();
+    let says = format!("{}: Permission denied", lock.display());
+    assert!(
+        matches!(&err, LockError::Io(m) if m.starts_with(&says)),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -117,6 +120,11 @@ fn each_kind_is_named_and_a_path_through_a_file_is_an_error() {
         let held = DataDirLock::acquire(&dir, kind, true).unwrap();
         let err = DataDirLock::acquire(&dir, Holder::Embedded, true).unwrap_err();
         assert!(err.to_string().contains(&format!("({says}, pid ")), "{err}");
+        assert!(
+            matches!(&err, LockError::Locked { kind: Some(k), pid: Some(pid), .. }
+                if *k == kind && *pid == std::process::id()),
+            "{err:?}"
+        );
         drop(held);
     }
     // A data directory under a regular file can be neither made nor probed.
@@ -209,7 +217,7 @@ fn a_directory_that_cant_be_tightened_is_refused() {
         panic!("taken")
     };
     assert!(
-        matches!(&err, LockError::Io(m) if m.contains("belongs to another user")),
+        matches!(&err, LockError::OtherUser(dir) if dir == "/proc/self"),
         "{err:?}"
     );
 }

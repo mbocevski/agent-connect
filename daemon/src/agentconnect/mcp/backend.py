@@ -267,9 +267,7 @@ class HostBackend(_Routes):
         stays open if this fails."""
         node = _open_node(config, source, clock, host_options(options))
         try:
-            # No separate-OS-user mode in this host (configure refuses it):
-            # standing rules don't count, and there is no restricted tier.
-            node.start(rules_active=False, serves_restricted=False, deliveries=True)
+            node.start(deliveries=True)
             node.serve()
             token = (config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
             return cls(node, token)

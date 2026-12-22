@@ -5,6 +5,7 @@ when the cluster's does."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 from collections.abc import Callable
 from pathlib import Path
@@ -21,7 +22,8 @@ from agentconnect.adapter import (
     RecordingAdapter,
     Sender,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
+from agentconnect.callback import CallbackAdapter
+from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -243,6 +245,348 @@ async def test_a_rust_node_hands_a_message_and_its_events_to_a_python_adapter(
     assert d.addressed_to_me
     assert d.scope == "Plan the offsite"
     await b.adapter.wait_for(lambda: any(e.group_id == gid for e in b.adapter.events))
+
+
+async def test_the_callback_adapter_hands_a_rust_nodes_messages_and_events_to_its_callbacks(
+    cluster: Cluster,
+) -> None:
+    messages: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+
+    async def on_message(payload: dict[str, Any]) -> None:
+        messages.append(payload)
+
+    async def on_event(payload: dict[str, Any]) -> None:
+        events.append(payload)
+
+    tap = EmbeddedTap()
+    callback = CallbackAdapter(on_message, on_event, cluster.clock)
+    tap.attach(callback)
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b", python_adapter=tap)
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await tap.wait_for(lambda: any(e.group_id == gid for e in tap.events))
+    assert events == []  # not open yet: they wait in the node's store
+    callback.open()
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await b.wait_texts(gid, 1)
+    await a.wait(lambda: len(events) == len(tap.events))
+    assert [(m["group"]["id"], m["msg_id"]) for m in messages] == [(gid, tap.deliveries[0].msg_id)]
+    assert [e["event_id"] for e in events] == [e.event_id for e in tap.events]
+
+
+@pytest.mark.parametrize(("node_limit", "own_limit"), [(10, 60), (60, 10)])
+async def test_a_stubborn_callback_is_given_up_on_and_its_message_handed_over_again(
+    cluster: Cluster, node_limit: int, own_limit: int
+) -> None:
+    """The callback adapter times its callbacks itself: past the timeout and
+    its grace it leaves one that ignores its cancellation, says so
+    (``on_abandon``, where the SDK lets go of its claim on the message), and
+    the message comes again. The node's own limit has no say, whichever of the
+    two would end first."""
+    seen: list[str] = []
+    abandoned: list[str] = []
+    release = asyncio.Event()
+
+    async def on_message(payload: dict[str, Any]) -> None:
+        seen.append(payload["msg_id"])
+        while len(seen) == 1 and not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    async def on_event(_payload: dict[str, Any]) -> None:
+        return None
+
+    tap = EmbeddedTap()
+    callback = CallbackAdapter(
+        on_message,
+        on_event,
+        cluster.clock,
+        timeout=own_limit,
+        on_abandon=lambda payload: abandoned.append(payload["msg_id"]),
+    )
+    tap.attach(callback)
+    callback.open()
+    a, b, gid = await _joined(cluster, tap, handler_timeout=node_limit)
+    waited = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await cluster.advance(seconds)
+
+    try:
+        await a.send(gid, {"text": "hi b"}, to=[b.me])
+        await a.wait(lambda: len(seen) == 1)
+        await advance_until(advance, 5, lambda: len(seen) == 2)
+        assert waited >= own_limit
+        assert abandoned == [seen[0]]
+        assert seen[1] == seen[0]
+    finally:
+        release.set()  # nothing is left running
+
+
+@pytest.mark.parametrize(("node_limit", "own_limit"), [(10, 60), (60, 10)])
+async def test_a_stubborn_event_callback_is_given_up_on_and_its_event_handed_over_again(
+    cluster: Cluster, node_limit: int, own_limit: int
+) -> None:
+    """The same for an event: the node hands it to the adapter's queue, and
+    only the adapter times the callback, so the event comes again after the
+    adapter's own limit."""
+    seen: list[str] = []
+    release = asyncio.Event()
+
+    async def on_message(_payload: dict[str, Any]) -> None:
+        return None
+
+    async def on_event(payload: dict[str, Any]) -> None:
+        seen.append(payload["event_id"])
+        while len(seen) == 1 and not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    tap = EmbeddedTap()
+    callback = CallbackAdapter(on_message, on_event, cluster.clock, timeout=own_limit)
+    tap.attach(callback)
+    callback.open()
+    a, _b, _gid = await _joined(cluster, tap, handler_timeout=node_limit)
+    waited = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await cluster.advance(seconds)
+
+    try:
+        await a.wait(lambda: len(seen) == 1)
+        await advance_until(advance, 5, lambda: len(seen) >= 2)
+        assert waited >= own_limit
+        assert seen[1] == seen[0]
+    finally:
+        release.set()  # nothing is left running
+
+
+class CountsRefusals(CallbackAdapter):
+    """A callback adapter that counts the deliveries it answers with "try
+    again"."""
+
+    refused = 0
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        result = await super().deliver(group, sender, to, inner)
+        self.refused += result is DeliveryResult.RETRY
+        return result
+
+
+class StubbornMessages:
+    """Callbacks for a :class:`CallbackAdapter`. The first ``stuck`` calls
+    for a message ignore their cancellation until :attr:`release` is set;
+    :attr:`handled` has the texts the other calls got, in order."""
+
+    def __init__(self, cluster: Cluster, stuck: int) -> None:
+        self.started, self.stuck = 0, stuck
+        self.handled: list[str] = []
+        self.release = asyncio.Event()
+        self.tap = EmbeddedTap()
+        self.callback = CountsRefusals(self.on_message, self.on_event, cluster.clock, timeout=10)
+        self.tap.attach(self.callback)
+        self.callback.open()
+
+    async def on_message(self, payload: dict[str, Any]) -> None:
+        self.started += 1
+        if self.started > self.stuck:
+            self.handled.append(payload["a2a"]["text"])
+            return
+        while not self.release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.release.wait()
+
+    async def on_event(self, _payload: dict[str, Any]) -> None:
+        return None
+
+
+async def test_a_group_blocked_by_stuck_callbacks_loses_no_message_and_keeps_their_order(
+    cluster: Cluster, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """While two callbacks that ignored their cancellation run, no third one
+    starts, however long it takes. The messages wait, the first one first,
+    and arrive once each when the callbacks have stopped."""
+    stubborn = StubbornMessages(cluster, stuck=2)
+    a, b, gid = await _joined(cluster, stubborn.tap)
+    texts = ["one", "two", "three"]
+    try:
+        for text in texts:
+            await a.send(gid, {"text": text}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: stubborn.started == 2)
+        # Both calls given up on, then refused without a call.
+        await advance_until(cluster.advance, 30, lambda: stubborn.callback.refused >= 6)
+        assert (stubborn.started, stubborn.handled) == (2, [])
+        stubborn.release.set()
+        await advance_until(cluster.advance, 30, lambda: len(stubborn.handled) == 3)
+        assert stubborn.handled == texts
+    finally:
+        stubborn.release.set()  # nothing is left running
+    err = capfd.readouterr().err
+    assert err.count("group_blocked_by_handlers") == 1
+    assert err.count("group_unblocked") == 1
+
+
+@pytest.mark.parametrize("stuck", [1, 2])
+async def test_a_member_removed_and_back_gets_messages_after_its_callbacks_got_stuck(
+    cluster: Cluster, stuck: int
+) -> None:
+    """Leaving and joining again work while callbacks of the group are stuck.
+    One of them doesn't hold up what is sent afterwards; two do, until they
+    stop."""
+    stubborn = StubbornMessages(cluster, stuck=stuck)
+    a, b, gid = await _joined(cluster, stubborn.tap)
+
+    def status() -> str:
+        return str((b.group_info(gid) or {"status": "gone"})["status"])
+
+    try:
+        await a.send(gid, {"text": "before"}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: stubborn.started == stuck)
+        await a.remove_member(gid, b.me)
+        await b.wait(lambda: status() == "removed")
+        url = (await a.create_invite(gid))["url"]
+        await b.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
+        await b.wait(lambda: status() == "active")
+        await cluster.settle(gid, a.epoch(gid))
+        await a.send(gid, {"text": "after"}, to=[b.me])
+        if stuck == 2:
+            await advance_until(cluster.advance, 30, lambda: stubborn.callback.refused >= 4)
+            assert (stubborn.started, stubborn.handled) == (2, [])
+            stubborn.release.set()
+        await advance_until(cluster.advance, 5, lambda: "after" in stubborn.handled)
+        assert stubborn.handled == ["before", "after"]
+    finally:
+        stubborn.release.set()  # nothing is left running
+
+
+async def test_a_message_and_an_event_beside_a_stuck_callback_never_make_three(
+    cluster: Cluster,
+) -> None:
+    """One callback of the group is stuck as a message and an event come
+    together, each with a worker of its own. Only one of them starts beside
+    it, gets stuck as well, and the other waits. Once the callbacks have
+    stopped, both arrive, once each."""
+    release = asyncio.Event()
+    armed = False
+    running = most = 0
+    messages: list[str] = []
+    events: list[tuple[str, str]] = []
+
+    async def handle(payload: dict[str, Any]) -> None:
+        nonlocal running, most
+        if not armed:
+            return
+        if release.is_set():
+            if "event_id" in payload:
+                events.append((payload["event"], payload["event_id"]))
+            elif payload["event"] == "message":
+                messages.append(payload["a2a"]["text"])
+            return
+        running += 1
+        most = max(most, running)
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        running -= 1
+
+    tap = EmbeddedTap()
+    callback = CountsRefusals(handle, handle, cluster.clock, timeout=10)
+    tap.attach(callback)
+    callback.open()
+    a, b, gid = await _joined(cluster, tap)
+    c = await cluster.node("c", host="daemon")
+    armed = True
+    try:
+        await a.send(gid, {"text": "hi b"}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: callback.refused == 1)
+        assert running == 1
+        await cluster.invite(a, c, gid)
+        await advance_until(cluster.advance, 30, lambda: callback.refused >= 5)
+        assert (running, most) == (2, 2)
+        release.set()
+        await advance_until(
+            cluster.advance,
+            30,
+            lambda: bool(messages) and "member_joined" in [kind for kind, _ in events],
+        )
+        # The next message comes after anything the first would repeat.
+        await a.send(gid, {"text": "bye"}, to=[b.me])
+        await advance_until(cluster.advance, 30, lambda: "bye" in messages)
+        assert messages == ["hi b", "bye"]
+        assert [kind for kind, _ in events].count("member_joined") == 1
+        assert len(set(events)) == len(events)
+    finally:
+        release.set()  # nothing is left running
+
+
+async def test_a_message_in_line_arrives_though_the_owner_asks_to_close_the_group(
+    cluster: Cluster,
+) -> None:
+    """Beside a stuck callback an event's callback runs, and a message waits
+    for its turn, as the owner asks everyone to leave. That ends no
+    membership: the message gets its turn when the event's callback is done,
+    with no retry, and what comes after it follows."""
+    release, event_done = asyncio.Event(), asyncio.Event()
+    armed = False
+    started: list[str] = []
+
+    async def handle(payload: dict[str, Any]) -> None:
+        if not armed:
+            return
+        kind = payload["event"]
+        started.append(payload["a2a"]["text"] if kind == "message" else kind)
+        first = len(started) == 1
+        while first and not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        if kind == "member_joined":
+            await event_done.wait()
+
+    tap = EmbeddedTap()
+    callback = CountsRefusals(handle, handle, cluster.clock, timeout=10)
+    tap.attach(callback)
+    callback.open()
+    a, b, gid = await _joined(cluster, tap)
+    c = await cluster.node("c", host="daemon")
+    asked: list[str] = []
+
+    async def poll(_seconds: float) -> None:
+        asked[:] = [e["type"] for e in (await b.api("GET", "/v0/events?after=0"))["events"]]
+
+    armed = True
+    try:
+        await a.send(gid, {"text": "stuck"}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: callback.refused == 1)
+        # Its retry, a second later, is what waits in line.
+        await cluster.invite(a, c, gid)
+        await a.wait(lambda: "member_joined" in started)
+        await advance_until(cluster.advance, 2, lambda: callback.waiting == 1)
+        a.daemon.send_message(gid, {"reason": "done"}, kind="control.close", origin="human")
+        await a.send(gid, {"text": "after"}, to=[b.me])
+        await advance_until(poll, 0, lambda: "close_requested" in asked)
+        assert callback.waiting == 1
+        event_done.set()
+        await advance_until(cluster.advance, 1, lambda: "after" in started)
+        assert started[:3] == ["stuck", "member_joined", "stuck"]
+        assert [s for s in started[3:] if s in ("stuck", "control.close", "after")] == [
+            "control.close",
+            "after",
+        ]
+        assert callback.refused == 1
+        assert (b.group_info(gid) or {})["status"] == "active"
+    finally:
+        release.set()  # nothing is left running
+        event_done.set()
 
 
 class Asks(RecordingAdapter):

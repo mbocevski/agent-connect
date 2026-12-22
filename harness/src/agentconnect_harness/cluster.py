@@ -43,7 +43,7 @@ from agentconnect.adapter import (
     RecordingAdapter,
     Sender,
 )
-from agentconnect.callback import CallbackAdapter
+from agentconnect.callback import CallbackAdapter, EventQueue
 from agentconnect.clock import Clock, FakeClock
 from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_from_tables
 from agentconnect.identity import Seeded
@@ -222,14 +222,18 @@ class EmbeddedTap(RecordingAdapter):
         self.inner = inner
         return self
 
+    @property
+    def times_deliveries(self) -> bool:
+        return self._callback().times_deliveries
+
     def _callback(self) -> CallbackAdapter:
         if self.inner is None:
             msg = "no embedded host attached"
             raise RuntimeError(msg)
         return self.inner
 
-    def bind_store(self, store: Any) -> None:
-        self._callback().bind_store(store)
+    def bind_events(self, queue: EventQueue) -> None:
+        self._callback().bind_events(queue)
 
     def bind_deliverable(self, check: Callable[[Delivery], bool]) -> None:
         self._callback().bind_deliverable(check)

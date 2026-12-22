@@ -12,8 +12,10 @@ refused here, with an error naming it and the hook: the node can't yet take
 back what a Python adapter keeps inside the step that ends a connection. The
 binding refuses the same hooks on the face. An adapter that waits before
 handing a delivery over (``bind_deliverable``) gets the node's check of
-whether it is still due, and one that sends (``on_outbound``) a send of its
-own, which the node's start waits for it to take.
+whether it is still due, one that keeps its events until a callback took them
+(``bind_events``) an :class:`EventQueue` of its own in the node's store, and
+one that sends (``on_outbound``) a send of its own, which the node's start
+waits for it to take.
 
 The refusal goes by hook name only: an adapter that keeps deliveries some
 other way (a list of its own, say) has none of those hooks and is taken.
@@ -69,6 +71,49 @@ class Receives(Protocol):
     ) -> DeliveryResult: ...
 
     async def on_event(self, group: GroupView | None, event: Event) -> None: ...
+
+
+class NodeQueue(Protocol):
+    """The binding's event queue (``agentconnect_core.EventQueue``): one
+    adapter's, by the name it registered with, payloads as JSON text."""
+
+    def add(self, event_id: str, payload: str) -> bool: ...
+    def events(self, group_id: str | None = None, limit: int = 100) -> list[tuple[int, str]]: ...
+    def groups(self) -> list[str | None]: ...
+    def done(self, seq: int) -> None: ...
+
+
+class EventQueue:
+    """An adapter's own event queue in the node's store: its events stay
+    until it finishes them, a restart included. Events only: the step that
+    ends a connection doesn't take back what is queued here, so an adapter
+    must not queue a message. No call takes an adapter's
+    name, so it reaches nothing but its own. Every call raises when the node
+    can't answer (it has stopped, say)."""
+
+    __slots__ = ("_queue",)
+
+    def __init__(self, queue: NodeQueue) -> None:
+        self._queue = queue
+
+    def add(self, event_id: str, payload: dict[str, Any]) -> bool:
+        """Queue an event; ``False`` if it is queued already."""
+        return self._queue.add(event_id, json.dumps(payload, sort_keys=True))
+
+    def events(
+        self, group_id: str | None = None, limit: int = 100
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """The events queued for ``group_id`` (``None``: about no group),
+        oldest first, each with its number."""
+        return [(seq, json.loads(text)) for seq, text in self._queue.events(group_id, limit)]
+
+    def groups(self) -> list[str | None]:
+        """The groups (``None``: no group) with queued events."""
+        return self._queue.groups()
+
+    def done(self, seq: int) -> None:
+        """Take an event off the queue, once a callback took it."""
+        self._queue.done(seq)
 
 
 class NodeAdapter:
@@ -131,6 +176,13 @@ class NodeAdapter:
         hook = getattr(self._adapter, "bind_deliverable", None)
         if hook is not None:
             hook(lambda d: check(d.group_id, d.sender.identity, d.sender.instance_id, d.msg_id))
+
+    def _bind_events(self, queue: NodeQueue) -> None:
+        """The adapter's event queue on the node, for one that keeps its
+        events until a callback took them (``bind_events``)."""
+        hook = getattr(self._adapter, "bind_events", None)
+        if hook is not None:
+            hook(EventQueue(queue))
 
     async def _outbound(self, send: AdapterSend) -> None:
         """The adapter's own start (``on_outbound``), with its send on the

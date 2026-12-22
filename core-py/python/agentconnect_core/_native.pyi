@@ -1,6 +1,7 @@
 import builtins
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from pathlib import Path
 from typing import Any, Protocol, final, override
 
 PROTOCOL_VERSION: int
@@ -17,7 +18,6 @@ class AgentConnectError(ValueError):
 
 class CoreError(Exception): ...
 class CallInterruptedError(RuntimeError): ...
-class DataDirLockedError(RuntimeError): ...
 
 class AdapterSendError(Exception):
     """The node refused an adapter's send or its withdrawal."""
@@ -25,7 +25,19 @@ class AdapterSendError(Exception):
     code: str
     status: int
 
-class SchemaTooNewError(RuntimeError): ...
+class DataDirLockedError(RuntimeError):
+    holder: str | None
+    pid: int | None
+    path: Path
+
+class DataDirAccessError(OSError): ...
+
+class SchemaTooNewError(RuntimeError):
+    path: Path
+    found: int
+    known: int
+
+class IsolationError(ValueError): ...
 
 @final
 class Identity:
@@ -165,6 +177,20 @@ class AdapterReceipt:
         """Take this message back if it is still held for the human.
         Raises ``AdapterSendError``."""
 
+@final
+class EventQueue:
+    """One adapter's event queue in the node's store. For events only: ending
+    a connection doesn't take back what is queued here, so a message must
+    not be. Every call raises
+    ``RuntimeError`` when the node can't answer (stopped, or its store busy
+    or failing); while the node stops it still answers."""
+    def add(self, event_id: str, payload: str) -> bool:
+        """``payload`` is a JSON object as text; ``False`` if ``event_id`` is
+        queued already."""
+    def events(self, group_id: str | None = None, limit: int = 100) -> list[tuple[int, str]]: ...
+    def groups(self) -> list[str | None]: ...
+    def done(self, seq: int) -> None: ...
+
 class NodeAdapterFace(Protocol):
     """What ``Node.start_with_adapters`` takes for a Python adapter: the
     host's face of one that keeps nothing (a promise its author makes: the
@@ -177,6 +203,7 @@ class NodeAdapterFace(Protocol):
     def _bind_deliverable(self, check: DeliverableCheck) -> None: ...
     def _outbound(self, send: AdapterSend) -> Coroutine[Any, Any, None]: ...
     def _close(self) -> Coroutine[Any, Any, None]: ...
+    def _bind_events(self, queue: EventQueue) -> None: ...
 
 @final
 class Node:
@@ -232,10 +259,10 @@ class Node:
     def me(self) -> str: ...
     @property
     def is_open(self) -> bool: ...
+    @property
+    def handled(self) -> HandledIds: ...
     def start(
         self,
-        rules_active: bool,
-        serves_restricted: bool,
         *,
         deliveries: bool = False,
         sse: bool = False,
@@ -246,8 +273,6 @@ class Node:
         users."""
     def start_with_adapters(
         self,
-        rules_active: bool,
-        serves_restricted: bool,
         adapters: Sequence[NodeAdapterFace],
         *,
         deliveries: bool = False,
@@ -303,6 +328,15 @@ class Node:
         Raises ``CallInterruptedError`` when the node stops while the call
         waits: it may have taken effect. Raises plain ``RuntimeError`` once
         the node is stopped: that call never ran."""
+
+@final
+class HandledIds:
+    """The ids an in-process agent's handlers finished with, kept by the
+    node. It answers until the node's databases close, so a handler that
+    finishes while the node stops is recorded; after that, and when the
+    store is busy or failing, it raises ``RuntimeError``."""
+    def __contains__(self, key: object) -> bool: ...
+    def add(self, key: str) -> None: ...
 
 @final
 class DeliveryQueue:
@@ -833,7 +867,6 @@ def _authorize_for_testing(
 def _arm_drop_gate_for_testing() -> None: ...
 def _drop_gate_for_testing() -> str: ...
 def _open_drop_gate_for_testing() -> None: ...
-def _set_isolation_for_testing(node: Node) -> None: ...
 def _in_the_runtime_for_testing(f: Callable[[], object]) -> object: ...
 def _node_dispatchers_for_testing() -> int: ...
 def join_request_mac(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import random
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 
 from agentconnect import callback
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
-from agentconnect.callback import GRACE_SECS, CallbackAdapter
+from agentconnect.callback import GRACE_SECS, CallbackAdapter, StoreEvents
 from agentconnect.clock import FakeClock
 from agentconnect.store import Store
 from agentconnect_sdk.dedupe import Deduper
@@ -127,9 +128,9 @@ async def test_a_failing_message_callback_is_retry_and_logs_no_body(
     assert BODY_TEXT not in logs
 
 
-async def test_events_need_a_store() -> None:
+async def test_events_need_a_queue() -> None:
     a = CallbackAdapter(Recorder().message, Recorder().event, FakeClock())
-    with pytest.raises(RuntimeError, match="no store"):
+    with pytest.raises(RuntimeError, match="no event queue"):
         await a.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
 
 
@@ -138,7 +139,7 @@ async def test_events_are_queued_durably_and_retried_in_order(
 ) -> None:
     rec = Recorder()
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(store)
+    a.bind_events(StoreEvents(store, "sdk"))
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))  # one worker only
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
@@ -171,8 +172,8 @@ async def test_events_are_queued_durably_and_retried_in_order(
 
 
 class FlakyQueue:
-    """An event queue in memory whose ``call`` fails once, as the store's
-    does while its database can't answer."""
+    """An event queue in memory whose ``call`` fails once, as either
+    runtime's does while its database can't answer."""
 
     def __init__(self, call: str = "") -> None:
         self.rows: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -183,22 +184,22 @@ class FlakyQueue:
             self.failing = ""
             raise OSError(BODY_TEXT)
 
-    def adapter_event_add(self, adapter: str, event_id: str, payload: dict[str, Any]) -> bool:
+    def add(self, event_id: str, payload: dict[str, Any]) -> bool:
         self.rows[len(self.rows) + 1] = (event_id, payload)
         return True
 
-    def adapter_events(
-        self, adapter: str, group_id: str | None = None, limit: int = 100
+    def events(
+        self, group_id: str | None = None, limit: int = 100
     ) -> list[tuple[int, dict[str, Any]]]:
         self._answer("events")
         rows = [(seq, p) for seq, (_, p) in self.rows.items() if p["group"]["id"] == group_id]
         return rows[:limit]
 
-    def adapter_event_groups(self, adapter: str) -> list[str | None]:
+    def groups(self) -> list[str | None]:
         self._answer("groups")
         return list(dict.fromkeys(p["group"]["id"] for _, p in self.rows.values()))
 
-    def adapter_event_done(self, seq: int) -> None:
+    def done(self, seq: int) -> None:
         self._answer("done")
         del self.rows[seq]
 
@@ -213,7 +214,7 @@ async def test_events_go_on_after_the_queue_fails_and_none_is_handed_over_twice(
 ) -> None:
     rec, queue = Recorder(), FlakyQueue(call)
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(queue)
+    a.bind_events(queue)
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 2}, "e2"))
@@ -239,17 +240,17 @@ async def test_an_event_worker_that_dies_is_logged_and_replaced(
         odd = True
 
         @override
-        def adapter_events(
-            self, adapter: str, group_id: str | None = None, limit: int = 100
+        def events(
+            self, group_id: str | None = None, limit: int = 100
         ) -> list[tuple[int, dict[str, Any]]]:
             if self.odd:
                 self.odd = False
                 return cast("Any", [()])
-            return super().adapter_events(adapter, group_id, limit)
+            return super().events(group_id, limit)
 
     rec = Recorder()
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(Odd())
+    a.bind_events(Odd())
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
     a.open()
@@ -310,21 +311,24 @@ async def test_a_handler_past_the_timeout_is_cancelled_and_retried(
     assert cancelled == ["message"]
 
 
-async def test_a_handler_that_ignores_cancellation_is_left_running_once_per_group(
+async def test_two_handlers_that_ignore_cancellation_block_their_group_and_no_delivery_hangs(
     fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    # The first stubborn handler is abandoned (and the host told, so the
-    # redelivery isn't refused as in progress); a second one in the same
-    # group isn't abandoned too: the delivery waits for it.
-    release = asyncio.Event()
+    """A handler that ignores its cancellation is left running and the host
+    told, so the redelivery isn't refused as in progress. A second one is
+    too: its delivery ends all the same. While both run, the group's
+    messages are refused at once and no handler starts; other groups go on.
+    The block is logged when it begins and when it ends, not per refusal."""
+    release = {"m1": asyncio.Event(), "m2": asyncio.Event()}
     started: list[str] = []
     abandoned: list[str] = []
 
     async def stubborn(payload: dict[str, Any]) -> None:
         started.append(payload["msg_id"])
-        while not release.is_set():
+        until_released = release.get(payload["msg_id"])
+        while until_released is not None and not until_released.is_set():
             with contextlib.suppress(asyncio.CancelledError):
-                await release.wait()
+                await until_released.wait()
 
     a = CallbackAdapter(
         stubborn,
@@ -336,32 +340,342 @@ async def test_a_handler_that_ignores_cancellation_is_left_running_once_per_grou
     )
     a.open()
 
-    async def past_timeout_and_grace(pending: asyncio.Future[DeliveryResult]) -> None:
+    async def past_timeout_and_grace() -> None:
         for step in (31, GRACE_SECS + 1):
             for _ in range(10):  # the timer starts in its own task
                 await asyncio.sleep(0)
             fake_clock.advance(step)
-        for _ in range(10):  # loop turns, not a poll: what the advance woke runs
+
+    try:
+        for held in (["m1"], ["m1", "m2"]):
+            pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery(held[-1])))
+            await until(lambda held=held: started == held)
+            await past_timeout_and_grace()
+            assert await asyncio.wait_for(pending, 5) is DeliveryResult.RETRY
+            assert abandoned == held
+
+        for _ in range(3):
+            refused = a.deliver(GROUP, SENDER, ["*"], delivery("m3"))
+            assert await asyncio.wait_for(refused, 5) is DeliveryResult.RETRY
+        assert started == ["m1", "m2"]
+        other = GroupView("g2", "Other", "", 2, "free")
+        assert await a.deliver(other, SENDER, ["*"], delivery("m4")) is DeliveryResult.ACK
+
+        release["m1"].set()
+        await until(lambda: len(a._held("g1")) == 1)
+        assert await a.deliver(GROUP, SENDER, ["*"], delivery("m3")) is DeliveryResult.ACK
+        release["m2"].set()
+        await until(lambda: not a.busy())
+    finally:  # a handler still held would hold the test's loop
+        for event in release.values():
+            event.set()
+
+    lines = [json.loads(x) for x in capfd.readouterr().err.splitlines() if x.startswith("{")]
+    assert [x["event"] for x in lines] == [
+        "handler_ignored_cancel",
+        "callback_failed",
+        "handler_ignored_cancel",
+        "group_blocked_by_handlers",
+        "callback_failed",
+        "group_unblocked",
+    ]
+    assert BODY_TEXT not in json.dumps(lines)
+
+
+async def test_never_more_than_two_handlers_of_a_group_run_over_many_retries(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """Every handler ignores its cancellation, and now and then one stops:
+    the next retry starts one in its place, and no other retry starts any."""
+    running: list[asyncio.Event] = []
+    started = most = 0
+
+    async def stubborn(_payload: dict[str, Any]) -> None:
+        nonlocal started, most
+        stop = asyncio.Event()
+        running.append(stop)
+        started += 1
+        most = max(most, len(running))
+        while not stop.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop.wait()
+        running.remove(stop)
+
+    a = CallbackAdapter(stubborn, stubborn, fake_clock, timeout=30, rng=rng)
+    a.open()
+
+    async def retry() -> None:
+        pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery()))
+        for _ in range(3):  # the timeout, then the grace
+            for _ in range(10):  # loop turns, not a poll: the timers start
+                await asyncio.sleep(0)
+            fake_clock.advance(31)
+        assert await asyncio.wait_for(asyncio.shield(pending), 5) is DeliveryResult.RETRY
+
+    try:
+        for stopped in range(5):
+            for _ in range(20):
+                await retry()
+            assert (started, len(running)) == (2 + stopped, 2)
+            running[0].set()
+            await until(lambda: len(running) == 1)
+        assert most == 2
+    finally:  # a handler still held would hold the test's loop
+        for stop in running:
+            stop.set()
+    await until(lambda: not a.busy())
+
+
+async def test_while_a_handler_is_stuck_a_message_and_an_event_take_turns(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """A group's messages and its events have a worker each. Both could be
+    running, get stuck and join the one stuck before them: three. So while
+    one is stuck, only one more runs at a time, whichever comes first."""
+    release = asyncio.Event()
+    started: list[str] = []
+
+    async def stubborn(payload: dict[str, Any]) -> None:
+        started.append(payload.get("event_id") or payload["msg_id"])
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    a = CallbackAdapter(stubborn, stubborn, fake_clock, timeout=30, rng=rng)
+    a.bind_events(FlakyQueue())
+    a.open()
+
+    async def past_timeout_and_grace() -> None:
+        for _ in range(3):
+            for _ in range(20):  # loop turns, not a poll: the timers start
+                await asyncio.sleep(0)
+            fake_clock.advance(31)
+
+    try:
+        first = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
+        await past_timeout_and_grace()
+        assert await asyncio.wait_for(asyncio.shield(first), 5) is DeliveryResult.RETRY
+        second = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m2")))
+        await until(lambda: started == ["m1", "m2"])
+        await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+        await a.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
+        for _ in range(20):  # loop turns, not a poll: the event is tried
+            await asyncio.sleep(0)
+        assert started == ["m1", "m2"]  # m2 runs, and may get stuck as well
+        await past_timeout_and_grace()
+        assert await asyncio.wait_for(asyncio.shield(second), 5) is DeliveryResult.RETRY
+        for _ in range(5):
+            await past_timeout_and_grace()
+        assert started == ["m1", "m2"]
+        release.set()
+        for _ in range(30):
+            fake_clock.advance(301)
+            for _ in range(20):  # loop turns, not a poll: a try and its backoff
+                await asyncio.sleep(0)
+        assert started == ["m1", "m2", "e1"]
+    finally:
+        release.set()  # a handler still held would hold the test's loop
+        await a.close()
+
+
+class OneStuck:
+    """An adapter for one group whose first message handler is stuck until
+    :attr:`stop`. Every later handler runs until :meth:`finish`;
+    :attr:`handled` has the ids they were given, as they start."""
+
+    def __init__(self, clock: FakeClock, rng: random.Random) -> None:
+        self.stop = asyncio.Event()
+        self.handled: list[str] = []
+        self.running: list[asyncio.Event] = []
+        self.clock = clock
+        self.adapter = CallbackAdapter(self._handle, self._handle, clock, timeout=30, rng=rng)
+        self.adapter.bind_events(FlakyQueue())
+        self.adapter.open()
+
+    async def _handle(self, payload: dict[str, Any]) -> None:
+        key = payload.get("event_id") or payload["msg_id"]
+        while key == "stuck" and not self.stop.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.stop.wait()
+        if key != "stuck":
+            done = asyncio.Event()
+            self.handled.append(key)
+            self.running.append(done)
+            await done.wait()
+
+    async def stick(self) -> None:
+        """Leave the first handler running."""
+        pending = asyncio.ensure_future(self.deliver("stuck"))
+        for _ in range(3):  # the timeout, then the grace
+            await self.turns()
+            self.clock.advance(31)
+        assert await asyncio.wait_for(pending, 5) is DeliveryResult.RETRY
+        await self.adapter.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+
+    async def turns(self) -> None:
+        for _ in range(20):  # loop turns, not a poll
             await asyncio.sleep(0)
 
-    first = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
-    await until(lambda: started == ["m1"])
-    await past_timeout_and_grace(first)
-    assert await first is DeliveryResult.RETRY
-    assert abandoned == ["m1"]
-    assert a.busy()  # still running, abandoned
+    async def deliver(self, msg_id: str) -> DeliveryResult:
+        return await self.adapter.deliver(GROUP, SENDER, ["*"], delivery(msg_id))
 
-    second = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m2")))
-    await until(lambda: started == ["m1", "m2"])
-    await past_timeout_and_grace(second)
-    assert not second.done()  # waits for its own handler: one abandoned per group
-    release.set()
-    assert await second is DeliveryResult.RETRY
-    assert abandoned == ["m1"]
-    await until(lambda: not a.busy())
-    logs = capfd.readouterr().err
-    assert "handler_ignored_cancel" in logs
-    assert "handler_ignores_cancel" in logs
+    async def event(self, event_id: str) -> None:
+        await self.adapter.on_event(GROUP, Event("member_joined", "g1", {}, event_id))
+
+    async def finish(self) -> None:
+        """End the handler that runs beside the stuck one: only one does."""
+        await self.turns()
+        assert len(self.running) == 1
+        self.running.pop().set()
+
+    async def close(self) -> None:
+        self.stop.set()  # a handler still held would hold the test's loop
+        for done in self.running:
+            done.set()
+        await self.adapter.close()
+
+
+async def test_messages_and_events_take_fair_turns_beside_a_stuck_handler(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """Neither a steady flow of messages nor one of events keeps the other
+    waiting: whichever finds the place taken gets it next. No clock moves,
+    so nothing here waits for a retry."""
+    one = OneStuck(fake_clock, rng)
+    try:
+        await one.stick()
+
+        async def steady() -> None:
+            for n in range(1, 7):  # each comes the moment the last is done
+                assert await one.deliver(f"m{n}") is DeliveryResult.ACK
+
+        messages = asyncio.ensure_future(steady())
+        await one.turns()
+        for n in range(1, 4):
+            await one.event(f"e{n}")
+        for _ in range(9):
+            await one.finish()
+        await asyncio.wait_for(messages, 5)
+        assert one.handled == ["m1", "e1", "m2", "e2", "m3", "e3", "m4", "m5", "m6"]
+    finally:
+        await one.close()
+
+
+async def test_a_message_dropped_while_it_waits_for_its_turn_is_never_handled(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """Whether it is still due is asked after the wait, and a pause holds
+    what was waiting."""
+    one = OneStuck(fake_clock, rng)
+    due = True
+    one.adapter.bind_deliverable(lambda _inner: due)
+    try:
+        await one.stick()
+        await one.event("e1")
+        await one.turns()
+        waiting = asyncio.ensure_future(one.deliver("m1"))
+        await one.turns()
+        one.adapter.pause()
+        await one.finish()
+        await one.turns()
+        assert (one.handled, waiting.done()) == (["e1"], False)
+        due = False
+        one.adapter.open()
+        assert await asyncio.wait_for(waiting, 5) is DeliveryResult.ACK
+        assert one.handled == ["e1"]
+    finally:
+        await one.close()
+
+
+async def test_a_handler_whose_delivery_is_cancelled_twice_is_kept_all_the_same(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """The second cancellation comes while the handler still has its moment to
+    stop. It counts as stuck then too: with the one stuck before it the group
+    is blocked, and the next delivery ends instead of waiting for either."""
+    one = OneStuck(fake_clock, rng)
+    try:
+        await one.stick()
+        pending = asyncio.ensure_future(one.deliver("stuck"))
+        await one.turns()
+        for _ in range(2):
+            pending.cancel()
+            await one.turns()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        after = one.deliver("m1")
+        assert await asyncio.wait_for(after, 5) is DeliveryResult.RETRY
+        assert one.handled == []
+    finally:
+        await one.close()
+
+
+async def test_a_message_and_an_event_run_side_by_side_while_no_handler_is_stuck(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    one = OneStuck(fake_clock, rng)
+    try:
+        await one.adapter.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+        message = asyncio.ensure_future(one.deliver("m1"))
+        await one.turns()
+        await one.event("e1")
+        await one.turns()
+        assert (one.handled, len(one.running)) == (["m1", "e1"], 2)
+    finally:
+        await one.close()
+    assert await asyncio.wait_for(message, 5) is DeliveryResult.ACK
+
+
+async def test_an_event_waits_out_a_blocked_group_without_a_log_line_per_try(
+    fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The group's queued events stay queued, in order, while two handlers
+    are left running, and are handed over after one has stopped."""
+    release = asyncio.Event()
+    events: list[str] = []
+
+    async def stubborn(_payload: dict[str, Any]) -> None:
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    async def on_event(payload: dict[str, Any]) -> None:
+        events.append(payload["event_id"])
+
+    a = CallbackAdapter(stubborn, on_event, fake_clock, timeout=30, rng=rng)
+    a.bind_events(FlakyQueue())
+    a.open()
+    handed: list[asyncio.Future[DeliveryResult]] = []
+    for n in (1, 2):
+        pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery(f"m{n}")))
+        for _ in range(3):  # the timeout, then the grace
+            for _ in range(10):  # loop turns, not a poll: the timers start
+                await asyncio.sleep(0)
+            fake_clock.advance(31)
+        handed.append(pending)
+    await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+    try:
+        for pending in handed:
+            assert await asyncio.wait_for(asyncio.shield(pending), 5) is DeliveryResult.RETRY
+        for n in (1, 2):
+            await a.on_event(GROUP, Event("member_joined", "g1", {"n": n}, f"e{n}"))
+        for _ in range(5):
+            for _ in range(20):  # loop turns, not a poll: a try and its backoff
+                await asyncio.sleep(0)
+            fake_clock.advance(301)
+        assert events == []
+        release.set()
+        for _ in range(20):
+            for _ in range(20):  # loop turns, not a poll: a try and its backoff
+                await asyncio.sleep(0)
+            fake_clock.advance(301)
+        assert events == ["e1", "e2"]
+    finally:
+        release.set()  # a handler still held would hold the test's loop
+        await a.close()
+    err = capfd.readouterr().err
+    assert err.count("group_blocked_by_handlers") == 1
+    assert '"kind": "event"' not in err
 
 
 async def test_handler_tasks_are_known_while_they_run(
@@ -430,19 +744,17 @@ async def test_a_handler_a_cancelled_worker_leaves_running_is_kept_and_logged(
         on_abandon=lambda p: abandoned.append(p["msg_id"]),
     )
     a.open()
-    for n in (1, 2):
-        await cancel_mid_call(a, "m1", lambda n=n: handler.started == n)
-    assert (handler.started, handler.running) == (2, 2)
-    third = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
-    for _ in range(20):  # loop turns, not a poll: it waits before starting one
-        await asyncio.sleep(0)
-    assert handler.started == 2
-    third.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await third
-    assert abandoned == []
-    assert capfd.readouterr().err.count("handler_ignored_cancel") == 2
-    handler.release.set()
+    try:
+        for n in (1, 2):
+            await cancel_mid_call(a, "m1", lambda n=n: handler.started == n)
+        assert (handler.started, handler.running) == (2, 2)
+        third = a.deliver(GROUP, SENDER, ["*"], delivery("m1"))
+        assert await asyncio.wait_for(third, 5) is DeliveryResult.RETRY
+        assert handler.started == 2
+        assert abandoned == []
+        assert capfd.readouterr().err.count("handler_ignored_cancel") == 2
+    finally:  # a handler still held would hold the test's loop
+        handler.release.set()
     await until(lambda: not a.busy())
 
 

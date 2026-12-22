@@ -576,6 +576,47 @@ async fn a_dropped_node_releases_the_directory_after_its_databases() {
     assert!(!DataDirLock::probe(dir.path()).unwrap().0);
 }
 
+/// A separate-OS-user setup that isn't safe is refused before anything is
+/// made or opened, however the node is opened: the data directory isn't even
+/// created, and no key is read or written.
+#[tokio::test]
+async fn an_unsafe_isolation_is_refused_before_the_data_directory_is_touched() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data");
+    let mut cfg = config(&dir, Some("ws://127.0.0.1:9"));
+    cfg.keystore = "file".into();
+    cfg.isolation = true;
+    cfg.isolation_agent_users = vec!["no-such-user-ac".into()];
+    let keys = Arc::new(MemoryKeyStore::new());
+    let parts = || {
+        (
+            Arc::new(TokioTimer),
+            Arc::new(NativeTransport::new().unwrap()),
+        )
+    };
+    let (timer, transport) = parts();
+    let given = Node::open(
+        &cfg,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        clock(),
+        timer,
+        transport,
+        options(),
+    );
+    let (timer, transport) = parts();
+    let configured = Node::open_configured(&cfg, clock(), timer, transport, options());
+    for refused in [given, configured] {
+        let refused = refused.err().unwrap();
+        assert!(matches!(refused, NodeError::Isolation(_)), "{refused:?}");
+        assert_eq!(
+            refused.to_string(),
+            "isolation: no such user 'no-such-user-ac'"
+        );
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    assert!(keys.get("identity").unwrap().is_none());
+}
+
 #[tokio::test]
 async fn a_node_that_cant_open_releases_the_data_directory() {
     let (dir, keys) = fixture();

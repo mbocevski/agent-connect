@@ -26,7 +26,7 @@ use agentconnect_core::db::SqlValue;
 use agentconnect_core::group::{CommitOut, CommitSummary, Event, MemberInfo};
 use agentconnect_core::{DbKey, EncryptedDb, Group, MemoryStore, SqliteStore};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyException, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt as _;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -48,7 +48,16 @@ create_exception!(
     _native,
     DataDirLockedError,
     PyRuntimeError,
-    "Another runtime holds the data directory."
+    "Another runtime holds the data directory: `holder` is its kind (daemon, \
+     embedded or mcp) and `pid` its process, as the lock's note names them \
+     (None without one), and `path` the directory."
+);
+
+create_exception!(
+    _native,
+    DataDirAccessError,
+    PyOSError,
+    "The data directory is another OS user's."
 );
 
 create_exception!(
@@ -62,7 +71,8 @@ create_exception!(
     _native,
     SchemaTooNewError,
     PyRuntimeError,
-    "A database is at a schema version newer than this runtime's."
+    "A database is at a schema version newer than this runtime's: `path` is \
+     the file, `found` its version and `known` the newest this runtime knows."
 );
 
 create_exception!(
@@ -71,6 +81,13 @@ create_exception!(
     PyException,
     "The node refused an adapter's send. Its `code` is the refusal's short \
      name, which callers branch on, and its `status` the local API's."
+);
+
+create_exception!(
+    _native,
+    IsolationError,
+    PyValueError,
+    "The separate-OS-user mode can't run safely with this setup."
 );
 
 create_exception!(
@@ -2465,6 +2482,11 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<CallInterruptedError>(),
     )?;
     m.add("AdapterSendError", m.py().get_type::<AdapterSendError>())?;
+    m.add(
+        "DataDirAccessError",
+        m.py().get_type::<DataDirAccessError>(),
+    )?;
+    m.add("IsolationError", m.py().get_type::<IsolationError>())?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<node::Node>()?;
@@ -2473,6 +2495,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<node::TakenBatch>()?;
     m.add_class::<node::AdapterSend>()?;
     m.add_class::<node::AdapterReceipt>()?;
+    m.add_class::<node::EventQueue>()?;
+    m.add_class::<node::HandledIds>()?;
     m.add_class::<Identity>()?;
     m.add_class::<Instance>()?;
     m.add_class::<Invite>()?;
@@ -2522,7 +2546,6 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(node::drop_gate::_arm_drop_gate_for_testing, m)?,
         wrap_pyfunction!(node::drop_gate::_drop_gate_for_testing, m)?,
         wrap_pyfunction!(node::drop_gate::_open_drop_gate_for_testing, m)?,
-        wrap_pyfunction!(node::_set_isolation_for_testing, m)?,
         wrap_pyfunction!(node::_in_the_runtime_for_testing, m)?,
         wrap_pyfunction!(node::adapters::_node_dispatchers_for_testing, m)?,
     ] {

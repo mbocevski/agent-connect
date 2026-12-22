@@ -29,7 +29,7 @@ import agentconnect_core as ac
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigSource, config_from_tables
 from agentconnect.identity import Seeded
-from agentconnect.keystore import DataDirLock
+from agentconnect.keystore import DataDirAccessError, DataDirLock
 from agentconnect.mcp import ToolError
 from agentconnect.mcp.backend import AttachBackend, HostBackend, _open_node
 from agentconnect.runtime import DataDirLockedError, DeliveryQueue, Options
@@ -98,6 +98,7 @@ async def test_a_host_that_loses_the_lock_says_who_holds_it(
         with pytest.raises(DataDirLockedError) as e:
             await HostBackend.start(config, source, FakeClock(), options=options)
         assert e.value.holder == "daemon"
+        assert f"(a daemon, pid {os.getpid()}) is using {config.data_dir}" in str(e.value)
     finally:
         held.release()
 
@@ -298,37 +299,20 @@ async def until(predicate: Callable[[], bool]) -> None:
     await asyncio.wait_for(loop(), 5)
 
 
-class Racing:
-    """``Node.open`` refused as locked ``times`` times, then a node."""
-
-    def __init__(self, times: int) -> None:
-        self.times, self.opened, self.node = times, 0, object()
-
-    def open(self, _tables: str, **_: Any) -> object:
-        self.opened += 1
-        if self.opened <= self.times:
-            raise ac.DataDirLockedError("another runtime holds the data directory")
-        return self.node
-
-
-def test_a_holder_gone_before_it_is_named_is_tried_again_once(
+def test_another_users_directory_is_the_locks_own_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """What the session tells apart from a config it can't use."""
+
+    class Refuses:
+        @staticmethod
+        def open(_tables: str, **_: Any) -> None:
+            raise ac.DataDirAccessError("the data directory belongs to another user")
+
+    monkeypatch.setattr(ac, "Node", Refuses)
     config, source = made(tmp_path)
-    DataDirLock(config.data_dir, "daemon").release()  # its note stays
-
-    def opened(times: int) -> tuple[Racing, Any]:
-        racing = Racing(times)
-        monkeypatch.setattr(ac, "Node", racing)
-        return racing, lambda: _open_node(config, source, FakeClock(), Options())
-
-    racing, attempt = opened(1)
-    assert attempt() is racing.node
-    racing, attempt = opened(2)
-    with pytest.raises(DataDirLockedError) as e:
-        attempt()
-    # Not the note's: that runtime let go.
-    assert (e.value.holder, racing.opened) == (None, 2)
+    with pytest.raises(DataDirAccessError, match="belongs to another user"):
+        _open_node(config, source, FakeClock(), Options())
 
 
 class FakeNode:

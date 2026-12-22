@@ -26,9 +26,12 @@
 //! with any hook for that ([`REFUSED`]) is refused with a `ValueError`
 //! naming it and the hook. An adapter that waits before
 //! it hands a delivery over gets the node's check of whether it is still due
-//! ([`super::deliverable`]), through its face's `_bind_deliverable`. Each
-//! gets its send ([`super::send`]) at its own start, the face's
-//! `_outbound(send)` ([`PyNodeAdapter::starts`]). No delivery or event is
+//! ([`super::deliverable`]), through its face's `_bind_deliverable`; one that
+//! keeps its events until a callback took them gets a queue of its own in the
+//! node's store ([`super::events`]), through `_bind_events`. Events only: a
+//! message it keeps is refused as before (`bind_store`). Each gets its send
+//! ([`super::send`]) at its own start, the face's `_outbound(send)`
+//! ([`PyNodeAdapter::starts`]), after both. No delivery or event is
 //! handed to any of them before the last of those starts has returned: the
 //! node's workers run already, and an adapter that isn't ready could
 //! acknowledge what it can't act on yet.
@@ -57,6 +60,7 @@ use agentconnect_runtime::config::py_repr;
 use agentconnect_runtime::delivery::{
     Adapter, BoxFuture, Capabilities, Handover, Outcome, View, WithdrawRefused, Withdrawal,
 };
+use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::emit::Event;
 use agentconnect_runtime::limits::MAX_DEPTH;
 use agentconnect_runtime::pyjson::{self, Json};
@@ -97,6 +101,7 @@ const REQUIRED: &[&str] = &[
     "_bind_deliverable",
     "_outbound",
     "_close",
+    "_bind_events",
 ];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -361,6 +366,13 @@ impl PyNodeAdapter {
             .getattr("name")
             .and_then(|n| n.extract())
             .map_err(|_| PyValueError::new_err("an adapter's name is a string"))?;
+        // Its events would be queued among the MCP host's messages.
+        if name == ADAPTER_NAME {
+            return Err(PyValueError::new_err(format!(
+                "adapter {} has the name of the node's delivery queue",
+                py_repr(&name)
+            )));
+        }
         for (hook, why) in REFUSED {
             if obj.hasattr(*hook)? {
                 return Err(PyValueError::new_err(format!(
@@ -839,6 +851,27 @@ pub(super) fn register_all(
         registered.starts.push(start);
     }
     Ok(registered)
+}
+
+/// Give each adapter its event queue, by the name it registered with: no
+/// call on the queue takes one. Only once no two of them have one name, so an
+/// adapter refused for its name never holds another's queue.
+pub(super) fn bind_named(
+    py: Python<'_>,
+    registered: &Registered,
+    node: &Weak<super::Native>,
+) -> PyResult<()> {
+    for (adapter, (face, _)) in registered.adapters.iter().zip(&registered.starts) {
+        face.call_method1(
+            py,
+            "_bind_events",
+            (super::events::EventQueue {
+                node: node.clone(),
+                adapter: adapter.name().to_owned(),
+            },),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

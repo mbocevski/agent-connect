@@ -50,7 +50,7 @@ def started(data):
     node = ac.Node.open(
         json.dumps(tables), config_path=root / "config.toml", root_owned=False, environ={}
     )
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     return node
 
 async def stop(node):
