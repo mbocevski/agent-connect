@@ -955,11 +955,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 }
                 frame = frames.recv() => {
                     let Some(frame) = frame else { break };
+                    // Counted however it ends, a panic included, so an own
+                    // commit's wait for the frames before its answer never
+                    // waits for one no longer being handled.
+                    let _counted = self.counted_when_done();
                     worker.take(frame).await;
-                    // Counted however it ended, so an own commit's wait for
-                    // the frames before its answer never waits for one no
-                    // longer being handled.
-                    self.frame_done();
                 }
             }
         }

@@ -233,6 +233,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.inbound.pulse.notify_waiters();
     }
 
+    /// [`Node::frame_done`] once what this answers is dropped, also by a
+    /// panic in the frame's handling.
+    pub(super) fn counted_when_done(&self) -> impl Drop + '_ {
+        struct Counted<'a, T: Transport + 'static, M: Timer + 'static>(&'a Node<T, M>);
+        impl<T: Transport + 'static, M: Timer + 'static> Drop for Counted<'_, T, M> {
+            fn drop(&mut self) {
+                self.0.frame_done();
+            }
+        }
+        Counted(self)
+    }
+
     /// How many frames the link had queued, and how many were handled.
     pub(super) fn frames_counted(&self) -> (u64, u64) {
         (
@@ -967,6 +979,175 @@ mod tests {
                 [[SqlValue::Integer(1)]]
             );
         }
+    }
+
+    /// A keystore that panics on reading an invite's secret while armed: a
+    /// bug in handling a join request, which any peer may send.
+    #[derive(Default)]
+    struct Panicking {
+        keys: crate::platform::MemoryKeyStore,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::platform::KeyStore for Panicking {
+        fn get(
+            &self,
+            name: &str,
+        ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::platform::KeyStoreError> {
+            assert!(
+                !(name.starts_with("invite/") && self.armed.load(Ordering::SeqCst)),
+                "injected"
+            );
+            self.keys.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), crate::platform::KeyStoreError> {
+            self.keys.put(name, secret)
+        }
+        fn put_new(
+            &self,
+            name: &str,
+            secret: &[u8],
+        ) -> Result<bool, crate::platform::KeyStoreError> {
+            self.keys.put_new(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<bool, crate::platform::KeyStoreError> {
+            self.keys.delete(name)
+        }
+    }
+
+    /// An open invite of `group`, and a stranger's join request on it.
+    fn join_request(node: &crate::node::outbox::tests::Memory, group: &str) -> Value {
+        use crate::store::invites::{self, NewInvite};
+        use agentconnect_core::{Rng, encoding::b64, invite::InviteSecret};
+
+        let rng = Rng::for_test("node-frame-panics");
+        let secret = InviteSecret::generate(&rng).unwrap();
+        let (now, invite_id) = (node.now_secs(), secret.id_b64());
+        node.keys()
+            .put(&format!("invite/{invite_id}"), secret.secret())
+            .unwrap();
+        node.tx(|tx| {
+            invites::add_invite(
+                tx,
+                &NewInvite {
+                    invite_id: &invite_id,
+                    group_id: group,
+                    expires_at: now + 3600,
+                    max_uses: 1,
+                    status: "open",
+                    replica: false,
+                    instance: None,
+                    pinned_only: false,
+                    no_fallback: false,
+                    or_introduced: false,
+                },
+                now,
+            )
+        })
+        .unwrap();
+        let joiner = agentconnect_core::Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, node.clock.as_ref())
+            .unwrap();
+        let mailbox = joiner.mailbox_id();
+        let joiner = agentconnect_core::Client::new(
+            agentconnect_core::provider::MemoryStore::new(),
+            Rng::for_test("node-frame-panics/client"),
+            joiner,
+            Arc::clone(&node.clock),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(&secret, "Jo").unwrap();
+        json!({"v": 0, "kind": "join_request", "sender": mailbox,
+            "msg_id": b64(&rng.array::<16>().unwrap()),
+            "ct": b64(&request.to_json().unwrap())})
+    }
+
+    /// A frame whose handling panics is no longer being handled: it counts
+    /// as handled (`Engine._inbound`'s `finally`), so no commit of this
+    /// node waits for it. It is settled no more than one given up is: left
+    /// unacked, so the relay delivers it again, its handlings counted, and
+    /// past [`MAX_ENTRY_ATTEMPTS`] it fails alone, acked. The frames behind
+    /// it aren't counted with it: a commit still waits for each of them.
+    #[tokio::test]
+    async fn a_frame_whose_handling_panics_counts_as_handled_and_is_still_unsettled() {
+        use crate::node::outbox::tests::{Memory, next, query, say};
+        use crate::node::test_support::node_over;
+        use crate::platform::{MemoryTransport, SqlValue, TokioSpawn, TransportError};
+
+        async fn counted(node: &Memory, frames: (u64, u64)) {
+            let done = tokio::time::timeout(Duration::from_secs(20), async {
+                while node.frames_counted() != frames {
+                    tokio::task::yield_now().await;
+                }
+            });
+            assert!(
+                done.await.is_ok(),
+                "{:?}, not {frames:?}",
+                node.frames_counted()
+            );
+        }
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let keys = Arc::new(Panicking::default());
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let (_dir, node, group) = node_over(
+            clock,
+            Arc::clone(&timer),
+            Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
+            Arc::new(transport),
+        );
+        let node: Arc<Memory> = Arc::new(node);
+        let env = join_request(&node, &group);
+        let recorded = || {
+            query(&node, "SELECT state FROM inbox")
+                .into_iter()
+                .map(|mut row| row.remove(0))
+                .collect::<Vec<_>>()
+        };
+
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        let nonce = agentconnect_core::Rng::for_test("node-frame-panics/relay")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        let nonce = agentconnect_core::encoding::b64(&nonce);
+        say(&peer, &json!({"t": "challenge", "nonce": nonce}));
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(&peer, &json!({"t": "ready", "mailbox_id": node.mailbox()}));
+        node.link.wait_connected().await;
+        let (mut queued, handled) = node.frames_counted();
+        counted(&node, (queued, queued)).await;
+        assert!(handled <= queued);
+        let acks = node.acks_sent();
+
+        keys.armed.store(true, Ordering::SeqCst);
+        for handling in 1..=crate::inbound::MAX_ENTRY_ATTEMPTS {
+            say(&peer, &json!({"t": "deliver", "env": env}));
+            queued += 1;
+            counted(&node, (queued, queued)).await;
+            assert_eq!(node.acks_sent(), acks, "handling {handling}: unacked");
+            assert_eq!(recorded(), Vec::<SqlValue>::new(), "handling {handling}");
+            // The worker is down until its restart: the frame behind the
+            // one that panicked is still to be handled.
+            say(&peer, &json!({"t": "deliver", "env": {}}));
+            queued += 1;
+            counted(&node, (queued, queued - 1)).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(node.frames_counted(), (queued, queued - 1));
+            timer.advance(Duration::from_secs(60));
+            counted(&node, (queued, queued)).await;
+        }
+        say(&peer, &json!({"t": "deliver", "env": env}));
+        queued += 1;
+        counted(&node, (queued, queued)).await;
+        assert_eq!(recorded(), [SqlValue::Text("failed".into())]);
+        assert_eq!(node.acks_sent(), acks + 1, "failed alone, acked");
+        node.stop().await;
     }
 
     /// A frame that waits on something the node doesn't serve (a path not
