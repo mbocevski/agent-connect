@@ -382,6 +382,50 @@ async def test_two_handlers_that_ignore_cancellation_block_their_group_and_no_de
     assert BODY_TEXT not in json.dumps(lines)
 
 
+async def test_never_more_than_two_handlers_of_a_group_run_over_many_retries(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """Every handler ignores its cancellation, and now and then one stops:
+    the next retry starts one in its place, and no other retry starts any."""
+    running: list[asyncio.Event] = []
+    started = most = 0
+
+    async def stubborn(_payload: dict[str, Any]) -> None:
+        nonlocal started, most
+        stop = asyncio.Event()
+        running.append(stop)
+        started += 1
+        most = max(most, len(running))
+        while not stop.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop.wait()
+        running.remove(stop)
+
+    a = CallbackAdapter(stubborn, stubborn, fake_clock, timeout=30, rng=rng)
+    a.open()
+
+    async def retry() -> None:
+        pending = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery()))
+        for _ in range(3):  # the timeout, then the grace
+            for _ in range(10):  # loop turns, not a poll: the timers start
+                await asyncio.sleep(0)
+            fake_clock.advance(31)
+        assert await asyncio.wait_for(asyncio.shield(pending), 5) is DeliveryResult.RETRY
+
+    try:
+        for stopped in range(5):
+            for _ in range(20):
+                await retry()
+            assert (started, len(running)) == (2 + stopped, 2)
+            running[0].set()
+            await until(lambda: len(running) == 1)
+        assert most == 2
+    finally:  # a handler still held would hold the test's loop
+        for stop in running:
+            stop.set()
+    await until(lambda: not a.busy())
+
+
 async def test_an_event_waits_out_a_blocked_group_without_a_log_line_per_try(
     fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
 ) -> None:

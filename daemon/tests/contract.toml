@@ -1037,6 +1037,7 @@
 "test_callback.py::test_events_need_a_queue" = ""
 "test_callback.py::test_handler_tasks_are_known_while_they_run" = ""
 "test_callback.py::test_messages_wait_until_open_and_arrive_as_webhook_payloads" = ""
+"test_callback.py::test_never_more_than_two_handlers_of_a_group_run_over_many_retries" = ""
 "test_callback.py::test_outside_an_event_loop_nothing_is_a_handler" = ""
 "test_callback.py::test_stopping_a_handler_that_already_ended_keeps_nothing" = ""
 "test_callback.py::test_two_handlers_that_ignore_cancellation_block_their_group_and_no_delivery_hangs" = ""
