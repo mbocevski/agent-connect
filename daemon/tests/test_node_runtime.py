@@ -126,6 +126,51 @@ async def test_the_agent_is_answered_while_the_hosts_threads_are_all_busy(
     assert answer == {"groups": []}
 
 
+async def test_calls_that_wait_dont_hold_up_the_others(
+    config: Config, options: Options, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call to a relay that never answers keeps its thread for half a
+    minute. Python's own number of threads goes by the CPUs: five on one."""
+    monkeypatch.setattr("os.process_cpu_count", lambda: 1, raising=False)
+    monkeypatch.setattr("os.cpu_count", lambda: 1)
+    free = threading.Event()
+    async with made(config, options) as rt:
+        call = rt.agent._call
+
+        def slow(_api: AgentApi, method: str, path: str, body: Any = None) -> Any:
+            return free.wait() if path == "/slow" else call(method, path, body)
+
+        monkeypatch.setattr(AgentApi, "_call", slow)
+        waiting = [asyncio.ensure_future(rt.agent._request("GET", "/slow")) for _ in range(40)]
+        await asyncio.sleep(0)
+        try:
+            assert await asyncio.wait_for(rt.agent.list_groups(), 10) == {"groups": []}
+        finally:
+            free.set()
+            await asyncio.gather(*waiting)
+
+
+def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
+    config: Config, options: Options
+) -> None:
+    """A host that ends without a stop, with a call still waiting: Python's
+    exit waits for the call's thread, so the runtime has to stop before."""
+
+    async def host() -> tuple[Runtime, asyncio.Future[Any]]:
+        rt = made(config, options, DeliveryQueue(FakeClock()))
+        await rt.start()
+        poll = rt.agent._request("GET", "/v0/deliveries?timeout=60")
+        waiting = asyncio.ensure_future(poll)
+        await asyncio.sleep(0)
+        return rt, waiting
+
+    rt, waiting = asyncio.run(host())
+    assert waiting.cancelled()
+    rt.agent._threads.shutdown()  # what the exit waits for
+    assert not rt.running
+    DataDirLock(config.data_dir).release()  # and it let go of the directory
+
+
 def shape(value: Any) -> Any:
     """The keys and the types of an answer: the values are each runtime's."""
     if isinstance(value, dict):

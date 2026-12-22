@@ -115,6 +115,12 @@ file is left as it is: run the newer version again.
   for handlers, three for sends, and one for a handler that ignores its
   cancellation. Keep that in mind where something ends the process after a
   while; Docker, for example, does so after ten seconds by default.
+- **Always stop it.** Use `async with`, or call `await ac.aclose()`. A
+  runtime left open is stopped when `asyncio.run` ends, without time for its
+  handlers and queued sends. On a loop you run yourself, call
+  `loop.shutdown_asyncgens()` at the end, as `asyncio.run` does: Python's exit
+  otherwise waits for calls still under way, half a minute or more if a relay
+  doesn't answer.
 - **Stop from inside a handler.** A handler (a "quit" command, say) may call
   `await ac.aclose()`. Then `aclose()` only schedules the shutdown and
   returns at once, because a handler can't wait for the end of the runtime

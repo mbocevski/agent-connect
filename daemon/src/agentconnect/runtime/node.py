@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -47,6 +47,12 @@ __all__ = [
 ]
 
 
+#: Calls of the agent under way at once; more wait their turn. A call to a
+#: relay that never answers lasts 30 s, so this isn't Python's own number,
+#: which is six on two CPUs. A thread starts only when it is needed.
+CALLS = 64
+
+
 def _given(**fields: Any) -> dict[str, Any]:
     """The fields that were given: a route tells one left out from null."""
     return {k: v for k, v in fields.items() if v is not None}
@@ -62,7 +68,7 @@ class AgentApi:
         self._node, self._token = node, token
         # Not the loop's default threads: the host's own blocking work may
         # keep all of those busy.
-        self._threads = ThreadPoolExecutor(thread_name_prefix="agentconnect-api")
+        self._threads = ThreadPoolExecutor(CALLS, thread_name_prefix="agentconnect-api")
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         status, answer = self._node.call(
@@ -340,6 +346,7 @@ class Runtime:
         self._address: Path | str | None = None
         self._started = False
         self._stopped = False
+        self._loop_ends = self._at_the_loops_end()
 
     @property
     def running(self) -> bool:
@@ -371,6 +378,7 @@ class Runtime:
         self._started = True
         self.adapters.close()
         try:
+            await anext(self._loop_ends)
             registered = self.adapters.values()
             await self._node.start_with_adapters(
                 _faces(self.adapters),
@@ -386,6 +394,16 @@ class Runtime:
         except BaseException:
             await self.stop(flush=0)
             raise
+
+    async def _at_the_loops_end(self) -> AsyncGenerator[None]:
+        """Stops a runtime its host left open: ``asyncio.run`` closes the
+        generators still open on its loop as it ends. Python's exit then
+        doesn't wait for a call that waits for a relay, as it does for the
+        call's thread, before any ``atexit`` hook."""
+        try:
+            yield
+        finally:
+            await self.stop(flush=0, grace=0)
 
     async def stop(self, *, flush: float = STOP_FLUSH_SECS, grace: float | None = None) -> None:
         """Stop the local API and the node, and release the lock. What hasn't
