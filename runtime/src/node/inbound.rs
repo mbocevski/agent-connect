@@ -875,6 +875,80 @@ mod tests {
         assert!(drain.take(50, "a", 2, 3600), "its hour is over");
     }
 
+    /// However many frames a relay makes up, each kind of line has its
+    /// budget, and what was left out is told by its count.
+    #[tokio::test]
+    async fn made_up_frames_cant_fill_the_log() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let log = crate::log::Forwarder::new(10_000);
+        let sink = Arc::clone(&log);
+        let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::INFO,
+            move |r| sink.push_at(r, 0.0),
+        ));
+        for n in 0..1_000 {
+            for frame in [
+                json!({"t": format!("marzipan-{n}")}),
+                json!({"t": "deliver", "seq": n, "env": {"kind": "marzipan", "msg_id": 5}}),
+            ] {
+                let _ = crate::receive::dispatch_frame(&node, &frame).await;
+            }
+        }
+        tracing::info!("daemon_stopped");
+        let lines = log.take();
+        for event in ["relay_frame_ignored", "envelope_malformed"] {
+            let logged = lines.iter().filter(|r| r.event == event).count();
+            assert_eq!(logged, 200, "{event}");
+            let told = json!({"type": event, "count": 800});
+            assert!(
+                lines.iter().any(|r| r.event == "log_lines_left_out"
+                    && Value::Object(r.fields.iter().cloned().collect()) == told),
+                "{event}"
+            );
+        }
+        assert_eq!(lines.last().unwrap().event, "daemon_stopped");
+    }
+
+    /// A frame nothing waits for is logged by a type and a code the runtime
+    /// knows: the relay chooses both.
+    #[tokio::test]
+    async fn an_ignored_frame_is_logged_without_the_relays_text() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&records);
+        let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::INFO,
+            move |r| sink.lock().unwrap().push(r),
+        ));
+        for (frame, t, code) in [
+            (
+                json!({"t": "error", "code": "rate_limited"}),
+                "error",
+                "rate_limited",
+            ),
+            (
+                json!({"t": "error", "code": "marzipan\u{1b}[2J"}),
+                "error",
+                "other",
+            ),
+            (
+                json!({"t": "error", "code": "relay_unreachable"}),
+                "error",
+                "other",
+            ),
+            (json!({"t": "marzipan\u{1b}[2J", "code": 5}), "other", ""),
+            (json!({"t": ["marzipan"]}), "other", ""),
+        ] {
+            assert_eq!(crate::receive::dispatch_frame(&node, &frame).await, Ok(()));
+            let r = records.lock().unwrap().pop().unwrap();
+            assert_eq!(r.event, "relay_frame_ignored");
+            assert_eq!(
+                Value::Object(r.fields.into_iter().collect()),
+                json!({"t": t, "code": code})
+            );
+        }
+    }
+
     /// The relay's queue overflowed for a held group with more than
     /// application messages lost: the group goes out of sync
     /// (`queue_overflow`, the frame's id and epoch with it), the frame is
@@ -965,80 +1039,6 @@ mod tests {
                     "SELECT COUNT(*) FROM events WHERE type = 'message_failed'"
                 ),
                 [[SqlValue::Integer(1)]]
-            );
-        }
-    }
-
-    /// However many frames a relay makes up, each kind of line has its
-    /// budget, and what was left out is told by its count.
-    #[tokio::test]
-    async fn made_up_frames_cant_fill_the_log() {
-        let (_dir, node, _) = crate::node::test_support::node();
-        let log = crate::log::Forwarder::new(10_000);
-        let sink = Arc::clone(&log);
-        let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
-            tracing::Level::INFO,
-            move |r| sink.push_at(r, 0.0),
-        ));
-        for n in 0..1_000 {
-            for frame in [
-                json!({"t": format!("marzipan-{n}")}),
-                json!({"t": "deliver", "seq": n, "env": {"kind": "marzipan", "msg_id": 5}}),
-            ] {
-                let _ = crate::receive::dispatch_frame(&node, &frame).await;
-            }
-        }
-        tracing::info!("daemon_stopped");
-        let lines = log.take();
-        for event in ["relay_frame_ignored", "envelope_malformed"] {
-            let logged = lines.iter().filter(|r| r.event == event).count();
-            assert_eq!(logged, 200, "{event}");
-            let told = json!({"type": event, "count": 800});
-            assert!(
-                lines.iter().any(|r| r.event == "log_lines_left_out"
-                    && Value::Object(r.fields.iter().cloned().collect()) == told),
-                "{event}"
-            );
-        }
-        assert_eq!(lines.last().unwrap().event, "daemon_stopped");
-    }
-
-    /// A frame nothing waits for is logged by a type and a code the runtime
-    /// knows: the relay chooses both.
-    #[tokio::test]
-    async fn an_ignored_frame_is_logged_without_the_relays_text() {
-        let (_dir, node, _) = crate::node::test_support::node();
-        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = Arc::clone(&records);
-        let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
-            tracing::Level::INFO,
-            move |r| sink.lock().unwrap().push(r),
-        ));
-        for (frame, t, code) in [
-            (
-                json!({"t": "error", "code": "rate_limited"}),
-                "error",
-                "rate_limited",
-            ),
-            (
-                json!({"t": "error", "code": "marzipan\u{1b}[2J"}),
-                "error",
-                "other",
-            ),
-            (
-                json!({"t": "error", "code": "relay_unreachable"}),
-                "error",
-                "other",
-            ),
-            (json!({"t": "marzipan\u{1b}[2J", "code": 5}), "other", ""),
-            (json!({"t": ["marzipan"]}), "other", ""),
-        ] {
-            assert_eq!(crate::receive::dispatch_frame(&node, &frame).await, Ok(()));
-            let r = records.lock().unwrap().pop().unwrap();
-            assert_eq!(r.event, "relay_frame_ignored");
-            assert_eq!(
-                Value::Object(r.fields.into_iter().collect()),
-                json!({"t": t, "code": code})
             );
         }
     }
