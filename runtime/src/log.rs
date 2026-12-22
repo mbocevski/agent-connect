@@ -402,12 +402,15 @@ impl Forwarder {
         } else {
             self.queue()
         };
-        for (event, count) in q.limit.due(&record.event, now) {
-            q.add(left_out(event, count), self.capacity);
+        let field = |name: &str| {
+            let found = record.fields.iter().find(|(n, _)| n == name);
+            found.and_then(|(_, value)| value.as_str())
+        };
+        let kind = limit::kind_of(&record.event, field("type"));
+        for (left, count) in q.limit.due(&kind, now) {
+            q.add(left_out(left, count), self.capacity);
         }
-        let group = record.fields.iter().find(|(name, _)| name == "group");
-        let group = group.and_then(|(_, value)| value.as_str());
-        if q.limit.admits(&record.event, group, now) {
+        if q.limit.admits(&kind, field("group"), now) {
             q.add(record, self.capacity);
         }
         drop(q);
@@ -822,6 +825,42 @@ mod tests {
         );
         assert_eq!(batch[3].event, "daemon_stopped");
         assert_eq!(batch.len(), 4);
+    }
+
+    /// A relay that repeats one event can't keep another out of the log: each
+    /// type has a budget of its own.
+    #[test]
+    fn a_flood_of_one_event_leaves_the_others_theirs() {
+        let event = |kind: &str| Record {
+            level: Level::INFO,
+            logger: "t".into(),
+            event: "event".into(),
+            fields: vec![
+                ("type".into(), Value::from(kind)),
+                ("group".into(), Value::from("a")),
+            ],
+        };
+        let forwarder = Forwarder::new(FORWARD_QUEUE);
+        for _ in 0..300 {
+            forwarder.push_at(event("application_gap"), 0.0);
+        }
+        forwarder.push_at(event("member_removed"), 0.0);
+        forwarder.push_at(event("application_gap"), 60.0);
+        let batch = forwarder.take();
+        let logged = |kind: &str| {
+            let of = |r: &&Record| r.event == "event" && r.fields[0].1 == *kind;
+            batch.iter().filter(of).count()
+        };
+        assert_eq!(logged("application_gap"), 41);
+        assert_eq!(logged("member_removed"), 1);
+        let told = batch.iter().find(|r| r.event == "log_lines_left_out");
+        assert_eq!(
+            told.unwrap().fields,
+            vec![
+                ("type".to_owned(), Value::from("event/application_gap")),
+                ("count".to_owned(), Value::from(260)),
+            ]
+        );
     }
 
     /// The writer waits for records, and a node's record reaches it

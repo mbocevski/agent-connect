@@ -33,7 +33,7 @@ from typing import Any
 
 import structlog
 
-from agentconnect.log_limit import Limit
+from agentconnect.log_limit import Limit, kind_of
 
 EventDict = MutableMapping[str, Any]
 
@@ -106,7 +106,7 @@ class _Limited:
 
     def __call__(self, _logger: Any, _method: str, event: EventDict) -> EventDict:
         now = self.now()
-        kind, group = str(event.get("event")), event.get("group")
+        kind, group = kind_of(str(event.get("event")), event.get("type")), event.get("group")
         with self._lock:
             due = self._limit.due(kind, now)
             admitted = self._limit.admits(kind, None if group is None else str(group), now)

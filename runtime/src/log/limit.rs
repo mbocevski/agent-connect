@@ -5,11 +5,14 @@
 //! one, whatever logged it: a line added later has it too. A reconnect gives
 //! nothing back, as the limit knows no connections.
 //!
-//! A line's kind is its event name. Each kind has a budget, and within it
-//! each group a smaller one: a flood about one group is stopped by the
-//! group's, and leaves the kind's to the other groups. A relay that makes up
-//! groups reaches the kind's budget, and no further.
+//! A line's kind is its event name, and for an `event` line its type too
+//! ([`kind_of`]), so a flood of one type leaves the others theirs. Each kind
+//! has a budget, and within it each group a smaller one: a flood about one
+//! group is stopped by the group's, and leaves the kind's to the other groups.
+//! A relay that makes up groups reaches the kind's budget, and no further. It
+//! can't make up kinds: names and types are the runtime's own.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// The lines of one kind that may come at once.
@@ -53,6 +56,16 @@ pub const UNLIMITED: [&str; 17] = [
 /// The line a runtime's stop ends with: what was left out is reported
 /// before it, due or not.
 pub const LAST_LINE: &str = "daemon_stopped";
+
+/// The kind of a line named `event` with the field `type`, if any
+/// (`log_limit.kind_of`).
+#[must_use]
+pub fn kind_of<'a>(event: &'a str, type_: Option<&str>) -> Cow<'a, str> {
+    match type_ {
+        Some(type_) if event == "event" => format!("event/{type_}").into(),
+        _ => event.into(),
+    }
+}
 
 struct Bucket {
     left: f64,
@@ -127,8 +140,8 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// Whether a line named `event`, about `group` if it has one, is logged.
-    /// One that isn't is counted.
+    /// Whether a line of the kind `event`, about `group` if it has one, is
+    /// logged. One that isn't is counted.
     pub fn admits(&mut self, event: &str, group: Option<&str>, now: f64) -> bool {
         if UNLIMITED.contains(&event) {
             return true;
@@ -191,6 +204,19 @@ mod tests {
         assert_eq!(
             passed(&mut limit, "relay_frame_ignored", None, 10_000, 1e9),
             200
+        );
+    }
+
+    #[test]
+    fn only_an_events_type_is_part_of_its_kind() {
+        assert_eq!(
+            kind_of("event", Some("member_removed")),
+            "event/member_removed"
+        );
+        assert_eq!(kind_of("event", None), "event");
+        assert_eq!(
+            kind_of("relay_frame_ignored", Some("made-up")),
+            "relay_frame_ignored"
         );
     }
 

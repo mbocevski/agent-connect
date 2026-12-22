@@ -12,7 +12,15 @@ from typing import Any
 import pytest
 
 from agentconnect import log, log_limit
-from agentconnect.log_limit import GROUP_BURST, KIND_BURST, LAST_LINE, MAX_GROUPS, UNLIMITED, Limit
+from agentconnect.log_limit import (
+    GROUP_BURST,
+    KIND_BURST,
+    LAST_LINE,
+    MAX_GROUPS,
+    UNLIMITED,
+    Limit,
+    kind_of,
+)
 
 
 def passed(limit: Limit, event: str, group: str | None, n: int, now: float) -> int:
@@ -70,6 +78,18 @@ def test_a_line_no_peer_can_bring_about_has_no_limit() -> None:
     limit = Limit()
     for event in UNLIMITED:
         assert passed(limit, event, None, 1000, 0) == 1000
+
+
+def test_each_type_of_event_has_a_budget_of_its_own() -> None:
+    """A relay that repeats one can't keep another out of the log."""
+    gap, removed = (kind_of("event", t) for t in ("application_gap", "member_removed"))
+    limit = Limit()
+    assert passed(limit, gap, "a", 10_000, 0.0) == GROUP_BURST
+    assert passed(limit, removed, "a", 5, 0.0) == 5
+    assert limit.due(LAST_LINE, 0.0) == [("event/application_gap", 10_000 - GROUP_BURST)]
+    # Only an event's: another line's `type` may be anything.
+    assert kind_of("relay_frame_ignored", "made-up") == "relay_frame_ignored"
+    assert kind_of("event", None) == "event"
 
 
 def test_both_runtimes_have_the_same_limits() -> None:

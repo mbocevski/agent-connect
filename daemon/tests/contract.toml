@@ -1395,6 +1395,7 @@
 "test_log_limit.py::test_a_spent_group_isnt_forgotten_when_others_crowd_it_out" = ""
 "test_log_limit.py::test_a_stop_reports_it_at_once" = ""
 "test_log_limit.py::test_both_runtimes_have_the_same_limits" = ""
+"test_log_limit.py::test_each_type_of_event_has_a_budget_of_its_own" = ""
 "test_log_limit.py::test_made_up_groups_get_no_more_than_the_kinds_budget" = ""
 "test_log_limit.py::test_the_log_leaves_a_flood_out_and_says_how_much" = ""
 "test_log_limit.py::test_what_was_left_out_is_reported_once_a_minute" = ""

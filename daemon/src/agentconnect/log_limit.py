@@ -5,10 +5,12 @@ limit a hostile one fills the log, and the disk behind it. Every line has
 one, whatever logged it: a line added later has it too. A reconnect gives
 nothing back, as the limit knows no connections.
 
-A line's kind is its event name. Each kind has a budget, and within it each
-group a smaller one: a flood about one group is stopped by the group's, and
-leaves the kind's to the other groups. A relay that makes up groups reaches
-the kind's budget, and no further.
+A line's kind is its event name, and for an ``event`` line its type too
+(:func:`kind_of`), so a flood of one type leaves the others theirs. Each kind
+has a budget, and within it each group a smaller one: a flood about one group
+is stopped by the group's, and leaves the kind's to the other groups. A relay
+that makes up groups reaches the kind's budget, and no further. It can't make
+up kinds: names and types are the runtime's own.
 """
 
 from __future__ import annotations
@@ -56,6 +58,11 @@ UNLIMITED = frozenset(
 #: The line a runtime's stop ends with: what was left out is reported before
 #: it, due or not.
 LAST_LINE = "daemon_stopped"
+
+
+def kind_of(event: str, type_: object) -> str:
+    """The kind of a line named ``event`` with the field ``type``, if any."""
+    return f"event/{type_}" if event == "event" and type_ is not None else event
 
 
 @dataclass
@@ -107,8 +114,8 @@ class Limit:
         self._kinds: dict[str, _Kind] = {}
 
     def admits(self, event: str, group: str | None, now: float) -> bool:
-        """Whether a line named ``event``, about ``group`` if it has one, is
-        logged. One that isn't is counted."""
+        """Whether a line of the kind ``event``, about ``group`` if it has
+        one, is logged. One that isn't is counted."""
         if event in UNLIMITED:
             return True
         kind = self._kinds.get(event)
