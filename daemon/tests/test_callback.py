@@ -7,7 +7,7 @@ import contextlib
 import random
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast, override
 
 import pytest
 
@@ -170,35 +170,94 @@ async def test_events_are_queued_durably_and_retried_in_order(
     await a.close()  # idempotent
 
 
-async def test_an_event_worker_that_dies_is_logged_and_replaced(
+class FlakyQueue:
+    """An event queue in memory whose ``call`` fails once, as the store's
+    does while its database can't answer."""
+
+    def __init__(self, call: str = "") -> None:
+        self.rows: dict[int, tuple[str, dict[str, Any]]] = {}
+        self.failing = call
+
+    def _answer(self, call: str) -> None:
+        if call == self.failing:
+            self.failing = ""
+            raise OSError(BODY_TEXT)
+
+    def adapter_event_add(self, adapter: str, event_id: str, payload: dict[str, Any]) -> bool:
+        self.rows[len(self.rows) + 1] = (event_id, payload)
+        return True
+
+    def adapter_events(
+        self, adapter: str, group_id: str | None = None, limit: int = 100
+    ) -> list[tuple[int, dict[str, Any]]]:
+        self._answer("events")
+        rows = [(seq, p) for seq, (_, p) in self.rows.items() if p["group"]["id"] == group_id]
+        return rows[:limit]
+
+    def adapter_event_groups(self, adapter: str) -> list[str | None]:
+        self._answer("groups")
+        return list(dict.fromkeys(p["group"]["id"] for _, p in self.rows.values()))
+
+    def adapter_event_done(self, seq: int) -> None:
+        self._answer("done")
+        del self.rows[seq]
+
+
+@pytest.mark.parametrize(("call", "before"), [("groups", []), ("events", []), ("done", ["e1"])])
+async def test_events_go_on_after_the_queue_fails_and_none_is_handed_over_twice(
     fake_clock: FakeClock,
     rng: random.Random,
-    store: Store,
-    monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
+    call: str,
+    before: list[str],
 ) -> None:
-    # Reading the queue fails once (the database, say): the group's worker
-    # ends, is logged, and the next one hands the event over.
+    rec, queue = Recorder(), FlakyQueue(call)
+    a = adapter(rec, fake_clock, rng)
+    a.bind_store(queue)
+    await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+    await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
+    await a.on_event(GROUP, Event("member_joined", "g1", {"n": 2}, "e2"))
+    a.open()
+    await until(lambda: fake_clock.sleepers == 1)  # it waits before it asks again
+    assert [e["event_id"] for e in rec.events] == before
+    assert len(queue.rows) == 2
+    fake_clock.advance(10)
+    await until(lambda: not queue.rows)
+    assert [e["event_id"] for e in rec.events] == ["e1", "e2"]
+    await a.close()
+    logs = capfd.readouterr().err
+    assert "event_queue_failed" in logs
+    assert BODY_TEXT not in logs
+
+
+async def test_an_event_worker_that_dies_is_logged_and_replaced(
+    fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A row no worker expects, once (a bug): the group's worker ends, is
+    # logged, and the next one hands the event over.
+    class Odd(FlakyQueue):
+        odd = True
+
+        @override
+        def adapter_events(
+            self, adapter: str, group_id: str | None = None, limit: int = 100
+        ) -> list[tuple[int, dict[str, Any]]]:
+            if self.odd:
+                self.odd = False
+                return cast("Any", [()])
+            return super().adapter_events(adapter, group_id, limit)
+
     rec = Recorder()
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(store)
-    real, failures = store.adapter_events, [OSError("disk I/O error")]
-
-    def flaky(*args: Any, **kwargs: Any) -> Any:
-        if failures:
-            raise failures.pop()
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(store, "adapter_events", flaky)
+    a.bind_store(Odd())
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
     a.open()
     await until(lambda: len(rec.events) == 1)
-    assert not failures
     await a.close()
     logs = capfd.readouterr().err
     assert "event_worker_died" in logs
-    assert "OSError" in logs
+    assert "ValueError" in logs
 
 
 def test_outside_an_event_loop_nothing_is_a_handler(

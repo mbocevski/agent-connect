@@ -509,6 +509,9 @@ your handler sees each message and each event once.
   until the timeout. Events are at least once: a timed-out event is handed over
   again, so an adapter can get it twice, and one you write yourself should
   skip an `event_id` it has handled (the SDK's handlers do already).
+  While the runtime's database can't answer, the queued events wait and the
+  runtime tries again; an event your handler took isn't handed over a second
+  time for that.
 - **Ordering.** Messages are delivered in order within a group, and events
   in order within a group. Groups don't wait for each other: handlers for
   different groups can run at the same time, while a group's handlers run
