@@ -11,6 +11,7 @@
 //!   frame or event is caught even when its values are too short to match.
 //! - The identifier fields (`group`, `msg`, `entry`, `event_id`) are tags.
 //! - A content field (`log::REDACTED_FIELDS`) is never logged unredacted.
+//! - A `panic` record carries its thread and location only.
 //!
 //! Each suite also names the events it must have logged, so the check
 //! can't pass on nothing.
@@ -45,6 +46,10 @@ const CONTENT: [&str; 15] = [
     "invite_secret",
     "db_key",
 ];
+
+/// The fields a `panic` record may carry: where it happened, nothing it
+/// said.
+const PANIC_FIELDS: [&str; 3] = ["thread", "file", "line"];
 
 /// Keys whose values are identifiers: logged only as tags.
 const IDS: [&str; 9] = [
@@ -125,6 +130,15 @@ pub fn problems(records: &[Record], cases: &Value) -> Vec<String> {
     gather(cases, None, &mut secrets);
     let mut found = Vec::new();
     for r in records {
+        // A panic is reported by its thread and location only, never its
+        // message or payload (`log::install_panic_hook`).
+        if r.event == "panic" {
+            for (name, _) in &r.fields {
+                if !PANIC_FIELDS.contains(&name.as_str()) {
+                    found.push(format!("panic: {name} is more than its location"));
+                }
+            }
+        }
         for (name, value) in &r.fields {
             let text = match value {
                 Value::String(s) => s.clone(),

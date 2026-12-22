@@ -2309,7 +2309,7 @@ fn log_nodes_to_stderr_if_asked() {
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // A panic is reported by its thread and location only: its message can
     // carry data (`agentconnect_core::panic`).
-    core::panic::install_hook(core::panic::report_to_stderr);
+    agentconnect_runtime::log::install_panic_hook();
     #[cfg(feature = "test-hooks")]
     log_nodes_to_stderr_if_asked();
     m.add("PROTOCOL_VERSION", core::PROTOCOL_VERSION)?;
