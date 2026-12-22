@@ -42,6 +42,7 @@
 "test_a2a_adapter.py::test_a_server_that_took_over_the_socket_gets_no_delivery" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_signed_card_survives_normalising_and_verifies" = "uses normalize from agentconnect.schemas"
 "test_a2a_adapter.py::test_a_withdrawn_senders_context_never_reaches_the_local_agent" = "uses Store from agentconnect.store"
+"test_a2a_adapter.py::test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_an_agent_answering_with_an_http_error_is_logged_with_its_status" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_an_agent_socket_of_another_user_is_a_retry" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_an_exception_in_the_agents_app_shows_on_stderr" = "uses Store from agentconnect.store"

@@ -251,6 +251,9 @@ class A2AAdapter:
         self._clock: Clock | None = None
         # Per group: the cancel being delivered and how often it was sent.
         self._cancel_tries: dict[str, tuple[str, int]] = {}
+        # The groups whose last cancel was given up: the next ones are sent
+        # once each, until the agent answers one.
+        self._cancels_unsettled: set[str] = set()
         self._running: set[asyncio.Task[None]] = set()
         self.facade: Facade | None = None
         self.facade_token: str | None = None
@@ -742,11 +745,14 @@ class A2AAdapter:
         self, client: Client, d: Delivery, request: CancelTaskRequest
     ) -> DeliveryResult:
         """Send the local agent the cancel ``d``, at most
-        :data:`CANCEL_TRIES` times while the agent is up."""
+        :data:`CANCEL_TRIES` times while the agent is up; once, after one of
+        the group's was given up, or a peer that goes on sending cancels
+        would hold up the group with each."""
+        allowed = 1 if d.group_id in self._cancels_unsettled else CANCEL_TRIES
         msg, tries = self._cancel_tries.get(d.group_id, ("", 0))
         key = message_id(d)
         tries = tries if msg == key else 0
-        if tries >= CANCEL_TRIES:  # the handler timeout cut the last one off
+        if tries >= allowed:  # the handler timeout cut the last one off
             return self._cancel_given_up(d, tries)
         # Counted before the call, which the handler timeout may cut off.
         self._cancel_tries[d.group_id] = (key, tries + 1)
@@ -762,17 +768,19 @@ class A2AAdapter:
                 if closed or not await self._agent_up():
                     # Later messages couldn't go out either.
                     self._cancel_tries[d.group_id] = (key, tries)
-                elif tries + 1 >= CANCEL_TRIES:
+                elif tries + 1 >= allowed:
                     return self._cancel_given_up(d, tries + 1)
                 return DeliveryResult.RETRY
             LOG.info("a2a_cancel_refused", group=log.hid(d.group_id), **_failure(e))
         else:
             LOG.info("a2a_task_canceled", group=log.hid(d.group_id))
         self._cancel_tries.pop(d.group_id, None)
+        self._cancels_unsettled.discard(d.group_id)
         return DeliveryResult.ACK
 
     def _cancel_given_up(self, d: Delivery, tries: int) -> DeliveryResult:
         self._cancel_tries.pop(d.group_id, None)
+        self._cancels_unsettled.add(d.group_id)
         LOG.warning("a2a_cancel_given_up", group=log.hid(d.group_id), tries=tries)
         return DeliveryResult.ACK
 

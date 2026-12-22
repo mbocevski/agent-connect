@@ -1072,7 +1072,7 @@ async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
     answer: str,
 ) -> None:
     """Its card answers, so later messages could go out: the cancel has a
-    time limit and a few tries. The next cancel gets its own."""
+    time limit and a few tries."""
     monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
     agent, store, task = waiting
     adapter = _restarted(agent, store, tmp_path)
@@ -1084,7 +1084,39 @@ async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
     logged = capsys.readouterr().err
     assert "a2a_cancel_given_up" in logged
     assert "a2a_task_canceled" not in logged
-    assert await _cancel(adapter, task, "c2") is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each cancel with tries of its own would let a peer hold up its group
+    for as long as it goes on sending them."""
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    up = agent._holder["app"]
+    agent.refuse_cancels(_Silent())
+    for _ in range(CANCEL_TRIES):
+        await _cancel(adapter, task)
+    for n in range(1, 4):
+        assert await _cancel(adapter, task, f"again{n}") is DeliveryResult.ACK
+        assert agent.refused_cancels == CANCEL_TRIES + n
+    # Down, the agent is waited for as before.
+    agent._holder["app"] = JSONResponse({"error": "down"}, status_code=503)
+    assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
+    assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
+    # One it answers gives the next ones their tries back.
+    agent._holder["app"] = up
+    assert await _cancel(adapter, task, "down") is DeliveryResult.ACK
+    assert executor.canceled == [task]
+    agent.refuse_cancels(_Silent())
+    assert await _cancel(adapter, task, "later") is DeliveryResult.RETRY
     await adapter.aclose()
 
 

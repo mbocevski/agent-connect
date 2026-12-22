@@ -21,7 +21,7 @@ candidates = [
     "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
     "harness/tests/test_multi_adapter.py::test_an_adapter_that_never_returns_from_an_event_holds_up_nothing_else",
 ]
-note = "Leans on the module-level Store import; pins that a cancel an agent never answers, or answers with try later each time, is given up after a fixed number of tries while its card still answers, and that the next cancel gets its own tries. Keep it, with a store of its own in place of the runtime's."
+note = "Leans on the module-level Store import; pins that a cancel an agent never answers, or answers with try later each time, is given up after a fixed number of tries while its card still answers. Keep it, with a store of its own in place of the runtime's."
 
 ["test_a2a_adapter.py::test_a_cancel_around_the_adapters_start_reaches_the_agent"]
 area = "a2a_adapter"
@@ -271,6 +271,18 @@ candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
 ]
 note = "Leans on the module-level Store import only; pins that withdraw() returns a sender's buffered context in order and the rest still reaches the agent as context_messages. Keep it through the adapter interface without the Store import."
+
+["test_a2a_adapter.py::test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group",
+    "runtime/src/node/guard/tests.rs::a_group_is_paused_once_until_a_resume",
+]
+note = "Leans on the module-level Store import; pins that after a given-up cancel the group's next ones are sent once each, that an agent that is down is still waited for, and that an answered cancel gives the next ones their tries back. Keep it, with a store of its own in place of the runtime's."
 
 ["test_a2a_adapter.py::test_an_agent_answering_with_an_http_error_is_logged_with_its_status"]
 area = "a2a_adapter"
