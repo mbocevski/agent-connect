@@ -71,6 +71,7 @@ mod event;
 mod events;
 mod failed;
 mod floor;
+mod flush;
 mod frames;
 mod fresh;
 mod group_timer;
@@ -117,6 +118,7 @@ mod storage;
 mod succession;
 pub use capabilities::CapabilitiesError;
 pub use deliveries::{DELIVERABLE_WAIT, deliverable_in};
+pub use flush::STOP_FLUSH;
 pub use send::Queued;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -1015,7 +1017,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Stop the workers and the relay link, wait for the workers to end,
     /// then let go of the databases (`Engine.stop`): they close, and then
     /// the data directory is released, unless something still holds them;
-    /// then both wait for it.
+    /// then both wait for it. Nothing queued is waited for: a host that
+    /// stops gives its sends time with [`Node::flush`] first.
     pub async fn stop(&self) {
         self.stop.send_replace(true);
         self.link.stop();

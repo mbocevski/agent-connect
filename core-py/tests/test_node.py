@@ -668,3 +668,14 @@ async def test_a_cancelled_take_leases_nothing_and_stops_waiting(tmp_path: Path)
         await take
     await _waiting(queue, 0)
     await node.stop()
+
+
+@pytest.mark.parametrize("flush", [float("nan"), float("inf"), 1e300])
+async def test_a_flush_that_is_no_length_of_time_is_refused(tmp_path: Path, flush: float) -> None:
+    """Refused before anything stops: the node goes on, and stops after."""
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="flush"):
+        node.stop(flush=flush)
+    assert node.is_open
+    await node.stop(flush=-1)
+    assert not node.is_open

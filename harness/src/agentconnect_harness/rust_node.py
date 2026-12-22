@@ -283,10 +283,11 @@ class RustNode:
         await self.connected()
 
     async def stop(self) -> None:
+        """Stop without any flush, as the Python hosts' nodes do."""
         try:
             if self.native is not None:
                 native, self.native = self.native, None
-                await native.stop()
+                await native.stop(flush=0)
         finally:
             if self._recording is not None:
                 # The recorder awaits only its take, and a cancelled take

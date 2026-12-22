@@ -5,7 +5,10 @@ when the cluster's does."""
 from __future__ import annotations
 
 import asyncio
-from typing import cast, override
+import fcntl
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast, override
 
 import pytest
 
@@ -302,3 +305,102 @@ async def test_the_rust_nodes_api_takes_only_its_tokens(cluster: Cluster) -> Non
     with pytest.raises(ApiCallError) as refusal:
         await node.api("GET", "/v0/nowhere")
     assert refusal.value.status == 404
+
+
+def _lock_free(data_dir: Path) -> bool:
+    """Whether no node holds the data directory's lock."""
+    with (data_dir / "daemon.lock").open("rb") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def _hold_accepted(node: RustNode) -> tuple[list[dict[str, Any]], Callable[[], None]]:
+    """Hold back the relay's answers to ``node``'s sends: those held, and
+    what lets later ones through again."""
+    held: list[dict[str, Any]] = []
+
+    def hold(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "accepted":
+            return [frame]
+        held.append(frame)
+        return []
+
+    node.proxy.server_filters.append(hold)
+    return held, lambda: node.proxy.server_filters.remove(hold)
+
+
+async def _stopping_with_a_send_unanswered(
+    cluster: Cluster,
+) -> tuple[RustNode, asyncio.Future[None], list[dict[str, Any]], Callable[[], None]]:
+    """A node whose stop waits for a send the relay took but whose answer
+    is held back."""
+    (first, b), gid = await cluster.group(2)
+    a = cast("RustNode", first)
+    await a.idle()
+    held, release = _hold_accepted(a)
+    await a.send(gid, {"text": "last words"})
+    assert await b.wait_texts(gid, 1) == ["last words"]
+    await a.wait(lambda: bool(held))
+    assert a.native is not None
+    stopping = asyncio.ensure_future(a.native.stop())
+    done, _ = await asyncio.wait({stopping}, timeout=0.2)
+    assert not done, "the stop waits for the send"
+    return a, stopping, held, release
+
+
+async def test_a_rust_nodes_stop_waits_for_a_queued_send_while_its_api_answers(
+    cluster: Cluster,
+) -> None:
+    """The local API still answers while the stop waits, and the relay's
+    answer lets the stop end."""
+    a, stopping, held, release = await _stopping_with_a_send_unanswered(cluster)
+    assert (await a.status())["relay"]["connected"]
+    release()
+    for frame in held:
+        await a.proxy.inject(frame)
+    await asyncio.wait_for(stopping, 10)
+    await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)
+
+
+async def test_cancelling_a_stop_that_waits_for_another_leaves_that_one_alone(
+    cluster: Cluster,
+) -> None:
+    """The second stop waits for the first; cancelled, it ends alone: the
+    first still waits for its send, the local API answering, and ends with
+    the relay's answer."""
+    a, stopping, held, release = await _stopping_with_a_send_unanswered(cluster)
+    assert a.native is not None
+    second = asyncio.ensure_future(a.native.stop(flush=0))
+    done, _ = await asyncio.wait({stopping, second}, timeout=0.1)
+    assert not done, "both wait"
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert (await a.status())["relay"]["connected"]
+    assert not stopping.done()
+    release()
+    for frame in held:
+        await a.proxy.inject(frame)
+    await asyncio.wait_for(stopping, 10)
+    assert _lock_free(a.data_dir)
+
+
+async def test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped(
+    cluster: Cluster,
+) -> None:
+    """Cancelled during its flush, a stop goes on by itself, though the
+    relay's answer never came. Another stop waits for its end: the data
+    directory's lock is free by then."""
+    a, stopping, _held, _release = await _stopping_with_a_send_unanswered(cluster)
+    assert a.native is not None
+    assert not _lock_free(a.data_dir)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    await asyncio.wait_for(a.native.stop(), 10)
+    assert _lock_free(a.data_dir)
+    await a.native.stop()  # a stopped node's: nothing to wait for
+    await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)

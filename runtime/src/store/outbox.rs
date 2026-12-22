@@ -129,6 +129,17 @@ pub fn next(tx: &dyn Tx) -> Result<Option<OutboxRow>, StorageError> {
     Ok(found.into_iter().next())
 }
 
+/// Whether any row is queued: by its state only, so a row whose payload
+/// can't be read counts.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn any_queued(tx: &dyn Tx) -> Result<bool, StorageError> {
+    let found = tx.query("SELECT 1 FROM outbox WHERE state = 'queued' LIMIT 1", &[])?;
+    Ok(!found.is_empty())
+}
+
 /// A lane's name as Python's `str()` makes one of what SQLite answered.
 fn lane(v: &SqlValue) -> Result<Option<String>, StorageError> {
     Ok(match v {

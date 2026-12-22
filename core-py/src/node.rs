@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 #[cfg(feature = "test-hooks")]
 use agentconnect_core::clock::FakeClock;
@@ -33,7 +34,7 @@ use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::isolation::{self, SystemAccounts};
 use agentconnect_runtime::node::api::Isolation;
-use agentconnect_runtime::node::{Node as RustNode, NodeError, Options};
+use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
     url_origin,
@@ -43,6 +44,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde_json::{Map, Value};
+use tokio::sync::{oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DataDirLockedError, SchemaTooNewError};
@@ -212,6 +214,9 @@ pub struct Node {
     /// counts against the same caps. It holds the node, so it goes when the
     /// node does.
     router: Mutex<Option<Router<NativeTransport, NodeTimer>>>,
+    /// The stop under way or done, once [`Node::stop`] began one: `true`
+    /// once it ended. Its sender dropped without that is a stop that failed.
+    stop: Mutex<Option<watch::Receiver<bool>>>,
     /// The timer, on the clock a test drives (`_open_for_testing`);
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
@@ -291,6 +296,7 @@ impl Opening<'_> {
             server: Mutex::new(None),
             boundary: Mutex::new(None),
             router: Mutex::new(None),
+            stop: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             manual: None,
             #[cfg(feature = "test-hooks")]
@@ -668,23 +674,73 @@ impl Node {
         Ok(())
     }
 
-    /// Stop the node: its workers end, both databases close and the data
-    /// directory's lock is released, all before the awaitable resolves.
-    /// Stopping a stopped node does nothing.
-    fn stop<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        // Both taken under the server's lock, as `serve` reads them.
-        let (server, node) = {
-            let mut server = lock(&self.server);
-            (server.take(), lock(&self.node).take())
+    /// Stop the node (`Runtime.stop`): give queued sends up to `flush`
+    /// seconds to go out while the relay is connected, the local API still
+    /// answering meanwhile, then stop the API's server and the node: its
+    /// workers end, both databases close and the data directory's lock is
+    /// released, all before the awaitable resolves. What hasn't gone out
+    /// stays in the outbox for the next start. Stopping a stopped node does
+    /// nothing.
+    ///
+    /// Cancelled, the awaitable ends at once, and the stop goes on without
+    /// it: the rest of the flush is skipped, and every later step runs. So
+    /// the databases may still be open and the data directory locked when a
+    /// cancelled stop's caller goes on, where `Runtime.stop` ends only once
+    /// both are let go. A stop called while another is under way waits for
+    /// that one's end (its own `flush` counts for nothing): a host that cuts
+    /// the flush short cancels its stop, then awaits another. Cancelling
+    /// one that only waits changes nothing for the stop under way.
+    ///
+    /// Raises `ValueError` for a `flush` that is no length of time; none is
+    /// waited for at 0 or below.
+    #[pyo3(signature = (*, flush=STOP_FLUSH.as_secs_f64()))]
+    fn stop<'py>(&self, py: Python<'py>, flush: f64) -> PyResult<Bound<'py, PyAny>> {
+        // Refused before anything is taken: the node goes on.
+        let flush = if flush <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::try_from_secs_f64(flush)
+                .map_err(|_| PyValueError::new_err("flush must be a number of seconds"))?
         };
+        // Both taken under the server's lock, as `serve` reads them.
+        // Whether a stop is under way is read and set under it too: of two
+        // at once, one stops the node and the other waits for it.
+        let mut taken = lock(&self.server);
+        let mut stop = lock(&self.stop);
+        if let Some(ended) = stop.clone() {
+            // Let go before Python runs: it may give another thread the GIL.
+            drop((stop, taken));
+            return pyo3_async_runtimes::tokio::future_into_py(py, stop_ended(ended));
+        }
+        let (end, ended) = watch::channel(false);
+        *stop = Some(ended.clone());
+        let (server, node) = (taken.take(), lock(&self.node).take());
+        drop((stop, taken));
         // It holds the node: gone now, so the stop's last reference is the
         // node's own.
         drop(lock(&self.router).take());
         #[cfg(feature = "test-hooks")]
         let manual = self.manual.clone();
         let boundary = lock(&self.boundary).take();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // The server first: no request reaches a node that is stopping.
+        let (waiting, cancelled) = oneshot::channel::<()>();
+        // A task of its own: a cancelled awaitable drops its future, and a
+        // stop dropped part way would leave the workers running and the
+        // data directory locked.
+        rt().spawn(async move {
+            // The flush before the server: what the API answers meanwhile
+            // is as true as before the stop.
+            if let Some(node) = &node {
+                #[cfg(feature = "test-hooks")]
+                let flushed = flush_test_node(node, manual.as_deref(), flush);
+                #[cfg(not(feature = "test-hooks"))]
+                let flushed = node.flush(flush);
+                tokio::select! {
+                    () = flushed => {}
+                    _ = cancelled => {}
+                }
+            }
+            // Then the server, before the node: no request reaches a node
+            // whose workers are ending.
             if let Some(server) = server {
                 server.stop().await;
             }
@@ -700,7 +756,11 @@ impl Node {
             if let Some(boundary) = boundary {
                 let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
             }
-            Ok(())
+            end.send_replace(true);
+        });
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let _waiting = waiting; // dropped with this future: cancelled
+            stop_ended(ended).await
         })
     }
 
@@ -846,6 +906,15 @@ impl Node {
     }
 }
 
+/// Wait for the stop that `ended` tells of.
+async fn stop_ended(mut ended: watch::Receiver<bool>) -> PyResult<()> {
+    ended
+        .wait_for(|e| *e)
+        .await
+        .map(drop)
+        .map_err(|_| PyRuntimeError::new_err("the node's stop failed"))
+}
+
 /// Stop `node` and wait until nothing holds it: its databases close and the
 /// lock goes with the last reference.
 async fn stopped(node: Arc<Native>) {
@@ -856,7 +925,27 @@ async fn stopped(node: Arc<Native>) {
 /// How long a test node's stop may make no progress before its manual
 /// timer is moved to the next wait due.
 #[cfg(feature = "test-hooks")]
-const DRIVE_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+const DRIVE_TICK: Duration = Duration::from_millis(10);
+
+/// How long a test node's flush may last on the system's time before its
+/// manual timer is moved: a relay on this machine answers well within it,
+/// so the clock stands still unless a send isn't going out at all.
+#[cfg(feature = "test-hooks")]
+const FLUSH_DRIVE_TICK: Duration = Duration::from_secs(1);
+
+/// [`RustNode::flush`], for a node that may run on a test's clock, whose
+/// limit would otherwise never pass once the test only awaits the stop.
+#[cfg(feature = "test-hooks")]
+async fn flush_test_node(
+    node: &Arc<Native>,
+    manual: Option<&agentconnect_runtime::platform::ManualTimer>,
+    within: Duration,
+) {
+    match manual {
+        Some(manual) => manual.drive(node.flush(within), FLUSH_DRIVE_TICK).await,
+        None => node.flush(within).await,
+    }
+}
 
 /// [`stopped`], for a node that may run on a test's clock: its manual
 /// timer is driven while the stop is under way, so a wait on that clock in
@@ -876,7 +965,7 @@ async fn stop_test_node(
 impl Drop for Node {
     /// A node dropped without being stopped is stopped here, before the
     /// drop returns: no worker is left inside SQLCipher when the
-    /// interpreter exits.
+    /// interpreter exits. Queued sends aren't waited for.
     fn drop(&mut self) {
         if let Some(server) = lock(&self.server).take() {
             Python::attach(|py| py.detach(|| rt().block_on(server.stop())));
