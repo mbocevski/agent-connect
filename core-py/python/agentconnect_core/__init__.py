@@ -4,7 +4,8 @@ Errors from the core raise ``AgentConnectError``. An internal failure (a
 panic) raises ``CoreError``; the operation did not complete, and a
 ``Client`` reloads its group state from storage on next use.
 
-Names of the form ``_..._for_testing`` are test-only (seeded randomness, a
+Names of the form ``_..._for_testing`` are test-only, and only the test build
+has them (the ``test-hooks`` feature): seeded randomness, a
 settable clock) and must not be used in production.
 
 Discovery (SPEC 6.6, 13): ``verify_listing`` / ``sign_listing`` and

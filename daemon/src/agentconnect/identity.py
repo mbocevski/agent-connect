@@ -107,5 +107,7 @@ def open_core_client(
     private_file(path)
     secret = instance.to_secret_bytes()
     if testing:
-        return ac.Client._for_testing(str(path), secret, testing.derive("client"), db_key=db_key)
+        return ac.Client._seeded_for_testing(
+            str(path), secret, testing.derive("client"), db_key=db_key
+        )
     return ac.Client(str(path), secret, db_key=db_key)

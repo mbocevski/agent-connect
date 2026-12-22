@@ -105,7 +105,7 @@ class Joiner:
         instance = identity._create_instance_for_testing(rng.getrandbits(63), now)
         self.instance_id = instance.instance_id_hex
         self._secret = instance.to_secret_bytes()
-        self.client = ac.Client._for_testing(None, self._secret, rng.getrandbits(63))
+        self.client = ac.Client._seeded_for_testing(None, self._secret, rng.getrandbits(63))
         self.client._set_time_for_testing(now)
 
     def request(self, url: str, name: str = "replica") -> bytes:

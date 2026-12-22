@@ -18,7 +18,7 @@ PURPOSE = "Plan the offsite"
 def make_client(rng: random.Random, path: Path | None = None) -> ac.Client:
     identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = identity._create_instance_for_testing(seed=rng.getrandbits(64))
-    return ac.Client._for_testing(
+    return ac.Client._seeded_for_testing(
         None if path is None else str(path),
         instance.to_secret_bytes(),
         rng.getrandbits(64),

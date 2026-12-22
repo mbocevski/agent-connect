@@ -49,7 +49,7 @@ def grow(owner: ac.Client, gid: bytes, members: list[ac.Client], joiner: ac.Clie
 def member(rng: random.Random) -> tuple[ac.Identity, ac.Client]:
     """An identity and one client of it, at the fixed time."""
     identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
-    client = ac.Client._for_testing(
+    client = ac.Client._seeded_for_testing(
         None,
         identity._create_instance_for_testing(seed=rng.getrandbits(64)).to_secret_bytes(),
         rng.getrandbits(64),

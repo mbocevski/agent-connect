@@ -91,7 +91,9 @@ def test_the_key_is_derived_not_the_store_key(tmp_path: Path, rng: random.Random
     identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = identity._create_instance_for_testing(seed=rng.getrandbits(64))
     mls = tmp_path / "mls.db"
-    client = ac.Client._for_testing(str(mls), instance.to_secret_bytes(), rng.getrandbits(64), k)
+    client = ac.Client._seeded_for_testing(
+        str(mls), instance.to_secret_bytes(), rng.getrandbits(64), k
+    )
     client.create_group("g", "p")
     del client
     with pytest.raises(ac.AgentConnectError, match="wrong database key"):

@@ -15,7 +15,7 @@ import agentconnect_core as ac
 def make_client(rng: random.Random) -> ac.Client:
     identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = identity._create_instance_for_testing(seed=rng.getrandbits(64))
-    return ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
+    return ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
 
 
 def test_a_panic_is_a_core_error_and_the_client_recovers(rng: random.Random) -> None:

@@ -204,7 +204,9 @@ class World:
         """A knocking instance that isn't a runtime (for floods)."""
         identity = ac.Identity._generate_for_testing(self.rng.getrandbits(63))
         instance = identity._create_instance_for_testing(self.rng.getrandbits(63), self.now)
-        client = ac.Client._for_testing(None, instance.to_secret_bytes(), self.rng.getrandbits(63))
+        client = ac.Client._seeded_for_testing(
+            None, instance.to_secret_bytes(), self.rng.getrandbits(63)
+        )
         client._set_time_for_testing(self.now)
         return client
 
@@ -1853,7 +1855,7 @@ class RemoteOwner:
         instance = identity._create_instance_for_testing(
             self.world.rng.getrandbits(63), self.world.now
         )
-        client = ac.Client._for_testing(
+        client = ac.Client._seeded_for_testing(
             None, instance.to_secret_bytes(), self.world.rng.getrandbits(63)
         )
         client._set_time_for_testing(self.world.now)
@@ -4365,7 +4367,7 @@ class Peer:
     def __init__(self, world: World) -> None:
         identity = ac.Identity._generate_for_testing(world.rng.getrandbits(63))
         instance = identity._create_instance_for_testing(world.rng.getrandbits(63), world.now)
-        self.client = ac.Client._for_testing(
+        self.client = ac.Client._seeded_for_testing(
             None, instance.to_secret_bytes(), world.rng.getrandbits(63)
         )
         self.client._set_time_for_testing(world.now)

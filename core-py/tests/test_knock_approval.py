@@ -35,7 +35,7 @@ def same_view(a: ac.Client, b: ac.Client, gid: bytes) -> bool:
 def make_client(rng: random.Random, identity: ac.Identity | None = None) -> ac.Client:
     ik = identity or ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = ik._create_instance_for_testing(seed=rng.getrandbits(64), now=T0)
-    client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
+    client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
     client._set_time_for_testing(T0)
     return client
 
@@ -176,8 +176,8 @@ def test_generated_doors_follow_the_client_seed(rng: random.Random) -> None:
     seed = rng.getrandbits(64)
     ik = ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = ik._create_instance_for_testing(seed=rng.getrandbits(64), now=T0)
-    a = ac.Client._for_testing(None, instance.to_secret_bytes(), seed)
-    b = ac.Client._for_testing(None, instance.to_secret_bytes(), seed)
+    a = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), seed)
+    b = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), seed)
     da, db = a.generate_door(T0 + 3600), b.generate_door(T0 + 3600)
     assert (da.id, da.public_key) == (db.id, db.public_key)
     assert da.expires_at == T0 + 3600

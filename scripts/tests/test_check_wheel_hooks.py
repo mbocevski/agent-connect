@@ -96,7 +96,7 @@ def test_the_development_build_has_the_hooks() -> None:
     the names the check looks for are the ones that build exports."""
     for hook in (h for h in check.listed_hooks() if h.startswith(b"_")):
         name = hook.decode()
-        owners = (ac.Client, ac.DirectoryKey, ac.Node, ac._native)
+        owners = (ac.Client, ac.Door, ac.DirectoryKey, ac.Identity, ac.Node, ac._native)
         assert any(hasattr(owner, name) for owner in owners), name
 
 

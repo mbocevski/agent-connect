@@ -143,7 +143,7 @@ class Joiner:
         identity = identity or ac.Identity._generate_for_testing(rng.getrandbits(63))
         instance = identity._create_instance_for_testing(rng.getrandbits(63), now)
         self._secret = instance.to_secret_bytes()
-        self.client = ac.Client._for_testing(None, self._secret, rng.getrandbits(63))
+        self.client = ac.Client._seeded_for_testing(None, self._secret, rng.getrandbits(63))
         self.client._set_time_for_testing(now)
 
     def request(self, url: str, name: str = "bob") -> bytes:
@@ -2331,7 +2331,7 @@ def _introduced_by(
     )
     identity = ac.Identity._generate_for_testing(rng.getrandbits(63))
     instance = identity._create_instance_for_testing(rng.getrandbits(63), owner.now)
-    b = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
+    b = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(63))
     store = owner.engine.store
     gid = b64(rng.randbytes(16))
     store.add_group(GroupRow(gid, "pair", "", {}, "none", "active", False, None, 0, 0, 0, 0))

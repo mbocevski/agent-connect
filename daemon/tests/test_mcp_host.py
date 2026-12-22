@@ -496,7 +496,7 @@ def panic():
     bits = random.SystemRandom().getrandbits
     identity = ac.Identity._generate_for_testing(bits(64))
     instance = identity._create_instance_for_testing(seed=bits(64))
-    client = ac.Client._for_testing(None, instance.to_secret_bytes(), bits(64))
+    client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), bits(64))
     try:
         client._panic_for_testing()
     except ac.CoreError:

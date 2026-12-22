@@ -21,7 +21,7 @@ T0 = 1_792_497_600
 def make_client(rng: random.Random) -> ac.Client:
     identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = identity._create_instance_for_testing(seed=rng.getrandbits(64), now=T0)
-    client = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
+    client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
     client._set_time_for_testing(T0)
     return client
 

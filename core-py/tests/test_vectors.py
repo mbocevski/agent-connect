@@ -89,7 +89,7 @@ def test_join_request_vectors(rng: random.Random) -> None:
     v = load("join-requests.json")
     identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
     instance = identity._create_instance_for_testing(seed=rng.getrandbits(64))
-    verifier = ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
+    verifier = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
     verifier._set_time_for_testing(v["now"])
     inv = v["invite"]
     invite = ac.Invite.from_parts(
@@ -142,7 +142,7 @@ def test_a_joiner_signs_and_a_stripped_request_is_refused(rng: random.Random) ->
     def client() -> ac.Client:
         identity = ac.Identity._generate_for_testing(rng.getrandbits(64))
         instance = identity._create_instance_for_testing(seed=rng.getrandbits(64))
-        return ac.Client._for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
+        return ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), rng.getrandbits(64))
 
     inviter, joiner = client(), client()
     inviter.create_group("Ops", "Deploys")
