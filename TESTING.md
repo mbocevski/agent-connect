@@ -539,7 +539,11 @@ scenarios are in `harness/tests/`.
   embedded host the node's recording adapter sits in front of the callback
   adapter, so a scenario's assertions hold on both, and `node.handled`
   records what reached user code; `node.sdk` is the SDK client. A scenario
-  that is about one host itself carries `@pytest.mark.hosts("daemon")`.
+  that is about one host itself carries `@pytest.mark.hosts("daemon")`, and
+  is listed in `agentconnect_harness/python_nodes.py`: it then runs on the
+  host as it ships (`[daemon]`, `[embedded]`), where every other scenario
+  runs on the Python runtime, which its name says (`[python-daemon]`,
+  `[python-embedded]`).
   The contract tests in `daemon/tests` take the `runtime_api` fixture, the
   runtime under test's public surface, on the `python` and `rust` runtimes;
   `scripts/classify_tests.py` keeps `daemon/tests/contract.toml`, the list

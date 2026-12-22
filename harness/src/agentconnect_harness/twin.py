@@ -168,6 +168,7 @@ class Twin:
                 random.Random(self.seed),  # noqa: S311 - a test seed
                 host=host,
                 start=self.start,
+                python_nodes=True,
             )
             try:
                 await scenario(cluster)
