@@ -14,7 +14,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, core_of
 from agentconnect_harness.rust_node import RustNode
 
 pytestmark = pytest.mark.rust_wired
@@ -32,15 +32,6 @@ def _status(node: Node, group_id: str) -> str | None:
     return None if group is None else group.status
 
 
-def _core_of(node: Node) -> ac.Client:
-    """The stopped ``node``'s core, opened from its files and keys."""
-    keys = FileKeystore(_data_dir(node) / "keys")
-    instance, db_key = keys.get("instance"), keys.get("db_key")
-    assert instance is not None
-    assert db_key is not None
-    return ac.Client(str(_data_dir(node) / "mls.sqlite3"), instance, db_key)
-
-
 async def test_a_commit_built_and_never_recorded_blocks_nothing_after_a_restart(
     cluster: Cluster,
 ) -> None:
@@ -51,7 +42,7 @@ async def test_a_commit_built_and_never_recorded_blocks_nothing_after_a_restart(
     await cluster.invite(a, b, gid)
     raw = base64.urlsafe_b64decode(gid + "==")
     await b.stop()
-    core = _core_of(b)
+    core = core_of(b)
     core.update(raw)
     assert core.has_pending_commit(raw)
     del core  # its file is the node's again
@@ -70,7 +61,7 @@ async def test_a_commit_built_and_never_recorded_blocks_nothing_after_a_restart(
 def _pending_welcomes(node: Node) -> int:
     """The Welcomes the stopped ``node``'s core has joined by and its host
     hasn't recorded."""
-    return sum(1 for e in _core_of(node).journal_pending() if e["welcome"])
+    return sum(1 for e in core_of(node).journal_pending() if e["welcome"])
 
 
 def _on_the_store(node: Node, sql: str, *params: str) -> None:

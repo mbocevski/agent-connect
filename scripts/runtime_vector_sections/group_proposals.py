@@ -26,6 +26,7 @@ from unittest import mock
 import agentconnect_core as ac
 from agentconnect.relay import NotConnectedError, RelayError
 from agentconnect.runtime import groups as groups_module
+from agentconnect.runtime.engine import TransientError
 from agentconnect.runtime.groups import GroupService
 from agentconnect.store import GroupRow, OutboxRow
 
@@ -133,7 +134,12 @@ def _service(script: _Script) -> Any:
     async def on_group_refused(group_id: str, code: str) -> None:
         script.call(f"on_group_refused:{group_id}:{code}")
 
+    def refused_for_now(seq: int, group_id: str, code: str) -> None:
+        script.call(f"refused_for_now:{seq}:{group_id}:{code}")
+        raise TransientError(group_id, code)
+
     engine = types.SimpleNamespace(
+        _refused_for_now=refused_for_now,
         mailbox=MAILBOX,
         store=types.SimpleNamespace(update_outbox=update_outbox),
         _request=request,

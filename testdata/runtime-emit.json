@@ -25,6 +25,7 @@
 "listing_marks_full",
 "message_failed",
 "message_held",
+"mismatch_leave",
 "owner_domain_check_failed",
 "owner_domain_revoked",
 "owner_succeeded",

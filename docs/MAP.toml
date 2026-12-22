@@ -144,6 +144,7 @@ exclude = [
     "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
+    "daemon/src/agentconnect/runtime/mismatch_leave.py",
 ]
 docs = ["docs/sdk.md", "docs/adr/005-deployment-modes.md"]
 
@@ -171,6 +172,7 @@ code = [
     "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
+    "daemon/src/agentconnect/runtime/mismatch_leave.py",
     "daemon/src/agentconnect/succession_notices.py",
 ]
 docs = ["docs/groups.md"]
@@ -313,6 +315,7 @@ paths = [
     "daemon/src/agentconnect/runtime/forkwatch.py",
     "daemon/src/agentconnect/runtime/floor.py",
     "daemon/src/agentconnect/runtime/sas.py",
+    "daemon/src/agentconnect/runtime/mismatch_leave.py",
     "daemon/src/agentconnect/succession_notices.py",
     "core/src/policy.rs",
 ]

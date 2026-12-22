@@ -1144,6 +1144,7 @@
 "test_cli_commands.py::test_the_group_commands_take_ids_that_start_with_a_dash" = ""
 "test_cli_commands.py::test_the_kill_switch_ends_a_rules_connections" = ""
 "test_cli_commands.py::test_the_preview_shows_every_part_and_the_routing" = ""
+"test_cli_commands.py::test_the_reporter_sees_how_the_leave_went" = ""
 "test_cli_commands.py::test_transcript" = ""
 "test_cli_commands.py::test_trust_claim_domain_sets_shows_and_clears_the_claim" = ""
 "test_cli_commands.py::test_trust_connections_lists_what_rules_made" = ""

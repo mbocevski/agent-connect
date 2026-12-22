@@ -70,6 +70,7 @@ from agentconnect import log
 from agentconnect.backoff import Backoff
 from agentconnect.relay import RelayError, b64, group_delete_frame, unb64
 from agentconnect.runtime.engine import (
+    RETRYABLE_RELAY_ERRORS,
     TRANSFER_TIMEOUT_SECS,
     UNCHANGED,
     UPDATE_AFTER_MESSAGES,
@@ -81,6 +82,7 @@ from agentconnect.runtime.engine import (
     new_msg_id,
     no_winner_key,
 )
+from agentconnect.runtime.mismatch_leave import MismatchLeaves
 from agentconnect.store import GroupRow, MemberRow, OutboxRow
 from agentconnect.tasks import cancel_and_wait
 
@@ -399,6 +401,7 @@ class GroupService:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
         self._wake = asyncio.Event()
+        self.mismatch_leaves = MismatchLeaves(engine)
         # Between tries of an invite revocation the relay refused for now.
         self._revoke_backoff = Backoff(base=1.0, cap=300.0, rng=engine.options.backoff_rng)
 
@@ -1001,7 +1004,10 @@ class GroupService:
         # for: they are told now, as its record goes with the old membership.
         mismatch = self._kv(f"sas_mismatch/{group_id}")
         if mismatch:
-            await e.emit(group_id, "sas_mismatch", **json.loads(mismatch))
+            told = json.loads(mismatch)
+            told.pop("at", None)
+            await e.emit(group_id, "sas_mismatch", **told)
+        self.mismatch_leaves.forget(group_id)
         await e._drop_group_holds(group_id)
         e.store.delete_group_data(group_id)
         e.store.forget_group_introductions(group_id)
@@ -1201,6 +1207,9 @@ class GroupService:
         except RelayError as err:
             # A stale proposal: the next commit we process triggers a resend.
             LOG.info("proposal_failed", code=err.code)
+            if err.code in RETRYABLE_RELAY_ERRORS:
+                # Not now: the same proposal again after a backoff.
+                e._refused_for_now(row.seq, group.group_id, err.code)
             await e.on_group_refused(group.group_id, err.code)
             return "failed"
         return "done"
@@ -1515,12 +1524,15 @@ class GroupService:
         last_owner = self._is_last_owner_instance(group)
         new_owner = self._next_owner(group) if last_owner else None
 
+        alone = len(self._client.members(unb64(group_id))) == 1
+
         async def body() -> str:
-            if new_owner is None:
-                self._propose_own_leave(group_id)
+            leaves = new_owner is None and not alone
+            if leaves:
+                self.mismatch_leaves.begin(group_id, self._now())
             # And nothing it received before that the agent hasn't got yet.
             e.drop_waiting(group_id, "sas_mismatch")
-            await self.gone(group_id, "left", keep_core=new_owner is not None, confirmed=False)
+            await self.gone(group_id, "left", keep_core=not alone, confirmed=False)
             e.store.update_group(group_id, out_of_sync=True, out_of_sync_reason="sas_mismatch")
             data: dict[str, Any] = {"epoch": current}
             if run is not None:
@@ -1529,7 +1541,8 @@ class GroupService:
                 await e.emit(group_id, "sas_mismatch", **data)
             else:
                 data["transfer"] = {"new_owner": new_owner, "confirmed": False}
-                e.store.kv_set(f"sas_mismatch/{group_id}", json.dumps(data))
+                kept = {**data, "at": self._now()}
+                e.store.kv_set(f"sas_mismatch/{group_id}", json.dumps(kept))
             return "left"
 
         await e._apply("sas_mismatch", body)
@@ -1564,8 +1577,10 @@ class GroupService:
             data = json.loads(kept)
             data["transfer"]["confirmed"] = confirmed
             again = e.joined_again(group_id)
-            if confirmed and not again:
-                self._propose_own_leave(group_id)
+            leaves = confirmed and not again
+            if leaves:
+                self.mismatch_leaves.begin(group_id, int(data.get("at", self._now())))
+            data.pop("at", None)
             e.store.kv_delete(f"sas_mismatch/{group_id}")
             await e.emit(group_id, "sas_mismatch", **data)
 
@@ -1573,7 +1588,7 @@ class GroupService:
                 with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
                     self._client.delete_group(unb64(group_id))
 
-            if not again:
+            if not again and not leaves:
                 e._defer(forget)
             return "left"
 
@@ -1656,31 +1671,6 @@ class GroupService:
         LOG.info("ownership_transfer", confirmed=confirmed)
         return bool(confirmed)
 
-    def _propose_own_leave(self, group_id: str) -> None:
-        """Queue a self-Remove proposal when SPEC 9.2 allows one."""
-        e = self._engine
-        gid = unb64(group_id)
-        try:
-            # The envelope's epoch is what the relay and the members check
-            # the proposal against: no proposal, rather than one at 0, when
-            # it can't be read. Read first, so the core makes none unsent.
-            epoch = int(self._client.epoch(gid))
-            proposal = self._client.propose_leave(gid)
-        except (ac.AgentConnectError, ac.CoreError) as err:
-            LOG.info("sas_mismatch_no_proposal", reason=str(err)[:60])
-            return
-        msg_id = new_msg_id()
-        env = {
-            "v": 0,
-            "kind": "proposal",
-            "group_id": group_id,
-            "epoch": epoch,
-            "msg_id": msg_id,
-            "sender": e.mailbox,
-            "ct": b64(proposal),
-        }
-        e._enqueue("frame", None, {"frame": {"t": "send", "env": env}, "msg_id": msg_id})
-
     # -- the view -------------------------------------------------------------
 
     @staticmethod
@@ -1729,6 +1719,7 @@ class GroupService:
             "delivery_held": self._engine.unavailable(group_id) is not None,
             "trust_state": self.trust_state(group_id),
             "leaving": self.leave_state(group_id),
+            "mismatch_leave": self.mismatch_leaves.view(group_id),
             "policy_summary": {
                 "invite": policy.get("invite"),
                 "remove": policy.get("remove"),

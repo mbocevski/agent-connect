@@ -13,8 +13,9 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
 from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
+from agentconnect.relay import unb64
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
-from agentconnect_harness.cluster import Cluster, Node, advance_until, status
+from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of, status
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
@@ -131,6 +132,11 @@ async def test_an_unconfirmed_transfer_still_deletes(
     assert alert.data["transfer"] == {"new_owner": b.me, "confirmed": False}
     # Nothing reached b: the group stays as it was there.
     assert owner(b, gid) == a.me
+    # An owner's last instance can't leave: no leave is tried, nothing is kept.
+    assert _info(a, gid).get("mismatch_leave") is None
+    await a.stop()
+    with pytest.raises(ac.AgentConnectError):
+        core_of(a).epoch(unb64(gid))
 
 
 async def _nothing_passes(a: Node, b: Node, gid: str, other: str, text: str) -> None:

@@ -186,7 +186,9 @@ everyone to leave; leaving is the human's decision) and the delivery events
 `delivery_resumed`, [config.md](config.md#several-adapters)) and
 `group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing)),
 and `succession_vote` and `owner_succeeded` ([owner
-succession](groups.md#owner-succession)); the human token sees them.
+succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave
+after a short-code mismatch ended,
+[groups.md](groups.md#after-a-short-code-mismatch)); the human token sees them.
 
 `relay_misbehaviour` reports something a conforming relay doesn't do; both
 tokens see it. Its `reason` is, for example, `routing_mismatch`,
@@ -426,7 +428,7 @@ Response:
 
 ### `GET /v0/groups/{gid}`
 
-One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)).
+One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)).
 
 Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
@@ -455,6 +457,10 @@ Response:
   "leaving": {
     "since": int,
     "blocked": bool
+  } | null,
+  "mismatch_leave": {
+    "state": str,
+    "until": int
   } | null,
   "policy_summary": {
     "invite": str | null,

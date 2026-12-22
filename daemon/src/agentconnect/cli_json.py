@@ -32,6 +32,7 @@ GROUP_VIEW: dict[str, Any] = {
     },
     "verified_summary": "str",
     "leaving": Opt({"since": "int", "blocked": "bool"}),
+    "mismatch_leave": Opt({"state": "str", "until": "int"}),
     "policy_summary": {
         "invite": Opt("str"),
         "remove": Opt("str"),
@@ -420,6 +421,7 @@ SCHEMAS: dict[str, Any] = {
         "ownership_transfer": Opt(
             {"new_owner": "str", "new_owner_name": Opt("str"), "confirmed": "bool"}
         ),
+        "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
     "leave": {"group_id": "str", "status": "str"},
     "stay": {"group_id": "str", "status": "str"},

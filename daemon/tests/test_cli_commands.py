@@ -932,6 +932,7 @@ def test_verify_no_reports_the_mismatch_and_handover(fake: Fake) -> None:
         "group_id": GID,
         "status": "left",
         "ownership_transfer": {"new_owner": BOB, "confirmed": True, "new_owner_name": "bob"},
+        "mismatch_leave": None,
     }
     assert conforms(out, SCHEMAS["verify (mismatch)"])
     assert fake.posts("/mismatch")[0] == (True, {"run": RUN})
@@ -951,6 +952,30 @@ def test_verify_no_unconfirmed_handover_and_non_owner(fake: Fake) -> None:
     out = fake.json("verify", GID, input="n\ny\n")[1]
     assert out["ownership_transfer"] is None
     assert conforms(out, SCHEMAS["verify (mismatch)"])
+
+
+@pytest.mark.parametrize(
+    ("state", "said"),
+    [
+        ("pending", "leaving: tried until"),
+        ("through", "the group has removed you"),
+        ("timed_out", "did NOT get through in 24 hours: ask the owner"),
+        ("cannot_follow", "did NOT get through: ask the owner"),
+        ("no_owner", "must create it again"),
+    ],
+)
+def test_the_reporter_sees_how_the_leave_went(fake: Fake, state: str, said: str) -> None:
+    sas_routes(fake)
+    fake.routes["GET /v0/events?after=9"] = {"events": []}
+    fake.routes["GET /v0/events?after=0"] = mismatch_event(None)
+    shown = fake.routes[f"GET /v0/groups/{GID}"]
+    leave = {"state": state, "until": 1_800_000_000}
+    fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "mismatch_leave": leave}
+    assert said in fake.run("verify", GID, input="n\ny\n").stdout
+    out = fake.json("verify", GID, input="n\ny\n")[1]
+    assert out["mismatch_leave"] == leave
+    assert conforms(out, SCHEMAS["verify (mismatch)"])
+    assert said in fake.run("groups", "show", GID).stdout
 
 
 # -- leave, send, events, errors ------------------------------------------------------------

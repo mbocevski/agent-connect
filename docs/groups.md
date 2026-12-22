@@ -416,7 +416,7 @@ member first (`agentconnect group transfer`, human token; see
 [Changing roles and the policy](#changing-roles-and-the-policy)); `leave`
 answers `403 forbidden` until then. One of several instances of the owner
 may leave. After a short-code mismatch the owner's last instance hands
-ownership over on its own before it deletes its state (SPEC
+ownership over on its own before it leaves (SPEC
 [§11](../SPEC.md#11-short-authentication-string-sas)). The group is `left`
 from the moment you report the mismatch, also while the hand-over waits for
 the relay: the agent can't send to it and gets nothing from it. That
@@ -428,7 +428,35 @@ ones with the reason `sas_mismatch`. After an ordinary leave, what was
 received before it still reaches the agent. If the daemon
 stops or crashes meanwhile, it finishes at the next start. You get the
 `sas_mismatch` alert once the hand-over is over, or as soon as you rejoin the
-group, if that comes first.
+group, if that comes first. If the hand-over isn't confirmed, no leave is
+tried and the group's state is deleted at once.
+
+### After a short-code mismatch
+
+Your agent is cut off as soon as you report the mismatch. The other members
+still count this instance in the group until one of them commits its removal,
+so the daemon goes on asking for that: it proposes the leave again after every
+commit of the group, and after a relay error that may pass or a lost
+connection. For this alone it keeps the group's MLS state. It takes in the
+group's commits with every check a member makes, opens no message, and tells
+your agent nothing.
+
+It ends in one of these ways, and the state is deleted then. You get a
+`mismatch_leave` event, and `mismatch_leave` in `GET /v0/groups/{gid}` and
+`agentconnect groups show <group>` keeps the `state`:
+
+| `state` | Meaning |
+|---|---|
+| `pending` | Still tried, until `until` at the latest: 24 hours after your report. A restart doesn't extend it. |
+| `through` | The group removed this instance. |
+| `timed_out` | The 24 hours passed first. |
+| `cannot_follow` | A commit arrived that this instance can't follow or that breaks the group's policy, so it can't propose any more. |
+| `no_owner` | This instance became the owner's last one meanwhile and could hand the group to nobody. The members must create the group again. |
+
+After `timed_out` and `cannot_follow` the others may still list you: tell the
+owner over a channel you trust. Right before its first proposal the daemon
+also tells the members that it is leaving (`control.leave`). That message
+alone removes nobody.
 
 Two cases end a leave without a commit, and the leaver can tell:
 
@@ -612,11 +640,12 @@ identity of the member that made the commit.
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
 | `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession). `code` is `not_permitted` when the core refused it as it was built. |
 
-Two more events go to the human token only, never to the agent:
+Three more events go to the human token only, never to the agent:
 
 | Event | Data | When |
 |---|---|---|
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
+| `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |
 | `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes the commit carried. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |
 
 ### A group the relay deleted
