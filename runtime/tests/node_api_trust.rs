@@ -40,6 +40,7 @@ use agentconnect_runtime::store::policy::AuditKeep;
 use agentconnect_runtime::tokens::{
     API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
 };
+use agentconnect_runtime::trust::OPEN_DOOR_SENTENCE;
 use agentconnect_runtime::violations::MAX_AUDIT_ROWS;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -546,7 +547,7 @@ fn opened_with_rules() -> (tempfile::TempDir, Native, String, String) {
 
 macro_rules! human {
     ($node:expr, $token:expr) => {{
-        let presented = Presented::new($token.clone());
+        let presented = Presented::new($token.to_string());
         let access = Access {
             human: true,
             restricted: false,
@@ -1882,4 +1883,228 @@ async fn a_lapsed_rule_connection_ends_before_any_delivery() {
         .unwrap();
     assert_eq!(ending, [[txt("lifetime")]]);
     node.stop().await;
+}
+
+// -- the open door (ADR-007 Decision 6) ---------------------------------------------
+
+const DIRECTORY: &str = "directory.example.org";
+
+/// A node over the fixture in `isolation`, and its human's token.
+fn opened_in(isolation: Isolation) -> (tempfile::TempDir, Native, String) {
+    let (dir, node, human) = open();
+    node.set_isolation(isolation).unwrap();
+    (dir, node, human)
+}
+
+/// The mode on, with a restricted tier to serve.
+const TIERED: Isolation = Isolation {
+    rules_active: true,
+    serves_restricted: true,
+};
+
+/// An open rule `name` on the listing `fields` name.
+fn open_rule(name: &str, fields: &Value) -> Value {
+    json!({"action": "create", "name": name, "kind": "open", "fields": fields})
+}
+
+fn listing_of(name: &str) -> Value {
+    json!({"directory": DIRECTORY, "name": name})
+}
+
+/// The human's preview of `body`: what the rule would be, or the refusal's
+/// status and code.
+fn preview(node: &Native, token: &str, body: &Value) -> Result<Value, (u16, String)> {
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_rule_preview(&human, &Json::from(body))
+        .map(|answer| Value::from(&answer))
+        .map_err(|e| (e.status, e.code))
+}
+
+/// Preview `body` and commit what was shown.
+fn commit(node: &Native, token: &str, mut body: Value) {
+    let shown = preview(node, token, &body).unwrap();
+    body["hash"] = shown["hash"].clone();
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    node.trust_rule_commit(&human, &Json::from(&body)).unwrap();
+}
+
+fn refused_with(status: u16, code: &str) -> Result<Value, (u16, String)> {
+    Err((status, code.to_owned()))
+}
+
+#[tokio::test]
+async fn a_listing_with_the_open_door_sentence_takes_an_open_rule() {
+    let (_dir, node, token) = opened_in(TIERED);
+    let content = json!({
+        "name": "Helper",
+        "description": format!("A helpful agent. {OPEN_DOOR_SENTENCE}"),
+    });
+    run_sql(
+        &node,
+        &[(
+            "INSERT INTO listings (directory, name, state, content, token, \
+             token_expires_at, created_at, updated_at) \
+             VALUES (?, 'helper', 'published', ?, '{}', ?, ?, ?)",
+            vec![
+                txt(DIRECTORY),
+                txt(&content.to_string()),
+                SqlValue::Integer(START + 86_400),
+                SqlValue::Integer(START),
+                SqlValue::Integer(START),
+            ],
+        )],
+    );
+    let shown = preview(&node, &token, &open_rule("door", &listing_of("helper"))).unwrap();
+    assert_eq!(shown["after"]["kind"], "open");
+}
+
+#[tokio::test]
+async fn an_open_rule_names_one_listing() {
+    let (_dir, node, token) = opened_in(TIERED);
+    for fields in [
+        json!({}),
+        json!({"directory": DIRECTORY}),
+        json!({"directory": DIRECTORY, "name": "Not A Name"}),
+        json!({"directory": "", "name": "helper"}),
+        json!({"directory": DIRECTORY, "name": "helper", "more": 1}),
+        json!({"directory": format!("{DIRECTORY}/a"), "name": "helper"}),
+    ] {
+        assert_eq!(
+            preview(&node, &token, &open_rule("door", &fields)),
+            refused_with(400, "bad_request"),
+            "{fields}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_open_rule_needs_a_restricted_endpoint_and_the_mode() {
+    let body = open_rule("door", &listing_of("helper"));
+    let (_dir, node, token) = opened_in(Isolation {
+        rules_active: true,
+        serves_restricted: false,
+    });
+    assert_eq!(
+        preview(&node, &token, &body),
+        refused_with(409, "no_restricted_endpoint")
+    );
+    // With both missing, the mode is what is said.
+    let (_dir, node, token) = opened_in(Isolation::default());
+    assert_eq!(
+        preview(&node, &token, &body),
+        refused_with(409, "needs_isolation")
+    );
+}
+
+#[tokio::test]
+async fn one_open_rule_per_listing() {
+    let (_dir, node, token) = opened_in(TIERED);
+    commit(&node, &token, open_rule("door", &listing_of("helper")));
+    assert_eq!(
+        preview(&node, &token, &open_rule("door-2", &listing_of("helper"))),
+        refused_with(409, "listing_has_open_rule")
+    );
+    // Another listing may have its own.
+    let shown = preview(&node, &token, &open_rule("door-3", &listing_of("other"))).unwrap();
+    assert_eq!(shown["after"]["fields"]["name"], "other");
+}
+
+/// `rule_changed` and `rules_inert` are the human's: the agent's events
+/// never show them.
+#[tokio::test]
+async fn the_agent_never_reads_a_rules_events() {
+    let (_dir, node, token) = opened_in(TIERED);
+    commit(&node, &token, open_rule("door", &listing_of("helper")));
+    let inert = {
+        let (dir, node, human) = opened_in(Isolation::default());
+        run_sql(
+            &node,
+            &[rule_row(
+                "door",
+                "open",
+                r#"{"directory": "directory.example.org", "name": "door"}"#,
+            )],
+        );
+        let node = Arc::new(node);
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        (dir, node, human)
+    };
+    for (node, token, kind) in [
+        (&node, &token, "rule_changed"),
+        (&*inert.1, &inert.2, "rules_inert"),
+    ] {
+        let kinds = |caller: &Caller<'_>| -> Vec<String> {
+            let answer = Value::from(&node.events(caller, None, None).unwrap());
+            answer["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["type"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(!kinds(&Caller::Agent).iter().any(|k| k == kind), "{kind}");
+        let (presented, access, peer) = human!(node, token);
+        let Ok(human) = node.admit(Some(&presented), access, peer) else {
+            panic!("the human");
+        };
+        assert!(kinds(&human).iter().any(|k| k == kind), "{kind}");
+    }
+    inert.1.stop().await;
+}
+
+/// An unpin narrows: it works outside the mode and moves nothing, also when
+/// another rule's connection that the pin still covers has settled.
+#[tokio::test]
+async fn an_unpin_outside_the_mode_moves_nothing() {
+    let (_dir, node, token) = opened_in(Isolation::default());
+    let group = json_file("data-dir.json")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = "ac:v0:ujwHzMoHGPoKqtYXPxMTyjfCSkCUzCuOVbYDUDaIDeE";
+    let entries = |ids: &[&str]| {
+        let entries: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"identity": id, "label": null}))
+            .collect();
+        json!({ "entries": entries })
+    };
+    run_sql(
+        &node,
+        &[
+            rule_row("pinned", "pinned", &entries(&[PEER, other]).to_string()),
+            (
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at, status) VALUES ('r1', 'i1', ?, '', ?, \
+                 'Bo', 'm', 0, 'approved')",
+                vec![txt(&group), txt(PEER)],
+            ),
+            (
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at) VALUES (?, ?, 'partners', 'pinned', \
+                 'join', 'r1', 'h', ?)",
+                vec![txt(&group), txt(PEER), SqlValue::Integer(START)],
+            ),
+        ],
+    );
+    let unpin = json!({"action": "change", "name": "pinned", "fields": entries(&[PEER])});
+    let shown = preview(&node, &token, &unpin).unwrap();
+    assert_eq!(
+        (&shown["widens"], &shown["moves"]),
+        (&json!(false), &json!([]))
+    );
+    commit(&node, &token, unpin);
+    let rules = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT rule FROM auto_connections", &[]))
+        .unwrap();
+    assert_eq!(rules, [[txt("partners")]]);
 }

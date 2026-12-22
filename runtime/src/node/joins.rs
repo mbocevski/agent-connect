@@ -879,6 +879,50 @@ mod tests {
         w.node.stop().await;
     }
 
+    /// A join whose rule is withdrawn before its Add is built goes back to
+    /// the human. Their approval then is theirs, not the rule's: the Add is
+    /// built and the joiner is an unverified member, connected by nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_humans_approval_after_a_withdrawn_rule_is_not_the_rules() {
+        let w = world("withdrawn-then-human");
+        approved(&w, "r1", true, true);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        w.node
+            .tx(|tx| {
+                trust::add_auto(
+                    tx,
+                    &trust::AutoConnection {
+                        group_id: group.clone(),
+                        identity: "ac:v0:jo".into(),
+                        rule: "friends".into(),
+                        anchor: "pinned".into(),
+                        via: "join".into(),
+                        request_id: "r1".into(),
+                        rule_hash: "h".into(),
+                        approved_at: now - 10,
+                        ..trust::AutoConnection::default()
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+        build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert_eq!(status(&w, "r1"), "pending");
+
+        let token = "the-human-token";
+        let digest = crate::tokens::HumanDigest::new(token);
+        let human = digest.admit(token).unwrap();
+        w.node.approve(&human, "r1", None).unwrap();
+        assert_eq!(status(&w, "r1"), "approving");
+        assert!(build_join_add(&w.node, &w.group, "r1").is_ok());
+        let trust = w
+            .node
+            .tx(|tx| crate::node::decide::trust_of(tx, &group, "ac:v0:jo", false))
+            .unwrap();
+        assert_eq!(trust, ("unverified".to_owned(), None));
+        w.node.stop().await;
+    }
+
     /// The first seam an Add reaches is the one it names: a later one doesn't
     /// replace it.
     #[tokio::test(flavor = "current_thread")]

@@ -2341,14 +2341,16 @@ note = ""
 ["test_join_ledger.py::test_a_crash_after_the_record_keeps_the_approval_once"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::a_restart_after_the_record_keeps_the_approval_once",
+]
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_crash_around_failing_a_message_records_it_once",
     "testdata/runtime-join-record.json",
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
 ]
-note = "a crash after the record (the failpoint after its transaction) must keep the approval once on restart; only the record being one transaction is pinned, and the restart scenario runs on the Python hosts only"
+note = ""
 
 ["test_join_ledger.py::test_a_failed_record_leaves_no_ledger_entry"]
 area = "join_ledger"
@@ -2516,14 +2518,17 @@ note = ""
 ["test_join_ledger.py::test_a_join_rule_withdrawn_before_the_add_is_built_goes_back_to_the_human"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/joins.rs::the_humans_approval_after_a_withdrawn_rule_is_not_the_rules",
+    "runtime/src/node/joins.rs::a_withdrawn_rule_hands_the_join_back_and_that_is_kept",
+]
 candidates = [
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "testdata/join-requests.json",
     "harness/tests/test_daemon_flows.py::test_join_approval_rules",
 ]
-note = "a join whose rule is withdrawn before its Add is built must go back to the human, and the human's later approval must leave the member unverified; the last part is unpinned"
+note = ""
 
 ["test_join_ledger.py::test_a_join_undone_twice_queues_one_removal"]
 area = "join_ledger"
@@ -3018,14 +3023,16 @@ note = "A left group has no room answer, and approving with no room answer goes 
 ["test_join_ledger.py::test_an_introduced_joiner_is_approved_on_an_or_introduced_invite"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::an_introduced_joiner_is_approved_and_kept_after_the_add",
+]
 candidates = [
     "core/tests/join_request_sig.rs::a_joiner_signs_and_the_inviter_accepts_it",
     "core/tests/join_request_sig.rs::a_signature_for_another_invite_fails",
     "harness/tests/test_join_replay.py::test_a_flooded_invite_tells_the_human_and_not_the_agent",
 ]
-note = "an introduced joiner on an or_introduced invite must be approved, and the check after the commit must keep it; that check is not on the node yet"
+note = ""
 
 ["test_join_ledger.py::test_an_introduced_joiner_waits_on_an_ordinary_pinned_only_invite"]
 area = "join_ledger"
@@ -3075,14 +3082,14 @@ note = ""
 ["test_join_ledger.py::test_an_unpin_outside_the_mode_moves_nothing"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/node_api_trust.rs::an_unpin_outside_the_mode_moves_nothing"]
 candidates = [
     "harness/tests/test_fail_alone.py::test_a_malformed_floor_grant_moves_nothing",
     "runtime/tests/join_add.rs::a_store_or_keystore_failure_is_reported_as_it_is_and_nothing_is_added",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
 ]
-note = "A narrowing change working outside the mode is pinned by the trust service gate scenario; missing: an unpin's preview has no moves and doesn't widen, even when another rule's connection the pin still covers has settled since the pin."
+note = ""
 
 ["test_join_ledger.py::test_an_unsigned_approval_an_older_daemon_stored_fails_at_start"]
 area = "join_ledger"
@@ -3157,14 +3164,16 @@ note = ""
 ["test_join_ledger.py::test_auto_approve_survives_a_failure_after_the_record"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::a_restart_after_the_record_keeps_the_approval_once",
+]
 candidates = [
     "testdata/runtime-join-record.json",
     "core/tests/journal.rs::a_leave_proposal_survives_a_failure",
     "harness/tests/test_safety_policy.py::test_the_expiry_timer_survives_a_failure",
 ]
-note = "an automatic approval must survive a failure after the record and be carried out once; only the record being one transaction is pinned"
+note = ""
 
 ["test_join_ledger.py::test_auto_approve_takes_only_a_signed_request"]
 area = "join_ledger"
@@ -3201,14 +3210,16 @@ note = ""
 ["test_join_ledger.py::test_expiring_many_invites_reloads_the_ledger_once"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::invites_that_expire_together_are_all_forgotten",
+]
 candidates = [
     "harness/tests/test_join_replay.py::test_past_the_ledgers_window_the_invite_refuses_the_replay",
     "testdata/runtime-ledger.json",
     "runtime/src/joins/receive.rs::the_ledgers_event_names_no_invite_and_comes_once_a_day",
 ]
-note = "The expire pass handing every ended invite to one forget call is pinned by the expire vectors; missing: that forget drops their join ledger rows and rebuilds the in-memory ledger once, and not at all when nothing was forgotten."
+note = ""
 
 ["test_join_ledger.py::test_failed_requests_are_counted_to_tell_the_human_never_to_drop"]
 area = "join_ledger"
@@ -3342,14 +3353,14 @@ note = "Revoking or expiring an invite drops its entries from the store and the 
 ["test_join_ledger.py::test_the_agent_hears_nothing_of_a_rule_when_a_join_is_undone"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/outbox.rs::an_undone_rules_join_names_no_rule"]
 candidates = [
     "runtime/tests/join_add.rs::a_rule_connection_whose_lifetime_passed_withdraws_its_join",
     "testdata/join-requests.json",
     "harness/tests/test_daemon_flows.py::test_join_approval_rules",
 ]
-note = "undoing a rule's join must tell the agent nothing of the rule, end to end; the undo is replaced by a stand-in in the send vectors"
+note = ""
 
 ["test_join_ledger.py::test_the_join_ledger_forgets_an_invites_requests_when_it_expires"]
 area = "join_ledger"
@@ -8196,14 +8207,16 @@ note = ""
 ["test_open_door.py::test_a_listing_with_the_open_door_sentence_takes_an_open_rule"]
 area = "open_door"
 reaches = "uses OPEN_DOOR_SENTENCE from agentconnect.runtime.trust"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node_api_trust.rs::a_listing_with_the_open_door_sentence_takes_an_open_rule",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/listings.json",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
 ]
-note = "No vector previews an open rule while its listing carries the open door sentence, and says_human_approves is not drawn on that sentence. A new case must store a published listing whose description has the sentence and show the open rule's preview accepted."
+note = ""
 
 ["test_open_door.py::test_a_restricted_rule_stops_approving_without_its_tier"]
 area = "open_door"
@@ -8279,26 +8292,28 @@ note = ""
 ["test_open_door.py::test_an_open_rule_names_one_listing"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/node_api_trust.rs::an_open_rule_names_one_listing"]
 candidates = [
     "core/src/listing/mod.rs::listing_names_are_ascii_slugs",
     "testdata/listings.json",
     "harness/tests/test_envelope_validation.py::test_a_malformed_welcome_names_only_a_join_it_opens_with",
 ]
-note = "The trust-rules validate vectors pin a missing name, a bad name and an empty directory refused with 400 bad_request. Not drawn: an extra key beside directory and name, an empty object, and a directory with a path. A new case must refuse each with 400 bad_request."
+note = ""
 
 ["test_open_door.py::test_an_open_rule_needs_a_restricted_endpoint_and_the_mode"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node_api_trust.rs::an_open_rule_needs_a_restricted_endpoint_and_the_mode",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::a_gone_rules_knock_is_the_restricted_tiers",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
 ]
-note = "each refusal is pinned alone (no restricted endpoint, the mode off); with both missing the rule must be refused needs_isolation, and that order is unpinned"
+note = ""
 
 ["test_open_door.py::test_an_open_rules_caps_stop_at_their_ceilings"]
 area = "open_door"
@@ -8330,14 +8345,14 @@ note = "disable_and_remove: disabling the open rule with withdraw_listing asks f
 ["test_open_door.py::test_one_open_rule_per_listing"]
 area = "open_door"
 reaches = "reads private rt._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/node_api_trust.rs::one_open_rule_per_listing"]
 candidates = [
     "testdata/listings.json",
     "runtime/tests/knock_approve_vectors.rs::an_open_connection_stops_a_rules_approval",
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
 ]
-note = "A second open rule on the same listing refused with listing_has_open_rule is pinned by the trust-service vectors. An open rule on another listing being accepted while the first stands is not. A new step must preview an open rule on another listing next to an existing one and show it accepted."
+note = ""
 
 ["test_open_door.py::test_the_listing_gate_matches_what_it_documents"]
 area = "open_door"
@@ -12379,16 +12394,17 @@ note = "A non-boolean withdraw and an unknown key are 400 bad_request."
 ["test_trust_rules.py::test_every_change_raises_a_human_event_and_an_audit_row"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
+status = "covered"
 covered_by = [
-    "runtime/tests/trust_service_vectors.rs::the_rule_routes_do_what_the_python_does_step_by_step",
+    "runtime/tests/node_api_trust.rs::the_agent_never_reads_a_rules_events",
+    "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
 ]
 candidates = [
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
     "runtime/tests/audit_vectors.rs::the_audit_log_is_the_pythons_after_every_row",
     "runtime/tests/store_savepoints.rs::an_audit_row_and_its_trims_are_all_or_nothing",
 ]
-note = "Each step records the rule_changed event and its audit row (action, before and after hash). Missing: rule_changed and rules_inert are human-only events, which the agent's GET /v0/events never shows. Pin it with the events route on the node."
+note = ""
 
 ["test_trust_rules.py::test_every_trust_route_needs_the_human_token"]
 area = "trust_rules"
@@ -12405,14 +12421,14 @@ note = "The node serves the local API itself, from the same route table (runtime
 ["test_trust_rules.py::test_introduction_routes_check_their_bodies"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/api_router.rs::the_introduction_routes_check_their_bodies"]
 candidates = [
     "runtime/tests/node_api_trust.rs::an_unreadable_agent_allowance_stops_the_introductions_route",
     "testdata/introductions.json",
     "runtime/tests/trust_anchors_vectors.rs::the_anchors_and_their_names_are_the_pythons",
 ]
-note = "Body parsing: agent-introductions with a non-string group_id or a non-bool allow, and revoke-introduced without expect or with a non-string in it, are 400 bad_request. The node methods take typed arguments; pin it where the binding's dispatch parses route bodies."
+note = ""
 
 ["test_trust_rules.py::test_leaving_the_restricted_profile_widens"]
 area = "trust_rules"
@@ -12429,14 +12445,14 @@ note = ""
 ["test_trust_rules.py::test_no_rules_or_the_mode_on_says_nothing"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/api.rs::no_rules_or_the_mode_on_says_nothing"]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::an_unreadable_rule_or_quota_approves_nothing",
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
 ]
-note = "Announcing inert rules once per start (RuleService.announce_inert) isn't on the node: only the event's name is in emit.rs. Port it with the node's start, with this test: no rules, or the mode on, announce nothing."
+note = ""
 
 ["test_trust_rules.py::test_no_setting_goes_past_a_ceiling"]
 area = "trust_rules"
@@ -12515,14 +12531,16 @@ note = "Host-side gate, as for the config tests above: rewrite as a host test th
 ["test_trust_rules.py::test_rules_outside_the_mode_are_inert_and_said_so_once_per_start"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/api.rs::rules_outside_the_mode_are_inert_and_said_so_once_per_start",
+]
 candidates = [
     "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
     "runtime/tests/node_api_trust.rs::a_listing_to_withdraw_is_refused_once_the_rule_is_off",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
 ]
-note = "Announcing inert rules once per start isn't on the node (see the other announce entry). Port it with this test: rules outside the mode emit rules_inert once, with their count."
+note = ""
 
 ["test_trust_rules.py::test_rules_survive_a_restart"]
 area = "trust_rules"

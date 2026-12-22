@@ -12,8 +12,8 @@ use agentconnect_core::{Client, Identity, Rng};
 use serde_json::{Value, json};
 
 use crate::envelope::inbox_sender;
-use crate::node::test_support::{Native, node_configured, query};
-use crate::platform::{FakeClock, SqlValue, TokioTimer};
+use crate::node::test_support::{Native, node_configured, node_on_keys, open_at_keys, query};
+use crate::platform::{FakeClock, KeyStore, MemoryKeyStore, NativeTransport, SqlValue, TokioTimer};
 use crate::store::invites::{self, NewInvite};
 
 /// The fixture's clock.
@@ -1294,5 +1294,228 @@ async fn removing_a_rule_expires_its_join_though_it_is_made_again() {
         .tx(|tx| invites::uses_taken(&*tx, &secret.id_b64()))
         .unwrap();
     assert_eq!(taken, 0, "the invite's use went back");
+    w.node.stop().await;
+}
+
+/// A crash right after a request's transaction keeps its approval once: the
+/// node that opens next holds the ledger the last one wrote, so the relay's
+/// redelivery and the same request again add nothing. With `auto_approve`
+/// the approval and its Add went in with the record, so neither is left
+/// waiting.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restart_after_the_record_keeps_the_approval_once() {
+    for (auto, status, adds) in [(false, "pending", 0), (true, "approving", 1)] {
+        let clock = Arc::new(FakeClock::new(START));
+        let keys: Arc<dyn KeyStore> = Arc::new(MemoryKeyStore::new());
+        let open = |dir: &std::path::Path| {
+            open_at_keys(
+                dir,
+                Arc::clone(&clock),
+                Arc::new(TokioTimer),
+                Arc::clone(&keys),
+                Arc::new(NativeTransport::new().unwrap()),
+                |c| c.auto_approve = auto,
+            )
+            .unwrap()
+        };
+        let (dir, node, group) =
+            node_on_keys(Arc::clone(&clock), Arc::new(TokioTimer), Arc::clone(&keys));
+        node.stop().await;
+        drop(node);
+        let mut w = World {
+            node: open(dir.path()),
+            dir,
+            group,
+            joiner: joiner(&clock, "node-join-request/restart/joiner"),
+            rng: Rng::for_test("node-join-request/restart"),
+            clock: Arc::clone(&clock),
+        };
+        let secret = invite(&w, 2);
+        let (raw, mailbox) = request(&w.joiner, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        w.node.stop().await;
+        w.node = open(w.dir.path());
+
+        w.node.route_env(&env).await.unwrap();
+        w.node
+            .route_env(&envelope(&w, &mailbox, &raw))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            query(&w.node, "SELECT request_id, status FROM approvals"),
+            [[text(env["msg_id"].as_str().unwrap()), text(status)]]
+        );
+        assert_eq!(count(&w, "SELECT COUNT(*) FROM join_ledger"), 1);
+        assert_eq!(
+            count(&w, "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'"),
+            adds
+        );
+        assert_eq!(
+            query(
+                &w.node,
+                "SELECT reason FROM audit WHERE kind = 'join_request'"
+            ),
+            [[text("join_replay")]]
+        );
+        w.node.stop().await;
+    }
+}
+
+/// A peer in a group of two with this instance, listed by the
+/// `introductions` rule, introduces the joiner: on a `--pinned-only
+/// --or-introduced` invite its request is approved, and the check made once
+/// the Add is accepted keeps it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_introduced_joiner_is_approved_and_kept_after_the_add() {
+    let w = world("introduced", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    // A real identity: the human is shown its fingerprint.
+    let other = joiner(&w.clock, "node-join-request/introduced/peer");
+    let peer = other.instance().identity();
+    w.node
+        .set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: false,
+        })
+        .unwrap();
+    let me = w.node.transact(None, |t| Ok(t.node.me())).unwrap();
+    let now = w.node.now_secs();
+    let fields = json!({"from": [peer], "require_verified": false, "accept_agent": false});
+    let caps = json!({"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50});
+    let instances = json!([{
+        "instance_id": "0011223344556677",
+        "mailbox_id": "m",
+        "leaf_index": 1,
+        "joined_epoch": 1,
+    }]);
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO trust_rules VALUES ('intros', 'introductions', 1, 0, 0, ?, \
+                 'standard', NULL, ?)",
+                &[text(&caps.to_string()), text(&fields.to_string())],
+            )?;
+            tx.execute(
+                "INSERT INTO groups (group_id, name, purpose, adapter, created_at, \
+                 last_own_commit_at) VALUES ('pair', 'pair', '', '', ?, ?)",
+                &[SqlValue::Integer(now), SqlValue::Integer(now)],
+            )?;
+            for (member, role, instances) in [
+                (me.as_str(), "owner", "[]".to_owned()),
+                (peer, "member", instances.to_string()),
+            ] {
+                tx.execute(
+                    "INSERT INTO members (group_id, identity, role, instances) \
+                     VALUES ('pair', ?, ?, ?)",
+                    &[text(member), text(role), text(&instances)],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, \
+                 introduced, issued_at, expires_at, origin, object, sig_key, received_at, \
+                 status) VALUES ('intro', 'pair', ?, '0011223344556677', ?, ?, ?, 'human', \
+                 zeroblob(8), zeroblob(8), ?, 'unused')",
+                &[
+                    text(peer),
+                    text(&identity),
+                    SqlValue::Integer(now),
+                    SqlValue::Integer(now + 600),
+                    SqlValue::Integer(now),
+                ],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let secret = invite_pinned(&w, 1, true);
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE invites SET or_introduced = 1 WHERE invite_id = ?",
+                &[text(&secret.id_b64())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let request_id = env["msg_id"].as_str().unwrap();
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT identity, anchor, introducer, request_id FROM auto_connections"
+        ),
+        [[
+            text(&identity),
+            text("introduction"),
+            text(peer),
+            text(request_id)
+        ]]
+    );
+    let approval = w
+        .node
+        .tx(|tx| invites::approval(tx, request_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.status, "approving");
+    assert_eq!(
+        crate::node::joins::join_withdrawn(&w.node, &w.group, &approval),
+        Ok(false)
+    );
+    w.node.stop().await;
+}
+
+/// Invites that expire together are all forgotten in one pass, in the store
+/// and in memory. A pass that forgets no request leaves the ledger in memory
+/// as it is: it isn't read again.
+#[tokio::test(flavor = "current_thread")]
+async fn invites_that_expire_together_are_all_forgotten() {
+    let w = world("expired-together", |_| {});
+    let expire_at = |secret: &InviteSecret, at: i64| {
+        w.node
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE invites SET expires_at = ? WHERE invite_id = ?",
+                    &[SqlValue::Integer(at), text(&secret.id_b64())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+    };
+    let now = w.node.now_secs();
+    for n in 0..3 {
+        let secret = invite(&w, 1);
+        expire_at(&secret, now + 600);
+        let joiner = joiner(&w.clock, &format!("node-join-request/expired-together/{n}"));
+        let (raw, mailbox) = request(&joiner, &secret);
+        w.node
+            .route_env(&envelope(&w, &mailbox, &raw))
+            .await
+            .unwrap();
+    }
+    let kept = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &kept);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    let ledger = || (count(&w, "SELECT COUNT(*) FROM join_ledger"), held(&w));
+    assert_eq!(ledger(), (4, 4));
+
+    w.clock.advance(std::time::Duration::from_secs(600));
+    w.node.housekeep().await;
+    assert_eq!(ledger(), (1, 1));
+
+    // An invite with no request expires: nothing is forgotten, so what
+    // memory holds stays, here one entry more than the store.
+    w.node
+        .tx(|tx| tx.execute("DELETE FROM join_ledger", &[]).map(drop))
+        .unwrap();
+    let unused = invite(&w, 1);
+    expire_at(&unused, w.node.now_secs());
+    w.node.housekeep().await;
+    assert_eq!(ledger(), (0, 1));
     w.node.stop().await;
 }
