@@ -252,7 +252,7 @@ def test_a_card_keys_file_that_doesnt_load_refuses_the_node_without_its_content(
         "daemon": {"data_dir": str(data)},
         "a2a": {"card_keys_file": str(keys)},
     }
-    with pytest.raises(ValueError, match="card keys file didn't load: it isn't JSON") as caught:
+    with pytest.raises(ValueError, match="didn't load: it isn't JSON") as caught:
         ac.Node.open(
             json.dumps(tables),
             config_path=tmp_path / "config.toml",
@@ -286,11 +286,44 @@ def test_a_card_keys_file_holding_a_private_key_says_so_without_its_kid_or_key(
         )
     text = str(caught.value)
     assert text == (
-        "the card keys file didn't load: a key holds private key material (`d`): "
+        f"the card keys file {keys} didn't load: a key holds private key material (`d`): "
         "pin public keys only"
     )
     assert secret not in text
     assert kid not in text
+
+
+@pytest.mark.parametrize(
+    ("document", "why"),
+    [
+        ([], "it isn't a JSON object with a `keys` list"),
+        ({"kyes": []}, "it has no `keys` list"),
+        ({"keys": {}}, "its `keys` isn't a list"),
+        ({"keys": []}, "its `keys` list is empty"),
+        ({"keys": [{"kid": "hunter2"}]}, "it holds no usable key (entry 1: {reason})"),
+    ],
+)
+def test_a_card_keys_file_that_pins_nothing_refuses_the_node(
+    tmp_path: Path, document: object, why: str
+) -> None:
+    """No card's signature would be checked, and the user believes it is."""
+    keys = tmp_path / "card-keys.json"
+    keys.write_text(json.dumps(document))
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
+        "a2a": {"card_keys_file": str(keys)},
+    }
+    with pytest.raises(ValueError, match="card keys file") as caught:
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+            holder="daemon",
+        )
+    why = why.format(reason="it isn't a public key that can be read")
+    assert str(caught.value) == f"the card keys file {keys} didn't load: {why}"
 
 
 async def test_a_node_dropped_without_a_stop_releases_the_data_directory(

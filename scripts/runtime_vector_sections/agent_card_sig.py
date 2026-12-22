@@ -600,9 +600,18 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
             "deliberately differs."
         ),
         "keysets": keysets,
-        # A file holding private key material (`d`) is refused at start in
-        # the Rust runtime, where the Python loads it.
-        "rust_refused": ["private", "symmetric"],
+        # Refused at start in the Rust runtime, where the Python loads it: a
+        # file holding private key material (`d`), and one without a key that
+        # runtime can verify with, under which the Python checks no signature
+        # (or, for `curve-mismatch`, refuses every card the key signed).
+        "rust_refused": [
+            "private",
+            "symmetric",
+            "none",
+            "not-a-dict",
+            "no-keys",
+            "curve-mismatch",
+        ],
         "loaded": {
             name: (
                 {kid: key.algorithm_name for kid, key in sorted(keys.items())}

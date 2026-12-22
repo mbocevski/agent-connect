@@ -36,7 +36,7 @@
 //! may be held across an await or a relay call.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
@@ -45,6 +45,7 @@ use agentconnect_core::{Client, Identity, Instance, Rng};
 use tokio::sync::watch;
 
 use crate::backoff::Backoff;
+use crate::card_keys::{CardKeys, KeysError};
 use crate::config::Config;
 use crate::data_dir::{DAEMON_DB, DataDir, DataDirLock, Holder, LockError, MLS_DB};
 use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_instance};
@@ -192,9 +193,14 @@ pub enum NodeError {
     #[error(transparent)]
     Tokens(#[from] TokenError),
     /// The pinned Agent Card keys file (`a2a.card_keys_file`) can't be used,
-    /// as the Python runtime doesn't start on it.
-    #[error(transparent)]
-    CardKeys(#[from] crate::card_keys::KeysError),
+    /// or pins no usable key: no card's signature would be checked.
+    #[error("the card keys file {} didn't load: {reason}", path.display())]
+    CardKeys {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: KeysError,
+    },
     /// The keystore the config names can't be opened
     /// ([`crate::platform::open_keystore`]): its kind, never a key.
     #[error(transparent)]
@@ -338,7 +344,7 @@ pub struct Node<T: Transport, M: Timer> {
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
-    card_keys: crate::card_keys::CardKeys,
+    card_keys: CardKeys,
     /// The separate-OS-user mode's gate, as the open's check made it; `None`
     /// with the mode off. The rules and the server both go by this one.
     gate: Option<PeerGate>,
@@ -588,7 +594,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let tokens = Tokens::load(dir)?;
         // Pinned card-signing keys (SPEC §10.5), checked on every received
         // card; a file the Python can't load stops the start here too.
-        let card_keys = crate::card_keys::CardKeys::load(config.a2a_card_keys_file.as_deref())?;
+        let card_keys = match &config.a2a_card_keys_file {
+            Some(path) => CardKeys::load(path).map_err(|reason| NodeError::CardKeys {
+                path: path.clone(),
+                reason,
+            })?,
+            None => CardKeys::default(),
+        };
         let DataDir { mls, daemon } = DataDir::open(dir, keys.as_ref())?;
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
@@ -750,7 +762,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The pinned Agent Card signing keys.
-    pub(crate) fn card_keys(&self) -> &crate::card_keys::CardKeys {
+    pub(crate) fn card_keys(&self) -> &CardKeys {
         &self.card_keys
     }
 

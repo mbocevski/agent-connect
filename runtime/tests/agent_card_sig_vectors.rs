@@ -40,8 +40,8 @@ fn vectors() -> Value {
 }
 
 /// The keys a document pins, with their algorithms, as `load_jwks` keeps
-/// them; a document it raises on is refused, and so is one holding a
-/// private key (deliberately, in Rust only).
+/// them; a document it raises on is refused, and so are, deliberately and in
+/// Rust only, one holding a private key and one without a usable key.
 fn keysets(v: &Value) -> BTreeMap<String, Option<CardKeys>> {
     let refused: Vec<&str> = v["rust_refused"]
         .as_array()
@@ -93,8 +93,19 @@ fn a_cards_signatures_are_checked_as_the_python_checks_them() {
     let sets = keysets(&v);
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 90, "the generated cases are there");
+    let nothing = CardKeys::default();
     for (i, case) in cases.iter().enumerate() {
-        let Some(keys) = &sets[case["keyset"].as_str().unwrap()] else {
+        let keyset = case["keyset"].as_str().unwrap();
+        // Where the Python pins nothing, this runtime does so only with no
+        // file set: its answers are those.
+        let none = v["loaded"][keyset]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty);
+        let Some(keys) = (if none {
+            Some(&nothing)
+        } else {
+            sets[keyset].as_ref()
+        }) else {
             continue; // a keyset this runtime refuses: no card is checked
         };
         let want = case.get("rust").unwrap_or(case);
