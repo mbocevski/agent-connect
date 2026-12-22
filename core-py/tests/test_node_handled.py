@@ -98,8 +98,6 @@ async def test_the_handled_ids_answer_while_an_adapter_closes(tmp_path: Path) ->
     node = _open(tmp_path / "data")
     adapter = _FinishesAsItCloses(node.handled)
     await node.start_with_adapters(
-        rules_active=False,
-        serves_restricted=False,
         adapters=cast("Any", [adapter]),
         deliveries=False,
         sse=False,

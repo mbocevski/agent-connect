@@ -75,7 +75,7 @@ async def running(tmp_path: Path) -> AsyncIterator[Running]:
         root_owned=False,
         environ={},
     )
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     try:
         yield Running(node, data)
     finally:
@@ -226,7 +226,7 @@ def started(tmp_path: Path) -> Iterator[Running]:
         root_owned=False,
         environ={},
     )
-    node.start(rules_active=False, serves_restricted=False)
+    node.start()
     yield Running(node, data)
     del node
 

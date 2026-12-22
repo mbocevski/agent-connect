@@ -92,8 +92,6 @@ def _start(
     deliver_to: list[str] | None = None,
 ) -> Awaitable[None]:
     return node.start_with_adapters(
-        rules_active=False,
-        serves_restricted=False,
         adapters=cast("Any", list(adapters)),
         deliveries=deliveries,
         sse=sse,
@@ -491,7 +489,7 @@ async def test_while_adapters_get_their_queues_the_node_neither_serves_nor_start
         with pytest.raises(RuntimeError, match="serves once it started"):
             node.serve()
         with pytest.raises(RuntimeError, match="starts once"):
-            node.start_with_adapters(False, False, [cast("Any", Face("another"))])
+            node.start_with_adapters([cast("Any", Face("another"))])
 
     await _start(node, Binding(serve_and_start))
     assert _dispatchers() == 1

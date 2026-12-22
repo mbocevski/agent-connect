@@ -91,7 +91,7 @@ class Host:
             root_owned=False,
             environ={},
         )
-        self.node.start(rules_active=False, serves_restricted=False)
+        self.node.start()
         self._token = (data / "human-token").read_text().strip()
 
     def call(self, method: str, target: str, body: dict[str, Any] | None = None) -> Any:

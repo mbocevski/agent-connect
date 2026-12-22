@@ -391,8 +391,8 @@ async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: 
         environ={},
     )
     with pytest.raises(ValueError, match="has no capabilities_json"):
-        node.start_with_adapters(False, False, cast("Any", [Receiver()]))
-    await node.start_with_adapters(False, False, [_face(Receiver())])
+        node.start_with_adapters(cast("Any", [Receiver()]))
+    await node.start_with_adapters([_face(Receiver())])
     await node.stop()
 
 
@@ -418,7 +418,7 @@ async def test_an_event_no_callback_took_is_handed_over_after_the_nodes_restart(
             environ={},
         )
         adapter = CallbackAdapter(callback, callback, fake_clock)
-        await node.start_with_adapters(False, False, [NodeAdapter(adapter)])
+        await node.start_with_adapters([NodeAdapter(adapter)])
         return node, adapter
 
     node, adapter = await start()
