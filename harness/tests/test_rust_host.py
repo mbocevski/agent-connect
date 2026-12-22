@@ -469,6 +469,66 @@ async def test_a_member_removed_and_back_gets_messages_after_its_callbacks_got_s
         stubborn.release.set()  # nothing is left running
 
 
+async def test_a_message_and_an_event_beside_a_stuck_callback_never_make_three(
+    cluster: Cluster,
+) -> None:
+    """One callback of the group is stuck as a message and an event come
+    together, each with a worker of its own. Only one of them starts beside
+    it, gets stuck as well, and the other waits. Once the callbacks have
+    stopped, both arrive, once each."""
+    release = asyncio.Event()
+    armed = False
+    running = most = 0
+    messages: list[str] = []
+    events: list[tuple[str, str]] = []
+
+    async def handle(payload: dict[str, Any]) -> None:
+        nonlocal running, most
+        if not armed:
+            return
+        if release.is_set():
+            if "event_id" in payload:
+                events.append((payload["event"], payload["event_id"]))
+            elif payload["event"] == "message":
+                messages.append(payload["a2a"]["text"])
+            return
+        running += 1
+        most = max(most, running)
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        running -= 1
+
+    tap = EmbeddedTap()
+    callback = CountsRefusals(handle, handle, cluster.clock, timeout=10)
+    tap.attach(callback)
+    callback.open()
+    a, b, gid = await _joined(cluster, tap)
+    c = await cluster.node("c", host="daemon")
+    armed = True
+    try:
+        await a.send(gid, {"text": "hi b"}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: callback.refused == 1)
+        assert running == 1
+        await cluster.invite(a, c, gid)
+        await advance_until(cluster.advance, 30, lambda: callback.refused >= 5)
+        assert (running, most) == (2, 2)
+        release.set()
+        await advance_until(
+            cluster.advance,
+            30,
+            lambda: bool(messages) and "member_joined" in [kind for kind, _ in events],
+        )
+        # The next message comes after anything the first would repeat.
+        await a.send(gid, {"text": "bye"}, to=[b.me])
+        await advance_until(cluster.advance, 30, lambda: "bye" in messages)
+        assert messages == ["hi b", "bye"]
+        assert [kind for kind, _ in events].count("member_joined") == 1
+        assert len(set(events)) == len(events)
+    finally:
+        release.set()  # nothing is left running
+
+
 class Asks(RecordingAdapter):
     """A recording adapter whose agent answers nothing: only a reply to its
     own message is for it."""
