@@ -760,6 +760,19 @@ fn the_drain_exemption_is_bounded_per_sender_and_in_all() {
 }
 
 #[test]
+fn a_drain_exemption_given_back_can_be_taken_again() {
+    let mut budget = DrainBudget::new(2);
+    assert!(budget.take("a", 1, 0));
+    budget.give_back("a");
+    assert!(!budget.remembers("a"), "nothing left of it");
+    assert!(budget.take("a", 1, 0), "the sender's");
+    assert!(budget.take("b", 1, 0), "the connection's total");
+    assert!(!budget.take("c", 1, 0));
+    budget.give_back("nobody");
+    assert!(!budget.take("c", 1, 0), "nothing was taken for it");
+}
+
+#[test]
 fn reconnecting_doesnt_refill_a_senders_drain_exemption() {
     let mut budget = DrainBudget::new(100);
     assert_eq!(
