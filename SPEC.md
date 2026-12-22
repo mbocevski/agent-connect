@@ -339,7 +339,9 @@ address with an invite.
   then on it ignores JoinRequests for the invite, whether or not the relay
   has confirmed the revoke, and it repeats the revoke at the relay after a
   reconnect or a restart until the relay answers it. It MUST NOT report the
-  invite as revoked before the relay has confirmed it.
+  invite as revoked before the relay has confirmed it, or has answered
+  `invite_not_open`. After any other refusal it SHOULD ask again, less and
+  less often, until the invite expires.
 - A joiner whose invite is exhausted or revoked MUST be shown a prominent
   warning: *"This invite was already used or revoked. If you didn't expect
   this, the link may have been intercepted. Tell the sender."*

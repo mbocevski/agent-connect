@@ -151,8 +151,13 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// (`_registering`).
     fn set_registering(&self, invite_id: &str, registering: bool);
 
-    /// Whether an invite is being registered in this run.
-    fn registering(&self, invite_id: &str) -> bool;
+    /// The relay registered the invite: it is `open`, unless it was revoked
+    /// or closed meanwhile (`store.open_registered_invite`). Whether it is.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn open_registered_invite(&self, invite_id: &str) -> Result<bool, GroupError>;
 
     /// Pass a failpoint.
     ///
@@ -432,8 +437,8 @@ impl From<GroupError> for Failure {
     }
 }
 
-/// The relay registers the invite, then it opens, unless its group went
-/// meanwhile (the `try` of `create_invite`).
+/// The relay registers the invite, then it opens, unless it was revoked or
+/// its group went meanwhile (`_register_invite`'s `try`).
 async fn register<H: InviteApiHost + ?Sized>(
     host: &H,
     meta: &Json,
@@ -452,8 +457,70 @@ async fn register<H: InviteApiHost + ?Sized>(
         }
         return Err(refused("not_found", "no such active group").into());
     }
-    host.set_invite_status(invite_id, "open")?;
+    if !host.open_registered_invite(invite_id)? {
+        let message = "the invite was revoked while the relay registered it";
+        return Err(refused("invite_revoked", message).into());
+    }
     Ok(())
+}
+
+/// An invite is being registered in this run, until this goes, also when
+/// the registration is cut off. Unless it opened, the group timer is woken:
+/// one that was revoked or closed meanwhile waited for this.
+struct Registering<'a, H: InviteApiHost + ?Sized> {
+    host: &'a H,
+    invite_id: &'a str,
+    opened: bool,
+}
+
+impl<H: InviteApiHost + ?Sized> Drop for Registering<'_, H> {
+    fn drop(&mut self) {
+        self.host.set_registering(self.invite_id, false);
+        if !self.opened {
+            self.host.wake();
+        }
+    }
+}
+
+/// The relay registers the invite, then it opens; one whose registration
+/// failed is revoked there (`_register_invite`).
+async fn register_invite<H: InviteApiHost + ?Sized>(
+    host: &H,
+    meta: &Json,
+    invite_id: &str,
+    group_id: &str,
+) -> Result<(), GroupError> {
+    match register(host, meta, invite_id, group_id).await {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            // The relay may hold the invite (it took it, or a failure hides
+            // whether it did): revoke it there, so no link works for an
+            // invite we don't track, then drop the row and the secret. If
+            // the revoke fails, the row stays `registering` with its secret,
+            // for the next connect to revoke. One that was revoked or closed
+            // meanwhile keeps its row: the group timer ends it.
+            let cleaned = async {
+                if revoked_after_failed_registration(host, invite_id).await
+                    && host
+                        .invite(invite_id)?
+                        .is_some_and(|i| i.status == "registering")
+                {
+                    host.delete_invite(invite_id)?;
+                    host.forget_secret(&format!("invite/{invite_id}"))?;
+                }
+                Ok::<(), GroupError>(())
+            }
+            .await;
+            match (cleaned, failure) {
+                (Err(e), _) | (Ok(()), Failure::Group(e)) => Err(e),
+                (Ok(()), Failure::Relay(RelayError::Refused { code, .. })) => Err(refused(
+                    "relay",
+                    format!("invite registration failed: {code}"),
+                )),
+                (Ok(()), Failure::Relay(other)) => Err(GroupError::Failed(other.to_string())),
+            }
+        }
+    }
 }
 
 /// The open invites' shares of the join ledger, with this one's, fit it
@@ -587,6 +654,13 @@ async fn create<H: InviteApiHost + ?Sized>(
             "an invite is registered outside any open transaction".into(),
         ));
     }
+    // Before its row is there to be closed.
+    host.set_registering(&invite_id, true);
+    let mut registering = Registering {
+        host,
+        invite_id: &invite_id,
+        opened: false,
+    };
     host.add_invite(&NewInvite {
         invite_id: &invite_id,
         group_id: &new.group_id,
@@ -600,35 +674,9 @@ async fn create<H: InviteApiHost + ?Sized>(
         or_introduced: new.or_introduced,
     })?;
     host.put_secret(&format!("invite/{invite_id}"), invite.secret().secret())?;
-    host.set_registering(&invite_id, true);
-    let registered = register(host, &meta, &invite_id, &new.group_id).await;
-    let ended = match registered {
-        Ok(()) => Ok(()),
-        Err(failure) => {
-            // The relay may hold the invite (it took it, or a failure hides
-            // whether it did): revoke it there, so no link works for an
-            // invite we don't track, then drop the row and the secret. If
-            // the revoke fails, the row stays `registering` with its secret,
-            // for the next connect to revoke.
-            let cleaned = async {
-                if revoked_after_failed_registration(host, &invite_id).await {
-                    host.delete_invite(&invite_id)?;
-                    host.forget_secret(&format!("invite/{invite_id}"))?;
-                }
-                Ok::<(), GroupError>(())
-            }
-            .await;
-            match (cleaned, failure) {
-                (Err(e), _) | (Ok(()), Failure::Group(e)) => Err(e),
-                (Ok(()), Failure::Relay(RelayError::Refused { code, .. })) => Err(refused(
-                    "relay",
-                    format!("invite registration failed: {code}"),
-                )),
-                (Ok(()), Failure::Relay(other)) => Err(GroupError::Failed(other.to_string())),
-            }
-        }
-    };
-    host.set_registering(&invite_id, false);
+    let ended = register_invite(host, &meta, &invite_id, &new.group_id).await;
+    registering.opened = ended.is_ok();
+    drop(registering);
     ended?;
     Ok(Created {
         url: Zeroizing::new(invite.url()),
@@ -668,6 +716,11 @@ pub async fn revoke_invite<H: InviteApiHost + ?Sized>(
     let mut unconfirmed = Unconfirmed(Some(host));
     host.forget_secret(&format!("invite/{invite_id}"))?;
     host.forget_invite_requests(invite_id)?;
+    if host.registering(invite_id) {
+        // The relay may not have it yet, and "none" from it would mean
+        // nothing: revoked once the registration ended.
+        return Ok(false);
+    }
     match host.relay_revoke(invite_id).await {
         Ok(()) => {}
         Err(e @ RelayError::Refused { .. }) => {

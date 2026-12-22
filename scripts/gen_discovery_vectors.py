@@ -2416,15 +2416,16 @@ def _approve_cases(world: _ApproveWorld) -> list[dict[str, Any]]:  # noqa: PLR09
     step("approve_auto", 1, name="auto_skips_humans_request", stands=True)
     step("approve_auto", 99, name="auto_skips_unknown_request", stands=True)
     # An approval that fails: alice's group had nobody else in it (it goes,
-    # with its invite); carol is in hers (she is removed again); frank's
-    # rule connection ends with it; a caller that rolls back keeps none of
-    # it; and nothing is decided twice.
+    # with its invites, the one still registering too); carol is in hers (she
+    # is removed again); frank's rule connection ends with it; a caller that
+    # rolls back keeps none of it; and nothing is decided twice.
     invite = (
         "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) "
         "VALUES (?, ?, ?, 1, ?, ?)"
     )
     # The failpoint above used a group id: alice's is the second, carol's the fourth.
     sql(invite, "inv-open", gid(2), now + 3_600, now, "open", name="seed_open_invite")
+    sql(invite, "inv-new", gid(2), now + 3_600, now, "registering", name="seed_new_invite")
     sql(invite, "inv-used", gid(2), now + 3_600, now, "used", name="seed_used_invite")
     sql(member, gid(4), ids["carol"], "Carol", 0, name="seed_carol_joined")
     step("add_failed_rolled_back", 1, name="add_failed_caller_rolls_back", code="relay_refused")

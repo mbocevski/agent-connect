@@ -534,7 +534,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "_revoke",
         "Revoke an invite you created. From then on it takes no join here. `revoked` "
         "once the relay confirmed it; `revoking` when the relay couldn't be asked: the "
-        "revoke is stored, and finished once the relay answers, also after a restart.",
+        "revoke is stored, and finished once the relay answers, also after a restart. An "
+        "invite still being created is `revoking` until the relay has answered its "
+        "registration; creating it then fails with `409 invite_revoked`.",
         response={"revoked?": "str", "revoking?": "str"},
     ),
     RouteSpec(
@@ -1689,6 +1691,12 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "too_many_invites",
         "Create invite: the open invites already reserve the whole join ledger (each "
         "its share plus its uses, SPEC 6.2); revoke the ones you no longer need.",
+    ),
+    (
+        409,
+        "invite_revoked",
+        "Create invite: it was revoked, or the group's invites were closed, while the relay "
+        "registered it. No link is returned; create another if you still need one.",
     ),
     (
         409,

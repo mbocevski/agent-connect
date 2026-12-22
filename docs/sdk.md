@@ -124,7 +124,8 @@ file is left as it is: run the newer version again.
   no longer tracks. An invite you revoke and a listing you withdraw are
   stored first: one that is cut off is finished on the next start, and
   `DELETE /v0/invites/{invite_id}` answers `revoking` until the relay
-  confirmed it. What queued
+  confirmed it. An invite revoked while the relay is still registering it
+  gives no link: creating it fails with `409 invite_revoked`. What queued
   at the relay while it was away skips the per-minute rates, within a
   per-sender budget that reconnecting doesn't renew
   ([safety.md](safety.md)).

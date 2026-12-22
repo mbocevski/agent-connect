@@ -175,6 +175,20 @@ pub fn set_invite_status(
     .map(drop)
 }
 
+/// The relay registered the invite: it is `open`, unless it was revoked or
+/// closed meanwhile (`Store.open_registered_invite`). Whether it is.
+///
+/// # Errors
+///
+/// The store's.
+pub fn open_registered_invite(tx: &mut dyn Tx, invite_id: &str) -> Result<bool, StorageError> {
+    tx.execute(
+        "UPDATE invites SET status = 'open' WHERE invite_id = ? AND status = 'registering'",
+        &[t(invite_id)],
+    )
+    .map(|done| done.changes == 1)
+}
+
 // -- join approvals --------------------------------------------------------------
 
 /// A row of `approvals`, as `Store.approval` reads it.

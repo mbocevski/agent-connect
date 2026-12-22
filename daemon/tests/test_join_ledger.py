@@ -985,6 +985,108 @@ async def test_a_revoke_cut_off_at_the_relay_is_kept_and_finished(
     assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
 
 
+class SlowRelay:
+    """A relay that takes its time registering an invite, until ``release``
+    is set, and then holds it until it is revoked."""
+
+    def __init__(self, owner: Owner) -> None:
+        self.asked, self.release = asyncio.Event(), asyncio.Event()
+        self.held: set[str] = set()
+        owner.monkeypatch.setattr(owner.engine.rest, "create_invite", self.create)
+        self.attach(owner)
+
+    def attach(self, owner: Owner) -> None:
+        """The engine's relay for revokes, connected (again after a restart)."""
+        owner.monkeypatch.setattr(owner.engine.rest, "revoke_invite", self.revoke)
+        owner.monkeypatch.setattr(
+            type(owner.engine.link), "connected", property(lambda _self: True)
+        )
+
+    async def create(self, meta: dict[str, Any]) -> dict[str, Any]:
+        self.asked.set()
+        await self.release.wait()
+        self.held.add(str(meta["invite_id"]))
+        return {}
+
+    async def revoke(self, iid: str) -> None:
+        if iid not in self.held:
+            raise RelayError("invite_not_open", "unknown invite")
+        self.held.discard(iid)
+
+
+async def _revoked_while_registering(
+    owner: Owner, relay: SlowRelay, how: str
+) -> tuple[asyncio.Future[dict[str, Any]], str]:
+    """An invite still being registered, revoked or closed with its group's;
+    the relay, which doesn't have it yet, is asked meanwhile."""
+    owner.engine.client._set_time_for_testing(owner.now)
+    gid = owner.engine.create_group("Replay", "")
+    creating = asyncio.ensure_future(owner.engine.create_invite(gid))
+    await relay.asked.wait()
+    (row,) = owner.engine.store.invites("registering")
+    iid = str(row["invite_id"])
+    if how == "revoke":
+        assert await owner.rt.agent.revoke_invite(iid) == {"revoking": iid}
+    else:
+        owner.engine.groups.close_invites(gid)
+    assert await owner.engine.groups.revoke_closed_invites() is not None  # asked again later
+    assert owner.engine.store.invite(iid)["status"] == "revoking"  # ty: ignore[not-subscriptable]
+    assert relay.held == set()
+    return creating, iid
+
+
+@pytest.mark.parametrize("how", ["revoke", "close"])
+async def test_a_revoke_wins_over_a_registration_still_running(owner: Owner, how: str) -> None:
+    """No link comes back, and the relay, which has the invite only after
+    the revoke was asked for, ends up without it."""
+    relay = SlowRelay(owner)
+    creating, iid = await _revoked_while_registering(owner, relay, how)
+    owner.engine.groups._wake.clear()
+    relay.release.set()
+    with pytest.raises(DaemonError) as refused:
+        await creating
+    assert refused.value.code == "invite_revoked"
+    assert owner.engine.groups._wake.is_set()  # the timer finishes it
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert relay.held == set()
+    assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
+    assert owner.engine.keystore.get(f"invite/{iid}") is None
+
+
+@pytest.mark.parametrize("how", ["revoke", "close"])
+async def test_a_revoke_wins_over_a_registration_that_crashed(owner: Owner, how: str) -> None:
+    """The relay has taken the invite when the daemon crashes, before it
+    could read that the invite was revoked: the next start revokes it."""
+    relay = SlowRelay(owner)
+    creating, iid = await _revoked_while_registering(owner, relay, how)
+    owner.engine.failpoints.arm("invite.after_register", "crash")
+    relay.release.set()
+    with pytest.raises(SimulatedCrash):
+        await creating
+    assert relay.held == {iid}
+    await owner.restart()
+    relay.attach(owner)
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert relay.held == set()
+    assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
+
+
+async def test_closing_invites_keeps_a_replica_invite_still_registering(owner: Owner) -> None:
+    """As it keeps an open one (SPEC 9.2)."""
+    relay = SlowRelay(owner)
+    owner.engine.client._set_time_for_testing(owner.now)
+    gid = owner.engine.create_group("Replay", "")
+    creating = asyncio.ensure_future(owner.engine.create_invite(gid, replica=True))
+    await relay.asked.wait()
+    owner.engine.groups.close_invites(gid, keep_replica=True)
+    relay.release.set()
+    made = await creating
+    assert relay.held == {made["invite_id"]}
+    row = owner.engine.store.invite(made["invite_id"])
+    assert row is not None
+    assert row["status"] == "open"
+
+
 @pytest.mark.parametrize(
     ("answer", "status"),
     [
@@ -1056,6 +1158,56 @@ async def test_a_gone_groups_invite_is_revoked_then_forgotten(
     assert seen == [(True, True)]  # the secret went first, the row after
     assert owner.engine.store.invite(iid) is None
     assert owner.ledger() == 0
+
+
+async def test_a_revoke_the_relay_refused_stays_open_until_it_confirms(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal, such as `auth_failed` while this machine's clock is wrong,
+    leaves the invite open at the relay: the caller hears of it, and the
+    timer asks again, later each time, until the relay confirms."""
+    iid = invite_id(await owner.invite())
+    answers = [RelayError("auth_failed", "the timestamp is off")] * 3
+
+    async def revoke(_invite_id: str) -> None:
+        if answers:
+            raise answers.pop()
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    with pytest.raises(RelayError, match="auth_failed"):
+        await owner.rt.agent.revoke_invite(iid)
+    for left in (1, 0):
+        assert await owner.engine.groups.revoke_closed_invites() is not None
+        assert len(answers) == left
+        assert owner.engine.store.invite(iid)["status"] == "revoking"  # ty: ignore[not-subscriptable]
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
+
+
+async def test_a_revoke_the_relay_never_takes_ends_with_the_invites_lifetime(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never `revoked`, which the relay didn't confirm: it expired."""
+    iid = invite_id(await owner.invite(ttl_secs=600))
+    asked: list[str] = []
+
+    async def refuse(invite: str) -> None:
+        asked.append(invite)
+        raise RelayError("auth_failed", "the timestamp is off")
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", refuse)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    with pytest.raises(RelayError):
+        await owner.rt.agent.revoke_invite(iid)
+    owner.clock.advance(599)
+    assert await owner.engine.groups.revoke_closed_invites() is not None
+    owner.clock.advance(1)
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert owner.engine.store.invite(iid)["status"] == "expired"  # ty: ignore[not-subscriptable]
+    tries = len(asked)
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert len(asked) == tries, "not asked again"
 
 
 async def test_a_gone_groups_invite_the_relay_keeps_refusing_goes_at_its_expiry(

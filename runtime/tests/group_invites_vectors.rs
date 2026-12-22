@@ -129,6 +129,12 @@ impl InviteRevokeHost for Host<'_> {
         self.case["connected"].as_bool().unwrap()
     }
 
+    fn registering(&self, invite_id: &str) -> bool {
+        self.case["registering"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|i| i == invite_id))
+    }
+
     fn revoke_invite<'a>(&'a self, invite_id: &'a str) -> Revoked<'a> {
         Box::pin(async move {
             let answer = {
@@ -206,7 +212,11 @@ fn invites_are_closed_and_revoked_as_the_python_does() {
             )
             .map(|()| Value::Null)
         } else {
-            block_on(revoke_closed_invites(&host, &mut backoff)).map(|due| json!(due))
+            let mut due = Ok(None);
+            for _ in 0..case["passes"].as_i64().unwrap_or(1) {
+                due = block_on(revoke_closed_invites(&host, &mut backoff));
+            }
+            due.map(|due| json!(due))
         };
         let ended = match ended {
             Ok(v) => json!({"ok": v}),

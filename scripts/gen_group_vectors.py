@@ -1282,28 +1282,28 @@ RELAY_ANSWERS = (
     "rate_limited",
     "internal",
     "invite_not_open",
+    "auth_failed",
     "oserror",
 )
 
 
+def _invite_row(rng: random.Random, i: int) -> dict[str, Any]:
+    return {
+        "invite_id": f"inv{i}",
+        "group_id": rng.choice([GROUP, OTHER_GROUP]),
+        "expires_at": START + rng.choice([-10, 0, 1, 600]),
+        "max_uses": 5,
+        "status": rng.choice(["open", "open", "revoking", "revoking", "revoked"]),
+        "replica": rng.random() < 0.3,
+        "instance": None,
+        "pinned_only": False,
+        "no_fallback": False,
+        "or_introduced": False,
+    }
+
+
 def _invite_rows(rng: random.Random) -> list[dict[str, Any]]:
-    rows = []
-    for i in range(rng.randint(0, 6)):
-        rows.append(
-            {
-                "invite_id": f"inv{i}",
-                "group_id": rng.choice([GROUP, OTHER_GROUP]),
-                "expires_at": START + rng.choice([-10, 0, 1, 600]),
-                "max_uses": 5,
-                "status": rng.choice(["open", "open", "revoking", "revoking", "revoked"]),
-                "replica": rng.random() < 0.3,
-                "instance": None,
-                "pinned_only": False,
-                "no_fallback": False,
-                "or_introduced": False,
-            }
-        )
-    return rows
+    return [_invite_row(rng, i) for i in range(rng.randint(0, 6))]
 
 
 def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
@@ -1362,6 +1362,7 @@ def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
         now=lambda: START,
         link=types.SimpleNamespace(connected=case["connected"]),
         rest=types.SimpleNamespace(revoke_invite=revoke_invite),
+        _registering=set(case.get("registering", [])),
         _forget_secret=lambda name: rec.call(f"forget_secret:{name}"),
         _forget_invite_requests=lambda *ids: rec.call(f"forget_invite_requests:{','.join(ids)}"),
         _defer=lambda f: rec.call(f"defer:{f.__name__}"),
@@ -1371,12 +1372,13 @@ def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
     service._now = lambda: START
     for name in ("close_invites", "_group_gone", "revoke_closed_invites"):
         setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    ended: dict[str, Any] = {"ok": None}
     try:
         if case["op"] == "close":
             service.close_invites(case["group_id"], keep_replica=case["keep_replica"])
-            ended: dict[str, Any] = {"ok": None}
         else:
-            ended = {"ok": asyncio.run(service.revoke_closed_invites())}
+            for _ in range(case.get("passes", 1)):
+                ended = {"ok": asyncio.run(service.revoke_closed_invites())}
     except OSError as exc:
         ended = {"failed": str(exc)}
     return {"calls": rec.calls, "ended": ended}
@@ -1399,6 +1401,56 @@ def invite_ops_vectors() -> dict[str, Any]:
             },
             "connected": rng.random() < 0.75,
             "answers": [rng.choice(RELAY_ANSWERS) for _ in range(6)],
+        }
+        cases.append({"case": case, **_invites_run(case)})
+    # What the relay says, pass after pass: a refusal is asked again until it
+    # confirms or holds none, or until the invite expired.
+    refused = "auth_failed"
+    for left, passes, answers in (
+        (600, 4, [refused, refused, None]),
+        (600, 2, ["invite_not_open"]),
+        (0, 2, [None]),
+        (0, 2, [refused]),
+    ):
+        invite = {**_invite_row(rng, 0), "group_id": GROUP, "status": "revoking"}
+        case = {
+            "op": "revoke",
+            "passes": passes,
+            "group_id": GROUP,
+            "keep_replica": False,
+            "invites": [{**invite, "expires_at": START + left}],
+            "groups": {GROUP: "active"},
+            "connected": True,
+            "answers": answers,
+        }
+        cases.append({"case": case, **_invites_run(case)})
+    # An invite the relay still registers: closed with the group's others,
+    # unless it is a replica invite that is kept, and revoked only once its
+    # registration ended.
+    for op, keep, status in (
+        ("close", False, "registering"),
+        ("close", True, "registering"),
+        ("revoke", False, "revoking"),
+    ):
+        rows = [
+            {
+                **_invite_row(rng, i),
+                "group_id": GROUP,
+                "expires_at": START + 600,
+                "status": status,
+                "replica": i == 1,
+            }
+            for i in range(2)
+        ]
+        case = {
+            "op": op,
+            "group_id": GROUP,
+            "keep_replica": keep,
+            "invites": rows,
+            "groups": {GROUP: "active"},
+            "connected": True,
+            "answers": [None],
+            "registering": ["inv0"],
         }
         cases.append({"case": case, **_invites_run(case)})
     return {"cases": cases}
@@ -1645,6 +1697,17 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
         return [types.SimpleNamespace(identity=i) for i in case["stored_members"]]
 
     registering = set(case.get("registering", []))
+    # What the invite is once the relay answered its registration.
+    status_after = str(case.get("status_after", "registering"))
+
+    def invite(invite_id: str) -> dict[str, Any] | None:
+        rec.call(f"invite:{invite_id}")
+        exists = case["exists"] if case["op"] == "revoke" else True
+        return {"invite_id": invite_id, "status": status_after} if exists else None
+
+    def open_registered_invite(invite_id: str) -> bool:
+        rec.call(f"open_registered_invite:{invite_id}")
+        return status_after == "registering"
 
     class Registering(set[str]):
         @override
@@ -1660,11 +1723,10 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
     store = types.SimpleNamespace(
         group=group,
         invites=invites,
-        invite=lambda i: (
-            rec.call(f"invite:{i}") or ({"invite_id": i} if case.get("exists") else None)
-        ),
+        invite=invite,
         add_invite=add_invite,
         set_invite_status=lambda i, s: rec.call(f"set_invite_status:{i}:{s}"),
+        open_registered_invite=open_registered_invite,
         delete_invite=lambda i: rec.call(f"delete_invite:{i}"),
         kv_get=kv_get,
         kv_set=lambda k, v: rec.call(f"kv_set:{k}:{v}"),
@@ -1706,6 +1768,7 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
     )
     for name in (
         "create_invite",
+        "_register_invite",
         "_check_instance_pin",
         "_check_pinned_only",
         "_group_or_raise",
@@ -1750,10 +1813,10 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
 def _scripted_invite_api() -> list[dict[str, Any]]:
     """Calls the random cases may miss: a join ledger filled exactly, and
     one entry short; the group gone while the relay registered the invite,
-    with the link dropped on the revoke; a replica invite where the policy
-    lets only another identity invite; each check of a --pinned-only
-    invite; accepting an invite the relay says isn't open; and a revoke the
-    relay refuses for good."""
+    with the link dropped on the revoke; the invite revoked meanwhile; a
+    replica invite where the policy lets only another identity invite; each
+    check of a --pinned-only invite; accepting an invite the relay says isn't
+    open; and a revoke the relay refuses for good."""
     from agentconnect.runtime import ledger as replay  # noqa: PLC0415
 
     rng = random.Random(SEED + 10)  # noqa: S311 - test vectors, not secrets
@@ -1806,6 +1869,13 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
     return [
         # A revoke the relay refuses for good.
         {"op": "revoke", "answers": ["auth_failed:ts is off"], "exists": True},
+        # A revoke while the relay registers the invite, and what that
+        # registration ends as: taken, refused, or its revoke unanswered.
+        {"op": "revoke", "answers": [], "exists": True, "registering": ["inv0"]},
+        *(
+            {**base, "answers": answers, "status_after": "revoking"}
+            for answers in (["ok", "ok"], ["internal", "invite_not_open"], ["ok", "oserror"])
+        ),
         {**base, "capacity": full},
         {**base, "capacity": full - 1},
         {**base, "answers": ["ok", "oserror", "ok"], "group_after": "left"},

@@ -279,6 +279,10 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteRevokeHost for NodeInvite
         self.node.link_connected()
     }
 
+    fn registering(&self, invite_id: &str) -> bool {
+        super::lock(&self.node.invites.registering).contains(invite_id)
+    }
+
     fn revoke_invite<'r>(&'r self, invite_id: &'r str) -> Revoked<'r> {
         Box::pin(async move {
             self.node

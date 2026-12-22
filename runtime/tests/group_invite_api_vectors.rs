@@ -101,6 +101,11 @@ impl Host<'_> {
     fn opt(&self, key: &str) -> Option<&str> {
         self.case[key].as_str()
     }
+
+    /// What the invite is once the relay answered its registration.
+    fn status_after(&self) -> &str {
+        self.opt("status_after").unwrap_or("registering")
+    }
 }
 
 fn ready<'a, T: Send + 'a>(t: T) -> BoxFuture<'a, T> {
@@ -204,6 +209,14 @@ impl InviteRevokeHost for Host<'_> {
 
     fn connected(&self) -> bool {
         unreachable!("not on these paths")
+    }
+
+    fn registering(&self, invite_id: &str) -> bool {
+        self.registering
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|i| i == invite_id)
     }
 
     fn revoke_invite<'a>(&'a self, _invite_id: &'a str) -> Revoked<'a> {
@@ -325,12 +338,13 @@ impl InviteApiHost for Host<'_> {
     fn invite(&self, invite_id: &str) -> Result<Option<InviteRow>, GroupError> {
         self.step()?;
         self.call(format!("invite:{invite_id}"));
-        Ok(self.case["exists"].as_bool().unwrap().then(|| InviteRow {
+        let exists = self.case["op"] != "revoke" || self.case["exists"].as_bool().unwrap();
+        Ok(exists.then(|| InviteRow {
             invite_id: invite_id.into(),
             group_id: GROUP.into(),
             expires_at: START,
             max_uses: 1,
-            status: "open".into(),
+            status: self.status_after().into(),
             replica: false,
             instance: None,
             pinned_only: false,
@@ -357,12 +371,10 @@ impl InviteApiHost for Host<'_> {
         }
     }
 
-    fn registering(&self, invite_id: &str) -> bool {
-        self.registering
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|i| i == invite_id)
+    fn open_registered_invite(&self, invite_id: &str) -> Result<bool, GroupError> {
+        self.step()?;
+        self.call(format!("open_registered_invite:{invite_id}"));
+        Ok(self.status_after() == "registering")
     }
 
     fn hit(&self, name: &str) -> Result<(), GroupError> {
@@ -621,6 +633,7 @@ fn the_vectors_reach_every_answer() {
         ("create", "out_of_sync"),
         ("create", "relay"),
         ("create", "too_many_invites"),
+        ("create", "invite_revoked"),
         ("revoke", "ok"),
         ("revoke", "not_found"),
         ("revoke", "auth_failed"),

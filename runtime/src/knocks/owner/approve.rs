@@ -129,7 +129,9 @@ fn close_invites<H: KnockOwnerHost + ?Sized>(
     tx: &mut dyn Tx,
     group_id: &str,
 ) -> Result<(), StorageError> {
-    let ids: Vec<String> = invites::invites(tx, "open")?
+    let mut open = invites::invites(tx, "open")?;
+    open.extend(invites::invites(tx, "registering")?);
+    let ids: Vec<String> = open
         .into_iter()
         .filter(|i| i.group_id == group_id)
         .map(|i| i.invite_id)
