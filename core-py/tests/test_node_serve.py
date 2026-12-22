@@ -475,12 +475,15 @@ async def test_a_call_and_a_socket_request_share_the_nodes_caps(short: Path) -> 
         return status, json.loads(answer)
 
     async def waiting(n: int) -> None:
-        # The queue has no pulse to wait on: it yields until the takes run.
-        for _ in range(100_000):
-            if queue.waiting == n:
-                return
-            await asyncio.sleep(0)
-        raise AssertionError(f"{queue.waiting} takes wait, not {n}")
+        # The queue has no pulse to wait on: polled, as TESTING.md says.
+        async def poll_queue() -> None:
+            while queue.waiting != n:  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
+
+        try:
+            await asyncio.wait_for(poll_queue(), 5)
+        except TimeoutError:
+            raise AssertionError(f"{queue.waiting} takes wait, not {n}") from None
 
     try:
         held = [
