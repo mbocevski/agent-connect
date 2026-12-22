@@ -55,6 +55,7 @@ use crate::{CallInterruptedError, DataDirLockedError, SchemaTooNewError};
 pub(crate) mod adapters;
 mod calls;
 mod deliverable;
+mod events;
 mod handled;
 mod queue;
 mod send;
@@ -63,6 +64,7 @@ mod testing;
 mod timer;
 
 pub use deliverable::DeliverableCheck;
+pub use events::EventQueue;
 pub use handled::HandledIds;
 pub use queue::{DeliveryQueue, TakenBatch};
 pub use send::{AdapterReceipt, AdapterSend};
@@ -704,9 +706,10 @@ impl Node {
     /// goes by those names only, and keeping nothing otherwise is the
     /// adapter's author's promise. One that waits before it hands a
     /// delivery over (`bind_deliverable`) is given the node's check of
-    /// whether it is still due. A group delivers to the adapters the config
-    /// lists (`daemon.adapters`, else `daemon.default_adapter`), as the
-    /// Python runtime does.
+    /// whether it is still due, and one that keeps its events until a
+    /// callback took them (`bind_events`) its own queue in the node's store.
+    /// A group delivers to the adapters the config lists (`daemon.adapters`,
+    /// else `daemon.default_adapter`), as the Python runtime does.
     ///
     /// `deliver_to` names the adapters a group goes to, in order, the
     /// host's own names included, which the config can't say. A config that
@@ -717,11 +720,12 @@ impl Node {
     /// A group's own list, and a restricted tier's endpoints, stay above it.
     ///
     /// Raises `ValueError` for an adapter that can't register (naming it,
-    /// and the hook), one named as the node's own SSE hubs are, whether or
-    /// not they start, two adapters of one name, the queue's included, or a
-    /// `deliver_to` name that none of them has, that is a restricted tier's
-    /// endpoint, that is given twice or that the config leaves out, before
-    /// anything starts; `RuntimeError` without a running loop, and
+    /// and the hook, or the delivery queue's name, which none may have), one
+    /// named as the node's own SSE hubs are, whether or not they start, two
+    /// adapters of one name, or a `deliver_to` name that none of them has,
+    /// that is a restricted tier's endpoint, that is given twice or that the
+    /// config leaves out, before anything starts; `RuntimeError` without a
+    /// running loop, and
     /// when the node was started already or stopped.
     #[pyo3(signature = (rules_active, serves_restricted, adapters, *, deliveries=false, sse=false, deliver_to=None))]
     #[allow(clippy::too_many_arguments)] // the host's options, each by name
@@ -1108,25 +1112,25 @@ impl Node {
             // loop thread: the worker's check came earlier, in a step of its
             // own, and a revoke may have committed since.
             let weak = Arc::downgrade(&node);
+            let checked = weak.clone();
             let deliverable: adapters::Deliverable =
                 Arc::new(move |group, sender, instance, msg_id| {
-                    let node = weak.upgrade().ok_or(())?;
+                    let node = checked.upgrade().ok_or(())?;
                     node.deliverable(group, sender, instance, msg_id)
                         .map_err(drop)
                 });
             let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
-                adapters::register_all(py, adapters, &boundary, &Arc::downgrade(&node)).and_then(
-                    |registered| {
-                        let names = named_apart(&registered, deliveries, sse)?;
-                        // An empty list names nothing, as none given.
-                        let named = deliver_to
-                            .filter(|to| !to.is_empty())
-                            .map(|to| checked_names(to, &names, &config))
-                            .transpose()?;
-                        Ok((registered, named))
-                    },
-                );
+                adapters::register_all(py, adapters, &boundary, &weak).and_then(|registered| {
+                    let names = named_apart(&registered, deliveries, sse)?;
+                    // An empty list names nothing, as none given.
+                    let named = deliver_to
+                        .filter(|to| !to.is_empty())
+                        .map(|to| checked_names(to, &names, &config))
+                        .transpose()?;
+                    adapters::bind_events(py, &registered, &weak)?;
+                    Ok((registered, named))
+                });
             match registered {
                 Ok((registered, named)) => Some((boundary, registered, named)),
                 Err(e) => {

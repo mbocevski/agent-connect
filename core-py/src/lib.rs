@@ -2473,6 +2473,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<node::TakenBatch>()?;
     m.add_class::<node::AdapterSend>()?;
     m.add_class::<node::AdapterReceipt>()?;
+    m.add_class::<node::EventQueue>()?;
     m.add_class::<node::HandledIds>()?;
     m.add_class::<Identity>()?;
     m.add_class::<Instance>()?;

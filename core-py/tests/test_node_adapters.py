@@ -75,6 +75,9 @@ class Face:
     async def _close(self) -> None:
         return None
 
+    def _bind_events(self, queue: Any) -> None:
+        self.queue = queue
+
 
 def _dispatchers() -> int:
     """The adapters' dispatcher threads running in this process."""
@@ -126,7 +129,15 @@ async def test_an_adapter_with_a_hook_the_node_cant_honour_is_refused_by_name(
 
 @pytest.mark.parametrize(
     "missing",
-    ["capabilities_json", "deliver_json", "event_json", "_bind_deliverable", "_outbound", "_close"],
+    [
+        "capabilities_json",
+        "deliver_json",
+        "event_json",
+        "_bind_deliverable",
+        "_bind_events",
+        "_outbound",
+        "_close",
+    ],
 )
 async def test_an_adapter_without_its_node_face_is_refused(tmp_path: Path, missing: str) -> None:
     class Partial(Face):
@@ -158,6 +169,77 @@ async def test_a_registered_adapter_gets_the_nodes_delivery_check(tmp_path: Path
         check("Z3JvdXAtb25lLXRlc3Q", "ac:v0:peer", "00", "never-received")
 
 
+def _event(n: int, group: str | None = None) -> str:
+    return json.dumps({"group": None if group is None else {"id": group}, "n": n})
+
+
+async def test_each_adapters_queue_reaches_its_own_events_only(tmp_path: Path) -> None:
+    """The queue an adapter gets has its registered name: with one event of
+    each adapter's queued, neither reads the other's, and finishing the
+    other's number removes nothing."""
+    one, two = Face("one"), Face("two")
+    node = _open(tmp_path / "data")
+    await _start(node, one, two)
+    assert repr(one.queue) == "EventQueue"
+    assert one.queue.add("e", _event(1)) is True
+    assert one.queue.add("e", _event(1)) is False
+    assert two.queue.add("e", _event(2, "g")) is True
+    [(mine, text)] = one.queue.events()
+    assert json.loads(text) == {"group": None, "n": 1}
+    [(theirs, _)] = two.queue.events("g")
+    assert (one.queue.groups(), two.queue.groups()) == ([None], ["g"])
+    one.queue.done(theirs)
+    assert [seq for seq, _ in two.queue.events("g")] == [theirs]
+    one.queue.done(mine)
+    assert one.queue.events() == []
+    await node.stop()
+
+
+async def test_a_queued_event_outlives_a_restart_and_a_stopped_node_refuses(
+    tmp_path: Path,
+) -> None:
+    face = Face()
+    node = _open(tmp_path / "data")
+    await _start(node, face)
+    face.queue.add("e1", _event(1))
+    await node.stop()
+    for call in (
+        lambda: face.queue.add("e2", _event(2)),
+        face.queue.events,
+        face.queue.groups,
+        lambda: face.queue.done(1),
+    ):
+        with pytest.raises(RuntimeError, match="stopped"):
+            call()
+    again = Face()
+    node = _open(tmp_path / "data")
+    await _start(node, again)
+    assert [json.loads(text)["n"] for _, text in again.queue.events()] == [1]
+    await node.stop()
+
+
+@pytest.mark.parametrize("payload", ["[]", "1", "not json", ""])
+async def test_a_payload_that_isnt_an_object_isnt_queued(tmp_path: Path, payload: str) -> None:
+    face = Face()
+    node = _open(tmp_path / "data")
+    await _start(node, face)
+    with pytest.raises(ValueError, match="JSON object"):
+        face.queue.add("e", payload)
+    assert face.queue.groups() == []
+    await node.stop()
+
+
+async def test_an_adapter_never_has_the_delivery_queues_name(tmp_path: Path) -> None:
+    """Refused without the delivery queue too: its messages may be stored
+    from a start that had it, and the adapter's event queue would hold
+    them."""
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="adapter 'mcp' has the name of the node's delivery queue"):
+        await _start(node, Face("mcp"))
+    assert _dispatchers() == 0
+    await node.stop()
+
+
 @pytest.mark.parametrize(
     ("caps", "why"),
     [
@@ -181,7 +263,7 @@ async def test_two_adapters_of_one_name_are_refused_the_queues_included(tmp_path
     node = _open(tmp_path / "data")
     with pytest.raises(ValueError, match="two adapters are named 'a'"):
         await _start(node, Face("a"), Face("a"))
-    with pytest.raises(ValueError, match="two adapters are named 'mcp'"):
+    with pytest.raises(ValueError, match="adapter 'mcp' has the name of the node's delivery queue"):
         await _start(node, Face("mcp"), deliveries=True)
     assert _dispatchers() == 0
     await _start(node, Face("a"), deliveries=True)
@@ -324,6 +406,21 @@ async def test_a_config_that_lists_adapters_wins_over_the_hosts_names(
     await node.stop()
 
 
+async def test_an_adapter_refused_for_its_name_gets_no_event_queue(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    first, second = Face("a"), Face("a")
+    with pytest.raises(ValueError, match="two adapters are named 'a'"):
+        await _start(node, first, second)
+    # Nor for the name a group should go to.
+    with pytest.raises(ValueError, match="no adapter is named 'gone'"):
+        await _start(node, first, deliver_to=["gone"])
+    assert not hasattr(first, "queue")
+    assert not hasattr(second, "queue")
+    await _start(node, first)
+    assert first.queue.groups() == []
+    await node.stop()
+
+
 def test_adapters_need_the_hosts_running_loop(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
     with pytest.raises(RuntimeError, match="running asyncio loop"):
@@ -458,7 +555,7 @@ async def test_an_adapter_that_fails_to_start_fails_the_nodes_start_with_its_err
     assert called == ["a"]
     # It started: the host stops it, and it isn't started again.
     with pytest.raises(RuntimeError, match="starts once"):
-        _start(node, Face())
+        await _start(node, Face())
     await node.stop()
     assert _dispatchers() == 0
 

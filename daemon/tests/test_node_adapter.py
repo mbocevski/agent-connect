@@ -212,6 +212,59 @@ def test_a_face_says_whether_the_adapter_times_its_deliveries() -> None:
     assert _face(adapter).times_deliveries
 
 
+class Queue:
+    """The binding's event queue, in memory: payloads as JSON text."""
+
+    def __init__(self) -> None:
+        self.rows: dict[int, tuple[str, str]] = {}
+
+    def add(self, event_id: str, payload: str) -> bool:
+        if any(event_id == queued for queued, _ in self.rows.values()):
+            return False
+        self.rows[len(self.rows) + 1] = (event_id, payload)
+        return True
+
+    def events(self, group_id: str | None = None, limit: int = 100) -> list[tuple[int, str]]:
+        rows = [(seq, text) for seq, (_, text) in self.rows.items()]
+        return [r for r in rows if json.loads(r[1])["group"] == group_id][:limit]
+
+    def groups(self) -> list[str | None]:
+        return [json.loads(text)["group"] for _, text in self.rows.values()]
+
+    def done(self, seq: int) -> None:
+        self.rows.pop(seq, None)
+
+
+class Keeping(Receiver):
+    """An adapter that keeps its events until a callback took them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queue: Any = None
+
+    def bind_events(self, queue: Any) -> None:
+        self.queue = queue
+
+
+def test_an_adapter_that_keeps_events_gets_its_queue_with_payloads_as_objects() -> None:
+    adapter = Keeping()
+    _face(adapter)._bind_events(Queue())
+    queue = adapter.queue
+    assert queue.add("e1", {"group": None, "n": 1}) is True
+    assert queue.add("e1", {"group": None, "n": 1}) is False
+    assert queue.add("e2", {"group": "g", "n": 2}) is True
+    assert queue.groups() == [None, "g"]
+    assert queue.events() == [(1, {"group": None, "n": 1})]
+    assert queue.events("g", limit=0) == []
+    queue.done(1)
+    assert queue.events() == []
+    assert queue.events("g") == [(2, {"group": "g", "n": 2})]
+
+
+def test_an_adapter_that_keeps_no_events_is_bound_no_queue() -> None:
+    _face(Receiver())._bind_events(Queue())  # nothing to bind, and no error
+
+
 def test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook() -> None:
     adapter = Receiver()
     _face(adapter).ignored_cancel("g1")

@@ -165,6 +165,20 @@ class AdapterReceipt:
         """Take this message back if it is still held for the human.
         Raises ``AdapterSendError``."""
 
+@final
+class EventQueue:
+    """One adapter's event queue in the node's store. For events only: ending
+    a connection doesn't take back what is queued here, so a message must
+    not be. Every call raises
+    ``RuntimeError`` when the node can't answer (stopped, or its store busy
+    or failing); while the node stops it still answers."""
+    def add(self, event_id: str, payload: str) -> bool:
+        """``payload`` is a JSON object as text; ``False`` if ``event_id`` is
+        queued already."""
+    def events(self, group_id: str | None = None, limit: int = 100) -> list[tuple[int, str]]: ...
+    def groups(self) -> list[str | None]: ...
+    def done(self, seq: int) -> None: ...
+
 class NodeAdapterFace(Protocol):
     """What ``Node.start_with_adapters`` takes for a Python adapter: the
     host's face of one that keeps nothing (a promise its author makes: the
@@ -177,6 +191,7 @@ class NodeAdapterFace(Protocol):
     def _bind_deliverable(self, check: DeliverableCheck) -> None: ...
     def _outbound(self, send: AdapterSend) -> Coroutine[Any, Any, None]: ...
     def _close(self) -> Coroutine[Any, Any, None]: ...
+    def _bind_events(self, queue: EventQueue) -> None: ...
 
 @final
 class Node:

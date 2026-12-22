@@ -1439,6 +1439,8 @@
 "test_node_adapter.py::test_a_refusal_of_the_node_is_the_runtimes_error" = ""
 "test_node_adapter.py::test_a_waiting_adapter_asks_the_nodes_check_by_group_sender_instance_and_id" = ""
 "test_node_adapter.py::test_an_adapter_that_doesnt_wait_is_bound_no_check" = ""
+"test_node_adapter.py::test_an_adapter_that_keeps_events_gets_its_queue_with_payloads_as_objects" = ""
+"test_node_adapter.py::test_an_adapter_that_keeps_no_events_is_bound_no_queue" = ""
 "test_node_adapter.py::test_an_adapter_the_node_cant_run_is_refused_by_name_and_hook" = ""
 "test_node_adapter.py::test_an_adapter_without_a_name_is_refused" = ""
 "test_node_adapter.py::test_an_adapters_failed_start_reaches_the_node_and_one_without_is_fine" = ""

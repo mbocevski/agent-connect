@@ -80,6 +80,9 @@ class _FinishesAsItCloses:
     def _bind_deliverable(self, check: Any) -> None:
         return None
 
+    def _bind_events(self, queue: Any) -> None:
+        return None
+
     async def _outbound(self, send: Any) -> None:
         return None
 
