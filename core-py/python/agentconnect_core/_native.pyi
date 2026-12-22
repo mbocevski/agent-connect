@@ -196,9 +196,13 @@ class Node:
         serves_restricted: bool,
         *,
         deliveries: bool = False,
+        sse: bool = False,
         adapters: Sequence[NodeAdapterFace] = (),
     ) -> None:
-        """``adapters`` are given each delivery and event on the running
+        """``sse`` registers the node's own SSE hub, which the event stream
+        reads, and the restricted tier's when the config has restricted
+        users; no adapter may take their names (``ValueError``).
+        ``adapters`` are given each delivery and event on the running
         loop the start is called from; one that keeps or sends is refused
         (``ValueError``), and one that waits before it hands a delivery over
         is given a ``DeliverableCheck``."""

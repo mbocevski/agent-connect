@@ -257,6 +257,18 @@ that resumes from before the window first gets an `sse_gap` event (`group` is
 [sdk.md](sdk.md) does that for you. Messages and events are each ordered per
 group, and the two are independent of each other.
 
+On the Rust runtime (ADR-011) one token holds at most 4 event streams at
+once, each scope's own (the agent's, the human's, the restricted tier's),
+and in the separate-OS-user mode one OS user at most 2, so the restricted
+tier's users, who share its token, can't lock one another out; the next is
+refused with `503 busy`. Each open stream keeps up to the feed's 10000
+items for its client, so the caps keep a token or a user from holding many
+of them. A client that stops reading loses its stream once a write to it
+has waited 30 seconds. The Python runtime counts streams only among a
+token's requests in flight (48 with the agent token, 16 with the human
+token) and, in the separate-OS-user mode, 16 per OS user, and waits on a
+write for as long as the client lets it.
+
 ## Routes
 
 Version 0 of the API. Path segments in braces are parameters.

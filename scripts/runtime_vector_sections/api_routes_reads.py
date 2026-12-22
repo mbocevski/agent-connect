@@ -184,7 +184,6 @@ def _cases(group: str) -> list[dict[str, Any]]:
                 who,
                 socket=socket,
                 accept="text/event-stream",
-                kind=routes.NOT_PORTED,
             )
         )
     return cases

@@ -40,6 +40,7 @@ use agentconnect_runtime::platform::{
     url_origin,
 };
 use agentconnect_runtime::pyjson::dumps;
+use agentconnect_runtime::sse;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -316,6 +317,40 @@ impl Opening<'_> {
     }
 }
 
+/// The host's adapters as registered, refused when one has the name of
+/// another, the delivery queue's included, or of the node's own SSE hubs.
+fn named_apart(
+    registered: Vec<Arc<dyn Adapter>>,
+    deliveries: bool,
+) -> PyResult<Vec<Arc<dyn Adapter>>> {
+    // The event stream reads the node's own hubs only: one under their names
+    // would take messages it never streams.
+    if let Some(hub) = registered
+        .iter()
+        .find(|a| [sse::ADAPTER_NAME, sse::RESTRICTED_NAME].contains(&a.name()))
+    {
+        return Err(PyValueError::new_err(format!(
+            "adapter {} has the name of the node's own SSE hub: \
+             start the node with sse=True for it",
+            py_repr(hub.name())
+        )));
+    }
+    let mut names = std::collections::HashSet::new();
+    if deliveries {
+        names.insert(ADAPTER_NAME.to_owned());
+    }
+    match registered
+        .iter()
+        .find(|a| !names.insert(a.name().to_owned()))
+    {
+        Some(twice) => Err(PyValueError::new_err(format!(
+            "two adapters are named {}",
+            py_repr(twice.name())
+        ))),
+        None => Ok(registered),
+    }
+}
+
 #[pymethods]
 impl Node {
     /// Open the data directory the config names, from the config file's
@@ -524,6 +559,13 @@ impl Node {
     /// `deliveries`, the node's delivery queue is its adapter (`mcp`, the
     /// MCP host's), and its delivery workers hand it each message.
     ///
+    /// With `sse`, the node's own SSE hub is one of its adapters (`sse`), and
+    /// the event stream (`GET /v0/events` as `text/event-stream`) reads it;
+    /// when the config has restricted users the tier's hub, on a feed of its
+    /// own, is too (`restricted-sse`). Without, the stream answers 409
+    /// `no_sse_adapter`. The host passes it when the config lists `sse`, as
+    /// the Python daemon builds its adapters.
+    ///
     /// `adapters` are the host's Python adapters, each its node face
     /// (`agentconnect._node_adapter.NodeAdapter`), given each delivery and
     /// event on the running asyncio loop the start is called from. One with
@@ -531,22 +573,26 @@ impl Node {
     /// the refusal goes by those names only, and keeping nothing otherwise
     /// is the adapter's author's promise. One that waits before it hands a
     /// delivery over (`bind_deliverable`) is given the node's check of
-    /// whether it is still due. With any, a group delivers to the adapters
-    /// the config lists (`daemon.adapters`, else `daemon.default_adapter`),
-    /// as the Python runtime does; with none, to the delivery queue only,
-    /// or to nothing.
+    /// whether it is still due.
+    ///
+    /// With `sse` or any of `adapters`, a group delivers to the adapters the
+    /// config lists (`daemon.adapters`, else `daemon.default_adapter`), as
+    /// the Python runtime does; with neither, to the delivery queue only, or
+    /// to nothing.
     ///
     /// Raises `ValueError` for an adapter that can't register (naming it,
-    /// and the hook), or two adapters of one name, the queue's included,
+    /// and the hook), one named as the node's own SSE hubs are, whether or
+    /// not they start, or two adapters of one name, the queue's included,
     /// before anything starts; `RuntimeError` for adapters without a
     /// running loop, and when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false, adapters=Vec::new()))]
+    #[pyo3(signature = (rules_active, serves_restricted, *, deliveries=false, sse=false, adapters=Vec::new()))]
     fn start(
         &self,
         py: Python<'_>,
         rules_active: bool,
         serves_restricted: bool,
         deliveries: bool,
+        sse: bool,
         adapters: Vec<Py<PyAny>>,
     ) -> PyResult<()> {
         let node = self.running(py)?;
@@ -569,24 +615,8 @@ impl Node {
                 });
             let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
-                adapters::register_all(py, &adapters, &boundary, &Arc::downgrade(&node)).and_then(
-                    |registered| {
-                        let mut names = std::collections::HashSet::new();
-                        if deliveries {
-                            names.insert(ADAPTER_NAME.to_owned());
-                        }
-                        match registered
-                            .iter()
-                            .find(|a| !names.insert(a.name().to_owned()))
-                        {
-                            Some(twice) => Err(PyValueError::new_err(format!(
-                                "two adapters are named {}",
-                                py_repr(twice.name())
-                            ))),
-                            None => Ok(registered),
-                        }
-                    },
-                );
+                adapters::register_all(py, &adapters, &boundary, &Arc::downgrade(&node))
+                    .and_then(|registered| named_apart(registered, deliveries));
             match registered {
                 Ok(registered) => Some((boundary, registered)),
                 Err(e) => {
@@ -632,11 +662,19 @@ impl Node {
         } else {
             (Vec::new(), Vec::new())
         };
+        if sse {
+            adapters.push(node.sse_hub(false));
+            if !self.config.isolation_restricted_users.is_empty() {
+                adapters.push(node.sse_hub(true));
+            }
+        }
+        if sse || python.is_some() {
+            names = self.config.adapter_names();
+        }
         if let Some(registered) = python {
             #[cfg(feature = "test-hooks")]
             lock_attached(py, &self.python_adapters).clone_from(&registered);
             adapters.extend(registered);
-            names = self.config.adapter_names();
         }
         let spawn: Arc<dyn Spawn> = Arc::new(spawn);
         let settings = Settings {

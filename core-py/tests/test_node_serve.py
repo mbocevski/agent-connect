@@ -419,3 +419,103 @@ async def test_a_call_and_a_socket_request_share_the_nodes_caps(short: Path) -> 
         assert status == 200
     finally:
         await node.stop()
+
+
+async def _stream(sock: Path, token: str) -> tuple[bytes, asyncio.StreamReader, Any]:
+    """The event stream's opening bytes, up to the comment that says it is
+    connected or the end of a refusal, and its connection."""
+    reader, writer = await asyncio.open_unix_connection(str(bind_path(sock)))
+    writer.write(
+        b"GET /v0/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n"
+        b"Authorization: Bearer " + token.encode() + b"\r\n\r\n"
+    )
+    await writer.drain()
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+    if b" 200 " in head.split(b"\r\n", 1)[0]:
+        rest = await asyncio.wait_for(reader.readuntil(b"\n\n"), 5)
+    else:
+        rest = await asyncio.wait_for(reader.read(), 5)
+    return head + rest, reader, writer
+
+
+async def test_a_node_started_with_sse_streams_its_events_until_it_stops(short: Path) -> None:
+    """With ``sse`` the node's own hub is its adapter: the event stream
+    opens, and carries the event of leaving a group as a frame with the feed's id; the
+    node's stop ends it."""
+    data = short / "data"
+    node = _open(data)
+    node.start(rules_active=False, serves_restricted=False, sse=True)
+    node.serve()
+    sock = data / "agentconnectd.sock"
+    human = (data / "human-token").read_text().strip()
+    agent = (data / "api-token").read_text().strip()
+    writer = None
+    try:
+        opened, reader, writer = await _stream(sock, agent)
+        assert opened.startswith(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n")
+        assert opened.endswith(b": connected\n\n")
+        code, group = await _request(sock, "POST", "/v0/groups", human, {"name": "g"})
+        assert code == 200, group
+        path = f"/v0/groups/{group['group_id']}/leave"
+        code, left = await _request(sock, "POST", path, human, {})
+        assert code == 200, left
+        frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 5)
+        assert frame.startswith(b"id: 1\nevent: left\ndata: "), frame
+    finally:
+        await asyncio.wait_for(node.stop(), 10)
+        if writer is not None:
+            writer.close()
+    await asyncio.wait_for(reader.read(), 5)
+
+
+async def test_a_node_started_without_sse_refuses_the_event_stream(
+    served: tuple[ac.Node, Path, Path],
+) -> None:
+    _, data, sock = served
+    refused, _, writer = await _stream(sock, (data / "api-token").read_text().strip())
+    writer.close()
+    assert refused.startswith(b"HTTP/1.1 409 ")
+    assert json.loads(refused.partition(b"\r\n\r\n")[2])["code"] == "no_sse_adapter"
+
+
+@pytest.mark.parametrize("tier", [False, True])
+async def test_sse_adds_the_restricted_tiers_hub_when_the_config_has_its_users(
+    tmp_path: Path, tier: bool
+) -> None:
+    """The restricted tier's stream, on a feed of its own, is registered
+    beside the main one when ``isolation.restricted_users`` is set, as the
+    Python daemon's adapters are, and only then. A group delivers to the
+    adapters the config lists, and can't be bound to the tier's."""
+    data = tmp_path / "data"
+    tables = json.loads(_tables(data))
+    tables["daemon"]["adapters"] = ["sse"]
+    if tier:
+        tables["isolation"] = {"enabled": True, "restricted_users": ["tier-user"]}
+    node = ac.Node._open_for_testing(
+        json.dumps(tables),
+        config_path=tmp_path / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={},
+        seed=7,
+        now_secs=START,
+    )
+    node.start(rules_active=False, serves_restricted=tier, sse=True)
+    human = (data / "human-token").read_text().strip()
+
+    def call(method: str, path: str, body: Any = None) -> tuple[int, dict[str, Any]]:
+        payload = None if body is None else json.dumps(body).encode()
+        code, answer = node.call(method, path, token=human, restricted_socket=False, body=payload)
+        return code, json.loads(answer)
+
+    try:
+        code, group = call("POST", "/v0/groups", {"name": "g"})
+        assert code == 200, group
+        path = f"/v0/groups/{group['group_id']}"
+        assert call("GET", path)[1]["delivers_to"] == ["sse"]
+        code, refused = call("PUT", f"{path}/adapters", {"adapters": ["restricted-sse"]})
+        assert code == 400, refused
+        why = "restricted tier's endpoint" if tier else "(it has: sse)"
+        assert why in refused["message"]
+    finally:
+        await node.stop()

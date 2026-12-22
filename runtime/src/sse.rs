@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use agentconnect_core::clock::Clock;
+use tokio::sync::Notify;
 
 use crate::delivery::{Adapter, BoxFuture, Handover, Outcome, View, WithdrawRefused, Withdrawal};
 use crate::delivery_queue::QueueStore;
@@ -90,6 +91,29 @@ pub struct Item {
     pub payload: Json,
 }
 
+impl Item {
+    /// The item as one event-stream frame (`Item.frame`): its id, its
+    /// event, and its payload as compact JSON with sorted keys on one
+    /// `data:` line (non-ASCII escaped, so no line break can split it).
+    #[must_use]
+    pub fn frame(&self) -> Vec<u8> {
+        let event = match self.payload.get("event") {
+            Some(Json::String(e)) => e.as_str(),
+            _ => "",
+        };
+        let data = crate::trust::canonical(&self.payload);
+        format!(
+            "id: {}
+event: {event}
+data: {data}
+
+",
+            self.seq
+        )
+        .into_bytes()
+    }
+}
+
 crate::redact::redacting_debug!(Item {
     shown: [seq, group_id],
     hidden: [payload],
@@ -103,6 +127,8 @@ pub struct Subscription {
     cap: usize,
     unread: Mutex<VecDeque<Item>>,
     overflowed: AtomicBool,
+    /// Wakes its reader: an item queued or put back, or it overflowed.
+    ready: Notify,
 }
 
 impl std::fmt::Debug for Subscription {
@@ -128,6 +154,8 @@ impl Subscription {
             return false;
         }
         unread.push_back(item);
+        drop(unread);
+        self.ready.notify_one();
         true
     }
 
@@ -146,6 +174,24 @@ impl Subscription {
         for item in items {
             let at = unread.partition_point(|i| i.seq < item.seq);
             unread.insert(at, item);
+        }
+        drop(unread);
+        self.ready.notify_one();
+    }
+
+    /// Its next unread item, waiting for one; `None` once it overflowed
+    /// and has nothing left unread (its consumer resumes with the last id
+    /// it handled).
+    pub async fn next(&self) -> Option<Item> {
+        loop {
+            let ready = self.ready.notified();
+            if let Some(item) = lock(&self.unread).pop_front() {
+                return Some(item);
+            }
+            if self.overflowed() {
+                return None;
+            }
+            ready.await;
         }
     }
 
@@ -323,6 +369,7 @@ impl SseHub {
             }
             // Too slow: dropped. It resumes with the last id it handled.
             sub.overflowed.store(true, Ordering::SeqCst);
+            sub.ready.notify_one();
             false
         });
         Ok(())
@@ -377,6 +424,7 @@ impl SseHub {
             cap,
             unread: Mutex::new(unread),
             overflowed: AtomicBool::new(false),
+            ready: Notify::new(),
         });
         lock(&self.subs).push(Arc::clone(&sub));
         Ok(sub)

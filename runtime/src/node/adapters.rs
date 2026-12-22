@@ -82,6 +82,10 @@ pub(super) struct Adapters<M: Timer> {
     /// The node's delivery queue is one of them (`ApiServer._queue`): the
     /// deliveries routes take from it.
     pub(super) queue: bool,
+    /// The node's SSE hubs among them, the main agent's and the restricted
+    /// tier's (`ApiServer._events`'s `sse`, `restricted-sse`): the event
+    /// stream reads them.
+    pub(super) sse: [bool; 2],
 }
 
 impl<M: Timer + 'static> Adapters<M> {
@@ -145,6 +149,7 @@ impl<M: Timer + 'static> Adapters<M> {
             config: config.iter().map(|s| (*s).to_owned()).collect(),
             warned: Mutex::new(HashSet::new()),
             queue: false,
+            sse: [false; 2],
         })
     }
 
@@ -321,6 +326,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The settings the handlers' backoff refuses, or two adapters with one
     /// name; nothing is started either way.
+    #[allow(clippy::too_many_lines)] // the registry, then each worker it starts, in order
     pub fn start_adapters(
         self: &Arc<Self>,
         adapters: Vec<Arc<dyn Adapter>>,
@@ -342,6 +348,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             settings,
         )?;
         let queue = adapters.iter().any(|a| self.is_delivery_queue(a));
+        let sse =
+            [false, true].map(|restricted| adapters.iter().any(|a| self.is_sse_hub(a, restricted)));
         let entries: Vec<Entry<M>> = adapters
             .into_iter()
             .map(|a| Entry {
@@ -357,6 +365,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             config: config_adapters,
             warned: Mutex::new(HashSet::new()),
             queue,
+            sse,
         });
         let events = Events::new(
             Arc::new(notify::Host::new(
@@ -431,6 +440,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 }
             })
         });
+        self.start_sse_purge(&**spawn);
         Ok(())
     }
 
