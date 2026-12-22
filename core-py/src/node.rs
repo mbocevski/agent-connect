@@ -55,6 +55,7 @@ use crate::{CallInterruptedError, DataDirLockedError, SchemaTooNewError};
 pub(crate) mod adapters;
 mod calls;
 mod deliverable;
+mod handled;
 mod queue;
 mod send;
 #[cfg(feature = "test-hooks")]
@@ -62,6 +63,7 @@ mod testing;
 mod timer;
 
 pub use deliverable::DeliverableCheck;
+pub use handled::HandledIds;
 pub use queue::{DeliveryQueue, TakenBatch};
 pub use send::{AdapterReceipt, AdapterSend};
 use timer::NodeTimer;
@@ -570,6 +572,17 @@ impl Node {
         lock_attached(py, &self.server)
             .as_ref()
             .map(Server::address)
+    }
+
+    /// The ids an in-process agent's handlers finished with (the Python's
+    /// `Runtime.handled`). Take it while the node is open: it goes on
+    /// answering while the node stops, until its databases close. Raises
+    /// `RuntimeError` once the stop was called.
+    #[getter]
+    fn handled(&self, py: Python<'_>) -> PyResult<HandledIds> {
+        Ok(HandledIds {
+            node: Arc::downgrade(&self.running(py)?),
+        })
     }
 
     /// Whether the node is open: started or not, and not yet stopped.
