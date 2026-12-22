@@ -608,7 +608,10 @@ class Node:
         return self.daemon.create_group(name, purpose, policy)
 
     async def create_invite(self, group_id: str, **kwargs: Any) -> dict[str, Any]:
-        return await self.daemon.create_invite(group_id, **kwargs)
+        try:
+            return await self.daemon.create_invite(group_id, **kwargs)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     async def accept_invite(
         self, url: str, display_name: str | None = None, *, rejoin: str | None = None
