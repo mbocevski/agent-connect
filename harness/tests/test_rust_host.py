@@ -5,7 +5,9 @@ when the cluster's does."""
 from __future__ import annotations
 
 import asyncio
+import fcntl
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast, override
 
 import pytest
@@ -305,6 +307,16 @@ async def test_the_rust_nodes_api_takes_only_its_tokens(cluster: Cluster) -> Non
     assert refusal.value.status == 404
 
 
+def _lock_free(data_dir: Path) -> bool:
+    """Whether no node holds the data directory's lock."""
+    with (data_dir / "daemon.lock").open("rb") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
 def _hold_accepted(node: RustNode) -> tuple[list[dict[str, Any]], Callable[[], None]]:
     """Hold back the relay's answers to ``node``'s sends: those held, and
     what lets later ones through again."""
@@ -353,11 +365,19 @@ async def test_a_rust_nodes_stop_waits_for_a_queued_send_while_its_api_answers(
     await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)
 
 
-async def test_a_stop_cancelled_while_it_waits_still_stops_the_rust_node(cluster: Cluster) -> None:
-    """Cancelled, the stop goes on by itself: the node leaves the relay,
-    its answer to the send never having come."""
+async def test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped(
+    cluster: Cluster,
+) -> None:
+    """Cancelled during its flush, a stop goes on by itself, though the
+    relay's answer never came. Another stop waits for its end: the data
+    directory's lock is free by then."""
     a, stopping, _held, _release = await _stopping_with_a_send_unanswered(cluster)
+    assert a.native is not None
+    assert not _lock_free(a.data_dir)
     stopping.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stopping
+    await asyncio.wait_for(a.native.stop(), 10)
+    assert _lock_free(a.data_dir)
+    await a.native.stop()  # a stopped node's: nothing to wait for
     await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)

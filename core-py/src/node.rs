@@ -44,6 +44,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde_json::{Map, Value};
+use tokio::sync::{oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DataDirLockedError, SchemaTooNewError};
@@ -213,6 +214,9 @@ pub struct Node {
     /// counts against the same caps. It holds the node, so it goes when the
     /// node does.
     router: Mutex<Option<Router<NativeTransport, NodeTimer>>>,
+    /// The stop under way or done, once [`Node::stop`] began one: `true`
+    /// once it ended. Its sender dropped without that is a stop that failed.
+    stop: Mutex<Option<watch::Receiver<bool>>>,
     /// The timer, on the clock a test drives (`_open_for_testing`);
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
@@ -292,6 +296,7 @@ impl Opening<'_> {
             server: Mutex::new(None),
             boundary: Mutex::new(None),
             router: Mutex::new(None),
+            stop: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             manual: None,
             #[cfg(feature = "test-hooks")]
@@ -678,8 +683,10 @@ impl Node {
     /// it: the rest of the flush is skipped, and every later step runs. So
     /// the databases may still be open and the data directory locked when a
     /// cancelled stop's caller goes on, where `Runtime.stop` ends only once
-    /// both are let go; and a second stop, which returns at once, doesn't
-    /// wait for the first either.
+    /// both are let go. A stop called while another is under way waits for
+    /// that one's end (its own `flush` counts for nothing): a host that cuts
+    /// the flush short cancels its stop, then awaits another. Cancelling
+    /// one that only waits changes nothing for the stop under way.
     ///
     /// Raises `ValueError` for a `flush` that is no length of time; none is
     /// waited for at 0 or below.
@@ -693,21 +700,30 @@ impl Node {
                 .map_err(|_| PyValueError::new_err("flush must be a number of seconds"))?
         };
         // Both taken under the server's lock, as `serve` reads them.
-        let (server, node) = {
-            let mut server = lock(&self.server);
-            (server.take(), lock(&self.node).take())
-        };
+        // Whether a stop is under way is read and set under it too: of two
+        // at once, one stops the node and the other waits for it.
+        let mut taken = lock(&self.server);
+        let mut stop = lock(&self.stop);
+        if let Some(ended) = stop.clone() {
+            // Let go before Python runs: it may give another thread the GIL.
+            drop((stop, taken));
+            return pyo3_async_runtimes::tokio::future_into_py(py, stop_ended(ended));
+        }
+        let (end, ended) = watch::channel(false);
+        *stop = Some(ended.clone());
+        let (server, node) = (taken.take(), lock(&self.node).take());
+        drop((stop, taken));
         // It holds the node: gone now, so the stop's last reference is the
         // node's own.
         drop(lock(&self.router).take());
         #[cfg(feature = "test-hooks")]
         let manual = self.manual.clone();
         let boundary = lock(&self.boundary).take();
-        let (waiting, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let (waiting, cancelled) = oneshot::channel::<()>();
         // A task of its own: a cancelled awaitable drops its future, and a
         // stop dropped part way would leave the workers running and the
         // data directory locked.
-        let stopping = rt().spawn(async move {
+        rt().spawn(async move {
             // The flush before the server: what the API answers meanwhile
             // is as true as before the stop.
             if let Some(node) = &node {
@@ -737,12 +753,11 @@ impl Node {
             if let Some(boundary) = boundary {
                 let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
             }
+            end.send_replace(true);
         });
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let _waiting = waiting; // dropped with this future: cancelled
-            stopping
-                .await
-                .map_err(|_| PyRuntimeError::new_err("the node's stop failed"))
+            stop_ended(ended).await
         })
     }
 
@@ -886,6 +901,15 @@ impl Node {
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("the node is stopped"))
     }
+}
+
+/// Wait for the stop that `ended` tells of.
+async fn stop_ended(mut ended: watch::Receiver<bool>) -> PyResult<()> {
+    ended
+        .wait_for(|e| *e)
+        .await
+        .map(drop)
+        .map_err(|_| PyRuntimeError::new_err("the node's stop failed"))
 }
 
 /// Stop `node` and wait until nothing holds it: its databases close and the

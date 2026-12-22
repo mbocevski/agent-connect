@@ -199,9 +199,8 @@ class Node:
         """Give queued sends up to ``flush`` seconds to go out while the
         relay is connected, then stop the local API and the node, and
         release the data directory. Cancelled, it ends at once and the stop
-        goes on in the background without the rest of the flush: the data
-        directory may stay locked a little longer. A second stop returns at
-        once, without waiting for the first."""
+        goes on in the background without the rest of the flush; another
+        ``stop()`` waits for the end of the one under way."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,
