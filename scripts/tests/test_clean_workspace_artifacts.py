@@ -51,9 +51,11 @@ def _git(repo: Path, env: dict[str, str], *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True)
 
 
-def _cargo_test(checkout: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _cargo_test(
+    checkout: Path, env: dict[str, str], *args: str
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["cargo", "test", "--offline", "--quiet"],
+        ["cargo", "test", "--offline", "--quiet", *args],
         cwd=checkout,
         env=env,
         capture_output=True,
@@ -62,7 +64,7 @@ def _cargo_test(checkout: Path, env: dict[str, str]) -> subprocess.CompletedProc
     )
 
 
-def _scene(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+def _scene(tmp_path: Path, *build: str) -> tuple[Path, Path, dict[str, str]]:
     """A repository with an old worktree B, a newer worktree A built into the
     shared target and then removed; returns B and the environment."""
     (tmp_path / "gitconfig").write_text(
@@ -89,7 +91,7 @@ def _scene(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
             os.utime(path, (1_577_836_800, 1_577_836_800))
     a = tmp_path / "A"
     _git(main, env, "worktree", "add", "-q", str(a), "-b", "a")
-    built = _cargo_test(a, env)
+    built = _cargo_test(a, env, *build)
     assert built.returncode == 0, built.stdout + built.stderr
     shutil.rmtree(a)
     _git(main, env, "worktree", "prune")
@@ -112,6 +114,81 @@ def test_a_checkout_runs_the_test_binary_a_removed_one_built_unless_the_workspac
     assert "cleaned 1 workspace packages" in cleaned.stdout
     fixed = _cargo_test(b, env)
     assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+
+
+def _host() -> str:
+    version = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout
+    return next(line.split()[1] for line in version.splitlines() if line.startswith("host: "))
+
+
+def _libraries(target: Path, name: str) -> set[str]:
+    return {str(p.relative_to(target)) for p in target.rglob(f"lib{name}*.rlib")}
+
+
+def test_a_release_test_binary_a_removed_checkout_built_is_not_reused(tmp_path: Path) -> None:
+    """`cargo clean -p` alone only clears the dev profile; `uv sync` builds
+    the core's binding in release."""
+    b, _main, env = _scene(tmp_path, "--release")
+    assert _cargo_test(b, env, "--release").returncode != 0
+    cleaned = subprocess.run(
+        ["bash", str(SCRIPT), str(b)], env=env, capture_output=True, text=True, check=False
+    )
+    assert cleaned.returncode == 0, cleaned.stderr
+    fixed = _cargo_test(b, env, "--release")
+    assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+
+
+def test_every_profile_and_target_directory_is_cleaned_and_dependencies_kept(
+    tmp_path: Path,
+) -> None:
+    dep = tmp_path / "dep"
+    (dep / "src").mkdir(parents=True)
+    (dep / "Cargo.toml").write_text(
+        '[package]\nname = "kept"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8"
+    )
+    (dep / "src" / "lib.rs").write_text("pub fn g() {}\n", encoding="utf-8")
+    target = tmp_path / "target"
+    # Made before cargo builds in it, as scripts/target-dir.sh makes the
+    # hook's: it has no CACHEDIR.TAG, and `cargo clean --target-dir` wants one.
+    target.mkdir()
+    env = _env(tmp_path, CARGO_TARGET_DIR=str(target))
+    manifest = CARGO_TOML + '[dependencies]\nkept = { path = "../dep" }\n'
+    # The checkout that built had a profile the one that cleans doesn't define.
+    builder, cleaner = tmp_path / "builder", tmp_path / "cleaner"
+    for checkout, profiles in (
+        (builder, '[profile.other]\ninherits = "release"\n'),
+        (cleaner, ""),
+    ):
+        (checkout / "src").mkdir(parents=True)
+        (checkout / "Cargo.toml").write_text(manifest + profiles, encoding="utf-8")
+        (checkout / "src" / "lib.rs").write_text("pub fn f() { kept::g() }\n", encoding="utf-8")
+    host = _host()
+    nested = str(target / "harness" / "one")
+    for args in (
+        [],
+        ["--release"],
+        ["--profile", "other"],
+        ["--target", host],
+        ["--target", host, "--release"],
+        ["--target-dir", nested],
+        ["--target-dir", nested, "--release"],
+    ):
+        subprocess.run(
+            ["cargo", "build", "--offline", "--quiet", *args], cwd=builder, env=env, check=True
+        )
+    kept = _libraries(target, "kept")
+    assert len(_libraries(target, "probe")) >= 7
+    subprocess.run(
+        ["cargo", "generate-lockfile", "--offline", "--quiet"], cwd=cleaner, env=env, check=True
+    )
+
+    cleaned = subprocess.run(
+        ["bash", str(SCRIPT), str(cleaner)], env=env, capture_output=True, text=True, check=False
+    )
+
+    assert cleaned.returncode == 0, cleaned.stderr
+    assert _libraries(target, "probe") == set()
+    assert _libraries(target, "kept") == kept
 
 
 def test_without_a_shared_target_nothing_is_cleaned(tmp_path: Path) -> None:
