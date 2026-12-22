@@ -477,6 +477,88 @@ async fn a_take_waits_for_a_message_until_its_deadline() {
     assert!(empty.lease.is_empty() && empty.items.is_empty());
 }
 
+/// The rounds a race is run for.
+const ROUNDS: u32 = 200;
+
+/// One take, answered now.
+async fn take_now(queue: &Queue) -> Batch {
+    queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap()
+}
+
+/// `race` against `TAKERS` takes, all let go at once: the takes' batches
+/// that hold something.
+fn against_takes(queue: &Queue, race: impl FnOnce() + Send) -> Vec<Batch> {
+    const TAKERS: usize = 4;
+    let start = std::sync::Barrier::new(TAKERS + 1);
+    let mut taken: Vec<Batch> = std::thread::scope(|threads| {
+        let takers: Vec<_> = (0..TAKERS)
+            .map(|_| {
+                threads.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    start.wait();
+                    rt.block_on(take_now(queue))
+                })
+            })
+            .collect();
+        start.wait();
+        race();
+        takers.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    taken.retain(|b| !b.items.is_empty());
+    taken
+}
+
+/// Takes at once, on threads of their own, never get one message twice.
+#[tokio::test(flavor = "current_thread")]
+async fn takes_at_once_never_share_a_message() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+    for round in 0..ROUNDS {
+        let taken = against_takes(&queue, || ());
+        assert_eq!(taken.len(), 1, "one take gets it (round {round})");
+        let ids = [taken[0].items[0].delivery_id];
+        assert_eq!(queue.leased_now(), ids);
+        queue.release(&taken[0].lease, &ids);
+    }
+}
+
+/// A message is never offered again while its ack is under way.
+#[tokio::test(flavor = "current_thread")]
+async fn a_take_never_gets_a_message_being_acked() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    for round in 0..ROUNDS {
+        put(&node, &queue, round, "ac:v0:peer", "p1").await;
+        let mine = take_now(&queue).await;
+        let ids = [mine.items[0].delivery_id];
+        let taken = against_takes(&queue, || {
+            assert_eq!(queue.ack(&mine.lease, &ids).unwrap(), ids);
+        });
+        assert!(taken.is_empty(), "acked, yet offered again (round {round})");
+    }
+}
+
+/// A release that comes after its lease ran out leaves the next holder's
+/// lease alone: the message stays hidden, whichever comes first.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_release_never_ends_the_next_lease() {
+    let (_dir, node, queue, timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+    let mut mine = take_now(&queue).await;
+    for round in 0..ROUNDS {
+        let ids = [mine.items[0].delivery_id];
+        timer.advance(Duration::from_secs_f64(LEASE_SECS));
+        let mut taken = against_takes(&queue, || queue.release(&mine.lease, &ids));
+        assert_eq!(taken.len(), 1, "one take gets it (round {round})");
+        assert_eq!(queue.leased_now(), ids, "and holds it (round {round})");
+        mine = taken.remove(0);
+    }
+}
+
 /// Closing the queue wakes every waiting take, each answering empty; its
 /// stop does the same for one take; a take dropped while it waits leases
 /// nothing and isn't counted as waiting any more.
