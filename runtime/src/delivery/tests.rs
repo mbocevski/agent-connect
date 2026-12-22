@@ -3,7 +3,7 @@
 //! the supervisor after a failure.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agentconnect_core::clock::FakeClock;
 use tokio::sync::oneshot;
@@ -48,6 +48,8 @@ struct FakeAdapter {
     /// runtime, say) and then acks.
     closes: Mutex<Vec<String>>,
     closer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// It times its own deliveries ([`Adapter::times_deliveries`]).
+    times: AtomicBool,
 }
 
 impl FakeAdapter {
@@ -146,6 +148,10 @@ impl Adapter for Arc<FakeAdapter> {
                 let _ = stopped_rx.await;
             }),
         }
+    }
+
+    fn times_deliveries(&self) -> bool {
+        self.times.load(Ordering::SeqCst)
     }
 
     fn ignored_cancel(&self, group: &str) {
@@ -323,6 +329,30 @@ async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
     settle().await;
     assert_eq!(calls(&s), ["m1", "m1"]);
     assert_eq!(s.taken().len(), 1);
+}
+
+/// An adapter that times its own deliveries is left to it: the handler
+/// timeout doesn't cancel one. Close still does.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_that_times_its_deliveries_is_cancelled_by_close_only() {
+    let s = setup();
+    s.adapter.times.store(true, Ordering::SeqCst);
+    s.adapter.answer("m1", &[Answer::Never]);
+    s.add("g", "m1");
+    s.deliveries.wake();
+    settle().await;
+    s.timer.advance(SETTINGS.timeout * 100);
+    settle().await;
+    assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 0);
+    assert_eq!(calls(&s), ["m1"], "still with the adapter");
+
+    let deliveries = s.deliveries.clone();
+    let close = tokio::spawn(async move { deliveries.close(Duration::ZERO).await });
+    settle().await;
+    assert_eq!(s.adapter.cancelled.load(Ordering::SeqCst), 1);
+    s.adapter.stop_gate.notify_waiters();
+    assert!(close.await.unwrap(), "it stopped");
+    assert!(s.taken().is_empty(), "delivered again at the next start");
 }
 
 #[tokio::test(flavor = "current_thread")]

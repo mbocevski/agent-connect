@@ -191,6 +191,7 @@ class Receiving:
         bind = getattr(recording, "bind_deliverable", None)
         if bind is not None:
             self.bind_deliverable = bind
+        self.times_deliveries = bool(getattr(recording, "times_deliveries", False))
 
     def capabilities(self) -> Capabilities:
         return self._recording.capabilities()

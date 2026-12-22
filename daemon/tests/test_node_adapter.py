@@ -50,6 +50,7 @@ class Receiver:
 
     def __init__(self, answer: DeliveryResult = DeliveryResult.ACK) -> None:
         self.name = "receiver"
+        self.times_deliveries = False
         self.answer = answer
         self.got: list[tuple[GroupView, Sender, list[str], Delivery]] = []
         self.events: list[tuple[GroupView | None, Event]] = []
@@ -204,6 +205,13 @@ def test_the_checks_failure_reaches_the_adapter_never_a_false() -> None:
 
 def test_an_adapter_that_doesnt_wait_is_bound_no_check() -> None:
     _face(Receiver())._bind_deliverable(lambda *_: True)  # nothing to bind, and no error
+
+
+def test_a_face_says_whether_the_adapter_times_its_deliveries() -> None:
+    adapter = Receiver()
+    assert not _face(adapter).times_deliveries  # the node does, then
+    adapter.times_deliveries = True
+    assert _face(adapter).times_deliveries
 
 
 def test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook() -> None:
