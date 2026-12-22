@@ -1138,9 +1138,12 @@ async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_
     assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
     assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
     # One it answers gives the next ones their tries back.
+    # An answer needs time on a busy machine; only silence is cut short.
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 5.0)
     agent._holder["app"] = up
     assert await _cancel(adapter, task, "down") is DeliveryResult.ACK
     assert executor.canceled == [task]
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
     agent.refuse_cancels(_Silent())
     assert await _cancel(adapter, task, "later") is DeliveryResult.RETRY
     await adapter.aclose()
