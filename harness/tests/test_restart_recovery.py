@@ -7,13 +7,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
 
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.rust_node import RustNode
 
 pytestmark = pytest.mark.rust_wired
@@ -80,15 +81,25 @@ def _on_the_store(node: Node, sql: str, *params: str) -> None:
     store.close()
 
 
-async def _stopped_with_a_welcome(node: Node) -> None:
+async def _stopped_with_a_welcome(node: Node, advance: Callable[[float], Awaitable[None]]) -> None:
     """Stop ``node`` once its core has joined. The core is only read while
     the node is stopped: another client on its file could lock it out."""
 
     async def loop() -> None:
         await node.stop()
+        # Idle says nothing about a Welcome still on its way or being
+        # handled, and the stop cuts that off: each run is left longer.
+        linger = 0.05
         while _pending_welcomes(node) == 0:
-            await node.start()
+            # A connection that breaks is tried again after a backoff on
+            # the test clock, which has to move for the start to end.
+            await node.proxy.wait_no_sessions()
+            starting = asyncio.ensure_future(node.start())
+            await advance_until(advance, 1, starting.done)
+            await starting
             await node.idle()
+            await asyncio.sleep(linger)
+            linger *= 2
             await node.stop()
 
     await asyncio.wait_for(loop(), WAIT)
@@ -125,7 +136,10 @@ async def test_a_rejoin_cut_off_before_its_record_is_finished_after_a_restart(
         await b.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
     else:
         await b.daemon.accept_invite(url, rejoin=gid)
-    await _stopped_with_a_welcome(b)
+    # The join request's answer is recorded before the node goes down: sent
+    # again after the restart, it would find the single-use invite used up.
+    await b.idle()
+    await _stopped_with_a_welcome(b, cluster.advance)
     for change in ("UPDATE", "INSERT"):
         _on_the_store(b, f"DROP TRIGGER cut_off_{change}")
     if mismatch:
