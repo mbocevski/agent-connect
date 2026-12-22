@@ -38,6 +38,7 @@ import asyncio
 import contextlib
 import random
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any, Protocol
 
 from agentconnect import log
@@ -306,14 +307,27 @@ class CallbackAdapter:
             return []
         return self._queue.adapter_events(self.name, group_id=group)
 
+    async def _ask[T](self, call: Callable[[], T]) -> T:
+        """What a call on the queue answers, asked again with a backoff while
+        it raises (the database is busy, or fails)."""
+        backoff = Backoff(base=1.0, cap=60.0, rng=self._rng)
+        while True:
+            try:
+                return call()
+            except Exception as e:
+                LOG.warning("event_queue_failed", error=type(e).__name__)
+                await self._clock.sleep(backoff.next())
+
+    def _queued_groups(self) -> list[str | None]:
+        return [] if self._queue is None else self._queue.adapter_event_groups(self.name)
+
     async def _run_events(self) -> None:
         """Start a worker for every group with queued events."""
         try:
             while True:
                 self._wake.clear()
                 await self._open.wait()
-                groups = [] if self._queue is None else self._queue.adapter_event_groups(self.name)
-                for group in groups:
+                for group in await self._ask(self._queued_groups):
                     running = self._groups.get(group)
                     if running is None or running.done():
                         worker = asyncio.ensure_future(self._run_group(group))
@@ -338,7 +352,7 @@ class CallbackAdapter:
         """One group's events, in order, until none is queued."""
         backoff = Backoff(base=1.0, cap=300.0, rng=self._rng)
         while True:
-            rows = self._queued(group)
+            rows = await self._ask(partial(self._queued, group))
             if not rows:
                 return
             for seq, payload in rows:
@@ -351,7 +365,9 @@ class CallbackAdapter:
                     break  # retry from the head, in order
                 backoff.reset()
                 if self._queue is not None:
-                    self._queue.adapter_event_done(seq)
+                    # Asked again on its own: the callback took the event, so
+                    # it isn't handed over a second time for this.
+                    await self._ask(partial(self._queue.adapter_event_done, seq))
 
     async def close(self) -> None:
         """Called by the runtime when it stops."""

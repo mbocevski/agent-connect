@@ -849,20 +849,6 @@ candidates = [
 ]
 note = "An Add re-queued while the keystore was locked, whose approval was revoked meanwhile, builds nothing once the keystore unlocks."
 
-["test_callback.py::test_an_event_worker_that_dies_is_logged_and_replaced"]
-area = "callback"
-reaches = "uses Store from agentconnect.store"
-status = "covered"
-covered_by = [
-    "runtime/src/runner/tests.rs::a_store_failure_ends_every_worker_and_the_runner_starts_again",
-]
-candidates = [
-    "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
-    "runtime/tests/storage_crash.rs::a_child_that_dies",
-    "testdata/runtime-events.json",
-]
-note = "A store read that fails ends every events worker, which is logged once as worker_died with the worker's name and the failure's kind (never its reason, which may name what it handled), and the runner starts again after its backoff and hands the events over."
-
 ["test_callback.py::test_events_are_queued_durably_and_retried_in_order"]
 area = "callback"
 reaches = "uses Store from agentconnect.store"
