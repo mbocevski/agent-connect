@@ -268,3 +268,18 @@ fn a_rejoin_target_is_read_as_the_accept_wrote_it() {
         );
     }
 }
+
+/// An error that can quote what a peer sent, or a mismatch this side has no
+/// words for, is told by its kind only.
+#[test]
+fn a_failed_join_never_tells_an_errors_own_text() {
+    for e in [
+        CoreError::Mls("a peer's words".into()),
+        CoreError::KnockWelcome("name"),
+        CoreError::RejoinMismatch("another field"),
+        CoreError::MetaMismatch,
+    ] {
+        let kind = e.kind();
+        assert_eq!(failed_reason(&e, kind.as_str()), kind.as_str());
+    }
+}

@@ -541,6 +541,89 @@ async fn a_welcome_the_core_refuses_fails_its_join() {
     );
 }
 
+/// A Welcome for a group id the node knows, here another group given that
+/// id, fails a join that isn't a rejoin, with the reason `docs/groups.md` gives the human.
+#[tokio::test]
+async fn a_welcome_for_a_known_groups_id_says_so() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let first = inviter.invite();
+    pending(&w, &first, "Trip");
+    let wrapped = inviter.welcome(&w, &first);
+    w.node
+        .route_env(&inviter.env("w-1", &wrapped))
+        .await
+        .unwrap();
+    assert_eq!(join_of(&w, &first)[0][0], text("joined"));
+    let mut other = self::inviter(&w, "bea");
+    other.group = other
+        .client
+        .create_group_with_id_for_testing("Trip", "Plan", inviter.group.group_id())
+        .unwrap();
+    let again = other.invite();
+    pending(&w, &again, "Trip");
+    let wrapped = other.welcome(&w, &again);
+    w.node.route_env(&other.env("w-2", &wrapped)).await.unwrap();
+    assert_eq!(
+        events(&w.node, "join_failed"),
+        [json!({"invite_id": again.secret().id_b64(),
+            "reason": "a Welcome for a group id already in use"})]
+    );
+}
+
+/// A rejoin whose Welcome isn't the group the human named says what
+/// differs: another group, the same id by another creator, or an inviter
+/// the group didn't have.
+#[tokio::test]
+async fn a_rejoin_of_another_group_says_what_differs() {
+    let mut told = Vec::new();
+    for differs in ["group_id", "created_by", "inviter"] {
+        let w = world();
+        let mut inviter = inviter(&w, "ann");
+        let invite = inviter.invite();
+        pending(&w, &invite, "Trip");
+        let ann = inviter.client.instance().identity().to_owned();
+        let other = Identity::generate(&Rng::for_test("joiner/other"))
+            .unwrap()
+            .id();
+        let pick = |field: &str, right: String, wrong: String| {
+            if differs == field { wrong } else { right }
+        };
+        let target = json!({
+            "group_id": pick("group_id", inviter.group_id(), b64(b"another group id")),
+            "created_by": pick("created_by", ann.clone(), other.clone()),
+            "roster": [pick("inviter", ann, other)],
+        });
+        let key = format!(
+            "{}/{}",
+            crate::invites::REJOIN_KEY,
+            invite.secret().id_b64()
+        );
+        w.node
+            .tx(|tx| crate::store::kv::set(tx, &key, &target.to_string()))
+            .unwrap();
+        let wrapped = inviter.welcome(&w, &invite);
+        w.node
+            .route_env(&inviter.env("w-1", &wrapped))
+            .await
+            .unwrap();
+        assert_eq!(join_of(&w, &invite)[0][0], text("failed"), "{differs}");
+        told.extend(
+            events(&w.node, "join_failed")
+                .into_iter()
+                .map(|e| e["reason"].clone()),
+        );
+    }
+    assert_eq!(
+        told,
+        [
+            "rejoin mismatch: group_id",
+            "rejoin mismatch: created_by",
+            "rejoin mismatch: inviter"
+        ]
+    );
+}
+
 /// While the keystore is locked a Welcome waits, unacked, as long as that
 /// lasts (never failed), and no pending join lapses meanwhile
 /// (`welcome_waiting`); once it unlocks the same Welcome joins.

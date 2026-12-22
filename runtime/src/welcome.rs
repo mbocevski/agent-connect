@@ -599,9 +599,7 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
 /// The core wouldn't join (`_on_welcome`'s refusal): not now (retried),
 /// consumed already (nothing to do), or refused. A refused Welcome has
 /// used the KeyPackage up, so the join is over: failed, its secret
-/// forgotten, and `join_failed` told with the error's kind. The Python
-/// tells the error's text: a parser's message may quote what it parsed,
-/// and this Welcome was a peer's.
+/// forgotten, and `join_failed` told with its reason ([`failed_reason`]).
 fn join_failed<H: JoinerHost + ?Sized>(
     host: &H,
     invite_id: &str,
@@ -611,15 +609,30 @@ fn join_failed<H: JoinerHost + ?Sized>(
     match kind.as_str() {
         "transient" => Err(failing(Kind::Transient, "AgentConnectError")),
         "duplicate" => Ok(()),
-        reason => host.apply(None, &mut |t| {
+        kind => host.apply(None, &mut |t| {
             t.stored(&mut |tx| invites::finish_join(tx, invite_id, "failed", None))?;
             t.forget_secret_later(&format!("join/{invite_id}"));
             let data = Json::Object(vec![
                 ("invite_id".into(), Json::String(invite_id.to_owned())),
-                ("reason".into(), Json::String(reason.to_owned())),
+                ("reason".into(), Json::String(failed_reason(e, kind).into())),
             ]);
             t.emit(None, "join_failed", &data)
         }),
+    }
+}
+
+/// Why a join failed, for the human: what `docs/groups.md` says of a group
+/// id already in use and of a rejoin of another group, in words of our own,
+/// and the error's `kind` for any other. The Python tells every error's
+/// text, but a parser's may quote what it parsed, and this Welcome was a
+/// peer's.
+fn failed_reason<'a>(e: &CoreError, kind: &'a str) -> &'a str {
+    match e {
+        CoreError::GroupIdInUse => "a Welcome for a group id already in use",
+        CoreError::RejoinMismatch("group_id") => "rejoin mismatch: group_id",
+        CoreError::RejoinMismatch("created_by") => "rejoin mismatch: created_by",
+        CoreError::RejoinMismatch("inviter") => "rejoin mismatch: inviter",
+        _ => kind,
     }
 }
 
