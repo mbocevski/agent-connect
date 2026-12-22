@@ -638,13 +638,17 @@ async def test_the_delivery_queue_takes_acks_and_releases_only(tmp_path: Path) -
 
 
 async def _waiting(queue: ac.DeliveryQueue, n: int) -> None:
-    """Until `n` takes wait: they run on the binding's runtime, so this
-    yields to the loop until they have started."""
-    for _ in range(100_000):
-        if queue.waiting == n:
-            return
-        await asyncio.sleep(0)
-    raise AssertionError(f"{queue.waiting} takes wait, not {n}")
+    """Until `n` takes wait: they run on the binding's runtime, and the queue
+    has no pulse to wait on, so this polls until they have started."""
+
+    async def poll() -> None:
+        while queue.waiting != n:  # noqa: ASYNC110
+            await asyncio.sleep(0.001)
+
+    try:
+        await asyncio.wait_for(poll(), 5)
+    except TimeoutError:
+        raise AssertionError(f"{queue.waiting} takes wait, not {n}") from None
 
 
 async def test_a_waiting_take_answers_empty_when_the_node_stops(tmp_path: Path) -> None:
