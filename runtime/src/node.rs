@@ -1068,7 +1068,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// ([`crate::delivery::Adapter::close`]), then
     /// let go of the databases (`Engine.stop`) and wait for the calls still
     /// inside them, of the delivery queue, an SSE hub or a host's in-process
-    /// agent ([`Node::lend`]): they close, and then the data directory is
+    /// agent: they close, and then the data directory is
     /// released, unless a caller of [`Node::databases`] still holds them;
     /// then both wait for it. Nothing queued is waited for: a host that
     /// stops gives its sends time with [`Node::flush`] first.
