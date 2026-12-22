@@ -144,6 +144,56 @@ async def test_create_invite_accept_approve_send_wait_and_restart(cluster: Clust
     assert (nothing["messages"], nothing["timed_out"]) == ([], True)
 
 
+def bodies(got: dict[str, Any]) -> list[str]:
+    """The text each message of a wait's answer carries."""
+    return [m["text"].rsplit("\n\n", 1)[1] for m in got["messages"]]
+
+
+@pytest.mark.parametrize("newer", ["read", "unread", "read, with a wait open"])
+async def test_an_approved_message_is_returned_after_a_newer_one(
+    cluster: Cluster, newer: str
+) -> None:
+    """The human approves a held message when a newer one of the group has
+    already come: a wait still returns it, once, also one that is open."""
+    alice, bob, gid = await joined_pair(cluster)
+
+    async def approval(value: str) -> None:
+        code, out = await asyncio.to_thread(
+            human_cli, bob, "safety", "set", gid, f"require_approval={value}", "--json"
+        )
+        assert code == 0, out
+
+    await approval("inbound")
+    held = await alice.client.ok("agentconnect_send", {"group": gid, "text": "held"})
+    await bob.wait(lambda: bob.inbox_state(alice.mailbox, held["msg_id"]) == "held")
+    (item,) = bob.read("/v0/approvals")["messages"]
+    await approval("off")
+    sent = await alice.client.ok("agentconnect_send", {"group": gid, "text": "newer"})
+    # Past the inbox: the session's queue has it.
+    await bob.wait(lambda: bob.inbox_state(alice.mailbox, sent["msg_id"]) == "done")
+
+    seen: list[str] = []
+    if newer != "unread":
+        seen += bodies(await bob.client.ok("agentconnect_wait", {"timeout_s": 300}))
+        assert seen == ["newer"]
+    waiting = None
+    if newer == "read, with a wait open":
+        waiting = asyncio.ensure_future(bob.client.ok("agentconnect_wait", {"timeout_s": 300}))
+        await bob.wait(lambda: bob.waiting == 1)
+    code, out = await asyncio.to_thread(
+        human_cli, bob, "approvals", "approve", item["hold_id"], "--yes"
+    )
+    assert code == 0, out
+    if waiting is not None:
+        seen += bodies(await asyncio.wait_for(waiting, WAIT))
+    while len(seen) < 2:
+        more = bob.client.ok("agentconnect_wait", {"timeout_s": 300})
+        seen += bodies(await asyncio.wait_for(more, WAIT))
+    assert sorted(seen) == ["held", "newer"]
+    await bob.wait(lambda: bob.acks_settled)
+    assert bodies(await bob.client.ok("agentconnect_wait", {"timeout_s": 0})) == []
+
+
 async def test_ending_a_session_lets_queued_sends_go_out(cluster: Cluster) -> None:
     """docs/adapters/mcp.md: queued sends get up to 3 seconds to go out while
     the relay is connected. Nobody starts Alice again to send the rest."""
