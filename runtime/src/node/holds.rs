@@ -717,7 +717,7 @@ mod tests {
     async fn the_items_past_their_window_expire() {
         use crate::platform::FakeClock;
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
-        let (_dir, node, group) = crate::node::test_support::node_on(
+        let (dir, node, group) = crate::node::test_support::node_on(
             Arc::clone(&clock),
             Arc::new(crate::platform::TokioTimer),
         );
@@ -735,6 +735,14 @@ mod tests {
             Some(node.now_secs() + 1800),
             "m-2 is next"
         );
+        // What was dropped doesn't stay in the write-ahead log: the log is
+        // emptied after the drop, and holds only what was written since (a
+        // few pages at most, where the whole test's writes are many more).
+        let wal = dir
+            .path()
+            .join(format!("{}-wal", crate::data_dir::DAEMON_DB));
+        let logged = std::fs::metadata(wal).unwrap().len();
+        assert!(logged < 4 * 4_096, "{logged} bytes left in the log");
         assert_eq!(
             count(
                 &node,

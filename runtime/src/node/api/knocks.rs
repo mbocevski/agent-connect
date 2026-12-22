@@ -476,6 +476,16 @@ mod tests {
         let human = digest.admit("t").unwrap();
         assert_eq!(node.knock_approve(&human, "jr-1", None), Ok(None));
         assert_eq!(node.knock_reject(&human, "jr-1"), Ok(None));
+        // A join's request id is its message's random id, which can start
+        // as a knock's does: the stored knocks decide, not the prefix.
+        assert_eq!(
+            node.knock_approve(&human, "kn-Xq3vT0mZr7aYb2Lc9dEfg", None),
+            Ok(None)
+        );
+        assert_eq!(
+            node.knock_reject(&human, "kn-Xq3vT0mZr7aYb2Lc9dEfg"),
+            Ok(None)
+        );
         assert_eq!(status(&node), SqlValue::Text("pending".into()));
     }
 
