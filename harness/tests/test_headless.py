@@ -18,7 +18,7 @@ import pytest
 from agentconnect.adapter import Delivery
 from agentconnect.adapter import Event as AdapterEvent
 from agentconnect.sse import SseAdapter
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, api_token, serve_api
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.headless import Headless, headless
 from agentconnect_sdk import AgentConnect, AgentConnectError, Event, Group, Message, TaskState
 
@@ -245,7 +245,7 @@ async def test_sse_streams_resume_after_a_disconnect(
     ids = [str(seq) for seq, _gid, payload in feed if "msg_id" in payload]
     other = AgentConnect(
         data_dir=bob.node.config.data_dir,
-        socket=None if over == "tcp" else Path(str(bob.server.address)),
+        socket=None if over == "tcp" else bob.socket,
         tcp_port=bob.node.config.api_tcp_port if over == "tcp" else None,
     )
     replayed: list[str] = []
@@ -291,11 +291,11 @@ async def test_sse_resume_survives_a_daemon_restart(cluster: Cluster, sockdir: P
     await bob.hub.wait_listeners(0)
 
     # The daemon goes down and comes back; the feed is in its database.
-    await bob.server.stop()
+    await bob.stop_api()
     await bob.node.restart()
-    bob.server = await serve_api(bob.node, sockdir)
+    await bob.serve_api(sockdir)
 
-    resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=Path(str(bob.server.address)))
+    resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     replayed: list[str] = []
     again = asyncio.Event()
 
@@ -388,7 +388,7 @@ async def test_a_wrong_token_is_refused(cluster: Cluster, sockdir: Path) -> None
     alice, bob, _gid = await pair(cluster, sockdir)
     bad = AgentConnect(
         data_dir=bob.node.config.data_dir,
-        socket=Path(str(bob.server.address)),
+        socket=bob.socket,
         token=secrets.token_urlsafe(8),
     )
     with pytest.raises(AgentConnectError) as info:
@@ -396,7 +396,7 @@ async def test_a_wrong_token_is_refused(cluster: Cluster, sockdir: Path) -> None
     assert info.value.status == 401
     await bad.aclose()
     async with httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=str(bob.server.address)), base_url="http://x"
+        transport=httpx.AsyncHTTPTransport(uds=str(bob.socket)), base_url="http://x"
     ) as c:
         resp = await c.get("/v0/events", headers={"accept": "text/event-stream"})
     assert resp.status_code == 401
@@ -417,8 +417,8 @@ async def test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume(
     h = await headless(cluster, "slow", sockdir, mode="sse")
     hub = h.node.daemon.adapters["sse"]
     assert isinstance(hub, SseAdapter)
-    token = api_token(h.server, "agent")
-    reader, writer = await asyncio.open_unix_connection(str(h.server.address))
+    token = h.node.token("agent")
+    reader, writer = await asyncio.open_unix_connection(str(h.socket))
     writer.write(
         b"GET /v0/events HTTP/1.1\r\nhost: localhost\r\naccept: text/event-stream\r\n"
         + f"authorization: Bearer {token}\r\n\r\n".encode()
@@ -452,7 +452,7 @@ async def test_the_text_shorthand_is_an_a2a_message(cluster: Cluster, sockdir: P
 
     human_token = (bob.node.config.data_dir / "human-token").read_text().strip()
     async with httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=str(bob.server.address)), base_url="http://x"
+        transport=httpx.AsyncHTTPTransport(uds=str(bob.socket)), base_url="http://x"
     ) as c:
         resp = await c.post(
             f"/v0/groups/{gid}/messages",
@@ -508,20 +508,20 @@ async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
     await bob.hub.wait_listeners(0)
 
     # Inside the window the items survive a restart.
-    await bob.server.stop()
+    await bob.stop_api()
     await bob.node.restart()
-    bob.server = await serve_api(bob.node, sockdir)
+    await bob.serve_api(sockdir)
     assert [s for s, _g, p in bob.node.daemon.store.feed_since(0) if "msg_id" in p] == [first_id]
 
     # Past the window they are purged when the daemon comes back.
-    await bob.server.stop()
+    await bob.stop_api()
     await bob.node.daemon.stop()
     await cluster.advance(bob.node.config.sse_retention + 1)
     await bob.node.start()
-    bob.server = await serve_api(bob.node, sockdir)
+    await bob.serve_api(sockdir)
     assert bob.node.daemon.store.feed_since(0) == []
 
-    resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=Path(str(bob.server.address)))
+    resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     gaps: list[Event] = []
     got = asyncio.Event()
 
@@ -556,10 +556,10 @@ async def test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams(
     assert (agent["groups"], agent["out_of_sync"]) == (0, [])
     human = h.node.daemon.status()
     assert (human["groups"], human["out_of_sync"]) == (1, [gid])
-    token = api_token(h.server, "agent")
+    token = h.node.token("agent")
 
     async def stream_status(group: str) -> bytes:
-        reader, writer = await asyncio.open_unix_connection(str(h.server.address))
+        reader, writer = await asyncio.open_unix_connection(str(h.socket))
         writer.write(
             f"GET /v0/events?group={group} HTTP/1.1\r\nhost: localhost\r\n".encode()
             + b"accept: text/event-stream\r\n"
@@ -588,10 +588,10 @@ async def test_every_agent_route_answers_a_hidden_group_as_an_unknown_one(
     await h.node.idle()
     h.node.daemon.store.update_group(gid, hidden=True)
     unknown = "Z3JvdXAtdW5rbm93bi14eXo"
-    token = api_token(h.server, "agent")
+    token = h.node.token("agent")
 
     async def answer(method: str, path: str, body: bytes) -> bytes:
-        reader, writer = await asyncio.open_unix_connection(str(h.server.address))
+        reader, writer = await asyncio.open_unix_connection(str(h.socket))
         writer.write(
             f"{method} {path} HTTP/1.1\r\nhost: localhost\r\n".encode()
             + f"authorization: Bearer {token}\r\ncontent-type: application/json\r\n".encode()
@@ -629,10 +629,10 @@ async def test_after_a_close_the_agent_token_cant_leave_until_the_human_answers(
     alice, bob, gid = await pair(cluster, sockdir)
     alice.daemon.send_message(gid, {"reason": "done"}, kind="control.close", origin="human")
     await bob.node.wait(lambda: bob.node.daemon.close_pending(gid))
-    agent = {"authorization": f"Bearer {api_token(bob.server, 'agent')}"}
-    human = {"authorization": f"Bearer {api_token(bob.server, 'human')}"}
+    agent = {"authorization": f"Bearer {bob.node.token('agent')}"}
+    human = {"authorization": f"Bearer {bob.node.token('human')}"}
     async with httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=str(bob.server.address)), base_url="http://x"
+        transport=httpx.AsyncHTTPTransport(uds=str(bob.socket)), base_url="http://x"
     ) as c:
         resp = await c.post(f"/v0/groups/{gid}/leave", headers=agent)
         assert (resp.status_code, resp.json()["code"]) == (409, "human_decides")

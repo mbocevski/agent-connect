@@ -37,6 +37,19 @@ class Headless:
     receiver: WebhookReceiver | None = None
     hook_socket: Path | None = None  # the receiver's Unix socket, if on one
 
+    @property
+    def socket(self) -> Path:
+        """The Unix socket the daemon's local API is served on."""
+        return Path(str(self.server.address))
+
+    async def stop_api(self) -> None:
+        """Stop the local API's server; the daemon runs on."""
+        await self.server.stop()
+
+    async def serve_api(self, sockdir: Path) -> None:
+        """Serve the local API again."""
+        self.server = await serve_api(self.node, sockdir)
+
     async def up(self) -> None:
         """Start the SDK's webhook server and point the daemon at it."""
         if self.hook_socket is not None:

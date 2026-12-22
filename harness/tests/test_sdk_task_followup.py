@@ -19,7 +19,8 @@ from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.headless import headless
 from agentconnect_sdk import AgentConnect, AgentConnectError, Group, Message, TaskState
 
-pytestmark = pytest.mark.hosts("daemon")  # the peers; the SDK modes are the parameter
+# The peers; the SDK modes are the parameter.
+pytestmark = pytest.mark.hosts("daemon")
 MODES = ("embedded", "attach")
 
 
@@ -51,7 +52,7 @@ async def test_a_reply_to_input_required_continues_the_a2a_task(
     await agent.start()
     try:
         a = await a2a_node(cluster, "a", agent)
-        gid = a.daemon.create_group("Pair", "Answer a task")
+        gid = await a.create_group("Pair", "Answer a task")
         await a.idle()
         async with client(cluster, sockdir, mode) as (ac, node):
             states: list[str] = []
@@ -81,8 +82,8 @@ async def test_which_replies_name_a_task(cluster: Cluster, sockdir: Path, mode: 
     names none; ``send(task_id=)`` names the one given. Only an update
     answering the agent's own request, and asking it for input, triggers it
     (SPEC 9.3): a stray one is context, and the agent doesn't answer it."""
-    peer = await cluster.node("peer")
-    gid = peer.daemon.create_group("Pair", "Answer a task")
+    peer = await cluster.node("peer", serve_api=True, data_dir=sockdir / "peer")
+    gid = await peer.create_group("Pair", "Answer a task")
     await peer.idle()
     async with client(cluster, sockdir, mode) as (ac, node):
 
@@ -99,7 +100,7 @@ async def test_which_replies_name_a_task(cluster: Cluster, sockdir: Path, mode: 
         await cluster.invite(peer, node, gid)
         request = await ac.group(gid).send("run task-1", to=[peer.me])
         await peer.adapter.wait_for(lambda: len(peer.adapter.texts(gid)) == 1, WAIT)
-        peer.daemon.send_message(gid, {"text": "plain"})
+        await peer.send(gid, {"text": "plain"})
 
         def artifact(task: str) -> dict[str, Any]:
             return {
@@ -109,17 +110,18 @@ async def test_which_replies_name_a_task(cluster: Cluster, sockdir: Path, mode: 
             }
 
         # (Sent as the human: an agent's send would reply to the request.)
-        stray = peer.daemon.send_message(
-            gid, artifact("task-0"), kind="a2a.task_artifact", origin="human"
-        )
+        messages = f"/v0/groups/{gid}/messages"
+        update = {"body": artifact("task-0"), "kind": "a2a.task_artifact"}
+        stray = (await peer.api("POST", messages, update))["msg_id"]
         asking = {
             "taskId": "task-1",
             "contextId": gid,
             "status": {"state": "TASK_STATE_INPUT_REQUIRED"},
         }
-        peer.daemon.send_message(gid, asking, kind="a2a.task_status", reply_to=[request])
+        update = {"body": asking, "kind": "a2a.task_status", "reply_to": [request]}
+        await peer.api("POST", messages, update, scope="agent")
         await peer.adapter.wait_for(lambda: len(peer.adapter.texts(gid)) == 3, WAIT)
-        await node.wait(lambda: node.daemon.store.inbox_state(peer.daemon.mailbox, stray) == "done")
+        await node.wait(lambda: node.inbox_state(peer.mailbox, stray) == "done")
         bodies = {
             d.body["parts"][0]["text"]: d.body
             for d in peer.adapter.deliveries
