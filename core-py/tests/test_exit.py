@@ -58,12 +58,21 @@ def hold():
 class Loop(asyncio.SelectorEventLoop):
     armed = False
     kept = None  # a list once the loop comes round to nothing more
+    closed = None  # an event once a thread's call only comes when it's closed
+
+    def close(self):
+        super().close()
+        if self.closed is not None:
+            self.closed.set()
 
     def call_soon_threadsafe(self, *args, **kwargs):
         if self.kept is not None:
             self.kept.append(args)
             kept.set()
             return None
+        if self.closed is not None and threading.current_thread() is not threading.main_thread():
+            kept.set()
+            self.closed.wait()
         # The loop has the callback before the calling thread has returned.
         handle = super().call_soon_threadsafe(*args, **kwargs)
         if self.armed and threading.current_thread() is not threading.main_thread():
@@ -134,7 +143,9 @@ async def main():
     assert ac.forward_node_logs(sink)
     # A stop waits for an adapter's thread, which the case would hold.
     adapters = [] if case == "stopped" else [Face()]
-    await node.start_with_adapters(False, False, adapters, deliveries=True)
+    # Two flags came first in the start once.
+    once = "rules_active" in ac.Node.start_with_adapters.__text_signature__
+    await node.start_with_adapters(*[False] * 2 * once, adapters, deliveries=True)
     if case in ("log", "stuck"):
         return log()
     if case == "raises":
@@ -150,6 +161,12 @@ async def main():
     if case == "unclosed":
         # Its loop has the adapter's close, and ends before it gets to it.
         loop.kept = []
+        stopping = asyncio.ensure_future(node.stop(flush=0))
+        kept.wait()
+        return
+    if case == "closed":
+        # The adapter's close comes to a loop that is closed by then.
+        loop.closed = threading.Event()
         stopping = asyncio.ensure_future(node.stop(flush=0))
         kept.wait()
         return
@@ -247,7 +264,14 @@ def test_the_exit_waits_for_a_thread_that_is_inside_python(tmp_path: Path, case:
 
 @pytest.mark.parametrize(
     ("case", "status"),
-    [("raises", 1), ("exits", 3), ("cancelled", 0), ("unclosed", 0), ("forked first", 3)],
+    [
+        ("raises", 1),
+        ("exits", 3),
+        ("cancelled", 0),
+        ("unclosed", 0),
+        ("closed", 0),
+        ("forked first", 3),
+    ],
 )
 def test_a_host_that_ends_without_stopping_its_node_leaves_it_stopped(
     tmp_path: Path, case: str, status: int

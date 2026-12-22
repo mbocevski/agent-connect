@@ -781,7 +781,14 @@ fn run_batch(py: Python<'_>, boundary: &Arc<Boundary>, batch: Vec<Job>) {
                     boundary.finished();
                 }
             }
-            e.print(py);
+            // The host's loop can end at any moment, before the node's stop
+            // has too: no error of its own.
+            let closed = lp.call_method0("is_closed").and_then(|c| c.is_truthy());
+            if closed.unwrap_or(false) {
+                tracing::warn!(function, "event_loop_closed");
+            } else {
+                e.print(py);
+            }
         }
     }
 }
