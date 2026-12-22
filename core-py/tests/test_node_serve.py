@@ -11,7 +11,9 @@ the harness's relay."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import shutil
 import socket
 import stat
@@ -270,10 +272,31 @@ async def test_a_file_where_the_socket_goes_is_never_replaced(short: Path) -> No
     sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     sock.write_text("not a socket")
     try:
-        with pytest.raises(OSError, match="not a socket"):
+        with pytest.raises(FileExistsError, match="not a socket"):
             node.serve()
         assert sock.read_text() == "not a socket"
     finally:
+        await node.stop()
+
+
+async def test_a_socket_that_cant_be_bound_says_why_as_the_system_does(short: Path) -> None:
+    """The system's own error number, so Python picks its subclass, and the
+    path it was for."""
+    closed = short / "closed"
+    closed.mkdir()
+    sock = closed / "api.sock"
+    node = _open_with(short / "data", {"api": {"socket": str(sock)}})
+    node.start(rules_active=False, serves_restricted=False)
+    closed.chmod(0o500)
+    try:
+        if os.geteuid() == 0:
+            pytest.skip("root writes anywhere")
+        with pytest.raises(PermissionError) as raised:
+            node.serve()
+        assert raised.value.errno == errno.EACCES
+        assert str(sock) in str(raised.value)
+    finally:
+        closed.chmod(0o700)
         await node.stop()
 
 
@@ -324,27 +347,47 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
+def _open_with(data: Path, tables: dict[str, Any]) -> ac.Node:
+    """A test node with ``tables`` added to its configuration."""
+    return ac.Node._open_for_testing(
+        json.dumps(json.loads(_tables(data)) | tables),
+        config_path=data.parent / "config.toml",
+        root_owned=False,
+        environ={},
+        volatile_keys={},
+        seed=7,
+        now_secs=START,
+    )
+
+
+async def test_a_port_in_use_says_so_as_the_system_does(short: Path) -> None:
+    """The system's own error number, and the address it was for."""
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = int(taken.getsockname()[1])
+        node = _open_with(short / "data", {"api": {"tcp_port": port}})
+        node.start(rules_active=False, serves_restricted=False)
+        try:
+            with pytest.raises(OSError, match=f"127.0.0.1:{port}") as raised:
+                node.serve()
+            assert raised.value.errno == errno.EADDRINUSE
+        finally:
+            await node.stop()
+
+
 async def _open_tcp(data: Path) -> tuple[ac.Node, int]:
     """A test node configured for loopback TCP, started and serving on a
     free port (tried again if another process took it meanwhile)."""
     for _ in range(5):
         port = _free_port()
-        tables = json.loads(_tables(data)) | {"api": {"tcp_port": port}}
-        node = ac.Node._open_for_testing(
-            json.dumps(tables),
-            config_path=data.parent / "config.toml",
-            root_owned=False,
-            environ={},
-            volatile_keys={},
-            seed=7,
-            now_secs=START,
-        )
+        node = _open_with(data, {"api": {"tcp_port": port}})
         node.start(rules_active=False, serves_restricted=False)
         try:
             node.serve()
-        except OSError:
-            await node.stop()  # the port was taken meanwhile: another
-            continue
+        except OSError as e:
+            await node.stop()
+            if e.errno != errno.EADDRINUSE:
+                raise
+            continue  # the port was taken meanwhile: another
         return node, port
     raise AssertionError("no free port")
 

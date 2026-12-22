@@ -41,7 +41,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::dumps;
 use agentconnect_runtime::sse;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde_json::{Map, Value};
@@ -399,6 +399,25 @@ fn named_apart(
     Ok(names)
 }
 
+/// Why the local API can't be served `at` its address, as Python's own
+/// calls raise it: the system's error with its number, from which `OSError`
+/// picks the subclass (`PermissionError`), and what the runtime refuses
+/// itself (a file where the socket goes) by its kind, which has none.
+fn serve_error(py: Python<'_>, e: std::io::Error, at: &str) -> PyErr {
+    let Some(number) = e.raw_os_error() else {
+        return e.into();
+    };
+    let why = py
+        .import("os")
+        .and_then(|os| os.call_method1("strerror", (number,)))
+        .and_then(|why| why.extract::<String>())
+        .unwrap_or_else(|_| e.to_string());
+    PyOSError::new_err((
+        number,
+        format!("the local API can't be served at {at}: {why}"),
+    ))
+}
+
 #[pymethods]
 impl Node {
     /// Open the data directory the config names, from the config file's
@@ -741,8 +760,9 @@ impl Node {
     /// token. Stopping the node stops the server and removes the socket.
     ///
     /// Raises `RuntimeError` before the node started, after it stopped, or
-    /// when it serves already; `OSError` for a socket it can't bind; and
-    /// `ValueError` for a separate-OS-user setup that isn't safe.
+    /// when it serves already; `OSError` for a socket it can't bind, with
+    /// the system's `errno` and as its subclass; and `ValueError` for a
+    /// separate-OS-user setup that isn't safe.
     fn serve(&self, py: Python<'_>) -> PyResult<()> {
         // The server's lock first, as `stop` takes it: a stop can't slip in
         // between reading the node and keeping the server it starts.
@@ -759,6 +779,11 @@ impl Node {
         let tcp_port = u16::try_from(self.config.api_tcp_port)
             .map_err(|_| PyValueError::new_err("api.tcp_port must be 0..65535"))?;
         let (socket, data_dir) = (self.config.socket_path(), self.config.data_dir.clone());
+        let at = if tcp_port == 0 {
+            socket.display().to_string()
+        } else {
+            format!("127.0.0.1:{tcp_port}")
+        };
         // The bind, and on loopback TCP the certificate (a key made, files
         // written), without the GIL.
         let started = py
@@ -774,7 +799,7 @@ impl Node {
                     Server::start_tcp(tcp_port, &data_dir, router, gate, timer)
                 }
             })
-            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+            .map_err(|e| serve_error(py, e, &at))?;
         *server = Some(started);
         Ok(())
     }
