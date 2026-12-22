@@ -1083,6 +1083,9 @@ pub async fn supervised<M: Timer>(
         };
         if panicked {
             tracing::error!(worker = name, "worker_panicked");
+        } else if *stop.borrow() {
+            // The stop came as it ran, and ended it.
+            return;
         } else {
             tracing::error!(worker = name, reason = "returned", "worker_died");
         }
@@ -1194,6 +1197,27 @@ mod tests {
         // second start (the select makes the worker's future, unpolled).
         assert!(poll(run.as_mut()).is_ready());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    /// The node's stop can come as a worker runs, on another thread, and
+    /// end it: that worker didn't die.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_the_stop_ends_as_it_runs_isnt_reported_dead() {
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = ManualTimer::new(Arc::clone(&clock));
+        let (stop, stopped) = watch::channel(false);
+        let worker = move || -> Task {
+            let stop = stop.clone();
+            Box::pin(async move {
+                stop.send_replace(true);
+            })
+        };
+        let backoff = Backoff::new(1.0, 60.0, 2.0, Rng::for_test("supervisor")).unwrap();
+        let records = crate::node::test_support::log_records();
+        supervised("stopped", worker, stopped, clock.as_ref(), &timer, backoff).await;
+        let of_it = ("worker".to_owned(), serde_json::json!("stopped"));
+        let records = records.lock().unwrap();
+        assert!(!records.iter().any(|r| r.fields.contains(&of_it)));
     }
 
     /// A worker that panics is caught: logged as `worker_panicked` with its
