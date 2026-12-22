@@ -180,7 +180,6 @@ async def test_the_claude_example_main_runs_embedded(
 
 
 # The daemon runs the A2A adapter; the agent that answers is embedded.
-@pytest.mark.hosts("daemon")
 async def test_the_a2a_example_streams_and_the_claude_example_answers_its_question(
     cluster: Cluster,
 ) -> None:
