@@ -387,8 +387,14 @@ class RustNode:
     async def create_invite(self, group_id: str, **body: Any) -> dict[str, Any]:
         return await self.api("POST", f"/v0/groups/{group_id}/invites", body)
 
-    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
+    async def accept_invite(
+        self, url: str, display_name: str | None = None, *, rejoin: str | None = None
+    ) -> dict[str, Any]:
+        """The human accepts an invite; ``rejoin`` names the group it may
+        bring this instance back into."""
         body: dict[str, Any] = {"url": url}
+        if rejoin is not None:
+            body["rejoin"] = rejoin
         if display_name is not None:
             body["display_name"] = display_name
         return await self.api("POST", "/v0/invites/accept", body)
@@ -448,6 +454,10 @@ class RustNode:
         still holds it, as the Python runtime's store reads it; a 404 raises,
         as :meth:`succession` does, so a check that an event is absent never
         passes on an answer that wasn't the events."""
+        return [dict(e["data"]) for e in self.event_rows(group_id) if e["type"] == kind]
+
+    def event_rows(self, group_id: str) -> list[dict[str, Any]]:
+        """All the group's events for the human, in order."""
         rows: list[dict[str, Any]] = []
         after = 0
         while True:
@@ -460,7 +470,7 @@ class RustNode:
                 break
             rows += batch
             after = int(batch[-1]["seq"])
-        return [dict(e["data"]) for e in rows if e["type"] == kind]
+        return rows
 
     def succession(self, group_id: str) -> dict[str, Any]:
         """The group's owner succession as the human reads it."""

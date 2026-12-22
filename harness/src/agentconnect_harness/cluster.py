@@ -611,8 +611,12 @@ class Node:
         except Exception as e:
             raise _api_call_error(e) from e
 
-    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
-        return await self.daemon.accept_invite(url, display_name)
+    async def accept_invite(
+        self, url: str, display_name: str | None = None, *, rejoin: str | None = None
+    ) -> dict[str, Any]:
+        """The human accepts an invite; ``rejoin`` names the group it may
+        bring this instance back into."""
+        return await self.daemon.accept_invite(url, display_name, rejoin=rejoin)
 
     async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
         """Send ``body`` to the group as the agent."""
@@ -696,12 +700,16 @@ class Node:
         """The data of the human's events of ``kind`` in the group, as
         ``GET /v0/events?group=`` reads them with the human token: a read
         by group never marks them read, so retention is left as it was."""
+        return [dict(e["data"]) for e in self.event_rows(group_id) if e["type"] == kind]
+
+    def event_rows(self, group_id: str) -> list[dict[str, Any]]:
+        """All the group's events for the human, in order."""
         rows: list[dict[str, Any]] = []
         after = 0
         while batch := self.daemon.store.events(after, group_id=group_id):
             rows += batch
             after = int(batch[-1]["seq"])
-        return [dict(e["data"]) for e in rows if e["type"] == kind]
+        return rows
 
     def succession(self, group_id: str) -> dict[str, Any]:
         """The group's owner succession as the human reads it."""

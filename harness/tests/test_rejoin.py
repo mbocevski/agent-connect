@@ -17,39 +17,66 @@ import agentconnect_core as ac
 from agentconnect.backoff import Backoff
 from agentconnect.isolation import PeerGate
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime.api import ApiServer
-from agentconnect.runtime.engine import Postponed
-from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.engine import Postponed, new_msg_id
 from agentconnect.runtime.trust import PINNED
-from agentconnect.tokens import API_TOKEN_FILE
 from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
+from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.twin import stored
+
+pytestmark = pytest.mark.rust_wired
 
 
 def _status(n: Node, gid: str) -> str | None:
-    g = n.daemon.store.group(gid)
-    return None if g is None else g.status
+    g = n.group_info(gid)
+    return None if g is None else str(g["status"])
 
 
 def _active(n: Node, gid: str) -> Callable[[], bool]:
     def check() -> bool:
-        g = n.daemon.store.group(gid)
-        return g is not None and g.status == "active" and not g.out_of_sync
+        g = n.group_info(gid)
+        return g is not None and bool(g["status"] == "active" and not g["out_of_sync"])
 
     return check
 
 
+def _info(n: Node, gid: str) -> dict[str, Any]:
+    g = n.group_info(gid)
+    assert g is not None
+    return g
+
+
 def _members(n: Node, gid: str) -> dict[str, str]:
-    return {m.identity: m.role for m in n.daemon.store.members(gid)}
+    return {m["identity"]: m["role"] for m in _info(n, gid)["members"]}
 
 
 def _types(n: Node, gid: str) -> list[str]:
-    return [e["type"] for e in n.daemon.store.events(limit=1000) if e["group_id"] == gid]
+    return [e["type"] for e in n.event_rows(gid)]
+
+
+async def _lose_a_commit(n: Node, gid: str) -> None:
+    """The relay tells the node that it dropped a commit meant for it, which
+    leaves the group out of sync."""
+    lost = {"t": "queue_overflow", "group_id": gid, "msg_id": new_msg_id()}
+    await n.proxy.inject({**lost, "epoch": n.epoch(gid), "lost": "handshake"})
+    await n.wait(lambda: bool(_info(n, gid)["out_of_sync"]))
+
+
+def _drop_commits(n: Node) -> Callable[[], None]:
+    """The relay holds back every commit meant for the node, until the
+    answer is called."""
+
+    def drop(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        commit = frame.get("t") == "deliver" and (frame.get("env") or {}).get("kind") == "commit"
+        return [] if commit else [frame]
+
+    n.proxy.server_filters.append(drop)
+    return lambda: n.proxy.server_filters.remove(drop)
 
 
 async def _pair(cluster: Cluster) -> tuple[Node, Node, str]:
     a = await cluster.node("alice")
     b = await cluster.node("bob")
-    gid = a.daemon.create_group("Ops", "Deploys")
+    gid = await a.create_group("Ops", "Deploys")
     await a.idle()
     await cluster.invite(a, b, gid)
     return a, b, gid
@@ -57,16 +84,16 @@ async def _pair(cluster: Cluster) -> tuple[Node, Node, str]:
 
 async def _invite_back(cluster: Cluster, a: Node, b: Node, gid: str) -> None:
     """Alice invites bob's same instance again; it rejoins the group."""
-    url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url, rejoin=gid)
+    url = (await a.create_invite(gid))["url"]
+    await b.accept_invite(url, rejoin=gid)
     await b.wait(_active(b, gid))
     await cluster.settle(gid, a.epoch(gid))
 
 
 async def _talk(a: Node, b: Node, gid: str, tag: str) -> None:
     """A message each way reaches the other's agent."""
-    a.daemon.send_message(gid, {"text": f"from alice {tag}"})
-    b.daemon.send_message(gid, {"text": f"from bob {tag}"})
+    await a.send(gid, {"text": f"from alice {tag}"})
+    await b.send(gid, {"text": f"from bob {tag}"})
     await b.wait(lambda: f"from alice {tag}" in b.adapter.texts(gid))
     await a.wait(lambda: f"from bob {tag}" in a.adapter.texts(gid))
 
@@ -74,14 +101,14 @@ async def _talk(a: Node, b: Node, gid: str, tag: str) -> None:
 async def test_a_removed_instance_invited_back_is_a_member_again(cluster: Cluster) -> None:
     a, b, gid = await _pair(cluster)
     await _talk(a, b, gid, "before")
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
     await _invite_back(cluster, a, b, gid)
     seen = [t for t in _types(b, gid) if t in ("joined", "removed")]
     assert seen == ["joined", "removed", "joined"]
     # The same instance, back under the policy as it is now.
     assert _members(b, gid) == _members(a, gid)
-    assert b.daemon.groups.leave_state(gid) is None
+    assert _info(b, gid)["leaving"] is None
     await _talk(a, b, gid, "after")
 
 
@@ -97,15 +124,22 @@ async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
     await verify(b, a, gid)
     assert _verified(b, gid, a.me)
     if state == "removed":
-        a.daemon.remove_member(gid, b.me)
+        await a.remove_member(gid, b.me)
         await b.wait(lambda: _status(b, gid) == "removed")
     else:
-        await b.daemon.mark_out_of_sync(gid, "commit_dropped")
-        a.daemon.remove_member(gid, b.me)
+        # Bob never hears of his removal, so his daemon still holds the old
+        # membership, alice verified, when he rejoins.
+        restore = _drop_commits(b)
+        await _lose_a_commit(b, gid)
+        await a.remove_member(gid, b.me)
         await a.wait(lambda: b.me not in _members(a, gid))
+        await b.idle()
+        restore()
+        assert _status(b, gid) == "active"
+        assert _verified(b, gid, a.me)
     await _invite_back(cluster, a, b, gid)
     assert not _verified(b, gid, a.me)
-    events = [e for e in b.daemon.store.events(limit=1000) if e["group_id"] == gid]
+    events = b.event_rows(gid)
     told = [e for e in events if e["type"] == "group_rejoined"]
     assert len(told) == 1
     assert told[0]["data"] == {
@@ -121,7 +155,8 @@ async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
     last = len(types) - 1 - types[::-1].index("joined")
     assert types[last : last + 3] == ["joined", "group_rejoined", "rejoined"]
     # The human's event is for the human: the agent's token doesn't see it.
-    assert not b.daemon.store.agent_visible(told[0]["event_id"])
+    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("rejoined")))
+    assert not b.adapter.of_type("group_rejoined")
     await _talk(a, b, gid, "after")
 
 
@@ -134,48 +169,46 @@ async def test_the_human_hears_who_invited_by_identity_not_by_a_claimed_name(
     a, b, gid = await _pair(cluster)
     c = await cluster.node("carol")
     await cluster.invite(a, c, gid)
-    a.daemon.set_policy(gid, invite="members")
+    await a.change_policy(gid, {"invite": "members"})
     await cluster.settle(gid, a.epoch(gid) + 1)
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
     await a.wait(lambda: b.me not in _members(a, gid))
-    url = (await c.daemon.create_invite(gid, inviter_name="alice"))["url"]
-    await b.daemon.accept_invite(url, rejoin=gid)
+    url = (await c.create_invite(gid, inviter_name="alice"))["url"]
+    await b.accept_invite(url, rejoin=gid)
     await b.wait(_active(b, gid))
-    told = [
-        e["data"]
-        for e in b.daemon.store.events(limit=1000)
-        if e["group_id"] == gid and e["type"] == "group_rejoined"
-    ]
+    told = b.human_events(gid, "group_rejoined")
     assert len(told) == 1
     assert (told[0]["inviter"], told[0]["inviter_name"]) == (c.me, "alice")
 
 
 async def test_the_agent_token_cant_rejoin(cluster: Cluster) -> None:
-    """A rejoin replaces what bob's daemon holds of a group: through the
+    """A rejoin replaces what bob's node holds of a group: through the
     local API, the agent token is refused and nothing is joined."""
-    a, b, gid = await _pair(cluster)
-    a.daemon.remove_member(gid, b.me)
+    a = await cluster.node("alice")
+    b = await cluster.node("bob", serve_api=True)
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
-    url = (await a.daemon.create_invite(gid))["url"]
-    server = ApiServer(b.daemon)
-    token = (b.daemon.config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
-    with pytest.raises(ApiError) as refused:
-        await server.handle(
-            "POST",
-            "/v0/invites/accept",
-            {"authorization": f"Bearer {token}"},
-            json.dumps({"url": url, "rejoin": gid}).encode(),
-        )
+    url = (await a.create_invite(gid))["url"]
+    with pytest.raises(ApiCallError) as refused:
+        await b.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid}, scope="agent")
     assert (refused.value.status, refused.value.code) == (403, "human_only")
-    assert b.daemon.store.pending_joins() == []
     assert _status(b, gid) == "removed"
+    joins = (await stored(b, "joins"))["joins"]
+    assert [j for j in joins if j["status"] == "pending"] == []
 
 
 def _verified(n: Node, gid: str, identity: str) -> bool:
-    return any(m.identity == identity and m.verified for m in n.daemon.store.members(gid))
+    return any(m["identity"] == identity and m["verified"] for m in _info(n, gid)["members"])
 
 
+# It holds the row back inside the running daemon. On the node,
+# runtime/src/node/groups/rejoin_tests.rs (a_rejoin_does_what_the_python_records)
+# covers it.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_send_queued_for_the_old_membership_isnt_sent_to_the_new_one(
     cluster: Cluster,
 ) -> None:
@@ -184,7 +217,7 @@ async def test_a_send_queued_for_the_old_membership_isnt_sent_to_the_new_one(
     going out to the new membership. (The outbox normally fails a row for a
     group it isn't in at once; it is held back here until the rejoin.)"""
     a, b, gid = await _pair(cluster)
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
     msg_id = "old-membership-msg"
     # Queued and held back (postponed far into the clock's future) in one
@@ -222,10 +255,10 @@ async def test_an_out_of_sync_member_rejoins_with_a_new_invite(cluster: Cluster)
         return [frame]
 
     b.proxy.server_filters.append(drop_commits)
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await a.wait(lambda: b.me not in _members(a, gid))
     await asyncio.wait_for(_until(lambda: bool(dropped)), WAIT)
-    await b.daemon.mark_out_of_sync(gid, "commit_dropped")
+    await _lose_a_commit(b, gid)
     b.proxy.server_filters.remove(drop_commits)
     await _invite_back(cluster, a, b, gid)
     assert "join_failed" not in _types(b, gid)
@@ -242,7 +275,7 @@ async def test_an_old_welcome_replayed_after_removal_brings_nobody_back(
     The Welcome of the new invite does."""
     a = await cluster.node("alice")
     b = await cluster.node("bob")
-    gid = a.daemon.create_group("Ops", "Deploys")
+    gid = await a.create_group("Ops", "Deploys")
     await a.idle()
     welcomes: list[dict[str, Any]] = []
     hold = False
@@ -256,22 +289,34 @@ async def test_an_old_welcome_replayed_after_removal_brings_nobody_back(
             return [] if hold else [frame]
         return [frame]
 
+    acked: list[str] = []
+
+    def keep_acks(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acked.append(str(frame["msg_id"]))
+        return [frame]
+
+    async def replay(frame: dict[str, Any]) -> None:
+        """Hand bob the frame, and wait until he has dealt with it."""
+        before = len(acked)
+        await b.proxy.inject(frame)
+        await b.wait(lambda: str(frame["env"]["msg_id"]) in acked[before:])
+
     b.proxy.server_filters.append(keep_welcomes)
+    b.proxy.client_filters.append(keep_acks)
     await cluster.invite(a, b, gid)
     old = welcomes[0]
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
     joined = _types(b, gid).count("joined")
-    await b.proxy.inject(old)
-    await b.idle()
+    await replay(old)
     assert _status(b, gid) == "removed"
     # A new invite, its Welcome held back: the old one arrives first.
     hold = True
-    url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url, rejoin=gid)
+    url = (await a.create_invite(gid))["url"]
+    await b.accept_invite(url, rejoin=gid)
     await asyncio.wait_for(_until(lambda: len(welcomes) == 2), WAIT)
-    await b.proxy.inject(old)
-    await b.idle()
+    await replay(old)
     assert _status(b, gid) == "removed"
     assert _types(b, gid).count("joined") == joined
     await b.proxy.inject(welcomes[1])
@@ -286,11 +331,7 @@ async def _until(predicate: Callable[[], bool]) -> None:
 
 
 def _failed(n: Node) -> list[str]:
-    return [
-        str(e["data"].get("reason"))
-        for e in n.daemon.store.events(limit=1000)
-        if e["type"] == "join_failed"
-    ]
+    return [str(e.data.get("reason")) for e in n.adapter.unique_events() if e.type == "join_failed"]
 
 
 async def test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it(
@@ -300,22 +341,21 @@ async def test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it(
     of (here the real group: he didn't ask to rejoin it) creates nothing:
     it fails, and his record of the group is as it was. Rejoining works."""
     a, b, gid = await _pair(cluster)
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
-    events = len(b.daemon.store.events(limit=1000))
-    url = (await a.daemon.create_invite(gid))["url"]
-    await b.daemon.accept_invite(url)
+    events = len(_types(b, gid))
+    url = (await a.create_invite(gid))["url"]
+    await b.accept_invite(url)
     await asyncio.wait_for(_until(lambda: bool(_failed(b))), WAIT)
     assert _failed(b) == ["a Welcome for a group id already in use"]
     assert _status(b, gid) == "removed"
     assert _members(b, gid) == {}
-    new = [e["type"] for e in b.daemon.store.events(limit=1000)[events:] if e["group_id"] == gid]
-    assert "joined" not in new
+    assert "joined" not in _types(b, gid)[events:]
     # Alice's Add went through on her side: bob's leaf is in her tree but
     # he never took it up. As for any unresponsive instance (SPEC §8), she
     # removes it, and bob rejoins.
     await a.wait(lambda: b.me in _members(a, gid))
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await a.wait(lambda: b.me not in _members(a, gid))
     await _invite_back(cluster, a, b, gid)
     await _talk(a, b, gid, "after")
@@ -371,6 +411,10 @@ async def _hijack(cluster: Cluster, b: Node, gid: str, rejoin: dict[str, Any] | 
     assert await b.daemon._on_welcome(env) is None
 
 
+# It hands the Welcome to the running daemon. The core, which both runtimes share,
+# refuses it: core/src/group/rejoin_tests.rs
+# (another_group_reusing_the_id_is_refused_whether_rejoining_or_not).
+@pytest.mark.hosts("daemon", "embedded")
 @pytest.mark.parametrize("state", ["removed", "out_of_sync"])
 async def test_another_group_reusing_the_id_takes_nothing_over(
     cluster: Cluster, state: str
@@ -381,15 +425,16 @@ async def test_another_group_reusing_the_id_takes_nothing_over(
     as they were, and nothing of Mallory's is joined."""
     a, b, gid = await _pair(cluster)
     if state == "removed":
-        a.daemon.remove_member(gid, b.me)
+        await a.remove_member(gid, b.me)
         await b.wait(lambda: _status(b, gid) == "removed")
     else:
-        await b.daemon.mark_out_of_sync(gid, "commit_dropped")
+        await _lose_a_commit(b, gid)
     row, members = _row_fields(b, gid), _members(b, gid)
     history = list(_types(b, gid))
     epoch = b.epoch(gid) if state == "out_of_sync" else None
     await _hijack(cluster, b, gid, None)
     await _hijack(cluster, b, gid, {"group_id": gid, "created_by": a.me, "roster": [a.me, b.me]})
+    await b.wait(lambda: len(_failed(b)) == 2)
     assert _failed(b) == [
         "a Welcome for a group id already in use",
         "rejoin mismatch: created_by",
@@ -416,7 +461,7 @@ async def _pinned_then_revoked(cluster: Cluster) -> tuple[Node, Node, str]:
     a = await cluster.node("alice", auto_approve=False)
     a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
     b = await cluster.node("bob")
-    gid = a.daemon.create_group("Ops", "Deploys")
+    gid = await a.create_group("Ops", "Deploys")
     await a.idle()
     a.daemon.store.put_trust_rule(
         {
@@ -436,8 +481,8 @@ async def _pinned_then_revoked(cluster: Cluster) -> tuple[Node, Node, str]:
             "fields": {"entries": [{"identity": b.me, "label": None}]},
         }
     )
-    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
-    await b.daemon.accept_invite(url)
+    url = (await a.create_invite(gid, pinned_only=True))["url"]
+    await b.accept_invite(url)
     await b.wait(lambda: _status(b, gid) == "active")
     await cluster.settle(gid, a.epoch(gid))
     await a.daemon.rules.revoke(gid, b.me)
@@ -450,6 +495,9 @@ def _asked(a: Node, identity: str) -> Callable[[], bool]:
     return lambda: [x["identity"] for x in a.daemon.join_approvals()] == [identity]
 
 
+# It reads the running store. On the node, runtime/tests/join_record_vectors.rs
+# (a_verified_request_is_recorded_as_the_python_does) covers it.
+@pytest.mark.hosts("daemon", "embedded")
 @pytest.mark.parametrize("rejoin", [False, True])
 async def test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back(
     cluster: Cluster, rejoin: bool
@@ -460,8 +508,8 @@ async def test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back(
     --rejoin, bob's daemon would refuse its Welcome and leave a dead leaf)."""
     a, b, gid = await _pinned_then_revoked(cluster)
     epoch = a.epoch(gid)
-    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
-    await b.daemon.accept_invite(url, **({"rejoin": gid} if rejoin else {}))
+    url = (await a.create_invite(gid, pinned_only=True))["url"]
+    await b.accept_invite(url, **({"rejoin": gid} if rejoin else {}))
     await a.wait(_asked(a, b.me))
     row = a.daemon.store.auto_connections(gid)[b.me]
     assert (row["ending"], row["ended_at"] is not None) == ("revoked", True)
@@ -470,6 +518,9 @@ async def test_a_pinned_peer_the_human_revoked_from_a_group_asks_to_come_back(
     assert b.me not in _members(a, gid)
 
 
+# It reads the running store. On the node, runtime/tests/trust_store_vectors.rs
+# (the purge) and runtime/tests/approvals_vectors.rs (the human's approval) cover it.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_the_human_revoke_holds_past_the_purge_until_the_human_approves(
     cluster: Cluster,
 ) -> None:
@@ -479,8 +530,8 @@ async def test_the_human_revoke_holds_past_the_purge_until_the_human_approves(
     ended = a.daemon.store.auto_connections(gid)[b.me]["ended_at"]
     a.daemon.store.purge_auto_connections(int(ended) + 1)  # what day 31's pass does
     assert a.daemon.store.auto_connections(gid)[b.me]["ending"] == "revoked"
-    url = (await a.daemon.create_invite(gid, pinned_only=True))["url"]
-    await b.daemon.accept_invite(url, rejoin=gid)
+    url = (await a.create_invite(gid, pinned_only=True))["url"]
+    await b.accept_invite(url, rejoin=gid)
     await a.wait(_asked(a, b.me))
     (request,) = a.daemon.join_approvals()
     a.daemon.approve(request["request_id"])
