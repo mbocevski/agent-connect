@@ -15,6 +15,7 @@ use crate::tokens::Human;
 
 use super::super::Node;
 use super::super::introductions::IntroHost;
+use super::super::listing::ListingPort;
 use super::super::tx::InTx;
 use super::Caller;
 use super::Stop;
@@ -91,6 +92,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
+/// Wakes the listing worker when it goes: a stored withdrawal this call
+/// doesn't finish, refused or cut off, is the worker's.
+struct Waking<'a>(Option<&'a dyn ListingPort>);
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        if let Some(listings) = self.0 {
+            listings.wake();
+        }
+    }
+}
+
 /// The listing's withdrawal after a disable (`ListingManager.withdraw`):
 /// the node doesn't hold the listing manager yet.
 const LISTING: &str = "listing on the node";
@@ -147,12 +160,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 let mut r = RulesNode::new(&host);
                 rules::disable(&mut r, human, name, options).map_err(Stop::from)
             };
+            if let Ok(disabled) = &answer
+                && disabled.withdraw_listing.is_some()
+                && let Some(listings) = self.listings()
+            {
+                // With the stored withdrawal: a publish that already waits
+                // doesn't outlast it, however this call ends.
+                listings.withdrawal_asked();
+            }
             (answer, host.seam())
         })?;
         let mut rule = disabled.rule;
         let Some((directory, name)) = disabled.withdraw_listing else {
             return Ok(rule);
         };
+        let _waking = Waking(self.listings().map(|l| &**l));
         // `_withdraw`: this daemon's withdrawable listing, if it is the open
         // rule's, is withdrawn; anything else is no withdrawal (`None`).
         // A listings read that fails here leaves the rule off: the answer

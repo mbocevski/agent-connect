@@ -317,6 +317,21 @@ impl<H: ListingHost> ListingManager<H> {
         self.wake.notify_waiters();
     }
 
+    /// A withdrawal is asked for (`withdrawal_asked`): a publish that
+    /// already waits for the lock doesn't outlast it, and stores it again
+    /// (`begin`). Called in the transaction that stores the request:
+    /// whoever takes the request up then finds it counted.
+    pub fn withdrawal_asked(&self) {
+        self.withdrawals.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The lock a pass, a publish and a withdrawal take, held as one that
+    /// is running holds it.
+    #[cfg(test)]
+    pub(crate) async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+
     /// The door keys from the database (`_load_doors`). A key that doesn't
     /// load (the core checks the key pair) is dropped and its door closed by
     /// the worker.
@@ -1020,9 +1035,9 @@ impl<H: ListingHost> ListingManager<H> {
                 if let Some(row) = &row {
                     plan::request_withdrawal(tx, row)?;
                 }
+                self.withdrawal_asked();
                 Ok(row)
             })?;
-            self.withdrawals.fetch_add(1, Ordering::SeqCst);
         }
         let waking = Waking(self);
         let (answer, unknown_directory) = {

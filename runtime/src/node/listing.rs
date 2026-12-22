@@ -57,6 +57,14 @@ pub(crate) trait ListingPort: Send + Sync {
     /// Withdraw the listing (`ListingManager.withdraw`).
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>>;
 
+    /// A withdrawal was stored for the manager to finish
+    /// ([`ListingManager::withdrawal_asked`]): called in the transaction
+    /// that stores it.
+    fn withdrawal_asked(&self);
+
+    /// Run a worker pass now ([`ListingManager::wake`]).
+    fn wake(&self);
+
     /// Whether the key of the door `door_id` is kept
     /// ([`ListingManager::keeps`]); an error when that is unknown.
     fn keeps(&self, door_id: &str) -> Result<bool, agentconnect_core::Error>;
@@ -98,6 +106,14 @@ where
 
     fn withdraw(&self, force: bool, human: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>> {
         Box::pin(ListingManager::withdraw(self, force, human))
+    }
+
+    fn withdrawal_asked(&self) {
+        ListingManager::withdrawal_asked(self);
+    }
+
+    fn wake(&self) {
+        ListingManager::wake(self);
     }
 
     fn keeps(&self, door_id: &str) -> Result<bool, agentconnect_core::Error> {
@@ -785,6 +801,121 @@ pub(super) mod tests {
             manager.step().await.unwrap();
             let want = if ours { "withdrawn" } else { "published" };
             assert_eq!(state(), SqlValue::Text(want.into()));
+        }
+    }
+
+    /// The node's manager, whose withdrawal never gets to run: what a
+    /// process that ends right after the rule's transaction leaves.
+    struct EndsAfterTheCommit {
+        manager: Arc<ListingManager<NodeListingHost<Both, TokioTimer>>>,
+        wakes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ListingPort for EndsAfterTheCommit {
+        fn preview<'a>(
+            &'a self,
+            body: &'a Map<String, Value>,
+        ) -> BoxFuture<'a, Result<Value, ListingError>> {
+            ListingPort::preview(&*self.manager, body)
+        }
+
+        fn publish<'a>(
+            &'a self,
+            body: &'a Map<String, Value>,
+        ) -> BoxFuture<'a, Result<Value, ListingError>> {
+            ListingPort::publish(&*self.manager, body)
+        }
+
+        fn withdraw(&self, _: bool, _: bool) -> BoxFuture<'_, Result<Withdrawn, ListingError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn withdrawal_asked(&self) {
+            self.manager.withdrawal_asked();
+        }
+
+        fn wake(&self) {
+            self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn keeps(&self, door_id: &str) -> Result<bool, agentconnect_core::Error> {
+            self.manager.keeps(door_id)
+        }
+
+        fn open_knock(
+            &self,
+            door_id: &str,
+            sealed: &[u8],
+            now: i64,
+        ) -> Option<Result<OpenedKnock, agentconnect_core::Error>> {
+            self.manager.open_knock(door_id, sealed, now)
+        }
+    }
+
+    /// A publish that was already waiting when the open rule was disabled
+    /// doesn't bring its listing back, though the process ends before the
+    /// disable's own withdrawal runs: the next start withdraws it. The
+    /// worker is woken for a call that is cut off there. A disable that is
+    /// refused leaves the publish alone.
+    #[tokio::test]
+    async fn a_publish_that_waited_doesnt_outlast_a_disables_withdrawal() {
+        for refused in [false, true] {
+            let (_dir, node, _group, mut cfg, _both) = node();
+            let mut body = Value::from(&publish_body(&node, &mut cfg, None));
+            let manager = Arc::new(ListingManager::new(node.listing_host(&cfg).unwrap()));
+            let port = Arc::new(EndsAfterTheCommit {
+                manager: Arc::clone(&manager),
+                wakes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            assert!(node.listings.set(Arc::clone(&port) as _).is_ok());
+            let digest = HumanDigest::for_tests("human token");
+            let human = digest.admit("human token").unwrap();
+            let shown = node.listing_preview(&human, &Json::from(&body)).await;
+            body["content_sha256"] = Value::from(&shown.unwrap())["content_sha256"].clone();
+            let body = body.as_object().unwrap().clone();
+            manager.publish(&body).await.unwrap();
+            let fields = json!({"directory": DIRECTORY, "name": "planner"}).to_string();
+            write(
+                &node,
+                "INSERT INTO trust_rules \
+                 VALUES ('door', 'open', 1, 0, 0, '{}', 'standard', NULL, ?)",
+                &[SqlValue::Text(fields)],
+            );
+
+            let held = manager.hold().await;
+            let publish = tokio::spawn({
+                let manager = Arc::clone(&manager);
+                async move { manager.publish(&body).await.is_ok() }
+            });
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+            let options = DisableOptions {
+                end_connections: false,
+                withdraw_listing: true,
+                withdraw: false,
+            };
+            let rule = if refused { "no-such-rule" } else { "door" };
+            let cut_off = tokio::time::timeout(
+                Duration::ZERO,
+                node.trust_rule_disable(&human, rule, options),
+            )
+            .await;
+            assert_eq!(cut_off.is_ok(), refused);
+            let wakes = port.wakes.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(wakes, usize::from(!refused), "the worker is woken for it");
+            drop(held);
+            assert!(publish.await.unwrap());
+
+            let next = ListingManager::new(node.listing_host(&cfg).unwrap());
+            next.load_doors().unwrap();
+            next.step().await.unwrap();
+            // Signed, and the directory answers 503: it can't say more yet.
+            let want = if refused { "publishing" } else { "withdrawing" };
+            assert_eq!(
+                one(&node, "SELECT state FROM listings"),
+                SqlValue::Text(want.into())
+            );
         }
     }
 
