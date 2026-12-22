@@ -1652,6 +1652,44 @@ def tables_with_overrides(
     return tables, env
 
 
+def config_tables(
+    config: Config, environ: Mapping[str, str] = os.environ
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The tables and environment that make ``config`` again, for a reader
+    that takes tables and an environment only (the Rust node), whatever
+    made it: every key of :data:`CONFIG_KEYS` written out, and the
+    variables that would outrank one left out. Raises ``ValueError`` for
+    ``relay_rest_url``, which no key says (a test's)."""
+    if config.relay_rest_url is not None:
+        msg = "no key says relay_rest_url"
+        raise ValueError(msg)
+    tables: dict[str, Any] = {}
+    for key in CONFIG_KEYS:
+        if key.key.startswith("directory."):
+            continue  # an array of tables: below
+        value = getattr(config, key.field)
+        # One of the two names the adapters, never both.
+        if value is None or key.field == ("default_adapter" if config.adapters else "adapters"):
+            continue
+        if isinstance(value, Path):
+            # As written: `..` after a symlink isn't the path without it.
+            value = str(value.absolute())
+        elif isinstance(value, tuple):
+            value = list(value)
+        section, _, name = key.key.partition(".")
+        tables.setdefault(section, {})[name] = value
+    tables["directory"] = [
+        {
+            "host": d.host,
+            "keys": [base64.urlsafe_b64encode(k).rstrip(b"=").decode("ascii") for k in d.keys],
+            "url": d.url,
+        }
+        for d in config.directories
+    ]
+    outranks = {key.env for key in CONFIG_KEYS if key.env}
+    return tables, {name: v for name, v in environ.items() if name not in outranks}
+
+
 def config_warnings(cfg: Config) -> list[str]:
     """What the config allows but probably doesn't mean."""
     out = []
