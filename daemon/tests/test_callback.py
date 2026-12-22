@@ -426,6 +426,58 @@ async def test_never_more_than_two_handlers_of_a_group_run_over_many_retries(
     await until(lambda: not a.busy())
 
 
+async def test_while_a_handler_is_stuck_a_message_and_an_event_take_turns(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    """A group's messages and its events have a worker each. Both could be
+    running, get stuck and join the one stuck before them: three. So while
+    one is stuck, only one more runs at a time, whichever comes first."""
+    release = asyncio.Event()
+    started: list[str] = []
+
+    async def stubborn(payload: dict[str, Any]) -> None:
+        started.append(payload.get("event_id") or payload["msg_id"])
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    a = CallbackAdapter(stubborn, stubborn, fake_clock, timeout=30, rng=rng)
+    a.bind_events(FlakyQueue())
+    a.open()
+
+    async def past_timeout_and_grace() -> None:
+        for _ in range(3):
+            for _ in range(20):  # loop turns, not a poll: the timers start
+                await asyncio.sleep(0)
+            fake_clock.advance(31)
+
+    try:
+        first = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m1")))
+        await past_timeout_and_grace()
+        assert await asyncio.wait_for(asyncio.shield(first), 5) is DeliveryResult.RETRY
+        second = asyncio.ensure_future(a.deliver(GROUP, SENDER, ["*"], delivery("m2")))
+        await until(lambda: started == ["m1", "m2"])
+        await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
+        await a.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
+        for _ in range(20):  # loop turns, not a poll: the event is tried
+            await asyncio.sleep(0)
+        assert started == ["m1", "m2"]  # m2 runs, and may get stuck as well
+        await past_timeout_and_grace()
+        assert await asyncio.wait_for(asyncio.shield(second), 5) is DeliveryResult.RETRY
+        for _ in range(5):
+            await past_timeout_and_grace()
+        assert started == ["m1", "m2"]
+        release.set()
+        for _ in range(30):
+            fake_clock.advance(301)
+            for _ in range(20):  # loop turns, not a poll: a try and its backoff
+                await asyncio.sleep(0)
+        assert started == ["m1", "m2", "e1"]
+    finally:
+        release.set()  # a handler still held would hold the test's loop
+        await a.close()
+
+
 async def test_an_event_waits_out_a_blocked_group_without_a_log_line_per_try(
     fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
 ) -> None:

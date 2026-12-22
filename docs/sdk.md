@@ -507,8 +507,9 @@ your handler sees each message and each event once.
   cancelled first. Handlers must let that cancellation through: one that
   catches `CancelledError` and goes on gets five more seconds, then is left
   running on its own (logged `handler_ignored_cancel`) while its message is
-  delivered again. A second one in the same group is left running too. While
-  two run, the group is blocked: no new handler starts in it, and its
+  delivered again. While it runs, the group's messages and events take turns:
+  one more handler runs at a time. If that one ignores its cancellation as
+  well, it is left running too. While two such handlers run, the group is blocked: no new handler starts in it, and its
   messages and events wait in order, retried with the same backoff, so the
   group can take up to five minutes to go on after one of them ends. None of
   these tries counts against a message. The runtime logs

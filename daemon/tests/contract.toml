@@ -1041,6 +1041,7 @@
 "test_callback.py::test_outside_an_event_loop_nothing_is_a_handler" = ""
 "test_callback.py::test_stopping_a_handler_that_already_ended_keeps_nothing" = ""
 "test_callback.py::test_two_handlers_that_ignore_cancellation_block_their_group_and_no_delivery_hangs" = ""
+"test_callback.py::test_while_a_handler_is_stuck_a_message_and_an_event_take_turns" = ""
 "test_callback.py::test_with_the_sdks_dedupe_a_kept_handler_holds_its_message_busy" = ""
 "test_cli.py::test_version_flag_prints_what_the_command_prints_and_exits_0" = ""
 "test_cli.py::test_version_flag_runs_no_command" = ""
