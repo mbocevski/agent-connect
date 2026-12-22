@@ -16,15 +16,22 @@
 //!    bridge's `Call`, which reports once and can be cancelled.
 //! 4. **The node's stop waits for the handlers it cancelled**, up to the
 //!    gate's deadlines on the node's own timer, so a handler that never
-//!    returns can't hold the stop; then the dispatcher thread is joined.
+//!    returns can't hold the stop. Each adapter's `close` runs then, on the
+//!    loop too, up to a limit of its own, and the dispatcher thread is
+//!    joined.
 //!
 //! **What registers.** Only an adapter that keeps nothing: the node can't
 //! take back what a Python adapter keeps after acknowledging it inside the
-//! step that ends a connection (ADR-011's 2026-12-20 amendment), and has no
-//! adapter send. An adapter with any hook for those ([`REFUSED`]) is refused
-//! with a `ValueError` naming it and the hook. An adapter that waits before
+//! step that ends a connection (ADR-011's 2026-12-20 amendment). An adapter
+//! with any hook for that ([`REFUSED`]) is refused with a `ValueError`
+//! naming it and the hook. An adapter that waits before
 //! it hands a delivery over gets the node's check of whether it is still due
-//! ([`super::deliverable`]), through its face's `_bind_deliverable`.
+//! ([`super::deliverable`]), through its face's `_bind_deliverable`. Each
+//! gets its send ([`super::send`]) at its own start, the face's
+//! `_outbound(send)` ([`PyNodeAdapter::starts`]). No delivery or event is
+//! handed to any of them before the last of those starts has returned: the
+//! node's workers run already, and an adapter that isn't ready could
+//! acknowledge what it can't act on yet.
 //!
 //! The refusal goes by hook name only. An adapter that keeps deliveries some
 //! other way (a list of its own, say) has none of those hooks and registers:
@@ -56,14 +63,16 @@ use agentconnect_runtime::pyjson::{self, Json};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyList, PyTuple};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
+
+use super::send::AdapterSend;
 
 use crate::runtime::lock_attached;
 
 const BRIDGE: &str = include_str!("../bridge.py");
 
-/// The hooks of an adapter that keeps what it acknowledged, or sends: none
-/// can run on the node yet. Each with why, for the refusal.
+/// The hooks of an adapter that keeps what it acknowledged: none can run
+/// on the node yet. Each with why, for the refusal.
 pub(super) const REFUSED: &[(&str, &str)] = &[
     (
         "withdraw",
@@ -77,10 +86,6 @@ pub(super) const REFUSED: &[(&str, &str)] = &[
         "bind_clock",
         "stamps what it keeps, which the node can't take back from a Python adapter",
     ),
-    (
-        "on_outbound",
-        "sends messages, and the node has no adapter send",
-    ),
 ];
 
 /// What the host's face of an adapter must have.
@@ -90,6 +95,8 @@ const REQUIRED: &[&str] = &[
     "deliver_json",
     "event_json",
     "_bind_deliverable",
+    "_outbound",
+    "_close",
 ];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -135,7 +142,7 @@ enum Job {
     Hand {
         adapter: Arc<Py<PyAny>>,
         method: &'static str,
-        args: (Option<String>, String),
+        args: Vec<Option<String>>,
         label: String,
         /// A delivery's `(group, sender, instance, msg_id)`, checked at
         /// its start (`Boundary::deliverable`); `None` for an event.
@@ -174,8 +181,14 @@ pub(super) struct Boundary {
     /// Handlers started and not yet reported (cancelled ones included).
     live: AtomicU64,
     live_zero: Notify,
+    /// Every adapter's own start has returned: deliveries and events wait
+    /// for it. Never set when one failed.
+    ready: watch::Sender<bool>,
     /// The dispatcher thread stopped while the node ran.
     lost: AtomicBool,
+    /// The host dropped the node: its adapters' closes are started and not
+    /// waited for ([`Boundary::leave`]).
+    left: AtomicBool,
 }
 
 impl Boundary {
@@ -212,7 +225,9 @@ impl Boundary {
             thread: Mutex::new(None),
             live: AtomicU64::new(0),
             live_zero: Notify::new(),
+            ready: watch::Sender::new(false),
             lost: AtomicBool::new(false),
+            left: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&boundary);
         // Counted from before it starts until it has ended.
@@ -254,6 +269,33 @@ impl Boundary {
         }
     }
 
+    /// The host's to await: each adapter's own start with its send, in
+    /// order, ended by the error of the first to fail (the bridge's
+    /// `start_adapters`). Once all have returned, the deliveries and events
+    /// that waited are handed over.
+    pub(super) fn starts<'py>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+        starts: Vec<Start>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let weak = Arc::downgrade(self);
+        let ready = PyCFunction::new_closure(py, None, None, move |_, _| {
+            if let Some(boundary) = weak.upgrade() {
+                boundary.ready.send_replace(true);
+            }
+        })?;
+        self.bridge
+            .bind(py)
+            .call_method1("start_adapters", (starts, ready))
+    }
+
+    /// From now on an adapter's close is only started: the host dropped the
+    /// node, maybe on the loop's own thread, where a close couldn't run
+    /// while the drop waits for it.
+    pub(super) fn leave(&self) {
+        self.left.store(true, Ordering::SeqCst);
+    }
+
     /// No more hand-overs, and the dispatcher thread joined once it has
     /// scheduled what it holds. Called once the node has stopped, without
     /// the GIL: the dispatcher takes it for its last batch.
@@ -281,6 +323,19 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// An adapter's own start, still to run: the host's face of it, and the
+/// send it gets.
+pub(super) type Start = (Py<PyAny>, Py<AdapterSend>);
+
+/// The adapters a start registers, in order.
+#[derive(Default)]
+pub(super) struct Registered {
+    /// As the node takes them.
+    pub(super) adapters: Vec<Arc<dyn Adapter>>,
+    /// Each one's start ([`Boundary::starts`]).
+    pub(super) starts: Vec<Start>,
+}
+
 /// A Python adapter on the node, by the host's face of it.
 pub(super) struct PyNodeAdapter {
     name: String,
@@ -294,13 +349,14 @@ pub(super) struct PyNodeAdapter {
 impl PyNodeAdapter {
     /// The adapter `obj`, read on the host's thread: refused, with a
     /// `ValueError` naming it and why, when it has a hook the node can't
-    /// honour or lacks one it needs.
+    /// honour or lacks one it needs. With it, its start: the send there
+    /// is this adapter's, by the name and the tier read here.
     pub(super) fn register(
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
         boundary: &Arc<Boundary>,
         node: &Weak<super::Native>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<(Self, Start)> {
         let name: String = obj
             .getattr("name")
             .and_then(|n| n.extract())
@@ -340,15 +396,23 @@ impl PyNodeAdapter {
                 py_repr(&name)
             ))
         })?;
-        let _ = py;
-        Ok(Self {
+        let send = Py::new(
+            py,
+            AdapterSend {
+                node: node.clone(),
+                adapter: name.clone(),
+                restricted,
+            },
+        )?;
+        let adapter = Self {
             name,
             restricted,
             times_deliveries,
             capabilities,
             obj: Arc::new(obj.clone().unbind()),
             boundary: Arc::clone(boundary),
-        })
+        };
+        Ok((adapter, (obj.clone().unbind(), send)))
     }
 
     /// Start `method(args)` on the loop through the dispatcher: the
@@ -356,15 +420,16 @@ impl PyNodeAdapter {
     fn hand(
         &self,
         method: &'static str,
-        args: (Option<String>, String),
+        args: Vec<Option<String>>,
         label: String,
         due: Option<[String; 4]>,
+        waits: bool,
         outcome_of: fn(&Reported) -> Outcome,
     ) -> Handover {
         let (reported_tx, reported_rx) = oneshot::channel();
         let (stopped_tx, stopped_rx) = oneshot::channel();
         let (call_tx, call_rx) = oneshot::channel();
-        let sent = self.boundary.send(Job::Hand {
+        let job = Job::Hand {
             adapter: Arc::clone(&self.obj),
             method,
             args,
@@ -373,10 +438,15 @@ impl PyNodeAdapter {
             reported: reported_tx,
             stopped: stopped_tx,
             call: call_tx,
-        });
+        };
         let boundary = Arc::clone(&self.boundary);
         let outcome = Box::pin(async move {
-            if !sent {
+            // Dropped while it waits (a timeout, the stop), the job goes
+            // with it: nothing started, and the delivery is retried.
+            if waits && boundary.ready.subscribe().wait_for(|r| *r).await.is_err() {
+                return Outcome::Retry;
+            }
+            if !boundary.send(job) {
                 return Outcome::Retry;
             }
             let Ok(call) = call_rx.await else {
@@ -492,14 +562,38 @@ impl Adapter for PyNodeAdapter {
             msg_id.clone(),
         ];
         let label = format!("{}:{msg_id}", self.name);
-        let args = (Some(pyjson::dumps(view)), pyjson::dumps(delivery));
-        self.hand("deliver_json", args, label, Some(due), delivered)
+        let args = vec![Some(pyjson::dumps(view)), Some(pyjson::dumps(delivery))];
+        self.hand("deliver_json", args, label, Some(due), true, delivered)
     }
 
     fn on_event(&self, view: Option<&View>, event: &Event) -> Handover {
         let label = format!("{}:{}", self.name, event.event_id);
-        let args = (view.map(pyjson::dumps), event_text(event));
-        self.hand("event_json", args, label, None, notified)
+        let args = vec![view.map(pyjson::dumps), Some(event_text(event))];
+        self.hand("event_json", args, label, None, true, notified)
+    }
+
+    fn close(&self) -> Option<Handover> {
+        let label = format!("{}:close", self.name);
+        if self.boundary.left.load(Ordering::SeqCst) {
+            // Nobody waits for its report, or for the call to cancel it.
+            let (reported, stopped, call) = (
+                oneshot::channel().0,
+                oneshot::channel().0,
+                oneshot::channel().0,
+            );
+            self.boundary.send(Job::Hand {
+                adapter: Arc::clone(&self.obj),
+                method: "_close",
+                args: Vec::new(),
+                label,
+                due: None,
+                reported,
+                stopped,
+                call,
+            });
+            return None;
+        }
+        Some(self.hand("_close", Vec::new(), label, None, false, notified))
     }
 
     fn idle(&self) -> BoxFuture<()> {
@@ -542,7 +636,7 @@ fn prepare<'py>(
     boundary: &Arc<Boundary>,
     adapter: &Py<PyAny>,
     method: &str,
-    args: (Option<String>, String),
+    args: Vec<Option<String>>,
     label: String,
     due: Option<[String; 4]>,
     reported: oneshot::Sender<Reported>,
@@ -580,7 +674,7 @@ fn prepare<'py>(
         None,
         move |a: &Bound<'_, PyTuple>, _k: Option<&Bound<'_, PyDict>>| -> PyResult<Py<PyAny>> {
             let py = a.py();
-            Ok(handler.bind(py).call1(args.clone())?.unbind())
+            Ok(handler.bind(py).call1(PyTuple::new(py, &args)?)?.unbind())
         },
     )?;
     let check = match (due, &boundary.deliverable) {
@@ -708,13 +802,14 @@ pub(super) fn register_all(
     objs: &[Py<PyAny>],
     boundary: &Arc<Boundary>,
     node: &Weak<super::Native>,
-) -> PyResult<Vec<Arc<dyn Adapter>>> {
-    objs.iter()
-        .map(|o| {
-            PyNodeAdapter::register(py, o.bind(py), boundary, node)
-                .map(|a| Arc::new(a) as Arc<dyn Adapter>)
-        })
-        .collect()
+) -> PyResult<Registered> {
+    let mut registered = Registered::default();
+    for obj in objs {
+        let (adapter, start) = PyNodeAdapter::register(py, obj.bind(py), boundary, node)?;
+        registered.adapters.push(Arc::new(adapter));
+        registered.starts.push(start);
+    }
+    Ok(registered)
 }
 
 #[cfg(test)]

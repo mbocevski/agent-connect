@@ -1018,7 +1018,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Stop the workers and the relay link, wait for the workers to end,
-    /// then let go of the databases (`Engine.stop`): they close, and then
+    /// have each adapter release what it holds
+    /// ([`crate::delivery::Adapter::close`]), then
+    /// let go of the databases (`Engine.stop`): they close, and then
     /// the data directory is released, unless something still holds them;
     /// then both wait for it. Nothing queued is waited for: a host that
     /// stops gives its sends time with [`Node::flush`] first.
@@ -1030,6 +1032,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.close_adapters().await;
         let mut running = self.running.subscribe();
         let _ = running.wait_for(|n| *n == 0).await;
+        // Before anything takes the databases: an adapter may still use the
+        // store while it closes, so this order has to stay.
+        self.release_adapters().await;
         drop(lock(&self.databases).take());
         tracing::info!("daemon_stopped");
     }

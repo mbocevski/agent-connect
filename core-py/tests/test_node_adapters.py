@@ -1,11 +1,15 @@
-"""Python adapters on the node (``Node.start(adapters=...)``): what registers,
-what is refused and why, and that the adapters' dispatcher thread is gone
-once the node stops, or is dropped, or its start was refused."""
+"""Python adapters on the node (``Node.start_with_adapters``): what registers,
+what is refused and why, the send each is given, and that the adapters'
+dispatcher thread is gone once the node stops, or is dropped, or its start
+was refused."""
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import json
+import time
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -13,7 +17,7 @@ import pytest
 
 import agentconnect_core as ac
 
-HOOKS = ["withdraw", "bind_store", "bind_clock", "on_outbound"]
+HOOKS = ["withdraw", "bind_store", "bind_clock"]
 
 
 def _open(data: Path) -> ac.Node:
@@ -29,11 +33,27 @@ def _open(data: Path) -> ac.Node:
     )
 
 
+def _open_on_test_clock(data: Path) -> ac.Node:
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
+    }
+    return ac.Node._open_for_testing(
+        json.dumps(tables),
+        config_path=data.parent / "config.toml",
+        root_owned=False,
+        environ={},
+        seed=1,
+        now_secs=1_800_000_000.0,
+    )
+
+
 class Face:
     """The host's face of an adapter that keeps nothing."""
 
     def __init__(self, name: str = "hook", caps: dict[str, Any] | None = None) -> None:
         self.name = name
+        self.restricted = False
         self._caps = {} if caps is None else caps
 
     def capabilities_json(self) -> str:
@@ -48,19 +68,27 @@ class Face:
     def _bind_deliverable(self, check: Any) -> None:
         self.check = check
 
+    async def _outbound(self, send: Any) -> None:
+        self.send = send
+
+    async def _close(self) -> None:
+        return None
+
 
 def _dispatchers() -> int:
     """The adapters' dispatcher threads running in this process."""
     return ac._native._node_dispatchers_for_testing()
 
 
-def _start(node: ac.Node, *adapters: object, deliveries: bool = False, sse: bool = False) -> None:
-    node.start(
+def _start(
+    node: ac.Node, *adapters: object, deliveries: bool = False, sse: bool = False
+) -> Awaitable[None]:
+    return node.start_with_adapters(
         rules_active=False,
         serves_restricted=False,
+        adapters=cast("Any", list(adapters)),
         deliveries=deliveries,
         sse=sse,
-        adapters=cast("Any", list(adapters)),
     )
 
 
@@ -68,7 +96,7 @@ async def test_an_adapter_that_keeps_nothing_registers_and_its_thread_ends_at_st
     tmp_path: Path,
 ) -> None:
     node = _open(tmp_path / "data")
-    _start(node, Face(), Face("other", {"accepts": ["text"], "answers": False}))
+    await _start(node, Face(), Face("other", {"accepts": ["text"], "answers": False}))
     assert _dispatchers() == 1
     await node.stop()
     assert _dispatchers() == 0
@@ -82,16 +110,17 @@ async def test_an_adapter_with_a_hook_the_node_cant_honour_is_refused_by_name(
     setattr(face, hook, lambda *_: None)
     node = _open(tmp_path / "data")
     with pytest.raises(ValueError, match=f"adapter 'keeper' has {hook}: .*Rust node"):
-        _start(node, Face(), face)
+        await _start(node, Face(), face)
     assert _dispatchers() == 0
     # Refused before anything started: the node starts as it was.
-    _start(node, Face())
+    await _start(node, Face())
     await node.stop()
     assert _dispatchers() == 0
 
 
 @pytest.mark.parametrize(
-    "missing", ["capabilities_json", "deliver_json", "event_json", "_bind_deliverable"]
+    "missing",
+    ["capabilities_json", "deliver_json", "event_json", "_bind_deliverable", "_outbound", "_close"],
 )
 async def test_an_adapter_without_its_node_face_is_refused(tmp_path: Path, missing: str) -> None:
     class Partial(Face):
@@ -103,7 +132,7 @@ async def test_an_adapter_without_its_node_face_is_refused(tmp_path: Path, missi
 
     node = _open(tmp_path / "data")
     with pytest.raises(ValueError, match=f"has no {missing}"):
-        _start(node, Partial())
+        await _start(node, Partial())
     await node.stop()
 
 
@@ -114,7 +143,7 @@ async def test_a_registered_adapter_gets_the_nodes_delivery_check(tmp_path: Path
     dropped)."""
     face = Face()
     node = _open(tmp_path / "data")
-    _start(node, face)
+    await _start(node, face)
     check = face.check
     assert repr(check) == "DeliverableCheck"
     assert check("Z3JvdXAtb25lLXRlc3Q", "ac:v0:peer", "00", "never-received") is False
@@ -138,18 +167,18 @@ async def test_capabilities_the_node_cant_read_are_refused(
     face.capabilities_json = lambda: json.dumps(caps)  # type: ignore[method-assign]
     node = _open(tmp_path / "data")
     with pytest.raises(ValueError, match=why):
-        _start(node, face)
+        await _start(node, face)
     await node.stop()
 
 
 async def test_two_adapters_of_one_name_are_refused_the_queues_included(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
     with pytest.raises(ValueError, match="two adapters are named 'a'"):
-        _start(node, Face("a"), Face("a"))
+        await _start(node, Face("a"), Face("a"))
     with pytest.raises(ValueError, match="two adapters are named 'mcp'"):
-        _start(node, Face("mcp"), deliveries=True)
+        await _start(node, Face("mcp"), deliveries=True)
     assert _dispatchers() == 0
-    _start(node, Face("a"), deliveries=True)
+    await _start(node, Face("a"), deliveries=True)
     await node.stop()
 
 
@@ -166,7 +195,7 @@ async def test_an_adapter_named_as_the_nodes_own_sse_hub_is_refused(
     with pytest.raises(ValueError, match=f"adapter '{name}'.*sse=True"):
         _start(node, Face(name), sse=sse)
     assert _dispatchers() == 0
-    _start(node, Face("a"), deliveries=True, sse=True)
+    await _start(node, Face("a"), deliveries=True, sse=True)
     await node.stop()
     assert _dispatchers() == 0
 
@@ -184,9 +213,9 @@ async def test_a_second_start_with_adapters_is_refused_and_leaves_no_thread(
     tmp_path: Path,
 ) -> None:
     node = _open(tmp_path / "data")
-    _start(node, Face())
+    await _start(node, Face())
     with pytest.raises(RuntimeError, match="starts once"):
-        _start(node, Face())
+        await _start(node, Face())
     assert _dispatchers() == 1
     await node.stop()
     assert _dispatchers() == 0
@@ -194,7 +223,7 @@ async def test_a_second_start_with_adapters_is_refused_and_leaves_no_thread(
 
 async def test_a_node_dropped_without_a_stop_ends_its_adapters_thread(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
-    _start(node, Face())
+    await _start(node, Face())
     del node
     gc.collect()
     assert _dispatchers() == 0
@@ -252,10 +281,307 @@ async def test_a_delivery_no_longer_due_at_its_start_never_reaches_the_handler(
     acknowledged, and the adapter never sees it."""
     node = _open(tmp_path / "data")
     rec = Recording()
-    _start(node, rec)
+    await _start(node, rec)
     try:
         outcome = await node._hand_over_for_testing("rec", json.dumps(VIEW), _delivery("m1"))
         assert outcome == "ack"
         assert rec.delivered == []
     finally:
         await node.stop()
+
+
+class Starting(Face):
+    """An adapter whose start (``on_outbound``) waits until released, or
+    raises, recording its name as it is called."""
+
+    def __init__(self, name: str, called: list[str], error: Exception | None = None) -> None:
+        super().__init__(name)
+        self.called, self.error = called, error
+        self.release = asyncio.Event()
+
+    @override
+    async def _outbound(self, send: Any) -> None:
+        self.called.append(self.name)
+        if self.error is not None:
+            raise self.error
+        await self.release.wait()
+        await super()._outbound(send)
+
+
+async def test_the_start_waits_for_each_adapters_own_in_order(tmp_path: Path) -> None:
+    called: list[str] = []
+    a, b = Starting("a", called), Starting("b", called)
+    node = _open(tmp_path / "data")
+    starting = asyncio.ensure_future(_start(node, a, b))
+    await asyncio.sleep(0)
+    assert (called, starting.done()) == (["a"], False)
+    a.release.set()
+    b.release.set()
+    await starting
+    assert called == ["a", "b"]
+    await node.stop()
+
+
+async def test_an_adapter_that_fails_to_start_fails_the_nodes_start_with_its_error(
+    tmp_path: Path,
+) -> None:
+    called: list[str] = []
+    busy = OSError(98, "address already in use")
+    node = _open(tmp_path / "data")
+    with pytest.raises(OSError, match="address already in use") as raised:
+        await _start(node, Starting("a", called, busy), Starting("b", called))
+    assert raised.value is busy
+    assert called == ["a"]
+    # It started: the host stops it, and it isn't started again.
+    with pytest.raises(RuntimeError, match="starts once"):
+        _start(node, Face())
+    await node.stop()
+    assert _dispatchers() == 0
+
+
+class Noting(Face):
+    """An adapter noting the events it is given."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        super().__init__(name)
+        self.log, self.given = log, asyncio.Event()
+
+    @override
+    async def event_json(self, view: str | None, event: str) -> None:
+        self.log.append(f"{self.name} given {json.loads(event)['type']}")
+        self.given.set()
+
+
+def _leave_a_group(node: ac.Node, data: Path) -> None:
+    """Make an event due: the node leaves a group of its own (``left``)."""
+    group = _call(node, data, "POST", "/v0/groups", {"name": "Trip", "purpose": "Plan"})
+    _call(node, data, "POST", f"/v0/groups/{group['group_id']}/leave")
+
+
+async def test_nothing_is_handed_over_before_every_adapter_has_started(tmp_path: Path) -> None:
+    """The node's workers run from the call on, so an event may be due while
+    a later adapter still starts: it waits for the last start, for the
+    adapter that has started too, and is handed over then."""
+    log: list[str] = []
+    ready, slow = Noting("ready", log), Starting("slow", log)
+    data = tmp_path / "data"
+    node = _open(data)
+    starting = asyncio.ensure_future(_start(node, ready, slow))
+    try:
+        await asyncio.sleep(0)
+        _leave_a_group(node, data)
+        handed = asyncio.ensure_future(
+            node._hand_over_for_testing("ready", json.dumps(VIEW), _delivery("m1"))
+        )
+        # Many times what a hand-over that didn't wait needs.
+        await asyncio.wait([handed, asyncio.ensure_future(ready.given.wait())], timeout=0.3)
+        assert not handed.done()
+        assert log == ["slow"]
+        slow.release.set()
+        await starting
+        assert await handed == "ack"
+        await ready.given.wait()
+        assert log == ["slow", "ready given left"]
+    finally:
+        await node.stop()
+
+
+@pytest.mark.parametrize("ends", ["fails", "is cancelled"])
+async def test_nothing_is_handed_over_when_a_start_ends_part_way(tmp_path: Path, ends: str) -> None:
+    """What waited is never handed over, and stays due: the node's next run
+    gives it to the adapter."""
+    log: list[str] = []
+    data = tmp_path / "data"
+    node = _open(data)
+    ready, slow = Noting("ready", log), Starting("slow", log)
+    broken = Starting("broken", log, OSError("no"))
+    starting = asyncio.ensure_future(_start(node, ready, slow, broken))
+    await asyncio.sleep(0)
+    _leave_a_group(node, data)
+    await asyncio.wait([asyncio.ensure_future(ready.given.wait())], timeout=0.3)
+    if ends == "fails":
+        slow.release.set()
+        with pytest.raises(OSError, match="no"):
+            await starting
+    else:
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+    await node.stop()
+    called = ["slow", "broken"] if ends == "fails" else ["slow"]
+    assert log == called
+    assert _dispatchers() == 0
+    again = _open(data)
+    await _start(again, ready)
+    try:
+        await ready.given.wait()
+        assert log == [*called, "ready given left"]
+    finally:
+        await again.stop()
+
+
+BODY = json.dumps({"text": "hi"})
+
+
+def _call(node: ac.Node, data: Path, method: str, path: str, body: Any = None) -> Any:
+    token = next(data.glob("human*token")).read_text().strip()
+    status, answer = node.call(
+        method,
+        path,
+        token=token,
+        restricted_socket=False,
+        body=None if body is None else json.dumps(body).encode(),
+    )
+    assert status == 200, answer
+    return json.loads(answer)
+
+
+async def _in_a_group(tmp_path: Path, *faces: Face) -> tuple[ac.Node, Path, str]:
+    """A node started with ``faces``, in a group of its own."""
+    data = tmp_path / "data"
+    node = _open(data)
+    await _start(node, *faces)
+    group = _call(node, data, "POST", "/v0/groups", {"name": "Trip", "purpose": "Plan"})
+    return node, data, str(group["group_id"])
+
+
+async def test_an_adapters_send_goes_out_as_the_agents(tmp_path: Path) -> None:
+    face = Face()
+    node, _, gid = await _in_a_group(tmp_path, face)
+    receipt = face.send(gid, BODY)
+    assert receipt.msg_id
+    assert (receipt.held, receipt.hold_id) == (False, None)
+    receipt.withdraw()  # nothing was held: nothing to take back
+    with pytest.raises(ac.AdapterSendError, match="no such active group") as unknown:
+        face.send("Z3JvdXAtb25lLXRlc3Q", BODY)
+    assert (unknown.value.status, unknown.value.code) == (404, "not_found")
+    with pytest.raises(ac.AdapterSendError) as unread:
+        face.send(gid, "{")
+    assert unread.value.code == "bad_request"
+    await node.stop()
+    # A kept send doesn't keep the node, and says so.
+    with pytest.raises(ac.AdapterSendError) as stopped:
+        face.send(gid, BODY)
+    assert stopped.value.code == "busy"
+
+
+async def test_a_send_is_bound_to_its_adapter_and_tier(tmp_path: Path) -> None:
+    """The send takes neither the adapter's name nor its tier, and a
+    restricted adapter reaches its tier's groups only, whatever its face
+    says after it registered."""
+    restricted = Face("tier")
+    restricted.restricted = True
+    node, _, gid = await _in_a_group(tmp_path, Face(), restricted)
+    restricted.restricted = False
+    restricted.name = "hook"
+    with pytest.raises(ac.AdapterSendError) as hidden:
+        restricted.send(gid, BODY)
+    assert hidden.value.code == "not_found"
+    for name, value in (("adapter", "hook"), ("restricted", False)):
+        with pytest.raises(TypeError):
+            restricted.send(gid, BODY, **{name: value})
+    with pytest.raises(TypeError):
+        type(restricted.send)()
+    await node.stop()
+
+
+async def test_an_adapter_withdraws_its_own_held_send_by_its_receipt(tmp_path: Path) -> None:
+    face = Face()
+    node, data, gid = await _in_a_group(tmp_path, face)
+    _call(node, data, "POST", f"/v0/groups/{gid}/safety", {"set": {"require_approval": "outbound"}})
+    first, second = face.send(gid, BODY), face.send(gid, BODY)
+    assert first.held
+    assert second.held
+
+    def held() -> set[str]:
+        listed = _call(node, data, "GET", "/v0/approvals")
+        return {m["hold_id"] for m in listed["messages"]}
+
+    assert held() == {first.hold_id, second.hold_id}
+    with pytest.raises(AttributeError):
+        first.hold_id = second.hold_id
+    first.withdraw()
+    first.withdraw()  # again: nothing is left to take back
+    assert held() == {second.hold_id}
+    await node.stop()
+    with pytest.raises(ac.AdapterSendError) as stopped:
+        second.withdraw()
+    assert stopped.value.code == "busy"
+
+
+class Closes(Face):
+    """An adapter noting its close and how it ended."""
+
+    def __init__(self, name: str, log: list[str], ends: str = "well") -> None:
+        super().__init__(name)
+        self.log, self.ends = log, ends
+
+    @override
+    async def _close(self) -> None:
+        self.log.append(f"{self.name} closing")
+        await asyncio.sleep(0)
+        if self.ends == "raises":
+            raise RuntimeError("the receiver's secret answer")
+        if self.ends == "never":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.log.append(f"{self.name} cancelled")
+        self.log.append(f"{self.name} closed")
+
+
+async def test_a_stop_closes_each_adapter_in_order_whatever_one_raises(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    log: list[str] = []
+    node = _open(tmp_path / "data")
+    await _start(node, Closes("a", log), Closes("b", log, "raises"), Closes("c", log))
+    assert log == []
+    await node.stop()
+    assert log == ["a closing", "a closed", "b closing", "c closing", "c closed"]
+    assert _dispatchers() == 0
+    assert "secret answer" not in "".join(capfd.readouterr())
+
+
+async def test_a_failed_start_closes_its_adapters_at_the_stop(tmp_path: Path) -> None:
+    class Fails(Closes):
+        @override
+        async def _outbound(self, send: Any) -> None:
+            raise OSError(98, "address already in use")
+
+    log: list[str] = []
+    node = _open(tmp_path / "data")
+    with pytest.raises(OSError, match="in use"):
+        await _start(node, Closes("a", log), Fails("b", log))
+    await node.stop()
+    assert log == ["a closing", "a closed", "b closing", "b closed"]
+
+
+async def test_a_close_that_never_returns_is_cancelled_and_the_node_stops(tmp_path: Path) -> None:
+    """On a test node, whose stop moves its own clock to the limit."""
+    log: list[str] = []
+    data = tmp_path / "data"
+    node = _open_on_test_clock(data)
+    await _start(node, Closes("a", log, "never"), Closes("b", log))
+    await asyncio.wait_for(node.stop(), 30)
+    assert log == ["a closing", "a cancelled", "b closing", "b closed"]
+    await _open(data).stop()  # the data directory is free
+
+
+async def test_a_node_dropped_on_the_loop_starts_the_closes_and_waits_for_none(
+    tmp_path: Path,
+) -> None:
+    """The loop can't run a close while the drop holds its thread, so the
+    drop ends without it, and the loop runs it next."""
+    log: list[str] = []
+    node = _open(tmp_path / "data")
+    await _start(node, Closes("a", log))
+    began = time.monotonic()
+    del node
+    gc.collect()
+    assert time.monotonic() - began < 5  # not the close's limit of 10 s
+    assert log == []
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert log == ["a closing", "a closed"]
+    assert _dispatchers() == 0

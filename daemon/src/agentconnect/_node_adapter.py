@@ -1,18 +1,19 @@
 """A Python adapter as the Rust node takes it (internal; ADR-011 section 3).
 
-``agentconnect_core.Node.start(adapters=...)`` hands each delivery and event
+``agentconnect_core.Node.start_with_adapters`` hands each delivery and event
 to an adapter as JSON text, so the binding needs none of this package's
-types. :class:`NodeAdapter` is that face of an adapter that only receives:
+types. :class:`NodeAdapter` is that face of an adapter that keeps nothing:
 it reads the node's JSON into the objects the adapter takes, as the Python
 runtime builds them, and answers in JSON text again.
 
 Only an adapter that keeps nothing runs on the node. An adapter that keeps
-what it acknowledged (``withdraw``, ``bind_store``, ``bind_clock``) or sends
-(``on_outbound``) is refused here, with an error naming it and the hook: the
-node can't yet take back what a Python adapter keeps inside the step that
-ends a connection, or send for an adapter. The binding refuses the same
-hooks on the face. An adapter that waits before handing a delivery over
-(``bind_deliverable``) gets the node's check of whether it is still due.
+what it acknowledged (``withdraw``, ``bind_store``, ``bind_clock``) is
+refused here, with an error naming it and the hook: the node can't yet take
+back what a Python adapter keeps inside the step that ends a connection. The
+binding refuses the same hooks on the face. An adapter that waits before
+handing a delivery over (``bind_deliverable``) gets the node's check of
+whether it is still due, and one that sends (``on_outbound``) a send of its
+own, which the node's start waits for it to take.
 
 The refusal goes by hook name only: an adapter that keeps deliveries some
 other way (a list of its own, say) has none of those hooks and is taken.
@@ -24,9 +25,24 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from .adapter import Capabilities, Delivery, DeliveryResult, Event, GroupView, Sender
+import agentconnect_core as ac
+
+from .adapter import (
+    Capabilities,
+    Delivery,
+    DeliveryResult,
+    Event,
+    GroupView,
+    OutboundSend,
+    Sender,
+    SendReceipt,
+)
+from .runtime import ApiError
+
+if TYPE_CHECKING:
+    from agentconnect_core._native import AdapterSend
 
 #: The hooks the node can't honour yet, each with why.
 REFUSED: dict[str, str] = {
@@ -34,13 +50,13 @@ REFUSED: dict[str, str] = {
     "which the node can't take back from a Python adapter",
     "bind_store": "keeps a durable feed, which the node can't take back from a Python adapter",
     "bind_clock": "stamps what it keeps, which the node can't take back from a Python adapter",
-    "on_outbound": "sends messages, and the node has no adapter send",
 }
 
 
 class Receives(Protocol):
-    """An adapter that only receives: what the node takes. It may also
-    have ``ignored_cancel(group)``, a ``restricted`` flag and a
+    """What the node needs of an adapter. It may also have
+    ``on_outbound(send)``, ``close()``, ``bind_deliverable(check)``,
+    ``ignored_cancel(group)``, a ``restricted`` flag and a
     ``times_deliveries`` flag: it bounds its own ``deliver``, which the node
     then cancels only as it stops."""
 
@@ -116,11 +132,72 @@ class NodeAdapter:
         if hook is not None:
             hook(lambda d: check(d.group_id, d.sender.identity, d.sender.instance_id, d.msg_id))
 
+    async def _outbound(self, send: AdapterSend) -> None:
+        """The adapter's own start (``on_outbound``), with its send on the
+        node. An exception fails the node's start."""
+        hook = getattr(self._adapter, "on_outbound", None)
+        if hook is not None:
+            await hook(_sender(send))
+
+    async def _close(self) -> None:
+        """The node stops: the adapter releases its workers and connections
+        (``close``). An exception is the node's to log, by name."""
+        hook = getattr(self._adapter, "close", None)
+        if hook is not None:
+            await hook()
+
     def ignored_cancel(self, group: str) -> None:
         """The node gave up waiting for a cancelled handler of ``group``."""
         hook = getattr(self._adapter, "ignored_cancel", None)
         if hook is not None:
             hook(group)
+
+
+def _sender(send: AdapterSend) -> OutboundSend:
+    """The node's ``send`` as the Python runtime gives it to an adapter: a
+    refusal raises :class:`~agentconnect.runtime.ApiError` with its ``code``."""
+
+    async def outbound(  # noqa: PLR0913 - the signature adapters call
+        group_id: str,
+        body: dict[str, Any],
+        to: list[str] | None = None,
+        kind: str = "a2a.message",
+        reply_to: list[str] | None = None,
+        *,
+        addressee: list[str] | None = None,
+        instance: str | None = None,
+    ) -> SendReceipt:
+        try:
+            receipt = send(
+                group_id,
+                json.dumps(body),
+                to,
+                kind,
+                reply_to,
+                addressee=addressee,
+                instance=instance,
+            )
+        except ac.AdapterSendError as e:
+            raise _refused(e) from None
+
+        async def withdraw() -> None:
+            try:
+                receipt.withdraw()
+            except ac.AdapterSendError as e:
+                raise _refused(e) from None
+
+        return SendReceipt(
+            receipt.msg_id,
+            held=receipt.held,
+            hold_id=receipt.hold_id,
+            withdraw=withdraw if receipt.held else None,
+        )
+
+    return outbound
+
+
+def _refused(e: ac.AdapterSendError) -> ApiError:
+    return ApiError(e.status, e.code, str(e))
 
 
 def _view(text: str) -> GroupView:

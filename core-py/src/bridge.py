@@ -98,6 +98,16 @@ class Call:
             self.task.cancel()
 
 
+async def start_adapters(adapters: list[tuple[Any, Any]], ready: Callable[[], None]) -> None:
+    """Each adapter's own start (``on_outbound``) with its send, one after
+    the other, as the Python runtime awaits them; one that fails ends it
+    with its error. ``ready`` is called once all have returned: until then
+    no adapter is given a delivery or an event."""
+    for adapter, send in adapters:
+        await adapter._outbound(send)
+    ready()
+
+
 def start_all(starts: list[Callable[[], None]]) -> None:
     """A dispatcher batch: start each hand-over, in order, in one callback."""
     for start in starts:
