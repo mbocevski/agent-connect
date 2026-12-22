@@ -261,6 +261,7 @@ def daemon_run(
     if tcp_port:
         cfg = cfg.with_overrides(api_tcp_port=tcp_port)
     log.configure()
+    log.forward_node_logs()
     with guard(False):
         try:
             asyncio.run(daemon_host.serve(cfg))

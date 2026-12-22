@@ -1,4 +1,4 @@
-"""The embedded SDK in a cluster as it ships, on the Rust node
+"""The hosts in a cluster as they ship, the daemon and the embedded SDK, on the Rust node
 (harness/CONTRACT.md).
 
 It offers scenarios what :class:`~agentconnect_harness.rust_node.RustNode`
@@ -30,7 +30,7 @@ from agentconnect_sdk.embedded import EmbeddedHost
 
 @dataclass
 class HostedNode(RustNode):
-    """A node of the embedded SDK."""
+    """A node of the daemon or of the embedded SDK (``host``)."""
 
     config: Config = field(kw_only=True)
     make_adapters: Callable[[Config, Clock], list[Adapter]] | None = None
@@ -88,6 +88,21 @@ class HostedNode(RustNode):
     @override
     async def start(self, *, offline: bool = False) -> None:
         """Start; ``offline``: without waiting for the relay, which is cut."""
+        if self.host == "embedded":
+            await self._start_embedded()
+        else:
+            self.runtime = NodeRuntime(
+                self.config,
+                adapters=[self.adapter, *self._extra_adapters()],
+                clock=self.clock,
+                options=self._options(),
+            )
+            await self.runtime.start()
+        self.native = self.runtime._node
+        if not offline:
+            await self.connected()
+
+    async def _start_embedded(self) -> None:
         from agentconnect_harness.cluster import EmbeddedTap  # noqa: PLC0415 (a cycle)
 
         tap = self.adapter
@@ -119,9 +134,6 @@ class HostedNode(RustNode):
         ready = asyncio.Event()
         self._serving = asyncio.ensure_future(sdk.serve(ready=ready))
         await asyncio.wait_for(ready.wait(), _wait())
-        self.native = runtime._node
-        if not offline:
-            await self.connected()
 
     async def _stop_serving(self) -> None:
         if self._serving is not None:
@@ -135,6 +147,8 @@ class HostedNode(RustNode):
         await self._stop_serving()
         if self.sdk is not None:
             await self.sdk.aclose()
+        elif hasattr(self, "runtime"):
+            await self.runtime.stop(flush=0)
 
     @override
     async def restart(self) -> None:

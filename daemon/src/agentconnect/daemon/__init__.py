@@ -2,7 +2,7 @@
 
 It reads the configuration, registers the adapters the configuration names
 (:func:`agentconnect.adapters.build_adapters`), runs one
-:class:`~agentconnect.runtime.Runtime` until SIGINT or SIGTERM, and stops
+:class:`~agentconnect.runtime.NodeRuntime` until SIGINT or SIGTERM, and stops
 it. Everything else, every check included, is the runtime's.
 """
 
@@ -13,7 +13,7 @@ import contextlib
 import signal
 
 from agentconnect.adapters import build_adapters
-from agentconnect.runtime import Config, Runtime, SystemClock
+from agentconnect.runtime import Config, NodeRuntime, SystemClock
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
@@ -23,7 +23,7 @@ async def serve(config: Config, ready: asyncio.Event | None = None) -> None:
     once the runtime and its local API are up. Logging is the caller's
     (``agentconnect.log.configure``)."""
     clock = SystemClock()
-    runtime = Runtime(config, adapters=build_adapters(config, clock), clock=clock)
+    runtime = NodeRuntime(config, adapters=build_adapters(config, clock), clock=clock)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     await runtime.start()
