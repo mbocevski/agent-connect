@@ -10000,26 +10000,29 @@ note = "Pinning a restricted endpoint to an ordinary group answers 400 bad_reque
 ["test_restricted_endpoints.py::test_each_adapter_sends_only_in_its_audiences_groups"]
 area = "restricted_endpoints"
 reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::a_restricted_adapter_sends_to_its_tiers_groups_only",
+    "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
+]
 candidates = [
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "harness/tests/test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list",
     "harness/tests/test_daemon_failures.py::test_a_joiner_sends_its_capabilities_whatever_its_adapter",
 ]
-note = "Missing on the node: an adapter's own outbound send; a test must show each adapter sends only in its audience's groups. The audience split is pinned at the routes by token only."
+note = ""
 
 ["test_restricted_endpoints.py::test_the_main_agents_card_never_speaks_for_a_tier_group"]
 area = "restricted_endpoints"
 reaches = "reads private rt._engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/capabilities/tests.rs::a_tier_groups_card_is_never_the_main_agents"]
 candidates = [
     "harness/tests/test_daemon_flows.py::test_agent_cards_are_exchanged",
     "runtime/src/node/tier.rs::a_tier_groups_profile_is_read_one_way_and_never_loosened",
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
 ]
-note = "Implemented (capabilities::queue_card over targets::adapter_names, which gives a tier group its restricted endpoints only, runtime/tests/targets_vectors.rs::a_groups_adapters_are_the_pythons); a node test must show a tier group's queued card is its restricted endpoint's."
+note = ""
 
 ["test_restricted_endpoints.py::test_the_restricted_a2a_agents_tasks_are_apart"]
 area = "restricted_endpoints"
@@ -10280,14 +10283,16 @@ note = ""
 ["test_restricted_tier.py::test_a_file_in_the_restricted_sockets_place_is_not_replaced"]
 area = "restricted_tier"
 reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_restricted_tier.rs::a_file_in_the_restricted_sockets_place_is_not_replaced",
+]
 candidates = [
     "harness/tests/test_api.py::test_a_file_at_the_socket_path_is_not_replaced",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/owner-files.json",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_a_tier_group_is_invisible_to_the_main_agent"]
 area = "restricted_tier"
@@ -10323,14 +10328,14 @@ note = ""
 ["test_restricted_tier.py::test_each_token_answers_only_on_its_own_socket"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/api_restricted_tier.rs::each_token_answers_only_on_its_own_socket"]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_each_token_streams_its_own_feed"]
 area = "restricted_tier"
@@ -10347,26 +10352,30 @@ note = "The node serves the local API itself, from the same route table (runtime
 ["test_restricted_tier.py::test_outside_the_mode_the_restricted_token_is_refused"]
 area = "restricted_tier"
 reaches = "uses Connection from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_restricted_tier.rs::outside_the_mode_the_restricted_token_is_refused",
+]
 candidates = [
     "harness/tests/test_headless.py::test_a_wrong_token_is_refused",
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/src/tokens.rs::a_token_off_by_one_character_anywhere_is_refused",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_stopping_doesnt_wait_out_an_idle_restricted_connection"]
 area = "restricted_tier"
 reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_restricted_tier.rs::stopping_doesnt_wait_out_an_idle_restricted_connection",
+]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "harness/tests/test_rules_auto.py::test_an_attached_session_doesnt_get_a_message_whose_connection_ended",
     "harness/tests/test_commit_wedge.py::test_a_wait_spent_cut_off_from_the_relay_doesnt_count",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_the_main_agents_approvals_list_no_held_send_of_a_group_it_doesnt_see"]
 area = "restricted_tier"
@@ -10395,22 +10404,22 @@ note = "The agent's held_messages counts 1 where the human's counts 4 (hidden an
 ["test_restricted_tier.py::test_the_restricted_socket_is_served_and_published"]
 area = "restricted_tier"
 reaches = "uses RESTRICTED_SOCKET from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/api_restricted_tier.rs::the_restricted_socket_is_served_and_published"]
 candidates = ["runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons"]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_the_restricted_token_has_its_own_request_cap"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/api_router.rs::the_restricted_tier_has_its_own_cap"]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "runtime/src/relay/tests.rs::a_request_gets_its_own_answer_and_others_pass_on",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_the_restricted_token_is_created_private"]
 area = "restricted_tier"
@@ -10429,13 +10438,15 @@ note = ""
 ["test_restricted_tier.py::test_the_restricted_token_reaches_only_its_allowlist"]
 area = "restricted_tier"
 reaches = "uses ApiServer from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_restricted_tier.rs::the_restricted_token_reaches_only_its_allowlist",
+]
 candidates = [
     "runtime/tests/trust_tier_vectors.rs::restricted_limits_are_the_pythons",
     "testdata/listing-tokens.json",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_the_restricted_token_reads_the_tiers_events_by_its_own_sequence"]
 area = "restricted_tier"
