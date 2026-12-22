@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -148,3 +149,26 @@ async def test_a_task_that_stops_itself_with_others_is_skipped() -> None:
 
     assert await asyncio.wait_for(stopper(), 5) == "returned"
     assert other.cancelled()
+
+
+async def test_a_cancellation_as_a_connection_opens_is_not_lost() -> None:
+    """``anyio.connect_tcp``, under every HTTP request, cancels the task
+    group of its attempts once one connects. anyio before 4.16 took a
+    cancellation of the task in the same turn of the loop for its own: a
+    request past its time limit went on, for as long as the server liked."""
+
+    async def request() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        async with anyio.create_task_group() as attempts:
+
+            async def connect() -> None:
+                attempts.cancel_scope.cancel()
+                task.cancel()
+
+            attempts.start_soon(connect)
+            await asyncio.Event().wait()
+        await asyncio.sleep(0)  # where the request would go on
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.ensure_future(request())
