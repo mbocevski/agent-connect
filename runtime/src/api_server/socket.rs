@@ -28,6 +28,12 @@ const SHORT_PREFIX: &str = "agentconnect-";
 /// A private directory's mode (`PRIVATE_DIR`).
 const PRIVATE_DIR: u32 = 0o700;
 
+/// The socket's name in its staging directory. `.0/s` is no longer than a
+/// socket's own name of 4 bytes or more, so a path that binds as it is binds
+/// staged too. A shorter name fits as well, but at the last bytes of macOS's
+/// limit; there, binding fails.
+const STAGED_NAME: &str = "s";
+
 /// The socket's mode.
 const SOCKET_MODE: u32 = 0o600;
 
@@ -143,11 +149,10 @@ pub fn bind_exactly(path: &Path) -> io::Result<(UnixListener, PathBuf)> {
         Err(e) => return Err(e),
     }
     let dir = path.parent().unwrap_or(Path::new("/"));
-    let name = path.file_name().unwrap_or_default();
     // A private directory beside it, so the socket is never reachable by
     // another user before its mode is set; then moved into place.
     let staging = staging_dir(dir)?;
-    let staged = staging.join(name);
+    let staged = staging.join(STAGED_NAME);
     let bound = (|| -> io::Result<UnixListener> {
         let listener = UnixListener::bind(&staged)?;
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(SOCKET_MODE))?;
@@ -159,12 +164,18 @@ pub fn bind_exactly(path: &Path) -> io::Result<(UnixListener, PathBuf)> {
     Ok((bound?, path))
 }
 
-/// A new directory in `dir` that only this user can enter.
+/// A new directory in `dir` that only this user can enter: the first free
+/// name of `.0`, `.1` and on, in hex. A name that is taken (another bind
+/// under way, or what a killed process left) is stepped over, never used.
+/// Whoever makes the directory has it to itself until it removes it.
+///
+/// The name is as short as it can be, as the path the socket is staged at
+/// must fit the platform's limit too ([`STAGED_NAME`]).
 fn staging_dir(dir: &Path) -> io::Result<PathBuf> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut n = 0_u64;
     loop {
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let staging = dir.join(format!(".agentconnect-bind-{}-{n}", std::process::id()));
+        let staging = dir.join(format!(".{n:x}"));
+        n += 1;
         match std::fs::DirBuilder::new()
             .mode(PRIVATE_DIR)
             .create(&staging)
@@ -281,6 +292,96 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
         touch(&at);
+    }
+
+    /// The longest path this platform binds a socket at (macOS 103 bytes,
+    /// Linux 107).
+    fn platform_limit() -> usize {
+        (1..512)
+            .take_while(|n| std::os::unix::net::SocketAddr::from_pathname("a".repeat(*n)).is_ok())
+            .last()
+            .unwrap()
+    }
+
+    /// `name` in a private directory of its own under `root`, its whole path
+    /// `len` bytes long.
+    fn socket_of_length(root: &Path, name: &str, len: usize) -> PathBuf {
+        let fill = len - root.as_os_str().len() - name.len() - 2;
+        let dir = root.join("d".repeat(fill));
+        std::fs::DirBuilder::new()
+            .mode(PRIVATE_DIR)
+            .create(&dir)
+            .unwrap();
+        let path = dir.join(name);
+        assert_eq!(path.as_os_str().len(), len);
+        path
+    }
+
+    /// `path` is a socket this process serves, private, and alone in its
+    /// directory but for `others`.
+    fn assert_served(path: &Path, others: usize) {
+        let st = std::fs::symlink_metadata(path).unwrap();
+        assert!(st.file_type().is_socket());
+        assert_eq!(st.mode() & 0o777, SOCKET_MODE);
+        std::os::unix::net::UnixStream::connect(path).unwrap();
+        let there = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(there, 1 + others);
+    }
+
+    /// A path short enough to bind as it is stays short enough where it is
+    /// staged, up to the longest that isn't mapped.
+    #[tokio::test]
+    async fn a_socket_binds_up_to_the_longest_path_that_isnt_mapped() {
+        for name in ["agentconnectd.sock", "s.sock"] {
+            for len in [MAX_SOCKET_PATH - 1, MAX_SOCKET_PATH] {
+                let root = tempfile::tempdir().unwrap();
+                let at = socket_of_length(root.path(), name, len);
+                let (_listener, bound) = bind(&at).unwrap();
+                assert_eq!(bound, at);
+                assert_served(&at, 0);
+            }
+        }
+    }
+
+    /// The restricted tier's socket is never mapped, so it binds up to the
+    /// platform's own limit.
+    #[tokio::test]
+    async fn a_socket_that_is_never_mapped_binds_up_to_the_platforms_limit() {
+        let limit = platform_limit();
+        assert!(limit >= MAX_SOCKET_PATH, "{limit}");
+        for len in [limit - 1, limit] {
+            let root = tempfile::tempdir().unwrap();
+            let at = socket_of_length(root.path(), "agentconnectd.sock", len);
+            let (_listener, bound) = bind_exactly(&at).unwrap();
+            assert_eq!(bound, at);
+            assert_served(&at, 0);
+        }
+    }
+
+    /// What a killed process left where a socket is staged, or someone else
+    /// put there, is stepped over: never entered, changed or removed.
+    #[tokio::test]
+    async fn a_staging_name_that_is_taken_is_stepped_over() {
+        let root = tempfile::tempdir().unwrap();
+        let at = socket_of_length(root.path(), "agentconnectd.sock", MAX_SOCKET_PATH);
+        let dir = at.parent().unwrap();
+        for n in 0..16 {
+            std::fs::create_dir(dir.join(format!(".{n:x}"))).unwrap();
+        }
+        std::fs::remove_dir(dir.join(".0")).unwrap();
+        std::os::unix::fs::symlink(root.path(), dir.join(".0")).unwrap();
+        std::fs::set_permissions(dir.join(".1"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_listener, _) = bind(&at).unwrap();
+        assert_served(&at, 16);
+        assert!(dir.join(".0").is_symlink());
+        let left = std::fs::metadata(dir.join(".1")).unwrap();
+        assert_eq!(left.mode() & 0o777, 0o755);
+        let made = staging_dir(dir).unwrap();
+        assert_eq!(made, dir.join(".10"));
+        assert_eq!(
+            std::fs::metadata(&made).unwrap().mode() & 0o7777,
+            PRIVATE_DIR
+        );
     }
 
     #[test]
