@@ -7,7 +7,9 @@
 AC_TEST_NODE_LOG
 _BUILT_FROM_FOR_TESTING
 _add_knock_unchecked_for_testing
+_advance_api_for_testing
 _advance_for_testing
+_api_sleepers_for_testing
 _arm_drop_gate_for_testing
 _arm_failpoint_for_testing
 _authorize_for_testing
@@ -31,6 +33,7 @@ _open_drop_gate_for_testing
 _open_for_testing
 _panic_for_testing
 _seeded_for_testing
+_set_api_clock_for_testing
 _set_time_for_testing
 _state_fingerprint_for_testing
 _succession_commit_unchecked_for_testing

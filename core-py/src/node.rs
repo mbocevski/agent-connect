@@ -341,6 +341,10 @@ pub struct Node {
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
     manual: Option<Arc<agentconnect_runtime::platform::ManualTimer>>,
+    /// The API server's own clock, once a test gave it one
+    /// ([`Node::_set_api_clock_for_testing`]); `None` on the system's time.
+    #[cfg(feature = "test-hooks")]
+    api_clock: Mutex<Option<Arc<agentconnect_runtime::platform::ManualTimer>>>,
     /// The host's Python adapters as the node registered them, for
     /// [`Node::_hand_over_for_testing`].
     #[cfg(feature = "test-hooks")]
@@ -421,6 +425,8 @@ impl Opening<'_> {
             calls: Calls::new(),
             #[cfg(feature = "test-hooks")]
             manual: None,
+            #[cfg(feature = "test-hooks")]
+            api_clock: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             python_adapters: Mutex::new(Vec::new()),
         })
@@ -612,6 +618,50 @@ impl Node {
         // waits on Python.
         py.detach(|| manual.advance(by));
         Ok(())
+    }
+
+    /// **Tests only** (the `test-hooks` build): have [`Node::serve`] take the
+    /// API server's deadlines, and its certificate's dates and renewal, from
+    /// a clock of its own, which starts at `now_secs` after the Unix epoch
+    /// and moves only with [`Node::_advance_api_for_testing`]. The clock the
+    /// node itself runs on is another.
+    ///
+    /// Raises `RuntimeError` once the node serves, `ValueError` for an
+    /// unreadable `now_secs`.
+    #[cfg(feature = "test-hooks")]
+    fn _set_api_clock_for_testing(&self, py: Python<'_>, now_secs: f64) -> PyResult<()> {
+        let clock = testing::api_clock(now_secs)?;
+        // The server's lock is held, so `serve` can't read the clock between.
+        let server = lock_attached(py, &self.server);
+        if server.is_some() {
+            return Err(PyRuntimeError::new_err("the node serves already"));
+        }
+        *lock_attached(py, &self.api_clock) = Some(clock);
+        Ok(())
+    }
+
+    /// **Tests only** (the `test-hooks` build): move the API server's test
+    /// clock forward by `seconds`.
+    ///
+    /// Raises `RuntimeError` when it has none, `ValueError` for a negative
+    /// or unreadable `seconds`.
+    #[cfg(feature = "test-hooks")]
+    fn _advance_api_for_testing(&self, py: Python<'_>, seconds: f64) -> PyResult<()> {
+        let by = Duration::try_from_secs_f64(seconds)
+            .map_err(|_| PyValueError::new_err("seconds is a duration"))?;
+        let clock = self.api_test_clock(py)?;
+        py.detach(|| clock.advance(by));
+        Ok(())
+    }
+
+    /// **Tests only** (the `test-hooks` build): how many of the API server's
+    /// sleeps wait on its test clock: the certificate's renewal, and each
+    /// open connection's deadline. It answers after the node stopped too.
+    ///
+    /// Raises `RuntimeError` when the server has no test clock.
+    #[cfg(feature = "test-hooks")]
+    fn _api_sleepers_for_testing(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.api_test_clock(py)?.waiting())
     }
 
     /// **Tests only** (the `test-hooks` build): the state of the inbox row
@@ -855,15 +905,12 @@ impl Node {
         } else {
             format!("127.0.0.1:{tcp_port}")
         };
+        let timer = Arc::new(self.api_timer(py));
         // The bind, and on loopback TCP the certificate (a key made, files
         // written), without the GIL.
         let started = py
             .detach(|| {
                 let _entered = rt().enter();
-                // Its deadlines, and the certificate's dates, on the system's
-                // time, as `TokioTimer` sleeps, whatever clock a test node's
-                // routes read.
-                let timer = Arc::new(TokioTimer);
                 if tcp_port == 0 {
                     Server::start(&socket, router, gate, timer)
                 } else {
@@ -1272,6 +1319,32 @@ impl Node {
         node.start_adapters(adapters, settings, names, &spawn)
             .map_err(|_| PyRuntimeError::new_err("the adapters didn't start"))?;
         Ok(starting)
+    }
+
+    /// What the API server takes its deadlines and its certificate's dates
+    /// from: the system's time, whatever clock a test node's routes read,
+    /// unless a test gave the server its own.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(clippy::unused_self, unused_variables)
+    )]
+    fn api_timer(&self, py: Python<'_>) -> NodeTimer {
+        #[cfg(feature = "test-hooks")]
+        if let Some(clock) = &*lock_attached(py, &self.api_clock) {
+            return NodeTimer::Test(Arc::clone(clock));
+        }
+        NodeTimer::System(TokioTimer)
+    }
+
+    /// The API server's test clock.
+    #[cfg(feature = "test-hooks")]
+    fn api_test_clock(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Arc<agentconnect_runtime::platform::ManualTimer>> {
+        lock_attached(py, &self.api_clock)
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("the API server runs on the system clock"))
     }
 
     fn opened(&self, py: Python<'_>) -> PyResult<Open> {

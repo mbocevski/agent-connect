@@ -12,9 +12,10 @@ import socket
 import ssl
 import stat
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -35,7 +36,7 @@ from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, api_token
 from agentconnect_harness.relay import on_free_port
-from agentconnect_harness.rust_node import POLL, RustNode
+from agentconnect_harness.rust_node import POLL, ApiClock, RustNode
 from agentconnect_sdk import AgentConnect, AgentConnectError
 
 pytestmark = pytest.mark.rust_wired
@@ -43,7 +44,6 @@ pytestmark = pytest.mark.rust_wired
 # What the rust node doesn't do yet, for the scenarios that wait on it. Each
 # such scenario stops at the point it needs it (``lacks``), so its expected
 # failure on the rust host is the one its mark names.
-NO_TCP = "the rust node doesn't serve its local API over loopback TCP yet"
 NO_LIMITS = (
     "the rust node's API server takes its connection limits and timeouts from constants a "
     "test can't set"
@@ -53,7 +53,6 @@ NO_SOCKET_PATH = (
     "the harness serves a rust node's socket at a path of its own, so a file can't be "
     "placed there first"
 )
-TCP = pytest.mark.rust_pending(NO_TCP)
 LIMITS = pytest.mark.rust_pending(NO_LIMITS)
 DAEMON_RUN = pytest.mark.rust_pending(NO_DAEMON_RUN)
 
@@ -69,7 +68,7 @@ def lacks(cluster: Cluster, what: str) -> None:
         raise RustNodeLacksError(what)
 
 
-OVER = [pytest.param("unix", marks=LIMITS), pytest.param("tcp", marks=TCP)]
+OVER = [pytest.param("unix", marks=LIMITS), "tcp"]
 
 
 class Api:
@@ -514,49 +513,109 @@ async def test_api_rejects_malformed_http(cluster: Cluster) -> None:
     assert (await api.call("GET", "/v0/status"))[0] == 200
 
 
-async def _tcp_api(node: Node, port: int) -> ApiServer:
-    node.daemon.config = node.config.with_overrides(api_tcp_port=port)
-    server = ApiServer(node.daemon)
-    await server.start()
-    return server
+@dataclass
+class Listening:
+    """A node's API server, on either runtime."""
+
+    node: Node
+    port: int = 0  # 0: on its socket
+    # The Python daemon's server, whose state its scenarios read; ``None`` on
+    # the rust host, whose server shows only what a client sees.
+    server: ApiServer | None = None
+    # What the server's certificate is dated and renewed by. A rust node's
+    # deadlines and waits follow it too, so none passes unless the scenario
+    # says so; a Python server's are patched.
+    clock: FakeClock | ApiClock | None = None
+
+    @property
+    def data_dir(self) -> Path:
+        return data_dir(self.node)
+
+    @property
+    def url(self) -> str:
+        return f"https://127.0.0.1:{self.port}"
+
+    def token(self, scope: str = "human") -> str:
+        return self.node.token(scope)
+
+    def auth(self, scope: str) -> dict[str, str]:
+        return {"authorization": f"Bearer {self.token(scope)}"}
+
+    def config(self, port: int | None = None) -> Config:
+        """The config a client of this node reads, or of ``port`` in its
+        place."""
+        return Config(
+            relay_url=self.node.proxy.url,
+            relay_host="relay.example.org",  # no client of the local API uses it
+            data_dir=self.data_dir,
+            api_tcp_port=self.port if port is None else port,
+        )
+
+    def waited(self) -> None:
+        """Every open connection has now waited ``EVICT_AFTER``, on the rust
+        host; a scenario patches it away on the Python ones."""
+        if isinstance(self.clock, ApiClock):
+            self.clock.advance(EVICT_AFTER)
+
+    async def stop(self) -> None:
+        """Stop serving: a rust node stops with its server."""
+        await (self.node.stop() if self.server is None else self.server.stop())
 
 
-@TCP
+async def tcp_api(cluster: Cluster, name: str) -> Listening:
+    """A node serving its local API on a free loopback TCP port."""
+    if cluster.host == "rust":
+
+        async def serving(port: int) -> Listening:
+            node = await cluster.node(name, api_tcp_port=port, drive_api_clock=True)
+            assert isinstance(node, RustNode)
+            return Listening(cast("Node", node), port, clock=node.api_clock)
+
+        return await on_free_port(serving)
+    node = await cluster.node(name)
+    cert_clock = FakeClock(SystemClock().now())
+
+    async def start(port: int) -> Listening:
+        node.daemon.config = node.config.with_overrides(api_tcp_port=port)
+        server = ApiServer(node.daemon, cert_clock=cert_clock)
+        await server.start()
+        assert server.address == f"https://127.0.0.1:{port}"
+        return Listening(node, port, server, cert_clock)
+
+    return await on_free_port(start)
+
+
 async def test_api_over_loopback_tcp_and_cli_status(cluster: Cluster) -> None:
-    lacks(cluster, NO_TCP)
-    node = await cluster.node("t")
-    server = await on_free_port(lambda port: _tcp_api(node, port))
-    assert str(server.address).startswith("https://127.0.0.1:")
-    port = node.daemon.config.api_tcp_port
+    api = await tcp_api(cluster, "t")
+    me = api.node.me
     # Plain HTTP gets no answer: the port speaks TLS only.
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    reader, writer = await asyncio.open_connection("127.0.0.1", api.port)
     writer.write(b"GET /v0/status HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
     await writer.drain()
     assert b"HTTP/1.1" not in await asyncio.wait_for(reader.read(), WAIT)
     writer.close()
     # A stock client that trusts only the certificate file, as curl --cacert.
-    cacert = ssl.create_default_context(cafile=node.config.data_dir / CERT_FILE)
-    headers = {"authorization": f"Bearer {api_token(server, 'agent')}"}
+    cacert = ssl.create_default_context(cafile=api.data_dir / CERT_FILE)
     async with httpx.AsyncClient(verify=cacert, trust_env=False) as c:
-        resp = await c.get(f"https://127.0.0.1:{port}/v0/status", headers=headers)
+        resp = await c.get(f"{api.url}/v0/status", headers=api.auth("agent"))
     assert resp.status_code == 200
-    client = ApiClient(node.daemon.config)
+    client = ApiClient(api.config())
     info = await asyncio.to_thread(client.request, "GET", "/v0/status")
-    assert info["identity"] == node.me
+    assert info["identity"] == me
     with pytest.raises(ApiClientError, match="not_found"):
         await asyncio.to_thread(client.request, "GET", "/v0/nope")
-    cfg_file = node.config.data_dir / "config.toml"
+    cfg_file = api.data_dir / "config.toml"
     cfg_file.write_text(
-        f'[relay]\nurl = "{node.config.relay_url}"\n[daemon]\ndata_dir = "{node.config.data_dir}"\n'
-        f"[api]\ntcp_port = {node.daemon.config.api_tcp_port}\n",
+        f'[relay]\nurl = "{api.node.proxy.url}"\n[daemon]\ndata_dir = "{api.data_dir}"\n'
+        f"[api]\ntcp_port = {api.port}\n",
         encoding="utf-8",
     )
     result = await asyncio.to_thread(run_cli, ["status", "--config", str(cfg_file)])
     assert result.exit_code == 0, result.output
     assert "fingerprint" in result.stdout
     result = await asyncio.to_thread(run_cli, ["status", "--json", "--config", str(cfg_file)])
-    assert node.me in result.stdout
-    await server.stop()
+    assert me in result.stdout
+    await api.stop()
     result = await asyncio.to_thread(run_cli, ["status", "--config", str(cfg_file)])
     assert result.exit_code == 5
     assert "cannot reach" in result.output
@@ -578,70 +637,49 @@ def _served_fingerprint(port: int) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
-@TCP
 async def test_the_tcp_certificate_is_renewed_while_running(cluster: Cluster) -> None:
-    lacks(cluster, NO_TCP)
-    node = await cluster.node("renew")
-    cert_clock = FakeClock(SystemClock().now())
-
-    async def start(port: int) -> ApiServer:
-        node.daemon.config = node.config.with_overrides(api_tcp_port=port)
-        server = ApiServer(node.daemon, cert_clock=cert_clock)
-        await server.start()
-        return server
-
-    server = await on_free_port(start)
-    port = node.daemon.config.api_tcp_port
-    pin_file = node.config.data_dir / FINGERPRINT_FILE
+    api = await tcp_api(cluster, "renew")
+    clock = api.clock
+    assert clock is not None
+    pin_file = api.data_dir / FINGERPRINT_FILE
     first = pin_file.read_text(encoding="ascii").strip()
-    assert await asyncio.to_thread(_served_fingerprint, port) == first
-    await until(lambda: cert_clock.sleepers == 1)
-    cert_clock.advance(LIFETIME - RENEW_BEFORE)
-    await until(lambda: pin_file.read_text(encoding="ascii").strip() != first)
+    assert await asyncio.to_thread(_served_fingerprint, api.port) == first
+    await until(lambda: clock.sleepers == 1)
+    clock.advance(LIFETIME - RENEW_BEFORE)
+    await until(lambda: clock.sleepers == 1)  # the next renewal waits
     second = pin_file.read_text(encoding="ascii").strip()
-    # New handshakes present the new certificate; the next renewal waits.
-    assert await asyncio.to_thread(_served_fingerprint, port) == second
-    await until(lambda: cert_clock.sleepers == 1)
-    await server.stop()
-    assert cert_clock.sleepers == 0
+    assert second != first
+    # New handshakes present the new certificate.
+    assert await asyncio.to_thread(_served_fingerprint, api.port) == second
+    await until(lambda: clock.sleepers == 1)
+    await api.stop()
+    assert clock.sleepers == 0
 
 
-@TCP
 async def test_a_failed_renewal_keeps_the_certificate_and_is_tried_again(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    lacks(cluster, NO_TCP)
-    node = await cluster.node("retry")
-    cert_clock = FakeClock(SystemClock().now())
-
-    async def start(port: int) -> ApiServer:
-        node.daemon.config = node.config.with_overrides(api_tcp_port=port)
-        server = ApiServer(node.daemon, cert_clock=cert_clock)
-        await server.start()
-        return server
-
-    server = await on_free_port(start)
-    port = node.daemon.config.api_tcp_port
-    pin_file = node.config.data_dir / FINGERPRINT_FILE
+    api = await tcp_api(cluster, "retry")
+    clock = api.clock
+    assert clock is not None
+    pin_file = api.data_dir / FINGERPRINT_FILE
     first = pin_file.read_text(encoding="ascii").strip()
-    await until(lambda: cert_clock.sleepers == 1)
-    real, failures = api_module.ensure_certificate, [OSError("disk full")]
-
-    def flaky(*args: Any, **kwargs: Any) -> Any:
-        if failures:
-            raise failures.pop()
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(api_module, "ensure_certificate", flaky)
-    cert_clock.advance(LIFETIME - RENEW_BEFORE)
-    await until(lambda: not failures and cert_clock.sleepers == 1)
+    await until(lambda: clock.sleepers == 1)
+    # A file that isn't private: the renewal refuses to go on with it.
+    pin_file.chmod(0o644)
+    clock.advance(LIFETIME - RENEW_BEFORE)
+    await until(lambda: clock.sleepers == 1)
     # The renewal failed: still serving the old certificate, retried later.
     assert pin_file.read_text(encoding="ascii").strip() == first
-    assert await asyncio.to_thread(_served_fingerprint, port) == first
-    assert "api_tls_renewal_failed" in capsys.readouterr().err
-    cert_clock.advance(api_module.RENEW_RETRY_SECS)
-    await until(lambda: pin_file.read_text(encoding="ascii").strip() != first)
-    await server.stop()
+    assert await asyncio.to_thread(_served_fingerprint, api.port) == first
+    if api.server is not None:  # a rust node's log isn't this process's stderr
+        assert "api_tls_renewal_failed" in capsys.readouterr().err
+    pin_file.chmod(0o600)
+    await until(lambda: clock.sleepers == 1)  # the look at the certificate is over
+    clock.advance(api_module.RENEW_RETRY_SECS)
+    await until(lambda: clock.sleepers == 1)
+    assert pin_file.read_text(encoding="ascii").strip() != first
+    await api.stop()
 
 
 async def test_cli_errors(tmp_path: Path) -> None:
@@ -780,24 +818,29 @@ async def test_api_hardening(
         ApiServer(api.node.daemon)
 
 
-@TCP
 async def test_tcp_api_refuses_browser_requests(cluster: Cluster) -> None:
-    lacks(cluster, NO_TCP)
-    node = await cluster.node("tcp")
-    server = await on_free_port(lambda port: _tcp_api(node, port))
-    auth = {"authorization": f"Bearer {api_token(server, 'agent')}"}
-    transport = local_async_tcp_transport(server._port or 0, node.config.data_dir)
-    async with httpx.AsyncClient(transport=transport, base_url=str(server.address)) as c:
+    api = await tcp_api(cluster, "tcp")
+    auth = api.auth("agent")
+    transport = local_async_tcp_transport(api.port, api.data_dir)
+    async with httpx.AsyncClient(transport=transport, base_url=api.url) as c:
         assert (await c.get("/v0/status", headers=auth)).status_code == 200
         bad_origin = {**auth, "origin": "https://evil.example"}
         assert (await c.get("/v0/status", headers=bad_origin)).status_code == 403
         rebound = {**auth, "host": "evil.example"}
         assert (await c.get("/v0/status", headers=rebound)).status_code == 403
-    await server.stop()
+    await api.stop()
 
 
 # More half-sent connections than any limit: more than MAX_CONNECTIONS was.
 HALF_OPEN = 80
+
+
+async def _until_closed(reader: asyncio.StreamReader) -> bytes:
+    """What the server sent before it closed the connection."""
+    try:
+        return await reader.read()
+    except ConnectionResetError:
+        return b""
 
 
 @pytest.mark.parametrize("over", OVER)
@@ -808,47 +851,60 @@ async def test_half_sent_connections_dont_keep_the_human_out(
     take the capacity a request with a token needs: a human-token request
     and an agent-token request still get through, on the Unix socket and
     on loopback TCP. (Each has waited long enough to give way.)"""
-    lacks(cluster, NO_LIMITS if over == "unix" else NO_TCP)
+    if over == "unix":
+        lacks(cluster, NO_LIMITS)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
     if over == "tcp":
-        node = await cluster.node("half-tcp")
-        server = await on_free_port(lambda port: _tcp_api(node, port))
-        port = int(str(server.address).rsplit(":", 1)[1])
-        transport = local_async_tcp_transport(port, node.config.data_dir)
-        base, host = str(server.address), f"127.0.0.1:{port}"
-        pinned = read_pin(node.config.data_dir).context
+        api = await tcp_api(cluster, "half-tcp")
+        transport: httpx.AsyncBaseTransport = local_async_tcp_transport(api.port, api.data_dir)
+        base, host = api.url, f"127.0.0.1:{api.port}"
+        pinned = read_pin(api.data_dir).context
 
         async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-            return await asyncio.open_connection("127.0.0.1", port, ssl=pinned)
+            return await asyncio.open_connection("127.0.0.1", api.port, ssl=pinned)
 
     else:
-        api = await serve(cluster, "half", sockdir, auto_approve=False)
-        server = api.server
-        transport, base, host = api.transport, "http://ac", "ac"
+        unix = await serve(cluster, "half", sockdir, auto_approve=False)
+        api = Listening(unix.node, server=unix.server)
+        transport, base, host = unix.transport, "http://ac", "ac"
 
         async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-            return await asyncio.open_unix_connection(str(server.address))
+            return await asyncio.open_unix_connection(str(unix.server.address))
 
     held = []
+    scopes = ("human", "agent", "human")
     try:
         for _ in range(HALF_OPEN):
             reader, writer = await connect()
             writer.write(f"GET /v0/status HTTP/1.1\r\nhost: {host}\r\n".encode())
             await writer.drain()
             held.append((reader, writer))
-        await until(lambda: server._connections == min(HALF_OPEN, MAX_PENDING))
+        if (server := api.server) is not None:
+            await until(lambda: server._connections == min(HALF_OPEN, MAX_PENDING))
+        api.waited()
         async with httpx.AsyncClient(transport=transport, base_url=base) as c:
-            for scope in ("human", "agent", "human"):
-                auth = {"authorization": f"Bearer {api_token(server, scope)}"}
-                resp = await c.get("/v0/status", headers=auth)
+            for scope in scopes:
+                resp = await c.get("/v0/status", headers=api.auth(scope))
                 assert resp.status_code == 200, (scope, resp.text)
-        # The oldest unfinished ones were closed to make room, with a 503.
-        reader, _ = held[0]
-        assert b" 503 " in await reader.read()
+        if server is not None:
+            # The oldest unfinished ones were closed to make room, with a 503.
+            reader, _ = held[0]
+            assert b" 503 " in await reader.read()
+        else:
+            # One was closed for each request: with a 503, or with nothing
+            # where the server hadn't seen the end of the handshake yet, which
+            # the client can't tell. Nor can it tell which has to go first.
+            reads = [asyncio.ensure_future(_until_closed(reader)) for reader, _ in held]
+            await until(lambda: sum(r.done() for r in reads) >= len(scopes))
+            closed = [r.result() for r in reads if r.done()]
+            assert len(closed) == len(scopes)
+            assert all(not answer or b" 503 " in answer for answer in closed)
+            for read in reads:
+                read.cancel()
     finally:
         for _, writer in held:
             writer.close()
-        await server.stop()
+        await api.stop()
 
 
 def whole_request(host: str, token: str, path: str = "/v0/status") -> bytes:
@@ -891,19 +947,17 @@ Secure = Callable[[], Awaitable[socket.socket]]
 
 async def listener(
     cluster: Cluster, sockdir: Path, over: str
-) -> tuple[ApiServer, Callable[[], socket.socket], str, Secure]:
+) -> tuple[Listening, Callable[[], socket.socket], str, Secure]:
     """An API server on the Unix socket or loopback TCP; a function making
     blocking connections to it that send nothing; the Host its requests
     name; and a coroutine making a connection a request can be written to
     (on TCP: after the TLS handshake, which needs the event loop)."""
     if over == "tcp":
-        node = await cluster.node("tcp")
-        server = await on_free_port(lambda port: _tcp_api(node, port))
-        port = int(str(server.address).rsplit(":", 1)[1])
-        pinned = read_pin(node.config.data_dir).context
+        api = await tcp_api(cluster, "tcp")
+        pinned = read_pin(api.data_dir).context
 
         def bare() -> socket.socket:
-            return socket.create_connection(("127.0.0.1", port))
+            return socket.create_connection(("127.0.0.1", api.port))
 
         def handshake() -> socket.socket:
             return pinned.wrap_socket(bare(), server_hostname="127.0.0.1")
@@ -911,36 +965,41 @@ async def listener(
         async def secure() -> socket.socket:
             return await asyncio.to_thread(handshake)
 
-        return server, bare, f"127.0.0.1:{port}", secure
-    api = await serve(cluster, "unix", sockdir, auto_approve=False)
+        return api, bare, f"127.0.0.1:{api.port}", secure
+    unix = await serve(cluster, "unix", sockdir, auto_approve=False)
 
     def connect() -> socket.socket:
         s = socket.socket(socket.AF_UNIX)
-        s.connect(str(api.server.address))
+        s.connect(str(unix.server.address))
         return s
 
     async def plain() -> socket.socket:
         return connect()
 
-    return api.server, connect, "ac", plain
+    return Listening(unix.node, server=unix.server), connect, "ac", plain
 
 
-async def _arrive_together(cluster: Cluster, sockdir: Path, over: str, n: int) -> list[bytes]:
+async def _arrive_together(
+    cluster: Cluster, sockdir: Path, over: str, n: int, *, slowly: bool = False
+) -> list[bytes]:
     """Open ``n`` connections, then send a whole request on each at once;
-    the status each one was answered with."""
-    server, _connect, host, secure = await listener(cluster, sockdir, over)
-    token = api_token(server, "agent")
+    the status each one was answered with. ``slowly``: each connection has
+    waited ``EVICT_AFTER`` when the next one comes."""
+    api, _connect, host, secure = await listener(cluster, sockdir, over)
+    token = api.token("agent")
     socks = []
     try:
         for _ in range(n):
             socks.append(await secure())
+            if slowly:
+                api.waited()
         for s in socks:  # blocking: all of them are in before the loop runs
             s.sendall(whole_request(host, token))
         return list(await asyncio.gather(*(status_of(s) for s in socks)))
     finally:
         for s in socks:
             s.close()
-        await server.stop()
+        await api.stop()
 
 
 @pytest.mark.parametrize("n", [12, 24, 40, 60])
@@ -956,7 +1015,8 @@ async def test_requests_that_arrive_together_all_get_through(
     and on a busy host longer than EVICT_AFTER; a connection that has sent
     nothing for that long may give way past the limit, which is not what
     this is about. So the delay is pinned out of reach."""
-    lacks(cluster, NO_LIMITS if over == "unix" else NO_TCP)
+    if over == "unix":
+        lacks(cluster, NO_LIMITS)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 3600.0)
     assert await _arrive_together(cluster, sockdir, over, n) == [b"200"] * n
 
@@ -968,13 +1028,13 @@ async def test_quiet_connections_past_the_limit_give_way_once_they_have_waited(
     """What the pin above guards against, made certain instead of left to a
     slow host: with no delay to wait for, the connections that sent nothing
     while later ones connected past the limit are closed."""
-    lacks(cluster, NO_LIMITS if over == "unix" else NO_TCP)
+    if over == "unix":
+        lacks(cluster, NO_LIMITS)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
-    statuses = await _arrive_together(cluster, sockdir, over, MAX_PENDING + 8)
+    statuses = await _arrive_together(cluster, sockdir, over, MAX_PENDING + 8, slowly=True)
     assert statuses.count(b"200") < len(statuses)
 
 
-@TCP
 @pytest.mark.parametrize("burst", [MAX_PENDING - 1, MAX_PENDING, 40])
 async def test_connects_behind_a_whole_request_dont_close_it(
     cluster: Cluster, sockdir: Path, burst: int
@@ -982,24 +1042,25 @@ async def test_connects_behind_a_whole_request_dont_close_it(
     """Loopback TCP, where any local user can connect: with the pool full
     of half-sent connections, the human's whole request is answered even
     when bare connects land right behind it."""
-    lacks(cluster, NO_TCP)
-    server, connect, host, secure = await listener(cluster, sockdir, "tcp")
+    api, connect, host, secure = await listener(cluster, sockdir, "tcp")
     held: list[socket.socket] = []
     try:
         for _ in range(MAX_PENDING):
             s = await secure()
             s.sendall(b"GET /v0/status HTTP/1.1\r\n")
             held.append(s)
-        await until(lambda: len(server._pending) == MAX_PENDING)
+        if (server := api.server) is not None:
+            await until(lambda: len(server._pending) == MAX_PENDING)
+        api.waited()  # each new connection from here on closes one of them
         human = await secure()
-        human.sendall(whole_request(host, api_token(server, "human")))
+        human.sendall(whole_request(host, api.token("human")))
         for _ in range(burst):  # the kernel completes them before the loop runs
             held.append(connect())
         assert await status_of(human) == b"200"
     finally:
         for s in held:
             s.close()
-        await server.stop()
+        await api.stop()
 
 
 @LIMITS
@@ -1013,7 +1074,9 @@ async def test_a_connection_that_sent_nothing_gives_way_first(
     # Pinned before the first connection: filling the pool takes as long as
     # the machine takes, and that mustn't make any of them old enough.
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 3600)
-    server, connect, host, _secure = await listener(cluster, sockdir, "unix")
+    api, connect, host, _secure = await listener(cluster, sockdir, "unix")
+    server = api.server
+    assert server is not None
     held: list[socket.socket] = []
     try:
         partial = connect()
@@ -1134,7 +1197,31 @@ async def _code_of(who: str, config: Config, sockdir: Path) -> str:  # noqa: PLR
     return "ok"
 
 
-@TCP
+@contextlib.asynccontextmanager
+async def never_shakes_hands(port: int) -> AsyncGenerator[tuple[int, asyncio.Event, list[bytes]]]:
+    """A port in front of ``port`` that connects to it for each client and
+    passes on nothing the client sends, so the client stays in its TLS
+    handshake until the server closes the connection; an event set once one
+    is connected; and what the server sent on each it closed."""
+    connected = asyncio.Event()
+    sent: list[bytes] = []
+
+    async def hold(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        upstream, up = await asyncio.open_connection("127.0.0.1", port)
+        connected.set()
+        try:
+            sent.append(await upstream.read())
+            writer.write(sent[-1])
+            await writer.drain()
+        finally:
+            up.close()
+            writer.close()
+
+    front = await asyncio.start_server(hold, "127.0.0.1", 0)
+    async with front:
+        yield int(front.sockets[0].getsockname()[1]), connected, sent
+
+
 @pytest.mark.parametrize("who", ["cli", "sdk", "mcp"])
 async def test_an_honest_client_closed_mid_handshake_is_told_busy_not_impostor(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch, who: str
@@ -1144,34 +1231,44 @@ async def test_an_honest_client_closed_mid_handshake_is_told_busy_not_impostor(
     without writing (a plaintext 503 would read as a non-TLS server), and the
     CLI, the SDK and MCP attach report the daemon unreachable, never a
     different server on the port."""
-    lacks(cluster, NO_TCP)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
-    server, connect, _host, _secure = await listener(cluster, sockdir, "tcp")
+    api, connect, _host, _secure = await listener(cluster, sockdir, "tcp")
     held: list[socket.socket] = []
-    # Hold every handshake, so the client is still in its own when the pool
-    # fills up behind it.
-    gate = asyncio.Event()
-    handshake = server._handshake
-
-    async def held_handshake(writer: asyncio.StreamWriter, tls: ssl.SSLContext) -> bool:
-        await gate.wait()
-        return await handshake(writer, tls)
-
-    monkeypatch.setattr(server, "_handshake", held_handshake)
-    try:
-        request = asyncio.create_task(_code_of(who, server.daemon.config, sockdir))
-        await until(lambda: len(server._pending) == 1)
-        for _ in range(MAX_PENDING):
-            held.append(connect())  # bare connects: the client is the oldest
-        assert await asyncio.wait_for(request, WAIT) == "not_running"
-    finally:
-        gate.set()
-        for s in held:
-            s.close()
-        await server.stop()
+    async with never_shakes_hands(api.port) as (port, connected, sent):
+        try:
+            request = asyncio.create_task(_code_of(who, api.config(port), sockdir))
+            await asyncio.wait_for(connected.wait(), WAIT)
+            if isinstance(clock := api.clock, ApiClock):
+                # The server has counted it: its deadline waits, with the renewal.
+                await until(lambda: clock.sleepers == 2)
+            api.waited()
+            for _ in range(MAX_PENDING):
+                held.append(connect())  # bare connects: the client is the oldest
+            assert await asyncio.wait_for(request, WAIT) == "not_running"
+            assert sent == [b""]  # the server closed it, not the client's own timeout
+        finally:
+            for s in held:
+                s.close()
+            await api.stop()
 
 
-@TCP
+def answered(socks: list[socket.socket]) -> dict[int, bytes]:
+    """The status of each connection the server has closed, by its place in
+    ``socks``, or nothing where it was closed without one; the others are
+    still open."""
+    statuses: dict[int, bytes] = {}
+    for i, s in enumerate(socks):
+        s.setblocking(False)
+        try:
+            data = s.recv(65536)
+        except ssl.SSLWantReadError:
+            continue
+        except (ssl.SSLError, ConnectionResetError):
+            data = b""
+        statuses[i] = data.split(b" ", 2)[1] if data else b""
+    return statuses
+
+
 @pytest.mark.parametrize("burst", [1, 2, 8])
 async def test_past_the_hard_limit_a_stalled_connection_goes_not_a_fresh_one(
     cluster: Cluster, sockdir: Path, burst: int, monkeypatch: pytest.MonkeyPatch
@@ -1180,28 +1277,30 @@ async def test_past_the_hard_limit_a_stalled_connection_goes_not_a_fresh_one(
     sent a byte and stalled. The human's whole request arrives with bare
     connects right behind it: each new connection closes the oldest
     stalled one, never the fresh request whose first byte isn't read yet."""
-    lacks(cluster, NO_TCP)
     # 128 TLS handshakes take longer than the header timeout and than
     # EVICT_AFTER; this is about which connection gives way at the hard
     # limit, so neither may close one first.
     monkeypatch.setattr("agentconnect.runtime.api.HEADER_TIMEOUT", 60.0)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 3600.0)
-    server, connect, host, secure = await listener(cluster, sockdir, "tcp")
+    api, connect, host, secure = await listener(cluster, sockdir, "tcp")
+    server = api.server
     held: list[socket.socket] = []
     try:
         for i in range(MAX_PENDING_HARD):
             s = await secure()
             s.sendall(b"G")
             held.append(s)
-            if i % 32 == 31:
+            if server is not None and i % 32 == 31:
                 await until(lambda n=i + 1: len(server._pending) >= n)
-        await until(
-            lambda: (
-                len(server._pending) == MAX_PENDING_HARD and all(p.started for p in server._pending)
+        if server is not None:
+            await until(
+                lambda: (
+                    len(server._pending) == MAX_PENDING_HARD
+                    and all(p.started for p in server._pending)
+                )
             )
-        )
         human = await secure()
-        human.sendall(whole_request(host, api_token(server, "human")))
+        human.sendall(whole_request(host, api.token("human")))
         for _ in range(burst):  # the kernel completes them before the loop runs
             held.append(connect())
         assert await status_of(human) == b"200"
@@ -1209,12 +1308,21 @@ async def test_past_the_hard_limit_a_stalled_connection_goes_not_a_fresh_one(
         # each bare connect, or (the human's request read and answered
         # before the first bare connect arrived, which TLS makes possible)
         # one fewer.
-        for s in held[:burst]:
-            assert await status_of(s) == b"503"
+        if server is not None:
+            for s in held[:burst]:
+                assert await status_of(s) == b"503"
+        else:
+            # Which of them the rust server has read a byte of, no client
+            # sees: it is stalled ones that gave way, as many as that.
+            stalled = held[:MAX_PENDING_HARD]
+            closed: dict[int, bytes] = {}
+            await until(lambda: len(closed.update(answered(stalled)) or closed) >= burst)
+            assert len(closed) <= burst + 1
+            assert set(closed.values()) <= {b"503", b""}
     finally:
         for s in held:
             s.close()
-        await server.stop()
+        await api.stop()
 
 
 async def test_a_refused_requests_body_is_read_before_the_answer(
