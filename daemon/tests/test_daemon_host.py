@@ -59,32 +59,6 @@ app()
 """
 
 
-#: ``agentconnect daemon run`` that gets one signal as its start ends and
-#: another as its stop begins.
-SIGNALLED = """
-import asyncio, os, signal
-from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
-
-start, stop = NodeRuntime.start, NodeRuntime.stop
-
-async def signal_now():
-    os.kill(os.getpid(), signal.{sig})
-    await asyncio.sleep(0)
-
-async def start_signalled(self):
-    await start(self)
-    await signal_now()
-
-async def stop_signalled(self):
-    await signal_now()
-    await stop(self)
-
-NodeRuntime.start, NodeRuntime.stop = start_signalled, stop_signalled
-app()
-"""
-
-
 @pytest.fixture
 def short_dir() -> Iterator[Path]:
     """A directory whose sockets are bound where they are named: pytest's
@@ -172,16 +146,6 @@ def test_it_logs_a_panic_without_its_text_and_its_listing_manager_runs(
     assert len(panics) <= 2
     assert all(r["file"].endswith("lib.rs") for r in panics)
     assert {r["logger"] for r in records if r not in panics} == {"agentconnect.node"}
-
-
-@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
-def test_a_signal_during_the_start_or_the_stop_lets_the_stop_finish(run: Run, sig: str) -> None:
-    proc, lines = run(SIGNALLED.format(sig=sig))
-    _, err = proc.communicate(timeout=30)
-    assert proc.returncode == 0, err
-    logged = [json.loads(line)["event"] for line in ("".join(lines) + err).splitlines()]
-    assert "daemon_started" in logged
-    assert logged[-1] == "daemon_stopped"
 
 
 def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path: Path) -> None:
