@@ -1280,7 +1280,19 @@ mod tests {
         node.stop().await;
         drop(node);
 
-        let (node, mut peer) = started_again(dir.path()).await;
+        sent_again(dir.path(), seq, &group, before, &sent).await;
+    }
+
+    /// The node started again on `dir` sends the commit row `seq` as it was
+    /// (`sent`), once, and merges it.
+    async fn sent_again(
+        dir: &std::path::Path,
+        seq: i64,
+        group: &str,
+        before: u64,
+        sent: &serde_json::Value,
+    ) {
+        let (node, mut peer) = started_again(dir).await;
         let mut again = Vec::new();
         let ended = tokio::time::timeout(Duration::from_secs(20), async {
             while state(&node, seq) == SqlValue::Text("queued".into()) {
@@ -1301,10 +1313,40 @@ mod tests {
         assert_eq!(again.len(), 1);
         assert_eq!(again[0]["env"], sent["env"]);
         assert_eq!(
-            (state(&node, seq), epoch(&node, &group)),
+            (state(&node, seq), epoch(&node, group)),
             (SqlValue::Text("done".into()), before + 1)
         );
         node.stop().await;
+    }
+
+    /// A crash while a commit the relay accepted waits for the frames
+    /// delivered before the answer: nothing was merged, so the commit is
+    /// sent again after the start, and merged once.
+    #[tokio::test]
+    async fn a_crash_while_a_commit_waits_for_earlier_frames_loses_nothing() {
+        use futures_util::FutureExt as _;
+
+        let (dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        delivered(&node, &peer).await;
+        node.failpoints_for_tests()
+            .arm("confirm.waiting", crate::platform::Action::Crash, 1);
+        let sent = std::cell::RefCell::new(None);
+        let answer = |frame: &serde_json::Value| {
+            sent.replace(Some(frame.clone()));
+            accepted(frame)
+        };
+        let run = AssertUnwindSafe(run_once(&node, &mut peer, seq, &group, answer));
+        assert!(run.catch_unwind().await.is_err(), "no crash");
+        assert_eq!(node.failpoints_for_tests().fired(), ["confirm.waiting"]);
+        drop(peer);
+        node.stop().await;
+        drop(node);
+
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent["env"]["kind"], "commit");
+        sent_again(dir.path(), seq, &group, before, &sent).await;
     }
 
     /// A commit the relay refuses for good, end to end through the commit

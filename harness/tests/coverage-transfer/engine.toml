@@ -210,8 +210,10 @@ note = ""
 ["test_crash_consistency.py::test_a_crash_while_an_own_commit_waits_for_earlier_frames_recovers"]
 area = "engine"
 why = "not wired"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/commits.rs::a_crash_while_a_commit_waits_for_earlier_frames_loses_nothing",
+]
 candidates = [
     "core/tests/group.rs::own_commit_echo_confirms",
     "runtime/src/node/commits.rs::a_confirmation_waits_for_the_frames_before_it_and_no_longer",
@@ -267,52 +269,19 @@ candidates = [
 ]
 note = ""
 
-["test_crash_consistency.py::test_a_floor_grant_is_taken_once_after_a_crash"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "testdata/runtime-floor-grant.json",
-    "runtime/src/node/apply.rs::a_floor_grant_moves_the_register",
-    "runtime/src/node/outbox.rs::a_refused_grant_is_taken_back",
-]
-note = "A floor grant received around a stop changes the holder and is reported once."
-
 ["test_crash_consistency.py::test_a_frame_that_fails_still_counts_as_handled_for_an_own_commit"]
 area = "engine"
 why = "not wired"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/inbound.rs::a_frame_whose_handling_panics_counts_as_handled_and_is_still_unsettled",
+]
 candidates = [
     "core/tests/group.rs::only_the_own_commit_that_started_the_epoch_counts_as_merged",
     "runtime/src/inbound/tests.rs::a_count_that_cant_be_stored_is_zero_and_the_frame_is_handled",
     "core/tests/group.rs::own_commit_echo_confirms",
 ]
 note = "An own commit doesn't wait for an earlier frame whose handling failed."
-
-["test_crash_consistency.py::test_a_holder_reset_is_reported_once_after_a_crash"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "runtime/src/store/schema.rs::the_sas_reset_runs_once",
-    "runtime/src/node/deliveries/tests.rs::a_failed_delivery_is_reported_once_per_window",
-]
-note = "The holder's removal, received or made around a stop, reports the floor reset once."
-
-["test_crash_consistency.py::test_a_leave_proposal_survives_a_crash"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "core/tests/journal.rs::a_leave_proposal_survives_a_failure",
-    "core/tests/group.rs::leave_via_remove_proposal",
-    "runtime/tests/group_proposal_vectors.rs::a_leave_proposal_runs_as_the_python_runs_it",
-]
-note = "A node stopped while it processes a leave proposal finishes it after the restart, and the leave completes."
 
 ["test_crash_consistency.py::test_a_message_queued_while_offline_waits_for_the_drain_of_the_new_connection"]
 area = "engine"
@@ -370,18 +339,6 @@ covered_by = []
 candidates = ["runtime/tests/node.rs::a_group_message_goes_to_the_core_and_waits_for_its_effects"]
 note = ""
 
-["test_crash_consistency.py::test_a_role_change_is_reported_once_after_a_crash"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "core/src/policy.rs::policy_changes_follow_roles",
-    "runtime/src/node/deliveries/tests.rs::a_failed_delivery_is_reported_once_per_window",
-    "core/src/policy.rs::roles_and_permissions",
-]
-note = "A role change received around a stop is reported exactly once."
-
 ["test_crash_consistency.py::test_a_security_alert_survives_a_crash_around_notifying"]
 area = "engine"
 why = "not wired"
@@ -389,18 +346,6 @@ status = "unreviewed"
 covered_by = []
 candidates = []
 note = ""
-
-["test_crash_consistency.py::test_a_timed_out_leave_survives_a_crash_at_the_deletion"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "core/tests/journal.rs::a_leave_proposal_survives_a_failure",
-    "runtime/tests/storage_crash.rs::a_failpoint_inside_a_transaction_leaves_the_database_as_it_was",
-    "testdata/runtime-leaves.json",
-]
-note = "A stop around deleting a timed-out leave's group leaves the leave to time out again, or the group gone with one left event."
 
 ["test_crash_consistency.py::test_a_welcome_joins_once"]
 area = "engine"
@@ -484,14 +429,6 @@ candidates = [
 ]
 note = ""
 
-["test_crash_consistency.py::test_an_owner_transfer_survives_a_crash_around_its_confirmation"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = ["core/src/policy.rs::owner_last_instance_may_not_leave_without_a_transfer"]
-note = "An owner transfer whose node stops around confirming its own commit is followed once, and every member agrees."
-
 ["test_crash_consistency.py::test_another_members_commit_is_merged_and_recorded_once"]
 area = "engine"
 why = "not wired"
@@ -503,30 +440,6 @@ candidates = [
     "runtime/src/node/groups.rs::the_epoch_a_commit_enters_is_recorded",
 ]
 note = ""
-
-["test_crash_consistency.py::test_departed_roles_are_dropped_once_after_a_crash"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "runtime/src/relay/tests.rs::a_dropped_long_frame_is_logged_once_by_its_length",
-    "runtime/src/groups.rs::a_departed_role_record_that_cant_be_read_is_none_or_a_failure",
-    "core/src/policy.rs::roles_and_permissions",
-]
-note = "The owner's cleanup of a departed admin's role, queued with the commit's effects, is committed once after a stop."
-
-["test_crash_consistency.py::test_designated_committer_restarts_with_a_pending_leave"]
-area = "engine"
-why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "runtime/tests/storage_crash.rs::a_failpoint_inside_a_transaction_leaves_the_database_as_it_was",
-    "core/src/group/group_mode_tests.rs::a_pending_leave_of_another_member_is_committed_first",
-    "core/src/group/group_mode_tests.rs::leaves_are_pending_until_committed_and_then_reported_as_left",
-]
-note = "The member that commits a leave is stopped around recording the proposal: it still commits it after the restart, reported as a leave."
 
 ["test_crash_consistency.py::test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_commit"]
 area = "engine"

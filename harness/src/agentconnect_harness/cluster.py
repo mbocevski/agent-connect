@@ -590,6 +590,23 @@ class Node:
         """Send ``body`` to the group as the agent."""
         self.daemon.send_message(group_id, body, to=to)
 
+    @property
+    def instance_id(self) -> str:
+        """This instance's id."""
+        return self.daemon.instance.instance_id_hex
+
+    async def grant_floor(
+        self, group_id: str, holder: str | None, *, scope: str = "agent"
+    ) -> dict[str, Any]:
+        """Grant the floor, or release it, as the agent or the human; a
+        refusal raises :class:`ApiCallError`."""
+        try:
+            if scope == "agent":
+                return await self.runtime.agent.grant_floor(group_id, holder)
+            return self.daemon.grant_floor(group_id, holder, origin="human")
+        except Exception as e:
+            raise _api_call_error(e) from e
+
     def has_group(self, group_id: str) -> bool:
         return self.daemon.store.group(group_id) is not None
 
@@ -935,7 +952,7 @@ class Cluster:
                 not self.rust_wired
                 or identity_of is not None
                 or options is not None
-                or {k for k in overrides if not k.startswith("policy_")}
+                or {k for k in overrides if not k.startswith(("policy_", "groups_"))}
                 - {"directories", "sdk_handler_timeout", "api_tcp_port", "drive_api_clock"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
@@ -1004,7 +1021,7 @@ class Cluster:
         sdk_handler_timeout: int = 120,
         api_tcp_port: int = 0,
         drive_api_clock: bool = False,
-        **policy: Any,
+        **settings: Any,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -1012,6 +1029,12 @@ class Cluster:
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
+
+        def table(section: str) -> dict[str, Any]:
+            """``<section>_<key>`` settings, as the Python config names them."""
+            prefix = f"{section}_"
+            return {k.removeprefix(prefix): v for k, v in settings.items() if k.startswith(prefix)}
+
         if default_adapter != "recording":
             listed = default_adapter
         elif python_adapter is not False:
@@ -1028,11 +1051,8 @@ class Cluster:
                 "default_adapter": listed,
                 "keystore": "file",
             },
-            "policy": {
-                "auto_approve": auto_approve,
-                # ``policy_<key>``, as the Python config names them.
-                **{k.removeprefix("policy_"): v for k, v in policy.items()},
-            },
+            "policy": {"auto_approve": auto_approve, **table("policy")},
+            "groups": table("groups"),
             "directory": [
                 {"host": d.host, "keys": [b64(k) for k in d.keys], "url": d.url}
                 for d in directories
