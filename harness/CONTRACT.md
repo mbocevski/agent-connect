@@ -207,8 +207,9 @@ through a `test-hooks` hook, `Node._queue_inner_for_testing`). The peer stays
 a full member that follows the group. `post` sends as the local API's route
 does, with every field the route takes.
 
-They also change a group's policy, a member's role and the owner
-(`change_policy`, `set_role`, `transfer_ownership`), read and cast the
+They also change a group's policy, a member's role, the owner and the node's
+own safety settings for a group (`change_policy`, `set_role`,
+`transfer_ownership`, `set_safety`), read and cast the
 human's owner-succession votes (`succession`, `succession_vote`,
 `succession_withdraw`, `succession_present`), and read the human's events of
 one group (`human_events`, by group, so nothing is marked read) and the

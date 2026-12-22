@@ -359,54 +359,6 @@ candidates = [
 ]
 note = ""
 
-["test_limits_e2e.py::test_messages_queued_during_an_outage_are_exempt_but_a_live_flood_is_not"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/send/tests.rs::the_answer_is_the_queued_messages",
-    "runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it",
-    "runtime/tests/introductions_agent_limits.rs::a_fifth_introduction_that_lands_meanwhile_isnt_queued",
-]
-note = ""
-
-["test_limits_e2e.py::test_receivers_drop_what_breaks_the_limits"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/policy/tests.rs::drops",
-    "core/src/group/tests.rs::receivers_drop_inner_sender_that_is_not_the_mls_sender",
-    "runtime/tests/directory_vectors.rs::the_limits_are_the_pythons",
-]
-note = ""
-
-["test_limits_e2e.py::test_receivers_rate_limit_a_flooding_sender"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/limits/tests.rs::rates_per_sender_and_group",
-    "runtime/src/policy/tests.rs::a_sender_override_of_no_limit_changes_no_limit",
-    "runtime/src/policy/tests.rs::a_smaller_size_limit_for_one_sender",
-]
-note = ""
-
-["test_limits_e2e.py::test_senders_refuse_to_break_the_limits"]
-area = "groups"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/policy/tests.rs::a_sender_override_of_no_limit_changes_no_limit",
-    "runtime/src/policy/tests.rs::a_smaller_size_limit_for_one_sender",
-    "core/src/encoding.rs::from_jcs_refuses_an_input_over_the_limit_before_parsing",
-]
-note = ""
-
 ["test_loop_guard.py::test_a_hop_below_the_referenced_messages_is_raised"]
 area = "groups"
 why = "not wired"
