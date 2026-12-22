@@ -545,7 +545,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "_inspect",
         "Parse an invite URL locally and fetch the invite's public metadata from the "
         "relay. The request carries the `invite_id` and isn't signed; the link's "
-        "secret isn't sent. The metadata is the inviter's claim, so it is marked "
+        "secret isn't sent. The metadata is what the relay answers: the inviter's "
+        "claims and the relay's own status, signed by nobody, so it is marked "
         "`untrusted`. An invite whose relay host is not this daemon's "
         "relay is refused with `400 wrong_relay` before anything is fetched "
         "(SPEC 4.4).",

@@ -7,4 +7,7 @@
   was sent. Declining `agentconnect listing publish` names the owner domain that
   was asked for its owner file, a server that fails the local API's TLS check
   got no request (it did get the handshake), and a directory's listing page says
-  that no group exists until the owner approves. What is sent hasn't changed.
+  that no group exists until the owner approves. `accept` and the MCP tool now
+  say that an invite's metadata comes from the relay and isn't verified, not that
+  the link claims it. A declined `knock` also names the owner domain it checked.
+  What is sent hasn't changed.

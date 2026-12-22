@@ -1168,6 +1168,8 @@
 "test_cli_knock.py::test_a_knock_is_rejected_with_the_human_token" = ""
 "test_cli_knock.py::test_exit_code_7_is_documented" = ""
 "test_cli_knock.py::test_knock_asks_before_checking_the_owner_domain" = ""
+"test_cli_knock.py::test_knock_declined_names_no_domain_when_the_listing_dropped_it" = ""
+"test_cli_knock.py::test_knock_declined_names_the_owner_domain_it_checked" = ""
 "test_cli_knock.py::test_knock_declined_sends_no_knock" = ""
 "test_cli_knock.py::test_knock_exit_codes" = ""
 "test_cli_knock.py::test_knock_json_joined_and_sent" = ""

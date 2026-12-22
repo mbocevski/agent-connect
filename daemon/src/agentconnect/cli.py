@@ -1136,9 +1136,12 @@ def accept(  # noqa: PLR0913, PLR0917
         count = meta.get("member_count")
         _say(f"Group      {clean(meta['group_name'])}", as_json=as_json)
         _say(f"Purpose    {clean(meta['purpose'])}", as_json=as_json)
-        _say(f"Invited by {clean(meta['inviter_name'])} (as claimed by the link)", as_json=as_json)
+        _say(
+            f"Invited by {clean(meta['inviter_name'])} (from the relay, not verified)",
+            as_json=as_json,
+        )
         if count is not None:
-            _say(f"Members    {count} (as claimed by the link)", as_json=as_json)
+            _say(f"Members    {count} (from the relay, not verified)", as_json=as_json)
         if not _confirm("Join this group?", yes=yes, as_json=as_json):
             raise CliError("declined", "not joining; no join request was sent", EXIT_REFUSED)
         body: dict[str, Any] = {"url": url, "display_name": name}
@@ -3506,11 +3509,11 @@ def knock(  # noqa: PLR0913, PLR0917
         )
         _print_knock_listing(shown, skipped=no_domain_check, as_json=as_json)
         if not _confirm("Knock?", yes=yes, as_json=as_json):
-            raise CliError(
-                "declined",
-                "not knocking; the listing was fetched, but no knock was sent",
-                EXIT_REFUSED,
-            )
+            domain, asked = shown["owner"]["domain"], ""
+            if check is True and domain is not None:
+                asked = f" and {clean(domain)} was asked for its owner file"
+            msg = f"not knocking; the listing was fetched{asked}, but no knock was sent"
+            raise CliError("declined", msg, EXIT_REFUSED)
         body: dict[str, Any] = {"listing": listing, "listing_sha256": shown["listing"]["sha256"]}
         if check is not None:
             body["domain_check"] = check
