@@ -623,19 +623,53 @@ async fn an_owner_whose_hand_over_failed_ends_the_leave() {
     w.over("no_owner");
 }
 
-/// A record that doesn't read keeps nothing: the next start erases the
-/// state.
+/// A record that makes no sense is a leave that can't be followed: the
+/// state is erased and the human told, at the start or in the next pass.
 #[tokio::test]
-async fn an_unreadable_record_keeps_nothing() {
+async fn a_record_that_makes_no_sense_ends_the_leave_and_says_so() {
+    let odd = [
+        "'{'",
+        "'[]'",
+        "x'00ff'",
+        r#"'{"state": "another", "until": 1}'"#,
+        r#"'{"state": "pending"}'"#,
+        r#"'{"state": "pending", "until": 9999999999, "refused": false,
+            "noticed": false, "handed_over": false, "commit": {}}'"#,
+    ];
+    for (i, value) in odd.into_iter().enumerate() {
+        let mut w = World::reported().await;
+        write(
+            &w.node,
+            &format!("UPDATE kv SET value = {value} WHERE key LIKE 'mismatch_leave/%'"),
+        );
+        assert!(!w.node.follows(&w.id).unwrap(), "{value}");
+        if i % 2 == 0 {
+            w.node.recover();
+            assert!(!w.held(), "{value}");
+            w.node.expire_mismatch_leaves().unwrap();
+        } else {
+            assert_eq!(w.pass(&[]).await, (vec![], None));
+        }
+        w.over("cannot_follow");
+        assert_eq!(w.record()["until"], w.node.now_secs());
+    }
+}
+
+/// A store that can't be read decides nothing: the state stays and the
+/// leave goes on once it reads again.
+#[tokio::test]
+async fn a_store_that_cant_be_read_ends_nothing() {
     let mut w = World::reported().await;
-    write(
-        &w.node,
-        "UPDATE kv SET value = '{' WHERE key LIKE 'mismatch_leave/%'",
-    );
-    assert!(!w.node.keeps_for_leave(&w.id).unwrap());
-    assert_eq!(w.pass(&[]).await, (vec![], None));
+    write(&w.node, "ALTER TABLE kv RENAME TO kv_away");
+    assert!(w.node.keeps_for_leave(&w.id).is_err());
     w.node.recover();
-    assert!(!w.held());
+    assert!(w.node.expire_mismatch_leaves().is_err());
+    assert!(w.node.mismatch_leave_step().await.is_err());
+    write(&w.node, "ALTER TABLE kv_away RENAME TO kv");
+    assert!(w.held(), "nothing is erased");
+    assert_eq!((w.state().as_str(), w.told()), ("pending", vec![]));
+    let (sent, _) = w.pass(&["accepted", "accepted"]).await;
+    assert_eq!(kinds(&sent), ["application", "proposal"]);
 }
 
 /// The state gone from the core before its end was recorded (a crash): the

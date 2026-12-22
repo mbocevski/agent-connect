@@ -16,7 +16,7 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.relay import unb64
 from agentconnect.runtime.engine import UPDATE_AFTER_SECS, canonical
-from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of
+from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of, on_the_store
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 pytestmark = pytest.mark.rust_wired
@@ -422,6 +422,51 @@ async def test_the_groups_state_is_erased_at_the_limit(
     await c.start(offline=True)
     await c.stop()
     assert not _holds_state(c, gid)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["{", "[]", '{"state": "another", "until": 1}', '{"state": "pending", "until": 9999999999}'],
+    ids=["cut-off", "no-object", "unknown-state", "half"],
+)
+async def test_a_record_that_makes_no_sense_ends_the_leave_and_says_so(
+    cluster: Cluster, group: GroupFixture, value: str
+) -> None:
+    """The node starts, erases the group's state and tells the human."""
+    (_a, _b, c), gid = await group(3)
+    await c.proxy.cut()
+    await c.proxy.wait_no_sessions()
+    await _leave(c, gid, "mismatch")
+    await c.stop()
+    assert _holds_state(c, gid)
+    on_the_store(c, "UPDATE kv SET value = ? WHERE key = ?", value, f"mismatch_leave/{gid}")
+    await c.start(offline=True)
+    assert _told(c, gid) == ["cannot_follow"]
+    assert _leave_state(c, gid) == "cannot_follow"
+    await c.stop()
+    assert not _holds_state(c, gid)
+
+
+async def test_a_store_that_cant_be_read_ends_no_leave(
+    cluster: Cluster, group: GroupFixture
+) -> None:
+    """The start fails and deletes nothing; the leave goes on once the store
+    reads again."""
+    (a, _b, c), gid = await group(3)
+    await c.proxy.cut()
+    await c.proxy.wait_no_sessions()
+    await _leave(c, gid, "mismatch")
+    await c.stop()
+    on_the_store(c, "ALTER TABLE kv RENAME COLUMN value TO away")
+    with pytest.raises(Exception, match=r"value|database"):
+        await c.start(offline=True)
+    await c.stop()
+    assert _holds_state(c, gid)
+    on_the_store(c, "ALTER TABLE kv RENAME COLUMN away TO value")
+    await c.start(offline=True)
+    assert _leave_state(c, gid) == "pending"
+    c.proxy.heal()
+    await _gone(cluster, a, gid, c)
 
 
 async def test_a_relabelled_commit_isnt_followed_and_the_real_one_is(

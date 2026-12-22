@@ -450,7 +450,7 @@ It ends in one of these ways, and the state is deleted then. You get a
 | `pending` | Still tried, until `until` at the latest: 24 hours after your report. A restart doesn't extend it. |
 | `through` | The group removed this instance. |
 | `timed_out` | The 24 hours passed first. |
-| `cannot_follow` | A commit arrived that this instance can't follow or that breaks the group's policy, so it can't propose any more. |
+| `cannot_follow` | A commit arrived that this instance can't follow or that breaks the group's policy, or the daemon's record of the leave is damaged, so it can't propose any more. |
 | `no_owner` | This instance became the owner's last one meanwhile and could hand the group to nobody. The members must create the group again. |
 
 After `timed_out` and `cannot_follow` the others may still list you: tell the

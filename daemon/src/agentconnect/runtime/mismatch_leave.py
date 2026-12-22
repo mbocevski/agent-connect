@@ -56,6 +56,41 @@ CANNOT_FOLLOW = "cannot_follow"
 NO_OWNER = "no_owner"
 
 
+STATES = frozenset({PENDING, THROUGH, TIMED_OUT, CANNOT_FOLLOW, NO_OWNER})
+
+
+def _parsed(kept: str) -> dict[str, Any] | None:
+    """A kept record, or None for one this runtime didn't write."""
+    try:
+        rec = json.loads(kept)
+    except ValueError:
+        return None
+    if (
+        not isinstance(rec, dict)
+        or rec.get("state") not in STATES
+        or type(rec.get("until")) is not int
+    ):
+        return None
+    if rec["state"] != PENDING:
+        return rec
+    envs = [rec.get(k, ...) for k in ("commit", "notice", "proposal")]
+    known = (
+        all(env is None or _is_env(env) for env in envs)
+        and type(rec.get("refused")) is bool
+        and type(rec.get("handed_over")) is bool
+        and type(rec.get("tried", ...)) in (int, type(None))
+    )
+    return rec if known else None
+
+
+def _is_env(env: Any) -> bool:
+    return (
+        isinstance(env, dict)
+        and isinstance(env.get("msg_id"), str)
+        and type(env.get("epoch")) is int
+    )
+
+
 class MismatchLeaves:
     """The leaves under way after a mismatch, one record per group."""
 
@@ -69,8 +104,18 @@ class MismatchLeaves:
     # -- the record -------------------------------------------------------------
 
     def _load(self, group_id: str) -> dict[str, Any] | None:
+        """The group's record. One that makes no sense is a leave that can't
+        be followed: its time is over, so the group's state isn't kept for it
+        and the next :meth:`expire` ends it and tells the human. A store that
+        can't be read raises, and decides nothing."""
         kept = self._engine.store.kv_get(f"{KEY}/{group_id}")
-        return None if kept is None else json.loads(kept)
+        if kept is None:
+            return None
+        rec = _parsed(kept)
+        if rec is None:
+            LOG.warning("mismatch_leave_unreadable", group=log.hid(group_id))
+            return {"state": PENDING, "until": 0, "unreadable": True}
+        return rec
 
     def _pending(self, group_id: str) -> dict[str, Any] | None:
         rec = self._load(group_id)
@@ -96,7 +141,8 @@ class MismatchLeaves:
         rec = self._load(group_id)
         if rec is None:
             return None
-        return {"state": rec["state"], "until": int(rec["until"])}
+        state = CANNOT_FOLLOW if "unreadable" in rec else rec["state"]
+        return {"state": state, "until": int(rec["until"])}
 
     def forget(self, group_id: str) -> None:
         """The group was joined again: its new membership isn't left."""
@@ -143,8 +189,9 @@ class MismatchLeaves:
             rec = self._pending(group_id)
             if rec is None:
                 return "none"
-            self._save(group_id, {"state": outcome, "until": rec["until"]})
-            await e.emit(group_id, KEY, cause=f"{KEY}/{group_id}/{rec['until']}", outcome=outcome)
+            until = e.now() if "unreadable" in rec else rec["until"]
+            self._save(group_id, {"state": outcome, "until": until})
+            await e.emit(group_id, KEY, cause=f"{KEY}/{group_id}/{until}", outcome=outcome)
 
             def erase() -> None:
                 with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
@@ -160,12 +207,14 @@ class MismatchLeaves:
         LOG.info("mismatch_leave_ended", group=log.hid(group_id), outcome=outcome)
 
     async def expire(self) -> None:
-        """End every leave whose time is over. Also run at start, before the
-        node connects: no relay is needed for it."""
+        """End every leave whose time is over, or whose record makes no
+        sense. Also run at start, before the node connects: no relay is
+        needed for it."""
         for group in self._engine.store.groups():
             rec = self._pending(group.group_id) if group.status != "active" else None
             if rec is not None and self._engine.now() >= int(rec["until"]):
-                await self._end(group.group_id, TIMED_OUT)
+                outcome = CANNOT_FOLLOW if "unreadable" in rec else TIMED_OUT
+                await self._end(group.group_id, outcome)
 
     # -- following the group ------------------------------------------------------
 

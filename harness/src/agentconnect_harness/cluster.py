@@ -95,6 +95,18 @@ def core_of(node: Node | RustNode) -> ac.Client:
     return ac.Client(str(data_dir / "mls.sqlite3"), instance, db_key)
 
 
+def on_the_store(node: Node | RustNode, sql: str, *params: str) -> None:
+    """Run ``sql`` on the stopped ``node``'s store."""
+    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    db_key = FileKeystore(data_dir / "keys").get("db_key")
+    if db_key is None:
+        msg = "the node has no keys yet"
+        raise ValueError(msg)
+    store = ac.Database(str(data_dir / "daemon.sqlite3"), db_key)
+    store.execute(sql, params)
+    store.close()
+
+
 async def advance_until(
     advance: Callable[[float], Awaitable[None]],
     step: float,

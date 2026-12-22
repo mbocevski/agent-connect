@@ -8,20 +8,20 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 
 import pytest
 
-import agentconnect_core as ac
-from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, core_of
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    Node,
+    advance_until,
+    core_of,
+    on_the_store,
+)
 from agentconnect_harness.rust_node import RustNode
 
 pytestmark = pytest.mark.rust_wired
-
-
-def _data_dir(node: Node) -> Path:
-    return node.data_dir if isinstance(node, RustNode) else node.config.data_dir
 
 
 def _status(node: Node, group_id: str) -> str | None:
@@ -62,14 +62,6 @@ def _pending_welcomes(node: Node) -> int:
     """The Welcomes the stopped ``node``'s core has joined by and its host
     hasn't recorded."""
     return sum(1 for e in core_of(node).journal_pending() if e["welcome"])
-
-
-def _on_the_store(node: Node, sql: str, *params: str) -> None:
-    db_key = FileKeystore(_data_dir(node) / "keys").get("db_key")
-    assert db_key is not None
-    store = ac.Database(str(_data_dir(node) / "daemon.sqlite3"), db_key)
-    store.execute(sql, params)
-    store.close()
 
 
 async def _stopped_with_a_welcome(node: Node, advance: Callable[[float], Awaitable[None]]) -> None:
@@ -116,7 +108,7 @@ async def test_a_rejoin_cut_off_before_its_record_is_finished_after_a_restart(
     await b.stop()
     # The store refuses the record: where a crash right before it leaves it.
     for change in ("UPDATE", "INSERT"):
-        _on_the_store(
+        on_the_store(
             b,
             f"CREATE TRIGGER cut_off_{change} BEFORE {change} ON groups "
             "WHEN NEW.status = 'active' BEGIN SELECT RAISE(ABORT, 'cut off'); END",
@@ -132,10 +124,10 @@ async def test_a_rejoin_cut_off_before_its_record_is_finished_after_a_restart(
     await b.idle()
     await _stopped_with_a_welcome(b, cluster.advance)
     for change in ("UPDATE", "INSERT"):
-        _on_the_store(b, f"DROP TRIGGER cut_off_{change}")
+        on_the_store(b, f"DROP TRIGGER cut_off_{change}")
     if mismatch:
         told = {"epoch": 1, "transfer": {"new_owner": a.me, "confirmed": False}}
-        _on_the_store(
+        on_the_store(
             b,
             "INSERT INTO kv (key, value) VALUES (?, ?)",
             f"sas_mismatch/{gid}",

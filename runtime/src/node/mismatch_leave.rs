@@ -90,6 +90,7 @@ impl State {
 /// A leave's record: after its end only `state` and `until` matter. The
 /// envelopes hold ciphertext and routing only.
 #[derive(Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // a record of what happened
 struct Leave {
     state: State,
     /// When the core's state goes at the latest, in unix seconds.
@@ -98,7 +99,6 @@ struct Leave {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commit: Option<Value>,
     /// The relay refused `commit`'s repeat: the group's messages decide.
-    #[serde(default)]
     refused: bool,
     /// The epoch the leave was last proposed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,14 +106,16 @@ struct Leave {
     /// `control.leave`, and whether the relay took it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<Value>,
-    #[serde(default)]
     noticed: bool,
     /// The proposal, until its epoch ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal: Option<Value>,
     /// The one hand-over was tried.
-    #[serde(default)]
     handed_over: bool,
+    /// The record kept made no sense: a leave that can't be followed, its
+    /// time over. Never stored.
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 impl Leave {
@@ -128,7 +130,19 @@ impl Leave {
             noticed: false,
             proposal: None,
             handed_over: false,
+            unreadable: false,
         }
+    }
+
+    /// Whether the envelopes kept are ones this runtime can send.
+    fn makes_sense(&self) -> bool {
+        [&self.commit, &self.notice, &self.proposal]
+            .into_iter()
+            .flatten()
+            .all(|env| {
+                env.get("msg_id").is_some_and(Value::is_string)
+                    && env.get("epoch").is_some_and(Value::is_u64)
+            })
     }
 }
 
@@ -136,18 +150,28 @@ fn key(group_id: &str) -> String {
     format!("{KEY}/{group_id}")
 }
 
-/// A leave's record. One that doesn't read counts as none, so the group's
-/// state isn't kept for it past the next start.
+/// A leave's record. One that makes no sense is a leave that can't be
+/// followed: its time is over, so the group's state isn't kept for it, and
+/// the next [`Node::expire_mismatch_leaves`] ends it and tells the human. A
+/// store that can't be read is the error, and decides nothing.
 fn load(tx: &dyn Tx, group_id: &str) -> Result<Option<Leave>, StorageError> {
-    let Some(text) = kv::get(tx, &key(group_id))? else {
-        return Ok(None);
+    let text = match kv::get(tx, &key(group_id)) {
+        Ok(None) => return Ok(None),
+        Ok(Some(text)) => Some(text),
+        Err(StorageError::Corrupt(_)) => None, // the value isn't text
+        Err(e) => return Err(e),
     };
-    let leave = serde_json::from_str(&text).ok();
-    if leave.is_none() {
+    let leave = text
+        .and_then(|text| serde_json::from_str::<Leave>(&text).ok())
+        .filter(Leave::makes_sense);
+    Ok(Some(leave.unwrap_or_else(|| {
         let group = crate::log::hid_str(Some(group_id));
         tracing::warn!(group = %group, "mismatch_leave_unreadable");
-    }
-    Ok(leave)
+        Leave {
+            unreadable: true,
+            ..Leave::new(State::Pending, 0)
+        }
+    })))
 }
 
 fn load_pending(tx: &dyn Tx, group_id: &str) -> Result<Option<Leave>, StorageError> {
@@ -178,7 +202,12 @@ pub(super) fn keeps(tx: &dyn Tx, group_id: &str, now: i64) -> Result<bool, Stora
 /// The store's.
 pub(super) fn view(tx: &dyn Tx, group_id: &str) -> Result<Json, StorageError> {
     Ok(load(tx, group_id)?.map_or(Json::Null, |l| {
-        json_object! {"state": l.state.as_str(), "until": l.until}
+        let state = if l.unreadable {
+            State::CannotFollow
+        } else {
+            l.state
+        };
+        json_object! {"state": state.as_str(), "until": l.until}
     }))
 }
 
@@ -377,9 +406,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let Some(leave) = t.stored(|tx| load_pending(tx, group_id))? else {
                 return Ok(false);
             };
-            let over = Leave::new(outcome, leave.until);
+            let until = if leave.unreadable {
+                t.now_secs()
+            } else {
+                leave.until
+            };
+            let over = Leave::new(outcome, until);
             t.stored(|tx| save(tx, group_id, &over))?;
-            let cause = format!("{KEY}/{group_id}/{}", leave.until);
+            let cause = format!("{KEY}/{group_id}/{until}");
             let data = json_object! {"outcome": outcome.as_str()};
             t.emit(Some(group_id), KEY, Some(&cause), &data)?;
             Ok(true)
@@ -414,8 +448,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
-    /// End every leave whose time is over (`MismatchLeaves.expire`). Also
-    /// run at start, before the node connects: no relay is needed for it.
+    /// End every leave whose time is over, or whose record makes no sense
+    /// (`MismatchLeaves.expire`). Also run at start, before the node
+    /// connects: no relay is needed for it.
     ///
     /// # Errors
     ///
@@ -423,7 +458,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub(super) fn expire_mismatch_leaves(&self) -> Result<(), Failure> {
         for (group, leave) in self.leaves_under_way()? {
             if self.now_secs() >= leave.until {
-                self.end_leave(&group.group_id, State::TimedOut)?;
+                let outcome = if leave.unreadable {
+                    State::CannotFollow
+                } else {
+                    State::TimedOut
+                };
+                self.end_leave(&group.group_id, outcome)?;
             }
         }
         Ok(())
