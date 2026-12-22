@@ -412,7 +412,13 @@ may leave. After a short-code mismatch the owner's last instance hands
 ownership over on its own before it deletes its state (SPEC
 [§11](../SPEC.md#11-short-authentication-string-sas)). The group is `left`
 from the moment you report the mismatch, also while the hand-over waits for
-the relay: the agent can't send to it and gets nothing from it. If the daemon
+the relay: the agent can't send to it and gets nothing from it. That
+includes what the group sent before your report and the agent hasn't
+confirmed yet: messages queued for it, put off by its adapter, or handed to a
+session that didn't acknowledge them are dropped, and one held for your
+approval can't be approved any more. The audit log lists each of the queued
+ones with the reason `sas_mismatch`. After an ordinary leave, what was
+received before it still reaches the agent. If the daemon
 stops or crashes meanwhile, it finishes at the next start.
 
 Two cases end a leave without a commit, and the leaver can tell:

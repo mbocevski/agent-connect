@@ -4654,6 +4654,40 @@ class Store:
             self._db.execute("DELETE FROM adapter_events WHERE seq = ?", (int(row[0]),))
         return [(int(r[0]), json.loads(r[1])) for r in rows]
 
+    def waiting_senders(self, group_id: str) -> set[str]:
+        """Whoever sent something in ``group_id`` that still waits for the
+        agent: a pending delivery, or a message the delivery queues or the
+        SSE feeds keep. A row that can't be read names nobody."""
+        sources = [
+            ("inbox", "delivery", "AND state = 'pending' "),
+            ("adapter_events", "payload", ""),
+        ]
+        sources += [(table, "payload", "") for table, _ in _FEEDS.values()]
+        found: set[str] = set()
+        for table, column, only in sources:
+            rows = self._all(
+                f"SELECT DISTINCT json_extract({column}, '$.sender.identity') "  # noqa: S608 (constant parts)
+                f"FROM {table} WHERE group_id = ? {only}AND json_valid({column})",
+                group_id,
+            )
+            found.update(r[0] for r in rows if isinstance(r[0], str))
+        return found
+
+    def kept_withdraw(self, group_id: str, identity: str) -> list[dict[str, Any]]:
+        """Delete what every delivery queue and SSE feed keeps in ``group_id``
+        from ``identity``, whether its adapter is registered or not; the
+        payloads deleted."""
+        names = self._all(
+            "SELECT DISTINCT adapter FROM adapter_events WHERE group_id = ? ORDER BY adapter",
+            group_id,
+        )
+        rows = [
+            r for n in names for r in self.adapter_events_withdraw(str(n[0]), group_id, identity)
+        ]
+        for audience in _FEEDS:
+            rows += self.feed_withdraw(group_id, identity, audience=audience)
+        return [payload for _, payload in rows]
+
     def adapter_event_finish(self, adapter: str, seq: int) -> bool:
         """Take one queued item of ``adapter`` off the queue and remember its
         id as handled, in one transaction; ``False`` if it isn't queued."""

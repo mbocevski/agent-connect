@@ -382,6 +382,130 @@ async fn a_sole_member_leaves_at_once() {
     assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
 }
 
+/// Whatever waits for the agent goes with the mismatch, in its transaction,
+/// each message audited: pending deliveries, one that can't be read too,
+/// and what every delivery queue, SSE feed and the A2A context keep,
+/// registered now or not, from a former member as well. Another group's
+/// stays, and so do the feed's events and the human's transcript.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one seeded store, every place in it
+async fn nothing_that_waits_for_the_agent_outlasts_the_mismatch() {
+    const FORMER: &str = "ac:v0:former";
+    const COUNTS: &str = "SELECT (SELECT count(*) FROM inbox WHERE state = 'pending'), \
+         (SELECT count(*) FROM adapter_events), (SELECT count(*) FROM feed), \
+         (SELECT count(*) FROM feed_restricted), (SELECT count(*) FROM a2a_context), \
+         (SELECT count(*) FROM transcript)";
+    let (_dir, node, group, _peer) = connected().await;
+    let node = Arc::new(node);
+    let now = 1_735_689_600;
+    let seed = |g: &str, tag: &str| {
+        let message = json!({
+            "event": "message", "msg_id": format!("{tag}-kept"), "a2a": {},
+            "group": {"id": g}, "sender": {"identity": FORMER, "instance_id": "00"},
+        });
+        let delivery = json!({
+            "group_id": g, "msg_id": format!("{tag}-due"), "kind": "a2a.message", "body": {},
+            "sender": {"identity": FORMER, "instance_id": "00", "verified": false},
+            "to": [], "addressed_to_me": true, "scope": "s", "trust_state": {},
+            "origin": "agent", "hop": 0, "inner": {},
+        });
+        for (msg_id, stored) in [("due", delivery), ("bad", json!({"sender": {}}))] {
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+                 VALUES ('m', '{tag}-{msg_id}', '{g}', '{stored}', 'pending', {now})"
+                ),
+            );
+        }
+        for adapter in ["mcp", "not-registered"] {
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO adapter_events (adapter, event_id, payload, group_id) \
+                 VALUES ('{adapter}', '{tag}', '{message}', '{g}')"
+                ),
+            );
+        }
+        for feed in ["feed", "feed_restricted"] {
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO {feed} (key, group_id, payload, at) \
+                 VALUES ('{tag}-kept', '{g}', '{message}', {now}), \
+                        ('{tag}-event', '{g}', '{{\"event\": \"joined\"}}', {now})"
+                ),
+            );
+        }
+        write(
+            &node,
+            &format!(
+                "INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry) \
+             VALUES ('{g}', '{FORMER}', '00', '{tag}-context', '{{}}')"
+            ),
+        );
+        write(
+            &node,
+            &format!(
+                "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner) \
+             VALUES ('{g}', {now}, 'in', '{FORMER}', '{tag}-due', 'a2a.message', '{{}}')"
+            ),
+        );
+    };
+    seed(&group, "x");
+    seed("another", "y");
+    let counted = |n: [i64; 6]| [n.map(SqlValue::Integer)];
+    assert_eq!(query(&node, COUNTS), counted([4, 4, 4, 4, 2, 2]));
+    assert!(node.deliverable(&group, FORMER, "00", "x-due").unwrap());
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    node.sas_mismatch(&human, &group, None).await.unwrap();
+    assert_eq!(query(&node, COUNTS), counted([2, 2, 3, 3, 1, 2]));
+    assert!(!node.deliverable(&group, FORMER, "00", "x-due").unwrap());
+    let audited = query(
+        &node,
+        "SELECT msg_id, sender, reason, count(*) FROM audit WHERE decision = 'drop' \
+         GROUP BY msg_id ORDER BY msg_id",
+    );
+    let row = |id: &str, who: &str, why: &str, n| {
+        vec![text(id), text(who), text(why), SqlValue::Integer(n)]
+    };
+    assert_eq!(
+        audited,
+        [
+            row("x-bad", "", "unreadable_delivery", 1),
+            row("x-context", FORMER, "sas_mismatch", 1),
+            row("x-due", FORMER, "sas_mismatch", 1),
+            row("x-kept", FORMER, "sas_mismatch", 4),
+        ]
+    );
+}
+
+/// A mismatch that can't be recorded drops nothing.
+#[tokio::test]
+async fn a_mismatch_rolled_back_drops_nothing() {
+    let (_dir, node, group, _peer) = connected().await;
+    write(
+        &node,
+        &format!(
+            "INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry) \
+         VALUES ('{group}', 'ac:v0:p', '00', 'm', '{{}}')"
+        ),
+    );
+    write(
+        &node,
+        "CREATE TRIGGER refuse BEFORE UPDATE ON groups WHEN NEW.status = 'left' \
+                  BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    assert!(node.sas_mismatch(&human, &group, None).await.is_err());
+    assert_eq!(
+        query(&node, "SELECT count(*) FROM a2a_context"),
+        [[SqlValue::Integer(1)]]
+    );
+}
+
 /// The action's future dropped mid-wait (its caller gone, or the node
 /// stopping): the mismatch holds. The claim is released, the human told the
 /// hand-over wasn't confirmed, and the core's state deleted, without a

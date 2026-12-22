@@ -526,6 +526,11 @@ impl FollowupHost for Host<'_> {
 }
 
 impl MismatchHost for Host<'_> {
+    fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError> {
+        self.call(format!("drop_waiting:{group_id}"));
+        Ok(())
+    }
+
     fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
         self.call(format!(
             "set_policy:{group_id}:{}",

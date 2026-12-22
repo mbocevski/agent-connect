@@ -2703,6 +2703,16 @@ crate::redact::redacting_debug!(PolicyCommit {
 /// What the SAS mismatch's group action asks beyond [`FollowupHost`]: the
 /// core's commits and proposals, in the caller's transaction.
 pub trait MismatchHost: FollowupHost {
+    /// Drop everything received in the group that the agent hasn't got yet,
+    /// whoever sent it and wherever it waits (`Engine.drop_waiting`), in the
+    /// mismatch's transaction.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an adapter's that can't give back what it keeps: the
+    /// mismatch isn't recorded then.
+    fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError>;
+
     /// Build the commit of `policy`, the group's policy JCS
     /// (`client.set_policy`).
     ///
@@ -2958,7 +2968,8 @@ fn mismatch_key(group_id: &str) -> String {
 
 /// Record the SAS mismatch ([`sas_mismatch`] up to the wait), in the
 /// caller's transaction: from its commit on the group is left and out of
-/// sync, so nothing passes in either direction, whatever happens next.
+/// sync, so nothing passes in either direction, whatever happens next. That
+/// includes what was received before and the agent hasn't got yet.
 ///
 /// The owner's last instance, if anyone else is in the group, still has to
 /// hand ownership over: whom to is answered, the core's state is kept for
@@ -2986,6 +2997,7 @@ pub async fn record_mismatch<H: MismatchHost + ?Sized>(
     if new_owner.is_none() {
         propose_own_leave(host, group_id)?;
     }
+    host.drop_waiting(group_id)?;
     let data = object(vec![("confirmed", Json::Bool(false))]);
     ended(host, group_id, "left", None, data).await?;
     if new_owner.is_some() {

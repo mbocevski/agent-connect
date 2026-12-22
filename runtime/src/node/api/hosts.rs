@@ -16,9 +16,9 @@ use serde_json::Value;
 use agentconnect_core::GroupPolicy;
 use agentconnect_core::succession::SuccessionVote;
 
+use super::super::deliveries::drop_waiting_from;
 use super::super::introductions::IntroHost;
 use super::super::tx::InTx;
-use crate::deliver;
 use crate::floor::register as floor;
 use crate::introductions::{self, IntroductionsHost as _, Leaf as IntroLeaf};
 use crate::node::floor as node_floor;
@@ -29,11 +29,10 @@ use crate::rules::connections::{
     self, Audit, ConnectionsHost, Instance, JoinApproval, Leaf, Member,
 };
 use crate::rules::revoke::{QueuedRemoval, RevokeHost};
-use crate::store::a2a_context;
 use crate::store::introductions::{self as intro_store, Void};
 use crate::store::policy::{self, AuditRow};
 use crate::store::trust::AutoConnection;
-use crate::store::{inbox, invites, knocks, members, outbox};
+use crate::store::{invites, knocks, members, outbox};
 use crate::trust::Introduced;
 
 fn failure(e: crate::inbound::Failure) -> StorageError {
@@ -47,34 +46,6 @@ pub(in crate::node) struct ApiHost<'b, 'a, T: Transport + 'static, M: Timer + 's
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> ApiHost<'b, 'a, T, M> {
-    /// A `connection_ending` drop of a message `identity` sent, in the
-    /// audit log (`Engine.drop_pending_from`'s audit).
-    fn ending_audit(
-        &self,
-        tx: &mut dyn Tx,
-        group_id: &str,
-        identity: &str,
-        msg_id: &str,
-        kind: &str,
-        size: usize,
-    ) -> Result<(), StorageError> {
-        policy::audit_add(
-            tx,
-            &AuditRow {
-                group_id,
-                at: self.t.now_secs(),
-                direction: "in",
-                sender: identity,
-                msg_id,
-                kind,
-                size: i64::try_from(size).unwrap_or(i64::MAX),
-                decision: "drop",
-                reason: "connection_ending",
-            },
-            self.t.node.kept.audit,
-        )
-    }
-
     pub(in crate::node) fn new(t: &'b InTx<'a, T, M>) -> Self {
         Self {
             t,
@@ -251,55 +222,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
         identity: &str,
         held: Option<&BTreeSet<String>>,
     ) -> Result<(), StorageError> {
-        let rows: Vec<deliver::Row> = inbox::pending(tx, Some(group_id), None, None, 0)?
-            .into_iter()
-            .map(|r| deliver::Row {
-                seq: r.seq,
-                msg_id: r.msg_id,
-                group_id: r.group_id,
-                delivery: r.delivery,
-            })
-            .collect();
-        let sent = deliver::sent_by(&rows, identity, held);
-        for gone in sent.dropped {
-            inbox::set_state(tx, gone.seq, "dropped")?;
-            self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
-        }
-        // A row that can't be read is never handed over: it goes too, so it
-        // can't keep the human from cutting a sender off. Its sender, kind
-        // and size are unknown.
-        for gone in sent.unreadable {
-            inbox::set_state(tx, gone.seq, "dropped")?;
-            policy::audit_add(
-                tx,
-                &AuditRow {
-                    group_id,
-                    at: self.t.now_secs(),
-                    direction: "in",
-                    sender: "",
-                    msg_id: &gone.msg_id,
-                    kind: "",
-                    size: 0,
-                    decision: "drop",
-                    reason: "unreadable_delivery",
-                },
-                self.t.node.kept.audit,
-            )?;
-        }
-        let withdrawn = self
-            .t
-            .node
-            .withdraw(tx, group_id, identity, held)
-            .map_err(|e| StorageError::Backend(format!("withdraw refused: {e}")))?;
-        for gone in withdrawn {
-            self.ending_audit(tx, group_id, identity, &gone.msg_id, &gone.kind, gone.size)?;
-        }
-        // And the A2A adapter's context, which the node keeps for it.
-        for gone in a2a_context::withdraw(tx, group_id, identity, held)? {
-            let size = usize::try_from(gone.size).unwrap_or_default();
-            self.ending_audit(tx, group_id, identity, &gone.msg_id, gone.kind, size)?;
-        }
-        Ok(())
+        drop_waiting_from(self.t, tx, group_id, identity, held, "connection_ending")
     }
 
     /// A card held back while a connection in the group ended

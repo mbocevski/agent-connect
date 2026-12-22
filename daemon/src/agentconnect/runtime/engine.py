@@ -49,7 +49,7 @@ import re
 import secrets
 import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +65,7 @@ from agentconnect.adapter import (
     DeliveryResult,
     Event,
     GroupView,
+    KeepsInMemory,
     OutboundSend,
     Sender,
     SendReceipt,
@@ -102,6 +103,7 @@ from agentconnect.limits import (
     parse_inner,
     valid_hop,
 )
+from agentconnect.payloads import withdrawn
 from agentconnect.policy import (
     HUMAN_ONLY_KINDS,
     TERMINAL_STATES,
@@ -5637,33 +5639,73 @@ class Engine:
             return False
         return self._ending(group_id, identity, delivery.sender.instance_id) is None
 
+    def drop_waiting(self, group_id: str, reason: str) -> None:
+        """Drop everything received in the group that the agent hasn't got
+        yet, whoever sent it (a former member too) and wherever it waits,
+        each message audited with ``reason``: in the caller's transaction,
+        and while the group's members are still recorded."""
+        for row in self.store.pending_deliveries(group_id):
+            try:
+                Delivery.from_json(row.delivery or {})
+            except (KeyError, TypeError, ValueError):
+                # Never handed over, and it must not fail the whole step.
+                self.store.set_inbox_state(row.seq, "dropped")
+                self._audit_drop(
+                    group_id,
+                    "",
+                    {"msg_id": row.msg_id, "kind": "", "size": 0},
+                    "unreadable_delivery",
+                )
+        senders = self.store.waiting_senders(group_id)
+        senders.update(m.identity for m in self.store.members(group_id))
+        for adapter in self.adapters.values():
+            if isinstance(adapter, KeepsInMemory):
+                senders.update(adapter.kept_senders(group_id))
+        for sender in sorted(senders):
+            self.drop_pending_from(group_id, sender, reason=reason)
+            # What the store keeps for an adapter that isn't registered now:
+            # another start may register it.
+            for payload in self.store.kept_withdraw(group_id, sender):
+                self._audit_drop(group_id, sender, withdrawn(payload), reason)
+
+    def _audit_drop(self, group_id: str, sender: str, gone: Mapping[str, Any], reason: str) -> None:
+        self.safety.audit(
+            group_id,
+            "in",
+            sender=sender,
+            msg_id=gone["msg_id"],
+            kind=gone["kind"],
+            size=gone["size"],
+            decision=Verdict.DROP,
+            reason=reason,
+        )
+
     def drop_pending_from(
-        self, group_id: str, identity: str, instances: frozenset[str] | None = None
+        self,
+        group_id: str,
+        identity: str,
+        instances: frozenset[str] | None = None,
+        *,
+        reason: str = "connection_ending",
     ) -> None:
         """Drop the group's deliveries from ``identity`` (only from its
         ``instances``, when given) still waiting for an adapter (received
         before its connection began ending, not taken yet): in the caller's
         transaction, so none goes out after it."""
         for row in self.store.pending_deliveries(group_id):
-            self._drop_if_ending(row, (identity, instances))
+            self._drop_if_ending(row, (identity, instances), reason)
         # And what an adapter took but keeps for the agent to get later.
         for adapter in self.adapters.values():
             if not isinstance(adapter, Withdraws):
                 continue
             for gone in adapter.withdraw(group_id, identity, instances):
-                self.safety.audit(
-                    group_id,
-                    "in",
-                    sender=identity,
-                    msg_id=gone["msg_id"],
-                    kind=gone["kind"],
-                    size=gone["size"],
-                    decision=Verdict.DROP,
-                    reason="connection_ending",
-                )
+                self._audit_drop(group_id, identity, gone, reason)
 
     def _drop_if_ending(
-        self, row: InboxRow, sent_by: tuple[str, frozenset[str] | None] | None = None
+        self,
+        row: InboxRow,
+        sent_by: tuple[str, frozenset[str] | None] | None = None,
+        reason: str = "connection_ending",
     ) -> bool:
         """Drop a pending delivery whose sender's connection is ending or
         ended (:meth:`_ending`), or, with ``sent_by`` (an identity, and its
@@ -5689,7 +5731,7 @@ class Engine:
                 kind=delivery.kind,
                 size=len(json.dumps(delivery.inner)),
                 decision=Verdict.DROP,
-                reason="connection_ending",
+                reason=reason,
             )
         return True
 

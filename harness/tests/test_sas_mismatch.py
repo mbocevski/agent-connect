@@ -6,10 +6,12 @@ from __future__ import annotations
 import asyncio
 import shutil
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, override
 
 import pytest
 
+from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
+from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
 from agentconnect_harness.cluster import Cluster, Node, advance_until, status
 from agentconnect_harness.proxy import RelayProxy
@@ -219,6 +221,206 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     events = await a.api("GET", "/v0/events?after=0")
     alerts = [e["data"] for e in events["events"] if e["type"] == "sas_mismatch"]
     assert [d["transfer"] for d in alerts] == [{"new_owner": b.me, "confirmed": False}]
+
+
+async def _pair(cluster: Cluster, a: Node, *, owns: bool) -> tuple[Node, str]:
+    """``a`` and its peer in a group ``a`` owns, or the peer does."""
+    b = await cluster.node("b", host="daemon")
+    owner, other = (a, b) if owns else (b, a)
+    gid = await owner.create_group("Suspect", "")
+    await owner.idle()
+    await cluster.invite(owner, other, gid)
+    return b, gid
+
+
+def _handled(a: Node, b: Node, msg_id: str, state: str = "done") -> Callable[[], bool]:
+    def check() -> bool:
+        return a.inbox_state(b.daemon.mailbox, msg_id) == state
+
+    return check
+
+
+async def _take(node: Node, queue: Any) -> tuple[Any, list[int]]:
+    """What a session's take gets now: its lease and the messages' ids."""
+    if isinstance(node, RustNode):
+        lease, items, _more = await queue.take(wait_secs=0.0)
+        return lease, [i for i, _ in items]
+    batch = await queue.take()
+    return batch.lease, [t.delivery_id for t in batch.items]
+
+
+async def _with_a_queue(cluster: Cluster) -> Node:
+    """A node whose agent pulls from the delivery queue, itself: nothing in
+    the harness takes from it."""
+    if cluster.host == "rust":
+        a = await cluster.node("a", serve_api=True)
+        assert isinstance(a, RustNode)
+        return a
+    return await cluster.node(
+        "a",
+        serve_api=True,
+        default_adapter="mcp",
+        make_adapters=lambda _cfg, clock: [DeliveryQueue(clock)],
+    )
+
+
+def _queue_of(a: Node) -> Any:
+    if isinstance(a, RustNode):
+        assert a.native is not None
+        assert a._recording is not None
+        a._recording.cancel()
+        return a.native.delivery_queue()
+    return a.daemon.adapters["mcp"]
+
+
+@pytest.mark.parametrize("owns", [True, False], ids=["owner", "member"])
+async def test_nothing_queued_before_a_mismatch_can_be_taken_after_it(
+    cluster: Cluster, *, owns: bool
+) -> None:
+    """The agent's session holds one message and another is queued. After
+    the mismatch neither is offered again, not when the lease runs out nor
+    after a restart, and the held one can't be acknowledged."""
+    a = await _with_a_queue(cluster)
+    b, gid = await _pair(cluster, a, owns=owns)
+    queue = _queue_of(a)
+    first = b.daemon.send_message(gid, {"text": "leased"})
+    await a.wait(_handled(a, b, first))
+    lease, held = await _take(a, queue)
+    assert lease is not None
+    assert len(held) == 1
+    second = b.daemon.send_message(gid, {"text": "queued"})
+    await a.wait(_handled(a, b, second))
+    assert await a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {}) == {"status": "left"}
+    assert (await _take(a, queue))[1] == []
+    assert not queue.ack(lease, held)
+    await cluster.advance(LEASE_SECS + 1)
+    assert (await _take(a, queue))[1] == []
+    audit = (await a.api("GET", f"/v0/audit?group={gid}&after=0"))["audit"]
+    dropped = {(r["msg_id"], r["sender"]) for r in audit if r["reason"] == "sas_mismatch"}
+    assert dropped == {(first, b.me), (second, b.me)}
+    await a.restart()
+    assert (await _take(a, _queue_of(a)))[1] == []
+    # On the rust host the harness's recorder may have taken first.
+    assert a.adapter.texts(gid) == []
+
+
+async def test_an_ordinary_leave_keeps_what_was_queued(cluster: Cluster) -> None:
+    a = await _with_a_queue(cluster)
+    b, gid = await _pair(cluster, a, owns=False)
+    queue = _queue_of(a)
+    msg_id = b.daemon.send_message(gid, {"text": "before the leave"})
+    await a.wait(_handled(a, b, msg_id))
+    await a.leave(gid)
+    lease, held = await _take(a, queue)
+    assert len(held) == 1
+    assert queue.ack(lease, held) == held
+
+
+@pytest.mark.hosts("daemon")
+async def test_nothing_the_store_keeps_for_the_agent_outlasts_a_mismatch(
+    cluster: Cluster,
+) -> None:
+    """From a former member too, and for an adapter that isn't registered
+    now. A delivery that can't be read is dropped and doesn't fail the
+    mismatch; another group's messages and the group's own events stay.
+    (The node's counterpart is a unit test of the runtime crate.)"""
+    a = await cluster.node("a", serve_api=True)
+    _b, gid = await _pair(cluster, a, owns=True)
+    store, former = a.daemon.store, "ac:v0:former"
+
+    def message(group: str, msg_id: str) -> dict[str, Any]:
+        sender = {"identity": former, "instance_id": "00"}
+        return {"event": "message", "msg_id": msg_id, "sender": sender, "group": {"id": group}}
+
+    # One step, so no delivery worker sees the rows before the mismatch.
+    store.record_inbox("m", "x-bad", gid, "pending", 0, delivery={"sender": {}})
+    for group, tag in ((gid, "x"), ("another", "y")):
+        store.adapter_event_add("not-registered", tag, message(group, f"{tag}-queued"))
+        for audience in ("agent", "restricted"):
+            feed = message(group, f"{tag}-{audience}")
+            store.feed_add(f"{tag}-{audience}", group, feed, 0, audience=audience)
+    store.feed_add("x-event", gid, {"event": "joined"}, 0)
+    with store.tx():
+        a.daemon.drop_waiting(gid, "sas_mismatch")
+    assert store.inbox_state("m", "x-bad") == "dropped"
+    assert [p["msg_id"] for p in store.kept_withdraw("another", former)] == [
+        "y-queued",
+        "y-agent",
+        "y-restricted",
+    ]
+    assert store.kept_withdraw(gid, former) == []
+    assert "x-event" in str(store._all("SELECT key FROM feed WHERE group_id = ?", gid)[0][0])
+    audit = [(r["msg_id"], r["reason"]) for r in store.audit(gid) if r["sender"] in ("", former)]
+    assert audit == [
+        ("x-bad", "unreadable_delivery"),
+        ("x-queued", "sas_mismatch"),
+        ("x-agent", "sas_mismatch"),
+        ("x-restricted", "sas_mismatch"),
+    ]
+
+
+async def test_a_message_held_for_approval_cant_be_approved_after_a_mismatch(
+    cluster: Cluster,
+) -> None:
+    """Its approval is refused, after a restart as well."""
+    a = await cluster.node("a", serve_api=True)
+    b, gid = await _pair(cluster, a, owns=True)
+    changes = {"set": {"require_approval": "inbound"}}
+    await a.api("POST", f"/v0/groups/{gid}/safety", changes)
+    msg_id = b.daemon.send_message(gid, {"text": "suspect"})
+    await a.wait(_handled(a, b, msg_id, "held"))
+    (item,) = (await a.api("GET", "/v0/approvals"))["messages"]
+    await a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {})
+    for restarted in (False, True):
+        if restarted:
+            await a.restart()
+        with pytest.raises(ApiCallError) as refused:
+            await a.api("POST", f"/v0/approvals/messages/{item['hold_id']}/approve")
+        assert refused.value.status in (404, 409)
+        assert a.adapter.texts(gid) == []
+
+
+class _Later(RecordingAdapter):
+    """Its agent isn't ready: each message is to be tried again."""
+
+    ready = False
+    given: Delivery | None = None
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        if inner.kind != "a2a.message":
+            return DeliveryResult.ACK
+        self.given = inner
+        if not self.ready:
+            return DeliveryResult.RETRY
+        return await super().deliver(group, sender, to, inner)
+
+
+async def test_a_delivery_an_adapter_put_off_isnt_made_after_a_mismatch(cluster: Cluster) -> None:
+    later = _Later("later")
+    if cluster.host == "rust":
+        a = await cluster.node("a", serve_api=True, python_adapter=later)
+    else:
+        a = await cluster.node(
+            "a", serve_api=True, default_adapter=later.name, make_adapters=lambda *_: [later]
+        )
+    b, gid = await _pair(cluster, a, owns=True)
+    await b.send(gid, {"text": "suspect"})
+    await a.wait(lambda: later.given is not None)
+    await a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {})
+    later.ready = True
+    if not isinstance(a, RustNode):
+        # What an adapter that waits before it hands over asks.
+        assert later.given is not None
+        assert not a.daemon._deliverable(later.given)
+    await cluster.advance(600)  # past any backoff
+    await a.wait(lambda: bool(later.of_type("sas_mismatch")))
+    assert later.texts(gid) == []
+    await a.restart()
+    await cluster.advance(600)
+    assert later.texts(gid) == []
 
 
 async def test_a_sole_owner_just_deletes(cluster: Cluster) -> None:

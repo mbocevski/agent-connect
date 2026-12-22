@@ -1457,6 +1457,8 @@ class GroupService:
         async def body() -> str:
             if new_owner is None:
                 self._propose_own_leave(group_id)
+            # And nothing it received before that the agent hasn't got yet.
+            e.drop_waiting(group_id, "sas_mismatch")
             await self.gone(group_id, "left", keep_core=new_owner is not None, confirmed=False)
             e.store.update_group(group_id, out_of_sync=True, out_of_sync_reason="sas_mismatch")
             data: dict[str, Any] = {"epoch": current}

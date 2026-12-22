@@ -2708,10 +2708,14 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
     async def drop_holds(group_id: str) -> None:
         rec.call(f"drop_group_holds:{group_id}")
 
+    def drop_waiting(group_id: str, _reason: str) -> None:
+        rec.call(f"drop_waiting:{group_id}")
+
     async def apply(_path: str, body: Callable[[], Coroutine[Any, Any, str]]) -> str:
         return await body()
 
     e._apply = apply
+    e.drop_waiting = drop_waiting
     e.store.group = group
     client.epoch = epoch
     client.policy = policy

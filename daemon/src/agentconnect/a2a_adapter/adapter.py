@@ -536,6 +536,11 @@ class A2AAdapter:
             for e in gone
         ]
 
+    def kept_senders(self, group_id: str) -> set[str]:
+        """Whose messages are kept as context in ``group_id``
+        (:class:`~agentconnect.adapter.KeepsInMemory`)."""
+        return {str(entry["sender"]) for _, entry in self._context.get(group_id, ())}
+
     def _local_message(self, d: Delivery) -> Message:
         peer = convert.parse_message(d.body)
         msg = Message(role=Role.ROLE_USER, message_id=message_id(d), context_id=d.group_id)
