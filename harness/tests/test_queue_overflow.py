@@ -64,8 +64,10 @@ async def test_a_member_that_lost_only_application_messages_stays_in_step(
     (gap,) = b.adapter.of_type("application_gap")
     assert gap.data["epoch"] == epoch
     assert not held(b, gid)["out_of_sync"]
-    missed = b.adapter.texts(gid)
-    assert 0 < len(missed) < 40
+    # The event and the messages that fit reach the adapter on their own ways:
+    # the event may be first.
+    missed = await b.wait_texts(gid, 1)
+    assert len(missed) < 40
     # It reads what comes next, in the new epoch.
     a.daemon.send_message(gid, {"text": "after the gap"})
     await b.adapter.wait_for(lambda: "after the gap" in b.adapter.texts(gid))

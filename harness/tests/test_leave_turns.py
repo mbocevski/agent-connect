@@ -84,6 +84,8 @@ async def test_a_new_leave_of_a_member_that_came_back_waits_its_turns(cluster: C
     await c.daemon.accept_invite(invite["url"], rejoin=gid)
     for n in (a, b):
         await n.wait(lambda n=n: c.me in _listed(n, gid))
+    # They list it from the commit that adds it; c joins by the Welcome, later.
+    await c.wait(lambda: _info(c, gid)["status"] == "active")
     await cluster.settle(gid, a.epoch(gid))
     a.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
     await cluster.advance(10 * LEAVE_COMMIT_GRACE_SECS)
