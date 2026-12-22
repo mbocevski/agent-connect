@@ -54,11 +54,12 @@ def _dispatchers() -> int:
     return ac._native._node_dispatchers_for_testing()
 
 
-def _start(node: ac.Node, *adapters: object, deliveries: bool = False) -> None:
+def _start(node: ac.Node, *adapters: object, deliveries: bool = False, sse: bool = False) -> None:
     node.start(
         rules_active=False,
         serves_restricted=False,
         deliveries=deliveries,
+        sse=sse,
         adapters=cast("Any", list(adapters)),
     )
 
@@ -150,6 +151,24 @@ async def test_two_adapters_of_one_name_are_refused_the_queues_included(tmp_path
     assert _dispatchers() == 0
     _start(node, Face("a"), deliveries=True)
     await node.stop()
+
+
+@pytest.mark.parametrize("name", ["sse", "restricted-sse"])
+@pytest.mark.parametrize("sse", [False, True])
+async def test_an_adapter_named_as_the_nodes_own_sse_hub_is_refused(
+    tmp_path: Path, name: str, sse: bool
+) -> None:
+    """The event stream reads the node's own hubs only, so a Python adapter
+    under one of their names would take the messages and stream nothing: it
+    is refused whether or not the node starts its hubs, and the node starts
+    as it was."""
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match=f"adapter '{name}'.*sse=True"):
+        _start(node, Face(name), sse=sse)
+    assert _dispatchers() == 0
+    _start(node, Face("a"), deliveries=True, sse=True)
+    await node.stop()
+    assert _dispatchers() == 0
 
 
 def test_adapters_need_the_hosts_running_loop(tmp_path: Path) -> None:

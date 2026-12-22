@@ -2,8 +2,8 @@
 //! `/v0/groups/{gid}/transcript` and `/v0/events` as JSON (`ApiServer._status`,
 //! `_list_groups`, `_audit`, `_transcript`, `_events`).
 //!
-//! The event stream (`Accept: text/event-stream`) isn't served by the node
-//! yet: such a request answers `501 not_ported`.
+//! `/v0/events` with `Accept: text/event-stream` is the event stream, from
+//! the node's SSE hub ([`crate::sse`]).
 
 use std::sync::Arc;
 
@@ -296,6 +296,39 @@ mod stream_tests {
         assert!(none.is_none());
         let (_, other) = open_from(&router, "/v0/events", &agent, &from(1001)).await;
         assert!(other.is_some(), "another user of the token opens one");
+    }
+
+    /// A clone of a router is the same router: a stream opened through either
+    /// counts against both caps, the token's and the OS user's, and one
+    /// closed makes room through either.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_through_a_routers_clone_counts_against_the_same_caps() {
+        use crate::api_server::router::MAX_STREAMS_PER_PEER;
+        let (_dir, router, _group, agent, human) = served(false);
+        let handles = [router.clone(), router];
+        let user = Conn {
+            peer: Some(1000),
+            ..MAIN
+        };
+        for (cap, conn, token) in [
+            (MAX_STREAMS, &MAIN, &agent),
+            (MAX_STREAMS_PER_PEER, &user, &human),
+        ] {
+            let mut held = Vec::new();
+            for i in 0..cap {
+                let (_, streamed) = open_from(&handles[i % 2], "/v0/events", token, conn).await;
+                held.push(streamed.expect("a stream"));
+            }
+            for handle in &handles {
+                let (refused, none) = open_from(handle, "/v0/events", token, conn).await;
+                assert_eq!(code(&refused), (503, "busy".into()));
+                assert!(none.is_none());
+            }
+            // Opened through the first handle, its place taken through the other.
+            drop(held.remove(0));
+            let (_, again) = open_from(&handles[1], "/v0/events", token, conn).await;
+            assert!(again.is_some(), "one closed makes room");
+        }
     }
 
     /// Without the hub among the node's adapters the stream answers 409

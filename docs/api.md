@@ -254,6 +254,8 @@ inbound queue and retries, so nothing is lost in that gap. The stream is at
 least once: treat `msg_id` and `event_id` as idempotency keys. A client
 that resumes from before the window first gets an `sse_gap` event (`group` is
 `null`; `data.missed_through` is the last id that is gone) and should re-sync.
+[sdk.md](sdk.md) does that for you. Messages and events are each ordered per
+group, and the two are independent of each other.
 
 On the Rust runtime (ADR-011) one token holds at most 4 event streams at
 once, each scope's own (the agent's, the human's, the restricted tier's),
@@ -266,8 +268,6 @@ has waited 30 seconds. The Python runtime counts streams only among a
 token's requests in flight (48 with the agent token, 16 with the human
 token) and, in the separate-OS-user mode, 16 per OS user, and waits on a
 write for as long as the client lets it.
-[sdk.md](sdk.md) does that for you. Messages and events are each ordered per
-group, and the two are independent of each other.
 
 ## Routes
 

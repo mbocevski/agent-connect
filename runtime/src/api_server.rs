@@ -427,7 +427,6 @@ fn now_ms(timer: &impl Timer) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// How reading a request ended short of its answer.
 /// What a request's route answered: an answer to write, or a stream to
 /// write its frames, `past` when the client had sent bytes past its
 /// request (it left, as the Python's buffered `reader.read(1)` sees it).
@@ -436,6 +435,7 @@ enum Reply {
     Stream(Streamed, bool),
 }
 
+/// How reading a request ended short of its answer.
 enum Cut {
     /// Answer this.
     Answer(Answer),
