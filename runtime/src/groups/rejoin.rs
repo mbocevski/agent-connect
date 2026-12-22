@@ -41,11 +41,6 @@ pub trait RejoinHost: FollowupHost {
     /// The store's.
     fn sas_state_ended(&self, group_id: &str) -> Result<(), GroupError>;
 
-    /// The group's safety state is forgotten once the transaction commits
-    /// (`Safety.forget_group`); never the core's MLS state, which is the new
-    /// membership's.
-    fn forget_safety_later(&self, group_id: &str);
-
     /// Forget the introductions this instance received in the group
     /// (`Store.forget_group_introductions`).
     ///
@@ -64,12 +59,13 @@ pub trait RejoinHost: FollowupHost {
 }
 
 /// The per-group keys a rejoin forgets beside the leave's.
-const REJOIN_KEYS: [&str; 5] = [
+const REJOIN_KEYS: [&str; 6] = [
     "close_pending",
     "card_held",
     "trigger_from",
     "trigger_hop",
     "trigger_msg",
+    "sas_mismatch",
 ];
 
 /// The keys of a leave under way (`_end_leave`).

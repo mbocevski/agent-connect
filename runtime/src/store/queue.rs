@@ -11,6 +11,8 @@
 //! remembers the highest `seq` it dropped, so a consumer resuming from
 //! before it learns it missed some.
 
+use std::collections::BTreeSet;
+
 use super::{int, kv, opt_text, t, text};
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::{self, Json};
@@ -253,6 +255,51 @@ pub fn withdraw(
         done(tx, *seq)?;
     }
     Ok(out)
+}
+
+/// Whoever sent something in `group_id` that still waits for the agent: a
+/// pending delivery, or a message the delivery queues, the SSE feeds or the
+/// A2A adapter's context keep. A row that can't be read names nobody.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn waiting_senders(tx: &dyn Tx, group_id: &str) -> Result<BTreeSet<String>, StorageError> {
+    let rows = tx.query(
+        "SELECT json_extract(delivery, '$.sender.identity') FROM inbox \
+         WHERE group_id = ? AND state = 'pending' AND json_valid(delivery) \
+         UNION SELECT json_extract(payload, '$.sender.identity') FROM adapter_events \
+         WHERE group_id = ? AND json_valid(payload) \
+         UNION SELECT json_extract(payload, '$.sender.identity') FROM feed \
+         WHERE group_id = ? AND json_valid(payload) \
+         UNION SELECT json_extract(payload, '$.sender.identity') FROM feed_restricted \
+         WHERE group_id = ? AND json_valid(payload) \
+         UNION SELECT sender FROM a2a_context WHERE group_id = ?",
+        &std::array::from_fn::<_, 5, _>(|_| t(group_id)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|mut r| match r.swap_remove(0) {
+            SqlValue::Text(who) => Some(who),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The adapters messages of `group_id` are queued for, registered now or
+/// not.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn queued_for(tx: &dyn Tx, group_id: &str) -> Result<Vec<String>, StorageError> {
+    tx.query(
+        "SELECT DISTINCT adapter FROM adapter_events WHERE group_id = ? ORDER BY adapter",
+        &[t(group_id)],
+    )?
+    .iter()
+    .map(|r| text(&r[0], "adapter_events.adapter"))
+    .collect()
 }
 
 /// Take one queued item of `adapter` off the queue and remember its id as

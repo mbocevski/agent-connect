@@ -1952,6 +1952,11 @@ pub trait FollowupHost: MemberHost {
     /// state and its MLS state in the core (`gone`'s deferred `forget`).
     fn forget_group_later(&self, group_id: &str);
 
+    /// The group's safety state alone is forgotten once the transaction
+    /// commits (`Safety.forget_group`), the core's MLS state kept: it is a
+    /// new membership's, or a hand-over still needs it.
+    fn forget_safety_later(&self, group_id: &str);
+
     /// Queue an outbox row (`_enqueue`).
     ///
     /// # Errors
@@ -2435,6 +2440,19 @@ pub async fn gone<H: FollowupHost + ?Sized>(
     cause: Option<&str>,
     data: Json,
 ) -> Result<(), GroupError> {
+    ended(host, group_id, kind, cause, data).await?;
+    host.forget_group_later(group_id);
+    Ok(())
+}
+
+/// [`gone`] but for what is forgotten once the transaction commits.
+async fn ended<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    kind: &str,
+    cause: Option<&str>,
+    data: Json,
+) -> Result<(), GroupError> {
     host.update_group(group_id, &[("status", Json::String(kind.into()))])?;
     host.drop_group_holds(group_id).await?;
     // Who was in it, kept for a rejoin's check of its inviter (SPEC §9.1).
@@ -2453,9 +2471,7 @@ pub async fn gone<H: FollowupHost + ?Sized>(
         host.kv_delete(&format!("{key}/{group_id}"))?;
     }
     close_invites(host, group_id, false)?;
-    host.emit(group_id, kind, cause, data).await?;
-    host.forget_group_later(group_id);
-    Ok(())
+    host.emit(group_id, kind, cause, data).await
 }
 
 /// Queue `group.delete` (`release`, SPEC §8.3): this instance was the
@@ -2687,6 +2703,16 @@ crate::redact::redacting_debug!(PolicyCommit {
 /// What the SAS mismatch's group action asks beyond [`FollowupHost`]: the
 /// core's commits and proposals, in the caller's transaction.
 pub trait MismatchHost: FollowupHost {
+    /// Drop everything received in the group that the agent hasn't got yet,
+    /// whoever sent it and wherever it waits (`Engine.drop_waiting`), in the
+    /// mismatch's transaction.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an adapter's that can't give back what it keeps: the
+    /// mismatch isn't recorded then.
+    fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError>;
+
     /// Build the commit of `policy`, the group's policy JCS
     /// (`client.set_policy`).
     ///
@@ -2718,10 +2744,6 @@ pub trait HandOverHost {
     /// Merge the pending commit the relay took (`confirm_pending_commit`);
     /// a failure leaves it pending.
     fn confirm_pending_commit(&self, group_id: &str, msg_id: &str);
-
-    /// Drop the pending commit (`discard_pending_commit`); a failure is
-    /// ignored.
-    fn discard_pending_commit(&self, group_id: &str);
 
     /// The group's policy as the core holds it now (`client.policy`).
     ///
@@ -2812,15 +2834,6 @@ fn next_owner<H: MismatchHost + ?Sized>(
     Ok(keyed.first().map(|(_, m)| identity(m)))
 }
 
-/// An ownership hand-over and whether the relay took it (`transfer`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Transfer {
-    /// Who the owner handed over to.
-    pub new_owner: String,
-    /// Whether the policy now names them.
-    pub confirmed: bool,
-}
-
 /// An ownership hand-over to send: whom it names, and the commit the core
 /// built for it with its message id, if the core built one.
 #[derive(Clone, PartialEq)]
@@ -2837,37 +2850,35 @@ crate::redact::redacting_debug!(HandOver {
     hidden: [built],
 });
 
-/// Commit `owner = the next owner` (`transfer_ownership` up to its send):
-/// `None` for a sole member. The commit is the core's pending one until
-/// [`settle_hand_over`] confirms or discards it.
-///
-/// # Errors
-///
-/// The core's, reading the policy before the hand-over.
-fn build_hand_over<H: MismatchHost + ?Sized>(
+/// Commit `owner = new_owner` (`transfer_ownership` up to its send). The
+/// commit is the core's pending one until [`settle_hand_over`] confirms it,
+/// or the group's state is deleted with it. One that can't be built isn't
+/// sent: the mismatch is recorded by now, so nothing here undoes it.
+pub fn build_hand_over<H: MismatchHost + ?Sized>(
     host: &H,
-    group: &crate::store::GroupRow,
-) -> Result<Option<HandOver>, GroupError> {
-    let Some(new_owner) = next_owner(host, group)? else {
-        return Ok(None);
+    group_id: &str,
+    new_owner: &str,
+) -> HandOver {
+    let mut hand_over = HandOver {
+        new_owner: new_owner.to_owned(),
+        built: None,
     };
-    let group_id = group.group_id.as_str();
-    let mut policy = host.policy(group_id)?;
-    set(&mut policy, "owner", Json::String(new_owner.clone()));
+    let Ok(mut policy) = host.policy(group_id) else {
+        return hand_over;
+    };
     let admins = match policy.get("admins") {
         None => Vec::new(),
-        Some(a) => iterated(a).ok_or_else(|| not_iterable("the admins"))?,
+        Some(a) => match iterated(a) {
+            Some(admins) => admins,
+            None => return hand_over,
+        },
     };
-    let kept: Vec<Json> = admins
-        .into_iter()
-        .filter(|a| *a != Json::String(new_owner.clone()))
-        .collect();
+    let owner = Json::String(new_owner.to_owned());
+    let kept: Vec<Json> = admins.into_iter().filter(|a| *a != owner).collect();
+    set(&mut policy, "owner", owner);
     set(&mut policy, "admins", Json::Array(kept));
     let Ok(out) = host.set_policy(group_id, &crate::send::canonical(&policy)) else {
-        return Ok(Some(HandOver {
-            new_owner,
-            built: None,
-        }));
+        return hand_over;
     };
     let env = object(vec![
         ("v", Json::Number(0.into())),
@@ -2882,39 +2893,28 @@ fn build_hand_over<H: MismatchHost + ?Sized>(
             Json::String(agentconnect_core::encoding::b64(&out.commit)),
         ),
     ]);
-    Ok(Some(HandOver {
-        new_owner,
-        built: Some((env, out.msg_id)),
-    }))
+    hand_over.built = Some((env, out.msg_id));
+    hand_over
 }
 
 /// Send a hand-over and wait, bounded, for the relay (`transfer_ownership`
-/// from its send): whether it landed. One the relay took is merged; one the
-/// policy then doesn't show is discarded. Nothing here needs a transaction:
-/// the caller holds none across the wait.
+/// from its send): whether it landed. One the relay took is merged; any
+/// other goes with the group's state, which the caller deletes. Nothing here
+/// needs a transaction: the caller holds none across the wait.
 pub async fn settle_hand_over<H: HandOverHost + ?Sized>(
     host: &H,
     group_id: &str,
     hand_over: &HandOver,
-) -> Transfer {
-    let mut transfer = Transfer {
-        new_owner: hand_over.new_owner.clone(),
-        confirmed: false,
-    };
+) -> bool {
     let Some((env, msg_id)) = &hand_over.built else {
-        return transfer;
+        return false;
     };
     if host.send_within(env, msg_id, TRANSFER_TIMEOUT_SECS).await {
         // Accepted; the fan-out echo may already have merged it.
         host.confirm_pending_commit(group_id, msg_id);
     }
-    transfer.confirmed = host
-        .core_policy(group_id)
-        .is_ok_and(|p| p.get("owner") == Some(&Json::String(transfer.new_owner.clone())));
-    if !transfer.confirmed {
-        host.discard_pending_commit(group_id);
-    }
-    transfer
+    host.core_policy(group_id)
+        .is_ok_and(|p| p.get("owner") == Some(&Json::String(hand_over.new_owner.clone())))
 }
 
 /// Queue this instance's leave proposal when SPEC 9.2 allows one
@@ -2960,74 +2960,51 @@ fn core_epoch<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> i64 {
     host.epoch(group_id).unwrap_or(0)
 }
 
-/// What the SAS mismatch's group action does after its checks, before any
-/// wait: the group, its epoch, and the owner's last instance's hand-over.
-/// Only [`prepare_mismatch`], which takes the human's proof, makes one, so
-/// [`finish_mismatch`] leaves only a group the human acted on.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MismatchPlan {
-    /// The group.
-    pub(crate) group_id: String,
-    /// The core's epoch when the human acted.
-    pub(crate) epoch: i64,
-    /// The hand-over to send first, if this is the owner's last instance
-    /// and anyone else is in the group.
-    pub(crate) hand_over: Option<HandOver>,
+/// Where a mismatch waits for its hand-over in `kv`: the `sas_mismatch`
+/// event to raise once the wait is over.
+fn mismatch_key(group_id: &str) -> String {
+    format!("sas_mismatch/{group_id}")
 }
 
-/// The SAS mismatch's checks and its hand-over's build ([`sas_mismatch`]
-/// up to the wait), in the caller's transaction.
+/// Record the SAS mismatch ([`sas_mismatch`] up to the wait), in the
+/// caller's transaction: from its commit on the group is left and out of
+/// sync, so nothing passes in either direction, whatever happens next. That
+/// includes what was received before and the agent hasn't got yet.
+///
+/// The owner's last instance, if anyone else is in the group, still has to
+/// hand ownership over: whom to is answered, the core's state is kept for
+/// it, and [`finish_mismatch`] ends the action. For anyone else the action
+/// is done: this instance's leave is proposed and `sas_mismatch` told.
 ///
 /// # Errors
 ///
 /// `not_found` for a group that isn't active; the store's or the core's.
-pub fn prepare_mismatch<H: MismatchHost + ?Sized>(
+pub async fn record_mismatch<H: MismatchHost + ?Sized>(
     _human: &Human<'_>,
     host: &H,
     group_id: &str,
-) -> Result<MismatchPlan, GroupError> {
+    run: Option<&str>,
+) -> Result<Option<String>, GroupError> {
     let group = PolicyHost::group(host, group_id)?
         .filter(|g| g.status == "active")
         .ok_or_else(|| GroupError::Refused(refused("not_found", "no such active group")))?;
     let epoch = core_epoch(host, group_id);
-    let hand_over = if is_last_owner_instance(host, &group)? {
-        build_hand_over(host, &group)?
+    let new_owner = if is_last_owner_instance(host, &group)? {
+        next_owner(host, &group)?
     } else {
         None
     };
-    Ok(MismatchPlan {
-        group_id: group_id.to_owned(),
-        epoch,
-        hand_over,
-    })
-}
-
-/// The SAS mismatch's leave ([`sas_mismatch`] after the wait), in the
-/// caller's transaction: this instance proposes its own leave unless a
-/// hand-over didn't land, leaves at once, the group out of sync, and
-/// `sas_mismatch` is told. `"left"`.
-///
-/// # Errors
-///
-/// The store's or the core's.
-pub async fn finish_mismatch<H: MismatchHost + ?Sized>(
-    host: &H,
-    plan: &MismatchPlan,
-    transfer: Option<&Transfer>,
-    run: Option<&str>,
-) -> Result<&'static str, GroupError> {
-    let group_id = plan.group_id.as_str();
-    if transfer.is_none_or(|t| t.confirmed) {
+    if new_owner.is_none() {
         propose_own_leave(host, group_id)?;
     }
-    gone(
-        host,
-        group_id,
-        "left",
-        None,
-        object(vec![("confirmed", Json::Bool(false))]),
-    )
-    .await?;
+    host.drop_waiting(group_id)?;
+    let data = object(vec![("confirmed", Json::Bool(false))]);
+    ended(host, group_id, "left", None, data).await?;
+    if new_owner.is_some() {
+        host.forget_safety_later(group_id);
+    } else {
+        host.forget_group_later(group_id);
+    }
     host.update_group(
         group_id,
         &[
@@ -3035,34 +3012,78 @@ pub async fn finish_mismatch<H: MismatchHost + ?Sized>(
             ("out_of_sync_reason", Json::String("sas_mismatch".into())),
         ],
     )?;
-    let mut data = vec![("epoch", Json::Number(plan.epoch.into()))];
+    let mut data = vec![("epoch", Json::Number(epoch.into()))];
     if let Some(run) = run {
         data.push(("run", Json::String(run.into())));
     }
-    if let Some(t) = transfer {
-        data.push((
-            "transfer",
-            object(vec![
-                ("new_owner", Json::String(t.new_owner.clone())),
-                ("confirmed", Json::Bool(t.confirmed)),
-            ]),
-        ));
+    if let Some(new_owner) = &new_owner {
+        data.push(("transfer", transfer(new_owner, false)));
+        host.kv_set(
+            &mismatch_key(group_id),
+            &crate::pyjson::dumps(&object(data)),
+        )?;
+    } else {
+        host.emit(group_id, "sas_mismatch", None, object(data))
+            .await?;
     }
-    host.emit(group_id, "sas_mismatch", None, object(data))
-        .await?;
-    Ok("left")
+    Ok(new_owner)
+}
+
+/// The event's account of a hand-over: whom to, and whether it landed.
+fn transfer(new_owner: &str, confirmed: bool) -> Json {
+    object(vec![
+        ("new_owner", Json::String(new_owner.into())),
+        ("confirmed", Json::Bool(confirmed)),
+    ])
+}
+
+/// End a mismatch recorded before its hand-over (`finish_mismatch`), in the
+/// caller's transaction: this instance's leave is proposed if the hand-over
+/// landed (`confirmed`), `sas_mismatch` is told and the core's state goes.
+/// Nothing if it was ended already, or the group was joined again meanwhile.
+///
+/// It takes no proof of the human: only [`record_mismatch`], which does,
+/// leaves something to end.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn finish_mismatch<H: MismatchHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    confirmed: bool,
+) -> Result<(), GroupError> {
+    let key = mismatch_key(group_id);
+    let Some(kept) = host.kv(&key)?.filter(|k| !k.is_empty()) else {
+        return Ok(());
+    };
+    let corrupt = || GroupError::Corrupt(format!("kv: {key}"));
+    let mut data =
+        crate::pyjson::loads(kept.as_bytes(), crate::limits::MAX_DEPTH).map_err(|_| corrupt())?;
+    let new_owner = match data.get("transfer").and_then(|t| t.get("new_owner")) {
+        Some(Json::String(new_owner)) => new_owner.clone(),
+        _ => return Err(corrupt()),
+    };
+    set(&mut data, "transfer", transfer(&new_owner, confirmed));
+    if confirmed {
+        propose_own_leave(host, group_id)?;
+    }
+    host.kv_delete(&key)?;
+    host.emit(group_id, "sas_mismatch", None, data).await?;
+    host.forget_group_later(group_id);
+    Ok(())
 }
 
 /// **Human-only**: the codes of a SAS run differ, or the human took the
 /// mismatch action (`sas_mismatch`, SPEC 11.5): the group view may be
-/// forked. Always accepted for an active group: the owner's last instance
-/// first hands ownership over (bounded); this instance proposes its own
-/// leave unless a hand-over didn't land; then it leaves at once, the group
-/// out of sync, and `sas_mismatch` is told. `"left"`.
+/// forked. Always accepted for an active group. The group is left and out
+/// of sync at once; then the owner's last instance hands ownership over
+/// (bounded), this instance proposes its own leave unless a hand-over didn't
+/// land, and `sas_mismatch` is told. `"left"`.
 ///
-/// It is [`prepare_mismatch`], [`settle_hand_over`] and
+/// It is [`record_mismatch`], [`build_hand_over`], [`settle_hand_over`] and
 /// [`finish_mismatch`] in turn, over one host; a host whose writes are a
-/// transaction runs the three apart, with none held across the wait.
+/// transaction runs them apart, with none held across the wait.
 ///
 /// It leaves the group and drops its state, so it takes the human's proof
 /// ([`Human`], which only the human's token gives): an agent's request or a
@@ -3084,12 +3105,12 @@ pub async fn sas_mismatch<H: MismatchHost + HandOverHost + ?Sized>(
     group_id: &str,
     run: Option<&str>,
 ) -> Result<&'static str, GroupError> {
-    let plan = prepare_mismatch(human, host, group_id)?;
-    let transfer = match &plan.hand_over {
-        Some(hand_over) => Some(settle_hand_over(host, group_id, hand_over).await),
-        None => None,
-    };
-    finish_mismatch(host, &plan, transfer.as_ref(), run).await
+    if let Some(new_owner) = record_mismatch(human, host, group_id, run).await? {
+        let hand_over = build_hand_over(host, group_id, &new_owner);
+        let confirmed = settle_hand_over(host, group_id, &hand_over).await;
+        finish_mismatch(host, group_id, confirmed).await?;
+    }
+    Ok("left")
 }
 
 #[cfg(test)]

@@ -236,6 +236,17 @@ class Withdraws(Protocol):
         ...
 
 
+@runtime_checkable
+class KeepsInMemory(Protocol):
+    """A :class:`Withdraws` adapter that keeps messages itself, not in the
+    runtime's store. When everything from a group is withdrawn, the daemon
+    asks it whose messages those are."""
+
+    def kept_senders(self, group_id: str) -> Collection[str]:
+        """The identities whose messages in ``group_id`` it keeps."""
+        ...
+
+
 # group_id, body, to, kind, reply_to, addressee -> msg_id (a SendReceipt)
 OutboundSend = Callable[..., Awaitable[str]]
 

@@ -10,6 +10,7 @@
 //! §10.4's gate is [`gated`](crate::gated::gated): a policy the core can't
 //! read holds the group's deliveries.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use agentconnect_core::encoding::b64_decode;
 use super::adapters::{Adapters, view};
 use super::decide;
 use super::inbound::stopped;
+use super::tx::InTx;
 use super::{ClockRef, Node, lock};
 use crate::deliver::{self, Cursors, Handed, Member, Row};
 use crate::inbound::{BoxFuture, Failure};
@@ -25,7 +27,8 @@ use crate::limits::MAX_PAYLOAD_DEPTH;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json, truthy};
 use crate::store::policy::{AuditRow, audit_add};
-use crate::store::{groups, inbox, kv, members, membership, tasks};
+use crate::store::queue::{self, Audience};
+use crate::store::{a2a_context, groups, inbox, kv, members, membership, tasks};
 
 /// The longest a waiting adapter's check waits for the store
 /// ([`Node::deliverable`]): it is called on the host's event loop, so its
@@ -100,6 +103,126 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             deliverable_in(&*tx, group_id, identity, instance, msg_id)
         })
     }
+}
+
+/// Drop what `identity` (only its `held` instances, when given) sent to
+/// `group_id` that the agent may still get, each message audited with
+/// `reason`, in the caller's transaction: the pending deliveries (a row
+/// whose delivery can't be read goes too, whoever sent it, as
+/// `unreadable_delivery`: it is never handed over, and must not keep the
+/// human from cutting a sender off), what the registered adapters kept
+/// ([`Node::withdraw`]), and the A2A adapter's context, which the node
+/// keeps for it. A refusal rolls the whole step back.
+pub(super) fn drop_waiting_from<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    held: Option<&BTreeSet<String>>,
+    reason: &str,
+) -> Result<(), StorageError> {
+    let audit =
+        |tx: &mut dyn Tx, sender: &str, msg_id: &str, kind: &str, size: i64, reason: &str| {
+            let row = AuditRow {
+                group_id,
+                at: t.now_secs(),
+                direction: "in",
+                sender,
+                msg_id,
+                kind,
+                size,
+                decision: "drop",
+                reason,
+            };
+            audit_add(tx, &row, t.node.kept.audit)
+        };
+    let chars = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let rows: Vec<Row> = inbox::pending(tx, Some(group_id), None, None, 0)?
+        .into_iter()
+        .map(|r| Row {
+            seq: r.seq,
+            msg_id: r.msg_id,
+            group_id: r.group_id,
+            delivery: r.delivery,
+        })
+        .collect();
+    let sent = deliver::sent_by(&rows, identity, held);
+    for gone in sent.dropped {
+        inbox::set_state(tx, gone.seq, "dropped")?;
+        audit(
+            tx,
+            identity,
+            &gone.msg_id,
+            &gone.kind,
+            chars(gone.size),
+            reason,
+        )?;
+    }
+    for gone in sent.unreadable {
+        inbox::set_state(tx, gone.seq, "dropped")?;
+        audit(tx, "", &gone.msg_id, "", 0, "unreadable_delivery")?;
+    }
+    let withdrawn = t
+        .node
+        .withdraw(tx, group_id, identity, held)
+        .map_err(|e| StorageError::Backend(format!("withdraw refused: {e}")))?;
+    for gone in withdrawn {
+        audit(
+            tx,
+            identity,
+            &gone.msg_id,
+            &gone.kind,
+            chars(gone.size),
+            reason,
+        )?;
+    }
+    for gone in a2a_context::withdraw(tx, group_id, identity, held)? {
+        audit(tx, identity, &gone.msg_id, gone.kind, gone.size, reason)?;
+    }
+    Ok(())
+}
+
+/// Drop everything from `group_id` that the agent may still get
+/// (`Engine.drop_waiting`), whoever sent it, a former member included, in
+/// the caller's transaction: [`drop_waiting_from`] each sender, and then
+/// what the store keeps for an adapter that isn't registered now (another
+/// start may register it). Called while the group's members are still
+/// recorded.
+pub(super) fn drop_waiting<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    reason: &str,
+) -> Result<(), StorageError> {
+    let mut senders = queue::waiting_senders(tx, group_id)?;
+    senders.extend(members::of(tx, group_id)?.into_iter().map(|m| m.identity));
+    let names = queue::queued_for(tx, group_id)?;
+    for sender in &senders {
+        drop_waiting_from(t, tx, group_id, sender, None, reason)?;
+        let mut left = Vec::new();
+        for name in &names {
+            left.extend(queue::withdraw(tx, name, group_id, sender, None)?);
+        }
+        for audience in [Audience::Agent, Audience::Restricted] {
+            left.extend(queue::feed_withdraw(tx, audience, group_id, sender, None)?);
+        }
+        for (_, payload) in left {
+            let gone = crate::payloads::withdrawn(&payload);
+            let row = AuditRow {
+                group_id,
+                at: t.now_secs(),
+                direction: "in",
+                sender,
+                msg_id: &gone.msg_id,
+                kind: &gone.kind,
+                size: i64::try_from(gone.size).unwrap_or(i64::MAX),
+                decision: "drop",
+                reason,
+            };
+            audit_add(tx, &row, t.node.kept.audit)?;
+        }
+    }
+    Ok(())
 }
 
 /// The delivery workers' host over the node.

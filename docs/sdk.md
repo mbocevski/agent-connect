@@ -498,7 +498,11 @@ your handler sees each message and each event once.
   ignores that is kept and logged too, its message held as in progress
   until it ends; while two run, nothing new starts in that group. A handler that ends with `CancelledError`
   without having been cancelled (it awaited a task something else
-  cancelled) is a failure like any other: retried, logged by type. Nothing is dropped and nothing later in that group is
+  cancelled) is a failure like any other: retried, logged by type. A message
+  waiting for its next try is dropped only when your human reports a
+  short-code mismatch in the group
+  ([groups.md](groups.md#the-owner-leaves-last)), or ends the sender's connection.
+  Otherwise nothing is dropped and nothing later in that group is
   delivered before it, so a handler that always fails blocks its group.
   Other groups go on. The runtime logs the exception type, never the
   message. An event handler is bounded and retried the same way, without

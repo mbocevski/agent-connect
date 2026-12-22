@@ -3069,6 +3069,11 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   SHOULD send a leave proposal first). A sole member only deletes its
   state. The mismatch action offered from a waiting run or at a warning
   count of 2 leads here too.
+  The instance MUST record durably that it left before it waits for that
+  confirmation. From then on it neither sends to the group nor passes on
+  anything from it, and a stop or a crash during the wait undoes nothing:
+  at the next start it deletes the group's state and raises the alert, with
+  the transfer as not confirmed.
 - A mismatch means the views may be forked. A transfer from a forked view
   only reaches that view: the real group then keeps the departed instance
   as its owner, no policy change or removal of it can pass, and its members

@@ -112,9 +112,7 @@ async def test_a_leave_proposal_queued_as_a_frame_hears_unknown_group_too(
 ) -> None:
     (_, b), gid = await group(2)
     malicious_relay(b).fail_next("send", "unknown_group", kind="proposal")
-    group_row = b.daemon.store.group(gid)
-    assert group_row is not None
-    b.daemon.groups._propose_own_leave(group_row)
+    b.daemon.groups._propose_own_leave(gid)
     await b.adapter.wait_for(lambda: bool(b.adapter.of_type("out_of_sync")))
     await b.idle()
     assert b.daemon.group_info(gid)["out_of_sync_reason"] == "unknown_group"

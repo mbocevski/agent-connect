@@ -73,7 +73,7 @@ async def test_await_epoch_can_be_cancelled_during_its_cleanup(
 async def test_ownership_transfer_can_be_cancelled_during_its_cleanup(
     group: GroupFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (a, _b), gid = await group(2)
+    (a, b), gid = await group(2)
     await a.idle()
     stub = Stubborn()
     real = a.daemon._request
@@ -90,14 +90,14 @@ async def test_ownership_transfer_can_be_cancelled_during_its_cleanup(
     sleeping(monkeypatch, a, daemon_mod.TRANSFER_TIMEOUT_SECS, no_wait)
     row = a.daemon.store.group(gid)
     assert row is not None
-    outer = asyncio.ensure_future(a.daemon._transfer_ownership(row))
+    outer = asyncio.ensure_future(a.daemon.groups.transfer_ownership(row, b.me))
     await cancel_during_cleanup(stub, outer)
 
 
 async def test_ownership_transfer_cancelled_while_waiting_stops_the_send(
     group: GroupFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (a, _b), gid = await group(2)
+    (a, b), gid = await group(2)
     await a.idle()
     stub = Stubborn()
     started = asyncio.Event()
@@ -112,7 +112,7 @@ async def test_ownership_transfer_cancelled_while_waiting_stops_the_send(
     monkeypatch.setattr(a.daemon, "_request", request)
     row = a.daemon.store.group(gid)
     assert row is not None
-    outer = asyncio.ensure_future(a.daemon._transfer_ownership(row))
+    outer = asyncio.ensure_future(a.daemon.groups.transfer_ownership(row, b.me))
     await started.wait()  # the send and the (fake-clock) timer are both pending
     await asyncio.sleep(0)  # one turn: the transfer starts
     outer.cancel()

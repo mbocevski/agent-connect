@@ -478,6 +478,10 @@ impl FollowupHost for Host<'_> {
         self.call("defer:forget".into());
     }
 
+    fn forget_safety_later(&self, _: &str) {
+        self.call("defer:forget_safety".into());
+    }
+
     fn enqueue(
         &self,
         kind: &str,
@@ -522,6 +526,11 @@ impl FollowupHost for Host<'_> {
 }
 
 impl MismatchHost for Host<'_> {
+    fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError> {
+        self.call(format!("drop_waiting:{group_id}"));
+        Ok(())
+    }
+
     fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
         self.call(format!(
             "set_policy:{group_id}:{}",
@@ -568,10 +577,6 @@ impl HandOverHost for Host<'_> {
     fn confirm_pending_commit(&self, group_id: &str, msg_id: &str) {
         self.call(format!("confirm:{group_id}:{msg_id}"));
         *self.confirmed.lock().unwrap() = true;
-    }
-
-    fn discard_pending_commit(&self, group_id: &str) {
-        self.call(format!("discard:{group_id}"));
     }
 
     fn core_policy(&self, group_id: &str) -> Result<Json, GroupError> {

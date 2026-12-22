@@ -217,6 +217,7 @@ class RustNode:
     #: The relay's REST URL: the proxy passes on the WebSocket only.
     rest_url: str | None = None
     host: str = "rust"
+    starts: int = 0
     peers: list[Any] = field(default_factory=list, repr=False, compare=False)
     native: ac.Node | None = None
     #: What the node handed over, as a Python host's recording adapter
@@ -256,14 +257,16 @@ class RustNode:
         return self._sockdir / "api.sock"
 
     async def start(self) -> None:
+        self._sockdir.mkdir(mode=0o700, exist_ok=True)  # a stop removes it
         tables = {**self.tables, "api": {"socket": str(self.socket)}}
         self.native = ac.Node._open_for_testing(
             json.dumps(tables),
             config_path=self.data_dir / "config.toml",
             root_owned=False,
             environ={},
-            volatile_keys={},
-            seed=self.seed,
+            # A fresh seed per start, as the Python host's: a restarted node
+            # must not draw its first run's ids and nonces again.
+            seed=self.seed + self.starts,
             now_secs=self.clock.now().timestamp(),
             relay_rest_url=self.rest_url,
         )
@@ -280,7 +283,14 @@ class RustNode:
             self.native.start(rules_active=False, serves_restricted=False, deliveries=True)
             self.native.serve()
             self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
+        self.starts += 1
         await self.connected()
+
+    async def restart(self) -> None:
+        """Stop, and start again on the same data directory and keys."""
+        await self.stop()
+        await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
+        await self.start()
 
     async def stop(self) -> None:
         """Stop without any flush, as the Python hosts' nodes do."""

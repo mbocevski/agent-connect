@@ -374,6 +374,8 @@ async def test_a_withdrawn_senders_context_never_reaches_the_local_agent(
     for msg_id, sender in (("k1", PEER), ("g1", gone), ("k2", PEER), ("g2", gone)):
         d = delivery(msg_id, text(msg_id), addressed=False, sender=sender)
         await adapter.deliver(view(), d.sender, d.to, d)
+    assert adapter.kept_senders(GID) == {PEER, gone}
+    assert adapter.kept_senders("another-group") == set()
     out = adapter.withdraw(GID, gone)
     assert [w["msg_id"] for w in out] == ["g1", "g2"]
     assert {w["kind"] for w in out} == {"a2a.message"}

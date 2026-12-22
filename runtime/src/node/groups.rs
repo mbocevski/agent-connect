@@ -595,6 +595,10 @@ fn refusal(e: &agentconnect_core::Error) -> CoreRefusal {
 /// The SAS mismatch's commit and proposal, built in the core under the
 /// client lock, in the route's transaction.
 impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_, '_, T, M> {
+    fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError> {
+        self.stored(|tx| super::deliveries::drop_waiting(self.t, tx, group_id, "sas_mismatch"))
+    }
+
     fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
         let out = self
             .in_core_mut(group_id, |g, c| {
@@ -749,6 +753,10 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         self.t.forget_group_later(group_id);
     }
 
+    fn forget_safety_later(&self, group_id: &str) {
+        self.t.forget_safety_later(group_id);
+    }
+
     /// Queue a row (`_enqueue`), the outbox woken once it commits.
     fn enqueue(
         &self,
@@ -879,10 +887,6 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
                 crate::sas::run::on_epoch_changed(h, runs, group_id, None)
             })
             .map_err(sas_failure)
-    }
-
-    fn forget_safety_later(&self, group_id: &str) {
-        self.t.forget_safety_later(group_id);
     }
 
     fn forget_introductions(&self, group_id: &str) -> Result<(), GroupError> {

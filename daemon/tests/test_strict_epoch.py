@@ -186,6 +186,6 @@ async def test_a_leave_proposal_isnt_sent_under_epoch_0(engine: Engine) -> None:
     ]
     before = len(frames())
     _read(engine, "transient")
-    engine.groups._propose_own_leave(group)
+    engine.groups._propose_own_leave(group.group_id)
     assert len(frames()) == before, "nothing sent under epoch 0"
     assert cast("Any", engine.client).proposed == [], "no proposal made"
