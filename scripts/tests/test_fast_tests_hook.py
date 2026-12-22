@@ -968,7 +968,11 @@ class RealPushes:
         self.log = tmp_path / "just.log"
         self.work = tmp_path / "work"
         env = {
-            k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PRE_COMMIT_", "AC_"))
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "PRE_COMMIT_", "AC_"))
+            # The hook records its checkout there, and this one is temporary.
+            and k != "CARGO_TARGET_DIR"
         }
         self.env = env | {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -1052,6 +1056,20 @@ needs_the_runner = pytest.mark.skipif(
 
 @needs_the_runner
 @pytest.mark.timeout(60)
+def test_a_real_push_leaves_the_callers_target_directory_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    callers = tmp_path / "callers-target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(callers))
+    real = RealPushes(tmp_path)
+    real.git("switch", "-qc", "feat")
+    real.commit("a.txt", "feat: a")
+    _, tested = real.push()
+    assert tested
+    assert not callers.exists()
+
+
+@needs_the_runner
 def test_on_a_real_push_a_rebase_is_skipped_and_says_so(real: RealPushes) -> None:
     real.git("switch", "-qc", "feat")
     real.commit("a.txt", "feat: a")
