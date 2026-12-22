@@ -1361,12 +1361,9 @@ note = ""
 ["test_fail_alone.py::test_a_commit_that_fails_before_the_core_puts_the_group_out_of_sync"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/sas.rs::a_commit_that_fails_puts_the_runs_back",
-    "runtime/src/node/api/group_create/tests.rs::a_create_whose_records_fail_leaves_no_core_group",
-    "runtime/src/node/joined/tests.rs::a_joined_welcomes_group_is_recorded_out_of_sync_from_the_core",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_failed_commit_the_core_didnt_merge_leaves_the_group_behind",
 ]
 note = ""
 
@@ -1385,12 +1382,9 @@ note = ""
 ["test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/platform/file_keystore/tests.rs::a_failure_names_no_path",
-    "runtime/src/platform/keyring_keystore/tests.rs::failures_name_no_entry",
-    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::an_unchecked_failure_never_counts_against_the_sender_it_claims",
 ]
 note = ""
 
@@ -1421,12 +1415,10 @@ note = ""
 ["test_fail_alone.py::test_a_failure_is_logged_by_its_type_only"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/commit.rs::the_logged_intent_type_is_one_of_the_runtimes_own_or_other",
+status = "covered"
+covered_by = [
     "runtime/src/node/failed.rs::a_recorded_failure_is_logged_by_its_group_tag_kind_and_error_only",
-    "runtime/src/inbound/tests.rs::which_failures_are_retried",
+    "runtime/tests/node.rs::a_failed_message_is_logged_by_its_group_tag_kind_and_error_only",
 ]
 note = ""
 
@@ -1445,12 +1437,10 @@ note = ""
 ["test_fail_alone.py::test_a_kept_secret_that_fails_otherwise_holds_up_no_housekeeping"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/delivery/tests.rs::a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails",
-    "harness/tests/test_rust_marks.py::test_fails",
-    "core/src/export.rs::the_file_never_holds_the_secret_or_the_code",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/tests/expire_vectors.rs::a_step_failing_for_good_holds_up_none_after_it",
 ]
 note = ""
 
@@ -1493,24 +1483,20 @@ note = ""
 ["test_fail_alone.py::test_a_malformed_floor_grant_moves_nothing"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/node/apply.rs::a_floor_grant_moves_the_register",
-    "testdata/runtime-floor-grant.json",
-    "runtime/src/node/api/trust.rs::a_floor_grant_is_queued_labelled_with_who_asked",
+    "runtime/src/limits/tests.rs::inner_bounds",
 ]
 note = ""
 
 ["test_fail_alone.py::test_a_merged_commit_whose_bookkeeping_fails_puts_the_group_out_of_sync"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/sas.rs::a_commit_that_fails_puts_the_runs_back",
-    "harness/tests/test_rust_marks.py::test_fails",
-    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_commit_left_unapplied_marks_its_group_and_closes_its_invites",
+    "runtime/src/node/sas.rs::a_merged_commit_that_fails_ends_the_run_under_way",
 ]
 note = ""
 
@@ -1541,12 +1527,10 @@ note = ""
 ["test_fail_alone.py::test_a_secret_a_failing_disk_kept_goes_once_it_recovers"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/capabilities/tests.rs::a_card_held_while_a_connection_ends_goes_once_it_is_over",
-    "runtime/src/node/deliveries/tests.rs::a_message_kept_unacked_is_acked_once_it_is_delivered",
-    "runtime/src/node/group_timer.rs::a_secret_the_keystore_cant_delete_is_kept_for_later",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/src/node/housekeeping/tests.rs::an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later",
 ]
 note = ""
 
@@ -1565,12 +1549,11 @@ note = ""
 ["test_fail_alone.py::test_a_welcome_waiting_for_the_keyring_outlives_the_invite"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::welcome_meta_must_match_invite_meta",
-    "core/tests/group.rs::wrong_invite_secret_fails_mac_and_welcome",
-    "testdata/invite-kdf.json",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/src/node/housekeeping/tests.rs::the_passes_are_the_pythons",
+    "runtime/src/node/joiner/tests.rs::a_welcome_waits_while_the_keystore_is_locked",
 ]
 note = ""
 
@@ -1649,36 +1632,30 @@ note = ""
 ["test_fail_alone.py::test_secrets_a_locked_keyring_kept_go_once_it_opens"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/joined/tests.rs::a_joins_end_and_its_secret_go_with_the_transaction",
-    "runtime/src/node/listing.rs::a_knock_opens_with_its_doors_kept_key",
-    "runtime/src/welcome/tests.rs::a_welcome_matches_the_join_whose_secret_opens_it",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/src/node/housekeeping/tests.rs::an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later",
+    "runtime/src/node/housekeeping/tests.rs::a_refused_secret_name_ends_nothing",
 ]
 note = ""
 
 ["test_fail_alone.py::test_the_welcome_flag_doesnt_outlive_the_relay"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/node.rs::a_node_with_a_relay_it_cant_use_doesnt_open",
-    "runtime/src/node/joiner/tests.rs::a_welcome_over_a_group_id_that_doesnt_read_fails_alone",
-    "testdata/relay-auth.json",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/tests/check_joins_vectors.rs::the_pending_joins_are_checked_as_the_python_checks_them",
 ]
 note = ""
 
 ["test_fail_alone.py::test_the_welcome_flag_ends_with_the_welcome"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-welcome.json",
-    "core/src/knock.rs::knock_welcome_wrap",
-    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_failure_without_a_group_a_welcome_and_a_known_unsynced_commit_are_recorded",
 ]
 note = ""
 
@@ -1745,12 +1722,10 @@ note = ""
 ["test_fail_alone_paths.py::test_a_journal_entry_whose_failure_cant_be_recorded_settles"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/journal/tests.rs::an_entry_past_its_handlings_whose_failure_cant_be_recorded_is_settled_bare",
-    "runtime/src/node/api/hosts.rs::an_event_that_cant_be_recorded_is_the_stores_failure",
-    "runtime/src/inbound/tests.rs::an_entry_whose_report_cant_be_recorded_is_settled_bare",
+    "runtime/tests/bare_vectors.rs::the_replay_makes_the_python_runtimes_calls",
 ]
 note = ""
 
