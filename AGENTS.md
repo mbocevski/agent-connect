@@ -181,7 +181,9 @@ Python. Don't use `pip install` or global venvs.
   cause and re-stage. **Never use `--no-verify`.**
 - One full test run at a time on a machine. The pre-push hook takes the suite
   lock itself, around `just test` only (`scripts/suite-lock.sh`), and a second
-  push waits its turn there and says so. So don't wrap `just pr`,
+  push waits its turn there and says so. It compiles first (`just test-build`),
+  outside that lock, two pushes at a time (the merge train has a slot of its
+  own), and takes its turn at the lock when its build is done. So don't wrap `just pr`,
   `just update-branch`, `git push` or `just merge-train` in `flock`: that would
   hold the lock through the push and the calls to GitHub as well. For a heavy
   run you start by hand, such as `just test`, `just cov` or `just ci`, use

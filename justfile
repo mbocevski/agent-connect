@@ -77,6 +77,13 @@ test-rust:
     scripts/ram-tmp.sh cargo nextest run --workspace --exclude agentconnect-core-py --locked
 
 # Temporary files go to RAM where there is some (scripts/ram-tmp.sh).
+# Compile what `just test` runs, without running it. The pre-push hook does this
+# before it takes the suite lock (scripts/hooks/fast-tests.sh); keep it in step
+# with test-rust and test-py, which run what it built.
+test-build:
+    cargo nextest run --workspace --exclude agentconnect-core-py --locked --no-run
+    just build-relay-dev
+
 # The harness (harness/) runs the real relay and directory binaries; build them first.
 test-py: build-relay-dev
     scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations="${AC_PYTEST_DURATIONS:-15}"

@@ -8,11 +8,14 @@ tests were run. Whatever isn't established runs them.
 from __future__ import annotations
 
 import atexit
+import fcntl
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +33,11 @@ pytestmark = [
 ]
 
 FAKE_JUST = """#!/bin/sh
+if [ "$1" = test-build ]; then
+    echo "the build's own output"
+    echo "just $*" >>"$JUST_LOG.build"
+    exit "${BUILD_STATUS:-0}"
+fi
 echo "just $*" >>"$JUST_LOG"
 echo "${CARGO_TARGET_DIR-<unset>}" >"$JUST_LOG.target"
 echo "the tests' own output"
@@ -77,7 +85,13 @@ class Pushed:
         remote's commit the runner names an ancestor the two sides share, which
         for a rebase is somewhere on main, never the branch's head on the remote."""
         shared = self.git("merge-base", "origin/feat", "HEAD", check=False)
-        full = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PRE_COMMIT_"))}
+        full = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "PRE_COMMIT_"))
+            # The outer run's own, when these tests run inside the hook.
+            and k not in ("CARGO_TARGET_DIR", "AC_BUILD_LOCK", "AC_STRICT_TARGET")
+        }
         full |= {
             "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
             "GIT_CONFIG_GLOBAL": os.devnull,
@@ -100,6 +114,9 @@ class Pushed:
             text=True,
             check=False,
         )
+
+    def built(self) -> bool:
+        return (self.tmp / "just.log.build").exists()
 
     def tested(self) -> bool:
         log = self.tmp / "just.log"
@@ -823,6 +840,8 @@ def test_without_flock_the_tests_run_all_the_same_and_the_hook_says_so(pushed: P
         "stat",
         "cksum",
         "mkdir",
+        "nice",
+        "getconf",
     ):
         found = shutil.which(tool)
         assert found is not None, tool
@@ -856,8 +875,8 @@ def test_the_tests_run_under_the_suite_lock(pushed: Pushed) -> None:
     # Once in the header, once run, and once as the name each of the three skips
     # (a branch only rebased, a commit tested before the push, a tag on main's
     # tip) is noted under.
-    assert text.count("just test") == 5
-    assert text.count('suite-lock.sh" just test') == 1
+    assert len(re.findall(r"just test(?![-\w])", text)) == 5
+    assert len(re.findall(r'suite-lock\.sh" just test(?![-\w])', text)) == 1
 
 
 def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
@@ -871,9 +890,12 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
     # AC_SUITE_LOCK names where a skip is noted, after the decision is made;
     # CARGO_TARGET_DIR is where the tests build, when they run, and
     # AC_STRICT_TARGET only makes the hook refuse more: another checkout's target directory.
+    # AC_BUILD_LOCK names the lock a build takes, and CARGO_BUILD_JOBS how wide it is.
     assert read == [
+        "AC_BUILD_LOCK",
         "AC_STRICT_TARGET",
         "AC_SUITE_LOCK",
+        "CARGO_BUILD_JOBS",
         "CARGO_TARGET_DIR",
         "PRE_COMMIT_REMOTE_BRANCH",
         "PRE_COMMIT_REMOTE_NAME",
@@ -884,10 +906,16 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
     # tests, the one for a commit tested before the push (TESTED, below), and
     # the one for a tag on the tip of the remote's main.
     assert code.count("exit 0") == 3
-    notings = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
+    # The other line that names it derives the build lock's file from it.
+    named = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
+    notings = [line for line in named if ".log" in line]
+    assert [line.strip().split("=")[0] for line in named if line not in notings] == [
+        "local base",
+        "AC_SUITE_LOCK",
+    ]
     assert len(notings) == 3
     assert all(n.rstrip().endswith('>>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"') for n in notings)
-    assert code.rindex("AC_SUITE_LOCK") > code.rindex("run_tests ")
+    assert code.rindex(notings[-1]) > code.rindex("run_tests ")
 
 
 def test_the_patches_are_compared_to_the_byte() -> None:
@@ -1196,3 +1224,106 @@ def test_a_directory_cleaned_for_this_checkout_has_no_record_and_is_not_warned_a
     result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "WARNING" not in result.stdout
+
+
+# -- the build before the suite lock ---------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+def test_the_build_is_done_while_another_run_still_has_the_suite_lock(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    with (pushed.tmp / "suite.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with ThreadPoolExecutor(1) as pool:
+            run = pool.submit(pushed.hook)
+            try:
+                for _ in range(100):
+                    if pushed.built():
+                        break
+                    time.sleep(0.05)
+                assert pushed.built()
+                assert not pushed.tested()
+                assert not run.done()
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
+            assert run.result(timeout=15).returncode == 0
+    assert pushed.tested()
+
+
+def _build_slots(pushed: Pushed) -> list[Path]:
+    return [pushed.tmp / f"suite.lock.build-{n}" for n in (1, 2)]
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+def test_two_pushes_build_at_once_and_a_third_waits(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    first, second = _build_slots(pushed)
+    with first.open("a") as one, second.open("a") as two:
+        fcntl.flock(one, fcntl.LOCK_EX)  # one other push is building
+        assert pushed.hook().returncode == 0
+        assert pushed.built()
+        (pushed.tmp / "just.log.build").unlink()
+        fcntl.flock(two, fcntl.LOCK_EX)  # and now a second
+        with ThreadPoolExecutor(1) as pool:
+            run = pool.submit(pushed.hook)
+            try:
+                time.sleep(1)
+                assert not pushed.built()
+                assert not run.done()
+            finally:
+                fcntl.flock(one, fcntl.LOCK_UN)
+                fcntl.flock(two, fcntl.LOCK_UN)
+            assert run.result(timeout=15).returncode == 0
+    assert pushed.built()
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+def test_the_merge_train_builds_while_other_builds_wait(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    train = (REPO / "scripts" / "merge-train.sh").read_text(encoding="utf-8")
+    assert 'AC_BUILD_LOCK="${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build-train"' in train
+    first, second = _build_slots(pushed)
+    with first.open("a") as one, second.open("a") as two:
+        fcntl.flock(one, fcntl.LOCK_EX)
+        fcntl.flock(two, fcntl.LOCK_EX)
+        result = pushed.hook(AC_BUILD_LOCK=str(pushed.tmp / "suite.lock.build-train"))
+    assert result.returncode == 0, result.stdout
+    assert pushed.built()
+    assert pushed.tested()
+
+
+def test_a_build_that_fails_stops_the_push_and_runs_no_tests(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    result = pushed.hook(BUILD_STATUS="7")
+    assert result.returncode == 7
+    assert "the build's own output" in result.stdout
+    assert "fast-tests: the build failed (exit 7)" in result.stdout
+    assert not pushed.tested()
+
+
+def test_a_push_that_skips_the_fast_tier_builds_nothing(pushed: Pushed) -> None:
+    pushed.rebase()
+    assert pushed.hook().returncode == 0
+    assert not pushed.built()
+
+
+def test_what_is_built_first_is_what_the_tests_then_run() -> None:
+    """A test recipe that builds something else would compile under the lock."""
+    recipes: dict[str, list[str]] = {}
+    name = ""
+    for line in (REPO / "justfile").read_text(encoding="utf-8").splitlines():
+        if line.startswith("    ") and name:
+            recipes[name].append(line.strip())
+        elif ":" in line and line[:1].isalpha():
+            name, _, needs = line.partition(":")
+            recipes[name] = needs.split()
+        else:
+            name = ""
+    assert recipes["test"] == ["contract", "test-rust", "test-py"]
+    run = "scripts/ram-tmp.sh cargo nextest run --workspace --exclude agentconnect-core-py --locked"
+    assert recipes["test-rust"] == [run]
+    assert recipes["test-py"][0] == "build-relay-dev"
+    assert recipes["test-build"] == [
+        run.removeprefix("scripts/ram-tmp.sh ") + " --no-run",
+        "just build-relay-dev",
+    ]

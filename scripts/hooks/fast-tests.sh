@@ -49,6 +49,26 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 
+# The lock a build takes: AC_BUILD_LOCK if it names one (the merge train's own,
+# so it never queues behind other pushes' builds), else one of two, so two pushes
+# build at once: one that is free, or either when neither is.
+build_lock() {
+    local base="${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build" slot
+    if [[ -n "${AC_BUILD_LOCK:-}" ]]; then
+        printf '%s\n' "$AC_BUILD_LOCK"
+        return
+    fi
+    if command -v flock >/dev/null 2>&1; then
+        for slot in 1 2; do
+            if flock -n "$base-$slot" true 2>/dev/null; then
+                printf '%s\n' "$base-$slot"
+                return
+            fi
+        done
+    fi
+    printf '%s\n' "$base-$(($$ % 2 + 1))"
+}
+
 run_tests() {
     local out status started="$SECONDS"
     # The tests build the workspace. With no CARGO_TARGET_DIR that is this
@@ -93,6 +113,23 @@ run_tests() {
     fi
     echo "fast-tests: running the fast tier: $1"
     out="$(mktemp)" || exit 1
+    # Compiled first, outside the suite lock, so the next run in line isn't held
+    # up by a build. It overlaps someone's test run, whose tests have time
+    # limits: niced, at most two at a time (and the merge train's), each with
+    # half the processors unless CARGO_BUILD_JOBS says otherwise. Nothing that
+    # holds a build lock waits for the suite lock. A run asks for the suite lock
+    # when its build is done, so the order there is by finished build, not by
+    # which push was started first.
+    cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null)" || cpus=2
+    AC_SUITE_LOCK="$(build_lock)" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(((cpus + 1) / 2))}" \
+        nice "$root/scripts/suite-lock.sh" just test-build >"$out" 2>&1
+    status=$?
+    if [[ "$status" != 0 ]]; then
+        cat "$out"
+        echo "fast-tests: the build failed (exit $status)"
+        rm -f "$out"
+        exit "$status"
+    fi
     "$root/scripts/suite-lock.sh" just test >"$out" 2>&1
     status=$?
     if [[ "$status" == 0 ]]; then

@@ -556,7 +556,11 @@ def test_the_pre_push_hook_runs_the_fast_tier_through_it() -> None:
     script = (REPO / "scripts" / "hooks" / "fast-tests.sh").read_text(encoding="utf-8")
     assert '"$root/scripts/suite-lock.sh" just test' in script
     # Only the test run: the other pre-push hooks, the push and the PR are outside it.
-    assert "flock" not in script
+    # The hook's own use of `flock` asks which build slot is free, and holds nothing.
+    assert [line.strip() for line in script.splitlines() if "flock" in line] == [
+        "if command -v flock >/dev/null 2>&1; then",
+        'if flock -n "$base-$slot" true 2>/dev/null; then',
+    ]
     assert "entry: scripts/suite-lock.sh" not in CONFIG
 
 
