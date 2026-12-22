@@ -50,11 +50,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{DataDirLockedError, SchemaTooNewError};
 
 pub(crate) mod adapters;
+mod deliverable;
 mod queue;
 #[cfg(feature = "test-hooks")]
 mod testing;
 mod timer;
 
+pub use deliverable::DeliverableCheck;
 pub use queue::DeliveryQueue;
 use timer::NodeTimer;
 
@@ -497,11 +499,14 @@ impl Node {
     /// `adapters` are the host's Python adapters, each its node face
     /// (`agentconnect._node_adapter.NodeAdapter`), given each delivery and
     /// event on the running asyncio loop the start is called from. One with
-    /// `withdraw`, `bind_store`, `bind_clock`, `bind_deliverable` or
-    /// `on_outbound` is refused; the refusal goes by those names only, and
-    /// keeping nothing otherwise is the adapter's author's promise. With any, a group delivers to the adapters the config lists
-    /// (`daemon.adapters`, else `daemon.default_adapter`), as the Python
-    /// runtime does; with none, to the delivery queue only, or to nothing.
+    /// `withdraw`, `bind_store`, `bind_clock` or `on_outbound` is refused;
+    /// the refusal goes by those names only, and keeping nothing otherwise
+    /// is the adapter's author's promise. One that waits before it hands a
+    /// delivery over (`bind_deliverable`) is given the node's check of
+    /// whether it is still due. With any, a group delivers to the adapters
+    /// the config lists (`daemon.adapters`, else `daemon.default_adapter`),
+    /// as the Python runtime does; with none, to the delivery queue only,
+    /// or to nothing.
     ///
     /// Raises `ValueError` for an adapter that can't register (naming it,
     /// and the hook), or two adapters of one name, the queue's included,
@@ -536,22 +541,24 @@ impl Node {
                 });
             let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
-                adapters::register_all(py, &adapters, &boundary).and_then(|registered| {
-                    let mut names = std::collections::HashSet::new();
-                    if deliveries {
-                        names.insert(ADAPTER_NAME.to_owned());
-                    }
-                    match registered
-                        .iter()
-                        .find(|a| !names.insert(a.name().to_owned()))
-                    {
-                        Some(twice) => Err(PyValueError::new_err(format!(
-                            "two adapters are named {}",
-                            py_repr(twice.name())
-                        ))),
-                        None => Ok(registered),
-                    }
-                });
+                adapters::register_all(py, &adapters, &boundary, &Arc::downgrade(&node)).and_then(
+                    |registered| {
+                        let mut names = std::collections::HashSet::new();
+                        if deliveries {
+                            names.insert(ADAPTER_NAME.to_owned());
+                        }
+                        match registered
+                            .iter()
+                            .find(|a| !names.insert(a.name().to_owned()))
+                        {
+                            Some(twice) => Err(PyValueError::new_err(format!(
+                                "two adapters are named {}",
+                                py_repr(twice.name())
+                            ))),
+                            None => Ok(registered),
+                        }
+                    },
+                );
             match registered {
                 Ok(registered) => Some((boundary, registered)),
                 Err(e) => {

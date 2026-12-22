@@ -119,15 +119,24 @@ class Runtime:
     def stats(self) -> dict[str, int | bool]: ...
     def aclose(self, grace: float = 5.0) -> Awaitable[bool]: ...
 
+@final
+class DeliverableCheck:
+    """The node's check of whether a delivery is still due, for an adapter
+    that waits before it hands one over."""
+    def __call__(self, group_id: str, sender: str, instance: str, msg_id: str) -> bool:
+        """Raises ``RuntimeError`` when the node can't answer (stopping,
+        stopped, or its store busy or failing): never ``False`` for that."""
+
 class NodeAdapterFace(Protocol):
     """What ``Node.start`` takes for a Python adapter: the host's face of
     one that keeps nothing (a promise its author makes: the node refuses only
-    the hooks for keeping, waiting and sending), JSON text in and out."""
+    the hooks for keeping and sending), JSON text in and out."""
 
     name: str
     def capabilities_json(self) -> str: ...
     def deliver_json(self, view: str, delivery: str) -> Coroutine[Any, Any, str]: ...
     def event_json(self, view: str | None, event: str) -> Coroutine[Any, Any, None]: ...
+    def _bind_deliverable(self, check: DeliverableCheck) -> None: ...
 
 @final
 class Node:
@@ -185,8 +194,9 @@ class Node:
         adapters: Sequence[NodeAdapterFace] = (),
     ) -> None:
         """``adapters`` are given each delivery and event on the running
-        loop the start is called from; one that keeps, waits or sends is
-        refused (``ValueError``)."""
+        loop the start is called from; one that keeps or sends is refused
+        (``ValueError``), and one that waits before it hands a delivery over
+        is given a ``DeliverableCheck``."""
     def serve(self) -> None:
         """Serve the local API on the node's socket, once it started; on
         ``127.0.0.1:<api.tcp_port>`` over TLS with the pinned certificate

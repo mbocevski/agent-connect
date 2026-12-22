@@ -162,6 +162,50 @@ class Deaf:
         return None
 
 
+class Waiting(Receiver):
+    """An adapter that waits before it hands a delivery over, and asks the
+    check it was bound after its wait."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deliverable: Any = None
+
+    def bind_deliverable(self, check: Any) -> None:
+        self.deliverable = check
+
+
+def test_a_waiting_adapter_asks_the_nodes_check_by_group_sender_instance_and_id() -> None:
+    adapter = Waiting()
+    asked: list[tuple[str, str, str, str]] = []
+
+    def check(group: str, sender: str, instance: str, msg_id: str) -> bool:
+        asked.append((group, sender, instance, msg_id))
+        return msg_id == "m1"
+
+    _face(adapter)._bind_deliverable(check)
+    assert adapter.deliverable(_delivery("m1")) is True
+    assert adapter.deliverable(_delivery("m2")) is False
+    assert asked == [
+        ("g1", "ac:v0:peer", "00000000000000aa", "m1"),
+        ("g1", "ac:v0:peer", "00000000000000aa", "m2"),
+    ]
+
+
+def test_the_checks_failure_reaches_the_adapter_never_a_false() -> None:
+    adapter = Waiting()
+
+    def check(*_: str) -> bool:
+        raise RuntimeError("the node is stopping")
+
+    _face(adapter)._bind_deliverable(check)
+    with pytest.raises(RuntimeError, match="stopping"):
+        adapter.deliverable(_delivery())
+
+
+def test_an_adapter_that_doesnt_wait_is_bound_no_check() -> None:
+    _face(Receiver())._bind_deliverable(lambda *_: True)  # nothing to bind, and no error
+
+
 def test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook() -> None:
     adapter = Receiver()
     _face(adapter).ignored_cancel("g1")
