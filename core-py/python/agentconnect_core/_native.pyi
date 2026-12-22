@@ -232,6 +232,8 @@ class Node:
     def me(self) -> str: ...
     @property
     def is_open(self) -> bool: ...
+    @property
+    def handled(self) -> HandledIds: ...
     def start(
         self,
         rules_active: bool,
@@ -303,6 +305,15 @@ class Node:
         Raises ``CallInterruptedError`` when the node stops while the call
         waits: it may have taken effect. Raises plain ``RuntimeError`` once
         the node is stopped: that call never ran."""
+
+@final
+class HandledIds:
+    """The ids an in-process agent's handlers finished with, kept by the
+    node. It answers until the node's databases close, so a handler that
+    finishes while the node stops is recorded; after that, and when the
+    store is busy or failing, it raises ``RuntimeError``."""
+    def __contains__(self, key: object) -> bool: ...
+    def add(self, key: str) -> None: ...
 
 @final
 class DeliveryQueue:
