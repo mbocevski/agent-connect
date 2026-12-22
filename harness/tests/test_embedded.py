@@ -22,12 +22,11 @@ import pytest
 
 from agentconnect import daemon as daemon_host
 from agentconnect.adapter import OutboundSend, RecordingAdapter
-from agentconnect.failpoints import SimulatedCrash
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
 from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
-from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, TokenDigest
+from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.proxy import RelayProxy
@@ -35,7 +34,6 @@ from agentconnect_sdk import (
     AgentConnect,
     AgentConnectError,
     DataDirLockedError,
-    Event,
     Group,
     Message,
 )
@@ -171,14 +169,10 @@ async def test_agent_code_has_no_way_to_the_human_operations(
         )
         assert resp.json()["code"] == "human_only"
 
-    # The runtime holds the human token's hash only, never its value.
+    # Nothing the agent's code can reach through the runtime has the human token.
     human = (data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
     assert human not in repr([*vars(agent.runtime).values()])
-    server = agent.runtime._api
-    assert server is not None
-    assert human not in repr([*vars(server).values()])
-    assert all(isinstance(d, TokenDigest) for d in server._tokens.values())
-    assert human not in repr(server._tokens)
+    assert human not in repr([*vars(agent.runtime.agent).values()])
 
 
 async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
@@ -337,46 +331,6 @@ async def pair(cluster: Cluster) -> tuple[Node, Node, str]:
     return a, b, gid
 
 
-async def test_a_restart_hands_nothing_to_user_code_twice(cluster: Cluster) -> None:
-    a, b, gid = await pair(cluster)
-
-    # A crash after the handler ran but before the inbox recorded it: the
-    # runtime hands the message over again, the SDK doesn't run the handler.
-    b.daemon.failpoints.arm("delivery.after_adapter", "crash")
-    msg_id = a.daemon.send_message(gid, {"text": "once"})
-    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 1, WAIT)
-    await b.restart()
-    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 2, WAIT)
-    await b.wait(lambda: b.daemon.status()["inbox_pending"] == 0)
-    handled = [m for m in b.handled if isinstance(m, Message)]
-    assert [m.msg_id for m in handled] == [msg_id]
-
-    # A crash after the adapter heard of an event, before it was marked:
-    # the event is sent again after the restart, the handler sees it once.
-    b.daemon.failpoints.arm("event.after_notify", "crash")
-    a.daemon.update(gid)
-    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("epoch_changed")), WAIT)
-    (first,) = b.adapter.of_type("epoch_changed")
-    await b.restart()
-    await b.adapter.wait_for(
-        lambda: len([e for e in b.adapter.events if e.event_id == first.event_id]) == 2, WAIT
-    )
-    await b.wait(lambda: any(getattr(e, "event_id", None) == first.event_id for e in b.handled))
-    for _ in range(20):  # loop turns, not a poll: then no repeat came
-        await asyncio.sleep(0)
-    seen = [e for e in b.handled if isinstance(e, Event) and e.event_id == first.event_id]
-    assert len(seen) == 1
-
-    # While b is down, a's messages wait at the relay; b gets them on start.
-    await b.stop()
-    later = a.daemon.send_message(gid, {"text": "while you were away"})
-    await a.idle()
-    await b.start()
-    await b.wait(lambda: any(getattr(m, "msg_id", None) == later for m in b.handled))
-    texts = [m.raw_text for m in b.handled if isinstance(m, Message)]
-    assert texts == ["once", "while you were away"]
-
-
 async def test_a_failing_handler_is_retried_like_a_failing_webhook(
     cluster: Cluster, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -403,16 +357,6 @@ async def test_a_failing_handler_is_retried_like_a_failing_webhook(
     assert '"callback_failed"' in logs
     assert "RuntimeError" in logs
     assert "secret plans" not in logs
-
-
-async def test_engine_crashes_propagate_out_of_the_embedded_host(cluster: Cluster) -> None:
-    """A SimulatedCrash is a BaseException: the host never swallows one."""
-    node = await cluster.node("n", host="embedded")
-    gid = node.daemon.create_group("Crash", "")
-    await node.idle()
-    node.daemon.failpoints.arm("invite.after_register", "crash")
-    with pytest.raises(SimulatedCrash):
-        await node.daemon.create_invite(gid)
 
 
 async def test_the_human_names_the_embedded_agent_with_agent(

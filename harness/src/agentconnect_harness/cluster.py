@@ -1000,7 +1000,7 @@ class Cluster:
         await proxy.start()
         data_dir = data_dir or self.tmp / name
         if identity_of is not None:
-            secret = identity_of.daemon.keystore.get("identity")
+            secret = FileKeystore(identity_of.config.data_dir / "keys").get("identity")
             if secret is None:
                 msg = "the original node has no identity"
                 raise RuntimeError(msg)

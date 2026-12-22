@@ -55,7 +55,9 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
     "examples": None,
     "headless": None,
     "readme": None,
-    "replica_provisioning": None,
+    "replica_provisioning": (
+        "test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
+    ),
     "sdk_attach_fallback": None,
     "sdk_modes": None,
     "sdk_task_followup": None,
