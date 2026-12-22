@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import structlog
@@ -22,7 +24,13 @@ def fail_with_secret_locals() -> None:
     raise RuntimeError(msg + str(len(envelope)))
 
 
-def test_a_forced_exception_logs_no_locals(capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_forced_exception_logs_no_locals(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The log's own stream: ``sys.stderr`` is the process's, and a thread an
+    # earlier test left behind can swap it between two lines.
+    logged = io.StringIO()
+    monkeypatch.setattr(log, "sys", SimpleNamespace(stderr=logged, exc_info=sys.exc_info))
     # Even if the embedding application configured structlog's console
     # renderer, which prints locals with every traceback.
     structlog.configure(processors=[structlog.dev.ConsoleRenderer()])
@@ -35,9 +43,11 @@ def test_a_forced_exception_logs_no_locals(capsys: pytest.CaptureFixture[str]) -
         logger.info("redacted", body={"text": MARKER}, env=MARKER, url=MARKER, kept="ok")
     finally:
         structlog.reset_defaults()
-    err = capsys.readouterr().err
+    assert MARKER not in capsys.readouterr().err  # nothing printed around the log
+    err = logged.getvalue()
     assert MARKER not in err
     lines = [json.loads(line) for line in err.splitlines()]
+    assert len(lines) == 2, err
     failed, redacted = lines
     assert failed["event"] == "inbound_failed"
     assert failed["level"] == "error"
