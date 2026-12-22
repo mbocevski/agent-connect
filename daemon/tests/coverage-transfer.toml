@@ -11320,7 +11320,6 @@ reaches = "uses Store from agentconnect.store"
 status = "rewrite"
 covered_by = []
 candidates = [
-    "harness/tests/test_headless.py::test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume",
     "harness/tests/test_rules_auto.py::test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connection_ended",
 ]
 note = "Pins back-pressure: a subscriber whose queue overflows is dropped, delivery goes back to RETRY, and it can resume from its last id. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."

@@ -17,9 +17,7 @@ import httpx
 import pytest
 
 from agentconnect.adapter import Delivery
-from agentconnect.adapter import Event as AdapterEvent
 from agentconnect.relay import b64, unb64
-from agentconnect.sse import SseAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.headless import Headless, headless
@@ -390,44 +388,6 @@ async def test_a_wrong_token_is_refused(cluster: Cluster, sockdir: Path) -> None
     assert resp.status_code == 401
     assert alice.me != ""
     await bob.close()
-
-
-# It publishes on the Python stream hub itself. On the node, Rust tests cover it: the
-# hub in a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed, the
-# connection in a_client_that_stops_reading_loses_its_stream_at_the_write_deadline.
-@pytest.mark.hosts("daemon")
-async def test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume(
-    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A client that stops reading falls more than SUBSCRIBER_QUEUE events
-    # behind: the daemon drops it and ends the stream once what was queued
-    # is written, so the client reconnects with Last-Event-ID. A short queue and
-    # events larger than the socket's buffer get there with few events: each
-    # one is a database commit, and 4096 of them took seconds.
-    queue = 8
-    monkeypatch.setattr("agentconnect.sse.SUBSCRIBER_QUEUE", queue)
-    h = await headless(cluster, "slow", sockdir, mode="sse")
-    hub = h.node.daemon.adapters["sse"]
-    assert isinstance(hub, SseAdapter)
-    token = h.node.token("agent")
-    reader, writer = await asyncio.open_unix_connection(str(h.socket))
-    writer.write(
-        b"GET /v0/events HTTP/1.1\r\nhost: localhost\r\naccept: text/event-stream\r\n"
-        + f"authorization: Bearer {token}\r\n\r\n".encode()
-    )
-    await writer.drain()
-    head = await asyncio.wait_for(reader.readuntil(b": connected\n\n"), WAIT)
-    assert head.startswith(b"HTTP/1.1 200")
-    published = 4 * queue
-    for i in range(published):
-        await hub.on_event(
-            None, AdapterEvent("epoch_changed", None, {"n": i, "pad": "x" * 65_536}, f"e{i}")
-        )
-    got = await asyncio.wait_for(reader.read(-1), WAIT)  # until the daemon closes it
-    writer.close()
-    frames = got.count(b"\nid: ") + got.startswith(b"id: ")
-    assert 0 < frames < published
-    await h.close()
 
 
 async def test_the_text_shorthand_is_an_a2a_message(cluster: Cluster, sockdir: Path) -> None:

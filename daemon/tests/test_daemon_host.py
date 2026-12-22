@@ -42,7 +42,7 @@ def panic():
     bits = random.SystemRandom().getrandbits
     identity = ac.Identity._generate_for_testing(bits(64))
     instance = identity._create_instance_for_testing(seed=bits(64))
-    client = ac.Client._for_testing(None, instance.to_secret_bytes(), bits(64))
+    client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), bits(64))
     try:
         client._panic_for_testing()
     except ac.CoreError:
@@ -138,10 +138,12 @@ def test_it_logs_a_panic_without_its_text_and_its_listing_manager_runs(
     assert "panicked at" not in written
     records = [json.loads(line) for line in written.splitlines()]
     assert {"daemon_started", "daemon_stopped"} <= {r["event"] for r in records}
-    # Everything comes through the daemon's own log, which redacts it again; a
-    # panic also straight from the hook, so that it is never lost.
+    # Everything comes through the daemon's own log, which redacts it again. A
+    # panic comes straight from the hook, and through the log too unless its
+    # queue is busy just then: a thread that panics never waits for it.
     panics = [r for r in records if r["event"] == "panic"]
-    assert sorted(r.get("logger", "") for r in panics) == ["", "agentconnect.node"]
+    assert [r for r in panics if "logger" not in r]
+    assert len(panics) <= 2
     assert all(r["file"].endswith("lib.rs") for r in panics)
     assert {r["logger"] for r in records if r not in panics} == {"agentconnect.node"}
 
