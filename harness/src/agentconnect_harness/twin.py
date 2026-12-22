@@ -33,7 +33,7 @@ from typing import Any
 
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import Cluster
+from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.relay import run_relay
 
 Scenario = Callable[[Cluster], Awaitable[None]]
@@ -110,6 +110,14 @@ def diff(a: Trace, b: Trace) -> list[str]:
     return list(
         difflib.unified_diff(a.lines(), b.lines(), fromfile=a.host, tofile=b.host, lineterm="")
     )
+
+
+async def stored(node: Node, *tables: str) -> dict[str, list[dict[str, Any]]]:
+    """The rows of ``tables`` that ``node`` keeps. It is stopped to read them
+    (``node.start()`` starts it again), so nothing else has its files open."""
+    await node.stop()
+    await node.proxy.wait_no_sessions()
+    return dump(node.data_dir, tables)
 
 
 def dump(data_dir: Path, tables: Iterable[str]) -> dict[str, list[dict[str, Any]]]:

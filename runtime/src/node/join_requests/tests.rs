@@ -972,6 +972,56 @@ fn held(w: &World) -> usize {
         .unwrap()
 }
 
+/// A full ledger drops a new request, tells the human (never the agent)
+/// and keeps what it holds: the request seen before is still a replay.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_ledger_drops_new_requests_and_keeps_live_ones() {
+    let w = world("full", |_| {});
+    let secret = invite(&w, 3);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let route = |raw: Vec<u8>, mailbox: String| {
+        let env = envelope(&w, &mailbox, &raw);
+        let node = &w.node;
+        async move { node.route_env(&env).await.unwrap() }
+    };
+    let queued = count(&w, "SELECT COUNT(*) FROM outbox");
+    route(raw.clone(), mailbox.clone()).await;
+    // The ledger as stored, with room for its one entry only.
+    let full = w
+        .node
+        .stored(|tx| Ok(crate::ledger::load(tx, crate::ledger::Ledger::Join, 1)))
+        .unwrap()
+        .unwrap();
+    *w.node.joins.ledger.lock().unwrap() = Some(full);
+
+    let late = joiner(&w.clock, "node-join-request/full/late");
+    let (late_raw, late_mailbox) = request(&late, &secret);
+    route(late_raw, late_mailbox).await;
+    let reasons = "SELECT reason FROM audit WHERE kind = 'join_request' ORDER BY rowid";
+    assert_eq!(query(&w.node, reasons), [[text("join_ledger_full")]]);
+    assert_eq!(events(&w, "join_ledger_full").len(), 1);
+    assert!(crate::emit::HUMAN_EVENTS.contains(&"join_ledger_full"));
+
+    route(raw, mailbox.clone()).await;
+    assert_eq!(
+        query(&w.node, reasons),
+        [[text("join_ledger_full")], [text("join_replay")]]
+    );
+    assert_eq!(
+        query(&w.node, "SELECT mailbox_id, status FROM approvals"),
+        [[text(&mailbox), text("pending")]],
+        "the first one's, not evicted"
+    );
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM join_ledger"), 1);
+    assert_eq!(events(&w, "pending_approval").len(), 1);
+    assert_eq!(
+        count(&w, "SELECT COUNT(*) FROM outbox"),
+        queued,
+        "nobody is answered"
+    );
+    w.node.stop().await;
+}
+
 /// Once its invite expires, the join ledger holds none of its requests: the
 /// expiry pass forgets them in the store and in the ledger held in memory,
 /// not a second before.

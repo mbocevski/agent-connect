@@ -509,6 +509,10 @@ class Node:
     # the cluster's helpers run on every host.
 
     @property
+    def data_dir(self) -> Path:
+        return self.config.data_dir
+
+    @property
     def socket(self) -> Path:
         """Where the node serves its local API (``serve_api``): a configured
         path over the platform's limit is served at a short one derived from
@@ -544,6 +548,24 @@ class Node:
 
     async def status(self) -> dict[str, Any]:
         return await self.api("GET", "/v0/status")
+
+    def approvals(self) -> list[dict[str, Any]]:
+        """The join requests and knocks that wait for this node's human."""
+        return self.daemon.approvals()
+
+    async def approve(self, request_id: str) -> dict[str, Any]:
+        """The human approves a request; a refusal raises :class:`ApiCallError`."""
+        try:
+            return self.daemon.approve(request_id)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
+    async def reject(self, request_id: str) -> dict[str, Any]:
+        """The human rejects a request; a refusal raises :class:`ApiCallError`."""
+        try:
+            return self.daemon.reject(request_id)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     async def create_group(self, name: str, purpose: str = "") -> str:
         return self.daemon.create_group(name, purpose)
@@ -894,7 +916,8 @@ class Cluster:
                 or identity_of is not None
                 or make_adapters
                 or options is not None
-                or overrides.keys() - {"directories", "sdk_handler_timeout"}
+                or {k for k in overrides if not k.startswith("policy_")}
+                - {"directories", "sdk_handler_timeout"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
                 # replicas, extra adapters, Options seams and other config.
@@ -957,6 +980,7 @@ class Cluster:
         python_adapter: bool | RecordingAdapter = False,
         directories: Sequence[DirectoryConfig] = (),
         sdk_handler_timeout: int = 120,
+        **policy: Any,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -980,7 +1004,11 @@ class Cluster:
                 "default_adapter": listed,
                 "keystore": "file",
             },
-            "policy": {"auto_approve": auto_approve},
+            "policy": {
+                "auto_approve": auto_approve,
+                # ``policy_<key>``, as the Python config names them.
+                **{k.removeprefix("policy_"): v for k, v in policy.items()},
+            },
             "directory": [
                 {"host": d.host, "keys": [b64(k) for k in d.keys], "url": d.url}
                 for d in directories
