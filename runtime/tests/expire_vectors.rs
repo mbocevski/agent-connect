@@ -6,12 +6,14 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use agentconnect_runtime::expire::{
     self, Expiring, Invite, JOIN_CLOSED_GRACE_SECS, KEPT_SECRETS, PendingJoin, Undeleted,
     WELCOME_WAITING,
 };
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
+use agentconnect_runtime::log::{Collector, Record};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::retention::HOP_MEMORY_SECS;
 use serde_json::{Value, json};
@@ -308,4 +310,43 @@ fn an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays() {
         "{calls:?}"
     );
     assert_eq!(engine.kv.into_inner()[KEPT_SECRETS], "x", "never rewritten");
+}
+
+/// A secret kept for later that the keystore still can't delete is said on
+/// each pass, once for each, never by its name: a name says whose join or
+/// invite it was.
+#[test]
+fn a_kept_secret_that_still_cant_go_is_logged_without_its_name() {
+    let case = json!({
+        "connected": false,
+        "invites": [],
+        "pending": [],
+        "keystore": {"join/marzipan": "deferred", "invite/marzipan": "refused"},
+        "may_join": false,
+    });
+    let kept = r#"["invite/gone", "invite/marzipan", "join/marzipan"]"#;
+    let engine = Engine {
+        case: &case,
+        calls: RefCell::default(),
+        kv: RefCell::new(BTreeMap::from([(KEPT_SECRETS.to_owned(), kept.to_owned())])),
+        parked: RefCell::new(false),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let logging =
+        tracing::subscriber::set_default(Collector::new(tracing::Level::WARN, move |r| {
+            sink.lock().unwrap().push(r);
+        }));
+    block_on(expire::expire(&engine, 1_800_000_000)).unwrap();
+    drop(logging);
+    let seen: Vec<Record> = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for record in &seen {
+        assert_eq!(record.event, "kept_secret_not_deleted");
+        assert_eq!(
+            record.fields,
+            [("error".to_owned(), json!("KeyStoreError"))]
+        );
+    }
+    assert!(!format!("{seen:?}").contains("marzipan"));
 }

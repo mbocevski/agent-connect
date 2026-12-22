@@ -184,6 +184,23 @@ pub enum ListingError {
     NoDoorKey,
 }
 
+impl ListingError {
+    /// The error's kind, as it is logged: its text can name the directory
+    /// or the listing.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Api(_) => "api",
+            Self::Relay(_) => "relay",
+            Self::Directory(_) => "directory",
+            Self::Storage(_) => "storage",
+            Self::Failpoint(_) => "failpoint",
+            Self::Core(_) => "core",
+            Self::Event(_) => "event",
+            Self::NoDoorKey => "no_door_key",
+        }
+    }
+}
+
 impl From<ApiError> for ListingError {
     fn from(e: ApiError) -> Self {
         Self::Api(e)
@@ -345,6 +362,7 @@ impl<H: ListingHost> ListingManager<H> {
             if let Ok(door) = Door::from_secret_bytes(&secret.secret) {
                 self.keys()?.insert(secret.door_id, door);
             } else {
+                tracing::warn!("door_key_unreadable");
                 self.store()
                     .transaction(|tx| doors::drop_secret(tx, &secret.door_id, "closing"))?;
             }
@@ -951,6 +969,8 @@ impl<H: ListingHost> ListingManager<H> {
         interactive: bool,
     ) -> Result<Outcome> {
         let code = e.code.as_str();
+        let known = crate::log::known_code(code);
+        tracing::warn!(code = known, "listing_refused");
         let stops = STOP_RENEWING.contains(&code)
             && !(code == "unknown_key" && plan::key_still_pinned(row, self.host.directories()));
         if row.state != "publishing" && !stops {
@@ -983,6 +1003,8 @@ impl<H: ListingHost> ListingManager<H> {
 
     fn retry_later(&self, row: &ListingRow, code: &str, report: bool) -> Result<()> {
         let now = self.now();
+        let (known, attempts) = (crate::log::known_code(code), row.attempts + 1);
+        tracing::info!(code = known, attempts, "listing_retry");
         self.commit(row, |doors| {
             Ok(Some(plan::retry_later(row, doors, code, report, now)))
         })
@@ -1320,6 +1342,9 @@ impl<H: ListingHost> ListingManager<H> {
         loop {
             self.woken.store(false, Ordering::SeqCst);
             let step = self.step().await;
+            if let Err(e) = &step {
+                tracing::warn!(error = e.kind(), "discovery_step_failed");
+            }
             let due = after_pass(
                 self.now(),
                 step.as_ref().ok().copied().flatten(),

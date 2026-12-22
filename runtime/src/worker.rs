@@ -328,16 +328,22 @@ pub async fn step<H: WorkerHost + ?Sized>(
         Err(Stop::RateLimited) => {
             // The send budget is used up: every lane waits, and then the
             // oldest row goes first.
+            tracing::warn!(kind = %row.kind, "outbox_throttled");
             sched.pause();
             return Ok(());
         }
         Err(Stop::Transient) => {
             // The row stays queued and runs again from what it recorded,
             // after a backoff. Only its own lane waits for it.
+            tracing::warn!(kind = %row.kind, "outbox_transient");
             sched.postpone(row.seq);
             return Ok(());
         }
-        Err(Stop::Error(_)) => ("failed", "failed".to_owned()),
+        Err(Stop::Error(_)) => {
+            // Its kind only: the error's text can hold what the row does.
+            tracing::error!(kind = %row.kind, "outbox_failed");
+            ("failed", "failed".to_owned())
+        }
     };
     sched.finished(row.seq, state == "done");
     let msg_id = py_str(row.payload.get("msg_id"));

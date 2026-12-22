@@ -124,10 +124,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 code,
                 current_epoch,
                 ..
-            }) => Ok(Err(Refusal {
-                code,
-                current_epoch,
-            })),
+            }) => {
+                let t = frame.get("t").and_then(Value::as_str).unwrap_or_default();
+                let known = crate::log::known_code(&code);
+                tracing::info!(t, code = known, "relay_request_failed");
+                Ok(Err(Refusal {
+                    code,
+                    current_epoch,
+                }))
+            }
             Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
             // Nothing reached the relay: an answer still owed, or a
             // timestamp the store couldn't keep (the store's, retried).
@@ -2208,5 +2213,97 @@ pub(super) mod tests {
             () = worker => panic!("the worker stopped"),
             () = body => {}
         }
+    }
+
+    /// What holds a queued item back is logged by its kind, and a relay's
+    /// refusal by the frame's type and a code the runtime knows: a code the
+    /// relay made up is `other`, never its text.
+    #[tokio::test]
+    async fn what_holds_the_outbox_back_is_logged() {
+        let refused = |code: &str| {
+            (
+                "info",
+                "relay_request_failed",
+                json!({"t": "send", "code": code}),
+            )
+        };
+        for (code, want) in [
+            (
+                "rate_limited",
+                vec![
+                    refused("rate_limited"),
+                    ("warning", "outbox_throttled", json!({"kind": "app"})),
+                ],
+            ),
+            (
+                "over_budget",
+                vec![
+                    refused("over_budget"),
+                    ("warning", "outbox_transient", json!({"kind": "app"})),
+                ],
+            ),
+            (
+                "https://marzipan.example.org/?token=1",
+                vec![refused("other")],
+            ),
+        ] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let msg_id = queue(&node, &group);
+            let relay = async {
+                next(&mut peer).await;
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": msg_id, "code": code, "detail": "marzipan"}),
+                );
+            };
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            let guard = tracing::subscriber::set_default(crate::log::Collector::new(
+                tracing::Level::INFO,
+                move |r| sink.lock().unwrap().push(r),
+            ));
+            tokio::join!(step(&node), relay);
+            drop(guard);
+            let seen: Vec<crate::log::Record> = lock(&seen).clone();
+            let got: Vec<(&str, &str, Value)> = seen
+                .iter()
+                .filter(|r| r.event.starts_with("outbox_") || r.event.starts_with("relay_"))
+                .map(|r| {
+                    let fields = r.fields.iter().cloned().collect();
+                    let level = crate::log::level_name(r.level);
+                    (level, r.event.as_str(), Value::Object(fields))
+                })
+                .collect();
+            assert_eq!(got, want, "{code}");
+            assert!(
+                !format!("{seen:?}").contains("marzipan"),
+                "{code}: {seen:?}"
+            );
+        }
+    }
+
+    /// An item that fails on an error of the runtime's own is logged by its
+    /// kind, never the error's text.
+    #[tokio::test]
+    async fn an_item_that_fails_on_an_error_is_logged_by_its_kind() {
+        let (_dir, node, group, _peer) = connected().await;
+        queue(&node, &group);
+        write(
+            &node,
+            "UPDATE outbox SET payload = json_remove(payload, '$.inner')",
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let guard = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::WARN,
+            move |r| sink.lock().unwrap().push(r),
+        ));
+        step(&node).await;
+        drop(guard);
+        let seen: Vec<crate::log::Record> = lock(&seen).clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].event, "outbox_failed");
+        assert_eq!(seen[0].level, tracing::Level::ERROR);
+        assert_eq!(seen[0].fields, [("kind".to_owned(), json!("app"))]);
     }
 }

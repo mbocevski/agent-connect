@@ -1381,4 +1381,121 @@ pub(super) mod tests {
             "its door closed"
         );
     }
+
+    /// What the test's thread logs at info or above, but the events.
+    fn logging() -> (
+        tracing::subscriber::DefaultGuard,
+        impl Fn() -> Vec<(&'static str, String, Value)>,
+    ) {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&records);
+        let guard = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::INFO,
+            move |r| sink.lock().unwrap().push(r),
+        ));
+        let read = move || {
+            let records: Vec<crate::log::Record> = records.lock().unwrap().clone();
+            let wanted = ["listing_", "door_", "discovery_"];
+            records
+                .into_iter()
+                .filter(|r| wanted.iter().any(|w| r.event.starts_with(w)))
+                .map(|r| {
+                    let fields = Value::Object(r.fields.into_iter().collect());
+                    (crate::log::level_name(r.level), r.event, fields)
+                })
+                .collect()
+        };
+        (guard, read)
+    }
+
+    /// A door key the core can't load is said, with nothing of the door.
+    #[tokio::test]
+    async fn a_door_key_that_doesnt_load_is_logged() {
+        let (_dir, node, _group, cfg, _both) = node();
+        write(
+            &node,
+            "INSERT INTO doors (door_id, directory, name, secret, expires_at, created_at, \
+             state) VALUES ('d', ?, 'door', ?, ?, ?, 'registered')",
+            &[
+                SqlValue::Text(DIRECTORY.into()),
+                SqlValue::Blob(b"short".to_vec()),
+                SqlValue::Integer(START + 3600),
+                SqlValue::Integer(START),
+            ],
+        );
+        let manager = ListingManager::new(node.listing_host(&cfg).unwrap());
+        let (_guard, logged) = logging();
+        manager.load_doors().unwrap();
+        assert_eq!(
+            logged(),
+            [("warning", "door_key_unreadable".to_owned(), json!({}))]
+        );
+    }
+
+    /// A pass of the listing worker that fails is logged by the failure's
+    /// kind, and the worker goes on to its next try.
+    #[tokio::test]
+    async fn a_listing_pass_that_fails_is_logged_by_its_kind() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let manager = ListingManager::new(node.listing_host(&cfg).unwrap());
+        write(&node, "DROP TABLE listings", &[]);
+        let (_guard, logged) = logging();
+        tokio::select! {
+            () = manager.run() => unreachable!(),
+            () = async {
+                while logged().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(
+            logged()[0],
+            (
+                "warning",
+                "discovery_step_failed".to_owned(),
+                json!({"error": "storage"})
+            )
+        );
+    }
+
+    /// A directory that refuses a listing, or can't take it now, is logged
+    /// by its code: never its detail, the listing's name or the directory.
+    #[tokio::test]
+    async fn a_listing_the_directory_doesnt_take_is_logged_by_its_code() {
+        for (status, answered, want) in [
+            (
+                409,
+                r#"{"code": "name_held", "detail": "marzipan"}"#,
+                ("warning", "listing_refused", json!({"code": "name_held"})),
+            ),
+            (
+                503,
+                "{}",
+                (
+                    "info",
+                    "listing_retry",
+                    json!({"code": "unreadable", "attempts": 1}),
+                ),
+            ),
+        ] {
+            let names = HashMap::from([(
+                format!("{DIRECTORY}."),
+                vec![IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
+            )]);
+            let pinned = MemoryPinnedTransport::new(names, move |_: &HttpRequest, _| {
+                Ok(answer(status, answered))
+            });
+            let (_dir, node, _group, mut cfg, _both) = node_with(pinned);
+            let mut body = Value::from(&publish_body(&node, &mut cfg, None));
+            managed(&node, &cfg);
+            let digest = HumanDigest::for_tests("human token");
+            let human = digest.admit("human token").unwrap();
+            let shown = node.listing_preview(&human, &Json::from(&body)).await;
+            body["content_sha256"] = Value::from(&shown.unwrap())["content_sha256"].clone();
+            let (_guard, logged) = logging();
+            let _ = node.listing_publish(&human, &Json::from(&body)).await;
+            let (level, event, fields) = want;
+            assert_eq!(logged(), [(level, event.to_owned(), fields)], "{status}");
+        }
+    }
 }

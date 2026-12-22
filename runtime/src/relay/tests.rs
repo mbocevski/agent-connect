@@ -1602,3 +1602,305 @@ async fn a_restarting_relay_is_retried_once_and_only_when_it_says_when() {
     assert_eq!(r.close_door("d").await.unwrap_err().code(), "rate_limited");
     assert_eq!(r.transport.requests().len(), 1, "no wait to retry after");
 }
+
+/// What this test's thread logs, from here until the guard goes.
+fn logging() -> (
+    tracing::subscriber::DefaultGuard,
+    impl Fn() -> Vec<(tracing::Level, String, Value)>,
+) {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&records);
+    let guard = tracing::subscriber::set_default(crate::log::Collector::new(
+        tracing::Level::INFO,
+        move |r| sink.lock().unwrap().push(r),
+    ));
+    let read = move || {
+        let records: Vec<crate::log::Record> = records.lock().unwrap().clone();
+        records
+            .into_iter()
+            .map(|r| {
+                (
+                    r.level,
+                    r.event,
+                    Value::Object(r.fields.into_iter().collect()),
+                )
+            })
+            .collect()
+    };
+    (guard, read)
+}
+
+/// The delay the link logged for its next try, checked against the timer.
+fn delay_of(record: &(tracing::Level, String, Value)) -> f64 {
+    assert_eq!(record.0, tracing::Level::INFO);
+    assert_eq!(record.1, "relay_reconnect_scheduled");
+    let delay = record.2["delay"].as_f64().unwrap();
+    assert!(delay > 0.0 && delay <= 8.0, "{delay}");
+    // To the millisecond, as the Python rounds it.
+    assert!(
+        (delay * 1000.0 - (delay * 1000.0).round()).abs() < 1e-6,
+        "{delay}"
+    );
+    delay
+}
+
+async fn until_waiting(w: &World) {
+    while w.timer.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A link that comes up, is dropped and comes up again says each step, by
+/// the Python runtime's names, levels and fields; a stop says nothing.
+#[tokio::test]
+async fn the_link_logs_its_connections_its_drops_and_its_next_try() {
+    let (_guard, logged) = logging();
+    let w = world("relay-log");
+    let (link, mut incoming, _frames) = running(&w);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    drop(peer);
+    until_waiting(&w).await;
+    let seen = logged();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    let info = tracing::Level::INFO;
+    assert_eq!(
+        seen[..2],
+        [
+            (info, "relay_connected".into(), json!({"connections": 1})),
+            (
+                info,
+                "relay_disconnected".into(),
+                json!({"reason": "closed"})
+            ),
+        ]
+    );
+    delay_of(&seen[2]);
+
+    w.timer.advance(Duration::from_secs(1));
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    assert_eq!(
+        logged()[3..],
+        [(info, "relay_connected".into(), json!({"connections": 2}))]
+    );
+    link.stop();
+    while link.connected() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(logged().len(), 4, "a stop isn't a drop");
+}
+
+/// Why a link isn't up is a word of the runtime's own: a transport's error
+/// text, which can hold a URL or a proxy's address, is never logged, and
+/// neither is what the relay sent.
+#[tokio::test]
+async fn a_link_that_fails_says_why_without_the_errors_text() {
+    const TEXT: &str = "wss://user:hunter2@relay.example.org/v0/ws?x=1";
+    /// Refuses every connection, or opens one that breaks on its first read.
+    struct Failing {
+        opens: bool,
+    }
+    struct Breaks;
+    impl Connection for Breaks {
+        fn send(&mut self, _: String) -> impl Future<Output = Result<(), TransportError>> + Send {
+            std::future::ready(Ok(()))
+        }
+        fn recv(&mut self) -> impl Future<Output = Result<Option<String>, TransportError>> + Send {
+            std::future::ready(Err(TransportError::Connection(TEXT.into())))
+        }
+    }
+    impl Transport for Failing {
+        type Conn = Breaks;
+        fn connect(&self, _: &str) -> impl Future<Output = Result<Breaks, TransportError>> + Send {
+            std::future::ready(if self.opens {
+                Ok(Breaks)
+            } else {
+                Err(TransportError::Connection(TEXT.into()))
+            })
+        }
+        fn request(
+            &self,
+            _: HttpRequest,
+        ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
+            std::future::ready(Err(TransportError::Request(TEXT.into())))
+        }
+    }
+    for (opens, reason) in [(false, "connect_failed"), (true, "handshake_failed")] {
+        let (_guard, logged) = logging();
+        let w = world("relay-log-why");
+        let (frames_tx, _frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
+        let link = Arc::new(
+            RelayLink::new(
+                URL,
+                HOST,
+                Arc::clone(&w.instance),
+                w.clock.clone(),
+                Arc::clone(&w.timer),
+                Arc::new(Failing { opens }),
+                Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-backoff")).unwrap(),
+                frames_tx,
+            )
+            .unwrap(),
+        );
+        let runner = Arc::clone(&link);
+        let running = tokio::spawn(async move { runner.run().await });
+        until_waiting(&w).await;
+        let seen = logged();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(
+            seen[0],
+            (
+                tracing::Level::INFO,
+                "relay_disconnected".into(),
+                json!({"reason": reason})
+            )
+        );
+        delay_of(&seen[1]);
+        let text = format!("{seen:?}");
+        for part in ["hunter2", "relay.example.org", "wss", "v0/ws"] {
+            assert!(!text.contains(part), "{part}: {text}");
+        }
+        link.stop();
+        running.await.unwrap();
+    }
+}
+
+/// A connection dropped on purpose, and one that never opens.
+#[tokio::test]
+async fn a_kick_and_a_connection_that_never_opens_have_their_reasons() {
+    struct Silent;
+    impl Transport for Silent {
+        type Conn = crate::platform::MemoryConnection;
+        async fn connect(&self, _: &str) -> Result<Self::Conn, TransportError> {
+            std::future::pending().await
+        }
+        async fn request(&self, _: HttpRequest) -> Result<HttpResponse, TransportError> {
+            std::future::pending().await
+        }
+    }
+    let (_guard, logged) = logging();
+    let w = world("relay-log-kick");
+    let (link, mut incoming, _frames) = running(&w);
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    link.kick();
+    until_waiting(&w).await;
+    assert_eq!(logged()[1].2, json!({"reason": "kicked"}));
+    link.stop();
+
+    let w = world("relay-log-silent");
+    let (frames_tx, _frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
+    let before = logged().len();
+    let link = RelayLink::new(
+        URL,
+        HOST,
+        Arc::clone(&w.instance),
+        w.clock.clone(),
+        Arc::clone(&w.timer),
+        Arc::new(Silent),
+        Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-backoff")).unwrap(),
+        frames_tx,
+    )
+    .unwrap();
+    let opening = async {
+        until_waiting(&w).await;
+        assert_eq!(logged().len(), before, "nothing before the time is up");
+        w.timer.advance(OPEN_TIMEOUT);
+        while logged().len() < before + 2 {
+            tokio::task::yield_now().await;
+        }
+        link.stop();
+    };
+    tokio::join!(link.run(), opening);
+    assert_eq!(logged()[before].2, json!({"reason": "connect_timeout"}));
+}
+
+/// However many frames that aren't JSON a relay sends, one line says so on
+/// each connection, with nothing of what they held.
+#[tokio::test]
+async fn unparsable_frames_are_logged_once_per_connection() {
+    let (_guard, logged) = logging();
+    let w = world("relay-log-unparsable");
+    let (link, mut incoming, mut frames) = running(&w);
+    let count = || {
+        logged()
+            .into_iter()
+            .filter(|r| r.1 == "relay_frame_unparsable")
+            .collect::<Vec<_>>()
+    };
+    for connection in 1..=2 {
+        let peer = accept(&w, &mut incoming).await;
+        link.wait_connected().await;
+        for _ in 0..50 {
+            peer.to_runtime.send("{ marzipan".into()).unwrap();
+        }
+        say(&peer, &json!({"t": "deliver", "seq": connection}));
+        assert_eq!(frames.recv().await.unwrap()["seq"], connection);
+        assert_eq!(
+            count(),
+            vec![
+                (
+                    tracing::Level::WARN,
+                    "relay_frame_unparsable".into(),
+                    json!({})
+                );
+                connection
+            ]
+        );
+        drop(peer);
+        until_waiting(&w).await;
+        w.timer.advance(Duration::from_secs(2));
+    }
+    link.stop();
+}
+
+/// A REST call the relay answered says its method, status and time, never
+/// its path (an invite's id is in it); a restarting relay's pause is said,
+/// and so is a stored `ts` far ahead of the clock.
+#[tokio::test]
+async fn rest_calls_log_their_answers_and_never_their_paths() {
+    let (_guard, logged) = logging();
+    let w = world("rest-log");
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&calls);
+    let clock = Arc::clone(&w.clock);
+    let ahead = unix_seconds(w.clock.as_ref()) + REST_TS_LEAD_SECS + 10;
+    let (r, _) = rest(&w, ahead, move |_| {
+        clock.advance(Duration::from_millis(40));
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            json_answer(429, &json!({"code": "rate_limited", "retry_after": 5}))
+        } else {
+            json_answer(200, &json!({"status": "closed"}))
+        }
+    });
+    let r = Arc::new(r);
+    let calling = Arc::clone(&r);
+    let closed = tokio::spawn(async move { calling.close_door("marzipan").await });
+    until_waiting(&w).await;
+    w.timer.advance(Duration::from_secs(5));
+    closed.await.unwrap().unwrap();
+    let (info, warn) = (tracing::Level::INFO, tracing::Level::WARN);
+    let seen = logged();
+    assert_eq!(
+        seen,
+        [
+            (
+                warn,
+                "relay_rest_ts_reset".into(),
+                json!({"reason": "clock_behind_last_request"})
+            ),
+            (
+                info,
+                "relay_rest".into(),
+                json!({"method": "DELETE", "status": 429, "ms": 40})
+            ),
+            (info, "relay_restarting_retry".into(), json!({"wait": 5})),
+            (
+                info,
+                "relay_rest".into(),
+                json!({"method": "DELETE", "status": 200, "ms": 40})
+            ),
+        ]
+    );
+}

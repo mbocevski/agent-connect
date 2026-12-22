@@ -372,6 +372,8 @@ enum Route {
     Engine(Value),
     /// To the request waiting for this answer.
     Answer(oneshot::Sender<Result<Value, RelayError>>, Value),
+    /// Nowhere: it isn't JSON.
+    Unparsable,
     /// Nowhere.
     Dropped,
 }
@@ -381,7 +383,36 @@ enum Route {
 enum Down {
     Stopped,
     Kicked,
-    Broken,
+    /// No connection was made.
+    ConnectFailed,
+    ConnectTimeout,
+    /// The relay didn't take the signed answer, or gave none (SPEC §8.2).
+    HandshakeFailed,
+    /// The relay closed the connection.
+    Closed,
+    /// The connection broke.
+    Lost,
+}
+
+impl Down {
+    /// Why, as it is logged: a word of ours, never the transport's error,
+    /// whose text can hold a URL. A stop is no drop.
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Stopped => None,
+            Self::Kicked => Some("kicked"),
+            Self::ConnectFailed => Some("connect_failed"),
+            Self::ConnectTimeout => Some("connect_timeout"),
+            Self::HandshakeFailed => Some("handshake_failed"),
+            Self::Closed => Some("closed"),
+            Self::Lost => Some("connection_lost"),
+        }
+    }
+}
+
+/// A delay in seconds, to the millisecond, as it is logged.
+fn logged_secs(delay: Duration) -> f64 {
+    (delay.as_secs_f64() * 1000.0).round() / 1000.0
 }
 
 /// One authenticated WebSocket to the relay, kept up until [`RelayLink::stop`].
@@ -484,8 +515,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     pub async fn run(&self) {
         let mut stopped = self.stop.subscribe();
         while !*stopped.borrow() {
-            let _ = self.connect_and_serve().await;
+            let ended = self.connect_and_serve().await;
             self.down();
+            if let Some(reason) = ended.reason() {
+                tracing::info!(reason, "relay_disconnected");
+            }
             if *stopped.borrow() {
                 break;
             }
@@ -494,6 +528,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .next_duration();
+            let secs = logged_secs(delay);
+            tracing::info!(delay = secs, "relay_reconnect_scheduled");
             tokio::select! {
                 () = after(self.timer.as_ref(), self.clock.as_ref(), delay) => {}
                 () = until_stopped(&mut stopped) => break,
@@ -506,32 +542,34 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let mut stopped = self.stop.subscribe();
         let opened = tokio::select! {
             r = self.transport.connect(&self.url) => r,
-            () = after(self.timer.as_ref(), self.clock.as_ref(), OPEN_TIMEOUT) => return Down::Broken,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), OPEN_TIMEOUT) => return Down::ConnectTimeout,
             () = until_stopped(&mut stopped) => return Down::Stopped,
         };
         let Ok(mut conn) = opened else {
-            return Down::Broken;
+            return Down::ConnectFailed;
         };
         let authed = tokio::select! {
             r = self.authenticate(&mut conn) => r,
             () = until_stopped(&mut stopped) => return Down::Stopped,
         };
         if authed.is_err() {
-            return Down::Broken;
+            return Down::HandshakeFailed;
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut kicked = self.kick.subscribe();
         kicked.mark_unchanged();
-        {
+        let connections = {
             let mut link = self.link();
             link.outbound = Some(tx);
             link.draining = true;
             link.connections += 1;
-        }
+            link.connections
+        };
         self.backoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .reset();
+        tracing::info!(connections, "relay_connected");
         self.connected.send_replace(true);
         // A slot in the engine's channel, reserved before the socket is read:
         // while the engine is full only the read waits, and writes go on.
@@ -540,6 +578,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let mut engine_gone = false;
         // A frame longer than a relay sends was dropped on this connection.
         let mut too_long_logged = false;
+        // So was one that isn't JSON.
+        let mut unparsable_logged = false;
         loop {
             // A connection reads and writes with `&mut`: each turn waits for
             // either, and a read cut short by a write is read again next turn
@@ -550,12 +590,12 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 () = until_stopped(&mut stopped) => return Down::Stopped,
                 _ = kicked.changed() => return Down::Kicked,
                 out = rx.recv() => {
-                    let Some(Outbound { frame, written }) = out else { return Down::Broken };
+                    let Some(Outbound { frame, written }) = out else { return Down::Lost };
                     let sent = conn.send(frame).await.map_err(|e| RelayError::NotConnected(e.to_string()));
                     let failed = sent.is_err();
                     let _ = written.send(sent);
                     if failed {
-                        return Down::Broken;
+                        return Down::Lost;
                     }
                 }
                 reserved = self.frames.reserve(), if !can_read => match reserved {
@@ -581,9 +621,18 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                         Route::Answer(waiter, frame) => {
                             let _ = waiter.send(Ok(frame));
                         }
+                        Route::Unparsable => {
+                            // Once per connection: the relay chooses how
+                            // many it sends.
+                            if !unparsable_logged {
+                                unparsable_logged = true;
+                                tracing::warn!("relay_frame_unparsable");
+                            }
+                        }
                         Route::Dropped => {}
                     },
-                    Ok(None) | Err(_) => return Down::Broken,
+                    Ok(None) => return Down::Closed,
+                    Err(_) => return Down::Lost,
                 },
             }
         }
@@ -648,9 +697,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// Where a frame goes: decided under the link's lock, which is released
     /// before anything waits.
     fn route(&self, raw: &str) -> Route {
-        // Not UTF-8 JSON, nested too deep, or not an object: dropped.
-        let Ok(Value::Object(mut frame)) = loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH) else {
-            return Route::Dropped;
+        let mut frame = match loads(raw.as_bytes(), MAX_PAYLOAD_DEPTH) {
+            Ok(Value::Object(frame)) => frame,
+            Ok(_) => return Route::Dropped,     // not an object
+            Err(_) => return Route::Unparsable, // not JSON, or nested too deep
         };
         let mut link = self.link();
         match frame.get("t").and_then(Value::as_str) {
@@ -924,6 +974,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         let mut last = self.last_ts.lock().unwrap_or_else(PoisonError::into_inner);
         let mut following = *last + 1;
         if following > now + REST_TS_LEAD_SECS {
+            tracing::warn!(reason = "clock_behind_last_request", "relay_rest_ts_reset");
             following = now;
         }
         let ts = now.max(following);
@@ -974,6 +1025,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
                 retry_after: Some(wait),
                 ..
             }) if signed && code == "rate_limited" && wait <= RESTART_RETRY_MAX_SECS => {
+                tracing::info!(wait, "relay_restarting_retry");
                 after(
                     self.timer.as_ref(),
                     self.clock.as_ref(),
@@ -1006,6 +1058,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             headers,
             body: body.to_vec(),
         };
+        let started = self.clock.unix_millis();
         let response = tokio::select! {
             r = self.transport.request(request) => r,
             () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
@@ -1014,6 +1067,12 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         }
         // Connection refused, DNS, timeouts: all "relay unreachable".
         .map_err(|e| RelayError::refused("relay_unreachable", e.to_string()))?;
+        // Never the path: an invite's or a door's id is in it.
+        let (status, ms) = (
+            response.status,
+            self.clock.unix_millis().saturating_sub(started),
+        );
+        tracing::info!(method, status, ms, "relay_rest");
         let data = if response.body.is_empty() {
             Some(Value::Object(Map::new()))
         } else {

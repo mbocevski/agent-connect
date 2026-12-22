@@ -246,7 +246,14 @@ fn forget_kept_secrets<E: Expiring + ?Sized>(host: &E) -> Result<(), Failure> {
     }
     let left: Vec<String> = names
         .into_iter()
-        .filter(|name| host.delete_secret(name).is_err())
+        .filter(|name| {
+            let failed = host.delete_secret(name).is_err();
+            if failed {
+                // Never the name: it says whose join or invite it was.
+                tracing::warn!(error = "KeyStoreError", "kept_secret_not_deleted");
+            }
+            failed
+        })
         .collect();
     host.kv_set(KEPT_SECRETS, &names_json(&left))
 }

@@ -10,13 +10,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
     Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NO_WINNER_LIMIT, NotBuilt,
     REBUILD_WAIT_SECS, Refusal, run_commit,
 };
+use agentconnect_runtime::log::{Collector, Record, hid_str};
 use agentconnect_runtime::outbox::{MAX_COMMIT_ATTEMPTS, Refused, Scheduler};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
@@ -640,7 +641,14 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             state: "queued".into(),
         };
         let group = group_row(&json!({}), case["built_epoch"].as_i64().unwrap());
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&logged);
+        let logging =
+            tracing::subscriber::set_default(Collector::new(tracing::Level::WARN, move |r| {
+                sink.lock().unwrap().push(r)
+            }));
         let result = block_on(run_commit(&host, &row, &group));
+        drop(logging);
         let calls: Vec<Value> = host
             .calls
             .lock()
@@ -648,6 +656,22 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             .iter()
             .map(|c| json!(c))
             .collect();
+        // Each time the winner of an epoch is missed is logged, with the
+        // count it stored.
+        let missed: Vec<Value> = logged
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r: &&Record| r.event == "no_winning_commit")
+            .map(|r| Value::Object(r.fields.iter().cloned().collect()))
+            .collect();
+        let stored: Vec<Value> = calls
+            .iter()
+            .filter_map(|c| c.as_str()?.strip_prefix("kv_set:no-winner/"))
+            .map(|c| c.rsplit(':').next().unwrap().parse::<u64>().unwrap())
+            .map(|count| json!({"group": hid_str(Some(GROUP)), "count": count}))
+            .collect();
+        assert_eq!(missed, stored, "case {i}");
         assert_eq!(Value::Array(calls), c["calls"], "case {i}");
         assert_eq!(ended(&result), python_ended(&c["ended"]), "case {i}");
         let refusals: Vec<Value> = host
