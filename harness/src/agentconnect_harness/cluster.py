@@ -49,6 +49,7 @@ from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_fr
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError, b64, unb64
+from agentconnect.runtime.agent import a2a_text
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.runtime.errors import error_reply
@@ -607,6 +608,33 @@ class Node:
         """Send ``body`` to the group as the agent."""
         self.daemon.send_message(group_id, body, to=to)
 
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the local
+        API's route takes (``text`` or ``body``, ``to``, ``kind``,
+        ``reply_to``, ``addressee``, ``instance``); its ``msg_id``. A refusal
+        raises :class:`ApiCallError`."""
+        try:
+            if scope == "agent":
+                return str((await self.runtime.agent.send(group_id, **fields))["msg_id"])
+            text = fields.pop("text", None)
+            body = fields.pop("body", None) or a2a_text(group_id, text, human=True)
+            msg_id, _ = self.daemon.queue_message(group_id, body, origin="human", **fields)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return msg_id
+
+    async def grant_floor(
+        self, group_id: str, holder: str | None, *, scope: str = "agent"
+    ) -> dict[str, Any]:
+        """Grant the floor, or release it, as the agent or the human; a
+        refusal raises :class:`ApiCallError`."""
+        try:
+            if scope == "agent":
+                return await self.runtime.agent.grant_floor(group_id, holder)
+            return self.daemon.grant_floor(group_id, holder, origin="human")
+        except Exception as e:
+            raise _api_call_error(e) from e
+
     def has_group(self, group_id: str) -> bool:
         return self.daemon.store.group(group_id) is not None
 
@@ -823,7 +851,7 @@ def group_state(node: Node, group_id: str) -> tuple[Any, ...]:
     )
 
 
-def _inbox_pending(node: Node) -> int:
+def inbox_pending(node: Node) -> int:
     """How many inbound messages ``node`` holds for later, as its status
     says (a read a wait's predicate may make)."""
     if isinstance(node, RustNode):
@@ -839,8 +867,8 @@ async def unpaired(a: Node, b: Node, group_id: str) -> tuple[str, str]:
     run_b = str((await b.sas_start(group_id, a.me))["run"])
     await a.idle()
     await b.idle()
-    await a.wait(lambda: not _inbox_pending(a))
-    await b.wait(lambda: not _inbox_pending(b))
+    await a.wait(lambda: not inbox_pending(a))
+    await b.wait(lambda: not inbox_pending(b))
     for node, run in ((a, run_a), (b, run_b)):
         view = node.sas_run(group_id, run)
         # Still waiting, or ended without pairing (an out-of-sync group sends nothing).
