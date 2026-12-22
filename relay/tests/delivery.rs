@@ -304,6 +304,8 @@ async fn requests_made_during_a_long_drain_are_answered_after_it() {
 /// requests interleave. Most rounds race them; every tenth sends the commit
 /// only once the proposal is accepted, so some round checks the order on a
 /// machine where the commit would always win the race.
+/// 200 rounds: with the answer's mark taken before the request is handled,
+/// runs on two cores or more failed within the first 64 of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
     let h = Harness::start().await;
@@ -312,7 +314,7 @@ async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
     let gid = make_group(&mut a, &[&b]).await;
     a.deliver().await;
     let (mut epoch, mut taken, mut both) = (1_u64, 0_usize, 0_usize);
-    for round in 0..1000 {
+    for round in 0..200 {
         let p = a.envelope("proposal", &gid, epoch);
         let c = commit(&b, &gid, epoch, &[], &[]);
         let commit_it = async {
@@ -349,7 +351,7 @@ async fn an_answer_follows_a_message_another_request_stored_just_before_it() {
         );
     }
     assert!(
-        both >= 100,
+        both >= 40,
         "only {both} rounds had the proposal stored first"
     );
 }
