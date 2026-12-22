@@ -268,7 +268,7 @@ def test_an_adapter_that_keeps_no_events_is_bound_no_queue() -> None:
     _face(Receiver())._bind_events(Queue())  # nothing to bind, and no error
 
 
-def test_a_face_says_whether_the_adapter_times_its_deliveries() -> None:
+def test_the_callback_adapter_times_its_own_deliveries() -> None:
     async def callback(_payload: dict[str, Any]) -> None:
         return None
 

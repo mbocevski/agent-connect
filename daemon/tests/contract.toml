@@ -1457,6 +1457,7 @@
 "test_node_adapter.py::test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook" = ""
 "test_node_adapter.py::test_anything_but_an_ack_is_a_retry_and_an_exception_reaches_the_node" = ""
 "test_node_adapter.py::test_its_capabilities_are_the_fields_the_node_reads" = ""
+"test_node_adapter.py::test_the_callback_adapter_times_its_own_deliveries" = ""
 "test_node_adapter.py::test_the_checks_failure_reaches_the_adapter_never_a_false" = ""
 "test_node_adapter.py::test_the_node_takes_the_face_and_refuses_the_adapter_itself" = ""
 "test_node_adapter.py::test_the_nodes_stop_closes_an_adapter_that_has_a_close" = ""
