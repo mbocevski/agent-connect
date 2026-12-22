@@ -66,6 +66,14 @@ create_exception!(
 
 create_exception!(
     _native,
+    AdapterSendError,
+    PyException,
+    "The node refused an adapter's send. Its `code` is the refusal's short \
+     name, which callers branch on, and its `status` the local API's."
+);
+
+create_exception!(
+    _native,
     CoreError,
     PyException,
     "An internal failure (a panic) inside the AgentConnect core. The operation \
@@ -2438,12 +2446,15 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "CallInterruptedError",
         m.py().get_type::<CallInterruptedError>(),
     )?;
+    m.add("AdapterSendError", m.py().get_type::<AdapterSendError>())?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<node::Node>()?;
     m.add_class::<node::DeliveryQueue>()?;
     m.add_class::<node::DeliverableCheck>()?;
     m.add_class::<node::TakenBatch>()?;
+    m.add_class::<node::AdapterSend>()?;
+    m.add_class::<node::AdapterReceipt>()?;
     m.add_class::<Identity>()?;
     m.add_class::<Instance>()?;
     m.add_class::<Invite>()?;

@@ -12,7 +12,15 @@ from typing import Any, cast, override
 
 import pytest
 
-from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
+from agentconnect.adapter import (
+    Capabilities,
+    Delivery,
+    DeliveryResult,
+    GroupView,
+    OutboundSend,
+    RecordingAdapter,
+    Sender,
+)
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
@@ -233,6 +241,36 @@ async def test_a_rust_node_hands_a_message_and_its_events_to_a_python_adapter(
     await b.adapter.wait_for(lambda: any(e.group_id == gid for e in b.adapter.events))
 
 
+class Asks(RecordingAdapter):
+    """A recording adapter whose agent answers nothing: only a reply to its
+    own message is for it."""
+
+    @override
+    def capabilities(self) -> Capabilities:
+        return Capabilities(originates=True, answers=False)
+
+
+async def test_a_reply_to_a_python_adapters_message_triggers_that_adapter(
+    cluster: Cluster,
+) -> None:
+    """The adapter's own send goes out, and the node remembers whose it was:
+    a message to the agent is context for an adapter that answers nothing,
+    and a reply to what it sent is for it, as on a Python host."""
+    adapter = Asks()
+    a, b, gid = await _joined(cluster, adapter)
+    assert adapter.send is not None
+    asked = await adapter.send(gid, {"text": "which day?"}, to=[a.me])
+    assert await a.wait_texts(gid, 1) == ["which day?"]
+    (question,) = [d for d in a.adapter.deliveries if d.kind == "a2a.message"]
+    assert (question.msg_id, question.origin) == (asked, "agent")
+    # From the human: what the agent sends now names the question it was
+    # asked by itself.
+    a.daemon.send_message(gid, {"text": "hello"}, to=[b.me], origin="human")
+    a.daemon.send_message(gid, {"text": "Friday"}, to=[b.me], reply_to=[asked])
+    assert await b.wait_texts(gid, 2) == ["hello", "Friday"]
+    assert [d.addressed_to_me for d in adapter.deliveries] == [False, True]
+
+
 class RaisesOnce(RecordingAdapter):
     """A recording adapter whose first delivery raises."""
 
@@ -376,6 +414,59 @@ async def test_a_stop_from_the_host_loop_cancels_a_delivery_that_never_returns(
     await _stop_advancing(b)
     assert (adapter.cancelled, adapter.ignored) == (1, [])
     assert adapter.texts(gid) == []
+
+
+class StartsSlowly(RecordingAdapter):
+    """A recording adapter whose own start waits until released, noting
+    whether each delivery found it started."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.starting = asyncio.Event()
+        self.release = asyncio.Event()
+        self.started: list[bool] = []
+
+    @override
+    async def on_outbound(self, send: OutboundSend) -> None:
+        self.send = None
+        self.starting.set()
+        await self.release.wait()
+        await super().on_outbound(send)
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        self.started.append(self.send is not None)
+        return await super().deliver(group, sender, to, inner)
+
+
+async def test_a_message_that_waits_at_the_start_reaches_a_python_adapter_once_it_started(
+    cluster: Cluster,
+) -> None:
+    """The node takes the message while the adapter still starts, and keeps
+    it due: the adapter gets it, once, after its start has returned."""
+    adapter = StartsSlowly()
+    adapter.release.set()
+    a, b, gid = await _joined(cluster, adapter)
+    me = b.me
+    await b.stop()
+    msg_id = a.daemon.send_message(gid, {"text": "hi b"}, to=[me])
+    await a.idle()
+    adapter.starting.clear()
+    adapter.release.clear()
+    starting = asyncio.ensure_future(b.start())
+    await adapter.starting.wait()
+    # Taken from the relay, and due for the adapter.
+    await b.wait(lambda: b.inbox_state(a.mailbox, msg_id) is not None)
+    # Many times what a hand-over that didn't wait needs.
+    await asyncio.wait([starting], timeout=0.3)
+    assert (starting.done(), adapter.texts(gid)) == (False, [])
+    assert b.inbox_state(a.mailbox, msg_id) == "pending"
+    adapter.release.set()
+    await starting
+    assert await b.wait_texts(gid, 1) == ["hi b"]
+    assert adapter.started == [True]
 
 
 class Checks(Hangs):

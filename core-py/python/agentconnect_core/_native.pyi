@@ -18,6 +18,13 @@ class AgentConnectError(ValueError):
 class CoreError(Exception): ...
 class CallInterruptedError(RuntimeError): ...
 class DataDirLockedError(RuntimeError): ...
+
+class AdapterSendError(Exception):
+    """The node refused an adapter's send or its withdrawal."""
+
+    code: str
+    status: int
+
 class SchemaTooNewError(RuntimeError): ...
 
 @final
@@ -128,16 +135,48 @@ class DeliverableCheck:
         """Raises ``RuntimeError`` when the node can't answer (stopping,
         stopped, or its store busy or failing): never ``False`` for that."""
 
+@final
+class AdapterSend:
+    """An adapter's send on the node, bound at its registration to its name
+    and whether it is the restricted tier's. ``body`` is JSON text."""
+    def __call__(
+        self,
+        group_id: str,
+        body: str,
+        to: list[str] | None = None,
+        kind: str = "a2a.message",
+        reply_to: list[str] | None = None,
+        *,
+        addressee: list[str] | None = None,
+        instance: str | None = None,
+    ) -> AdapterReceipt:
+        """Raises ``AdapterSendError``."""
+
+@final
+class AdapterReceipt:
+    """What an adapter's send answers."""
+    @property
+    def msg_id(self) -> str: ...
+    @property
+    def held(self) -> bool: ...
+    @property
+    def hold_id(self) -> str | None: ...
+    def withdraw(self) -> None:
+        """Take this message back if it is still held for the human.
+        Raises ``AdapterSendError``."""
+
 class NodeAdapterFace(Protocol):
-    """What ``Node.start`` takes for a Python adapter: the host's face of
-    one that keeps nothing (a promise its author makes: the node refuses only
-    the hooks for keeping and sending), JSON text in and out."""
+    """What ``Node.start_with_adapters`` takes for a Python adapter: the
+    host's face of one that keeps nothing (a promise its author makes: the
+    node refuses only the hooks for keeping), JSON text in and out."""
 
     name: str
     def capabilities_json(self) -> str: ...
     def deliver_json(self, view: str, delivery: str) -> Coroutine[Any, Any, str]: ...
     def event_json(self, view: str | None, event: str) -> Coroutine[Any, Any, None]: ...
     def _bind_deliverable(self, check: DeliverableCheck) -> None: ...
+    def _outbound(self, send: AdapterSend) -> Coroutine[Any, Any, None]: ...
+    def _close(self) -> Coroutine[Any, Any, None]: ...
 
 @final
 class Node:
@@ -200,13 +239,27 @@ class Node:
         *,
         deliveries: bool = False,
         sse: bool = False,
-        adapters: Sequence[NodeAdapterFace] = (),
     ) -> None:
-        """``sse`` registers the node's own SSE hub, which the event stream
+        """Without Python adapters: ``start_with_adapters`` takes those.
+        ``sse`` registers the node's own SSE hub, which the event stream
         reads, and the restricted tier's when the config has restricted
-        users; no adapter may take their names (``ValueError``).
-        ``adapters`` are given each delivery and event on the running
-        loop the start is called from; one that keeps or sends is refused
+        users."""
+    def start_with_adapters(
+        self,
+        rules_active: bool,
+        serves_restricted: bool,
+        adapters: Sequence[NodeAdapterFace],
+        *,
+        deliveries: bool = False,
+        sse: bool = False,
+    ) -> Coroutine[Any, Any, None]:
+        """The node starts in the call; await the answer, which runs each
+        adapter's own start in order, with an ``AdapterSend``, and raises
+        the error of one that fails: stop the node then. Deliveries and
+        events wait until every start has returned. ``adapters`` are
+        given each delivery and event on the running loop this is called
+        from; one that keeps what it acknowledged, or has the name of the
+        node's own queue or SSE hubs, is refused
         (``ValueError``), and one that waits before it hands a delivery over
         is given a ``DeliverableCheck``."""
     def serve(self) -> None:
@@ -220,10 +273,11 @@ class Node:
     def stop(self, *, flush: float = 3.0) -> Awaitable[None]:
         """End every ``call`` still waiting, give queued sends up to
         ``flush`` seconds to go out while the relay is connected, then stop
-        the local API and the node, and release the data directory. Cancelled, it
-        ends at once and the stop goes on in the background without the rest
-        of the flush; another ``stop()`` waits for the end of the one under
-        way."""
+        the local API and the node, close its adapters, and release the data
+        directory. A close that takes over 10 s is cancelled, and the stop
+        goes on after up to 5 s more. The stop cancelled, it ends at once and
+        goes on in the background without the rest of the flush; another
+        ``stop()`` waits for the end of the one under way."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,

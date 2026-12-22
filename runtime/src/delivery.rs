@@ -205,6 +205,16 @@ pub trait Adapter: Send + Sync + 'static {
         let _ = tx;
         self.withdraw(group, identity, instances)
     }
+
+    /// Start releasing what it holds beyond its handlers (a worker, a
+    /// connection, a server), as the node stops (`Adapter.close`): `None`,
+    /// the default, for an adapter that holds nothing. The node asks once
+    /// its workers have ended and no handler is awaited, while its store is
+    /// still open, and stops whatever the answer is: anything but
+    /// [`Outcome::Ack`] failed, and one that takes too long is cancelled.
+    fn close(&self) -> Option<Handover> {
+        None
+    }
 }
 
 /// What an adapter gives back of a sender's messages when its connection
@@ -548,6 +558,11 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         instances: Option<&BTreeSet<String>>,
     ) -> Result<Withdrawal, WithdrawRefused> {
         self.adapter.withdraw(group, identity, instances)
+    }
+
+    /// Its adapter's [`Adapter::close`].
+    pub fn close(&self) -> Option<Handover> {
+        self.adapter.close()
     }
 
     /// Its adapter's [`Adapter::withdraw_in`], in the step's `tx`.

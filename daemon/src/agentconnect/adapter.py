@@ -262,7 +262,13 @@ class Adapter(Protocol):
     the wait, acknowledging without handing over when it is false; and one
     that keeps messages after acknowledging them implements
     :class:`Withdraws`. An adapter that does neither doesn't keep that
-    promise."""
+    promise.
+
+    An adapter with workers or connections releases them in an optional
+    ``async close()``, called once as the runtime stops. Send what must go
+    out before then: a send from inside ``close`` isn't promised to be
+    taken. The Rust node refuses it with the code ``busy``, and it cancels a
+    ``close`` that takes over 10 seconds."""
 
     name: str
 

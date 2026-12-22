@@ -19,7 +19,8 @@ use std::time::Duration;
 use super::{ClockRef, Node, deliveries, lock, notify};
 use crate::deliver::Cursors;
 use crate::delivery::{
-    Adapter, Capabilities, Deliveries, Gate, Handlers, Settings, WithdrawRefused, Withdrawn,
+    Adapter, Capabilities, Deliveries, Gate, Handlers, Outcome, Settings, WithdrawRefused,
+    Withdrawn,
 };
 use crate::inbound::Failure;
 use crate::platform::{Spawn, StorageError, Timer, Transport, Tx};
@@ -452,12 +453,52 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             None => true,
         }
     }
+
+    /// Have each adapter, in order, release what it holds
+    /// ([`Adapter::close`]), for the stop once every worker has ended. One
+    /// that fails, or is cancelled at [`CLOSE_LIMIT`], is logged by its
+    /// name only, and the next goes on; a cancelled one has the cancel
+    /// grace to stop first, with the store still open.
+    pub(super) async fn release_adapters(&self) {
+        let Some(running) = self.adapters.running.get() else {
+            return;
+        };
+        for handlers in &running.handlers {
+            let Some(closing) = handlers.close() else {
+                continue;
+            };
+            let reason = tokio::select! {
+                biased;
+                outcome = closing.outcome => match outcome {
+                    Outcome::Ack => continue,
+                    Outcome::Retry => "failed",
+                },
+                () = self.timer.sleep_until(self.timer.now() + CLOSE_LIMIT) => "timed_out",
+            };
+            // The select dropped the outcome: a close past its limit is
+            // cancelled by now. One that ended has stopped already.
+            tokio::select! {
+                biased;
+                () = closing.stopped => {}
+                () = self.timer.sleep_until(self.timer.now() + running.grace) => {}
+            }
+            let adapter = handlers.name();
+            tracing::warn!(adapter, reason, "adapter_close_failed");
+        }
+    }
 }
+
+/// How long an adapter's close may take before it is cancelled and the
+/// node's stop goes on without it.
+pub(super) const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 
 /// A store failure as the runners take it.
 pub(super) fn store_failure(e: &StorageError) -> Failure {
     Failure::of_storage(e)
 }
+
+#[cfg(test)]
+mod close_tests;
 
 #[cfg(test)]
 mod counted_tests {

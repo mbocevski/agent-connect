@@ -20,9 +20,12 @@ from agentconnect.adapter import (
     DeliveryResult,
     Event,
     GroupView,
+    OutboundSend,
     RecordingAdapter,
     Sender,
+    SendReceipt,
 )
+from agentconnect.runtime import ApiError
 
 GROUP = GroupView(group_id="g1", name="Trip", purpose="Plan the offsite", epoch=3, floor="free")
 VIEW = asdict(GROUP)
@@ -92,11 +95,6 @@ def test_an_adapter_the_node_cant_run_is_refused_by_name_and_hook(hook: str) -> 
     setattr(adapter, hook, lambda *_: None)
     with pytest.raises(ValueError, match=f"adapter 'receiver' has {hook}: .*Rust node yet"):
         _face(adapter)
-
-
-def test_the_recording_adapter_sends_so_the_node_refuses_it() -> None:
-    with pytest.raises(ValueError, match="has on_outbound: it sends messages"):
-        _face(RecordingAdapter())
 
 
 def test_an_adapter_without_a_name_is_refused() -> None:
@@ -221,6 +219,101 @@ def test_an_ignored_cancel_reaches_only_an_adapter_with_the_hook() -> None:
     _face(Deaf()).ignored_cancel("g1")  # nothing to tell, and no error
 
 
+class Receipt:
+    """The node's receipt, recording its withdrawal, or refusing it."""
+
+    def __init__(self, *, held: bool, refuse: Exception | None = None) -> None:
+        self.msg_id, self.held = "m9", held
+        self.hold_id = "h9" if held else None
+        self.refuse, self.withdrawn = refuse, 0
+
+    def withdraw(self) -> None:
+        if self.refuse is not None:
+            raise self.refuse
+        self.withdrawn += 1
+
+
+def _node_error(status: int, code: str, message: str) -> ac.AdapterSendError:
+    e = ac.AdapterSendError(message)
+    e.status, e.code = status, code
+    return e
+
+
+async def _send_of(send: Any) -> OutboundSend:
+    """What the recording adapter is given as its send, over the node's."""
+    adapter = RecordingAdapter()
+    await _face(adapter)._outbound(send)
+    assert adapter.send is not None
+    return adapter.send
+
+
+async def test_an_adapters_send_reaches_the_node_and_answers_a_receipt() -> None:
+    sent: list[tuple[Any, Any]] = []
+    receipt = Receipt(held=True)
+
+    def node(*args: Any, **kwargs: Any) -> Receipt:
+        sent.append((args, kwargs))
+        return receipt
+
+    send = await _send_of(node)
+    got = await send("g1", {"text": "hé"}, ["*"], "a2a.task", ["m1"], addressee=["b"], instance="i")
+    assert isinstance(got, SendReceipt)
+    assert (got, got.held, got.hold_id) == ("m9", True, "h9")
+    (((group, body, *rest), named),) = sent
+    assert (group, json.loads(body)) == ("g1", {"text": "hé"})
+    assert rest == [["*"], "a2a.task", ["m1"]]
+    assert named == {"addressee": ["b"], "instance": "i"}
+    assert receipt.withdrawn == 0
+    await got.withdraw()
+    assert receipt.withdrawn == 1
+
+    receipt = Receipt(held=False)
+    plain = await send("g1", {})
+    assert isinstance(plain, SendReceipt)
+    await plain.withdraw()  # nothing was held
+    assert (plain.held, plain.hold_id, receipt.withdrawn) == (False, None, 0)
+
+
+async def test_a_refusal_of_the_node_is_the_runtimes_error() -> None:
+    def refuses(*_: Any, **__: Any) -> Receipt:
+        raise _node_error(404, "not_found", "no such active group")
+
+    send = await _send_of(refuses)
+    with pytest.raises(ApiError, match="no such active group") as refused:
+        await send("g1", {})
+    assert (refused.value.status, refused.value.code) == (404, "not_found")
+
+    held = Receipt(held=True, refuse=_node_error(503, "busy", "the node is stopping"))
+    got = await (await _send_of(lambda *_, **__: held))("g1", {})
+    assert isinstance(got, SendReceipt)
+    with pytest.raises(ApiError, match="stopping") as stopping:
+        await got.withdraw()
+    assert (stopping.value.status, stopping.value.code) == (503, "busy")
+
+
+async def test_an_adapters_failed_start_reaches_the_node_and_one_without_is_fine() -> None:
+    class Busy(Receiver):
+        async def on_outbound(self, send: OutboundSend) -> None:
+            raise OSError(98, "address already in use")
+
+    with pytest.raises(OSError, match="in use"):
+        await _face(Busy())._outbound(cast("Any", None))
+    await _face(Receiver())._outbound(cast("Any", None))
+
+
+async def test_the_nodes_stop_closes_an_adapter_that_has_a_close() -> None:
+    class Closes(Receiver):
+        closed = 0
+
+        async def close(self) -> None:
+            self.closed += 1
+
+    adapter = Closes()
+    await _face(adapter)._close()
+    assert adapter.closed == 1
+    await _face(Receiver())._close()  # nothing to close, and no error
+
+
 async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: Path) -> None:
     data = tmp_path / "data"
     tables = {
@@ -234,6 +327,6 @@ async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: 
         environ={},
     )
     with pytest.raises(ValueError, match="has no capabilities_json"):
-        node.start(False, False, adapters=cast("Any", [Receiver()]))
-    node.start(False, False, adapters=[_face(Receiver())])
+        node.start_with_adapters(False, False, cast("Any", [Receiver()]))
+    await node.start_with_adapters(False, False, [_face(Receiver())])
     await node.stop()
