@@ -17,7 +17,6 @@ from agentconnect_harness.cluster import WAIT, Cluster, Node
 from .test_introductions import _pair
 from .test_succession import kept, succession_group
 
-GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
 
 
@@ -43,9 +42,9 @@ async def _retried(node: Node, advance: Advance) -> None:
 
 
 async def test_a_vote_whose_first_handling_failed_is_kept_on_its_retry(
-    group: GroupFixture, advance: Advance
+    cluster: Cluster, advance: Advance
 ) -> None:
-    (_o, a, _b, c), gid = await succession_group(group)
+    (_o, a, _b, c), gid = await succession_group(cluster)
     _fail_once(c)
     a.daemon.succession.vote(gid, c.me)
     await _retried(c, advance)

@@ -43,9 +43,6 @@ def relay(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RelayProcess]:
         yield r
 
 
-# The member is cut off and reconnects, through the partition and heal
-# fixtures, which read a Python node's own relay link.
-@pytest.mark.rust_pending("the partition fixture can't cut off a rust node yet")
 async def test_a_member_that_lost_only_application_messages_stays_in_step(
     cluster: Cluster, partition: Cut, heal: Cut, advance: Advance
 ) -> None:

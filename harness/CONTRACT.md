@@ -187,6 +187,19 @@ inbox row, which no route gives, through a hook only the `test-hooks`
 build has (`Node._inbox_state_for_testing`), and that
 `scripts/check_wheel_hooks.py` keeps out of release wheels.
 
+They also change a group's policy, a member's role and the owner
+(`change_policy`, `set_role`, `transfer_ownership`), read and cast the
+human's owner-succession votes (`succession`, `succession_vote`,
+`succession_withdraw`, `succession_present`), and read the human's events of
+one group (`human_events`, by group, so nothing is marked read) and the
+outbox's queued rows (`outbox_queued`). So `converged` and `group_state`
+compare both kinds through the group view. `state`, the view's fingerprint
+(the epoch authenticator), reads through another `test-hooks` hook
+(`Node._state_fingerprint_for_testing`).
+A group's events read the same whether or not the node still holds it,
+so a test that asserts an event is absent first checks the node holds, or
+held, the group.
+
 A Rust node's own log records are off by default. With
 `AC_TEST_NODE_LOG=1` set for the run, the `test-hooks` build writes each
 record a node logs to stderr, one redacted JSON line each, which pytest

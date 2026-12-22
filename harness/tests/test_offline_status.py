@@ -25,10 +25,6 @@ def now(cluster: Cluster) -> int:
     return int(cluster.clock.now().timestamp())
 
 
-@pytest.mark.rust_pending(
-    "the partition and heal helpers read the Python daemon's relay link, and a heal waits out "
-    "a reconnect backoff the test node's timers don't follow the test clock for yet"
-)
 async def test_status_warns_before_and_after_the_mailbox_ttl(
     cluster: Cluster,
     partition: Callable[[Node], Awaitable[None]],

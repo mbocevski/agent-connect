@@ -367,6 +367,23 @@ async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
     assert await b.wait_texts(gid, 1) == ["hi b"]
 
 
+async def test_a_rust_nodes_event_reader_raises_on_a_404(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The events route reads a group's events whether or not the node
+    still holds it (a leaver's ``left`` stays readable), as the Python
+    runtime's store does: a group with none reads as an empty list. A 404
+    from the route is an error, never an empty list, so a check that an
+    event is absent can't pass on an answer that wasn't the events."""
+    a = cast("RustNode", await cluster.node("a"))
+    b = cast("RustNode", await cluster.node("b"))
+    gid = await b.create_group("g")
+    assert a.human_events(gid, "pending_approval") == []
+    monkeypatch.setattr(a, "api_now", lambda *_args, **_kwargs: None)
+    with pytest.raises(LookupError):
+        a.human_events(gid, "pending_approval")
+
+
 async def test_the_rust_nodes_api_takes_only_its_tokens(cluster: Cluster) -> None:
     node = cast("RustNode", await cluster.node("a"))
     agent = await node.api("GET", "/v0/groups", scope="agent")

@@ -567,10 +567,61 @@ class Node:
             return None
         return self.daemon.group_info(group_id)
 
+    @property
+    def link_connected(self) -> bool:
+        """Whether the relay link is up, as the daemon's status says it."""
+        return bool(self.daemon.link.connected)
+
+    @property
+    def outbox_queued(self) -> int:
+        """How many outbox rows wait to go, as the daemon's status counts them."""
+        return len(self.daemon.store.outbox())
+
     def settled_at(self, group_id: str, epoch: int) -> bool:
         """At ``epoch`` or past it in the group, or no longer active in it."""
         g = self.daemon.store.group(group_id)
         return g is not None and (g.epoch >= epoch or g.status != "active")
+
+    async def change_policy(self, group_id: str, fields: dict[str, Any]) -> str:
+        """The human's policy change: the commit's status."""
+        return self.daemon.change_policy(group_id, fields)
+
+    async def set_role(self, group_id: str, identity: str, role: str) -> str:
+        """The human's role change for a member: the commit's status."""
+        return self.daemon.set_role(group_id, identity, role)
+
+    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+        """The owner's human hands the group to ``identity``: the commit's status."""
+        return self.daemon.transfer_ownership(group_id, identity)
+
+    def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
+        """The data of the human's events of ``kind`` in the group, as
+        ``GET /v0/events?group=`` reads them with the human token: a read
+        by group never marks them read, so retention is left as it was."""
+        rows: list[dict[str, Any]] = []
+        after = 0
+        while batch := self.daemon.store.events(after, group_id=group_id):
+            rows += batch
+            after = int(batch[-1]["seq"])
+        return [dict(e["data"]) for e in rows if e["type"] == kind]
+
+    def succession(self, group_id: str) -> dict[str, Any]:
+        """The group's owner succession as the human reads it."""
+        return self.daemon.succession.status(group_id)
+
+    async def succession_vote(
+        self, group_id: str, new_owner: str, old_owner: str | None = None
+    ) -> dict[str, Any]:
+        """The human's vote to replace the owner with ``new_owner``."""
+        return self.daemon.succession.vote(group_id, new_owner, old_owner)
+
+    async def succession_withdraw(self, group_id: str) -> str:
+        """The human's withdrawal of its votes: the commit's status."""
+        return self.daemon.succession.withdraw(group_id)
+
+    async def succession_present(self, group_id: str) -> str:
+        """The owner's present commit: its status."""
+        return self.daemon.succession.present(group_id)
 
     def unchecked_commit(
         self,
@@ -687,15 +738,18 @@ async def released(node: Node, group_id: str) -> bool:
 
 def status(node: Node, group_id: str) -> str | None:
     """The group's local status on ``node`` (``None`` if unknown)."""
-    g = node.daemon.store.group(group_id)
-    return None if g is None else g.status
+    info = node.group_info(group_id)
+    return None if info is None else str(info["status"])
 
 
 def group_state(node: Node, group_id: str) -> tuple[Any, ...]:
     """What every member of a converged group agrees on: epoch, view
     (:meth:`Node.state`), members with their roles and instances, the policy
     and the floor holder."""
-    info = node.daemon.group_info(group_id)
+    info = node.group_info(group_id)
+    if info is None:
+        msg = f"{node.me} holds no group {group_id}"
+        raise LookupError(msg)
     members = sorted(
         (m["identity"], m["role"], tuple(sorted(i["instance_id"] for i in m["instances"])))
         for m in info["members"]
@@ -773,7 +827,7 @@ async def converged(nodes: list[Node], group_id: str) -> None:
     :func:`group_state` and an idle outbox."""
 
     def same() -> bool:
-        if any(status(n, group_id) != "active" or n.daemon.store.outbox() for n in nodes):
+        if any(status(n, group_id) != "active" or n.outbox_queued for n in nodes):
             return False
         return len({repr(group_state(n, group_id)) for n in nodes}) == 1
 

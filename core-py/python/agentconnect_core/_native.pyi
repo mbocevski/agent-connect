@@ -181,6 +181,10 @@ class Node:
         """**Tests only**: hand the registered Python adapter ``name`` one
         delivery (JSON text), as the delivery worker does after its own
         check: ``"ack"`` or ``"retry"``."""
+    def _state_fingerprint_for_testing(self, group_id: str) -> bytes | None:
+        """**Tests only**: the group's epoch authenticator, as the
+        client's hook gives it, or ``None`` for a group the core doesn't
+        hold. A read only."""
     @property
     def me(self) -> str: ...
     @property
