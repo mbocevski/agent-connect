@@ -328,8 +328,100 @@ async def test_a_database_newer_than_the_runtime_is_refused(
     (version,) = db.query("PRAGMA user_version", [])
     db.execute_script(f"PRAGMA user_version = {version[0] + 1};")
     db.close()
-    with pytest.raises(ac.SchemaTooNewError, match="newer than this runtime"):
+    with pytest.raises(ac.SchemaTooNewError) as e:
         _open(data)
+    known = version[0]
+    assert str(e.value) == (
+        f"{data / 'daemon.sqlite3'} was written by a newer AgentConnect (database schema "
+        f"{known + 1}; this version knows {known}): run the newer version, or restore the data "
+        "directory from before the upgrade"
+    )
+    assert (e.value.path, e.value.found, e.value.known) == (
+        data / "daemon.sqlite3",
+        known + 1,
+        known,
+    )
+
+
+async def test_a_held_data_directory_names_its_holder(tmp_path: Path) -> None:
+    """A second runtime is told who holds the directory: the kind, the
+    process and the path, in the message and as attributes."""
+    data = tmp_path / "data"
+    node = _open(data, holder="mcp")
+    try:
+        with pytest.raises(ac.DataDirLockedError) as e:
+            _open(data)
+        assert str(e.value) == (
+            f"another agentconnect runtime (an MCP server, pid {os.getpid()}) is using {data}: "
+            "stop it, or use another data directory"
+        )
+        assert (e.value.holder, e.value.pid, e.value.path) == ("mcp", os.getpid(), data)
+        # Without a note a runtime writes, still held: by whom isn't known.
+        (data / "daemon.lock").write_text("not a note")
+        with pytest.raises(ac.DataDirLockedError, match=r"runtime \(unknown\) is using") as e:
+            _open(data)
+        assert (e.value.holder, e.value.pid, e.value.path) == (None, None, data)
+    finally:
+        await node.stop()
+
+
+def test_a_lock_file_that_cant_be_used_isnt_called_held(tmp_path: Path) -> None:
+    """With nobody holding the directory, a lock file the node can't use is
+    an error of its own, naming the file and why."""
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    lock = data / "daemon.lock"
+    other = tmp_path / "other"
+    other.touch(mode=0o600)
+    lock.hardlink_to(other)
+    with pytest.raises(OSError, match="more than one link") as e:
+        _open(data)
+    assert str(lock) in str(e.value)
+    lock.unlink()
+    lock.symlink_to(other)
+    with pytest.raises(OSError, match="symbolic link") as e:
+        _open(data)
+    assert str(lock) in str(e.value)
+    lock.unlink()
+    lock.touch(mode=0o600)
+    if os.geteuid() != 0:  # root opens anything
+        lock.chmod(0o000)
+        with pytest.raises(OSError, match="Permission denied") as e:
+            _open(data)
+        assert str(lock) in str(e.value)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+def test_another_users_data_directory_is_an_access_error() -> None:
+    """A directory this user may not make private (here ``/proc/self``) is
+    another user's, never one another runtime holds."""
+    with pytest.raises(ac.DataDirAccessError, match="belongs to another user") as e:
+        _open(Path("/proc/self"))
+    assert isinstance(e.value, OSError)
+
+
+async def test_a_token_file_that_cant_be_loaded_says_which_and_why(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """A token file others can read stops the open with the file and the mode
+    it needs; one that isn't text says so. Neither shows what the file holds,
+    and each lets the data directory go."""
+    data = tmp_path / "data"
+    await _open(data).stop()
+    for name in ("human-token", "api-token", "restricted-token"):
+        token = data / name
+        kept, planted = token.read_bytes(), rng.randbytes(16).hex()
+        token.write_text(planted)
+        token.chmod(0o644)
+        with pytest.raises(PermissionError) as loose:
+            _open(data)
+        assert str(loose.value) == f"{name} must be owned by this user with mode 0600"
+        token.write_bytes(planted.encode() + b"\xff")
+        token.chmod(0o600)
+        with pytest.raises(OSError, match=f"^{name} is not text$"):
+            _open(data)
+        token.write_bytes(kept)
+    await _open(data).stop()  # nothing holds it
 
 
 def test_what_a_node_cant_open_with_is_refused(tmp_path: Path) -> None:

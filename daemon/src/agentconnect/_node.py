@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import agentconnect_core as ac
 from agentconnect.clock import Clock
 from agentconnect.config import Config, ConfigSource
-from agentconnect.keystore import DataDirLock, DataDirLockedError
+from agentconnect.keystore import DataDirAccessError, DataDirLockedError
 
 if TYPE_CHECKING:
     from agentconnect.runtime import Options
@@ -40,20 +40,16 @@ def open_node(
 ) -> ac.Node:
     """The node on the config's data directory, holding its lock as
     ``holder``. When the node can't take it, the error is the lock's own
-    (:class:`DataDirLock`): ``DataDirLockedError`` naming the runtime that
-    holds it, or what is wrong with the directory or the lock file. A hold
-    that ended meanwhile is tried again, once. A config the node refuses is
-    a ``ValueError``."""
+    (:class:`~agentconnect.keystore.DataDirLock`): ``DataDirLockedError``
+    naming the runtime that holds it, ``DataDirAccessError`` for another
+    user's directory, or an ``OSError`` that says what is wrong with the lock
+    file. A config the node refuses is a ``ValueError``."""
     try:
         return _open_once(config, source, clock, options, holder)
-    except ac.DataDirLockedError:
-        # The node's error doesn't say why.
-        DataDirLock(config.data_dir, note=False).release()
-    try:
-        return _open_once(config, source, clock, options, holder)
-    except ac.DataDirLockedError:
-        msg = f"another runtime holds {config.data_dir}"
-        raise DataDirLockedError(msg, None) from None
+    except ac.DataDirLockedError as e:
+        raise DataDirLockedError(str(e), e.holder) from None
+    except ac.DataDirAccessError as e:
+        raise DataDirAccessError(str(e)) from None
 
 
 def _open_once(

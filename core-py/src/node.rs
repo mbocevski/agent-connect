@@ -16,7 +16,7 @@
 //! open a node on them.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use agentconnect_runtime::api_server::router::Router;
 use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server, Watch};
 use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
-use agentconnect_runtime::data_dir::Holder;
+use agentconnect_runtime::data_dir::{DAEMON_DB, Holder, LockError};
 use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
@@ -39,7 +39,9 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::dumps;
 use agentconnect_runtime::sse;
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
+use agentconnect_runtime::tokens::TokenError;
+use pyo3::IntoPyObjectExt as _;
+use pyo3::exceptions::{PyOSError, PyPermissionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde_json::{Map, Value};
@@ -48,7 +50,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use self::calls::Calls;
 use crate::runtime::lock_attached;
-use crate::{CallInterruptedError, DataDirLockedError, IsolationError, SchemaTooNewError};
+use crate::{
+    CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, SchemaTooNewError,
+};
 
 pub(crate) mod adapters;
 mod calls;
@@ -112,17 +116,64 @@ fn checked_names(
     Ok(names)
 }
 
-/// Why the node didn't open, by kind: never a key, a path's content or a
-/// message.
-fn open_error(e: &NodeError) -> PyErr {
-    match e {
-        NodeError::Lock(_) => {
-            DataDirLockedError::new_err("another runtime holds the data directory")
+/// `err` with `attributes` set on it.
+fn with_attributes<'py>(
+    py: Python<'py>,
+    err: PyErr,
+    attributes: impl IntoIterator<Item = (&'static str, PyResult<Bound<'py, PyAny>>)>,
+) -> PyErr {
+    let value = err.value(py);
+    for (name, attribute) in attributes {
+        if let Err(e) = attribute.and_then(|a| value.setattr(name, a)) {
+            return e;
         }
+    }
+    err
+}
+
+/// Why the lock on `dir` wasn't taken: who holds it, or what is wrong with
+/// the directory or its lock file.
+fn lock_error(py: Python<'_>, e: &LockError, dir: &Path) -> PyErr {
+    match e {
+        LockError::Locked { kind, pid, .. } => with_attributes(
+            py,
+            DataDirLockedError::new_err(e.to_string()),
+            [
+                ("holder", kind.map(Holder::word).into_bound_py_any(py)),
+                ("pid", pid.into_bound_py_any(py)),
+                ("path", dir.into_bound_py_any(py)),
+            ],
+        ),
+        LockError::OtherUser(_) | LockError::Access(_) => {
+            DataDirAccessError::new_err(e.to_string())
+        }
+        LockError::Io(why) => PyOSError::new_err(why.clone()),
+    }
+}
+
+/// Why the node didn't open on the data directory `dir`: never a key, a
+/// token, what a file holds or a message.
+fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
+    match e {
+        NodeError::Lock(e) => lock_error(py, e, dir),
+        // The Python store's words, with the file.
         NodeError::Storage(StorageError::UnknownSchema { found, known }) => {
-            SchemaTooNewError::new_err(format!(
-                "the database is at schema version {found}, newer than this runtime's {known}"
-            ))
+            let path = dir.join(DAEMON_DB);
+            let err = SchemaTooNewError::new_err(format!(
+                "{} was written by a newer AgentConnect (database schema {found}; this version \
+                 knows {known}): run the newer version, or restore the data directory from \
+                 before the upgrade",
+                path.display()
+            ));
+            with_attributes(
+                py,
+                err,
+                [
+                    ("path", path.into_bound_py_any(py)),
+                    ("found", found.into_bound_py_any(py)),
+                    ("known", known.into_bound_py_any(py)),
+                ],
+            )
         }
         NodeError::Identity(IdentityError::DbKeyMissing) => {
             PyValueError::new_err("the database key isn't among the keys")
@@ -135,7 +186,11 @@ fn open_error(e: &NodeError) -> PyErr {
         NodeError::Core(e) => PyRuntimeError::new_err(format!("core: {}", e.kind().as_str())),
         NodeError::Relay(_) => PyRuntimeError::new_err("the relay link didn't open"),
         NodeError::Rng(_) => PyRuntimeError::new_err("no randomness"),
-        NodeError::Tokens(_) => PyRuntimeError::new_err("the local API's tokens didn't load"),
+        // The file and what is wrong with it, never what it holds.
+        NodeError::Tokens(e @ TokenError::NotPrivate(_)) => {
+            PyPermissionError::new_err(e.to_string())
+        }
+        NodeError::Tokens(e @ TokenError::Io(_)) => PyOSError::new_err(e.to_string()),
         NodeError::CardKeys(e) => PyValueError::new_err(card_keys_reason(e)),
         // The keystore's own words: its kind, never a key, a name or a path.
         NodeError::Keystore(e) => PyRuntimeError::new_err(e.to_string()),
@@ -351,7 +406,7 @@ impl Opening<'_> {
         });
         let node = match opened {
             Ok(node) => node,
-            Err(Some(e)) => return Err(open_error(&e)),
+            Err(Some(e)) => return Err(open_error(py, &e, &config.data_dir)),
             Err(None) => return Err(PyRuntimeError::new_err("no transport")),
         };
         let node = Arc::new(node);
@@ -450,10 +505,13 @@ impl Node {
     /// opened in its place.
     ///
     /// Raises `DataDirLockedError` when another runtime holds the data
-    /// directory, `SchemaTooNewError` for a database newer than this
-    /// runtime, `IsolationError` (a `ValueError`) for a separate-OS-user
-    /// setup that isn't safe, `ValueError` for a config or keys it can't use, and
-    /// `RuntimeError` otherwise. The node's errors say their kind only; a
+    /// directory, saying which; `DataDirAccessError` (an `OSError`) for
+    /// another user's directory; `OSError` for a lock file or a token file
+    /// it can't use, `PermissionError` for a token file that isn't this
+    /// user's alone; `SchemaTooNewError` for a database newer than this
+    /// runtime; `IsolationError` (a `ValueError`) for a separate-OS-user
+    /// setup that isn't safe; `ValueError` for a config or keys it can't
+    /// use; and `RuntimeError` otherwise. No error holds a key or a token. A
     /// config the node refuses says why as the Python's config does, which
     /// may quote the host's own value (a relay URL, say).
     #[staticmethod]
