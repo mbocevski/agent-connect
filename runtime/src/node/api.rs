@@ -556,6 +556,19 @@ mod tests {
         assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
     }
 
+    /// With the mode off, the local API's gate takes its main socket's
+    /// peers, the human among them, and has no restricted tier.
+    #[tokio::test]
+    async fn the_gate_with_the_mode_off_serves_no_restricted_tier() {
+        let (_dir, node, _group) = node();
+        let gate = node.gate();
+        let admitted = gate.admit(None, false).expect("the main socket's peer");
+        assert!(admitted.human_allowed && !admitted.restricted_allowed);
+        assert!(gate.admit(None, true).is_none());
+        assert_eq!(gate.restricted_socket(), None);
+        node.stop().await;
+    }
+
     /// An event the store can't record is logged, and the start goes on.
     #[tokio::test]
     async fn an_inert_notice_the_store_cant_record_is_logged() {
