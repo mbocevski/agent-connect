@@ -496,6 +496,23 @@ async fn the_restricted_tier_has_its_own_cap() {
         refused(router.route(&request, &tier)),
         (503, "too many restricted requests".into())
     );
+    // The agent's scope is untouched by the tier's full one, and its full
+    // one leaves the tier's alone.
+    let agents = head(&format!(
+        "GET /v0/groups HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        tokens.agent
+    ));
+    let mut agent_held = Vec::new();
+    for _ in 0..MAX_AGENT_REQUESTS {
+        agent_held.push(
+            router
+                .route(&agents, &MAIN)
+                .map_err(|a| a.status)
+                .unwrap_or_else(|s| panic!("refused: {s}")),
+        );
+    }
+    held.pop();
+    assert!(router.route(&request, &tier).is_ok());
 }
 
 /// A human token refused where the socket can't say who the peer is: the
