@@ -15,11 +15,10 @@ SOURCES = ROOT / "core-py" / "src"
 LISTED = ROOT / "scripts" / "wheel-test-hooks.txt"
 
 GATE = '#[cfg(feature = "test-hooks")]'
-#: A function of such a name, or a string that exports one (``m.add``,
-#: ``#[pyo3(name = ...)]``).
-DEFINITION = re.compile(
-    r'(?:\bfn\s+|")(_(?:\w*_)?(?:for_testing|FOR_TESTING))\b',
-)
+#: A function with ``for_testing`` anywhere in its name, or such a string that
+#: exports one (``m.add``, ``#[pyo3(name = ...)]``): with or without the
+#: underscore, so a binding named some other way is still held to both rules.
+DEFINITION = re.compile(r'(?:\bfn\s+|")(\w*(?:for_testing|FOR_TESTING)\w*)')
 
 
 def _indent(line: str) -> int:
@@ -101,7 +100,8 @@ def _all_bindings() -> list[tuple[str, str, bool]]:
 
 
 def _listed() -> set[str]:
-    return {line for line in LISTED.read_text(encoding="utf-8").splitlines() if line[:1] == "_"}
+    lines = LISTED.read_text(encoding="utf-8").splitlines()
+    return {line for line in lines if line[:1] != "#" and "for_testing" in line.lower()}
 
 
 def test_every_test_binding_is_compiled_only_with_test_hooks() -> None:
@@ -172,6 +172,14 @@ pub(crate) fn _after_it_for_testing() {}
         ("_in_a_gated_module_for_testing", True),
         ("_after_it_for_testing", False),
     ]
+
+
+def test_a_name_of_another_shape_is_found() -> None:
+    source = """
+fn open_for_testing() {}
+fn _open_for_testing_with_seed() {}
+"""
+    assert bindings(source) == [("open_for_testing", False), ("_open_for_testing_with_seed", False)]
 
 
 def test_a_binding_exported_by_name_is_found() -> None:

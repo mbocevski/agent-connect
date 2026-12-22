@@ -110,7 +110,7 @@ fn guarded<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
 type CoreResult<T> = core::Result<T>;
 
 #[cfg(feature = "test-hooks")]
-fn panic_for_testing() -> CoreResult<()> {
+fn panic_on_request() -> CoreResult<()> {
     panic!("panic requested by a test")
 }
 
@@ -985,7 +985,7 @@ impl Client {
     /// state, to exercise panic recovery.
     #[cfg(feature = "test-hooks")]
     fn _panic_for_testing(&self, py: Python<'_>) -> PyResult<()> {
-        with_client!(self, py, |_c, _g| panic_for_testing())
+        with_client!(self, py, |_c, _g| panic_on_request())
     }
 
     #[getter]
