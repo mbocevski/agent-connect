@@ -1,11 +1,13 @@
 //! Creating a group through the node's route, over the fixture data
 //! directory.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use super::*;
-use crate::node::test_support::{Native, node, query};
-use crate::platform::SqlValue;
+use crate::node::test_support::{Native, node, node_on, query};
+use crate::platform::{FakeClock, ManualTimer, SqlValue};
 use crate::tokens::HumanDigest;
 
 const TOKEN: &str = "human token";
@@ -233,4 +235,67 @@ async fn the_restricted_tier_creates_no_group() {
         (404, "not_found", "no such endpoint")
     );
     assert_eq!(super::MADE.with(|m| m.borrow_mut().take()), None);
+}
+
+/// Whether something woke the freshness timer since the last time asked.
+async fn freshness_woken(node: &Native) -> bool {
+    tokio::select! {
+        biased;
+        () = node.fresh.wake.notified() => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+/// A group created with freshness on has its first beacon planned: the
+/// timer, asleep with nothing to wait for, then waits for that.
+#[tokio::test]
+async fn a_created_group_has_a_freshness_deadline() {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_on(clock, Arc::clone(&timer));
+    let node = Arc::new(node);
+    {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        assert!(client.create_group("", "").is_err(), "the fixture's id");
+    }
+    let worker = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.fresh_worker().await }
+    });
+    settle().await;
+    assert_eq!(timer.waiting(), 0, "nothing to wait for");
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let fresh =
+        json!({"name": "Ops", "policy": {"freshness": {"interval": 3_600, "identities": 1}}});
+    node.create_group(&human, &body(&fresh)).unwrap();
+    settle().await;
+    assert_eq!(timer.waiting(), 1, "the first beacon is planned");
+    worker.abort();
+}
+
+/// Every task that can run now has.
+async fn settle() {
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A create that commits wakes the freshness timer; one that doesn't
+/// (here the outbox can't take the frame) wakes nothing.
+#[tokio::test]
+async fn a_create_wakes_the_freshness_timer_once_it_commits() {
+    let (_dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    assert!(!freshness_woken(&node).await);
+    node.create_group(&human, &body(&json!({"name": "made"})))
+        .unwrap();
+    assert!(freshness_woken(&node).await, "committed");
+    node.tx(|tx| tx.execute("DROP TABLE outbox", &[]).map(drop))
+        .unwrap();
+    node.create_group(&human, &body(&json!({"name": "lost"})))
+        .unwrap_err();
+    assert!(!freshness_woken(&node).await, "rolled back");
 }

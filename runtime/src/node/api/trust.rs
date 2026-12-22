@@ -713,9 +713,13 @@ fn put(object: &mut Json, key: &str, value: Json) {
 mod tests {
     use serde_json::{Value, json};
 
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use super::*;
-    use crate::node::test_support::{Native, node};
-    use crate::platform::Storage as _;
+    use crate::node::test_support::{Native, node, node_on};
+    use crate::platform::{FakeClock, ManualTimer, NativeTransport, Storage as _};
+    use crate::rules::RulesHost as _;
     use crate::sas::run::{Error as RunFailure, RunError};
     use crate::succession::SuccessionError;
     use crate::tokens::HumanDigest;
@@ -1158,6 +1162,160 @@ mod tests {
             "{}",
             crate::pyjson::dumps(&committed)
         );
+    }
+
+    /// A node whose knock timer runs on `timer` and sleeps with nothing due:
+    /// the rule `open` with a 10-day lifetime, and a connection it made just
+    /// now.
+    async fn connected_by_a_rule() -> (
+        tempfile::TempDir,
+        Arc<Node<NativeTransport, ManualTimer>>,
+        Arc<ManualTimer>,
+    ) {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_on(clock, Arc::clone(&timer));
+        let node = Arc::new(node);
+        node.set_isolation(crate::node::api::Isolation {
+            rules_active: true,
+            serves_restricted: true,
+        })
+        .unwrap();
+        let now = node.now_secs();
+        for sql in [
+            r#"INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, profile, purpose, fields)
+               VALUES ('site', 'owner_domain', 1, 0, 0,
+                       '{"new_per_hour": 2, "new_per_day": 4, "open_at_once": 4, "lifetime_secs": 864000}',
+                       'standard', NULL, '{"domains": ["example.com"]}')"#
+                .to_owned(),
+            format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, rule_hash, approved_at)
+                 VALUES ('{group}', 'ac:v0:someone', 'site', 'owner_domain', 'knock', 'kn-1', 'h', {now})"
+            ),
+            format!(
+                "INSERT INTO members (group_id, identity, role, instances)
+                 VALUES ('{group}', 'ac:v0:someone', 'member', '[]')"
+            ),
+        ] {
+            sql_on(&node, &sql);
+        }
+        node.start_knocks();
+        let knocks = Arc::clone(node.owner_knocks().unwrap());
+        tokio::spawn(async move { knocks.run().await });
+        settle().await;
+        assert_eq!(timer.waiting(), 1, "asleep until the connection ends");
+        (dir, node, timer)
+    }
+
+    fn sql_on<M: Timer + 'static>(node: &Node<NativeTransport, M>, sql: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.execute(sql, &[]).map(drop))
+            .unwrap();
+    }
+
+    /// Every task that can run now has.
+    async fn settle() {
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn ending<M: Timer + 'static>(node: &Node<NativeTransport, M>) -> bool {
+        let rows = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.query(
+                    "SELECT 1 FROM auto_connections WHERE ending = 'lifetime'",
+                    &[],
+                )
+            })
+            .unwrap();
+        !rows.is_empty()
+    }
+
+    const HOUR: Duration = Duration::from_hours(1);
+
+    /// A connection's own end moved to an hour from now, which the sleeping
+    /// timer isn't told: it ends then only if something else has the timer
+    /// look again.
+    fn ends_in_an_hour(node: &Node<NativeTransport, ManualTimer>) {
+        let at = node.now_secs() + 3_600;
+        sql_on(
+            node,
+            &format!("UPDATE auto_connections SET expires_at = {at}"),
+        );
+    }
+
+    /// The human shortens a rule's lifetime: its live connection ends at
+    /// the new limit, not at the one the knock timer was sleeping until.
+    #[tokio::test]
+    async fn a_shortened_lifetime_ends_a_live_connection_on_time() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let (_dir, node, timer) = connected_by_a_rule().await;
+        let mut body = json!({
+            "action": "change",
+            "name": "site",
+            "caps": {"new_per_hour": 2, "new_per_day": 4, "open_at_once": 4, "lifetime_secs": 3_600},
+        });
+        let shown = node.trust_rule_preview(&human, &Json::from(&body)).unwrap();
+        body["hash"] = Value::from(&shown)["hash"].clone();
+        node.trust_rule_commit(&human, &Json::from(&body)).unwrap();
+        settle().await;
+        timer.advance(HOUR.saturating_sub(Duration::from_secs(1)));
+        settle().await;
+        assert!(!ending(&node), "within the new limit");
+        timer.advance(Duration::from_secs(1));
+        settle().await;
+        assert!(ending(&node), "at the new limit");
+    }
+
+    /// Disabling or removing a rule has the knock timer look again as well,
+    /// though neither shortens a connection's life (ADR-007 Decision 1).
+    #[tokio::test]
+    async fn a_disabled_or_removed_rule_has_the_knock_timer_look_again() {
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        for remove in [false, true] {
+            let (_dir, node, timer) = connected_by_a_rule().await;
+            ends_in_an_hour(&node);
+            if remove {
+                node.trust_rule_remove(&human, "site").unwrap();
+            } else {
+                node.trust_rule_disable(&human, "site", DisableOptions::default())
+                    .await
+                    .unwrap();
+            }
+            settle().await;
+            assert!(!ending(&node), "remove={remove}: still open");
+            timer.advance(HOUR);
+            settle().await;
+            assert!(ending(&node), "remove={remove}");
+        }
+    }
+
+    /// A rule change that doesn't commit wakes nothing.
+    #[tokio::test]
+    async fn a_rule_change_rolled_back_leaves_the_knock_timer_asleep() {
+        let (_dir, node, timer) = connected_by_a_rule().await;
+        ends_in_an_hour(&node);
+        for commits in [false, true] {
+            let answer = node.route(|t| {
+                let host = ApiHost::new(t);
+                RulesNode::new(&host).wake_knocks();
+                let failed = Stop::Storage(StorageError::Backend("disk".into()));
+                (if commits { Ok(()) } else { Err(failed) }, None)
+            });
+            assert_eq!(answer.is_ok(), commits);
+            settle().await;
+            timer.advance(HOUR);
+            settle().await;
+            assert_eq!(ending(&node), commits, "commits={commits}");
+        }
     }
 
     /// The grant route (`POST /v0/groups/{gid}/floor`): a grant that passes
