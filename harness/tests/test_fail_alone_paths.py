@@ -14,6 +14,7 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.adapter import DeliveryResult
 from agentconnect.failpoints import FailpointError, Failpoints
+from agentconnect.relay import unb64
 from agentconnect.runtime import engine as engine_module
 from agentconnect.runtime.engine import Engine, journal_key
 from agentconnect_harness.cluster import Cluster, Node
@@ -101,6 +102,26 @@ async def test_failing_alone_survives_its_own_failures(
 def _raises_core() -> list[Any]:
     msg = "the core panicked"
     raise ac.CoreError(msg)
+
+
+async def test_an_unreadable_journal_deletes_no_ended_group(
+    group: GroupFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A journal that can't be read can't say which of the ended groups this
+    instance rejoined: the recovery deletes none, and the next one that
+    reads it does."""
+    (a, b), gid = await group(2)
+    a.daemon.remove_member(gid, b.me)
+    await b.wait(lambda: all(g.status == "removed" for g in b.daemon.store.groups()))
+    e = b.daemon
+    deleted: list[bytes] = []
+    client = SimpleNamespace(journal_pending=_raises_core, delete_group=deleted.append)
+    monkeypatch.setattr(e, "client", client)
+    e._recover()
+    assert deleted == []
+    client.journal_pending = list
+    e._recover()
+    assert deleted == [unb64(gid)]
 
 
 async def test_journal_entries_that_cant_fail_alone_stay(

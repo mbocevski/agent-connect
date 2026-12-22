@@ -426,7 +426,9 @@ session that didn't acknowledge them are dropped, and one held for your
 approval can't be approved any more. The audit log lists each of the queued
 ones with the reason `sas_mismatch`. After an ordinary leave, what was
 received before it still reaches the agent. If the daemon
-stops or crashes meanwhile, it finishes at the next start.
+stops or crashes meanwhile, it finishes at the next start. You get the
+`sas_mismatch` alert once the hand-over is over, or as soon as you rejoin the
+group, if that comes first.
 
 Two cases end a leave without a commit, and the leaver can tell:
 
@@ -516,7 +518,8 @@ cards, rule connections, the introductions it received in the group, floor,
 tasks, short-code runs, held messages and a loop guard's pause are gone: an
 introduction from the earlier membership no longer satisfies an
 `introductions` rule. A send its agent queued for the earlier membership
-fails (`send_failed`, `code: "rejoined"`). The group's adapter list stays,
+fails (`send_failed`, `code: "rejoined"`). A daemon that stops before it
+has recorded the rejoin finishes it at the next start. The group's adapter list stays,
 since you set it. A Welcome replaces the state an instance holds for a
 group only when it was removed from it, left it, or is out of sync with it,
 never while it is a member in sync.

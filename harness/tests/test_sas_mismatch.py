@@ -230,6 +230,68 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     assert [d["transfer"] for d in alerts] == [{"new_owner": b.me, "confirmed": False}]
 
 
+@pytest.mark.parametrize("ends", ["wait", "restart"])
+async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
+    cluster: Cluster, malicious_relay: Proxy, ends: str
+) -> None:
+    """The hand-over reached the group and the relay's answer is late. The
+    new owner removes this instance and invites it again, and it rejoins
+    while it still waits: the alert is raised once, and neither the wait's
+    end nor a restart before it touches the new membership."""
+    a = await cluster.node("a", serve_api=True)
+    b, gid = await _pair(cluster, a, owns=False)
+    # b made the group: a rust node doesn't rejoin one it made itself.
+    b.daemon.transfer_ownership(gid, a.me)
+    await a.wait(lambda: owner(a, gid) == a.me)
+    await b.idle()
+    sent: set[str] = set()
+
+    def note(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "send" and env.get("kind") == "commit":
+            sent.add(env["msg_id"])
+        return [frame]
+
+    def late(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        return [] if frame.get("msg_id") in sent else [frame]
+
+    malicious_relay(a).client_filters.append(note)
+    malicious_relay(a).server_filters.append(late)
+    request = asyncio.ensure_future(a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {}))
+    await b.wait(lambda: owner(b, gid) == b.me)
+    assert _info(a, gid)["status"] == "left"
+    b.daemon.remove_member(gid, a.me)
+    await b.wait(lambda: _members(b, gid) == {b.me})
+    invite = await b.create_invite(gid)
+    await a.api("POST", "/v0/invites/accept", {"url": invite["url"], "rejoin": gid})
+    await a.wait(lambda: _info(a, gid)["status"] == "active")
+    assert not request.done(), "the hand-over still waits"
+
+    async def alerts() -> list[Any]:
+        events = await a.api("GET", "/v0/events?after=0")
+        return [e["data"]["transfer"] for e in events["events"] if e["type"] == "sas_mismatch"]
+
+    told = [{"new_owner": b.me, "confirmed": False}]
+    assert await alerts() == told
+    if ends == "wait":
+        await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, request.done)
+        assert await request == {"status": "left"}
+    else:
+        stopping = asyncio.ensure_future(a.stop())
+        if not isinstance(a, RustNode):  # its stop lets the request finish
+            await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, stopping.done)
+        await stopping
+        await asyncio.gather(request, return_exceptions=True)
+        await a.start()
+    assert await alerts() == told, "once"
+    info = _info(a, gid)
+    assert (info["status"], info["out_of_sync"]) == ("active", False)
+    await b.send(gid, {"text": "welcome back"}, to=[a.me])
+    assert (await a.wait_texts(gid, 1))[-1] == "welcome back"
+    await a.send(gid, {"text": "thanks"}, to=[b.me])
+    assert await b.wait_texts(gid, 1) == ["thanks"]
+
+
 async def _pair(cluster: Cluster, a: Node, *, owns: bool) -> tuple[Node, str]:
     """``a`` and its peer in a group ``a`` owns, or the peer does."""
     b = await cluster.node("b", host="daemon")

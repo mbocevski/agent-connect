@@ -2807,11 +2807,16 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
     def drop_waiting(group_id: str, _reason: str) -> None:
         rec.call(f"drop_waiting:{group_id}")
 
+    def joined_again(group_id: str) -> bool:
+        rec.call(f"joined_again:{group_id}")
+        return False
+
     async def apply(_path: str, body: Callable[[], Coroutine[Any, Any, str]]) -> str:
         return await body()
 
     e._apply = apply
     e.drop_waiting = drop_waiting
+    e.joined_again = joined_again
     e.store.group = group
     client.epoch = epoch
     client.policy = policy

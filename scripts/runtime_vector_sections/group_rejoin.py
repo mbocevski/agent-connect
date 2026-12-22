@@ -191,6 +191,25 @@ def _cases(group: str, start: int) -> list[dict[str, Any]]:
             "inviter_name": "Inviter",
         },
         {
+            "name": "a mismatch whose hand-over is waited for: the human is told",
+            "setup": [
+                ended,
+                _sql(
+                    "INSERT INTO kv (key, value) VALUES (?, ?)",
+                    f"sas_mismatch/{group}",
+                    json.dumps(
+                        {
+                            "epoch": 3,
+                            "run": "r1",
+                            "transfer": {"new_owner": PEER, "confirmed": False},
+                        }
+                    ),
+                ),
+            ],
+            "meta": {"name": "Again", "purpose": ""},
+            "inviter_name": "",
+        },
+        {
             "name": "an active group in sync",
             "setup": [],
             "meta": {"name": "Same", "purpose": ""},

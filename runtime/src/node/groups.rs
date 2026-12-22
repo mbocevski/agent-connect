@@ -616,6 +616,10 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
         self.stored(|tx| super::deliveries::drop_waiting(self.t, tx, group_id, "sas_mismatch"))
     }
 
+    fn joined_again(&self, group_id: &str) -> bool {
+        self.t.node.joined_again(group_id)
+    }
+
     fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
         let out = self
             .in_core_mut(group_id, |g, c| {

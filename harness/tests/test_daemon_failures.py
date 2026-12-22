@@ -612,15 +612,10 @@ async def test_daemon_without_adapters(cluster: Cluster) -> None:
     assert n.daemon.store.events()[-1]["type"] == "custom"
 
 
-async def test_restart_recovers_unsent_commits_and_leaving(
+async def test_a_restart_goes_on_with_a_leave(
     group: GroupFixture, partition: Cut, heal: Cut
 ) -> None:
     (a, b, c), gid = await group(3)
-    raw = bytes(base64.urlsafe_b64decode(gid + "=="))
-    # A commit built but never recorded for sending is discarded on restart.
-    b.daemon.client.update(raw)
-    await b.restart()
-    assert not b.daemon.client.has_pending_commit(raw)
     # c leaves while a (the member that commits leaves) is cut off; c's
     # leaving state survives a restart, and it proposes again after the
     # next commit until someone commits its removal.

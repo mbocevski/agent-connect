@@ -108,6 +108,7 @@ mod mismatch;
 mod notify;
 mod outbox;
 mod proposals;
+mod recover;
 mod refusals;
 mod replay;
 mod route;
@@ -825,6 +826,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Start the workers on `spawn`, each under the supervisor
     /// (`Engine.start`).
     pub fn start(self: &Arc<Self>, spawn: &dyn Spawn) {
+        // Before anything is built, sent or received: what a crash left half
+        // done.
+        self.recover();
         // Before the relay connects: runs don't survive a restart, and
         // their commitments are cancelled. One that fails is logged; the
         // runs start empty either way.

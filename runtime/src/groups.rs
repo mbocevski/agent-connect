@@ -2803,6 +2803,11 @@ pub trait MismatchHost: FollowupHost {
     /// mismatch isn't recorded then.
     fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError>;
 
+    /// Whether the core has joined the group again and the record of it is
+    /// still to be made (`Engine.joined_again`): what the core holds is the
+    /// new membership's then. True if that can't be told.
+    fn joined_again(&self, group_id: &str) -> bool;
+
     /// Build the commit of `policy`, the group's policy JCS
     /// (`client.set_policy`).
     ///
@@ -3130,7 +3135,10 @@ fn transfer(new_owner: &str, confirmed: bool) -> Json {
 /// End a mismatch recorded before its hand-over (`finish_mismatch`), in the
 /// caller's transaction: this instance's leave is proposed if the hand-over
 /// landed (`confirmed`), `sas_mismatch` is told and the core's state goes.
-/// Nothing if it was ended already, or the group was joined again meanwhile.
+/// Nothing if it was ended already, or the group was joined again meanwhile
+/// ([`rejoin::rejoined`] told the human then). A rejoin the core made and
+/// nothing recorded yet keeps its state, and no leave is proposed in it: the
+/// replay of the core's journal records it.
 ///
 /// It takes no proof of the human: only [`record_mismatch`], which does,
 /// leaves something to end.
@@ -3155,12 +3163,15 @@ pub async fn finish_mismatch<H: MismatchHost + ?Sized>(
         _ => return Err(corrupt()),
     };
     set(&mut data, "transfer", transfer(&new_owner, confirmed));
-    if confirmed {
+    let again = host.joined_again(group_id);
+    if confirmed && !again {
         propose_own_leave(host, group_id)?;
     }
     host.kv_delete(&key)?;
     host.emit(group_id, "sas_mismatch", None, data).await?;
-    host.forget_group_later(group_id);
+    if !again {
+        host.forget_group_later(group_id);
+    }
     Ok(())
 }
 

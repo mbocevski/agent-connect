@@ -1443,9 +1443,12 @@ class Engine:
             for row in self.store.outbox()
             if row.kind == "commit" and "env" in row.payload
         }
+        rejoined = self._joined_unrecorded()
         for group in self.store.groups():
             gid = unb64(group.group_id)
             if group.status != "active":
+                if rejoined is None or gid in rejoined:
+                    continue
                 # Left or removed: the core state goes after the daemon's
                 # record of it, so a crash in between leaves it behind.
                 with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
@@ -1463,6 +1466,25 @@ class Engine:
         self._forget_join_secrets()
         # SAS runs don't survive a restart: their queued messages never go out.
         self.sas.recover()
+
+    def joined_again(self, group_id: str) -> bool:
+        """Whether the core has joined the group again and the record of it
+        is still to be made: what the core holds is the new membership's
+        then. True if the journal can't be read, so that nothing of a new
+        membership is deleted."""
+        rejoined = self._joined_unrecorded()
+        return rejoined is None or unb64(group_id) in rejoined
+
+    def _joined_unrecorded(self) -> set[bytes] | None:
+        """The groups the core has joined whose record a crash held back: the
+        journal's Welcome entry, which the replay finishes, is all that says
+        so. A group this instance rejoined is still recorded as ended. None
+        if the journal can't be read."""
+        try:
+            return {e["group_id"] for e in self.client.journal_pending() if e["welcome"]}
+        except (ac.AgentConnectError, ac.CoreError) as err:
+            LOG.warning("rejoined_groups_unknown", error=type(err).__name__)
+            return None
 
     def _pulse(self) -> None:
         self._changed.set()

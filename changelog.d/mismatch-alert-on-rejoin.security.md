@@ -1,0 +1,1 @@
+- The `sas_mismatch` alert is raised too when you rejoin a group before the ownership hand-over that follows a reported mismatch is over. Before, the rejoin dropped the alert.
