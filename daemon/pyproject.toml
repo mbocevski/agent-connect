@@ -9,7 +9,7 @@ dependencies = [
     "a2a-sdk[http-server,signing]>=1.4.0",
     "agentconnect-core==0.1.0a8.dev0",
     "anyio>=4.16.0",
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
     "httpx>=0.29.0",
     "keyring>=25.7.0",
     "mcp>=2.3.0",
