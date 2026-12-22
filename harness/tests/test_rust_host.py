@@ -529,6 +529,66 @@ async def test_a_message_and_an_event_beside_a_stuck_callback_never_make_three(
         release.set()  # nothing is left running
 
 
+async def test_a_message_in_line_arrives_though_the_owner_asks_to_close_the_group(
+    cluster: Cluster,
+) -> None:
+    """Beside a stuck callback an event's callback runs, and a message waits
+    for its turn, as the owner asks everyone to leave. That ends no
+    membership: the message gets its turn when the event's callback is done,
+    with no retry, and what comes after it follows."""
+    release, event_done = asyncio.Event(), asyncio.Event()
+    armed = False
+    started: list[str] = []
+
+    async def handle(payload: dict[str, Any]) -> None:
+        if not armed:
+            return
+        kind = payload["event"]
+        started.append(payload["a2a"]["text"] if kind == "message" else kind)
+        first = len(started) == 1
+        while first and not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        if kind == "member_joined":
+            await event_done.wait()
+
+    tap = EmbeddedTap()
+    callback = CountsRefusals(handle, handle, cluster.clock, timeout=10)
+    tap.attach(callback)
+    callback.open()
+    a, b, gid = await _joined(cluster, tap)
+    c = await cluster.node("c", host="daemon")
+    asked: list[str] = []
+
+    async def poll(_seconds: float) -> None:
+        asked[:] = [e["type"] for e in (await b.api("GET", "/v0/events?after=0"))["events"]]
+
+    armed = True
+    try:
+        await a.send(gid, {"text": "stuck"}, to=[b.me])
+        await advance_until(cluster.advance, 5, lambda: callback.refused == 1)
+        # Its retry, a second later, is what waits in line.
+        await cluster.invite(a, c, gid)
+        await a.wait(lambda: "member_joined" in started)
+        await advance_until(cluster.advance, 2, lambda: callback.waiting == 1)
+        a.daemon.send_message(gid, {"reason": "done"}, kind="control.close", origin="human")
+        await a.send(gid, {"text": "after"}, to=[b.me])
+        await advance_until(poll, 0, lambda: "close_requested" in asked)
+        assert callback.waiting == 1
+        event_done.set()
+        await advance_until(cluster.advance, 1, lambda: "after" in started)
+        assert started[:3] == ["stuck", "member_joined", "stuck"]
+        assert [s for s in started[3:] if s in ("stuck", "control.close", "after")] == [
+            "control.close",
+            "after",
+        ]
+        assert callback.refused == 1
+        assert (b.group_info(gid) or {})["status"] == "active"
+    finally:
+        release.set()  # nothing is left running
+        event_done.set()
+
+
 class Asks(RecordingAdapter):
     """A recording adapter whose agent answers nothing: only a reply to its
     own message is for it."""
