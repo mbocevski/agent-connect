@@ -804,6 +804,7 @@ pub(super) mod tests {
     use super::*;
     use crate::json_object;
     use crate::node::Queued;
+    use crate::node::api::Caller;
     use crate::node::test_support::node_with;
     use crate::platform::{
         FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError,
@@ -1436,6 +1437,65 @@ pub(super) mod tests {
                 SqlValue::Integer(1),
                 SqlValue::Text("failed".into()),
             ]]
+        );
+    }
+
+    /// A rule's join whose rule stops approving after its Add is accepted is
+    /// undone, and the agent hears nothing of the rule: only that the Add
+    /// wasn't built.
+    #[tokio::test]
+    async fn an_undone_rules_join_names_no_rule() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(
+            &node,
+            &format!(
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at, status) VALUES ('r1', 'i1', '{group}', \
+                 '', 'ac:v0:jo', 'Jo', 'm', 0, 'approving')"
+            ),
+        );
+        // The connection is a rule's, and that rule is gone.
+        write(
+            &node,
+            &format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at) VALUES ('{group}', 'ac:v0:jo', 'partners', 'pinned', \
+                 'join', 'r1', 'h', {})",
+                node.now_secs()
+            ),
+        );
+        // Sent and accepted: what is left is what follows the Add.
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES ('commit', \
+                 '{group}', '{{\"intent\": {{\"type\": \"add\", \"request_id\": \"r1\"}}, \
+                 \"env\": {{\"msg_id\": \"m-add\"}}, \"confirmed\": true}}', 0)"
+            ),
+        );
+        step(&node).await;
+        assert_eq!(
+            query(&node, "SELECT status FROM approvals"),
+            [[SqlValue::Text("failed".into())]]
+        );
+        let answer = node.events(&Caller::Agent, None, None).unwrap();
+        let events = serde_json::Value::from(&answer)["events"].clone();
+        assert_eq!(
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| (&e["type"], &e["data"]))
+                .collect::<Vec<_>>(),
+            [(
+                &json!("commit_failed"),
+                &json!({"intent": "add", "code": "not_built"})
+            )]
+        );
+        let told = events.to_string();
+        assert!(
+            !told.contains("rule") && !told.contains("partners"),
+            "{told}"
         );
     }
 

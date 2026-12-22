@@ -2057,3 +2057,54 @@ async fn the_agent_never_reads_a_rules_events() {
     }
     inert.1.stop().await;
 }
+
+/// An unpin narrows: it works outside the mode and moves nothing, also when
+/// another rule's connection that the pin still covers has settled.
+#[tokio::test]
+async fn an_unpin_outside_the_mode_moves_nothing() {
+    let (_dir, node, token) = opened_in(Isolation::default());
+    let group = json_file("data-dir.json")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = "ac:v0:ujwHzMoHGPoKqtYXPxMTyjfCSkCUzCuOVbYDUDaIDeE";
+    let entries = |ids: &[&str]| {
+        let entries: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"identity": id, "label": null}))
+            .collect();
+        json!({ "entries": entries })
+    };
+    run_sql(
+        &node,
+        &[
+            rule_row("pinned", "pinned", &entries(&[PEER, other]).to_string()),
+            (
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at, status) VALUES ('r1', 'i1', ?, '', ?, \
+                 'Bo', 'm', 0, 'approved')",
+                vec![txt(&group), txt(PEER)],
+            ),
+            (
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at) VALUES (?, ?, 'partners', 'pinned', \
+                 'join', 'r1', 'h', ?)",
+                vec![txt(&group), txt(PEER), SqlValue::Integer(START)],
+            ),
+        ],
+    );
+    let unpin = json!({"action": "change", "name": "pinned", "fields": entries(&[PEER])});
+    let shown = preview(&node, &token, &unpin).unwrap();
+    assert_eq!(
+        (&shown["widens"], &shown["moves"]),
+        (&json!(false), &json!([]))
+    );
+    commit(&node, &token, unpin);
+    let rules = node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| tx.query("SELECT rule FROM auto_connections", &[]))
+        .unwrap();
+    assert_eq!(rules, [[txt("partners")]]);
+}
