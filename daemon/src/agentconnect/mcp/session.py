@@ -34,10 +34,13 @@ from typing import Any, Literal
 
 import httpx
 
+import agentconnect_core as ac
 from agentconnect import log
+from agentconnect.config import ConfigSource
 from agentconnect.deliveries import LEASE_SECS, delivery_key
 from agentconnect.keystore import DataDirAccessError, DataDirLock
 from agentconnect.mcp.backend import (
+    INTERRUPTED,
     AttachBackend,
     Backend,
     HostBackend,
@@ -45,14 +48,7 @@ from agentconnect.mcp.backend import (
     Pulled,
     ToolError,
 )
-from agentconnect.runtime import (
-    Clock,
-    Config,
-    DataDirLockedError,
-    Options,
-    SchemaTooNewError,
-    host_options,
-)
+from agentconnect.runtime import Clock, Config, DataDirLockedError, Options, host_options
 
 LOG = log.get("agentconnect.mcp")
 
@@ -99,10 +95,13 @@ class Session:
         config: Config,
         clock: Clock,
         *,
+        source: ConfigSource | None = None,
         options: Options | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.config, self._clock = config, clock
+        """``source`` is what ``config`` was made from, for the node this
+        session may host; without it the session only attaches."""
+        self.config, self._clock, self._source = config, clock, source
         self._options, self._transport = host_options(options), transport
         self.backend: Backend | None = None
         self._opened = False
@@ -144,13 +143,22 @@ class Session:
                     "pass --relay (or set AC_RELAY_URL) so this server can run it"
                 )
                 raise ToolError("bad_config", msg)
+            if self._source is None:
+                msg = f"nothing runs on {self.config.data_dir}, and this session only attaches"
+                raise ToolError("not_running", msg, 503)
             try:
-                return await HostBackend.start(self.config, self._clock, options=self._options)
+                return await HostBackend.start(
+                    self.config, self._source, self._clock, options=self._options
+                )
             except DataDirLockedError as e:
                 holder = e.holder  # another session won the lock meanwhile
-            except SchemaTooNewError as e:
+            except ac.SchemaTooNewError as e:
                 # A newer version migrated the database (a downgrade since).
-                raise ToolError("schema_too_new", str(e), 409) from None
+                msg = (
+                    f"{self.config.data_dir} was written by a newer AgentConnect ({e}): run the "
+                    "newer version, or restore the data directory from before the upgrade"
+                )
+                raise ToolError("schema_too_new", msg, 409) from None
         return AttachBackend(self.config, holder, self._transport)
 
     def _connected(self) -> Backend | None:
@@ -189,12 +197,7 @@ class Session:
         except OwnerGoneError as e:
             if e.sent and op not in REPEATABLE:
                 await self._recover(backend)
-                msg = (
-                    "the runtime went away during this call: it may or may not have "
-                    "happened; check (agentconnect_groups, agentconnect_events) before "
-                    "trying again"
-                )
-                raise ToolError("interrupted", msg, 503) from None
+                raise ToolError("interrupted", INTERRUPTED, 503) from None
             await self._recover(backend)
         try:
             return await getattr(await self._backend(), op)(*args, **kwargs)

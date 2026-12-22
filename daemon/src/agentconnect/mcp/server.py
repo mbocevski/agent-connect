@@ -5,7 +5,7 @@ data directory (:mod:`agentconnect.mcp.session`), answers ``tools/list``
 and ``tools/call`` with :mod:`agentconnect.mcp.tools`, and stops on stdin
 EOF (the agent tool ended the session) or SIGTERM/SIGINT. Stopping ends the
 tool calls in flight, gives queued sends the runtime's bounded flush and
-releases the lock (:meth:`Runtime.stop`).
+releases the lock (:meth:`agentconnect.mcp.backend.HostBackend.close`).
 
 stdout carries MCP only: the CLI moves the process's stdout to stderr before
 anything runs (:func:`claim_stdio`), so stray output can't corrupt the
@@ -32,7 +32,7 @@ from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from agentconnect import __version__, log
-from agentconnect.config import AGENT_NAME, named_data_dir
+from agentconnect.config import AGENT_NAME, ConfigSource, load_source, named_data_dir
 from agentconnect.mcp.backend import ToolError
 from agentconnect.mcp.session import Session, current_request
 from agentconnect.mcp.tools import BY_NAME, HUMAN_ONLY_NOTE, INSTRUCTIONS, TOOLS, Tool, call
@@ -43,7 +43,6 @@ from agentconnect.runtime import (
     IsolationError,
     Options,
     SystemClock,
-    load_config,
 )
 
 LOG = log.get("agentconnect.mcp")
@@ -87,8 +86,9 @@ def configure(  # noqa: PLR0913
     config: Path | None = None,
     display_name: str | None = None,
     environ: Mapping[str, str] = os.environ,
-) -> Config:
-    """The MCP host's :class:`Config` (ADR-005, Decision 2).
+) -> tuple[Config, ConfigSource]:
+    """The MCP host's :class:`Config` (ADR-005, Decision 2), and the source
+    the node it hosts reads the same config from.
 
     The data directory is ``data_dir``, else ``AC_DATA_DIR``, else the
     ``config`` file's ``daemon.data_dir`` when no ``agent`` is given (to
@@ -123,14 +123,14 @@ def configure(  # noqa: PLR0913
         overrides |= {"relay_url": relay, "relay_host": ""}
     if display_name is not None or (agent is not None and config is None):
         overrides["display_name"] = display_name or agent
-    cfg = load_config(config, environ, use_file=config is not None, **overrides)
+    cfg, source = load_source(config, environ, use_file=config is not None, **overrides)
     if cfg.isolation:
         msg = (
             "isolation.enabled is for a separate daemon only: an MCP server runs the "
             "runtime as the agent tool's own user (docs/isolation.md)"
         )
         raise IsolationError(msg)
-    return cfg
+    return cfg, source
 
 
 def _annotations(tool: Tool) -> types.ToolAnnotations:
@@ -324,16 +324,17 @@ class McpServer:
     """One MCP session over two file descriptors (the CLI passes its
     claimed stdin and stdout; tests pass pipes)."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         config: Config,
+        source: ConfigSource,
         *,
         clock: Clock | None = None,
         options: Options | None = None,
         stdin: int = 0,
         stdout: int = 1,
     ) -> None:
-        self.session = Session(config, clock or SystemClock(), options=options)
+        self.session = Session(config, clock or SystemClock(), source=source, options=options)
         self._stdin, self._stdout = stdin, stdout
         self._reader = LineReader(stdin)
 
@@ -367,9 +368,9 @@ class McpServer:
             await self.session.close()
 
 
-async def serve(config: Config, fds: StdioFds) -> None:
+async def serve(config: Config, source: ConfigSource, fds: StdioFds) -> None:
     """The CLI's entry point: run until stdin EOF or a signal."""
-    server = McpServer(config, stdin=fds.stdin, stdout=fds.stdout)
+    server = McpServer(config, source, stdin=fds.stdin, stdout=fds.stdout)
     loop = asyncio.get_running_loop()
     for sig in SIGNALS:
         with contextlib.suppress(NotImplementedError):

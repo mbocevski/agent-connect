@@ -18,7 +18,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.clock import FakeClock
-from agentconnect.config import Config
+from agentconnect.config import Config, ConfigSource
 from agentconnect.identity import Seeded
 from agentconnect.mcp.backend import HostBackend
 from agentconnect.mcp.server import McpServer
@@ -95,13 +95,14 @@ async def test_a_release_build_refuses_each_seam_on_the_mcp_host(
 ) -> None:
     del release_build
     config, options = _config(tmp_path), Options(**{seam: SEAMS[seam](rng)})
+    source = ConfigSource({}, tmp_path / "config.toml", root_owned=False, environ={})
     refused = f"Options.{seam}: for tests only: they need the test-hooks build"
     with pytest.raises(ValueError, match=refused):
         host_options(options)
     with pytest.raises(ValueError, match=refused):
-        McpServer(config, options=options)
+        McpServer(config, source, options=options)
     with pytest.raises(ValueError, match=refused):
-        await HostBackend.start(config, FakeClock(), options=options)
+        await HostBackend.start(config, source, FakeClock(), options=options)
     # Refused before anything was opened.
     assert not config.data_dir.exists()
 

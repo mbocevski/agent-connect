@@ -62,6 +62,8 @@ internal = [
     # daemon: an adapter's face for the Rust node, cut-over glue with no
     # user API yet.
     "daemon/src/agentconnect/_node_adapter.py",
+    # daemon: opening and stopping the Rust node for a host, cut-over glue.
+    "daemon/src/agentconnect/_node.py",
     "daemon/src/agentconnect/apiclient.py",
     "daemon/src/agentconnect/backoff.py",
     "daemon/src/agentconnect/clock.py",

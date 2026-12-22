@@ -79,7 +79,7 @@ import re
 import stat
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
@@ -1477,11 +1477,45 @@ def load_config(
     """Read the TOML file (if present), then apply env and keyword overrides.
     ``use_file=False`` reads no file at all (the embedded SDK, which never
     picks up the separate daemon's ``config.toml`` by accident)."""
-    if path is None:
-        env_path = environ.get("AC_CONFIG", "")
-        path = Path(env_path) if env_path else default_config_path(environ)
+    path = _config_path(path, environ)
     data, root_owned = _read_file(path) if use_file else ({}, False)
     return config_from_tables(data, root_owned, path, environ, **overrides)
+
+
+def _config_path(path: Path | None, environ: Mapping[str, str]) -> Path:
+    if path is not None:
+        return path
+    env_path = environ.get("AC_CONFIG", "")
+    return Path(env_path) if env_path else default_config_path(environ)
+
+
+@dataclass(frozen=True)
+class ConfigSource:
+    """What a host's config was made from, its overrides written in
+    (:func:`tables_with_overrides`): what the Rust node reads the same
+    config from. The values stay out of ``repr``: a URL among them may carry
+    a password."""
+
+    tables: Mapping[str, Any] = field(repr=False)
+    path: Path
+    root_owned: bool
+    environ: Mapping[str, str] = field(repr=False)
+
+
+def load_source(
+    path: Path | None = None,
+    environ: Mapping[str, str] = os.environ,
+    *,
+    use_file: bool = True,
+    **overrides: Any,
+) -> tuple[Config, ConfigSource]:
+    """:func:`load_config`, and the source that makes the same config. The
+    file is read once, for both."""
+    path = _config_path(path, environ)
+    data, root_owned = _read_file(path) if use_file else ({}, False)
+    config = config_from_tables(data, root_owned, path, environ, **overrides)
+    tables, env = tables_with_overrides(data, environ, **overrides)
+    return config, ConfigSource(tables, path, root_owned, env)
 
 
 def config_from_tables(
@@ -1568,6 +1602,92 @@ def config_from_tables(
     for warning in config_warnings(cfg):
         LOG.warning("config_warning", warning=warning)
     return cfg
+
+
+#: The keyword overrides a host gives :func:`load_config` that the tables can
+#: say too: each one's table and key, and the variable it outranks.
+OVERRIDE_KEYS: dict[str, tuple[str, str, str | None]] = {
+    "data_dir": ("daemon", "data_dir", "AC_DATA_DIR"),
+    "display_name": ("daemon", "display_name", None),
+    "default_adapter": ("daemon", "default_adapter", None),
+    "adapters": ("daemon", "adapters", None),
+    "relay_url": ("relay", "url", "AC_RELAY_URL"),
+    "relay_host": ("relay", "host", "AC_RELAY_HOST"),
+}
+
+
+def tables_with_overrides(
+    data: Mapping[str, Any], environ: Mapping[str, str], **overrides: Any
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The tables and environment that make the config the tables ``data``,
+    ``environ`` and ``overrides`` make (:func:`config_from_tables`), for a
+    reader that takes tables and an environment only (the Rust node): each
+    override written into its table, and the variable it outranks left out.
+    An empty ``adapters`` is the key left out, as the file leaves it out.
+    Raises ``ValueError`` for an override no table can say."""
+    # A table copied, so the caller's is left as it was; anything else as it
+    # is, for the reader to refuse.
+    tables: dict[str, Any] = {
+        name: dict(table) if isinstance(table, dict) else table for name, table in data.items()
+    }
+    env = dict(environ)
+    for name, value in overrides.items():
+        where = OVERRIDE_KEYS.get(name)
+        if where is None:
+            msg = f"no table says the override {name!r}"
+            raise ValueError(msg)
+        section, key, variable = where
+        table = tables.setdefault(section, {})
+        if not isinstance(table, dict):
+            continue  # not a table: the reader refuses it, override or not
+        if name == "adapters" and not value:
+            table.pop(key, None)
+        elif name == "adapters":
+            table[key] = list(value)
+        else:
+            # A relative path in the tables is taken from the file's directory.
+            table[key] = os.path.abspath(value) if isinstance(value, Path) else value
+        if variable is not None:
+            env.pop(variable, None)
+    return tables, env
+
+
+def config_tables(
+    config: Config, environ: Mapping[str, str] = os.environ
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The tables and environment that make ``config`` again, for a reader
+    that takes tables and an environment only (the Rust node), whatever
+    made it: every key of :data:`CONFIG_KEYS` written out, and the
+    variables that would outrank one left out. Raises ``ValueError`` for
+    ``relay_rest_url``, which no key says (a test's)."""
+    if config.relay_rest_url is not None:
+        msg = "no key says relay_rest_url"
+        raise ValueError(msg)
+    tables: dict[str, Any] = {}
+    for key in CONFIG_KEYS:
+        if key.key.startswith("directory."):
+            continue  # an array of tables: below
+        value = getattr(config, key.field)
+        # One of the two names the adapters, never both.
+        if value is None or key.field == ("default_adapter" if config.adapters else "adapters"):
+            continue
+        if isinstance(value, Path):
+            # As written: `..` after a symlink isn't the path without it.
+            value = str(value.absolute())
+        elif isinstance(value, tuple):
+            value = list(value)
+        section, _, name = key.key.partition(".")
+        tables.setdefault(section, {})[name] = value
+    tables["directory"] = [
+        {
+            "host": d.host,
+            "keys": [base64.urlsafe_b64encode(k).rstrip(b"=").decode("ascii") for k in d.keys],
+            "url": d.url,
+        }
+        for d in config.directories
+    ]
+    outranks = {key.env for key in CONFIG_KEYS if key.env}
+    return tables, {name: v for name, v in environ.items() if name not in outranks}
 
 
 def config_warnings(cfg: Config) -> list[str]:

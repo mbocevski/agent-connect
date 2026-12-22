@@ -559,6 +559,26 @@ async fn a_late_release_never_ends_the_next_lease() {
     }
 }
 
+/// What a lease holds now: nothing once it ran out or the queue closed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lease_holds_until_it_ends_or_the_queue_closes() {
+    let (_dir, node, queue, timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+    let ask = Ask::default();
+    let take = || queue.take(&ask, std::future::pending());
+    let first = take().await.unwrap();
+    let ids = [first.items[0].delivery_id];
+    assert_eq!(queue.held_now(&first.lease, &ids), ids);
+    assert_eq!(queue.held_now("another", &ids), Vec::<i64>::new());
+    timer.advance(Duration::from_secs_f64(LEASE_SECS));
+    assert_eq!(queue.held_now(&first.lease, &ids), Vec::<i64>::new());
+    let second = take().await.unwrap();
+    assert_eq!(queue.held_now(&first.lease, &ids), Vec::<i64>::new());
+    assert_eq!(queue.held_now(&second.lease, &ids), ids);
+    queue.close();
+    assert_eq!(queue.held_now(&second.lease, &ids), Vec::<i64>::new());
+}
+
 /// Closing the queue wakes every waiting take, each answering empty; its
 /// stop does the same for one take; a take dropped while it waits leases
 /// nothing and isn't counted as waiting any more.

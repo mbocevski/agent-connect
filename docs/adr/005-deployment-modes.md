@@ -76,13 +76,15 @@ below ([adapters/mcp.md](../adapters/mcp.md)):
 
 - **Package.** `agentconnect/mcp/` holds the host: `server.py` (the stdio
   server, `configure`, signals), `session.py` (host or attach, takeover),
-  `backend.py` (`HostBackend` over `Runtime` and `AgentApi`,
-  `AttachBackend` over the local API with the agent token) and `tools.py`
+  `backend.py` (`HostBackend` over the Rust runtime's node, in this process
+  and through the node's own routes; `AttachBackend` over the local API; both
+  with the agent token) and `tools.py`
   (the tool table). It uses the official MCP Python SDK (`mcp`, MIT), its
   low-level server, over stdio. The command is `agentconnect mcp`.
-- **Delivery.** The adapter is `agentconnect.deliveries.DeliveryQueue`
-  (`mcp`). An MCP client pulls, so the queue answers the runtime `ACK` at
-  once and keeps each message in the encrypted database (the in-process
+- **Delivery.** The adapter is a delivery queue (`mcp`): the Rust runtime's
+  own when this server hosts it, `agentconnect.deliveries.DeliveryQueue` in
+  a separate daemon. An MCP client pulls, so the queue answers the runtime
+  `ACK` at once and keeps each message in the encrypted database (the in-process
   adapters' queue table) until a tool call returned it; then the key goes into
   the handled ids the embedded SDK uses. Decision 3 says the delivery stays
   in the runtime's inbox until then; the queue is the same database, and it

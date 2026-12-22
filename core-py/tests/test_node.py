@@ -628,7 +628,7 @@ async def test_the_delivery_queue_takes_acks_and_releases_only(tmp_path: Path) -
     queue = node.delivery_queue()
     public = {name for name in dir(queue) if not name.startswith("_")}
     assert public == {"take", "ack", "release", "waiting"}
-    assert await queue.take() == ("", [], False)
+    assert (await queue.take()).claim() == ("", [], False)
     assert queue.ack("not a lease", [1, 2]) == []
     queue.release("not a lease", [1])
     assert queue.waiting == 0
@@ -654,7 +654,7 @@ async def test_a_waiting_take_answers_empty_when_the_node_stops(tmp_path: Path) 
     take = asyncio.ensure_future(queue.take(wait_secs=60))
     await _waiting(queue, 1)
     await node.stop()
-    assert await take == ("", [], False)
+    assert (await take).claim() == ("", [], False)
 
 
 async def test_a_cancelled_take_leases_nothing_and_stops_waiting(tmp_path: Path) -> None:

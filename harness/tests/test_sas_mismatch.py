@@ -250,7 +250,7 @@ def _handled(a: Node, b: Node, msg_id: str, state: str = "done") -> Callable[[],
 async def _take(node: Node, queue: Any) -> tuple[Any, list[int]]:
     """What a session's take gets now: its lease and the messages' ids."""
     if isinstance(node, RustNode):
-        lease, items, _more = await queue.take(wait_secs=0.0)
+        lease, items, _more = (await queue.take(wait_secs=0.0)).claim()
         return lease, [i for i, _ in items]
     batch = await queue.take()
     return batch.lease, [t.delivery_id for t in batch.items]

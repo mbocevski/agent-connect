@@ -184,7 +184,7 @@ async def test_a_test_nodes_timers_wait_for_its_clock(tmp_path: Path) -> None:
         assert queue.waiting == 1
         assert not taking.done()
         node._advance_for_testing(0.5)
-        assert await asyncio.wait_for(taking, 5) == ("", [], False)
+        assert (await asyncio.wait_for(taking, 5)).claim() == ("", [], False)
     finally:
         await node.stop()
 

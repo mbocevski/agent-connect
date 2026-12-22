@@ -254,11 +254,19 @@ class DeliveryQueue:
         addressed_only: bool = False,
         wait_secs: float = 0.0,
         limit: int = 50,
-    ) -> Awaitable[tuple[str, list[tuple[int, str]], bool]]: ...
+    ) -> Awaitable[TakenBatch]: ...
     def ack(self, lease: str, delivery_ids: list[int]) -> list[int]: ...
     def release(self, lease: str, delivery_ids: list[int]) -> None: ...
     @property
     def waiting(self) -> int: ...
+
+@final
+class TakenBatch:
+    """What a take leased. Dropped unclaimed, its messages are queued again."""
+    def claim(self) -> tuple[str, list[tuple[int, str]], bool]:
+        """``(lease, items, more)``, each item ``(delivery_id,
+        payload_json)``. ``RuntimeError`` for a second claim, and once the
+        lease ran out or the node stopped."""
 
 @final
 class SasNonce:
