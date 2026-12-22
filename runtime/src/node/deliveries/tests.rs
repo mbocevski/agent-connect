@@ -325,6 +325,65 @@ async fn an_approved_message_older_than_one_delivered_reaches_every_adapter_once
     assert_eq!(a.msg_ids(), ["m-1", "m-0", "m-2"]);
 }
 
+/// An agent that waits on the node's queue, as the tool server's wait does,
+/// gets a message approved after it read a newer one: in its next wait, and
+/// in one that is open already.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_on_the_queue_returns_an_approved_older_message() {
+    use crate::delivery_queue::{ADAPTER_NAME, Ask, Batch};
+    let (_dir, node, group, _timer) = opened();
+    let queue = node.delivery_queue();
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    node.start_adapters(
+        vec![Arc::clone(&queue) as _],
+        SETTINGS,
+        vec![ADAPTER_NAME.to_owned()],
+        &spawn,
+    )
+    .unwrap();
+    let ids = |batch: &Batch| -> Vec<Option<Json>> {
+        batch
+            .items
+            .iter()
+            .map(|t| t.payload.get("msg_id").cloned())
+            .collect()
+    };
+    let one = |msg_id: &str| vec![Some(Json::String(msg_id.to_owned()))];
+    let now = Ask {
+        limit: 10,
+        ..Ask::default()
+    };
+    for (held, newer, open) in [("m-0", "m-1", false), ("m-2", "m-3", true)] {
+        let hid = hold(&node, &group, held);
+        receive(&node, &group, newer, "a2a.message", "{}");
+        settle().await;
+        let read = queue.take(&now, std::future::pending()).await.unwrap();
+        assert_eq!(ids(&read), one(newer));
+        let got = if open {
+            let (queue, ask) = (
+                Arc::clone(&queue),
+                Ask {
+                    wait_secs: 300.0,
+                    ..now.clone()
+                },
+            );
+            let waiting =
+                tokio::spawn(async move { queue.take(&ask, std::future::pending()).await });
+            settle().await;
+            assert!(!waiting.is_finished(), "nothing to return yet");
+            approve(&node, &hid);
+            settle().await;
+            assert!(waiting.is_finished(), "the approval ends the wait");
+            waiting.await.unwrap().unwrap()
+        } else {
+            approve(&node, &hid);
+            settle().await;
+            queue.take(&now, std::future::pending()).await.unwrap()
+        };
+        assert_eq!(ids(&got), one(held));
+    }
+}
+
 /// Approved while an adapter has a newer message in its hands: that call's
 /// ack must not take the worker past the approved one, which comes next.
 #[tokio::test(flavor = "current_thread")]
