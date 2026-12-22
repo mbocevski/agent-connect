@@ -593,3 +593,44 @@ async fn a_cancelled_long_poll_frees_its_place() {
         poll.abort();
     }
 }
+
+/// The introduction routes' bodies are read strictly: a missing key or a
+/// value of another type is `400 bad_request`, and the node does nothing.
+#[tokio::test]
+async fn the_introduction_routes_check_their_bodies() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let post = async |path: &str, body: &str| {
+        let request = head(&format!(
+            "POST {path} HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            tokens.human
+        ));
+        let routed = router
+            .route(&request, &MAIN)
+            .map_err(|a| a.status)
+            .unwrap_or_else(|s| panic!("refused: {s}"));
+        let answer = router
+            .run(routed, body.as_bytes().to_vec(), Watch::detached())
+            .await
+            .expect("answered");
+        let code = answer.payload.get("code").map(Value::from);
+        (answer.status, code, Value::from(&answer.payload))
+    };
+    let allow = "/v0/trust/agent-introductions";
+    let revoke = "/v0/trust/connections/revoke-introduced";
+    for (path, body) in [
+        (allow, r#"{"group_id": 1, "allow": true}"#),
+        (allow, r#"{"group_id": "g", "allow": "yes"}"#),
+        (revoke, r#"{"introducer": "x"}"#),
+        (revoke, r#"{"introducer": "x", "expect": [1]}"#),
+        (revoke, r#"{"introducer": 1, "expect": []}"#),
+    ] {
+        let (status, code, _) = post(path, body).await;
+        assert_eq!((status, code), (400, Some("bad_request".into())), "{body}");
+    }
+    let (status, _, out) = post(revoke, r#"{"introducer": "x", "expect": []}"#).await;
+    assert_eq!(
+        (status, out),
+        (200, serde_json::json!({"introducer": "x", "ending": []}))
+    );
+}
