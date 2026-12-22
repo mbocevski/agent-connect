@@ -1,0 +1,201 @@
+"""The separate daemon as a process of its own, `agentconnect daemon run`, on
+the Rust node and without a relay. The scenarios with a relay are in
+harness/tests/test_api.py."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+import agentconnect_core as ac
+from agentconnect import daemon as daemon_host
+from agentconnect.apiclient import ApiClient
+from agentconnect.config import load_config
+from agentconnect.keystore import DataDirLock
+from agentconnect.runtime import ConfigError
+from agentconnect.tokens import API_TOKEN_FILE
+
+#: ``agentconnect daemon run`` with a panic on another thread once its node runs.
+PANICS = """
+import random, threading
+import agentconnect_core as ac
+from agentconnect.cli import app
+from agentconnect.runtime import NodeRuntime
+
+start = NodeRuntime.start
+
+def panic():
+    bits = random.SystemRandom().getrandbits
+    identity = ac.Identity._generate_for_testing(bits(64))
+    instance = identity._create_instance_for_testing(seed=bits(64))
+    client = ac.Client._for_testing(None, instance.to_secret_bytes(), bits(64))
+    try:
+        client._panic_for_testing()
+    except ac.CoreError:
+        pass
+
+async def start_then_panic(self):
+    await start(self)
+    thread = threading.Thread(target=panic)
+    thread.start()
+    thread.join()
+
+NodeRuntime.start = start_then_panic
+app()
+"""
+
+
+@pytest.fixture
+def short_dir() -> Iterator[Path]:
+    """A directory whose sockets are bound where they are named: pytest's
+    paths can be too long for a socket, which is then bound elsewhere."""
+    path = Path(tempfile.mkdtemp(prefix="ac-", dir="/tmp"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def config(tmp_path: Path, short_dir: Path) -> Path:
+    """Every adapter of the daemon's own, but A2A."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[relay]\nurl = "ws://127.0.0.1:9/"\n'
+        f'[daemon]\ndata_dir = "{tmp_path / "data"}"\nkeystore = "file"\n'
+        'adapters = ["webhook", "sse", "mcp"]\n'
+        '[webhook]\ncallback_url = "http://127.0.0.1:9/hook"\n'
+        f'[api]\nsocket = "{short_dir / "api.sock"}"\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+Run = Callable[[str], tuple[subprocess.Popen[str], list[str]]]
+
+
+@pytest.fixture
+def run(config: Path) -> Iterator[Run]:
+    """Start `daemon run` by a script; back once its API listens, with the
+    lines it logged until then."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    started: list[subprocess.Popen[str]] = []
+
+    def start(script: str) -> tuple[subprocess.Popen[str], list[str]]:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script, "daemon", "run", "--config", str(config)],
+            env=env,
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+        started.append(proc)
+        assert proc.stderr is not None
+        lines: list[str] = []
+        for line in proc.stderr:
+            lines.append(line)
+            if '"api_listening"' in line:
+                return proc, lines
+        pytest.fail(f"the daemon didn't start: {lines}")
+
+    yield start
+    for proc in started:
+        proc.kill()
+        proc.communicate()
+
+
+def _stopped(proc: subprocess.Popen[str]) -> str:
+    """SIGTERM, as systemd stops it: what it logged from then on."""
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    return err
+
+
+def test_it_logs_a_panic_without_its_text_and_its_listing_manager_runs(
+    run: Run, config: Path
+) -> None:
+    """What the node logs is on stderr, and a panic there is reported by its
+    place only: its text can carry data. The listing manager answers, and
+    nothing told the human that rules don't count."""
+    proc, lines = run(PANICS)
+    client = ApiClient(load_config(config))
+    assert client.request("GET", "/v0/listing") == {"listing": None}
+    assert "rules_inert" not in json.dumps(client.request("GET", "/v0/events?after=0"))
+    written = "".join(lines) + _stopped(proc)
+    assert "requested by a test" not in written
+    assert "panicked at" not in written
+    records = [json.loads(line) for line in written.splitlines()]
+    assert {"daemon_started", "daemon_stopped"} <= {r["event"] for r in records}
+    # Everything comes through the daemon's own log, which redacts it again; a
+    # panic also straight from the hook, so that it is never lost.
+    panics = [r for r in records if r["event"] == "panic"]
+    assert sorted(r.get("logger", "") for r in panics) == ["", "agentconnect.node"]
+    assert all(r["file"].endswith("lib.rs") for r in panics)
+    assert {r["logger"] for r in records if r not in panics} == {"agentconnect.node"}
+
+
+def test_busy_exits_repeat_cleanly(run: Run, config: Path) -> None:
+    """Stopped again and again with an event stream open, a delivery poll
+    waiting and sends in flight: it exits with 0 each time, killed by no
+    signal, and frees the directory for the next start."""
+    cfg = load_config(config)
+
+    def attempt(method: str, path: str, body: Any = None) -> None:
+        with contextlib.suppress(Exception):  # cut off by the stop
+            ApiClient(cfg).request(method, path, body)
+
+    for _ in range(5):
+        proc, _ = run("from agentconnect.cli import app; app()")
+        gid = ApiClient(cfg).request("POST", "/v0/groups", {"name": "Busy"})["group_id"]
+        token = (cfg.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
+        transport = httpx.HTTPTransport(uds=str(cfg.socket_path))
+        with (
+            httpx.Client(transport=transport, base_url="http://x") as http,
+            http.stream(
+                "GET",
+                "/v0/events",
+                headers={"authorization": f"Bearer {token}", "accept": "text/event-stream"},
+            ) as stream,
+            ThreadPoolExecutor(12) as pool,
+        ):
+            assert stream.status_code == 200
+            pool.submit(attempt, "GET", "/v0/deliveries?wait=30")
+            for n in range(40):
+                pool.submit(attempt, "POST", f"/v0/groups/{gid}/messages", {"text": f"m{n}"})
+            _stopped(proc)
+        DataDirLock(cfg.data_dir).release()
+
+
+async def test_it_opens_the_production_way(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keys in memory only, and a seed, exist in the test build's open: the
+    daemon never gets there, in that build either."""
+    opened: list[dict[str, Any]] = []
+
+    class Opens:
+        @staticmethod
+        def open(_tables: str, **given: Any) -> None:
+            opened.append(given)
+            raise ValueError("opened")
+
+        @staticmethod
+        def _open_for_testing(*_a: object, **_k: object) -> None:
+            raise AssertionError("a test node")
+
+    monkeypatch.setattr(ac, "Node", Opens)
+    with pytest.raises(ConfigError, match="opened"):
+        await asyncio.wait_for(daemon_host.serve(load_config(config)), 10)
+    (given,) = opened
+    assert set(given) == {"config_path", "root_owned", "environ", "holder"}
+    assert given["holder"] == "daemon"
