@@ -297,6 +297,172 @@ mod tests {
         assert_eq!(pending(&node, &group), None);
     }
 
+    /// Groups that can't be read stop nothing else: no group is touched,
+    /// and an ended join's secret still goes.
+    #[tokio::test]
+    async fn unreadable_groups_are_left_and_the_rest_goes_on() {
+        let (_dir, node, group, _peer) = connected().await;
+        build_unsent(&node, &group);
+        write(
+            &node,
+            "INSERT INTO joins (invite_id, meta, display_name, created_at, status) \
+             VALUES ('done', '{}', 'n', 0, 'joined')",
+        );
+        let secret = node.event_rng().array::<32>().unwrap();
+        node.keys.put("join/done", &secret).unwrap();
+        write(&node, "ALTER TABLE groups RENAME TO groups_away");
+        node.recover();
+        assert_eq!(pending(&node, &group), Some(true), "untouched");
+        assert!(node.keys.get("join/done").unwrap().is_none());
+        write(&node, "ALTER TABLE groups_away RENAME TO groups");
+        node.recover();
+        assert_eq!(pending(&node, &group), Some(false), "the next start");
+    }
+
+    /// Joins that can't be read keep their secrets for the next start, and
+    /// the groups are settled all the same.
+    #[tokio::test]
+    async fn unreadable_joins_keep_their_secrets_for_the_next_start() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(
+            &node,
+            "INSERT INTO joins (invite_id, meta, display_name, created_at, status) \
+             VALUES ('done', '{}', 'n', 0, 'joined')",
+        );
+        let secret = node.event_rng().array::<32>().unwrap();
+        node.keys.put("join/done", &secret).unwrap();
+        write(&node, "UPDATE groups SET status = 'left'");
+        write(&node, "ALTER TABLE joins RENAME TO joins_away");
+        node.recover();
+        assert_eq!(pending(&node, &group), None, "the group's keys are gone");
+        assert!(node.keys.get("join/done").unwrap().is_some());
+        write(&node, "ALTER TABLE joins_away RENAME TO joins");
+        node.recover();
+        assert!(node.keys.get("join/done").unwrap().is_none());
+    }
+
+    /// A commit row that names no group holds back no group's commit.
+    #[tokio::test]
+    async fn a_commit_row_without_a_group_keeps_nothing_back() {
+        let (_dir, node, group, _peer) = connected().await;
+        build_unsent(&node, &group);
+        write(
+            &node,
+            "INSERT INTO outbox (kind, group_id, payload, created_at) \
+             VALUES ('commit', NULL, '{\"env\": {}}', 0)",
+        );
+        node.recover();
+        assert_eq!(pending(&node, &group), Some(false));
+    }
+
+    /// A left group whose deletion fails in the core keeps its state whole,
+    /// and the next start deletes it.
+    #[tokio::test]
+    async fn a_group_the_core_cant_delete_goes_at_the_next_start() {
+        let (dir, node, group, _peer) = connected().await;
+        write(&node, "UPDATE groups SET status = 'left'");
+        let key = DbKey::from_bytes(&node.keys.get(DB_KEY).unwrap().unwrap()).unwrap();
+        let core = SqlCipherStorage::open(&dir.path().join(MLS_DB), &key).unwrap();
+        let run = |sql: &str| {
+            core.transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        run(
+            "CREATE TRIGGER delete_fails BEFORE DELETE ON openmls_group_data \
+             BEGIN SELECT RAISE(ABORT, 'the test fails it'); END",
+        );
+        node.recover();
+        assert_eq!(pending(&node, &group), Some(false), "kept whole");
+        run("DROP TRIGGER delete_fails");
+        node.recover();
+        assert_eq!(pending(&node, &group), None);
+    }
+
+    /// Have the core join another member's group by a journalled Welcome,
+    /// and the store hold that group as `left` still: where a crash between
+    /// a rejoin and its record leaves a node. The group's id.
+    fn join_unrecorded(node: &Memory) -> String {
+        use agentconnect_core::encoding::b64;
+        use agentconnect_core::rng::Rng;
+        use agentconnect_core::{Client, Identity, Invite, InviteMeta, MemoryStore};
+
+        let databases = node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node/recover inviter");
+        let instance = Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, core.clock())
+            .unwrap();
+        let inviter = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node/recover inviter client"),
+            instance,
+            Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+        )
+        .unwrap();
+        let mut group = inviter.create_group("Trip", "Plan").unwrap();
+        let invite = Invite::create(
+            inviter.rng(),
+            inviter.clock(),
+            "relay.example.org",
+            Duration::from_hours(1),
+        )
+        .unwrap();
+        let request = core.create_join_request(invite.secret(), "node").unwrap();
+        let verified = inviter
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let out = group
+            .add_member(&inviter, &verified, &invite, true)
+            .unwrap();
+        core.join_journaled(
+            invite.secret(),
+            &InviteMeta::expected(invite.secret().id(), "Trip", "Plan"),
+            out.welcome.as_ref().unwrap(),
+            "welcome",
+            b"{}",
+        )
+        .unwrap();
+        drop(core);
+        let id = b64(group.group_id());
+        write(
+            node,
+            &format!("UPDATE groups SET group_id = '{id}', status = 'left'"),
+        );
+        id
+    }
+
+    /// A group the core joined again, its record still the ended one, keeps
+    /// the new membership's keys.
+    #[tokio::test]
+    async fn a_group_joined_again_and_not_recorded_yet_is_kept() {
+        let (_dir, node, _, _peer) = connected().await;
+        let group = join_unrecorded(&node);
+        node.recover();
+        assert_eq!(pending(&node, &group), Some(false), "kept");
+    }
+
+    /// A mismatch's end that comes between a rejoin and its record tells
+    /// the human, and neither deletes the new membership's keys nor leaves
+    /// it, though the hand-over was confirmed.
+    #[tokio::test]
+    async fn the_end_of_a_mismatch_keeps_a_group_joined_again_and_not_recorded_yet() {
+        let (_dir, node, _, _peer) = connected().await;
+        let group = join_unrecorded(&node);
+        write(
+            &node,
+            &format!(
+                "INSERT INTO kv (key, value) VALUES ('sas_mismatch/{group}', '{}')",
+                json!({"epoch": 1, "transfer": {"new_owner": "ac:v0:them", "confirmed": true}})
+            ),
+        );
+        node.finish_mismatches();
+        let told = query(&node, "SELECT type FROM events WHERE type = 'sas_mismatch'");
+        assert_eq!(told.len(), 1);
+        assert_eq!(query(&node, "SELECT seq FROM outbox").len(), 0, "no leave");
+        assert_eq!(pending(&node, &group), Some(false), "kept");
+    }
+
     /// The node recovers as it starts, before any of its workers runs: over
     /// a data directory a crash left with an unsent commit, and then with a
     /// left group's keys.

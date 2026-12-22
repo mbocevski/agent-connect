@@ -317,3 +317,28 @@ fn a_roster_that_isnt_a_list_fails_the_rejoin() {
     });
     assert_eq!(failed.unwrap_err().kind, crate::inbound::Kind::Fails);
 }
+
+/// A mismatch record that can't be read fails the rejoin the same way: the
+/// alert it holds isn't dropped unseen, and the record stays.
+#[test]
+fn a_mismatch_record_that_cant_be_read_fails_the_rejoin() {
+    let (_dir, node, group) = node();
+    let key = format!("sas_mismatch/{group}");
+    set_up(
+        &node,
+        &json!([["INSERT INTO kv (key, value) VALUES (?, 'not json')", [key]]]),
+    );
+    let failed = node.transact(Some(&group), |t| {
+        let host = GroupsHost::new(t);
+        run_to_end(rejoined(&host, &group, "Again", ""))
+            .unwrap()
+            .map_err(|e| host.failure(&group, e))
+    });
+    assert_eq!(failed.unwrap_err().kind, crate::inbound::Kind::Fails);
+    let kept = rows(
+        &node,
+        "SELECT value FROM kv WHERE key = ?",
+        &[SqlValue::Text(key)],
+    );
+    assert_eq!(kept, [json!(["not json"])]);
+}
