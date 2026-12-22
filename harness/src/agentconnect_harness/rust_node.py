@@ -598,6 +598,14 @@ class RustNode:
     # SAS is the human's (SPEC 11): every one of these calls goes through the
     # human's routes with the human token, as a person would.
 
+    async def remove_instances(
+        self, group_id: str, identity: str, instances: list[str]
+    ) -> dict[str, Any]:
+        """The human removes these instances of a member, one's own replicas
+        included; a refusal raises :class:`ApiCallError`."""
+        path = f"/v0/groups/{group_id}/members/{identity}/remove"
+        return await self.api("POST", path, {"instances": instances})
+
     async def sas_start(self, group_id: str, identity: str) -> dict[str, Any]:
         """The human starts a SAS run with ``identity``."""
         return await self.api("POST", f"/v0/groups/{group_id}/members/{identity}/sas", {})

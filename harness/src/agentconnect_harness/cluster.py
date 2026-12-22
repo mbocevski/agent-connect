@@ -507,6 +507,17 @@ class Node:
             raise _api_call_error(e) from e
         return {"status": "removing"}
 
+    async def remove_instances(
+        self, group_id: str, identity: str, instances: list[str]
+    ) -> dict[str, Any]:
+        """The human removes these instances of a member, one's own replicas
+        included; a refusal raises :class:`ApiCallError`."""
+        try:
+            self.daemon.remove_instances(group_id, identity, instances)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return {"status": "removing"}
+
     # SAS is the human's (SPEC 11): these are the human's calls, as the
     # local API's human routes make them.
 
