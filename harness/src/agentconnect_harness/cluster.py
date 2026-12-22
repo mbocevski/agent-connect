@@ -840,7 +840,7 @@ class Cluster:
                 or identity_of is not None
                 or make_adapters
                 or options is not None
-                or set(overrides) - {"directories"}
+                or overrides.keys() - {"directories", "sdk_handler_timeout"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
                 # replicas, extra adapters, Options seams and other config.
@@ -853,7 +853,7 @@ class Cluster:
                 default_adapter,
                 data_dir,
                 python_adapter=python_adapter,
-                directories=overrides.get("directories", ()),
+                **overrides,
             )
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
@@ -902,6 +902,7 @@ class Cluster:
         *,
         python_adapter: bool | RecordingAdapter = False,
         directories: Sequence[DirectoryConfig] = (),
+        sdk_handler_timeout: int = 120,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -930,6 +931,7 @@ class Cluster:
                 {"host": d.host, "keys": [b64(k) for k in d.keys], "url": d.url}
                 for d in directories
             ],
+            "sdk": {"handler_timeout_secs": sdk_handler_timeout},
         }
         node = RustNode(
             name,

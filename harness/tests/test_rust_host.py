@@ -216,9 +216,11 @@ class Hangs(RecordingAdapter):
         self._poke()
 
 
-async def _joined(cluster: Cluster, adapter: RecordingAdapter) -> tuple[Node, Node, str]:
+async def _joined(
+    cluster: Cluster, adapter: RecordingAdapter, handler_timeout: int = 120
+) -> tuple[Node, Node, str]:
     a = await cluster.node("a", host="daemon")
-    b = await cluster.node("b", python_adapter=adapter)
+    b = await cluster.node("b", python_adapter=adapter, sdk_handler_timeout=handler_timeout)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -246,6 +248,30 @@ async def test_a_delivery_whose_adapter_raises_is_retried(cluster: Cluster) -> N
     await adapter.wait_for(lambda: adapter.raised == 1)
     assert adapter.texts(gid) == []
     await advance_until(cluster.advance, 1, lambda: adapter.texts(gid) == ["hi b"])
+
+
+@pytest.mark.parametrize(("limit", "below"), [(30, 120), (300, 420)])
+async def test_a_delivery_is_cancelled_at_the_configured_handler_timeout(
+    cluster: Cluster, limit: int, below: int
+) -> None:
+    """`sdk.handler_timeout_secs`, shorter and longer than its default of
+    120: a longer one holds, and a shorter one cancels before the default."""
+    adapter = Hangs()
+    a, b, gid = await _joined(cluster, adapter, handler_timeout=limit)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    waited = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await cluster.advance(seconds)
+
+    try:
+        await advance_until(advance, 10, lambda: adapter.cancelled == 1)
+        assert limit <= waited < below
+    finally:
+        adapter.release.set()  # the retry returns, so the stop waits for nothing
 
 
 async def test_a_stop_from_the_host_loop_cancels_a_delivery_that_never_returns(

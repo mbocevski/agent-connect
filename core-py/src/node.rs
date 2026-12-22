@@ -604,7 +604,12 @@ impl Node {
             names = self.config.adapter_names();
         }
         let spawn: Arc<dyn Spawn> = Arc::new(spawn);
-        node.start_adapters(adapters, Settings::default(), names, &spawn)
+        let settings = Settings {
+            // 1 to 3600: the config refuses any other.
+            timeout: Duration::from_secs(self.config.sdk_handler_timeout.unsigned_abs()),
+            ..Settings::default()
+        };
+        node.start_adapters(adapters, settings, names, &spawn)
             .map_err(|_| PyRuntimeError::new_err("the adapters didn't start"))?;
         Ok(())
     }
