@@ -508,6 +508,18 @@ candidates = [
 ]
 note = ""
 
+["test_embedded.py::test_a_stop_waits_for_handlers_no_longer_than_the_sdk_says"]
+area = "delivery"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/deliveries/tests.rs::a_handler_the_stop_waits_for_can_still_send_its_answer",
+    "runtime/src/delivery/tests.rs::close_cancels_after_the_grace_and_waits_for_the_handler_to_stop",
+    "runtime/src/node/commits.rs::a_confirmation_waits_for_the_frames_before_it_and_no_longer",
+]
+note = ""
+
 ["test_embedded.py::test_agent_code_has_no_way_to_the_human_operations"]
 area = "delivery"
 why = "not wired"
