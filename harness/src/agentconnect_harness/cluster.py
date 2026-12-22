@@ -32,6 +32,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast, override
 
+import agentconnect.runtime as shipped
 from agentconnect.adapter import (
     Adapter,
     Delivery,
@@ -48,7 +49,6 @@ from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_fr
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError, b64, unb64
-from agentconnect.runtime import Runtime
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.runtime.errors import error_reply
@@ -57,6 +57,7 @@ from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.python_nodes import PythonEmbeddedHost, PythonRuntime
 from agentconnect_harness.relay import RelayProcess, on_free_port
 from agentconnect_harness.rust_node import POLL as RUST_POLL
 from agentconnect_harness.rust_node import ApiCallError, RustNode, socket_request
@@ -270,6 +271,9 @@ class Node:
     clock: FakeClock
     seed: int
     host: str = "daemon"
+    #: Built on the Python runtime by the harness, not as the shipped host
+    #: builds it (:mod:`agentconnect_harness.python_nodes`).
+    on_python: bool = False
     # Serve the local API as the hosts do (scenarios usually build their own).
     serve_api: bool = False
     starts: int = 0
@@ -278,7 +282,7 @@ class Node:
     make_adapters: Callable[[Config, Clock], list[Adapter]] | None = None
     # Extra Options seams for every start (e.g. a short door lifetime).
     options: dict[str, Any] = field(default_factory=dict)
-    runtime: Runtime = field(init=False)
+    runtime: shipped.Runtime = field(init=False)
     # The node's protocol engine (the runtime's), which scenarios drive.
     daemon: Engine = field(init=False)
     # Embedded host only: the SDK client, and what reached its handlers.
@@ -304,10 +308,11 @@ class Node:
         ``adapter`` and restart), e.g. to send an Agent Card."""
         return recorder(self.host, card)
 
-    def _make(self) -> Runtime:
+    def _make(self) -> shipped.Runtime:
         """A runtime on this node's state, constructed but not started (it
         holds the lock and the databases until stopped)."""
-        return Runtime(
+        runtime = PythonRuntime if self.on_python else shipped.Runtime
+        return runtime(
             self.config,
             adapters=[self.adapter, *self._extra_adapters()],
             clock=self.clock,
@@ -337,7 +342,8 @@ class Node:
         if not isinstance(tap, EmbeddedTap):
             msg = "an embedded node records through an EmbeddedTap"
             raise TypeError(msg)
-        host = EmbeddedHost(
+        embedded = PythonEmbeddedHost if self.on_python else EmbeddedHost
+        host = embedded(
             self.config,
             extra_adapters=self._extra_adapters(),
             wrap=tap.attach,
@@ -844,10 +850,15 @@ class Cluster:
         start: datetime | None = None,
         *,
         rust_wired: bool = False,
+        python_nodes: bool = False,
     ) -> None:
         """``start`` is the fake clock's first reading (now, by default).
         ``rust_wired``: the scenario's file runs on the Rust node; in any
-        other, a node on ``rust`` raises :class:`RustRuntimeMissingError`."""
+        other, a node on ``rust`` raises :class:`RustRuntimeMissingError`.
+        ``python_nodes``: the ``daemon`` and ``embedded`` nodes run the Python
+        runtime whatever the shipped hosts run, which every scenario takes
+        but the ones about a host itself
+        (:mod:`agentconnect_harness.python_nodes`)."""
         if host not in HOSTS:
             msg = f"unknown host {host}"
             raise ValueError(msg)
@@ -856,6 +867,7 @@ class Cluster:
         self.rng = rng
         self.host = host
         self.rust_wired = rust_wired
+        self.python_nodes = python_nodes
         self.clock = FakeClock(start or datetime.now(UTC).replace(microsecond=0))
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
@@ -938,6 +950,7 @@ class Cluster:
             self.clock,
             self.rng.getrandbits(63),
             host=chosen,
+            on_python=self.python_nodes,
             serve_api=serve_api,
             make_adapters=make_adapters,
             options=options or {},

@@ -18,6 +18,15 @@ stay as they are and every runtime runs them.
     comes off. In the fast tier it will run as WebAssembly in Node, on a test
     storage without OPFS.
 
+  The harness builds the `daemon` and `embedded` nodes on the Python runtime
+  itself (`agentconnect_harness/python_nodes.py`), and their scenarios' names
+  say `python-daemon` and `python-embedded`. So they go on checking the Python
+  runtime after the shipped hosts have moved to the Rust one, until it is
+  deleted. The scenarios about a host itself (`HOST_SCENARIOS` there: its
+  start and stop, its configuration, the CLI against it, the README
+  quickstart, the SDK's calls) run on the hosts as they ship, and say
+  `daemon` and `embedded`. Add a new scenario of that kind to the list.
+
   A smaller set runs in a headless browser (`just test-browser`,
   `harness/browser/tests`), outside `just test`: runtime-wasm in Chromium,
   Firefox and WebKit against the harness relay, today the relay link over

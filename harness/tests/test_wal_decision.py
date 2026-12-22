@@ -15,6 +15,9 @@ from agentconnect_harness.cluster import Node
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
 
+# It watches the Python runtime's own store.
+pytestmark = pytest.mark.hosts("daemon")
+
 
 def _watch(node: Node, hold_id: str) -> list[tuple[bool, str | None]]:
     """Each checkpoint call of a decision: whether it ran inside a
@@ -49,7 +52,6 @@ async def _held_send(group: GroupFixture, ttl: int = 3600) -> tuple[Node, str]:
     return a, str(item["hold_id"])
 
 
-@pytest.mark.parametrize("cluster", ["daemon"], indirect=True)
 async def test_an_approval_empties_the_log_at_once(group: GroupFixture) -> None:
     a, hold_id = await _held_send(group)
     calls = _watch(a, hold_id)
@@ -57,7 +59,6 @@ async def test_an_approval_empties_the_log_at_once(group: GroupFixture) -> None:
     assert calls == [(False, "approved")]
 
 
-@pytest.mark.parametrize("cluster", ["daemon"], indirect=True)
 async def test_a_rejection_empties_the_log_at_once(group: GroupFixture) -> None:
     a, hold_id = await _held_send(group)
     calls = _watch(a, hold_id)
@@ -65,7 +66,6 @@ async def test_a_rejection_empties_the_log_at_once(group: GroupFixture) -> None:
     assert calls == [(False, "rejected")]
 
 
-@pytest.mark.parametrize("cluster", ["daemon"], indirect=True)
 async def test_an_expiry_on_an_idle_daemon_empties_the_log(
     group: GroupFixture, advance: Advance
 ) -> None:
@@ -77,7 +77,6 @@ async def test_an_expiry_on_an_idle_daemon_empties_the_log(
     assert calls == [(False, "expired")]
 
 
-@pytest.mark.parametrize("cluster", ["daemon"], indirect=True)
 async def test_a_withdrawn_send_empties_the_log(group: GroupFixture) -> None:
     a, hold_id = await _held_send(group)
     calls = _watch(a, hold_id)
@@ -85,7 +84,6 @@ async def test_a_withdrawn_send_empties_the_log(group: GroupFixture) -> None:
     assert calls == [(False, "cancelled")]
 
 
-@pytest.mark.parametrize("cluster", ["daemon"], indirect=True)
 async def test_a_removal_empties_the_log_once_its_entry_commits(group: GroupFixture) -> None:
     """The group's holds are dropped inside the removal's journal entry:
     the checkpoint waits for that transaction to commit."""
@@ -101,7 +99,6 @@ async def test_a_removal_empties_the_log_once_its_entry_commits(group: GroupFixt
     assert not any(in_tx for in_tx, _status in calls)
 
 
-@pytest.mark.parametrize("cluster", ["daemon"], indirect=True)
 async def test_a_failing_checkpoint_never_undoes_the_decision(group: GroupFixture) -> None:
     a, hold_id = await _held_send(group)
 

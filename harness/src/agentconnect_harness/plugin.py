@@ -4,7 +4,9 @@
 * ``directory``: the real directory binary, listing that relay (one per module);
 * ``cluster``: runtimes with recording adapters on a shared FakeClock,
   once per host (``daemon``, ``embedded``, ``rust``, ``browser``:
-  harness/CONTRACT.md);
+  harness/CONTRACT.md); the scenario's name says ``python-daemon`` or
+  ``python-embedded`` where the harness builds the node on the Python runtime
+  itself (:mod:`agentconnect_harness.python_nodes`);
   ``@pytest.mark.hosts(...)`` keeps a scenario to some; a file marked
   ``rust_wired`` runs its ``rust`` items on the Rust node, and
   ``@pytest.mark.rust_pending(reason)`` expects one to fail there;
@@ -46,6 +48,7 @@ from agentconnect_harness.cluster import (
 )
 from agentconnect_harness.directory import DirectoryProcess, run_directory
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.python_nodes import host_label, on_shipped_hosts
 from agentconnect_harness.relay import RelayProcess, run_relay
 from agentconnect_harness.rust_node import RustNode
 from agentconnect_harness.twin import Twin
@@ -55,6 +58,21 @@ from agentconnect_harness.twin import Twin
 # larger per-test ceiling than the 10 s unit-test default (TESTING.md); an
 # explicit @pytest.mark.timeout on a test still wins.
 HARNESS_TIMEOUT_SECS = 30
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Runs each ``cluster`` scenario once per host, named after the runtime
+    its nodes run. A ``cluster`` fixture with params of its own keeps them."""
+    if "cluster" not in metafunc.fixturenames:
+        return
+    fixtures = metafunc._arg2fixturedefs.get("cluster", ())
+    if not fixtures or fixtures[-1].params is not None:
+        return
+    module = "" if metafunc.module is None else metafunc.module.__name__
+    shipped = on_shipped_hosts(module, metafunc.function.__name__)
+    metafunc.parametrize(
+        "cluster", HOSTS, indirect=True, ids=[host_label(h, shipped=shipped) for h in HOSTS]
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -150,7 +168,7 @@ def directory(relay: RelayProcess, session_seed: int) -> Iterator[DirectoryProce
         yield d
 
 
-@pytest_asyncio.fixture(params=HOSTS)
+@pytest_asyncio.fixture
 async def cluster(
     request: pytest.FixtureRequest, relay: RelayProcess, tmp_path: Path, rng: random.Random
 ) -> AsyncIterator[Cluster]:
@@ -158,7 +176,15 @@ async def cluster(
     (expected to fail until ADR-011 ports the runtime) and ``browser``
     (expected to fail until the browser member runs it)."""
     wired = request.node.get_closest_marker("rust_wired") is not None
-    c = Cluster(relay, tmp_path, rng, host=str(request.param), rust_wired=wired)
+    shipped = on_shipped_hosts(request.module.__name__, request.function.__name__)
+    c = Cluster(
+        relay,
+        tmp_path,
+        rng,
+        host=str(request.param),
+        rust_wired=wired,
+        python_nodes=not shipped,
+    )
     try:
         yield c
     finally:
