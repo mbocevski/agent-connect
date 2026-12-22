@@ -8159,20 +8159,6 @@ candidates = [
 ]
 note = ""
 
-["test_mcp.py::test_a_database_a_newer_version_migrated_is_a_clear_error"]
-area = "mcp"
-reaches = "uses SchemaTooNewError from agentconnect.store"
-status = "rewrite"
-covered_by = [
-    "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
-]
-candidates = [
-    "runtime/src/store/schema.rs::a_version_is_an_integer_or_an_error",
-    "runtime/src/platform/storage/tests.rs::a_database_this_user_cant_open_is_a_backend_error",
-    "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
-]
-note = "It tests the MCP session's schema_too_new tool error, which stays in Python; it uses the Python store only for SchemaTooNewError. Rewrite it with the binding's refusal of a newer database (UnknownSchema, which data_dir.rs pins)."
-
 ["test_no_auto_approve.py::test_auto_approve_leaves_a_knock_for_the_human"]
 area = "no_auto_approve"
 reaches = "uses unb64 from agentconnect.relay"

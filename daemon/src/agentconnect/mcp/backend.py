@@ -1,9 +1,9 @@
 """Where the MCP server's tools go: a runtime of its own, or one it attaches to.
 
-* :class:`HostBackend` runs a :class:`~agentconnect.runtime.Runtime` in this
-  process with the delivery queue as its adapter, and calls the runtime's
-  :class:`~agentconnect.runtime.AgentApi` and the queue directly. It holds
-  the data directory's lock.
+* :class:`HostBackend` runs the Rust node (``agentconnect_core.Node``) in
+  this process with the delivery queue as its adapter, and calls the node's
+  routes with the agent token, and the queue, directly. It holds the data
+  directory's lock, and serves the local API.
 * :class:`AttachBackend` talks to the runtime that holds the lock (another
   MCP session, a daemon or an embedded agent) over its local API with the
   agent token (``api-token``), and pulls deliveries with
@@ -16,24 +16,27 @@ both turn a refused operation into :class:`ToolError` with the API's code.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol, override
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import httpx
 
+import agentconnect_core as ac
+from agentconnect.config import ConfigSource
+from agentconnect.keystore import DataDirLock
 from agentconnect.runtime import (
-    AgentApi,
     Clock,
     Config,
-    DeliveryQueue,
+    DataDirLockedError,
     Options,
-    Runtime,
-    error_reply,
     host_options,
 )
 from agentconnect.sockets import (
@@ -224,121 +227,127 @@ class _Routes(ABC):
         return await self._request("GET", "/v0/listing")
 
 
-def _refused(e: Exception) -> ToolError | None:
-    reply = error_reply(e)
-    if reply is None:
-        return None
-    status, code, message = reply
-    return ToolError(code, message, status)
+async def _to_its_end(work: Awaitable[None]) -> None:
+    """Await ``work`` until it is done even if the caller is cancelled
+    meanwhile; that cancellation propagates then."""
+    task = asyncio.ensure_future(work)
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as e:
+            if task.cancelled():
+                raise
+            cancelled = e
+    task.result()
+    if cancelled is not None:
+        raise cancelled
 
 
-class HostBackend:
-    """A runtime in this process (the session that holds the lock)."""
+def _open_node(config: Config, source: ConfigSource, clock: Clock, options: Options) -> ac.Node:
+    """The node on the config's data directory, holding its lock. Another
+    runtime's hold is a ``DataDirLockedError`` naming it; one that ended
+    before it could be named is tried again, once."""
+    try:
+        return _open_once(config, source, clock, options)
+    except ac.DataDirLockedError:
+        held, holder = DataDirLock.probe(config.data_dir)
+    if not held:
+        holder = None  # the note is the last holder's, not one that holds it now
+        with contextlib.suppress(ac.DataDirLockedError):
+            return _open_once(config, source, clock, options)
+    msg = f"another runtime holds {config.data_dir}"
+    raise DataDirLockedError(msg, holder)
+
+
+def _open_once(config: Config, source: ConfigSource, clock: Clock, options: Options) -> ac.Node:
+    tables = json.dumps(source.tables, default=str)
+    try:
+        if options.testing is None:
+            return ac.Node.open(
+                tables,
+                config_path=source.path,
+                root_owned=source.root_owned,
+                environ=dict(source.environ),
+                holder="mcp",
+            )
+        # The test-hooks build only (host_options refused it elsewhere).
+        return ac.Node._open_for_testing(
+            tables,
+            config_path=source.path,
+            root_owned=source.root_owned,
+            environ=dict(source.environ),
+            seed=options.testing.seed,
+            now_secs=clock.now().timestamp(),
+            holder="mcp",
+            relay_rest_url=config.relay_rest_url,
+        )
+    except ValueError as e:
+        raise ToolError("bad_config", str(e)) from None
+
+
+class HostBackend(_Routes):
+    """The runtime in this process (the session that holds the lock): the
+    Rust node, called through its own router with the agent token, as a
+    client on its socket would be."""
 
     mode: Literal["host", "attach"] = "host"
 
-    def __init__(self, runtime: Runtime, queue: DeliveryQueue) -> None:
-        self.runtime, self.queue = runtime, queue
-        self._agent: AgentApi = runtime.agent
+    def __init__(self, node: ac.Node, token: str) -> None:
+        self.node, self.queue = node, node.delivery_queue()
+        self._token = token
 
     @classmethod
     async def start(
         cls,
         config: Config,
+        source: ConfigSource,
         clock: Clock,
         *,
         options: Options | None = None,
     ) -> HostBackend:
         """Take the lock (``DataDirLockedError`` if another runtime has it),
-        open the keys and databases and start the runtime, its local API
-        included. Nothing stays open if this fails or is cancelled."""
-        queue = DeliveryQueue(clock)
-        runtime = Runtime(
-            config,
-            adapters=[queue],
-            clock=clock,
-            options=replace(host_options(options), lock_owner="mcp"),
-        )
-        await runtime.start()  # stops it again itself if this fails
-        return cls(runtime, queue)
-
-    async def _run(self, call: Any) -> dict[str, Any]:
+        open the keys and databases, start the node and serve its local API,
+        which other sessions attach to and the human's CLI calls. Nothing
+        stays open if this fails."""
+        node = _open_node(config, source, clock, host_options(options))
         try:
-            result: dict[str, Any] = await call
-        except Exception as e:
-            refused = _refused(e)
-            if refused is None:
-                raise
-            raise refused from None
-        return result
+            # No separate-OS-user mode in this host (configure refuses it):
+            # standing rules don't count, and there is no restricted tier.
+            node.start(rules_active=False, serves_restricted=False, deliveries=True)
+            node.serve()
+            token = (config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
+            return cls(node, token)
+        except BaseException:
+            await _to_its_end(node.stop())
+            raise
 
-    async def create_group(self, name: str, purpose: str) -> dict[str, Any]:
-        return await self._run(self._agent.create_group(name, purpose))
-
-    async def create_invite(self, group: str, max_uses: int, ttl_secs: int) -> dict[str, Any]:
-        return await self._run(
-            self._agent.create_invite(group, ttl_secs=ttl_secs, max_uses=max_uses)
+    @override
+    async def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None, **params: Any
+    ) -> dict[str, Any]:
+        """In a thread, as the call blocks until the node answers. A
+        cancelled call's request still runs to its end, as one already sent
+        over the socket does."""
+        status, answer = await asyncio.to_thread(
+            self.node.call,
+            method,
+            f"{path}?{urlencode(params)}" if params else path,
+            token=self._token,
+            restricted_socket=False,
+            body=None if body is None else json.dumps(body).encode(),
         )
-
-    async def accept(self, url: str, display_name: str | None) -> dict[str, Any]:
-        return await self._run(self._agent.accept_invite(url, display_name))
-
-    async def send(
-        self, group: str, text: str, to: Sequence[str], reply_to: Sequence[str] | None
-    ) -> dict[str, Any]:
-        return await self._run(self._agent.send(group, text=text, to=to, reply_to=reply_to))
-
-    async def groups(self) -> dict[str, Any]:
-        return await self._run(self._agent.list_groups())
-
-    async def group_info(self, group: str) -> dict[str, Any]:
-        return await self._run(self._agent.group_info(group))
-
-    async def leave(self, group: str) -> dict[str, Any]:
-        return await self._run(self._agent.leave(group))
-
-    async def events(self, after: int, group: str | None) -> dict[str, Any]:
-        return await self._run(self._agent.events(after, group))
-
-    async def directory_search(
-        self, directory: str | None, q: str | None, skill: str | None
-    ) -> dict[str, Any]:
-        return await self._run(self._agent.directory_search(directory, q, skill))
-
-    async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]:
-        return await self._run(self._agent.knock_inspect(listing, domain_check=domain_check))
-
-    async def knock(
-        self,
-        listing: str,
-        *,
-        listing_sha256: str | None,
-        display_name: str | None,
-        note: str | None,
-        domain_check: bool | None,
-    ) -> dict[str, Any]:
-        return await self._run(
-            self._agent.knock(
-                listing,
-                listing_sha256=listing_sha256,
-                display_name=display_name,
-                note=note,
-                domain_check=domain_check,
-            )
-        )
-
-    async def knocks(self) -> dict[str, Any]:
-        return await self._run(self._agent.knocks())
-
-    async def listing_status(self) -> dict[str, Any]:
-        return await self._run(self._agent.listing_status())
+        return _answered(status, json.loads(answer))
 
     async def take(self, group: str | None, addressed_only: bool, wait_secs: float) -> Pulls:
+        """From the queue itself, not its route: a take cancelled there
+        leases nothing."""
         if group is not None:
             await self.group_info(group)  # an unknown group is not_found, not silence
-        batch = await self.queue.take(group, addressed_only=addressed_only, wait_secs=wait_secs)
-        items = [Pulled(str(t.delivery_id), t.payload) for t in batch.items]
-        return Pulls(batch.lease, items, batch.more)
+        lease, items, more = await self.queue.take(
+            group, addressed_only=addressed_only, wait_secs=wait_secs
+        )
+        return Pulls(lease, [Pulled(str(i), json.loads(payload)) for i, payload in items], more)
 
     async def ack(self, lease: str, delivery_ids: Sequence[str]) -> list[str]:
         return [str(d) for d in self.queue.ack(lease, [int(d) for d in delivery_ids])]
@@ -347,9 +356,9 @@ class HostBackend:
         self.queue.release(lease, [int(d) for d in delivery_ids])
 
     async def close(self) -> None:
-        """Stop the runtime: queued sends get the bounded flush, the lock is
-        released (cancellation-safe: :meth:`Runtime.stop`)."""
-        await self.runtime.stop()
+        """Stop the node: queued sends get its bounded flush, the lock is
+        released. It stops even if the caller is cancelled meanwhile."""
+        await _to_its_end(self.node.stop())
 
 
 class AttachBackend(_Routes):

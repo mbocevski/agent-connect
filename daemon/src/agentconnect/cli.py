@@ -321,7 +321,7 @@ def mcp_run(  # noqa: PLR0913, PLR0917
 
     with guard(False):
         try:
-            cfg = mcp_host.configure(
+            cfg, source = mcp_host.configure(
                 agent, data_dir=data_dir, relay=relay, config=config, display_name=display_name
             )
         except (ConfigError, IsolationError) as e:
@@ -332,7 +332,7 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     fds = mcp_host.claim_stdio()
     with guard(False):
         try:
-            asyncio.run(mcp_host.serve(cfg, fds))
+            asyncio.run(mcp_host.serve(cfg, source, fds))
         except mcp_host.ToolError as e:
             raise CliError(e.code, f"refusing to start: {e}", EXIT_USAGE) from None
 

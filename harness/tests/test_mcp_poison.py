@@ -17,18 +17,18 @@ from typing import Any
 import pytest
 
 from agentconnect import limits
+from agentconnect.deliveries import DeliveryQueue
+from agentconnect.runtime.agent import a2a_text
 from agentconnect.runtime.engine import new_msg_id
-from agentconnect_harness.cluster import WAIT, Cluster
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.mcp import McpInstance
-
-from .test_mcp import joined_pair
 
 pytestmark = pytest.mark.hosts("daemon")
 
 
-def seal_lone_surrogate(alice: McpInstance, gid: str) -> str:
+def seal_lone_surrogate(alice: Node, gid: str) -> str:
     """Queue an ``a2a.message`` from Alice whose text is ``"\\ud800"``."""
-    e = alice.engine
+    e = alice.daemon
     raw = base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
     inner = e.inner("a2a.message", {"parts": [{"text": "MARK"}]}, ["*"])
     plaintext = json.dumps(inner).replace('"MARK"', '"\\ud800"').encode()
@@ -57,37 +57,65 @@ async def wait_survives(bob: McpInstance) -> dict[str, Any]:
     return call.result()
 
 
+async def joined(cluster: Cluster, bob: McpInstance) -> tuple[Node, str]:
+    """Alice, a node whose engine can seal what no client would send, in a
+    group with Bob."""
+    alice = await cluster.node("alice", auto_approve=True)
+    gid = await alice.create_group("Harness", "Poison")
+    await alice.idle()
+    invite = await alice.create_invite(gid)
+    await bob.client.ok("agentconnect_accept", {"url": invite["url"]})
+    await alice.wait(lambda: len(alice.daemon.store.members(gid)) == 2)
+    return alice, gid
+
+
+def queue_text(alice: Node, gid: str, text: str) -> None:
+    alice.daemon.queue_message(
+        gid, a2a_text(gid, text, human=False), to=["*"], kind="a2a.message", origin="agent"
+    )
+
+
 async def test_a_lone_surrogate_never_reaches_the_mcp_server(cluster: Cluster) -> None:
-    alice, bob, gid = await joined_pair(cluster)
+    bob = await cluster.mcp("bob")
+    alice, gid = await joined(cluster, bob)
     bad = seal_lone_surrogate(alice, gid)
-    await alice.client.ok("agentconnect_send", {"group": gid, "text": "after"})
-    await alice.wait(lambda: not alice.engine.store.outbox())
+    queue_text(alice, gid, "after")
+    await alice.idle()
     got = await wait_survives(bob)
     (message,) = got["messages"]
     assert message["text"].endswith("after")
-    mailbox = alice.engine.mailbox
-    assert bob.engine.store.inbox_state(mailbox, bad) == "dropped"
-    (row,) = [r for r in bob.engine.store.audit(gid) if r["msg_id"] == bad]
+    assert bob.inbox_state(alice.daemon.mailbox, bad) == "dropped"
+    (row,) = [r for r in bob.read(f"/v0/audit?group={gid}")["audit"] if r["msg_id"] == bad]
     assert row["reason"] == "malformed"
 
 
 async def test_a_message_that_cant_be_written_out_fails_alone(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """As if recorded before the check: it reaches the delivery worker."""
-    alice, bob, gid = await joined_pair(cluster)
+    """As if recorded before the check: it reaches the delivery worker of
+    the daemon the session is attached to."""
+    owner = await cluster.node(
+        "bob",
+        auto_approve=True,
+        default_adapter="mcp",
+        make_adapters=lambda _cfg, clock: [DeliveryQueue(clock)],
+        serve_api=True,
+    )
+    bob = await cluster.mcp("bob-mcp", data_dir=owner.config.data_dir)
+    assert bob.mode == "attach"
+    alice, gid = await joined(cluster, bob)
     monkeypatch.setattr(limits, "unsound", limits.too_deep)
     bad = seal_lone_surrogate(alice, gid)
-    await alice.client.ok("agentconnect_send", {"group": gid, "text": "after"})
-    await alice.wait(lambda: not alice.engine.store.outbox())
+    queue_text(alice, gid, "after")
+    await alice.idle()
     got = await wait_survives(bob)
     (message,) = got["messages"]
     assert message["text"].endswith("after")
     # Acknowledged for the adapter, and the human hears.
-    mailbox = alice.engine.mailbox
-    await bob.wait(lambda: bob.engine.store.inbox_state(mailbox, bad) == "done")
+    mailbox = alice.daemon.mailbox
+    await owner.wait(lambda: owner.daemon.store.inbox_state(mailbox, bad) == "done")
     (event,) = [
-        e["data"] for e in bob.engine.store.events(limit=1000) if e["type"] == "message_failed"
+        e["data"] for e in owner.daemon.store.events(limit=1000) if e["type"] == "message_failed"
     ]
     assert (event["msg_id"], event["reason"]) == (bad, "unencodable")
     assert not (await wait_survives_empty(bob))["messages"]

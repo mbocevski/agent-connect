@@ -18,13 +18,14 @@ from typer.testing import CliRunner
 import agentconnect.mcp as mcp_package
 import agentconnect.mcp.server as server_module
 import agentconnect.mcp.tools as tools_module
+import agentconnect_core as ac
 from agentconnect.cli import app
 from agentconnect.clock import FakeClock
-from agentconnect.config import Config, ConfigError
+from agentconnect.config import Config, ConfigError, ConfigSource, config_from_tables
 from agentconnect.deliveries import LEASE_SECS
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLock
-from agentconnect.mcp import StdioFds, ToolError, claim_stdio, configure, default_data_dir
+from agentconnect.mcp import StdioFds, ToolError, claim_stdio, default_data_dir
 from agentconnect.mcp.backend import AttachBackend, OwnerGoneError, Pulled, segment
 from agentconnect.mcp.server import LineReader, call_tool, mcp_tools
 from agentconnect.mcp.session import Session
@@ -35,6 +36,15 @@ ENV = {"HOME": "/home/u", "XDG_DATA_HOME": "/data"}
 
 
 # -- configuration ------------------------------------------------------------------
+
+
+def configure(agent: str | None, **given: Any) -> Config:
+    """The config of :func:`agentconnect.mcp.configure`; the source it
+    hands the node always makes the same one."""
+    config, source = mcp_package.configure(agent, **given)
+    again = config_from_tables(source.tables, source.root_owned, source.path, source.environ)
+    assert again == config
+    return config
 
 
 def test_the_data_directory_comes_from_the_agent_name() -> None:
@@ -777,17 +787,19 @@ async def test_a_database_a_newer_version_migrated_is_a_clear_error(
     the session says so as a tool error, which `agentconnect mcp` prints as
     one line."""
     from agentconnect.mcp import session as session_module  # noqa: PLC0415
-    from agentconnect.store import SchemaTooNewError  # noqa: PLC0415
 
     async def start(*_a: object, **_k: object) -> None:
-        raise SchemaTooNewError(tmp_path / "daemon.sqlite3", 9, 1)
+        msg = "the database is at schema version 9, newer than this runtime's 1"
+        raise ac.SchemaTooNewError(msg)
 
     monkeypatch.setattr(session_module.HostBackend, "start", start)
+    source = ConfigSource({}, tmp_path / "config.toml", root_owned=False, environ={})
     config = Config(relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "data")
     with pytest.raises(ToolError) as e:
-        await Session(config, FakeClock()).open()
+        await Session(config, FakeClock(), source=source).open()
     assert e.value.code == "schema_too_new"
-    assert "schema 9" in str(e.value)
+    assert "schema version 9" in str(e.value)
+    assert "run the newer version" in str(e.value)
 
 
 async def test_a_search_result_keeps_its_own_notice_ahead_of_the_general_one() -> None:

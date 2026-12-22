@@ -6,9 +6,10 @@
   ``tools/call`` and ``notifications/cancelled``. It drives a subprocess
   (``agentconnect mcp``) or a server in this process the same way.
 * :class:`McpInstance` runs :class:`~agentconnect.mcp.McpServer` (what the
-  command runs) in this process over real OS pipes, on the cluster's fake
-  clock and seeded randomness, so a scenario can stop it with stdin EOF and
-  start it again on the same data directory.
+  command runs) in this process over real OS pipes, on a clock that starts
+  at the cluster's and moves with it, and seeded randomness, so a scenario
+  can stop it with stdin EOF and start it again on the same data directory.
+  What its node holds is read through the local API's routes, as the human.
 """
 
 from __future__ import annotations
@@ -18,20 +19,22 @@ import contextlib
 import itertools
 import json
 import os
-import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from agentconnect.clock import FakeClock
-from agentconnect.config import Config
-from agentconnect.deliveries import DeliveryQueue
+from agentconnect.config import Config, ConfigSource
 from agentconnect.identity import Seeded
 from agentconnect.mcp import McpServer
 from agentconnect.mcp.backend import HostBackend
-from agentconnect.runtime.engine import Engine, Options
+from agentconnect.runtime.engine import Options
+from agentconnect.tokens import HUMAN_TOKEN_FILE
 
-WAIT = 8.0  # real-time guard for every wait; nothing sleeps
+WAIT = 8.0  # real-time guard for every wait
+POLL = 0.02  # how often a wait reads the node again: it has no pulse to wait on
+OK = 200
 PROTOCOL = "2025-11-25"
 
 
@@ -174,6 +177,7 @@ class McpInstance:
 
     name: str
     config: Config
+    source: ConfigSource
     clock: FakeClock
     seed: int
     starts: int = 0
@@ -184,8 +188,7 @@ class McpInstance:
 
     def _options(self) -> Options:
         self.starts += 1
-        seed = self.seed + self.starts
-        return Options(testing=Seeded(seed), backoff_rng=random.Random(seed))  # noqa: S311
+        return Options(testing=Seeded(self.seed + self.starts))
 
     async def start(self) -> McpClient:
         to_server_r, to_server_w = os.pipe()
@@ -193,6 +196,7 @@ class McpInstance:
         self._fds = [to_server_r, from_server_w]
         self.server = McpServer(
             self.config,
+            self.source,
             clock=self.clock,
             options=self._options(),
             stdin=to_server_r,
@@ -221,13 +225,54 @@ class McpInstance:
             raise TypeError(msg)
         return backend
 
-    @property
-    def engine(self) -> Engine:
-        return self.host.runtime._engine
+    def advance(self, seconds: float) -> None:
+        """Move the clock of the node this server hosts, if it hosts one."""
+        if self._task is None:
+            return  # not started, or stopped
+        backend = self.server.session.backend
+        if isinstance(backend, HostBackend) and backend.node.is_open:
+            backend.node._advance_for_testing(seconds)
+
+    def read(self, path: str) -> dict[str, Any]:
+        """A read of the hosted node's local API as the human, for a
+        :meth:`wait`'s predicate: it blocks until the node answers."""
+        token = (self.data_dir / HUMAN_TOKEN_FILE).read_text().strip()
+        status, answer = self.host.node.call("GET", path, token=token, restricted_socket=False)
+        data: dict[str, Any] = json.loads(answer)
+        if status != OK:
+            msg = f"GET {path}: {status} {data}"
+            raise AssertionError(msg)
+        return data
 
     @property
-    def queue(self) -> DeliveryQueue:
-        return self.host.queue
+    def me(self) -> str:
+        return self.host.node.me
+
+    @property
+    def mailbox(self) -> str:
+        return str(self.read("/v0/status")["mailbox_id"])
+
+    def approvals(self) -> list[dict[str, Any]]:
+        """The join requests waiting for the human."""
+        return list(self.read("/v0/approvals")["approvals"])
+
+    def group(self, group_id: str) -> dict[str, Any] | None:
+        """The group as the node holds it, or ``None``."""
+        known = {g["group_id"] for g in self.read("/v0/groups")["groups"]}
+        return self.read(f"/v0/groups/{group_id}") if group_id in known else None
+
+    @property
+    def outbox_empty(self) -> bool:
+        return not int(self.read("/v0/status")["outbox_queued"])
+
+    @property
+    def waiting(self) -> int:
+        """The takes waiting on the node's delivery queue."""
+        return self.host.queue.waiting
+
+    def inbox_state(self, sender: str, msg_id: str) -> str | None:
+        """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
+        return self.host.node._inbox_state_for_testing(sender, msg_id)
 
     @property
     def acks_settled(self) -> bool:
@@ -243,8 +288,15 @@ class McpInstance:
     def data_dir(self) -> Path:
         return self.config.data_dir
 
-    async def wait(self, predicate: Any, within: float = WAIT) -> None:
-        await self.engine.wait_until(predicate, within)
+    async def wait(self, predicate: Callable[[], object], within: float = WAIT) -> None:
+        """Poll until ``predicate`` holds: the node has no pulse to wait on
+        (TESTING.md)."""
+
+        async def loop() -> None:
+            while not predicate():  # noqa: ASYNC110
+                await asyncio.sleep(POLL)
+
+        await asyncio.wait_for(loop(), within)
 
     async def stop(self) -> None:
         """Stdin EOF, as when the agent tool ends the session."""
