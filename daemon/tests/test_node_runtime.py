@@ -25,13 +25,13 @@ from agentconnect.runtime.node import AgentApi, ApiError, Runtime
 
 
 @pytest.fixture
-def config(tmp_path: Path) -> Config:
+def config(tmp_path: Path, sockdir: Path) -> Config:
     return Config(
         relay_url="ws://127.0.0.1:1",
         relay_host="127.0.0.1:1",
         data_dir=tmp_path / "data",
         keystore="file",
-        api_socket=tmp_path / "s.sock",
+        api_socket=sockdir / "s.sock",
     )
 
 
@@ -61,7 +61,7 @@ def test_the_agent_api_is_the_python_runtimes() -> None:
 
 
 async def test_it_answers_as_the_python_runtime_does(
-    tmp_path: Path, config: Config, options: Options
+    tmp_path: Path, sockdir: Path, config: Config, options: Options
 ) -> None:
     async def answers(rt: Any) -> dict[str, Any]:
         gid = (await rt.agent.create_group("Ops", "Plan & ship?", require_verified=True))[
@@ -94,7 +94,7 @@ async def test_it_answers_as_the_python_runtime_does(
             refused[name] = reply[:2]
         return {"shapes": shape(out), "refused": refused}
 
-    old = config.with_overrides(data_dir=tmp_path / "old", api_socket=tmp_path / "o.sock")
+    old = config.with_overrides(data_dir=tmp_path / "old", api_socket=sockdir / "o.sock")
     async with python.Runtime(old, clock=FakeClock(), options=options) as rt:
         want = await answers(rt)
     async with made(config, options) as rt:
@@ -168,6 +168,29 @@ async def test_the_delivery_queue_is_served_when_it_is_registered(
             restricted_socket=False,
         )
         assert (status == 200) is queue, json.loads(answer)
+
+
+def test_a_queue_beside_a_hosts_own_default_adapter_is_refused(
+    config: Config, options: Options
+) -> None:
+    """The node puts its queue first, so it would get what the host's
+    default adapter is due."""
+
+    own = config.with_overrides(default_adapter="own")
+    with pytest.raises(ValueError, match="default adapter 'own'"):
+        made(own, options, DeliveryQueue(FakeClock()), RecordingAdapter("own"))
+    assert not (config.data_dir / "daemon.lock").exists()
+
+
+async def test_an_adapter_the_node_refuses_registered_later_stops_the_start(
+    config: Config, options: Options
+) -> None:
+    rt = made(config, options)
+    rt.adapters.register(RecordingAdapter("late"))
+    with pytest.raises(ValueError, match="adapter 'late' has on_outbound"):
+        await rt.start()
+    assert not rt.running
+    DataDirLock(config.data_dir).release()
 
 
 def test_what_the_node_cannot_take_is_refused_before_it_opens(

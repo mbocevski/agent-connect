@@ -19,6 +19,7 @@ from urllib.parse import quote, urlencode
 
 import agentconnect_core as ac
 from agentconnect._node import open_node, to_its_end
+from agentconnect._node_adapter import NodeAdapter
 from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError, ConfigSource, config_tables
@@ -233,6 +234,24 @@ def _source(config: Config) -> ConfigSource:
     return ConfigSource(tables, path, config.config_root_owned, environ)
 
 
+def _faces(config: Config, adapters: AdapterRegistry) -> tuple[bool, list[NodeAdapter]]:
+    """Whether the node's delivery queue is on, and the host's other adapters
+    as the node takes them. ``ValueError`` for one it can't run yet.
+
+    The node can't be told a host's own adapter name (:func:`_source`): its
+    groups go to the first adapter registered. So the default one is put
+    first, and refused beside the queue, which the node puts before all."""
+    queue = any(isinstance(a, DeliveryQueue) for a in adapters.values())
+    others = [a for a in adapters.values() if not isinstance(a, DeliveryQueue)]
+    default = config.default_adapter
+    if default in adapters and default not in ADAPTER_NAMES:
+        if queue:
+            msg = f"the node doesn't run the default adapter {default!r} beside its queue yet"
+            raise ValueError(msg)
+        others.sort(key=lambda a: a.name != default)
+    return queue, [NodeAdapter(a) for a in others]
+
+
 def _check_keystore(config: Config, keystore: Keystore | None) -> None:
     """The node opens the keystore the config names. One handed over is
     accepted only when it is that one, never quietly left unused."""
@@ -270,10 +289,7 @@ class Runtime:
     ) -> None:
         self.config = config
         self.adapters = AdapterRegistry(adapters)
-        for adapter in self.adapters.values():
-            if not isinstance(adapter, DeliveryQueue):
-                msg = f"the node doesn't run the adapter {adapter.name!r} yet"
-                raise ValueError(msg)
+        _faces(config, self.adapters)  # what the node refuses, before it opens
         options = host_options(options)
         clock = clock or SystemClock()
         if options.testing is None and not isinstance(clock, SystemClock):
@@ -321,10 +337,12 @@ class Runtime:
         # Rules count only as the gate's checks found the mode (ADR-007).
         active = self._gate.enabled and self._gate.config_locked
         try:
+            queue, faces = _faces(self.config, self.adapters)
             self._node.start(
                 rules_active=active,
                 serves_restricted=active and self._gate.serves_restricted,
-                deliveries=bool(self.adapters),
+                deliveries=queue,
+                adapters=faces,
             )
             if self._serve_api:
                 self._node.serve()

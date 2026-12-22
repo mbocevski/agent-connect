@@ -251,7 +251,8 @@ Moving the clock:
 A contract test in `daemon/tests` runs on `rust` through
 `agentconnect.runtime.node`, the `Runtime` and `AgentApi` over the Rust
 node, and has to pass there: the plugin marks none of them. The surface runs
-no adapter but the delivery queue yet, and refuses any other.
+the delivery queue and adapters that only receive, and refuses one that keeps
+deliveries, waits before handing them over or sends.
 
 ## What covers the scenarios that stay off the node
 
