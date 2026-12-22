@@ -1189,7 +1189,11 @@ async fn flush_test_node(
     within: Duration,
 ) {
     match manual {
-        Some(manual) => manual.drive(node.flush(within), DRIVE_TICK).await,
+        Some(manual) => {
+            manual
+                .drive(node.flush(within), within.max(DRIVE_TICK))
+                .await
+        }
         None => node.flush(within).await,
     }
 }
