@@ -73,7 +73,8 @@ while IFS= read -r lock; do
     esac
     # Named in the environment: `cargo clean --target-dir` refuses a directory
     # without a CACHEDIR.TAG, which one made before cargo built in it lacks.
-    CARGO_TARGET_DIR="$root" cargo clean "${args[@]}" "${where[@]}" --profile "$profile"
+    # (bash 3.2, macOS's, calls an empty array unbound under `set -u`.)
+    CARGO_TARGET_DIR="$root" cargo clean "${args[@]}" ${where[@]+"${where[@]}"} --profile "$profile"
 done <<<"$locks"
 # What the target directory remembers of the checkout that last built in it
 # (scripts/hooks/fast-tests.sh) is gone with those builds.
