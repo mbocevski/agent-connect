@@ -453,3 +453,58 @@ async fn the_served_hubs_feed_is_purged_on_a_timer() {
     assert_eq!(feed(&node), 0, "purged on the timer");
     node.stop().await;
 }
+
+/// A feed the store can't write acknowledges nothing: a message and an
+/// event are to be handed over again, no subscriber sees them, and a
+/// withdrawal that can't read the feed is refused, so the step that asked
+/// for it rolls back. The feed back, the same message goes through.
+#[tokio::test(flavor = "current_thread")]
+async fn a_feed_the_store_cant_reach_acknowledges_nothing() {
+    let (_dir, node, clock, _timer) = node_at(1_735_689_600);
+    let clock: Arc<dyn agentconnect_core::clock::Clock> = clock;
+    let hub = SseHub::new(false, clock, 3_600);
+    hub.bind_store(Arc::new(NodeStore(Arc::downgrade(&node))));
+    let sub = hub.subscribe(Some("g"), None).unwrap();
+    assert_eq!(sub.group(), Some("g"));
+    let delivery = message(1, "g", "ac:v0:peer", "i-1");
+    pending_row(&node, &delivery);
+    let told = event(&json!({"type": "joined", "group_id": "g", "data": {}, "event_id": "e-1"}));
+    let rename = |from: &str, to: &str| {
+        in_store(&node, &mut |tx| {
+            tx.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), &[])
+                .map(drop)
+        })
+        .unwrap();
+    };
+    rename("feed", "feed_away");
+    assert_eq!(
+        hub.deliver(&view("g"), &delivery).outcome.await,
+        Outcome::Retry
+    );
+    assert_eq!(
+        hub.on_event(Some(&view("g")), &told).outcome.await,
+        Outcome::Retry
+    );
+    let withdrawn = crate::after_commit::transaction(|| {
+        let mut refused = None;
+        in_store(&node, &mut |tx| {
+            refused = hub.withdraw_in(tx, "g", "ac:v0:peer", None).err();
+            Ok(())
+        })
+        .map(|()| refused)
+    })
+    .unwrap();
+    assert!(
+        withdrawn.is_some(),
+        "refused, not read as nothing to withdraw"
+    );
+    rename("feed_away", "feed");
+    assert_eq!(sub.drain(), []);
+    assert_eq!(
+        hub.deliver(&view("g"), &delivery).outcome.await,
+        Outcome::Ack
+    );
+    let got = sub.drain();
+    assert_eq!(got.len(), 1);
+    assert_eq!(item_json(&got[0])["payload"]["msg_id"], "msg-1");
+}

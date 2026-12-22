@@ -534,3 +534,50 @@ async fn an_action_dropped_mid_wait_still_leaves() {
     );
     assert!(!held_by_core(&node, &group), "its keys are gone");
 }
+
+/// A kept mismatch that doesn't read ends nothing at the start: the group
+/// stays left with the core's state, nothing is told, and once its record
+/// reads the next start ends it.
+#[tokio::test]
+async fn a_kept_mismatch_that_doesnt_read_ends_nothing() {
+    let (_dir, node, group, _peer) = connected().await;
+    write(&node, "UPDATE groups SET status = 'left'");
+    for damaged in ["not json", "[]", "{}", r#"{"transfer": {"new_owner": 7}}"#] {
+        write(
+            &node,
+            &format!(
+                "INSERT OR REPLACE INTO kv (key, value) \
+                 VALUES ('sas_mismatch/{group}', '{damaged}')"
+            ),
+        );
+        node.finish_mismatches();
+        assert!(held_by_core(&node, &group), "{damaged}");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT value FROM kv WHERE key LIKE 'sas_mismatch/%'"
+            ),
+            [[text(damaged)]],
+            "kept"
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT COUNT(*) FROM events WHERE type = 'sas_mismatch'"
+            ),
+            [[SqlValue::Integer(0)]],
+            "{damaged}"
+        );
+    }
+    write(
+        &node,
+        &format!(
+            "UPDATE kv SET value = '{{\"epoch\": 1, \"transfer\": \
+             {{\"new_owner\": \"ac:v0:peer\", \"confirmed\": false}}}}' \
+             WHERE key = 'sas_mismatch/{group}'"
+        ),
+    );
+    node.finish_mismatches();
+    assert!(!held_by_core(&node, &group));
+    assert_eq!(told(&node)["transfer"]["new_owner"], "ac:v0:peer");
+}

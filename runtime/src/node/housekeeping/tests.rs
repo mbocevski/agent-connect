@@ -52,7 +52,7 @@ impl KeyStore for Deferring {
 }
 
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Native,
     group: String,
     clock: Arc<FakeClock>,
@@ -68,7 +68,7 @@ fn world() -> World {
         Arc::clone(&keys) as Arc<dyn KeyStore>,
     );
     World {
-        _dir: dir,
+        dir,
         node,
         group,
         clock,
@@ -839,4 +839,152 @@ async fn the_expiry_pass_leaves_a_join_a_welcome_ended_meanwhile() {
             ]
         ]
     );
+}
+
+/// A connect whose joins can't be checked still goes on to the invites an
+/// earlier run left registering, and one whose invites can't be read
+/// either still ran its housekeeping: each failure is logged by its kind
+/// alone and holds up nothing after it.
+#[tokio::test]
+async fn a_connects_failing_check_holds_up_nothing_after_it() {
+    let records = crate::node::test_support::log_records();
+    let w = world();
+    let now = w.node.now_secs();
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at) \
+         VALUES ('ended', ?, ?, 1, ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - 1),
+            SqlValue::Integer(now - 100),
+        ],
+    );
+    // A row of its registering invites that doesn't read.
+    w.execute(
+        "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) \
+         VALUES ('damaged', ?, ?, x'00', 0, 'registering')",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now + 3_600),
+        ],
+    );
+    w.execute("ALTER TABLE joins RENAME TO joins_away", &[]);
+    records.lock().unwrap().clear();
+    w.node.on_connected().await;
+    w.execute("ALTER TABLE joins_away RENAME TO joins", &[]);
+    let failed: Vec<(String, Vec<String>)> = records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.event.ends_with("_failed") && !r.event.starts_with("housekeeping"))
+        .map(|r| {
+            let fields = r.fields.iter().map(|(k, _)| k.clone()).collect();
+            (r.event.clone(), fields)
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            ("check_joins_failed".to_owned(), vec!["kind".to_owned()]),
+            (
+                "abandon_unregistered_failed".to_owned(),
+                vec!["error".to_owned()]
+            ),
+        ]
+    );
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT invite_id, status FROM invites ORDER BY invite_id"
+        ),
+        [["damaged", "registering"], ["ended", "expired"]]
+            .map(|r| r.map(|s| SqlValue::Text(s.into())).to_vec()),
+        "the pass ran, and the invite is left for the next connect"
+    );
+    w.node.stop().await;
+}
+
+/// The settled messages are trimmed only by a pass that could read the
+/// core's journal: one that can't keeps them all, as a message the journal
+/// still holds would be handled twice. The journal back, the next pass
+/// trims them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pass_that_cant_read_the_journal_trims_no_settled_message() {
+    let w = world();
+    let now = w.node.now_secs() + 30 * 86_400;
+    w.at(now);
+    w.execute(
+        "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
+         VALUES ('ac:v0:peer', 'm-settled', ?, 'done', ?)",
+        &[
+            SqlValue::Text(w.group.clone()),
+            SqlValue::Integer(now - crate::retention::HOP_MEMORY_SECS - 100),
+        ],
+    );
+    let kept = || {
+        query(
+            &w.node,
+            "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-settled'",
+        )
+    };
+    let key = w.keys.get(crate::data_dir::DB_KEY).unwrap().unwrap();
+    let mls = agentconnect_core::provider::open_keyed(
+        &w.dir.path().join(crate::data_dir::MLS_DB),
+        &agentconnect_core::DbKey::from_bytes(&key).unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    mls.execute_batch("ALTER TABLE agentconnect_journal RENAME TO journal_away")
+        .unwrap();
+    w.node.housekeep().await;
+    mls.execute_batch("ALTER TABLE journal_away RENAME TO agentconnect_journal")
+        .unwrap();
+    assert_eq!(kept(), [[SqlValue::Integer(1)]]);
+    w.at(now + crate::retention::RETENTION_EVERY_SECS);
+    w.node.housekeep().await;
+    assert_eq!(kept(), [[SqlValue::Integer(0)]]);
+    w.node.stop().await;
+}
+
+/// A secret that can be neither deleted now nor kept for a later pass is
+/// logged by the failure's kind: its name, which says whose join it was,
+/// isn't. The transaction it followed stays committed.
+#[tokio::test]
+async fn a_secret_that_can_be_neither_deleted_nor_kept_is_logged_without_its_name() {
+    crate::node::test_support::log_records();
+    let w = world();
+    let name = "join/NeitherDeletedNorKept";
+    w.keys.deferred.lock().unwrap().insert(name.into());
+    let logged = || {
+        crate::node::test_support::log_records()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|r| r.event == "secret_not_forgotten")
+            .map(|r| r.line("t"))
+            .collect::<Vec<_>>()
+    };
+    let before = logged().len();
+    w.node
+        .transact(None, |t| {
+            t.forget_secret_later(name);
+            t.stored(|tx| {
+                tx.execute("CREATE TABLE committed (x)", &[])?;
+                tx.execute("ALTER TABLE kv RENAME TO kv_away", &[])
+                    .map(drop)
+            })
+        })
+        .unwrap();
+    w.execute("ALTER TABLE kv_away RENAME TO kv", &[]);
+    assert_eq!(
+        query(&w.node, "SELECT COUNT(*) FROM committed"),
+        [[SqlValue::Integer(0)]]
+    );
+    let lines = logged();
+    assert!(lines.len() > before, "{lines:?}");
+    assert!(
+        lines.iter().all(|l| !l.contains("NeitherDeletedNorKept")),
+        "{lines:?}"
+    );
+    w.node.stop().await;
 }

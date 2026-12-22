@@ -318,3 +318,37 @@ async fn the_replays_failures_are_the_workers() {
         crate::node::test_support::query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-g'");
     assert_eq!(state, [[crate::platform::SqlValue::Text("failed".into())]]);
 }
+
+/// An entry whose failure can't be recorded stays for the next replay, as
+/// it was: one whose kept context doesn't read, and one the store can't
+/// take. Neither is dropped as if its message had been told.
+#[tokio::test]
+async fn an_entry_whose_failure_cant_be_recorded_stays() {
+    let (_dir, node, group) = node();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    let unread = JournalEntry {
+        context: b"not json".to_vec(),
+        ..application(&gid)
+    };
+    assert!(!Node::fail_entry(&node, &unread, &failure));
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1",
+        "sender": "PeerMailbox-0000000000", "group_id": group, "epoch": 0, "ct": ""});
+    let entry = JournalEntry {
+        context: json!({"env": env}).to_string().into_bytes(),
+        ..application(&gid)
+    };
+    let run = |sql: &str| node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    run("ALTER TABLE inbox RENAME TO inbox_away");
+    assert!(!Node::fail_entry(&node, &entry, &failure));
+    run("ALTER TABLE inbox_away RENAME TO inbox");
+    let failed = "SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-1' AND state = 'failed'";
+    let count = |n| [[crate::platform::SqlValue::Integer(n)]];
+    assert_eq!(crate::node::test_support::query(&node, failed), count(0));
+    assert!(Node::fail_entry(&node, &entry, &failure), "the next replay");
+    assert_eq!(crate::node::test_support::query(&node, failed), count(1));
+}
