@@ -9,7 +9,6 @@ scenario that needs that can't run on it.
 from __future__ import annotations
 
 import asyncio
-import errno
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -66,13 +65,7 @@ class HostedNode(RustNode):
         async def start(port: int) -> None:
             self.config = self.config.with_overrides(api_tcp_port=port)
             self.api_tcp_port = port
-            try:
-                await self.start()
-            except OSError as e:
-                # The node's error has the system's text and no number.
-                if "in use" in str(e):
-                    raise OSError(errno.EADDRINUSE, str(e)) from e
-                raise
+            await self.start()
 
         await on_free_port(start)
 
