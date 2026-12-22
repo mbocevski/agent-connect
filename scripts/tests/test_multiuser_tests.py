@@ -27,6 +27,11 @@ def _run(
     """The script in a checkout whose pytest does ``pytest_does``, for a user
     with ``uid`` that may or may not have a namespace and sudo."""
     (tmp_path / "scripts").mkdir()
+    for name in ("daemon", "harness", "sdk"):
+        (tmp_path / name).mkdir()
+    marked = tmp_path / "daemon" / "test_marked.py"
+    marked.write_text("pytestmark = pytest.mark.multiuser\n", encoding="utf-8")
+    (tmp_path / "daemon" / "test_other.py").write_text("import other\n", encoding="utf-8")
     script = tmp_path / "scripts" / SCRIPT.name
     shutil.copy(SCRIPT, script)
     _program(tmp_path / ".venv" / "bin" / "python", pytest_does)
@@ -46,6 +51,25 @@ def _run(
 def test_it_passes_when_every_test_ran(tmp_path: Path) -> None:
     done = _run(tmp_path, 'echo "11 passed"; test "$AC_RUN_MULTIUSER" = 1')
     assert done.returncode == 0, done.stderr
+
+
+def test_it_loads_only_the_files_that_hold_such_tests(tmp_path: Path) -> None:
+    done = _run(tmp_path, 'echo "$@"')
+    assert "daemon/test_marked.py" in done.stdout
+    assert "test_other.py" not in done.stdout
+
+
+def test_it_fails_when_there_are_no_such_tests(tmp_path: Path) -> None:
+    done = _run(tmp_path, "rm daemon/test_marked.py")
+    assert done.returncode == 0, done.stderr
+    again = subprocess.run(
+        [str(tmp_path / "scripts" / SCRIPT.name)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert again.returncode == 1
+    assert "found none" in again.stderr
 
 
 def test_a_failing_test_fails_it(tmp_path: Path) -> None:
