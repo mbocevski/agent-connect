@@ -145,3 +145,30 @@ def get(name: str) -> Any:
     return structlog.wrap_logger(
         _Stderr(), processors=PROCESSORS, wrapper_class=structlog.BoundLogger
     ).bind(logger=name)
+
+
+#: The fields every line carries already: a node's record can't set them.
+_OWN_KEYS = frozenset({"event", "level", "logger", "timestamp"})
+_NODE_LEVELS = frozenset({"debug", "info", "warning", "error", "critical"})
+
+
+def forward_node_logs(name: str = "agentconnect.node") -> bool:
+    """Write what a Rust node logs at info or above through this module's
+    chain, under the logger ``name``: one line per record, with its level,
+    event name and fields, which the node's log seam has already redacted
+    (and the chain redacts again). A host that runs a node calls this once at
+    start; until then the node's records go nowhere. The node never waits
+    for this writer: records it can't keep up with are dropped, oldest
+    first, and a ``node_log_dropped`` line says how many. ``False``, with
+    nothing changed, when the process already sends the records elsewhere or
+    the writer's thread can't be started."""
+    import agentconnect_core  # noqa: PLC0415 (a host without a node never needs it)
+
+    logger = get(name)
+
+    def write(level: str, event: str, origin: str, fields_json: str) -> None:
+        fields = {k: v for k, v in json.loads(fields_json).items() if k not in _OWN_KEYS}
+        method = level if level in _NODE_LEVELS else "info"
+        getattr(logger, method)(event, source=origin, **fields)
+
+    return agentconnect_core.forward_node_logs(write)
