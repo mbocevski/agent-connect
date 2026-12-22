@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from agentconnect.identity import Seeded
+from agentconnect.runtime import Options
 from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.headless import Headless, headless
 from agentconnect_sdk import AgentConnect, DataDirLockedError, Group, Message
@@ -24,7 +26,7 @@ async def _held(cluster: Cluster, sockdir: Path, tmp_path: Path) -> tuple[Headle
     attached = await headless(cluster, "agent", sockdir, mode="sse")
     config = tmp_path / "config.toml"
     config.write_text(
-        f'[relay]\nurl = "{cluster.relay.ws_url}"\n\n[api]\nsocket = "{attached.server.address}"\n',
+        f'[relay]\nurl = "{cluster.relay.ws_url}"\n\n[api]\nsocket = "{attached.socket}"\n',
         encoding="utf-8",
     )
     return attached, config
@@ -39,7 +41,11 @@ async def test_an_embedded_agent_attaches_to_the_daemon_holding_its_directory(
         None, data_dir=held.node.config.data_dir, relay=None, config=config, display_name=None
     )
     # The harness's clock, as the daemon's: what it stamps, the client reads.
-    host = EmbeddedHost(settings, clock=cluster.clock)
+    host = EmbeddedHost(
+        settings,
+        clock=cluster.clock,
+        options=Options(testing=Seeded(cluster.rng.getrandbits(63))),
+    )
     ac = AgentConnect.hosted(host, on_locked="attach", config=config)
     seen: list[str] = []
 
@@ -54,7 +60,7 @@ async def test_an_embedded_agent_attaches_to_the_daemon_holding_its_directory(
         try:
             group = await ac.create_group(purpose="attached")
             await cluster.invite(held.node, peer, group.id)
-            peer.daemon.send_message(group.id, {"text": "to the attached agent"})
+            await peer.send(group.id, {"text": "to the attached agent"})
             await cluster.until_passing(lambda: bool(seen))
             assert seen == ["to the attached agent"]
         finally:

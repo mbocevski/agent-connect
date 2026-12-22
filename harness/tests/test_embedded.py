@@ -23,9 +23,10 @@ import pytest
 from agentconnect import daemon as daemon_host
 from agentconnect.adapter import OutboundSend, RecordingAdapter
 from agentconnect.failpoints import SimulatedCrash
+from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
-from agentconnect.runtime import AgentApi, ApiError, Runtime
+from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, TokenDigest
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
@@ -40,7 +41,8 @@ from agentconnect_sdk import (
 )
 from agentconnect_sdk.embedded import EmbeddedHost
 
-pytestmark = pytest.mark.hosts("daemon")  # the peers; the agent here is always embedded
+# The peers; the agent here is always embedded.
+pytestmark = pytest.mark.hosts("daemon")
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 # Substrings no agent-facing name may contain (SPEC 6.2, 10.4, 11).
@@ -87,8 +89,8 @@ async def test_the_human_runs_the_cli_against_an_embedded_agent(
     url = await group.invite()
     await agent.idle()
     before = agent.epoch(group.id)
-    await peer.daemon.accept_invite(url)
-    await agent.wait(lambda: len(agent.daemon.approvals()) == 1)
+    await peer.accept_invite(url)
+    await until_approvals(agent, 1)
     # The agent hears nothing of the join request...
     assert (await agent.runtime.agent.approvals())["approvals"] == []
     # ...and the human approves it from a terminal.
@@ -99,7 +101,7 @@ async def test_the_human_runs_the_cli_against_an_embedded_agent(
         cli, agent.config.data_dir, "approvals", "approve", request["request_id"], "--yes"
     )
     assert code == 0, out
-    await peer.wait(lambda: peer.daemon.store.group(group.id) is not None)
+    await peer.wait(lambda: peer.has_group(group.id))
     await cluster.settle(group.id, before + 1)
 
     # The human compares the short code with the peer's human, who starts
@@ -107,12 +109,11 @@ async def test_the_human_runs_the_cli_against_an_embedded_agent(
     verifying = asyncio.ensure_future(
         asyncio.to_thread(cli, agent.config.data_dir, "verify", group.id, input="y\ny\n")
     )
-    await agent.wait(lambda: bool(agent.daemon.sas._active))
-    peer.daemon.sas_start(group.id, agent.me)
+    await peer.sas_start(group.id, agent.me)
     code, out = await verifying
     assert code == 0, out
-    members = {m.identity: m for m in agent.daemon.store.members(group.id)}
-    assert members[peer.me].verified
+    info = await agent.runtime.agent.group_info(group.id)
+    assert [m["verified"] for m in info["members"] if m["identity"] == peer.me] == [True]
 
     # The human changes the group's safety policy.
     code, out = await asyncio.to_thread(
@@ -122,7 +123,7 @@ async def test_the_human_runs_the_cli_against_an_embedded_agent(
     assert json.loads(out)["overrides"]["sender_per_minute"] == 5
 
     # A peer's message reaches the agent's handler in-process, framed.
-    peer.daemon.send_message(group.id, {"text": "when is it?"})
+    await peer.send(group.id, {"text": "when is it?"})
     await agent.wait(lambda: any(isinstance(m, Message) for m in agent.handled))
     (msg,) = [m for m in agent.handled if isinstance(m, Message)]
     assert msg.raw_text == "when is it?"
@@ -137,7 +138,7 @@ async def test_agent_code_has_no_way_to_the_human_operations(
 ) -> None:
     agent = await embedded(cluster, "agent", sockdir)
     peer = await cluster.node("peer")
-    gid = agent.daemon.create_group("Ops", "deploys")
+    gid = await agent.create_group("Ops", "deploys")
     await agent.idle()
     await cluster.invite(agent, peer, gid)
 
@@ -172,10 +173,10 @@ async def test_agent_code_has_no_way_to_the_human_operations(
 
     # The runtime holds the human token's hash only, never its value.
     human = (data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
+    assert human not in repr([*vars(agent.runtime).values()])
     server = agent.runtime._api
     assert server is not None
-    held = [*vars(server).values(), *vars(agent.runtime).values()]
-    assert human not in repr(held)
+    assert human not in repr([*vars(server).values()])
     assert all(isinstance(d, TokenDigest) for d in server._tokens.values())
     assert human not in repr(server._tokens)
 
@@ -187,7 +188,7 @@ async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
     with pytest.raises(DataDirLockedError, match=r"a daemon, pid \d+"):
         await second.start()
     await second.aclose()
-    assert daemon.daemon.running
+    assert daemon.runtime.running
 
     # Nor a second embedded agent an embedded one's.
     first = await cluster.node("e", host="embedded")
@@ -200,7 +201,7 @@ async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
     # And a daemon can't start on an embedded agent's directory.
     with pytest.raises(RuntimeLockedError, match="an embedded agent"):
         await daemon_host.serve(first.config)
-    assert first.daemon.running
+    assert first.runtime.running
 
 
 class Blocker(RecordingAdapter):
@@ -221,7 +222,12 @@ async def test_cancelling_during_startup_releases_everything(cluster: Cluster) -
     config = seed.config.with_overrides(data_dir=cluster.tmp / "starting")
     blocker = Blocker()
     host = EmbeddedHost(
-        config, extra_adapters=[blocker], clock=cluster.clock, serve_api=False, flush=0
+        config,
+        extra_adapters=[blocker],
+        clock=cluster.clock,
+        options=Options(testing=Seeded(cluster.rng.getrandbits(63))),
+        serve_api=False,
+        flush=0,
     )
     sdk = AgentConnect.hosted(host)
     starting = asyncio.ensure_future(sdk.start())
@@ -239,14 +245,14 @@ async def test_cancelling_during_startup_releases_everything(cluster: Cluster) -
 async def test_cancelling_serve_pauses_and_the_context_stops(cluster: Cluster) -> None:
     peer = await cluster.node("peer")
     agent = await cluster.node("agent", host="embedded")
-    gid = peer.daemon.create_group("Ops", "")
+    gid = await peer.create_group("Ops", "")
     await peer.idle()
     await cluster.invite(peer, agent, gid)
     sdk = sdk_of(agent)
     # Cancelling serve() stops deliveries, not the runtime.
     await agent._stop_serving()
-    peer.daemon.send_message(gid, {"text": "while paused"})
-    await agent.wait(lambda: agent.daemon.status()["inbox_pending"] == 1)
+    await peer.send(gid, {"text": "while paused"})
+    await agent.wait(lambda: agent.runtime.status()["inbox_pending"] == 1)
     assert not [m for m in agent.handled if isinstance(m, Message)]
     assert (await sdk.status())["relay"]["connected"]
     ready = asyncio.Event()
@@ -259,7 +265,13 @@ async def test_cancelling_serve_pauses_and_the_context_stops(cluster: Cluster) -
     # Cancelling the task that runs `async with ... serve()` stops the runtime.
     config = agent.config
     await sdk.aclose()
-    host = EmbeddedHost(config, clock=cluster.clock, serve_api=False, flush=0)
+    host = EmbeddedHost(
+        config,
+        clock=cluster.clock,
+        options=Options(testing=Seeded(cluster.rng.getrandbits(63))),
+        serve_api=False,
+        flush=0,
+    )
     entered = asyncio.Event()
 
     async def run() -> None:
@@ -281,14 +293,14 @@ async def test_cancelling_during_shutdown_still_releases_the_lock(
 ) -> None:
     peer = await cluster.node("peer")
     agent = await cluster.node("agent", host="embedded")
-    gid = peer.daemon.create_group("Ops", "")
+    gid = await peer.create_group("Ops", "")
     await peer.idle()
     await cluster.invite(peer, agent, gid)
     sdk = sdk_of(agent)
     # The relay never sees the agent's sends, so stop()'s flush has to wait.
     malicious_relay(agent).client_filters.append(lambda f: [] if f.get("t") == "send" else [f])
     await sdk.group(gid).send("stuck")
-    assert agent.daemon.store.outbox()
+    assert agent.runtime.status()["outbox_queued"] == 1
     host = sdk._host
     assert host is not None
     host._flush = WAIT
@@ -299,7 +311,7 @@ async def test_cancelling_during_shutdown_still_releases_the_lock(
     closing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await closing
-    assert not agent.daemon.running
+    assert not agent.runtime.running
     DataDirLock(agent.config.data_dir).release()
     # The unsent message waits in the encrypted outbox for the next start.
     malicious_relay(agent).client_filters.clear()
@@ -307,10 +319,18 @@ async def test_cancelling_during_shutdown_still_releases_the_lock(
     await peer.wait_texts(gid, 1)
 
 
+async def until_approvals(agent: Node, n: int) -> None:
+    """Until ``n`` requests wait for the human, as the human's route lists
+    them (polled: the route is the only place on every runtime)."""
+    async with asyncio.timeout(WAIT):
+        while len((await agent.api("GET", "/v0/approvals"))["approvals"]) != n:  # noqa: ASYNC110
+            await asyncio.sleep(0.02)
+
+
 async def pair(cluster: Cluster) -> tuple[Node, Node, str]:
     """A peer ``a`` and an embedded agent ``b`` in one group."""
     a = await cluster.node("a")
-    gid = a.daemon.create_group("Ops", "")
+    gid = await a.create_group("Ops", "")
     await a.idle()
     b = await cluster.node("b", host="embedded")
     await cluster.invite(a, b, gid)
@@ -370,12 +390,12 @@ async def test_a_failing_handler_is_retried_like_a_failing_webhook(
         if len(calls) == 1:
             raise RuntimeError(msg.raw_text)  # the body must not reach the log
 
-    a.daemon.send_message(gid, {"text": "secret plans"})
-    a.daemon.send_message(gid, {"text": "second"})
-    await b.wait(lambda: len(calls) == 1 and b.clock.sleepers > 0)
+    await a.send(gid, {"text": "secret plans"})
+    await a.send(gid, {"text": "second"})
+    await b.wait(lambda: len(calls) == 1)
     # The runtime keeps running, and nothing later is handed over before the
     # failed message (order), until the backoff ends.
-    assert b.daemon.running
+    assert b.runtime.running
     assert calls == ["secret plans"]
     await advance_until(cluster.advance, 300, lambda: len(calls) == 3)
     assert calls == ["secret plans", "secret plans", "second"]

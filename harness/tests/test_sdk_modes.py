@@ -15,7 +15,8 @@ from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.headless import headless
 from agentconnect_sdk import AgentConnect, AgentConnectError, Group, Message
 
-pytestmark = pytest.mark.hosts("daemon")  # the peer; the modes are the parameter
+# The peer; the modes are the parameter.
+pytestmark = pytest.mark.hosts("daemon")
 MODES = ("embedded", "attach")
 
 
@@ -61,8 +62,8 @@ async def test_the_same_script_runs_in_both_modes(  # noqa: PLR0915
         url = await group.invite(max_uses=2)
         await node.idle()
         before = node.epoch(group.id)
-        await peer.daemon.accept_invite(url)
-        await peer.wait(lambda: peer.daemon.store.group(group.id) is not None)
+        await peer.accept_invite(url)
+        await peer.wait(lambda: peer.has_group(group.id))
         await cluster.settle(group.id, before + 1)
 
         (listed,) = await ac.groups()
@@ -71,7 +72,7 @@ async def test_the_same_script_runs_in_both_modes(  # noqa: PLR0915
         assert {m["identity"] for m in info["members"]} == {node.me, peer.me}
         assert "sas" not in info  # codes come from SAS runs, the human's (SPEC 11)
 
-        peer.daemon.send_message(group.id, {"text": "hello"})
+        await peer.send(group.id, {"text": "hello"})
         await peer.adapter.wait_for(lambda: len(peer.adapter.texts(group.id)) == 1, WAIT)
         assert peer.adapter.texts(group.id) == ["got hello"]
         (msg,) = seen
@@ -100,9 +101,9 @@ async def test_the_same_script_runs_in_both_modes(  # noqa: PLR0915
         with pytest.raises(AgentConnectError) as e:
             await group.leave()
         assert (e.value.code, e.value.status) == ("forbidden", 403)
-        joined = peer.daemon.create_group("Theirs", "")
+        joined = await peer.create_group("Theirs", "")
         await peer.idle()
-        invite = await peer.daemon.create_invite(joined)
+        invite = await peer.create_invite(joined)
         assert (await ac.accept(invite["url"], "agent-bot"))["status"]
-        await node.wait(lambda: node.daemon.store.group(joined) is not None)
+        await node.wait(lambda: node.has_group(joined))
         assert await ac.group(joined).leave() in ("leaving", "left")
