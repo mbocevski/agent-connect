@@ -3155,6 +3155,15 @@ class Store:
     def set_invite_status(self, invite_id: str, status: str) -> None:
         self._db.execute("UPDATE invites SET status = ? WHERE invite_id = ?", (status, invite_id))
 
+    def open_registered_invite(self, invite_id: str) -> bool:
+        """The relay registered the invite: it is ``open``, unless it was
+        revoked or closed meanwhile. Whether it is."""
+        changed = self._db.execute(
+            "UPDATE invites SET status = 'open' WHERE invite_id = ? AND status = 'registering'",
+            (invite_id,),
+        )
+        return changed.rowcount == 1
+
     _RULE_COLUMNS = (
         "name",
         "kind",

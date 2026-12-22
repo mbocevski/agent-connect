@@ -34,7 +34,7 @@ pub(super) struct InviteState {
     /// `policy.join_ledger_per_invite`.
     join_ledger_per_invite: i64,
     /// The invites being registered in this run.
-    registering: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(super) registering: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Held while a join's secret is kept and its row added
     /// ([`InviteApiHost::start_join`]), and while the secrets of ended joins
     /// are read and deleted ([`Node::forget_join_secrets`]): a sweep that
@@ -211,8 +211,9 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         }
     }
 
-    fn registering(&self, invite_id: &str) -> bool {
-        super::lock(&self.node.invites.registering).contains(invite_id)
+    fn open_registered_invite(&self, invite_id: &str) -> Result<bool, GroupError> {
+        self.node
+            .stored(|tx| invites::open_registered_invite(tx, invite_id))
     }
 
     /// The node runs no failpoints.
@@ -361,13 +362,14 @@ mod tests {
     use agentconnect_core::clock::FakeClock;
     use serde_json::{Value, json};
 
+    use crate::groups::InviteRevokeHost as _;
     use crate::invites::InviteApiHost as _;
     use crate::node::Node;
     use crate::node::api::Caller;
     use crate::node::test_support::node_over;
     use crate::platform::{
-        HttpRequest, HttpResponse, KeyStore as _, ManualTimer, MemoryKeyStore, MemoryTransport,
-        SqlValue, Storage as _,
+        HttpRequest, HttpResponse, KeyStore as _, ManualTimer, MemoryConnection, MemoryKeyStore,
+        MemoryTransport, SqlValue, Storage as _, Transport, TransportError,
     };
     use crate::pyjson::Json;
     use crate::tokens::HumanDigest;
@@ -592,6 +594,115 @@ mod tests {
         assert_eq!(calls[1].0, "DELETE");
         assert_eq!(status(&w, &id), None);
         assert!(!secret_kept(&w, &id));
+    }
+
+    /// The relay takes an invite's registration, and answers it only once
+    /// `release` is told.
+    struct Slow {
+        relay: MemoryTransport,
+        release: tokio::sync::Notify,
+    }
+
+    impl Transport for Slow {
+        type Conn = MemoryConnection;
+
+        fn connect(
+            &self,
+            url: &str,
+        ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
+            self.relay.connect(url)
+        }
+
+        async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            if request.method == "POST" {
+                self.release.notified().await;
+            }
+            self.relay.request(request).await
+        }
+    }
+
+    fn slow() -> Arc<Slow> {
+        let (relay, _links) = MemoryTransport::new(|_: &HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        });
+        Arc::new(Slow {
+            relay,
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// An invite revoked, or closed with its group's, while the relay
+    /// registers it never opens: the relay isn't asked meanwhile, no link
+    /// comes back, and it is revoked there after the registration. A
+    /// creation that is cut off wakes the timer too, which may ask then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revoke_wins_over_a_registration_still_running() {
+        for (close, cut) in [(false, false), (true, false), (false, true), (true, true)] {
+            let slow = slow();
+            let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+            let keys = Arc::new(MemoryKeyStore::new());
+            let (_dir, node, group) = node_over(
+                Arc::clone(&clock),
+                Arc::new(ManualTimer::new(clock)),
+                keys as Arc<dyn crate::platform::KeyStore>,
+                Arc::clone(&slow),
+            );
+            let row = || {
+                node.stored(|tx| {
+                    tx.query(
+                        "SELECT invite_id, status FROM invites ORDER BY rowid DESC LIMIT 1",
+                        &[],
+                    )
+                })
+                .unwrap()
+                .remove(0)
+            };
+            let asked = || -> Vec<String> {
+                let sent = slow.relay.requests();
+                sent.into_iter().map(|r| r.method).collect()
+            };
+            let woken = async || {
+                tokio::time::timeout(std::time::Duration::ZERO, node.group_wake.notified())
+                    .await
+                    .is_ok()
+            };
+            let options = body(&json!({}));
+            let mut creating = Box::pin(node.create_invite(&Caller::Agent, &group, &options));
+            assert!(futures_util::poll!(&mut creating).is_pending());
+            let SqlValue::Text(id) = row().remove(0) else {
+                panic!("an invite id");
+            };
+            if close {
+                node.transact(None, |t| {
+                    let host = crate::node::groups::GroupsHost::new(t);
+                    crate::groups::close_invites(&host, &group, false).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                let done = node.revoke_invite(&Caller::Agent, &id).await.unwrap();
+                assert_eq!(Value::from(&done), json!({"revoking": id}));
+            }
+            assert_eq!(row()[1], SqlValue::Text("revoking".into()));
+            assert!(woken().await);
+            assert_eq!(asked(), Vec::<String>::new());
+            assert!(node.invites_host().registering(&id));
+            if cut {
+                drop(creating);
+            } else {
+                slow.release.notify_one();
+                let e = creating.await.unwrap_err();
+                assert_eq!((e.status, e.code.as_str()), (409, "invite_revoked"));
+                assert_eq!(asked(), ["POST", "DELETE"]);
+            }
+            assert!(woken().await, "the timer finishes it");
+            assert!(!node.invites_host().registering(&id));
+            assert_eq!(row()[1], SqlValue::Text("revoking".into()));
+        }
     }
 
     /// Revoking an invite revokes it at the relay, marks it, and forgets

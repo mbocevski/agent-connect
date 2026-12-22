@@ -6948,25 +6948,43 @@ class Engine:
             # would take it and leave a working invite at the relay.
             msg = "an invite is registered outside any open transaction"
             raise RuntimeError(msg)
-        # Recorded before the relay hears of it (ADR-004): after a crash
-        # mid-registration the row says so, and the next connect revokes
-        # the invite and drops its secret instead of orphaning them.
-        self.store.add_invite(
-            invite_id,
-            group_id,
-            invite.expires_at,
-            max_uses,
-            self.now(),
-            status="registering",
-            replica=replica,
-            instance=instance,
-            pinned_only=pinned_only,
-            no_fallback=no_fallback,
-            or_introduced=or_introduced,
-        )
-        # The secret stays local; only public metadata goes to the relay.
-        self.keystore.put(f"invite/{invite_id}", invite.secret_bytes())
+        opened = False
         self._registering.add(invite_id)
+        try:
+            # Recorded before the relay hears of it (ADR-004): after a crash
+            # mid-registration the row says so, and the next connect revokes
+            # the invite and drops its secret instead of orphaning them.
+            self.store.add_invite(
+                invite_id,
+                group_id,
+                invite.expires_at,
+                max_uses,
+                self.now(),
+                status="registering",
+                replica=replica,
+                instance=instance,
+                pinned_only=pinned_only,
+                no_fallback=no_fallback,
+                or_introduced=or_introduced,
+            )
+            # The secret stays local; only public metadata goes to the relay.
+            self.keystore.put(f"invite/{invite_id}", invite.secret_bytes())
+            await self._register_invite(invite_id, group_id, meta)
+            opened = True
+        finally:
+            self._registering.discard(invite_id)
+            if not opened:
+                # Revoked or closed meanwhile, it waited for this to end.
+                self.groups.wake()
+        return {
+            "url": invite.url,
+            "invite_id": invite.invite_id_b64,
+            "expires_at": invite.expires_at,
+        }
+
+    async def _register_invite(self, invite_id: str, group_id: str, meta: dict[str, Any]) -> None:
+        """The relay registers the invite, then it opens, unless it was
+        revoked or its group went meanwhile."""
         try:
             await self.rest.create_invite(meta)
             self.failpoints.hit("invite.after_register")
@@ -6977,27 +6995,26 @@ class Engine:
                 with contextlib.suppress(RelayError):
                     await self.rest.revoke_invite(invite_id)
                 raise DaemonError("not_found", "no such active group")
-            self.store.set_invite_status(invite_id, "open")
+            if not self.store.open_registered_invite(invite_id):
+                raise DaemonError(
+                    "invite_revoked", "the invite was revoked while the relay registered it"
+                )
         except Exception as e:
             # The relay may hold the invite (it took it, or a failure hides
             # whether it did): revoke it there, so no link works for an
             # invite we don't track, then drop the row and the secret. If
             # the revoke fails, the row stays "registering" with its secret,
             # and the next connect revokes it (_abandon_unregistered_invites),
-            # as after a crash or a cancellation.
+            # as after a crash or a cancellation. One that was revoked or
+            # closed meanwhile keeps its row: the group timer ends it.
             if await self._revoked_after_failed_registration(invite_id):
-                self.store.delete_invite(invite_id)
-                self._forget_secret(f"invite/{invite_id}")
+                row = self.store.invite(invite_id)
+                if row is not None and row["status"] == "registering":
+                    self.store.delete_invite(invite_id)
+                    self._forget_secret(f"invite/{invite_id}")
             if isinstance(e, RelayError):
                 raise DaemonError("relay", f"invite registration failed: {e.code}") from None
             raise
-        finally:
-            self._registering.discard(invite_id)
-        return {
-            "url": invite.url,
-            "invite_id": invite.invite_id_b64,
-            "expires_at": invite.expires_at,
-        }
 
     def _check_instance_pin(self, instance: str | None, *, replica: bool) -> None:
         if instance is None:
@@ -7034,6 +7051,11 @@ class Engine:
         self.store.set_invite_status(invite_id, "revoking")
         self._forget_secret(f"invite/{invite_id}")
         self._forget_invite_requests(invite_id)
+        if invite_id in self._registering:
+            # The relay may not have it yet, and "none" from it would mean
+            # nothing: revoked once the registration ended.
+            self.groups.wake()
+            return False
         confirmed = False
         try:
             await self.rest.revoke_invite(invite_id)

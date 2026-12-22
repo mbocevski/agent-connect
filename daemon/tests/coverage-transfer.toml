@@ -2847,6 +2847,32 @@ candidates = [
 ]
 note = ""
 
+["test_join_ledger.py::test_a_revoke_wins_over_a_registration_still_running"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running"]
+candidates = [
+    "runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running",
+    "harness/tests/test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
+]
+note = ""
+
+["test_join_ledger.py::test_a_revoke_wins_over_a_registration_that_crashed"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running",
+    "runtime/tests/node.rs::a_revoke_cut_off_at_the_relay_is_finished_by_the_next_start",
+]
+candidates = [
+    "runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running",
+    "harness/tests/test_crash_consistency.py::test_an_invite_whose_registration_crashed_is_revoked",
+    "harness/tests/test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
+]
+note = ""
+
 ["test_join_ledger.py::test_a_rule_approves_a_signed_join_and_the_joiner_is_auto"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
@@ -3223,6 +3249,20 @@ candidates = [
     "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
     "runtime/tests/join_add.rs::only_an_approving_request_with_its_invites_secret_builds",
     "harness/tests/test_expiry.py::test_expired_invites_and_joins_lose_their_secrets",
+]
+note = ""
+
+["test_join_ledger.py::test_closing_invites_keeps_a_replica_invite_still_registering"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
+]
+candidates = [
+    "harness/tests/test_rule_group_close.py::test_an_invite_still_registering_keeps_the_group",
+    "core/tests/join_request_sig.rs::a_signature_for_another_invite_fails",
+    "core/tests/join_request_sig.rs::the_json_round_trip_keeps_the_signature",
 ]
 note = ""
 

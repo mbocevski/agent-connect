@@ -136,7 +136,9 @@ undo ADR-003's separation of keys.
 - A removal records the daemon's state first and deletes the core's after.
 - Invites are recorded as `registering` before the relay hears of them; one
   left behind by a crash is revoked and its secret deleted on the next
-  connect.
+  connect. A registration that ends opens the invite only if it is still
+  `registering`: one revoked or closed meanwhile is `revoking`, and is
+  revoked at the relay once the registration ended.
 - The daemon database uses `synchronous=FULL`.
 
 ### Fault injection

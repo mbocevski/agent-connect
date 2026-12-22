@@ -714,8 +714,9 @@ class GroupService:
         )
 
     def close_invites(self, group_id: str, *, keep_replica: bool = False) -> None:
-        """Close this instance's open invites for the group, because it may
-        no longer invite or is no longer in the group. They are ``revoking``
+        """Close this instance's open invites for the group, those the relay
+        still registers included, because it may no longer invite or is no
+        longer in the group. They are ``revoking``
         at once, so a join request for one is ignored, and the timer revokes
         them at the relay (:meth:`revoke_closed_invites`), so a joiner that
         redeemed one hears it was used instead of waiting. ``keep_replica``
@@ -724,7 +725,7 @@ class GroupService:
         e = self._engine
         ids = [
             str(i["invite_id"])
-            for i in e.store.invites("open")
+            for i in (*e.store.invites("open"), *e.store.invites("registering"))
             if i["group_id"] == group_id and not (keep_replica and i["replica"])
         ]
         if not ids:
@@ -743,16 +744,19 @@ class GroupService:
         revoke them at the relay. One the relay refused (while this runtime
         is connected) stays ``revoking``, whatever the reason, unless the
         relay holds no such invite: returns when to try again, after a
-        backoff. The tries end when the invite does: it is ``expired`` then.
-        Offline, the reconnect wakes the timer. An invite of a group this
-        instance is no longer in goes once the relay revoked it, or once it
-        expired (the relay refuses it then anyway)."""
+        backoff. So does one the relay still registers. The tries end when the
+        invite does: it is ``expired`` then. Offline, the reconnect wakes the
+        timer. An invite of a group this instance is no longer in goes once the
+        relay revoked it, or once it expired (the relay refuses it then anyway)."""
         e = self._engine
         retry = False
         for invite in e.store.invites("revoking"):
             invite_id = str(invite["invite_id"])
             e._forget_secret(f"invite/{invite_id}")
             e._forget_invite_requests(invite_id)
+            if invite_id in e._registering:
+                retry = True  # the relay may not have it yet: once that ended
+                continue
             gone = self._group_gone(str(invite["group_id"]))
             if gone and e.now() >= int(invite["expires_at"]):
                 e.store.forget_ended_invite(invite_id)

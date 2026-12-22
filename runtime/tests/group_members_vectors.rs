@@ -214,6 +214,10 @@ impl InviteRevokeHost for Host<'_> {
         unreachable!("not asked here")
     }
 
+    fn registering(&self, _: &str) -> bool {
+        unreachable!("not asked here")
+    }
+
     fn revoke_invite<'a>(&'a self, _: &'a str) -> Revoked<'a> {
         unreachable!("not asked here")
     }

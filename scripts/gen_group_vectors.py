@@ -1362,6 +1362,7 @@ def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
         now=lambda: START,
         link=types.SimpleNamespace(connected=case["connected"]),
         rest=types.SimpleNamespace(revoke_invite=revoke_invite),
+        _registering=set(case.get("registering", [])),
         _forget_secret=lambda name: rec.call(f"forget_secret:{name}"),
         _forget_invite_requests=lambda *ids: rec.call(f"forget_invite_requests:{','.join(ids)}"),
         _defer=lambda f: rec.call(f"defer:{f.__name__}"),
@@ -1421,6 +1422,35 @@ def invite_ops_vectors() -> dict[str, Any]:
             "groups": {GROUP: "active"},
             "connected": True,
             "answers": answers,
+        }
+        cases.append({"case": case, **_invites_run(case)})
+    # An invite the relay still registers: closed with the group's others,
+    # unless it is a replica invite that is kept, and revoked only once its
+    # registration ended.
+    for op, keep, status in (
+        ("close", False, "registering"),
+        ("close", True, "registering"),
+        ("revoke", False, "revoking"),
+    ):
+        rows = [
+            {
+                **_invite_row(rng, i),
+                "group_id": GROUP,
+                "expires_at": START + 600,
+                "status": status,
+                "replica": i == 1,
+            }
+            for i in range(2)
+        ]
+        case = {
+            "op": op,
+            "group_id": GROUP,
+            "keep_replica": keep,
+            "invites": rows,
+            "groups": {GROUP: "active"},
+            "connected": True,
+            "answers": [None],
+            "registering": ["inv0"],
         }
         cases.append({"case": case, **_invites_run(case)})
     return {"cases": cases}
@@ -1667,6 +1697,17 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
         return [types.SimpleNamespace(identity=i) for i in case["stored_members"]]
 
     registering = set(case.get("registering", []))
+    # What the invite is once the relay answered its registration.
+    status_after = str(case.get("status_after", "registering"))
+
+    def invite(invite_id: str) -> dict[str, Any] | None:
+        rec.call(f"invite:{invite_id}")
+        exists = case["exists"] if case["op"] == "revoke" else True
+        return {"invite_id": invite_id, "status": status_after} if exists else None
+
+    def open_registered_invite(invite_id: str) -> bool:
+        rec.call(f"open_registered_invite:{invite_id}")
+        return status_after == "registering"
 
     class Registering(set[str]):
         @override
@@ -1682,11 +1723,10 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
     store = types.SimpleNamespace(
         group=group,
         invites=invites,
-        invite=lambda i: (
-            rec.call(f"invite:{i}") or ({"invite_id": i} if case.get("exists") else None)
-        ),
+        invite=invite,
         add_invite=add_invite,
         set_invite_status=lambda i, s: rec.call(f"set_invite_status:{i}:{s}"),
+        open_registered_invite=open_registered_invite,
         delete_invite=lambda i: rec.call(f"delete_invite:{i}"),
         kv_get=kv_get,
         kv_set=lambda k, v: rec.call(f"kv_set:{k}:{v}"),
@@ -1728,6 +1768,7 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
     )
     for name in (
         "create_invite",
+        "_register_invite",
         "_check_instance_pin",
         "_check_pinned_only",
         "_group_or_raise",
@@ -1772,10 +1813,10 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
 def _scripted_invite_api() -> list[dict[str, Any]]:
     """Calls the random cases may miss: a join ledger filled exactly, and
     one entry short; the group gone while the relay registered the invite,
-    with the link dropped on the revoke; a replica invite where the policy
-    lets only another identity invite; each check of a --pinned-only
-    invite; accepting an invite the relay says isn't open; and a revoke the
-    relay refuses for good."""
+    with the link dropped on the revoke; the invite revoked meanwhile; a
+    replica invite where the policy lets only another identity invite; each
+    check of a --pinned-only invite; accepting an invite the relay says isn't
+    open; and a revoke the relay refuses for good."""
     from agentconnect.runtime import ledger as replay  # noqa: PLC0415
 
     rng = random.Random(SEED + 10)  # noqa: S311 - test vectors, not secrets
@@ -1828,6 +1869,13 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
     return [
         # A revoke the relay refuses for good.
         {"op": "revoke", "answers": ["auth_failed:ts is off"], "exists": True},
+        # A revoke while the relay registers the invite, and what that
+        # registration ends as: taken, refused, or its revoke unanswered.
+        {"op": "revoke", "answers": [], "exists": True, "registering": ["inv0"]},
+        *(
+            {**base, "answers": answers, "status_after": "revoking"}
+            for answers in (["ok", "ok"], ["internal", "invite_not_open"], ["ok", "oserror"])
+        ),
         {**base, "capacity": full},
         {**base, "capacity": full - 1},
         {**base, "answers": ["ok", "oserror", "ok"], "group_after": "left"},

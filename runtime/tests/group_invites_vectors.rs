@@ -129,6 +129,12 @@ impl InviteRevokeHost for Host<'_> {
         self.case["connected"].as_bool().unwrap()
     }
 
+    fn registering(&self, invite_id: &str) -> bool {
+        self.case["registering"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|i| i == invite_id))
+    }
+
     fn revoke_invite<'a>(&'a self, invite_id: &'a str) -> Revoked<'a> {
         Box::pin(async move {
             let answer = {

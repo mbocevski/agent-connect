@@ -75,13 +75,13 @@ made the same one, fails without an event.
 Two things follow a merged commit on every member:
 
 - An identity that the new policy no longer lets invite closes its open
-  invites for the group. Join requests for them are ignored at once, and
-  the daemon revokes them at the relay when it can, so whoever redeemed
-  one is told the invite was used instead of waiting. If the relay refuses,
-  the daemon asks again until it confirms or the invite expires. Expiry is
-  by this machine's clock: if that runs ahead, the relay may list the invite
-  as open a while longer, though no join through it is taken here. Their
-  secrets are
+  invites for the group, one the relay is still registering included.
+  Join requests for them are ignored at once, and the daemon revokes them
+  at the relay when it can, so whoever redeemed one is told the invite was
+  used instead of waiting. If the relay refuses, the daemon asks again until
+  it confirms or the invite expires. Expiry is by this machine's clock: if
+  that runs ahead, the relay may list the invite as open a while longer,
+  though no join through it is taken here. Their secrets are
   deleted, or, if the keystore can't delete them yet (a locked OS keyring,
   a failing disk), on a later housekeeping pass. A member that
   leaves or is removed closes its invites for the group the same way, and

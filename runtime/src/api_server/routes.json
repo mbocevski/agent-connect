@@ -231,7 +231,7 @@
     "method": "DELETE",
     "path": "/v0/invites/{invite_id}",
     "handler": "_revoke",
-    "summary": "Revoke an invite you created. From then on it takes no join here. `revoked` once the relay confirmed it; `revoking` when the relay couldn't be asked: the revoke is stored, and finished once the relay answers, also after a restart.",
+    "summary": "Revoke an invite you created. From then on it takes no join here. `revoked` once the relay confirmed it; `revoking` when the relay couldn't be asked: the revoke is stored, and finished once the relay answers, also after a restart. An invite still being created is `revoking` until the relay has answered its registration; creating it then fails with `409 invite_revoked`.",
     "request": null,
     "response": {
       "revoked?": "str",
