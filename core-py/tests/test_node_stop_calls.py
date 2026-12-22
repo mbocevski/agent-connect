@@ -18,6 +18,8 @@ import agentconnect_core as ac
 
 #: Far below the 30 s a request waits for the relay's answer.
 PROMPT_SECS = 10
+#: For a test of many rounds, each of whose waits is bounded by PROMPT_SECS.
+ROUNDS_SECS = 60
 
 
 class SilentRelay:
@@ -175,6 +177,7 @@ async def test_a_call_after_the_stop_is_refused(host: Host) -> None:
         await asyncio.wait_for(asyncio.shield(stopping), PROMPT_SECS)
 
 
+@pytest.mark.timeout(ROUNDS_SECS)
 async def test_a_call_racing_a_stop_ends_with_it(
     tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
 ) -> None:
@@ -199,6 +202,7 @@ async def test_a_call_racing_a_stop_ends_with_it(
                 done.result(timeout=PROMPT_SECS)
 
 
+@pytest.mark.timeout(ROUNDS_SECS)
 async def test_calls_racing_two_stops_end_before_either_does(
     tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
 ) -> None:
