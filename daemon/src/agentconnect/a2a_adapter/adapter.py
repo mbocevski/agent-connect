@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import hashlib
 import json
 import logging
@@ -477,8 +476,7 @@ class A2AAdapter:
         if self.facade is not None and self.facade.route_reply(d):
             return DeliveryResult.ACK
         if d.kind == "a2a.task_cancel":
-            await self._maybe_cancel(d)
-            return DeliveryResult.ACK
+            return await self._maybe_cancel(d)
         if d.kind != "a2a.message" or self.options.local_agent_url is None:
             return DeliveryResult.ACK
         if not d.addressed_to_me:
@@ -688,11 +686,12 @@ class A2AAdapter:
                 code = getattr(e, "code", type(e).__name__)
                 LOG.warning("a2a_reply_not_sent", group=log.hid(d.group_id), code=code)
 
-    async def _maybe_cancel(self, d: Delivery) -> None:
+    async def _maybe_cancel(self, d: Delivery) -> DeliveryResult:
         """SPEC 7.2: ``a2a.task_cancel`` (an A2A ``CancelTaskRequest``) from
         the task's requester cancels the agent's task; from anyone else it is
         ignored, and so is one delivered as context (past the loop guard, or
-        addressed to another member): it has no command's standing."""
+        addressed to another member): it has no command's standing. While
+        the agent can't be reached it is retried, as a message is."""
         request = convert.parse_cancel(d.body)
         ref = None if request is None else self._task(request.id)
         if (
@@ -701,13 +700,25 @@ class A2AAdapter:
             or ref is None
             or ref.group_id != d.group_id
             or ref.requester != d.sender.identity
-            or self._client is None
+            or self.options.local_agent_url is None
         ):
             LOG.info("a2a_cancel_ignored", group=log.hid(d.group_id))
-            return
-        with contextlib.suppress(A2AError, httpx.HTTPError):
+            return DeliveryResult.ACK
+        if not await self._ensure_client() or self._client is None:
+            return DeliveryResult.RETRY  # the local agent is unreachable for now
+        if self._deliverable is not None and not self._deliverable(d):
+            return DeliveryResult.ACK  # dropped meanwhile: the local agent never sees it
+        try:
             await self._client.cancel_task(CancelTaskRequest(id=request.id))
-            LOG.info("a2a_task_canceled", group=log.hid(d.group_id))
+        except (A2AClientError, httpx.HTTPError) as e:
+            LOG.warning("a2a_local_unreachable", group=log.hid(d.group_id), **_failure(e))
+            return DeliveryResult.RETRY
+        except A2AError as e:
+            # The agent's answer: the task has ended, or it can't cancel it.
+            LOG.info("a2a_cancel_refused", group=log.hid(d.group_id), error=type(e).__name__)
+            return DeliveryResult.ACK
+        LOG.info("a2a_task_canceled", group=log.hid(d.group_id))
+        return DeliveryResult.ACK
 
     # -- the local agent's card ----------------------------------------------
 

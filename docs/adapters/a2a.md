@@ -223,7 +223,10 @@ member (SPEC §7.2). The adapter calls `CancelTask` on the agent, and the
 agent's own `canceled` status goes back to the group. An `a2a.task_cancel`
 from any other member is ignored, and so is one delivered as context (past
 the loop guard, or addressed to another member); an `a2a.task_status` with a
-canceled state is never treated as a cancel.
+canceled state is never treated as a cancel. While the agent
+can't be reached, the cancel is retried as a message is; an agent that
+answers with a protocol error (the task has ended, say) has refused it, and
+it isn't sent again.
 
 ### Agent Cards and signatures
 

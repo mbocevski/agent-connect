@@ -11,6 +11,18 @@
 # "testdata/<file>.json#<case name>".
 # candidates: the generator's suggestions, by shared words; check them.
 
+["test_a2a_adapter.py::test_a_cancel_around_the_adapters_start_reaches_the_agent"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_multi_adapter.py::test_no_human_event_reaches_an_adapter_whatever_crashes",
+    "harness/tests/test_multi_adapter.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+]
+note = "Leans on the module-level Store import; pins that a cancel is acknowledged only once the local agent has it: retried before the adapter starts, and waiting for a client while the start fetches the card. Keep it, with a store of its own in place of the runtime's."
+
 ["test_a2a_adapter.py::test_a_cancel_delivered_as_context_does_not_cancel"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -22,6 +34,54 @@ candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
 ]
 note = "Leans on the module-level Store import only; pins that an a2a.task_cancel not addressed to the agent is context and cancels nothing, while an addressed one cancels the task. Keep it as is, feeding Delivery objects through the adapter interface without the Store import."
+
+["test_a2a_adapter.py::test_a_cancel_is_retried_while_the_agent_is_down"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
+    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
+]
+note = "Leans on the module-level Store import; pins that a cancel is retried while the local agent is down, before the adapter has its card and after. Keep it, with a store of its own in place of the runtime's."
+
+["test_a2a_adapter.py::test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_safety_policy.py::test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_dropped",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
+]
+note = "Leans on the module-level Store import; pins that a cancel no longer due after the wait for the card is acknowledged and not passed on. Keep it, with a store of its own in place of the runtime's."
+
+["test_a2a_adapter.py::test_a_cancel_with_nothing_left_to_cancel_is_not_retried"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_sas_runs.py::test_a_restart_cancels_the_commitment_it_left",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
+]
+note = "Leans on the module-level Store import; pins that a cancel of a task the adapter does not know, or that has ended, is acknowledged. Keep it, with a store of its own in place of the runtime's."
+
+["test_a2a_adapter.py::test_a_cancel_without_a_local_agent_is_not_retried"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
+    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
+]
+note = "Leans on the module-level Store import; pins that a cancel is acknowledged when the config has no local agent, whatever tasks the store remembers. Keep it, with a store of its own in place of the runtime's."
 
 ["test_a2a_adapter.py::test_a_card_naming_another_endpoint_is_refused"]
 area = "a2a_adapter"

@@ -38,6 +38,7 @@ from agentconnect.a2a_adapter import adapter as adapter_module
 from agentconnect.a2a_adapter.adapter import message_id
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
+from agentconnect.clock import FakeClock
 from agentconnect.isolation import PeerCred
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.schemas import MAX_SIGNATURES, normalize
@@ -885,6 +886,148 @@ async def test_a_cancel_delivered_as_context_does_not_cancel(tmp_path: Path) -> 
         await adapter.aclose()
     finally:
         await agent.stop()
+
+
+@pytest_asyncio.fixture
+async def waiting(tmp_path: Path) -> AsyncIterator[tuple[AgentServer, Store, str]]:
+    """An agent with a task that runs until it is canceled, started for a
+    peer by an adapter that has stopped since: the agent, the daemon's
+    store, which remembers the task, and the task's id."""
+    agent = AgentServer(ScriptedExecutor(), "tasks")
+    await agent.start()
+    store = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
+    try:
+        before = A2AAdapter(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+        before.bind_store(store)
+        before.bind_clock(FakeClock())
+        sent = Sent()
+        await before.on_outbound(sent)
+        d = delivery("m0", text("wait here"))
+        await before.deliver(view(), d.sender, d.to, d)
+        (*_, working) = await sent.wait_for(2)
+        await before.aclose()
+        yield agent, store, str(working["body"]["taskId"])
+    finally:
+        await agent.stop()
+        store.close()
+
+
+def _restarted(agent: AgentServer, store: Store, data_dir: Path) -> A2AAdapter:
+    """The adapter of the daemon's next run, not started yet."""
+    adapter = A2AAdapter(A2AOptions(local_agent_url=agent.url, data_dir=data_dir))
+    adapter.bind_store(store)
+    adapter.bind_clock(FakeClock())
+    return adapter
+
+
+async def _cancel(adapter: A2AAdapter, task: str) -> DeliveryResult:
+    d = delivery("c1", convert.cancel_body(task), kind="a2a.task_cancel")
+    return await adapter.deliver(view(), d.sender, d.to, d)
+
+
+@pytest.mark.parametrize("when", ["before", "during", "after"])
+async def test_a_cancel_around_the_adapters_start_reaches_the_agent(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    """A cancel is acknowledged once the local agent has it: before the
+    adapter's start it is a retry, and while the start fetches the agent's
+    card it waits for a client of its own."""
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    if when == "before":
+        assert await _cancel(adapter, task) is DeliveryResult.RETRY
+        assert executor.canceled == []
+    if when == "during":
+        load, fetching, go = adapter._load_card, asyncio.Event(), asyncio.Event()
+
+        async def slow() -> bool:
+            fetching.set()
+            await go.wait()
+            return await load()
+
+        monkeypatch.setattr(adapter, "_load_card", slow)
+        starting = asyncio.ensure_future(adapter.on_outbound(Sent()))
+        await fetching.wait()
+        cancelling = asyncio.ensure_future(_cancel(adapter, task))
+        go.set()
+        assert await cancelling is DeliveryResult.ACK
+        await starting
+    else:
+        await adapter.on_outbound(Sent())
+        assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert executor.canceled == [task]
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("had_card", [False, True])
+async def test_a_cancel_is_retried_while_the_agent_is_down(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, *, had_card: bool
+) -> None:
+    """The agent fails before the adapter has its card, or after."""
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    up, down = agent._holder["app"], JSONResponse({"error": "down"}, status_code=503)
+    if had_card:
+        await adapter.on_outbound(Sent())
+        agent._holder["app"] = down
+    else:
+        agent._holder["app"] = down
+        await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    assert executor.canceled == []
+    agent._holder["app"] = up
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert executor.canceled == [task]
+    await adapter.aclose()
+
+
+async def test_a_cancel_with_nothing_left_to_cancel_is_not_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    """A task the adapter doesn't know is ignored even while the agent is
+    down; one that ended is the agent's to refuse, and its answer is final."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    assert await _cancel(adapter, "unknown") is DeliveryResult.ACK
+    await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    again = delivery("c2", convert.cancel_body(task), kind="a2a.task_cancel")
+    assert await adapter.deliver(view(), again.sender, again.to, again) is DeliveryResult.ACK
+    await adapter.aclose()
+
+
+async def test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    adapter.bind_deliverable(lambda _d: False)
+    await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert executor.canceled == []
+    await adapter.aclose()
+
+
+async def test_a_cancel_without_a_local_agent_is_not_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    """The store may remember a task of an agent the config no longer has."""
+    _, store, task = waiting
+    adapter = A2AAdapter(A2AOptions(data_dir=tmp_path))
+    adapter.bind_store(store)
+    adapter.bind_clock(FakeClock())
+    await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    await adapter.aclose()
 
 
 # -- R2-2: cards are checked, never rewritten -----------------------------------------
