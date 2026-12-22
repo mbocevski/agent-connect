@@ -442,6 +442,71 @@ async def test_a_second_start_with_adapters_is_refused_and_leaves_no_thread(
     assert _dispatchers() == 0
 
 
+async def test_a_refused_second_start_gives_its_adapter_no_event_queue(tmp_path: Path) -> None:
+    """The queue is found by the adapter's name, so one of the same name
+    would hold the running adapter's events."""
+    node = _open(tmp_path / "data")
+    running, late = Face("a"), Face("a")
+    await _start(node, running)
+    with pytest.raises(RuntimeError, match="starts once"):
+        await _start(node, late)
+    assert not hasattr(late, "queue")
+    assert running.queue.groups() == []
+    await node.stop()
+
+
+class Binding(Face):
+    """An adapter whose own code runs as it is given its event queue."""
+
+    def __init__(self, act: Any) -> None:
+        super().__init__("a")
+        self.act = act
+
+    @override
+    def _bind_events(self, queue: Any) -> None:
+        super()._bind_events(queue)
+        self.act()
+
+
+async def test_a_node_whose_adapter_cant_take_its_queue_can_still_start(tmp_path: Path) -> None:
+    def fail() -> None:
+        raise OSError("no room")
+
+    node = _open(tmp_path / "data")
+    with pytest.raises(OSError, match="no room"):
+        await _start(node, Binding(fail))
+    assert _dispatchers() == 0
+    assert repr(node) == "Node(open)"
+    await _start(node, Face("a"))
+    assert repr(node) == "Node(running)"
+    await node.stop()
+
+
+async def test_while_adapters_get_their_queues_the_node_neither_serves_nor_starts_again(
+    tmp_path: Path,
+) -> None:
+    node = _open(tmp_path / "data")
+
+    def serve_and_start() -> None:
+        with pytest.raises(RuntimeError, match="serves once it started"):
+            node.serve()
+        with pytest.raises(RuntimeError, match="starts once"):
+            node.start_with_adapters(False, False, [cast("Any", Face("another"))])
+
+    await _start(node, Binding(serve_and_start))
+    assert _dispatchers() == 1
+    await node.stop()
+
+
+async def test_a_node_stopped_while_adapters_get_their_queues_doesnt_start(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    stops: list[Any] = []
+    with pytest.raises(RuntimeError, match="the node is stopped"):
+        await _start(node, Binding(lambda: stops.append(node.stop())))
+    await stops[0]
+    assert _dispatchers() == 0
+
+
 async def test_a_node_dropped_without_a_stop_ends_its_adapters_thread(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
     await _start(node, Face())

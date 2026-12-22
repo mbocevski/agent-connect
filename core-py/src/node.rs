@@ -254,13 +254,24 @@ struct Open {
     router: Router<NativeTransport, NodeTimer>,
 }
 
+/// How far a node's one start got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Started {
+    No,
+    /// One start has the node, and gives its adapters what goes by their
+    /// names. It may still fail and leave the node startable.
+    Claimed,
+    /// Whatever followed: never run a second time.
+    Yes,
+}
+
 /// A node, as a Python host opens it.
 #[pyclass(module = "agentconnect_core._native", weakref)]
 pub struct Node {
     /// The node while it is open: the stop takes it.
     node: Mutex<Option<Open>>,
     config: Config,
-    started: Mutex<bool>,
+    started: Mutex<Started>,
     /// The local API's server, once [`Node::serve`] started it.
     server: Mutex<Option<Server>>,
     /// The host's Python adapters' boundary, once [`Node::start`] registered
@@ -348,7 +359,7 @@ impl Opening<'_> {
         Ok(Node {
             node: Mutex::new(Some(Open { node, router })),
             config,
-            started: Mutex::new(false),
+            started: Mutex::new(Started::No),
             server: Mutex::new(None),
             boundary: Mutex::new(None),
             stop: Mutex::new(None),
@@ -785,7 +796,7 @@ impl Node {
         // between reading the node and keeping the server it starts.
         let mut server = lock_attached(py, &self.server);
         let router = self.opened(py)?.router;
-        if !*lock_attached(py, &self.started) {
+        if *lock_attached(py, &self.started) != Started::Yes {
             return Err(PyRuntimeError::new_err("the node serves once it started"));
         }
         if server.is_some() {
@@ -929,7 +940,7 @@ impl Node {
     fn __repr__(&self, py: Python<'_>) -> String {
         let state = if !self.is_open(py) {
             "stopped"
-        } else if *lock_attached(py, &self.started) {
+        } else if *lock_attached(py, &self.started) == Started::Yes {
             "running"
         } else {
             "open"
@@ -1128,7 +1139,6 @@ impl Node {
                         .filter(|to| !to.is_empty())
                         .map(|to| checked_names(to, &names, &config))
                         .transpose()?;
-                    adapters::bind_events(py, &registered, &weak)?;
                     Ok((registered, named))
                 });
             match registered {
@@ -1141,19 +1151,42 @@ impl Node {
         } else {
             None
         };
+        // Claimed before the adapters get what goes by their names: a second
+        // start's never hold what is the running ones'. Bound without the
+        // lock, as that calls into Python too.
+        let claimed = {
+            let mut started = lock_attached(py, &self.started);
+            let first = *started == Started::No;
+            if first {
+                *started = Started::Claimed;
+            }
+            first
+        };
+        let bound = if !claimed {
+            Err(PyRuntimeError::new_err("a node starts once"))
+        } else if let Some((_, registered, _)) = &python {
+            // A stop may have taken the node while Python ran.
+            adapters::bind_named(py, registered, &Arc::downgrade(&node))
+                .and_then(|()| self.running(py).map(drop))
+        } else {
+            Ok(())
+        };
         let mut started = lock_attached(py, &self.started);
-        if *started {
+        if let Err(e) = bound {
+            if claimed {
+                *started = Started::No;
+            }
             drop(started);
             if let Some((boundary, _, _)) = python {
                 py.detach(|| boundary.close());
             }
-            return Err(PyRuntimeError::new_err("a node starts once"));
+            return Err(e);
         }
         // Started from here, whatever follows: a start that fails part way
         // may have spawned workers, and is never run a second time. The
         // boundary is kept from here too, so the stop closes it whatever
         // fails below.
-        *started = true;
+        *started = Started::Yes;
         if let Some((boundary, _, _)) = &python {
             *lock_attached(py, &self.boundary) = Some(Arc::clone(boundary));
         }

@@ -856,7 +856,7 @@ pub(super) fn register_all(
 /// Give each adapter its event queue, by the name it registered with: no
 /// call on the queue takes one. Only once no two of them have one name, so an
 /// adapter refused for its name never holds another's queue.
-pub(super) fn bind_events(
+pub(super) fn bind_named(
     py: Python<'_>,
     registered: &Registered,
     node: &Weak<super::Native>,
