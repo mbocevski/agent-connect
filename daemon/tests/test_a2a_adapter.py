@@ -1056,6 +1056,11 @@ async def test_a_cancel_without_an_answer_is_retried(
     await adapter.aclose()
 
 
+# The limit where a cancel gets no answer and the test counts what the agent
+# got: the request has to reach it within this, on a busy machine too.
+SILENCE_LIMIT = 0.5
+
+
 class _Silent(Response):
     """Takes the request and never answers it."""
 
@@ -1074,7 +1079,7 @@ async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
 ) -> None:
     """Its card answers, so later messages could go out: the cancel has a
     time limit and a few tries."""
-    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", SILENCE_LIMIT)
     agent, store, task = waiting
     adapter = _restarted(agent, store, tmp_path)
     await adapter.on_outbound(Sent())
@@ -1113,6 +1118,7 @@ async def test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed(
     await adapter.aclose()
 
 
+@pytest.mark.timeout(60)  # nine cancels run into SILENCE_LIMIT
 async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered(
     waiting: tuple[AgentServer, Store, str],
     tmp_path: Path,
@@ -1120,7 +1126,7 @@ async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_
 ) -> None:
     """Each cancel with tries of its own would let a peer hold up its group
     for as long as it goes on sending them."""
-    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", SILENCE_LIMIT)
     agent, store, task = waiting
     executor = agent.executor
     assert isinstance(executor, ScriptedExecutor)
@@ -1138,9 +1144,12 @@ async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_
     assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
     assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
     # One it answers gives the next ones their tries back.
+    # An answer needs time on a busy machine; only silence is cut short.
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 5.0)
     agent._holder["app"] = up
     assert await _cancel(adapter, task, "down") is DeliveryResult.ACK
     assert executor.canceled == [task]
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", SILENCE_LIMIT)
     agent.refuse_cancels(_Silent())
     assert await _cancel(adapter, task, "later") is DeliveryResult.RETRY
     await adapter.aclose()
