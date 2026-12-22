@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
 import httpx
@@ -31,7 +32,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.mcp import ToolError
 from agentconnect.mcp.backend import AttachBackend, HostBackend, _open_node
-from agentconnect.runtime import DataDirLockedError, DeliveryQueue, Options, Runtime
+from agentconnect.runtime import DataDirLockedError, DeliveryQueue, Options
 from agentconnect.sockets import local_async_tcp_transport, tcp_base_url
 
 
@@ -139,12 +140,12 @@ def _sockets(*under: Path) -> dict[str, int]:
 
 
 async def test_the_host_serves_the_one_socket_the_python_runtime_serves(
-    tmp_path: Path, short_dir: Path, options: Options
+    runtime_api: ModuleType, tmp_path: Path, short_dir: Path, options: Options
 ) -> None:
     """The same path and mode, no other socket, and gone after the close."""
 
     config, source = made(tmp_path, api={"socket": str(short_dir / "api.sock")})
-    runtime = Runtime(config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock())
+    runtime = runtime_api.Runtime(config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock())
     await runtime.start()
     try:
         before, address = _sockets(config.data_dir, short_dir), runtime.api_address
@@ -189,7 +190,7 @@ async def _tcp_seen(port: int, data: Path) -> dict[str, Any]:
 
 
 async def test_the_host_serves_the_tcp_port_as_the_python_runtime_does(
-    tmp_path: Path, options: Options
+    runtime_api: ModuleType, tmp_path: Path, options: Options
 ) -> None:
     """Loopback only, the same answer to each token and to a browser, no
     socket beside it, and nothing listening after the close."""
@@ -198,7 +199,7 @@ async def test_the_host_serves_the_tcp_port_as_the_python_runtime_does(
         port = free.getsockname()[1]
 
     config, source = made(tmp_path, api={"tcp_port": port})
-    runtime = Runtime(config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock())
+    runtime = runtime_api.Runtime(config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock())
     await runtime.start()
     try:
         before, address = await _tcp_seen(port, config.data_dir), runtime.api_address
