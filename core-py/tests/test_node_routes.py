@@ -258,3 +258,38 @@ async def test_a_call_from_inside_the_runtime_is_refused(running: Running) -> No
 
     with pytest.raises(RuntimeError, match="Python thread"):
         ac._native._in_the_runtime_for_testing(call)
+
+
+def test_the_restricted_socket_serves_its_own_tier_alone(running: Running) -> None:
+    """The restricted tier's token on its own socket gets the routes the
+    table opens to it and no other, whatever the request names; the main
+    socket's tokens get nothing there."""
+    _, made = running.call("_create_group", running.agent, body=b'{"name": "Ops"}')
+    group = made["group_id"]
+    opened: set[str] = set()
+    for handler, spec in SPECS.items():
+        names = re.findall(r"{(\w+)}", spec.path)
+        params = {n: group if n == "gid" else "x" for n in names}
+        body = b"{}" if spec.method != "GET" else None
+        status, answer = running.call(
+            handler, running.restricted, params, body, restricted_socket=True
+        )
+        # The human's are refused; the main agent's don't exist here.
+        refused = answer.get("message") == "no such endpoint" and status == 404
+        if not refused and (status, answer.get("code")) != (403, "human_only"):
+            opened.add(handler)
+        for token in (running.agent, running.human, None):
+            status, answer = running.call(handler, token, params, body, restricted_socket=True)
+            assert status in {401, 403}, (handler, status, answer)
+    assert opened == {"_list_groups", "_group_info", "_send", "_leave", "_events"}
+
+
+def test_the_main_agents_groups_do_not_exist_on_the_restricted_socket(running: Running) -> None:
+    _, made = running.call("_create_group", running.agent, body=b'{"name": "Ops"}')
+    group = {"gid": made["group_id"]}
+    asked: dict[str, Any] = {"token": running.restricted, "restricted_socket": True}
+    assert running.call("_list_groups", **asked) == (200, {"groups": []})
+    assert running.call("_events", **asked)[1]["events"] == []
+    for handler, body in (("_group_info", None), ("_send", b'{"text": "hi"}'), ("_leave", None)):
+        status, answer = running.call(handler, params=group, body=body, **asked)
+        assert (status, answer["code"]) == (404, "not_found"), handler

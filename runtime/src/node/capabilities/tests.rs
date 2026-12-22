@@ -20,6 +20,10 @@ impl Adapter for Fake {
     fn name(&self) -> &str {
         self.name
     }
+    /// One named for the restricted tier is one of its endpoints.
+    fn restricted(&self) -> bool {
+        self.name.starts_with("restricted-")
+    }
     fn deliver(&self, _: &Json, _: &Json) -> Handover {
         quiet()
     }
@@ -185,6 +189,46 @@ async fn the_capabilities_and_the_card_go_to_the_group_asked_for_only() {
     assert_eq!(inner(1)["kind"], "a2a.agent_card");
     assert_eq!(inner(1)["body"]["name"], "Planner");
     assert_eq!(inner(1)["to"], serde_json::json!(["ac:v0:newcomer"]));
+}
+
+/// A tier group's card and capabilities are its restricted endpoints': the
+/// main agent's card never speaks for it, also when the tier's endpoint has
+/// none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tier_groups_card_is_never_the_main_agents() {
+    for (tier_card, expected) in [(Some(card("Tier")), Some("Tier")), (None, None)] {
+        let adapters = vec![
+            Fake {
+                name: "a2a",
+                capabilities: capabilities(&["text"], Some(card("Main"))),
+            },
+            Fake {
+                name: "restricted-a2a",
+                capabilities: capabilities(&["data"], tier_card),
+            },
+        ];
+        let (_dir, node, group) = started(adapters, true);
+        node.tx(|tx| {
+            tx.execute(
+                "UPDATE groups SET tier = 1 WHERE group_id = ?",
+                &[SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let before = queued(&node).len();
+        node.transact(None, |t| t.send_capabilities(&group))
+            .unwrap();
+        node.transact(None, |t| t.send_card(&group, &["*".to_owned()]))
+            .unwrap();
+        let rows = queued(&node)[before..].to_vec();
+        assert_eq!(
+            rows[0].1["inner"]["body"]["accepts"],
+            serde_json::json!(["data"])
+        );
+        let sent = rows.get(1).map(|r| &r.1["inner"]["body"]["name"]);
+        assert_eq!(sent.and_then(serde_json::Value::as_str), expected);
+    }
 }
 
 /// Our own card goes to peers: one the A2A form doesn't read is never
