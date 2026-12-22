@@ -1,0 +1,21 @@
+# The coverage-transfer map (ADR-011, phase 3) of the harness's scenarios that
+# don't run on the Rust node, area "unsorted": what covers the same behaviour on
+# the Rust runtime. Written by scripts/coverage_transfer.py --write, which
+# keeps each entry's status, covered_by and note; edit those three by hand.
+#
+# status: unreviewed | covered (covered_by names it) | gap (note: what a new
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
+# covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" (one
+# that runs on the node) or "testdata/<file>.json#<case name>".
+# candidates: the generator's suggestions, by shared words; check them.
+# why: what keeps the scenario off the node.
+
+["test_embedded_killed.py::test_a_kill_after_a_handler_hands_nothing_to_user_code_twice"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = []
+note = ""
