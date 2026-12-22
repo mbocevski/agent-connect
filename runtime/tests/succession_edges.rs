@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::platform::{MemoryStorage, SqlValue, Storage as _, StorageError, Tx};
 use agentconnect_runtime::pyjson::Json;
+use agentconnect_runtime::store::{self, succession::VoteRow};
 use agentconnect_runtime::succession::{self, SuccessionError, SuccessionHost};
 use agentconnect_runtime::tokens::HumanDigest;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ struct Stub {
     db: MemoryStorage,
     policy: Vec<u8>,
     emitted: RefCell<Vec<String>>,
+    data: RefCell<Vec<Value>>,
 }
 
 impl Stub {
@@ -32,6 +34,7 @@ impl Stub {
             db,
             policy: policy.to_string().into_bytes(),
             emitted: RefCell::new(Vec::new()),
+            data: RefCell::new(Vec::new()),
         }
     }
 }
@@ -72,8 +75,9 @@ impl SuccessionHost for Stub {
     fn notify_soon(&self, _: Vec<Json>) {
         unreachable!()
     }
-    fn emit(&self, _: &str, kind: &str, _: &Json) -> Result<(), StorageError> {
+    fn emit(&self, _: &str, kind: &str, data: &Json) -> Result<(), StorageError> {
         self.emitted.borrow_mut().push(kind.to_owned());
+        self.data.borrow_mut().push(serde_json::Value::from(data));
         Ok(())
     }
     fn wake_groups(&self) {
@@ -143,6 +147,48 @@ fn a_succession_summary_without_its_committer_or_epoch_is_refused() {
     assert!(h.emitted.borrow().is_empty(), "nothing told");
     succession::after_commit(&h, GROUP, &summary(json!(2), Some("ac:v0:admin"), Some(7))).unwrap();
     assert_eq!(*h.emitted.borrow(), ["owner_succeeded"]);
+}
+
+/// A vote by `voter` for the replacement `summary` commits.
+fn kept(voter: &str) -> VoteRow {
+    VoteRow {
+        group_id: GROUP.into(),
+        voter: voter.into(),
+        old_owner: "ac:v0:old".into(),
+        new_owner: "ac:v0:new".into(),
+        round: 1,
+        seq: 0,
+        expires_at: i64::MAX,
+        vote: b"{}".to_vec(),
+        received_at: 0,
+    }
+}
+
+/// The voters told are the ones the commit carried. The kept votes may be
+/// gone by then: the core has the new policy before the commit's follow-ups
+/// run, and whatever checks the votes in between drops every one of them.
+#[test]
+fn a_succession_tells_the_voters_its_commit_carried() {
+    let h = Stub::new(&json!({}));
+    for voter in ["ac:v0:one", "ac:v0:two"] {
+        h.db.transaction(|tx| store::succession::put(tx, &kept(voter)))
+            .unwrap();
+    }
+    // Between the core's merge and the follow-up, as the group timer or a
+    // status read does: the votes no longer pass, and go.
+    h.db.transaction(|tx| {
+        assert!(succession::valid_votes(&h, tx, GROUP)?.is_empty());
+        assert!(store::succession::votes(tx, GROUP)?.is_empty());
+        Ok::<_, StorageError>(())
+    })
+    .unwrap();
+    let mut s = summary(json!(2), Some("ac:v0:admin"), Some(7));
+    s["voters"] = json!(["ac:v0:one", "ac:v0:two"]);
+    succession::after_commit(&h, GROUP, &s).unwrap();
+    assert_eq!(
+        h.data.borrow()[0]["voters"],
+        json!(["ac:v0:one", "ac:v0:two"])
+    );
 }
 
 /// A policy's round reads as the Python's `int()` reads one the core

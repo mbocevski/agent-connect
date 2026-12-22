@@ -827,10 +827,11 @@ pub fn commit_votes(
 }
 
 /// After any merged commit: a succession is told to the human with the
-/// voters it carried, and kept votes that no longer pass go
+/// voters it carried (the summary's `voters`: the kept votes may be gone by
+/// now), and kept votes that no longer pass go
 /// (`after_commit`). `summary` is the merge's, as the groups pass it to
 /// each after-commit hook: its `policy_changed`, `previous_policy` and
-/// `policy` (their JCS), `committer.identity` and `epoch`.
+/// `policy` (their JCS), `voters`, `committer.identity` and `epoch`.
 ///
 /// # Errors
 ///
@@ -859,16 +860,27 @@ pub fn after_commit(
             && old != committer
             && round_of(&policy)? == round_of(&previous)?.saturating_add(1);
         if succeeded {
-            let mut rows = Vec::new();
-            h.transaction(&mut |tx| {
-                rows = store::votes(tx, group_id)?;
-                Ok(())
-            })?;
-            let voters: BTreeSet<String> = rows
+            let mut voters: BTreeSet<String> = summary
+                .get("voters")
+                .and_then(Value::as_array)
                 .into_iter()
-                .filter(|v| text(&v.old_owner) == old && text(&v.new_owner) == new)
-                .map(|v| v.voter)
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect();
+            // A summary that names none (journalled before it did): the
+            // votes kept here.
+            if voters.is_empty() {
+                let mut rows = Vec::new();
+                h.transaction(&mut |tx| {
+                    rows = store::votes(tx, group_id)?;
+                    Ok(())
+                })?;
+                voters = rows
+                    .into_iter()
+                    .filter(|v| text(&v.old_owner) == old && text(&v.new_owner) == new)
+                    .map(|v| v.voter)
+                    .collect();
+            }
             let data = object(vec![
                 ("old_owner", old.clone()),
                 ("new_owner", new.clone()),

@@ -130,6 +130,32 @@ async def test_two_admins_replace_a_lost_owner(cluster: Cluster, partition: Cut,
     await o.wait(lambda: held(o, gid)["status"] != "active")
 
 
+@pytest.mark.rust_pending("the Rust node has no daemon failpoints")
+async def test_the_voters_are_told_when_the_follow_up_runs_late(
+    cluster: Cluster, partition: Cut, advance: Callable[[float], Awaitable[None]]
+) -> None:
+    """The core has the new owner before the daemon has followed the commit.
+    Reading the succession in between drops the kept votes, which no longer
+    pass; the event names the voters all the same."""
+    (o, a, b, c), gid = await succession_group(cluster)
+    await partition(o)
+    await a.succession_vote(gid, c.me)
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
+    # b commits, and its follow-up of the commit fails once: whichever
+    # comes first, the relay's acceptance or the commit's fan-out copy.
+    points = ("confirm.after_core", "receive.after_core")
+    for point in points:
+        b.daemon.failpoints.arm(point, "raise")
+    await b.succession_vote(gid, c.me, old_owner=o.me)
+    await b.wait(lambda: any(p in b.daemon.failpoints.fired for p in points))
+    assert kept(b, gid) == []  # read in between: the votes are gone
+    assert human(b, gid, "owner_succeeded") == []
+    await advance(300)
+    await b.wait(lambda: bool(human(b, gid, "owner_succeeded")))
+    (succeeded,) = human(b, gid, "owner_succeeded")
+    assert succeeded["voters"] == sorted([a.me, b.me])
+
+
 @pytest.mark.rust_pending(NO_UPDATE)
 async def test_other_commits_keep_votes_and_the_owners_end_them(cluster: Cluster) -> None:
     (o, a, b, c), gid = await succession_group(cluster)
