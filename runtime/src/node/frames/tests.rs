@@ -2,9 +2,12 @@
 
 use serde_json::{Value, json};
 
+use super::Frames;
+use crate::frame::FrameHost as _;
 use crate::node::outbox::tests::{Memory, connected, next, query, say, step, write};
 use crate::platform::{Peer, SqlValue, Storage as _};
 use crate::pyjson::{self, Json};
+use crate::send::Ran;
 use crate::store::invites::{self, NewApproval, NewInvite};
 use crate::store::outbox as queue;
 
@@ -355,14 +358,27 @@ async fn a_refused_group_send_goes_through_the_groups_refusal() {
     );
 }
 
-/// A knock waits for the knocker's side, queued.
+/// A knock waits, queued, on a node whose knocker didn't start.
 #[tokio::test]
-async fn a_knock_waits_for_its_port() {
+async fn a_knock_waits_for_the_knocker() {
     let (_dir, node, _group, _peer) = connected().await;
     let knock = json!({"t": "knock", "door_id": "d", "env": {}});
     let seq = frame_row(&node, &knock, "m-knock");
     step(&node).await;
     assert_eq!(state(&node, seq), "queued");
+}
+
+/// A started knocker is asked for a knock's row, and what it says ends the
+/// row: here a knock the node doesn't have, which fails.
+#[tokio::test]
+async fn a_knocks_row_is_the_knockers_to_send() {
+    let (_dir, node, _group, cfg, _both) = crate::node::listing::tests::node();
+    node.start_knocker(&cfg);
+    let frames = Frames { node: &node };
+    let payload = json(&json!({"frame": {"t": "knock"}, "msg_id": "m-1", "knock_id": "none"}));
+    let ran = frames.knock_send_frame(&payload).await;
+    assert_eq!(ran, Ok(Ran::Failed("failed".into())));
+    node.stop().await;
 }
 
 /// A release the relay refused: not now (`internal`) waits, counted toward

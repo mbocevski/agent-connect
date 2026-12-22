@@ -236,9 +236,13 @@ where
             }
         }
     }
-    /// The outbox worker isn't on the node yet: its frame rows go out on
-    /// its next pass.
-    fn wake_outbox(&self) {}
+    /// Called in the transaction that queues the knock: woken once it
+    /// commits.
+    fn wake_outbox(&self) {
+        if let Some(node) = self.node.get() {
+            node.wake_outbox_after_commit();
+        }
+    }
     /// The node's knock timer, for a pass now.
     fn wake(&self) {
         if let Some(node) = self.node.get()
@@ -749,6 +753,27 @@ mod tests {
         assert!(matches!(sent, Err(RelayError::NotConnected(_))));
         host.wake();
         host.pulse();
+        node.stop().await;
+    }
+
+    /// Queuing a knock wakes the outbox once its transaction commits, never
+    /// before (the row wouldn't be found) nor for one that rolled back.
+    #[tokio::test]
+    async fn a_queued_knock_wakes_the_outbox_once_it_commits() {
+        let (_dir, node, _group, cfg, _both) = node();
+        let host = node.knocker_host(&cfg).unwrap();
+        let wakes = node.outbox_wakes();
+        let queue = |commit: bool| {
+            crate::after_commit::transaction(|| {
+                host.wake_outbox();
+                assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+                if commit { Ok(()) } else { Err("rolled back") }
+            })
+        };
+        assert!(queue(false).is_err());
+        assert_eq!(node.outbox_wakes(), wakes);
+        queue(true).unwrap();
+        assert_eq!(node.outbox_wakes(), wakes + 1);
         node.stop().await;
     }
 

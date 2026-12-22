@@ -578,6 +578,9 @@ impl Node {
         .map_err(|_| PyRuntimeError::new_err("the isolation is set once"))?;
         let spawn = TokioSpawn::new(rt().handle().clone());
         let _entered = rt().enter();
+        // Before the workers: a journalled or arriving Welcome that answers a
+        // knock of this node asks it.
+        node.start_knocker(&self.config);
         node.start(&spawn);
         node.start_listings(&self.config, &spawn)
             .map_err(|_| PyRuntimeError::new_err("the listings didn't start"))?;

@@ -749,8 +749,7 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         self.t.forget_group_later(group_id);
     }
 
-    /// Queue a row (`_enqueue`). The node runs no outbox worker yet, so
-    /// nothing wakes.
+    /// Queue a row (`_enqueue`), the outbox woken once it commits.
     fn enqueue(
         &self,
         kind: &str,

@@ -101,12 +101,6 @@ pub(super) fn stop_of(f: crate::inbound::Failure) -> Stop {
     }
 }
 
-/// A port not landed yet: the row waits for it.
-pub(super) fn seam(port: &'static str) -> Stop {
-    tracing::warn!(owner = port, "not_ported");
-    Stop::Transient
-}
-
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The time, unix seconds with milliseconds.
     fn now_f64(&self) -> f64 {
@@ -510,7 +504,7 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
     fn hit(&self, port: &'static str) {
         let mut first = lock(&self.seam);
         if first.is_none() {
-            let _ = seam(port);
+            tracing::warn!(owner = port, "not_ported");
             *first = Some(port);
         }
     }

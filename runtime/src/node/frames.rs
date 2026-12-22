@@ -12,7 +12,7 @@
 //! twice.
 
 use super::Node;
-use super::outbox::{seam, stop_of};
+use super::outbox::stop_of;
 use crate::commit::Refusal;
 use crate::frame::FrameHost;
 use crate::groups::GroupError;
@@ -49,9 +49,9 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameHost for Frames<'_, T, M> 
         Box::pin(self.node.outbox_request(frame, msg_id))
     }
 
-    /// The knocker's side: its port sends the knock.
-    fn knock_send_frame<'a>(&'a self, _: &'a Json) -> BoxFuture<'a, Result<Ran, Stop>> {
-        ready(Err(seam("knock send")))
+    /// A knock's row: the node's knocker sends it.
+    fn knock_send_frame<'a>(&'a self, payload: &'a Json) -> BoxFuture<'a, Result<Ran, Stop>> {
+        Box::pin(self.node.knock_send_frame(payload))
     }
 
     fn refused(&self, seq: i64, code: &str) -> Refused {

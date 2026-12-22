@@ -312,7 +312,7 @@ pub struct Node<T: Transport, M: Timer> {
     inbound: inbound::InboundState,
     events: events::EventsState,
     /// Queueing's wake-ups of the outbox.
-    send: send::SendState,
+    send: Arc<send::SendState>,
     /// The outbox worker's scheduling.
     outbox: outbox::OutboxState,
     /// The freshness timer ([`Node::fresh_worker`]).
@@ -637,7 +637,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             running: watch::Sender::new(0),
             inbound: inbound::InboundState::new(frames_in),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
-            send: send::SendState::default(),
+            send: Arc::default(),
             outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),
             fresh: fresh::FreshState::default(),
             introductions: Arc::new(Mutex::new(crate::introductions::Introductions::new())),
