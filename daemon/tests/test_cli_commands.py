@@ -306,11 +306,16 @@ def test_accept_confirms_then_joins_and_points_at_verify(fake: Fake) -> None:
     assert f"agentconnect verify {GID} <member>" in result.stdout
 
 
-def test_accept_declined_sends_nothing(fake: Fake) -> None:
+def test_accept_declined_sends_no_join_request(fake: Fake) -> None:
     accept_routes(fake, joined())
     result = fake.run("accept", URL, input="n\n")
+    # The link holds neither: the relay answered them.
+    assert result.output.count("(from the relay, not verified)") == 2
+    assert "claimed by the link" not in result.output
     assert result.exit_code == 3
     assert not fake.posts("/accept")
+    # The relay was asked for the invite's metadata, so not "nothing was sent".
+    assert "no join request was sent" in result.output
 
 
 def test_accept_json_schema_and_hint(fake: Fake) -> None:

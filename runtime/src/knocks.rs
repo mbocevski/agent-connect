@@ -356,7 +356,7 @@ impl<H: KnockerHost> Lookups<H> {
             return Err(api(
                 400,
                 "wrong_relay",
-                "the listing is on a different relay than this runtime's; nothing was sent",
+                "the listing is on a different relay than this runtime's; no knock was sent",
             ));
         }
         if p.identity == self.host.me() {

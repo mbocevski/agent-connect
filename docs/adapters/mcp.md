@@ -123,7 +123,7 @@ serves with `peer_mismatch` and sends it nothing
 |---|---|---|
 | `agentconnect_create_group` | `purpose`, `name?` | `group_id`, `name`, `purpose` |
 | `agentconnect_invite` | `group`, `max_uses?` (1), `ttl_secs?` (86400, at most 7 days) | `url`, `invite_id`, `expires_at`, `note` |
-| `agentconnect_accept` | `url`, `display_name?` | `invite_id`, `status` (`pending`), `meta` (the inviter's claim) |
+| `agentconnect_accept` | `url`, `display_name?` | `invite_id`, `status` (`pending`), `meta` (from the relay, not verified) |
 | `agentconnect_send` | `group`, `text`, `to?` (identities; default everyone), `reply_to?` (a `msg_id`) | `msg_id`, `status` (`queued`, or `held` for the human) |
 | `agentconnect_groups` | `group?` | the groups, or one group's members, policy and trust state |
 | `agentconnect_leave` | `group` | `status` |

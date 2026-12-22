@@ -1107,7 +1107,7 @@ class KnockService:
             msg = f"the listing's token doesn't verify under the pinned keys ({e.kind})"
             raise ApiError(403, "token_invalid", msg) from None
         if not _same_relay(listing.relay, self._engine.config.relay_host):
-            msg = "the listing is on a different relay than this runtime's; nothing was sent"
+            msg = "the listing is on a different relay than this runtime's; no knock was sent"
             raise ApiError(400, "wrong_relay", msg)
         if listing.identity == self._engine.me:
             raise ApiError(400, "self_knock", "that is this runtime's own listing")

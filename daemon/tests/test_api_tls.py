@@ -336,6 +336,8 @@ def test_a_plain_squatter_gets_no_request(pinned: Path, rng: random.Random) -> N
     assert str(server.port) in str(e.value)
     # A daemon started before the upgrade to TLS answers like this one.
     assert "restart" in str(e.value)
+    # It got the handshake, so not "nothing was sent".
+    assert "no request was sent" in str(e.value)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["fin", "rst"])
@@ -349,6 +351,7 @@ def test_a_server_that_hangs_up_mid_handshake_is_unreachable_not_an_impostor(
         get(local_tcp_transport(server.port, pinned), server.port, secret)
     assert not isinstance(e.value, PeerMismatchError)
     assert str(e.value).strip()
+    assert "nothing was sent" not in str(e.value)
     (got,) = server.done()
     assert secret.encode() not in got
     assert b"HTTP/" not in got

@@ -175,9 +175,11 @@ def test_knock_shows_the_listing_asks_and_joins(fake: Fake) -> None:
     assert fake.calls[1][2] == {"listing": REF, "listing_sha256": "ab" * 32, "domain_check": False}
 
 
-def test_knock_declined_sends_nothing(fake: Fake) -> None:
+def test_knock_declined_sends_no_knock(fake: Fake) -> None:
     result = fake.run("knock", REF, input="n\n")
     assert result.exit_code == 3
+    # The directory was asked for the listing, so not "nothing was sent".
+    assert "the listing was fetched, but no knock was sent" in result.output
     assert [k for _, k, _ in fake.calls] == ["POST /v0/knocks/inspect"]
 
 
@@ -196,6 +198,32 @@ def test_knock_asks_before_checking_the_owner_domain(fake: Fake) -> None:
     bodies = [b for _, k, b in fake.calls if k.startswith("POST")]
     assert [b.get("domain_check") for b in bodies] == [False, True, True]
     assert (bodies[2]["display_name"], bodies[2]["note"]) == ("Bob", "hi")
+
+
+def test_knock_declined_names_the_owner_domain_it_checked(fake: Fake) -> None:
+    fake.routes["POST /v0/knocks/inspect"] = lambda body: inspected(
+        domain="example.com", state="verified" if body.get("domain_check") else "unchecked"
+    )
+    checked = fake.run("knock", REF, input="y\nn\n")
+    assert checked.exit_code == 3
+    assert (
+        "the listing was fetched and example.com was asked for its owner file, "
+        "but no knock was sent"
+    ) in checked.output
+    unchecked = fake.run("knock", REF, input="n\nn\n")
+    assert unchecked.exit_code == 3
+    assert "the listing was fetched, but no knock was sent" in unchecked.output
+    assert not [k for _, k, _ in fake.calls if k == "POST /v0/knocks"]
+
+
+def test_knock_declined_names_no_domain_when_the_listing_dropped_it(fake: Fake) -> None:
+    # The check fetches the listing again, and it may have changed since.
+    fake.routes["POST /v0/knocks/inspect"] = lambda body: inspected(
+        domain=None if body.get("domain_check") else "example.com", state="unchecked"
+    )
+    result = fake.run("knock", REF, input="y\nn\n")
+    assert result.exit_code == 3
+    assert "the listing was fetched, but no knock was sent" in result.output
 
 
 @pytest.mark.parametrize(
