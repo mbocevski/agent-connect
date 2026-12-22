@@ -5,12 +5,15 @@
 //! transaction that doesn't commit takes the core's group with it, so no
 //! group is left, epoch secrets and all, that no record reaches.
 
+use std::sync::Arc;
+
 use agentconnect_core::GroupPolicy;
 
 use super::super::Node;
 use super::super::groups::GroupsHost;
 use super::super::tx::InTx;
 use super::{Caller, Stop};
+use crate::after_commit;
 use crate::errors::ApiError;
 use crate::group_routes::{CreateCall, create_request};
 use crate::groups;
@@ -47,9 +50,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// identity's display name) and queues the relay's `group.create` frame.
     /// If that transaction doesn't commit, the core's group is deleted too.
     ///
-    /// The freshness timer isn't on the node yet; once it is, a created
-    /// group wakes it (its policy may set freshness), as the Python's
-    /// `freshness.wake()` does.
+    /// Once it commits, the group wakes the freshness timer (its policy may
+    /// set freshness), as the Python's `freshness.wake()` does.
     ///
     /// # Errors
     ///
@@ -109,7 +111,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // with it.
         let held = self.databases();
         let made = gid.clone();
-        crate::after_commit::on_rollback(Box::new(move || {
+        after_commit::on_rollback(Box::new(move || {
             let Some(databases) = held else {
                 return;
             };
@@ -163,6 +165,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         t.stored(|tx| outbox::enqueue(tx, "frame", None, &payload, now).map(drop))
             .map_err(stored)?;
         t.wake_outbox();
+        let wake = Arc::clone(&self.fresh.wake);
+        after_commit::after_commit(Box::new(move || wake.notify_one()));
         tracing::info!(group = %crate::log::hid_str(Some(&group_id)), "group_created");
         Ok(json_object! {"group_id": group_id.as_str()})
     }

@@ -19,6 +19,7 @@ use agentconnect_core::succession::SuccessionVote;
 use super::super::deliveries::drop_waiting_from;
 use super::super::introductions::IntroHost;
 use super::super::tx::InTx;
+use crate::after_commit::after_commit;
 use crate::floor::register as floor;
 use crate::introductions::{self, IntroductionsHost as _, Leaf as IntroLeaf};
 use crate::node::floor as node_floor;
@@ -476,10 +477,14 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
         )
     }
 
-    /// A hint to look again, not state: no knock worker runs on the node
-    /// yet, and the one the knocks port brings scans when it starts
-    /// ("knocks").
-    fn wake_knocks(&mut self) {}
+    /// The node's knock timer, which ends the rules' connections, once the
+    /// route's transaction commits: a change rolled back wakes nothing. One
+    /// not started yet looks when it starts.
+    fn wake_knocks(&mut self) {
+        if let Some(knocks) = self.host.t.node.owner_knocks().cloned() {
+            after_commit(Box::new(move || knocks.wake()));
+        }
+    }
 }
 
 /// The floor register's host for the grant route: the route's transaction
