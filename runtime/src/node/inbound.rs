@@ -1015,8 +1015,9 @@ mod tests {
         }
     }
 
-    /// An open invite of `group`, and a stranger's join request on it.
-    fn join_request(node: &crate::node::outbox::tests::Memory, group: &str) -> Value {
+    /// An open invite of `group`, by its id, and a stranger's join request
+    /// on it.
+    fn join_request(node: &crate::node::outbox::tests::Memory, group: &str) -> (String, Value) {
         use crate::store::invites::{self, NewInvite};
         use agentconnect_core::{Rng, encoding::b64, invite::InviteSecret};
 
@@ -1058,9 +1059,10 @@ mod tests {
         )
         .unwrap();
         let request = joiner.create_join_request(&secret, "Jo").unwrap();
-        json!({"v": 0, "kind": "join_request", "sender": mailbox,
+        let env = json!({"v": 0, "kind": "join_request", "sender": mailbox,
             "msg_id": b64(&rng.array::<16>().unwrap()),
-            "ct": b64(&request.to_json().unwrap())})
+            "ct": b64(&request.to_json().unwrap())});
+        (invite_id, env)
     }
 
     /// A frame whose handling panics is no longer being handled: it counts
@@ -1100,7 +1102,7 @@ mod tests {
             Arc::new(transport),
         );
         let node: Arc<Memory> = Arc::new(node);
-        let env = join_request(&node, &group);
+        let (invite_id, env) = join_request(&node, &group);
         let recorded = || {
             query(&node, "SELECT state FROM inbox")
                 .into_iter()
@@ -1147,6 +1149,13 @@ mod tests {
         counted(&node, (queued, queued)).await;
         assert_eq!(recorded(), [SqlValue::Text("failed".into())]);
         assert_eq!(node.acks_sent(), acks + 1, "failed alone, acked");
+        // It admitted nobody, so the invite keeps its secret.
+        keys.armed.store(false, Ordering::SeqCst);
+        assert_eq!(
+            query(&node, "SELECT 1 FROM approvals"),
+            Vec::<Vec<_>>::new()
+        );
+        assert!(node.keys().delete(&format!("invite/{invite_id}")).unwrap());
         node.stop().await;
     }
 
