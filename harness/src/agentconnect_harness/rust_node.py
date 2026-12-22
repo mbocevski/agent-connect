@@ -606,6 +606,16 @@ class RustNode:
     # SAS is the human's (SPEC 11): every one of these calls goes through the
     # human's routes with the human token, as a person would.
 
+    async def set_safety(
+        self, group_id: str, changes: dict[str, Any], sender: str | None = None
+    ) -> None:
+        """The human changes the group's safety policy, for ``sender`` only
+        when one is given; a refusal raises :class:`ApiCallError`."""
+        body: dict[str, Any] = {"set": changes}
+        if sender is not None:
+            body["sender"] = sender
+        await self.api("POST", f"/v0/groups/{group_id}/safety", body)
+
     async def remove_instances(
         self, group_id: str, identity: str, instances: list[str]
     ) -> dict[str, Any]:
