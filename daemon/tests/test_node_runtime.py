@@ -1,0 +1,200 @@
+"""The runtime over the Rust node (agentconnect.runtime.node), without a
+relay: what it adds to the node, and that it answers as the Python runtime
+does. The contract tests (contract.toml) run on both runtimes too."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import agentconnect.runtime as python
+from agentconnect.adapter import Adapter, RecordingAdapter
+from agentconnect.apiclient import ApiClient
+from agentconnect.clock import FakeClock, SystemClock
+from agentconnect.config import Config, ConfigError
+from agentconnect.identity import Seeded
+from agentconnect.keystore import DataDirLock, FileKeystore
+from agentconnect.runtime import DataDirLockedError, DeliveryQueue, IsolationError, Options
+from agentconnect.runtime.node import AgentApi, ApiError, Runtime
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    return Config(
+        relay_url="ws://127.0.0.1:1",
+        relay_host="127.0.0.1:1",
+        data_dir=tmp_path / "data",
+        keystore="file",
+        api_socket=tmp_path / "s.sock",
+    )
+
+
+@pytest.fixture
+def options(rng: random.Random) -> Options:
+    return Options(testing=Seeded(rng.getrandbits(63)))
+
+
+def made(config: Config, options: Options, *adapters: Adapter) -> Runtime:
+    return Runtime(config, adapters=adapters, clock=FakeClock(), options=options)
+
+
+def test_the_agent_api_is_the_python_runtimes() -> None:
+    """Same methods and parameters, but one: ``leave(human=True)`` is the
+    human's route, and this API holds the agent token only."""
+
+    def surface(api: type) -> dict[str, list[str]]:
+        return {
+            n: list(inspect.signature(f).parameters)
+            for n, f in inspect.getmembers(api, inspect.isfunction)
+            if not n.startswith("_")
+        }
+
+    want = surface(python.AgentApi)
+    want["leave"].remove("human")
+    assert surface(AgentApi) == want
+
+
+async def test_it_answers_as_the_python_runtime_does(
+    tmp_path: Path, config: Config, options: Options
+) -> None:
+    async def answers(rt: Any) -> dict[str, Any]:
+        gid = (await rt.agent.create_group("Ops", "Plan & ship?", require_verified=True))[
+            "group_id"
+        ]
+        sent = await rt.agent.send(gid, text="hello")
+        out = {
+            "status": rt.status(),
+            "groups": await rt.agent.list_groups(),
+            "group": await rt.agent.group_info(gid),
+            "sent": sent,
+            "safety": await rt.agent.safety(gid),
+            "policy": await rt.agent.set_policy(gid, require_verified=True),
+            "approvals": await rt.agent.approvals(),
+            "listing": await rt.agent.listing_status(),
+            "events": await rt.agent.events(0, gid),
+        }
+        refused = {}
+        for name, call in {
+            "relax": lambda: rt.agent.set_policy(gid, require_verified=False),
+            "unknown group": lambda: rt.agent.group_info("nope"),
+            "not an id": lambda: rt.agent.group_info("a/b?c"),
+            "human's kind": lambda: rt.agent.send(gid, text="x", kind="control.resume"),
+            "no moderator": lambda: rt.agent.grant_floor(gid, None),
+        }.items():
+            with pytest.raises(Exception) as e:  # noqa: PT011 (compared below)
+                await call()
+            reply = python.error_reply(e.value)
+            assert reply is not None, name
+            refused[name] = reply[:2]
+        return {"shapes": shape(out), "refused": refused}
+
+    old = config.with_overrides(data_dir=tmp_path / "old", api_socket=tmp_path / "o.sock")
+    async with python.Runtime(old, clock=FakeClock(), options=options) as rt:
+        want = await answers(rt)
+    async with made(config, options) as rt:
+        assert await answers(rt) == want
+
+
+def shape(value: Any) -> Any:
+    """The keys and the types of an answer: the values are each runtime's."""
+    if isinstance(value, dict):
+        return {k: shape(v) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        return [shape(v) for v in value]
+    return type(value).__name__
+
+
+async def test_the_separate_user_setup_is_checked_before_anything_is_written(
+    config: Config, options: Options
+) -> None:
+    loose = config.with_overrides(isolation=True, isolation_agent_users=("no-such-user-ac",))
+    with pytest.raises(IsolationError, match="no-such-user-ac"):
+        made(loose, options)
+    assert not config.data_dir.exists()
+
+
+async def test_a_held_directory_names_its_holder(config: Config, options: Options) -> None:
+    held = DataDirLock(config.data_dir, "daemon")
+    try:
+        with pytest.raises(DataDirLockedError, match=r"a daemon, pid \d+") as e:
+            made(config, options)
+        assert e.value.holder == "daemon"
+    finally:
+        held.release()
+    async with made(config, options) as rt:
+        me = rt.status()["identity"]
+        with pytest.raises(DataDirLockedError):
+            made(config, options)
+    async with made(config, options) as rt:
+        assert rt.status()["identity"] == me
+
+
+def test_a_lock_file_that_cannot_be_used_is_not_called_held(
+    config: Config, options: Options
+) -> None:
+    config.data_dir.mkdir(mode=0o700)
+    (config.data_dir / "other").touch(mode=0o600)
+    (config.data_dir / "daemon.lock").hardlink_to(config.data_dir / "other")
+    with pytest.raises(OSError, match="more than one link"):
+        made(config, options)
+
+
+async def test_the_tcp_port_and_a_hosts_own_adapter_name_reach_the_node(
+    config: Config, options: Options, unused_tcp_port: int
+) -> None:
+    """What a host sets on its Config the node reads; a default adapter that
+    is an in-process host's own, which no config file can name, is no error."""
+    own = config.with_overrides(api_tcp_port=unused_tcp_port, default_adapter="sdk")
+    async with made(own, options) as rt:
+        assert rt.api_address == f"https://127.0.0.1:{unused_tcp_port}"
+        assert rt.config is own
+
+
+@pytest.mark.parametrize("queue", [True, False])
+async def test_the_delivery_queue_is_served_when_it_is_registered(
+    config: Config, options: Options, queue: bool
+) -> None:
+    async with made(config, options, *([DeliveryQueue(FakeClock())] if queue else [])) as rt:
+        status, answer = rt._node.call(
+            "GET",
+            "/v0/deliveries",
+            token=rt.agent._token,
+            restricted_socket=False,
+        )
+        assert (status == 200) is queue, json.loads(answer)
+
+
+def test_what_the_node_cannot_take_is_refused_before_it_opens(
+    tmp_path: Path, config: Config, options: Options
+) -> None:
+    with pytest.raises(ValueError, match="adapter 'rec'"):
+        made(config, options, RecordingAdapter("rec"))
+    with pytest.raises(ValueError, match="keystore"):
+        Runtime(config, keystore=FileKeystore(tmp_path / "other"), options=options)
+    with pytest.raises(ValueError, match="clock"):
+        Runtime(config, clock=FakeClock())
+    assert not (config.data_dir / "daemon.lock").exists()
+
+
+def test_a_config_the_node_refuses_is_a_config_error(config: Config) -> None:
+    with pytest.raises(ConfigError, match="relay"):
+        Runtime(config.with_overrides(relay_url="", relay_host=""), clock=SystemClock())
+    DataDirLock(config.data_dir).release()
+
+
+async def test_the_socket_answers_as_the_api_in_process(config: Config, options: Options) -> None:
+    async with made(config, options) as rt:
+        gid = (await rt.agent.create_group("Ops"))["group_id"]
+        client = ApiClient(rt.config)
+        assert await asyncio.to_thread(
+            client.request, "GET", f"/v0/groups/{gid}"
+        ) == await rt.agent.group_info(gid)
+        with pytest.raises(ApiError) as e:
+            await rt.agent.leave("nope")
+        assert (e.value.status, e.value.code) == (404, "not_found")

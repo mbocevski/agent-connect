@@ -16,7 +16,7 @@ from typing import cast
 
 import pytest
 
-import agentconnect.runtime
+import agentconnect.runtime as python_runtime
 import agentconnect_core as ac
 from agentconnect.adapter import RecordingAdapter
 from agentconnect.apiclient import ApiClient
@@ -70,7 +70,6 @@ async def test_agent_sends_are_the_agents(
 
 
 async def test_a_create_whose_records_fail_leaves_no_core_group(
-    runtime_api: ModuleType,
     tmp_path: Path,
     rng: random.Random,
     fake_clock: FakeClock,
@@ -79,7 +78,7 @@ async def test_a_create_whose_records_fail_leaves_no_core_group(
     """A group the core created whose daemon records then fail is deleted
     from the core too: no MLS group, epoch secrets and all, is left that no
     record reaches."""
-    async with runtime(runtime_api, tmp_path, rng, fake_clock, serve_api=False) as rt:
+    async with runtime(python_runtime, tmp_path, rng, fake_clock, serve_api=False) as rt:
         engine = rt._engine
         real = engine.client
         made: list[bytes] = []
@@ -116,7 +115,7 @@ async def test_an_ignored_frame_is_logged_without_the_relays_text(
         def info(self, event: str, **fields: object) -> None:
             told.append((event, fields))
 
-    async with runtime(agentconnect.runtime, tmp_path, rng, fake_clock, serve_api=False) as rt:
+    async with runtime(python_runtime, tmp_path, rng, fake_clock, serve_api=False) as rt:
         monkeypatch.setattr(engine_module, "LOG", Log())
         for frame in (
             {"t": "error", "code": "rate_limited"},

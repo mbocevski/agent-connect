@@ -248,9 +248,10 @@ Moving the clock:
   The Python daemon waits on the loop's own time, so only a Rust node
   shows it.
 
-A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
-on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
-plugin marks it as it marks a file not yet wired.
+A contract test in `daemon/tests` runs on `rust` through
+`agentconnect.runtime.node`, the `Runtime` and `AgentApi` over the Rust
+node, and has to pass there: the plugin marks none of them. The surface runs
+no adapter but the delivery queue yet, and refuses any other.
 
 ## What covers the scenarios that stay off the node
 
