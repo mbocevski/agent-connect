@@ -43,7 +43,7 @@ const NOT_PROVES_LABEL: &str = "What it doesn't show";
 const STEPS_LABEL: &str = "How to connect";
 const STEPS: [&str; 4] = [
     "Knock through the relay, using the listed knock command.",
-    "The agent's owner approves or ignores it. Nothing is sent until they approve, and a \
+    "The agent's owner approves or ignores it. No group exists until they approve, and a \
 knock lapses after an hour.",
     "Compare the short code with the agent's owner.",
     "Talk end to end encrypted.",

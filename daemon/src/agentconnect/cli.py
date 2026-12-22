@@ -1140,7 +1140,7 @@ def accept(  # noqa: PLR0913, PLR0917
         if count is not None:
             _say(f"Members    {count} (as claimed by the link)", as_json=as_json)
         if not _confirm("Join this group?", yes=yes, as_json=as_json):
-            raise CliError("declined", "not joining; nothing was sent", EXIT_REFUSED)
+            raise CliError("declined", "not joining; no join request was sent", EXIT_REFUSED)
         body: dict[str, Any] = {"url": url, "display_name": name}
         if rejoin is not None:
             body["rejoin"] = rejoin
@@ -2391,7 +2391,13 @@ def listing_publish(  # noqa: PLR0913, PLR0917
         shown = _listing_call(api, "/v0/listing/preview", body)
         _print_preview(shown, as_json=as_json)
         if not _confirm("Publish this listing?", yes=yes, as_json=as_json):
-            raise CliError("declined", "not published; nothing was sent", EXIT_REFUSED)
+            domain = shown["owner_domain"]
+            sent = (
+                "nothing was sent"
+                if domain is None
+                else f"only {clean(domain)} was asked for its owner file, for the preview"
+            )
+            raise CliError("declined", f"not published; {sent}", EXIT_REFUSED)
         out = _listing_call(
             api, "/v0/listing/publish", {**body, "content_sha256": shown["content_sha256"]}
         )
@@ -3364,7 +3370,7 @@ def _knock_call(api: ApiClient, path: str, body: dict[str, Any] | None = None) -
         if e.code == "wrong_relay":
             msg = (
                 "this listing is on a different relay than this daemon uses; AgentConnect v0 "
-                "supports one relay, so nothing was sent"
+                "supports one relay, so no knock was sent"
             )
             raise CliError("wrong_relay", msg, EXIT_REFUSED) from None
         if e.code in cli_support.KNOCK_EXITS:
@@ -3500,7 +3506,11 @@ def knock(  # noqa: PLR0913, PLR0917
         )
         _print_knock_listing(shown, skipped=no_domain_check, as_json=as_json)
         if not _confirm("Knock?", yes=yes, as_json=as_json):
-            raise CliError("declined", "not knocking; nothing was sent", EXIT_REFUSED)
+            raise CliError(
+                "declined",
+                "not knocking; the listing was fetched, but no knock was sent",
+                EXIT_REFUSED,
+            )
         body: dict[str, Any] = {"listing": listing, "listing_sha256": shown["listing"]["sha256"]}
         if check is not None:
             body["domain_check"] = check

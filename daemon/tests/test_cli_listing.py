@@ -139,6 +139,20 @@ def test_publish_declined_publishes_nothing(fake: Fake) -> None:
     assert result.exit_code == 3
     assert [k for _, k, _ in fake.calls] == ["POST /v0/listing/preview"]
     assert fake.calls[0][2]["owner_domain"] == "example.com"
+    # The preview fetched the domain's owner file, so not "nothing was sent".
+    assert "not published; only example.com was asked for its owner file" in result.output
+    assert "nothing was sent" not in result.output
+
+
+def test_publish_declined_without_an_owner_domain_sent_nothing(fake: Fake) -> None:
+    fake.routes["POST /v0/listing/preview"] = {
+        **PREVIEW,
+        "owner_domain": None,
+        "owner_file_entry": None,
+    }
+    result = fake.run(*PUBLISH, *fake.files(), input="n\n")
+    assert result.exit_code == 3
+    assert "not published; nothing was sent" in result.output
 
 
 def test_publish_json_shape(fake: Fake) -> None:

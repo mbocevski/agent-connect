@@ -69,7 +69,7 @@ EXIT_CODES: tuple[tuple[int, str, str], ...] = (
         "EXIT_UNVERIFIED",
         "`knock`: the listing the directory served failed verification (signature, "
         "canonical form, the token under the pinned keys, another name's listing, or "
-        "older than one seen before). The directory may be lying; nothing was sent.",
+        "older than one seen before). The directory may be lying; no knock was sent.",
     ),
 )
 

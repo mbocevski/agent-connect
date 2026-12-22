@@ -175,9 +175,11 @@ def test_knock_shows_the_listing_asks_and_joins(fake: Fake) -> None:
     assert fake.calls[1][2] == {"listing": REF, "listing_sha256": "ab" * 32, "domain_check": False}
 
 
-def test_knock_declined_sends_nothing(fake: Fake) -> None:
+def test_knock_declined_sends_no_knock(fake: Fake) -> None:
     result = fake.run("knock", REF, input="n\n")
     assert result.exit_code == 3
+    # The directory was asked for the listing, so not "nothing was sent".
+    assert "the listing was fetched, but no knock was sent" in result.output
     assert [k for _, k, _ in fake.calls] == ["POST /v0/knocks/inspect"]
 
 

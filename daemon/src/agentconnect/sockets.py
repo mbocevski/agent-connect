@@ -375,7 +375,7 @@ class _Pinning:
     def refused(self, why: object) -> PeerMismatchError:
         return PeerMismatchError(
             f"the server on {HOST}:{self.port} did not prove it is the daemon (TLS with the "
-            f"certificate pinned in {self.token_dir}): {why}; nothing was sent"
+            f"certificate pinned in {self.token_dir}): {why}; no request was sent"
         )
 
     def handshake_failed(self, e: httpcore.ConnectError) -> Exception:
@@ -406,7 +406,7 @@ class _Pinning:
         if any(isinstance(c, _HANG_UPS) for c in chain):
             msg = (
                 f"the server on {HOST}:{self.port} closed the connection during the TLS "
-                "handshake; the daemon may be busy or restarting; nothing was sent"
+                "handshake; the daemon may be busy or restarting; no request was sent"
             )
             return httpcore.ConnectError(msg)
         return self.refused(_reason(chain[-1]))
