@@ -206,11 +206,15 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
         return any(m["identity"] == identity and m["verified"] for m in info["members"])
 
     assert verified(cast("RustNode", a), b.me)
+    # Read before the removal: b can see it before a has merged its own, and
+    # c, which reports below, has to be past it, or its leave is for an epoch
+    # that has ended.
+    before = a.epoch(gid)
     assert await a.remove_member(gid, b.me) == {"status": "removing"}
     await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "removed")
     # c proposes its leave in the epoch it is in: once it has merged b's
     # removal, as a has, or the proposal is another epoch's and dropped.
-    await cluster.settle(gid, a.epoch(gid))
+    await cluster.settle(gid, before + 1)
     assert await c.sas_mismatch(gid) == {"status": "left"}
     # The leave is committed from the group timer, which sleeps on the
     # test clock.
@@ -357,6 +361,9 @@ async def test_a_delivery_whose_adapter_raises_is_retried(cluster: Cluster) -> N
     await advance_until(cluster.advance, 1, lambda: adapter.texts(gid) == ["hi b"])
 
 
+# The longer limit is 30 moves of the clock, each with its pause: 7.5 s before
+# any work, too close to the usual limits.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize(("limit", "below"), [(30, 120), (300, 420)])
 async def test_a_delivery_is_cancelled_at_the_configured_handler_timeout(
     cluster: Cluster, limit: int, below: int
@@ -375,7 +382,7 @@ async def test_a_delivery_is_cancelled_at_the_configured_handler_timeout(
         await cluster.advance(seconds)
 
     try:
-        await advance_until(advance, 10, lambda: adapter.cancelled == 1)
+        await advance_until(advance, 10, lambda: adapter.cancelled == 1, within=30)
         assert limit <= waited < below
     finally:
         adapter.release.set()  # the retry returns, so the stop waits for nothing
