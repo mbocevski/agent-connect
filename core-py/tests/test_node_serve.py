@@ -189,6 +189,34 @@ async def test_a_test_nodes_timers_wait_for_its_clock(tmp_path: Path) -> None:
         await node.stop()
 
 
+async def test_a_test_nodes_next_wake_is_its_earliest_sleeper(tmp_path: Path) -> None:
+    """How far a test node's clock is from its earliest sleeper: none before
+    it starts; with a 5 s take waiting, at most 5 s; and once the clock has
+    moved that far, nothing waiting is due any more."""
+    node = _open(tmp_path / "data")
+    try:
+        assert node._next_wake_for_testing() is None
+        node.start(rules_active=False, serves_restricted=False, deliveries=True)
+        queue = node.delivery_queue()
+        taking = asyncio.ensure_future(queue.take(wait_secs=5.0))
+
+        async def waiting() -> None:
+            # The queue has no pulse to wait on: polled, as TESTING.md says.
+            while queue.waiting == 0:  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(waiting(), 5)
+        wake = node._next_wake_for_testing()
+        assert wake is not None
+        assert 0 < wake <= 5.0
+        node._advance_for_testing(wake)
+        after = node._next_wake_for_testing()
+        assert after is None or after > 0
+        taking.cancel()
+    finally:
+        await node.stop()
+
+
 async def test_a_seed_makes_the_same_identity(tmp_path: Path) -> None:
     """The same seed, the same identity; another seed, another. A node on
     the system clock can't be advanced."""
