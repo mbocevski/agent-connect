@@ -4,6 +4,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 _spec = importlib.util.spec_from_file_location(
     "coverage_transfer", Path(__file__).resolve().parents[1] / "coverage_transfer.py"
 )
@@ -160,8 +162,6 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
     }
     tests = dict.fromkeys(set(entries) - {"test_k.py::test_extra"} | {"test_k.py::test_new"}, "")
     assert cm.problems(entries, tests, rust, harness, tmp_path) == [
-        "test_k.py::test_new: not mapped (just coverage-map --write)",
-        "test_k.py::test_extra: no longer python_internal (just coverage-map --write)",
         "test_k.py::test_empty: covered by nothing",
         "test_k.py::test_missing: runtime/src/knocks.rs::gone isn't a Rust test, a harness "
         "scenario or a testdata case",
@@ -170,6 +170,10 @@ def test_the_check_names_each_problem(tmp_path: Path) -> None:
         "test_k.py::test_gap: gap without a note",
         "test_k.py::test_cli: rewrite without a note",
         "test_k.py::test_odd: unknown status 'done'",
+    ]
+    assert cm.unlisted(entries, tests) == [
+        "test_k.py::test_new: not in the map, so unreviewed",
+        "test_k.py::test_extra: no longer needs an entry",
     ]
     assert cm.counts(entries) == {
         "unreviewed": 1,
@@ -339,18 +343,61 @@ def test_the_harness_map_is_written_by_area_and_checks(tmp_path: Path) -> None:
     assert cm.harness_problems(files, tests, {}, {}) == []
 
 
-def test_the_harness_map_fails_on_what_is_missing_or_out_of_place(tmp_path: Path) -> None:
+def test_a_test_that_isnt_mapped_is_unreviewed_and_fails_nothing(tmp_path: Path) -> None:
     tests = _mapped("test_floor.py::test_one", "test_mcp.py::test_two")
     cm.write_harness(tests, {}, {}, out=tmp_path)
     files = cm.load_harness(tmp_path)
-    missing = cm.harness_problems({"mcp": files["mcp"]}, tests, {}, {})
-    assert missing == [f"test_floor.py::test_one: not mapped ({cm.WRITE})"]
-    moved = cm.harness_problems({"mcp": files["mcp"] | files["groups"]}, tests, {}, {})
-    assert moved == [f"test_floor.py::test_one: in mcp.toml, not in its area's file ({cm.WRITE})"]
-    gone = cm.harness_problems(files, _mapped("test_mcp.py::test_two"), {}, {})
-    assert gone == [f"test_floor.py::test_one: runs on the Rust node now, or is gone ({cm.WRITE})"]
-    new = cm.harness_problems(files, tests | _mapped("test_new.py::test_x"), {}, {})
-    assert new == ["test_new.py::test_x: its file has no area (add it to HARNESS_AREAS)"]
+    added = tests | _mapped("test_new.py::test_x")
+    assert cm.harness_problems(files, added, {}, {}) == []
+    listed = cm.harness_entries(files)
+    assert cm.unlisted(listed, added) == ["test_new.py::test_x: not in the map, so unreviewed"]
+    assert cm.counts(cm.current(listed, added))["unreviewed"] == 3
+
+
+def test_an_entry_of_a_test_that_is_gone_fails_nothing(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one", "test_mcp.py::test_two")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    files["groups"]["test_floor.py::test_one"] |= {
+        "status": "covered",
+        "covered_by": ["runtime/src/a.rs::gone"],
+    }
+    left = _mapped("test_mcp.py::test_two")
+    assert cm.harness_problems(files, left, {}, {}) == []
+    assert cm.unlisted(cm.harness_entries(files), left) == [
+        "test_floor.py::test_one: no longer needs an entry"
+    ]
+
+
+def test_cover_that_names_no_test_fails(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    files["groups"]["test_floor.py::test_one"] |= {
+        "status": "covered",
+        "covered_by": ["runtime/src/a.rs::gone"],
+    }
+    (found,) = cm.harness_problems(files, tests, {}, {})
+    assert "isn't a Rust test" in found
+
+
+def test_an_entry_in_two_files_fails(tmp_path: Path) -> None:
+    tests = _mapped("test_floor.py::test_one")
+    cm.write_harness(tests, {}, {}, out=tmp_path)
+    files = cm.load_harness(tmp_path)
+    (found,) = cm.harness_problems(files | {"mcp": files["groups"]}, tests, {}, {})
+    assert found == "test_floor.py::test_one: in groups.toml and mcp.toml"
+
+
+def test_a_file_with_no_area_is_written_unsorted(tmp_path: Path) -> None:
+    cm.write_harness(_mapped("test_new.py::test_x"), {}, {}, out=tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ["unsorted.toml"]
+
+
+def test_strict_demands_that_nothing_is_left(capsys: pytest.CaptureFixture[str]) -> None:
+    """The committed maps still have unreviewed scenarios."""
+    assert cm.main(["--strict"]) == 1
+    assert "still unreviewed or a gap" in capsys.readouterr().err
 
 
 def test_a_scenario_off_the_node_covers_nothing(tmp_path: Path) -> None:

@@ -28,14 +28,19 @@ tests as ``unreviewed`` and dropping those no longer ``python_internal``.
 An entry keeps its ``candidates`` too, so a write changes only the
 entries it adds or drops; ``--write --refresh-candidates`` suggests them
 again for every unreviewed entry.
-``--check`` (the default) fails if the file's tests aren't the
-classification's, if a status is unknown, if a ``covered`` entry names
-nothing or something that doesn't exist, or if a ``gap``, ``rewrite`` or
-``obsolete`` entry has no note; it prints the count of each status.
+``--check`` (the default) fails if a status is unknown, if a ``covered``
+entry names nothing or something that doesn't exist, or if a ``gap``,
+``rewrite`` or ``obsolete`` entry has no note; it prints the count of each
+status. A test that isn't in the map yet counts as ``unreviewed``, and an
+entry whose test is no longer ``python_internal`` is left aside: both are
+listed, and neither fails, so that adding or moving a test breaks no one
+else's change. ``--strict`` fails unless nothing is ``unreviewed`` or a
+``gap``: what must hold before the Python runtime is deleted.
 
 A second map does the same for the harness's scenarios that don't run on
 the Rust node: ``harness/tests/coverage-transfer/<area>.toml``, one file per
-area (``HARNESS_AREAS``). A scenario runs on the node when its file is
+area (``HARNESS_AREAS``; a file in none is written to ``unsorted.toml``). A
+scenario runs on the node when its file is
 marked ``rust_wired``, its ``hosts`` mark (if any) names ``rust`` and it has
 no ``rust_pending`` mark; every other ``test_*`` function has an entry, with
 ``why`` in place of ``reaches``. There, a harness scenario in ``covered_by``
@@ -67,6 +72,7 @@ HARNESS_OUT = ROOT / "harness" / "tests" / "coverage-transfer"
 #: The areas of the harness's map, each with its scenario files (without
 #: ``test_`` and ``.py``). Every file with a scenario that doesn't run on the
 #: Rust node is in exactly one.
+UNSORTED = "unsorted"
 HARNESS_AREAS = {
     "a2a": "a2a_facade a2a_group a2a_inbound task_requests unsolicited_task_updates",
     "delivery": (
@@ -430,10 +436,12 @@ def problems(
     harness: dict[str, set[str]],
     root: Path = ROOT,
 ) -> list[str]:
-    """Why the map is wrong, one line each; nothing when it is right."""
-    out = [f"{t}: not mapped ({WRITE})" for t in sorted(set(tests) - set(entries))]
-    out += [f"{t}: no longer python_internal ({WRITE})" for t in sorted(set(entries) - set(tests))]
+    """Why the listed tests' entries are wrong, one line each; nothing when
+    they are right."""
+    out: list[str] = []
     for test, e in entries.items():
+        if test not in tests:
+            continue  # its test is gone or moved: it claims nothing any more
         status, refs, note = e.get("status"), e.get("covered_by", []), e.get("note", "")
         if status not in STATUSES:
             out.append(f"{test}: unknown status {status!r}")
@@ -448,12 +456,26 @@ def problems(
                 "For an MLS fact, say what holds instead (\"the commit stays out of the group's "
                 'state until it is confirmed")'
             )
-        out += [
+        out.extend(
             f"{test}: {ref} isn't a Rust test, a harness scenario or a testdata case"
             for ref in refs
             if not resolves(ref, rust, harness, root)
-        ]
+        )
     return out
+
+
+def unlisted(entries: dict[str, Entry], tests: dict[str, str]) -> list[str]:
+    """What the map and the tests disagree on without it being wrong: the
+    tests with no entry, and the entries whose test is gone or moved."""
+    missing, gone = sorted(set(tests) - set(entries)), sorted(set(entries) - set(tests))
+    out: list[str] = [f"{t}: not in the map, so unreviewed" for t in missing]
+    out.extend(f"{t}: no longer needs an entry" for t in gone)
+    return out
+
+
+def current(entries: dict[str, Entry], tests: dict[str, str]) -> dict[str, Entry]:
+    """An entry for every test, the missing ones ``unreviewed``."""
+    return {t: entries.get(t, {"status": "unreviewed"}) for t in tests}
 
 
 def counts(entries: dict[str, Entry]) -> dict[str, int]:
@@ -472,6 +494,11 @@ def load_harness(out: Path = HARNESS_OUT) -> dict[str, dict[str, Entry]]:
     }
 
 
+def harness_entries(files: dict[str, dict[str, Entry]]) -> dict[str, Entry]:
+    """The harness map's files as one."""
+    return {test: e for listed in files.values() for test, e in listed.items()}
+
+
 def harness_problems(
     files: dict[str, dict[str, Entry]],
     tests: dict[str, str],
@@ -480,28 +507,16 @@ def harness_problems(
     root: Path = ROOT,
 ) -> list[str]:
     """Why the harness map is wrong, one line each."""
-    out = [
-        f"{t}: its file has no area (add it to HARNESS_AREAS)"
-        for t in sorted(tests)
-        if harness_area(t) is None
-    ]
-    entries: dict[str, Entry] = {}
+    seen: dict[str, str] = {}
+    out = []
     for area, listed in files.items():
-        out += [
-            f"{t}: in {area}.toml, not in its area's file ({WRITE})"
-            for t in listed
-            if t in tests and harness_area(t) != area
-        ]
-        entries |= listed
+        for test in listed:
+            if test in seen:
+                out.append(f"{test}: in {seen[test]}.toml and {area}.toml")
+            seen[test] = area
     # Only a scenario that runs on the node covers anything.
     on_node = {r: w for r, w in harness.items() if r.rsplit("/", 1)[-1] not in tests}
-    mapped = {t: w for t, w in tests.items() if harness_area(t) is not None}
-    out += [
-        f"{t}: runs on the Rust node now, or is gone ({WRITE})"
-        for t in sorted(set(entries) - set(tests))
-    ]
-    listed = {t: e for t, e in entries.items() if t in tests}
-    return out + problems(listed, mapped, rust, on_node, root)
+    return out + problems(harness_entries(files), tests, rust, on_node, root)
 
 
 def write_harness(
@@ -517,8 +532,12 @@ def write_harness(
     old = {test: e for listed in kept.values() for test, e in listed.items()}
     entries = generate(tests, old, pool, refresh_candidates=refresh_candidates, why="why")
     out.mkdir(parents=True, exist_ok=True)
-    for area in sorted(set(kept) | set(HARNESS_AREAS)):
-        mine = {t: e | {"area": area} for t, e in entries.items() if harness_area(t) == area}
+    for area in sorted({*kept, *HARNESS_AREAS, UNSORTED}):
+        mine = {
+            t: e | {"area": area}
+            for t, e in entries.items()
+            if (harness_area(t) or UNSORTED) == area
+        }
         path = out / f"{area}.toml"
         if mine:
             path.write_text(
@@ -533,34 +552,45 @@ def main(argv: list[str]) -> int:
     kept = tomllib.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {}
     scenarios = python_only_scenarios()
     rust, harness = rust_tests(), harness_tests()
+    strict = "--strict" in argv
     if argv in (["--write"], ["--write", "--refresh-candidates"]):
         refresh = "--refresh-candidates" in argv
         pool = rust | harness | vector_files()
         entries = generate(tests, kept, pool, refresh_candidates=refresh)
         OUT.write_text(render(entries), encoding="utf-8")
         write_harness(scenarios, load_harness(), pool, refresh_candidates=refresh)
-    elif argv in ([], ["--check"]):
+    elif argv in ([], ["--check"], ["--strict"], ["--check", "--strict"]):
         entries = kept
     else:
         print(
-            "usage: coverage_transfer.py [--check | --write [--refresh-candidates]]",
+            "usage: coverage_transfer.py [--check] [--strict] | --write [--refresh-candidates]",
             file=sys.stderr,
         )
         return 2
     files = load_harness()
+    listed = harness_entries(files)
     found = problems(entries, tests, rust, harness)
     found += harness_problems(files, scenarios, rust, harness)
     for line in found:
         print(line, file=sys.stderr)
     if found:
         print(
-            f"coverage-transfer: {len(found)} problem(s): fix covered_by and notes, or run {WRITE}",
+            f"coverage-transfer: {len(found)} problem(s): fix covered_by and notes",
             file=sys.stderr,
         )
-    print("daemon: " + ", ".join(f"{n} {status}" for status, n in counts(entries).items()))
-    listed = {test: e for area in files.values() for test, e in area.items()}
-    print("harness: " + ", ".join(f"{n} {status}" for status, n in counts(listed).items()))
-    return 1 if found else 0
+    for line in unlisted(entries, tests) + unlisted(listed, scenarios):
+        print(f"{line} ({WRITE})")
+    left = 0
+    for half, mapped in (
+        ("daemon", current(entries, tests)),
+        ("harness", current(listed, scenarios)),
+    ):
+        tally = counts(mapped)
+        left += tally["unreviewed"] + tally["gap"]
+        print(f"{half}: " + ", ".join(f"{n} {status}" for status, n in tally.items()))
+    if strict and left:
+        print(f"coverage-transfer: {left} test(s) still unreviewed or a gap", file=sys.stderr)
+    return 1 if found or (strict and left) else 0
 
 
 if __name__ == "__main__":

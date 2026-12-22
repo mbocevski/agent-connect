@@ -238,10 +238,14 @@ statuses and references are those of `daemon/tests/coverage-transfer.toml`
 (`scripts/coverage_transfer.py` explains them), except that a harness scenario
 covers one only if it runs on the node.
 
-`just coverage-map` fails when a scenario is missing from the map, and when a
-listed one is gone or runs on the node now. `just coverage-map --write` adds
-and drops entries and keeps what was reviewed. A new scenario file that runs
-off the node also needs an area, in the script's `HARNESS_AREAS`.
+`just coverage-map` fails when an entry's cover names a test that doesn't
+exist, or a status lacks what it needs. A scenario with no entry counts as
+unreviewed, and an entry whose scenario is gone or runs on the node now is
+left aside: both are listed and fail nothing, so a new scenario breaks no one
+else's change. `just coverage-map --write` adds and drops entries and keeps
+what was reviewed; a new file's area is set in the script's `HARNESS_AREAS`.
+`just coverage-map --strict` fails while anything is unreviewed or a gap, and
+must pass before the Python runtime is deleted.
 
 ## What the Rust runtime must hold to
 
