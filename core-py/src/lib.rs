@@ -51,6 +51,13 @@ create_exception!(
 
 create_exception!(
     _native,
+    CallInterruptedError,
+    PyRuntimeError,
+    "The node stopped while the call was under way: it may have taken effect."
+);
+
+create_exception!(
+    _native,
     SchemaTooNewError,
     PyRuntimeError,
     "A database is at a schema version newer than this runtime's."
@@ -2386,6 +2393,10 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "DataDirLockedError",
         m.py().get_type::<DataDirLockedError>(),
+    )?;
+    m.add(
+        "CallInterruptedError",
+        m.py().get_type::<CallInterruptedError>(),
     )?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;

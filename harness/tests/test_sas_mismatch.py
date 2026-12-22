@@ -10,6 +10,7 @@ from typing import Any, override
 
 import pytest
 
+import agentconnect_core as ac
 from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
 from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
@@ -147,6 +148,23 @@ async def _nothing_passes(a: Node, b: Node, gid: str, other: str, text: str) -> 
     assert refused.value.body["code"] == "not_found"
 
 
+def _reported(a: Node, gid: str, cut: str) -> asyncio.Future[Any]:
+    """The human's mismatch under way: a call in the process, or a request
+    over the node's socket."""
+    path = f"/v0/groups/{gid}/sas/mismatch"
+    if cut != "call":
+        return asyncio.ensure_future(a.api("POST", path, {}))
+    if not isinstance(a, RustNode):
+        return asyncio.ensure_future(a.sas_mismatch(gid))
+    native, token = a.native, a.token()
+    assert native is not None
+    return asyncio.ensure_future(
+        asyncio.to_thread(
+            lambda: native.call("POST", path, token=token, restricted_socket=False, body=b"{}")
+        )
+    )
+
+
 @pytest.mark.parametrize("cut", ["socket", "call", "crash"])
 async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     cluster: Cluster, malicious_relay: Proxy, cut: str
@@ -173,22 +191,7 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
         return [frame]
 
     malicious_relay(a).client_filters.append(hold)
-    path = f"/v0/groups/{gid}/sas/mismatch"
-    request: asyncio.Future[Any]
-    if cut == "call" and isinstance(a, RustNode):
-        native = a.native
-        assert native is not None
-        request = asyncio.ensure_future(
-            asyncio.to_thread(
-                lambda: native.call(
-                    "POST", path, token=a.token(), restricted_socket=False, body=b"{}"
-                )
-            )
-        )
-    elif cut == "call":
-        request = asyncio.ensure_future(a.sas_mismatch(gid))
-    else:
-        request = asyncio.ensure_future(a.api("POST", path, {}))
+    request = _reported(a, gid, cut)
     await asyncio.wait_for(held.wait(), 10)
     info = _info(a, gid)
     assert (info["status"], info["out_of_sync_reason"]) == ("left", "sas_mismatch")
@@ -208,7 +211,9 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
         stopping = asyncio.ensure_future(a.stop())
         await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, stopping.done)
         await stopping
-    await asyncio.gather(request, return_exceptions=True)
+    (answer,) = await asyncio.gather(request, return_exceptions=True)
+    if cut == "call" and isinstance(a, RustNode):
+        assert isinstance(answer, ac.CallInterruptedError), "dropped where it waited"
     if cut == "crash":
         await asyncio.to_thread(shutil.rmtree, data)
         await asyncio.to_thread(shutil.move, crashed, data)

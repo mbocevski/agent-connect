@@ -47,9 +47,11 @@ use serde_json::{Map, Value};
 use tokio::sync::{oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{DataDirLockedError, SchemaTooNewError};
+use self::calls::Calls;
+use crate::{CallInterruptedError, DataDirLockedError, SchemaTooNewError};
 
 pub(crate) mod adapters;
+mod calls;
 mod deliverable;
 mod queue;
 #[cfg(feature = "test-hooks")]
@@ -219,6 +221,8 @@ pub struct Node {
     /// The stop under way or done, once [`Node::stop`] began one: `true`
     /// once it ended. Its sender dropped without that is a stop that failed.
     stop: Mutex<Option<watch::Receiver<bool>>>,
+    /// The [`Node::call`]s under way, which the stop ends.
+    calls: Arc<Calls>,
     /// The timer, on the clock a test drives (`_open_for_testing`);
     /// `None` on the system's time.
     #[cfg(feature = "test-hooks")]
@@ -299,6 +303,7 @@ impl Opening<'_> {
             boundary: Mutex::new(None),
             router: Mutex::new(None),
             stop: Mutex::new(None),
+            calls: Calls::new(),
             #[cfg(feature = "test-hooks")]
             manual: None,
             #[cfg(feature = "test-hooks")]
@@ -711,6 +716,9 @@ impl Node {
     /// stays in the outbox for the next start. Stopping a stopped node does
     /// nothing.
     ///
+    /// Every [`Node::call`] still waiting ends first, before the flush, with
+    /// `CallInterruptedError`, and none begins from here on.
+    ///
     /// Cancelled, the awaitable ends at once, and the stop goes on without
     /// it: the rest of the flush is skipped, and every later step runs. So
     /// the databases may still be open and the data directory locked when a
@@ -748,6 +756,8 @@ impl Node {
         // It holds the node: gone now, so the stop's last reference is the
         // node's own.
         drop(lock(&self.router).take());
+        self.calls.stop();
+        let calls = Arc::clone(&self.calls);
         #[cfg(feature = "test-hooks")]
         let manual = self.manual.clone();
         let boundary = lock(&self.boundary).take();
@@ -756,6 +766,9 @@ impl Node {
         // stop dropped part way would leave the workers running and the
         // data directory locked.
         rt().spawn(async move {
+            // The calls before anything they use: one ended part way still
+            // has the node to let go of what it holds.
+            calls.ended().await;
             // The flush before the server: what the API answers meanwhile
             // is as true as before the stop.
             if let Some(node) = &node {
@@ -805,7 +818,11 @@ impl Node {
     /// route's answer, or `{code, message}` as the server writes a refusal.
     ///
     /// Raises `RuntimeError` when called from inside the binding's own
-    /// runtime, where waiting on it would deadlock.
+    /// runtime, where waiting on it would deadlock, and once the node is
+    /// stopped: that call never ran. Raises `CallInterruptedError`, a
+    /// `RuntimeError` too, when the node stops while the call waits. It ends
+    /// where it is: the relay may have its request, and what it wrote before
+    /// stays, so it may have taken effect.
     #[pyo3(signature = (method, target, *, token, restricted_socket, body=None))]
     fn call<'py>(
         &self,
@@ -823,7 +840,9 @@ impl Node {
             ));
         }
         let node = self.running()?;
+        let under_way = self.calls.begin().ok_or_else(stopped_error)?;
         let router = self.router(&node);
+        drop(node);
         let request = Call {
             method,
             target,
@@ -831,7 +850,20 @@ impl Node {
             restricted_socket,
             body: body.unwrap_or_default().to_vec(),
         };
-        let answer = py.detach(|| rt().block_on(routed(&router, request)));
+        let answer = py
+            .detach(move || {
+                let answer = rt().block_on(under_way.run(routed(&router, request)));
+                // It holds the node: gone before the call is off the count,
+                // which the stop waits for.
+                drop(router);
+                drop(under_way);
+                answer
+            })
+            .ok_or_else(|| {
+                CallInterruptedError::new_err(
+                    "the node stopped while the call was under way: it may have taken effect",
+                )
+            })?;
         Ok((
             answer.status,
             PyBytes::new(py, dumps(&answer.payload).as_bytes()),
@@ -929,9 +961,7 @@ impl Node {
     }
 
     fn running(&self) -> PyResult<Arc<Native>> {
-        lock(&self.node)
-            .clone()
-            .ok_or_else(|| PyRuntimeError::new_err("the node is stopped"))
+        lock(&self.node).clone().ok_or_else(stopped_error)
     }
 }
 
@@ -942,6 +972,10 @@ async fn stop_ended(mut ended: watch::Receiver<bool>) -> PyResult<()> {
         .await
         .map(drop)
         .map_err(|_| PyRuntimeError::new_err("the node's stop failed"))
+}
+
+fn stopped_error() -> PyErr {
+    PyRuntimeError::new_err("the node is stopped")
 }
 
 /// Stop `node` and wait until nothing holds it: its databases close and the
