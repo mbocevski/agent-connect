@@ -6,20 +6,37 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import sys
 import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+BRIDGE = Path(__file__).resolve().parents[1] / "src" / "bridge.py"
+
 
 def _bridge() -> ModuleType:
-    path = Path(__file__).resolve().parents[1] / "src" / "bridge.py"
-    spec = importlib.util.spec_from_file_location("agentconnect_core_test_bridge", path)
+    spec = importlib.util.spec_from_file_location("agentconnect_core_test_bridge", BRIDGE)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # No bytecode beside the source: `src/**/*` is what uv rebuilds the
+    # package for, so a new `.pyc` there has the next `uv run` reinstall it
+    # under the tests that are importing it.
+    writes = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = writes
     return module
+
+
+def test_loading_it_adds_nothing_to_the_package_sources() -> None:
+    cached = Path(importlib.util.cache_from_source(str(BRIDGE)))
+    cached.unlink(missing_ok=True)
+    _bridge()
+    assert not cached.exists()
 
 
 async def _handler() -> str:
