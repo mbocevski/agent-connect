@@ -16,6 +16,7 @@ class AgentConnectError(ValueError):
     kind: str
 
 class CoreError(Exception): ...
+class CallInterruptedError(RuntimeError): ...
 class DataDirLockedError(RuntimeError): ...
 class SchemaTooNewError(RuntimeError): ...
 
@@ -210,11 +211,12 @@ class Node:
         """Where the local API is served: the socket's path, or
         ``https://127.0.0.1:<port>``; ``None`` while it isn't served."""
     def stop(self, *, flush: float = 3.0) -> Awaitable[None]:
-        """Give queued sends up to ``flush`` seconds to go out while the
-        relay is connected, then stop the local API and the node, and
-        release the data directory. Cancelled, it ends at once and the stop
-        goes on in the background without the rest of the flush; another
-        ``stop()`` waits for the end of the one under way."""
+        """End every ``call`` still waiting, give queued sends up to
+        ``flush`` seconds to go out while the relay is connected, then stop
+        the local API and the node, and release the data directory. Cancelled, it
+        ends at once and the stop goes on in the background without the rest
+        of the flush; another ``stop()`` waits for the end of the one under
+        way."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,
@@ -228,7 +230,11 @@ class Node:
         """One local-API request on the node, as a client on its socket
         sends it, through the server's head parsing and the router: who a
         route lets in is the router's table's alone. Answers ``(status,
-        json)``."""
+        json)``.
+
+        Raises ``CallInterruptedError`` when the node stops while the call
+        waits: it may have taken effect. Raises plain ``RuntimeError`` once
+        the node is stopped: that call never ran."""
 
 @final
 class DeliveryQueue:

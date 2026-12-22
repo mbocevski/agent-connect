@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentconnect_core as core;
@@ -28,6 +28,7 @@ use agentconnect_core::{DbKey, EncryptedDb, Group, MemoryStore, SqliteStore};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt as _;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use zeroize::Zeroizing;
 
@@ -47,6 +48,13 @@ create_exception!(
     DataDirLockedError,
     PyRuntimeError,
     "Another runtime holds the data directory."
+);
+
+create_exception!(
+    _native,
+    CallInterruptedError,
+    PyRuntimeError,
+    "The node stopped while the call was under way: it may have taken effect."
 );
 
 create_exception!(
@@ -710,9 +718,20 @@ struct Client {
 /// Runs `$body` with the client's core client and group cache, under the
 /// state lock and `catch_unwind`. A panic drops the cached groups (they are
 /// reloaded from storage) and is raised as `CoreError`.
+///
+/// Inside `py.detach` as it is; a caller that holds the GIL passes its `py`,
+/// so that it lets the GIL go while it waits for the lock. The error is made
+/// once the lock is free: making one takes the GIL, which another thread may
+/// hold.
 macro_rules! with_client {
-    ($self:ident, |$c:ident, $groups:ident| $body:expr) => {{
-        let mut guard = $self.lock();
+    ($self:ident, |$c:ident, $groups:ident| $body:expr) => {
+        with_client!(@under $self.lock(), |$c, $groups| $body)
+    };
+    ($self:ident, $py:ident, |$c:ident, $groups:ident| $body:expr) => {
+        with_client!(@under $self.lock_attached($py), |$c, $groups| $body)
+    };
+    (@under $guard:expr, |$c:ident, $groups:ident| $body:expr) => {{
+        let mut guard = $guard;
         let result = catch_unwind(AssertUnwindSafe(|| -> CoreResult<_> {
             let State {
                 inner,
@@ -723,12 +742,13 @@ macro_rules! with_client {
                 Inner::Sqlite($c) => $body,
             }
         }));
+        if result.is_err() {
+            guard.groups.clear();
+        }
+        drop(guard);
         match result {
             Ok(r) => r.map_err(err),
-            Err(_) => {
-                guard.groups.clear();
-                Err(panicked())
-            }
+            Err(_) => Err(panicked()),
         }
     }};
 }
@@ -841,11 +861,24 @@ fn event<'py>(py: Python<'py>, e: &Event) -> PyResult<Bound<'py, PyDict>> {
 }
 
 impl Client {
-    /// The state lock. Bodies run under `catch_unwind`, so the lock is not
-    /// poisoned by core panics; if it ever is, the cache is dropped and the
-    /// state reused.
+    /// The state lock, for a thread without the GIL. Bodies run under
+    /// `catch_unwind`, so the lock is not poisoned by core panics; if it ever
+    /// is, the cache is dropped and the state reused.
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| {
+        self.unpoisoned(self.state.lock())
+    }
+
+    /// [`Client::lock`], for a thread that holds the GIL: it lets the GIL go
+    /// while it waits.
+    fn lock_attached(&self, py: Python<'_>) -> MutexGuard<'_, State> {
+        self.unpoisoned(self.state.lock_py_attached(py))
+    }
+
+    fn unpoisoned<'a>(
+        &'a self,
+        locked: LockResult<MutexGuard<'a, State>>,
+    ) -> MutexGuard<'a, State> {
+        locked.unwrap_or_else(|poisoned| {
             let mut g = poisoned.into_inner();
             g.groups.clear();
             self.state.clear_poison();
@@ -940,23 +973,23 @@ impl Client {
 
     /// **Tests only**: panics inside the core while holding the client's
     /// state, to exercise panic recovery.
-    fn _panic_for_testing(&self) -> PyResult<()> {
-        with_client!(self, |_c, _g| panic_for_testing())
+    fn _panic_for_testing(&self, py: Python<'_>) -> PyResult<()> {
+        with_client!(self, py, |_c, _g| panic_for_testing())
     }
 
     #[getter]
-    fn identity(&self) -> PyResult<String> {
-        with_client!(self, |c, _g| Ok(c.instance().identity().to_owned()))
+    fn identity(&self, py: Python<'_>) -> PyResult<String> {
+        with_client!(self, py, |c, _g| Ok(c.instance().identity().to_owned()))
     }
 
     #[getter]
-    fn mailbox_id(&self) -> PyResult<String> {
-        with_client!(self, |c, _g| Ok(c.instance().mailbox_id()))
+    fn mailbox_id(&self, py: Python<'_>) -> PyResult<String> {
+        with_client!(self, py, |c, _g| Ok(c.instance().mailbox_id()))
     }
 
     #[getter]
-    fn instance_id_hex(&self) -> PyResult<String> {
-        with_client!(self, |c, _g| Ok(c.instance().cert().instance_id_hex()))
+    fn instance_id_hex(&self, py: Python<'_>) -> PyResult<String> {
+        with_client!(self, py, |c, _g| Ok(c.instance().cert().instance_id_hex()))
     }
 
     /// Creates a group with this instance as owner; returns the group id.
@@ -990,8 +1023,8 @@ impl Client {
 
     /// Creates an invite for `relay_host` valid for `ttl_secs`.
     #[pyo3(signature = (relay_host, ttl_secs=86_400))]
-    fn create_invite(&self, relay_host: &str, ttl_secs: u64) -> PyResult<Invite> {
-        with_client!(self, |c, _g| core::Invite::create(
+    fn create_invite(&self, py: Python<'_>, relay_host: &str, ttl_secs: u64) -> PyResult<Invite> {
+        with_client!(self, py, |c, _g| core::Invite::create(
             c.rng(),
             c.clock(),
             relay_host,
@@ -1177,8 +1210,8 @@ impl Client {
 
     /// A fresh door (SPEC §6.6.1) from this client's randomness (seeded
     /// under `_for_testing`).
-    fn generate_door(&self, expires_at: u64) -> PyResult<discovery::Door> {
-        with_client!(self, |c, _g| core::knock::Door::generate(
+    fn generate_door(&self, py: Python<'_>, expires_at: u64) -> PyResult<discovery::Door> {
+        with_client!(self, py, |c, _g| core::knock::Door::generate(
             c.rng(),
             expires_at
         ))
@@ -1199,7 +1232,7 @@ impl Client {
         extra: Vec<PyRef<'py, discovery::VerifiedKnock>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let extra: Vec<&core::knock::VerifiedKnock> = extra.iter().map(|k| &k.0).collect();
-        let out = with_client!(self, |c, groups| group(c, groups, group_id)?
+        let out = with_client!(self, py, |c, groups| group(c, groups, group_id)?
             .add_knocker_unchecked(c, &knock.0, &extra))?;
         commit_out(py, &out)
     }
@@ -1214,7 +1247,7 @@ impl Client {
         purpose: &str,
         group_id: &[u8],
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let id = with_client!(self, |c, groups| {
+        let id = with_client!(self, py, |c, groups| {
             let g = c.create_group_with_id_for_testing(name, purpose, group_id)?;
             let id = g.group_id().to_vec();
             groups.insert(id.clone(), g);
@@ -1225,8 +1258,9 @@ impl Client {
 
     /// **Tests only**: records a KeyPackageRef as used, as merging an Add
     /// of it would.
-    fn _mark_key_package_used_for_testing(&self, kp_ref: &[u8]) -> PyResult<()> {
-        with_client!(self, |c, _g| c.mark_key_package_used_for_testing(kp_ref))
+    fn _mark_key_package_used_for_testing(&self, py: Python<'_>, kp_ref: &[u8]) -> PyResult<()> {
+        with_client!(self, py, |c, _g| c
+            .mark_key_package_used_for_testing(kp_ref))
     }
 
     /// Deletes a lapsed (or joined) knock's KeyPackage private keys
@@ -1381,7 +1415,7 @@ impl Client {
     /// `group_id`, `key`, `welcome`, `context` and `event` (an event dict,
     /// or `None` for a Welcome).
     fn journal_pending<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let entries = with_client!(self, |c, _g| c.journal_pending())?;
+        let entries = with_client!(self, py, |c, _g| c.journal_pending())?;
         let out = PyList::empty(py);
         for e in &entries {
             let d = PyDict::new(py);
@@ -1402,30 +1436,41 @@ impl Client {
     /// key kept to recognise a redelivery). `group_id=None` for a Welcome
     /// entry. Returns whether the entry exists.
     #[pyo3(signature = (key, group_id=None))]
-    fn journal_consume(&self, key: &str, group_id: Option<&[u8]>) -> PyResult<bool> {
-        with_client!(self, |c, _g| c.journal_consume(group_id, key))
+    fn journal_consume(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        group_id: Option<&[u8]>,
+    ) -> PyResult<bool> {
+        with_client!(self, py, |c, _g| c.journal_consume(group_id, key))
     }
 
     /// Deletes consumed journal entries older than `before` (Unix seconds).
-    fn journal_purge(&self, before: u64) -> PyResult<u64> {
-        with_client!(self, |c, _g| c.journal_purge(before))
+    fn journal_purge(&self, py: Python<'_>, before: u64) -> PyResult<u64> {
+        with_client!(self, py, |c, _g| c.journal_purge(before))
     }
 
     /// **Tests only**: arm a core failpoint (`action` is `"error"` or
     /// `"panic"`) to fire `times` times.
     #[pyo3(signature = (name, action="error", times=1))]
-    fn _arm_failpoint_for_testing(&self, name: &str, action: &str, times: u32) -> PyResult<()> {
+    fn _arm_failpoint_for_testing(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        action: &str,
+        times: u32,
+    ) -> PyResult<()> {
         let action = match action {
             "error" => core::failpoint::Action::Error,
             "panic" => core::failpoint::Action::Panic,
             _ => return Err(bad_arg("action must be error or panic")),
         };
-        with_client!(self, |c, _g| c.failpoints().arm(name, action, times))
+        with_client!(self, py, |c, _g| c.failpoints().arm(name, action, times))
     }
 
     /// **Tests only**: disarm every core failpoint.
-    fn _clear_failpoints_for_testing(&self) -> PyResult<()> {
-        with_client!(self, |c, _g| {
+    fn _clear_failpoints_for_testing(&self, py: Python<'_>) -> PyResult<()> {
+        with_client!(self, py, |c, _g| {
             c.failpoints().clear();
             Ok(())
         })
@@ -1459,8 +1504,8 @@ impl Client {
     }
 
     /// A fresh nonce for a SAS run, from this client's RNG (SPEC §11.2).
-    fn sas_nonce(&self) -> PyResult<SasNonce> {
-        with_client!(self, |c, _g| core::SasNonce::generate(c.rng())).map(SasNonce::new)
+    fn sas_nonce(&self, py: Python<'_>) -> PyResult<SasNonce> {
+        with_client!(self, py, |c, _g| core::SasNonce::generate(c.rng())).map(SasNonce::new)
     }
 
     /// This instance's commitment for a run with `peer` in the group's
@@ -1472,15 +1517,17 @@ impl Client {
         peer: &str,
         nonce: &SasNonce,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let c = with_client!(self, |c, groups| group(c, groups, group_id)
+        let c = with_client!(self, py, |c, groups| group(c, groups, group_id)
             .map(|g| g.sas_commitment(c, peer, &nonce.nonce)))?;
         Ok(PyBytes::new(py, &c))
     }
 
     /// The code of a completed SAS run in `epoch` (SPEC §11.4): refused
     /// unless `epoch` is the group's current epoch.
+    #[allow(clippy::too_many_arguments)]
     fn sas_code(
         &self,
+        py: Python<'_>,
         group_id: &[u8],
         epoch: u64,
         own: &SasNonce,
@@ -1489,7 +1536,7 @@ impl Client {
         peer_nonce: &[u8],
     ) -> PyResult<Sas> {
         let peer_nonce = nonce32(peer_nonce)?;
-        with_client!(self, |c, groups| group(c, groups, group_id)?.sas_code(
+        with_client!(self, py, |c, groups| group(c, groups, group_id)?.sas_code(
             c,
             epoch,
             &own.nonce,
@@ -1508,24 +1555,24 @@ impl Client {
         py: Python<'py>,
         group_id: &[u8],
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let f = with_client!(self, |c, groups| group(c, groups, group_id)
+        let f = with_client!(self, py, |c, groups| group(c, groups, group_id)
             .map(|g| g.state_fingerprint_for_testing()))?;
         Ok(PyBytes::new(py, &f))
     }
 
-    fn epoch(&self, group_id: &[u8]) -> PyResult<u64> {
-        with_client!(self, |c, groups| group(c, groups, group_id)
+    fn epoch(&self, py: Python<'_>, group_id: &[u8]) -> PyResult<u64> {
+        with_client!(self, py, |c, groups| group(c, groups, group_id)
             .map(|g| g.epoch()))
     }
 
     fn members<'py>(&self, py: Python<'py>, group_id: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let ms = with_client!(self, |c, groups| group(c, groups, group_id)?.members())?;
+        let ms = with_client!(self, py, |c, groups| group(c, groups, group_id)?.members())?;
         members(py, &ms)
     }
 
     /// `ac_group_policy` as JCS JSON bytes.
     fn policy<'py>(&self, py: Python<'py>, group_id: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-        let p = with_client!(self, |c, groups| group(c, groups, group_id)?
+        let p = with_client!(self, py, |c, groups| group(c, groups, group_id)?
             .policy()?
             .to_json())?;
         Ok(PyBytes::new(py, &p))
@@ -1533,7 +1580,7 @@ impl Client {
 
     /// `ac_group_meta` as JCS JSON bytes.
     fn meta<'py>(&self, py: Python<'py>, group_id: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-        let m = with_client!(self, |c, groups| group(c, groups, group_id)?
+        let m = with_client!(self, py, |c, groups| group(c, groups, group_id)?
             .meta()?
             .to_json())?;
         Ok(PyBytes::new(py, &m))
@@ -1541,20 +1588,20 @@ impl Client {
 
     /// The identity of the member whose Welcome this client joined the group
     /// by (the Welcome's sender leaf, not a name it claimed), or None.
-    fn welcome_sender(&self, group_id: &[u8]) -> PyResult<Option<String>> {
-        with_client!(self, |c, _groups| Ok(c.welcome_sender(group_id)?))
+    fn welcome_sender(&self, py: Python<'_>, group_id: &[u8]) -> PyResult<Option<String>> {
+        with_client!(self, py, |c, _groups| Ok(c.welcome_sender(group_id)?))
     }
 
-    fn has_pending_commit(&self, group_id: &[u8]) -> PyResult<bool> {
-        with_client!(self, |c, groups| group(c, groups, group_id)
+    fn has_pending_commit(&self, py: Python<'_>, group_id: &[u8]) -> PyResult<bool> {
+        with_client!(self, py, |c, groups| group(c, groups, group_id)
             .map(|g| g.has_pending_commit()))
     }
 
     /// Whether ``commit``, byte for byte, is this instance's own commit that
     /// started the current epoch (merged on ``accepted`` or from its fan-out
     /// copy).
-    fn own_commit_merged(&self, group_id: &[u8], commit: &[u8]) -> PyResult<bool> {
-        with_client!(self, |c, groups| {
+    fn own_commit_merged(&self, py: Python<'_>, group_id: &[u8], commit: &[u8]) -> PyResult<bool> {
+        with_client!(self, py, |c, groups| {
             let g = group(c, groups, group_id)?;
             Ok(g.own_commit_merged(c, commit)?)
         })
@@ -1562,8 +1609,8 @@ impl Client {
 
     /// Whether a proposal (a leave) waits for the next commit: until then
     /// no application message can be sealed.
-    fn has_pending_proposals(&self, group_id: &[u8]) -> PyResult<bool> {
-        with_client!(self, |c, groups| group(c, groups, group_id)
+    fn has_pending_proposals(&self, py: Python<'_>, group_id: &[u8]) -> PyResult<bool> {
+        with_client!(self, py, |c, groups| group(c, groups, group_id)
             .map(|g| g.has_pending_proposals()))
     }
 
@@ -1617,7 +1664,7 @@ impl Client {
         py: Python<'py>,
         group_id: &[u8],
     ) -> PyResult<Bound<'py, PyList>> {
-        let ms = with_client!(self, |c, groups| group(c, groups, group_id)?
+        let ms = with_client!(self, py, |c, groups| group(c, groups, group_id)?
             .pending_leaves())?;
         members(py, &ms)
     }
@@ -1625,8 +1672,8 @@ impl Client {
     /// Raises the error `set_policy(group_id, policy)` would raise for this
     /// instance now, without building a commit; returns `None` if it would
     /// pass.
-    fn check_policy_change(&self, group_id: &[u8], policy: &[u8]) -> PyResult<()> {
-        with_client!(self, |c, groups| {
+    fn check_policy_change(&self, py: Python<'_>, group_id: &[u8], policy: &[u8]) -> PyResult<()> {
+        with_client!(self, py, |c, groups| {
             let p = core::GroupPolicy::from_json(policy)?;
             group(c, groups, group_id)?.check_policy_change(c, &p)
         })
@@ -1647,7 +1694,7 @@ impl Client {
         policy: Option<&[u8]>,
         meta: Option<&[u8]>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let out = with_client!(self, |c, groups| group(c, groups, group_id)?
+        let out = with_client!(self, py, |c, groups| group(c, groups, group_id)?
             .commit_unchecked(c, &adds, &remove_leaves, meta, policy))?;
         commit_out(py, &out)
     }
@@ -1663,7 +1710,7 @@ impl Client {
         remove_leaves: Vec<u32>,
         policy: Option<&[u8]>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let out = with_client!(self, |c, groups| {
+        let out = with_client!(self, py, |c, groups| {
             let votes = votes
                 .iter()
                 .map(|v| core::succession::SuccessionVote::from_json(v))
@@ -1798,14 +1845,14 @@ impl Client {
         Ok(d)
     }
 
-    fn discard_pending_commit(&self, group_id: &[u8]) -> PyResult<()> {
-        with_client!(self, |c, groups| group(c, groups, group_id)?
+    fn discard_pending_commit(&self, py: Python<'_>, group_id: &[u8]) -> PyResult<()> {
+        with_client!(self, py, |c, groups| group(c, groups, group_id)?
             .discard_pending_commit(c))
     }
 
     /// Deletes the group's local state.
-    fn delete_group(&self, group_id: &[u8]) -> PyResult<()> {
-        with_client!(self, |c, groups| {
+    fn delete_group(&self, py: Python<'_>, group_id: &[u8]) -> PyResult<()> {
+        with_client!(self, py, |c, groups| {
             group(c, groups, group_id)?;
             match groups.remove(group_id) {
                 Some(g) => g.delete(c),
@@ -2386,6 +2433,10 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "DataDirLockedError",
         m.py().get_type::<DataDirLockedError>(),
+    )?;
+    m.add(
+        "CallInterruptedError",
+        m.py().get_type::<CallInterruptedError>(),
     )?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;
