@@ -84,11 +84,17 @@ from agentconnect import log
 class Lines:
     def __init__(self):
         self.lines, self.seen = [], threading.Event()
+        self.accounted = 0  # flooded records written, and those said to be dropped
     def write(self, s):
         for line in s.splitlines():
             if line.startswith("{{"):
-                self.lines.append(json.loads(line))
-                if json.loads(line)["event"] in ("relay_error", "node_log_dropped"):
+                got = json.loads(line)
+                self.lines.append(got)
+                if got["event"] == "flooded":
+                    self.accounted += 1
+                elif got["event"] == "node_log_dropped":
+                    self.accounted += got["count"]
+                if got["event"] == "relay_error" or self.accounted >= 10_000:
                     self.seen.set()
     def flush(self):
         pass
@@ -136,10 +142,12 @@ def test_a_flood_while_the_host_holds_the_gil_never_blocks_the_node() -> None:
     """The node hands its records over without waiting for the host: a
     flood logged while the GIL is held completes, the oldest records are
     dropped, and once the writer runs it writes the newest and says how
-    many went."""
+    many went. The writer may take a batch during the flood, so it can say so
+    more than once."""
     lines = _forwarded("flood")
-    (told,) = [r for r in lines if r["event"] == "node_log_dropped"]
+    told = [r for r in lines if r["event"] == "node_log_dropped"]
     flooded = [r for r in lines if r["event"] == "flooded"]
-    assert told["level"] == "warning"
-    assert told["count"] == 10_000 - len(flooded) > 0
+    assert {r["level"] for r in told} == {"warning"}
+    dropped = sum(int(str(r["count"])) for r in told)
+    assert dropped == 10_000 - len(flooded) > 0
     assert flooded[-1]["note"] == "9999", "the newest are kept"
