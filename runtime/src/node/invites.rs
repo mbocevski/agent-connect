@@ -1393,6 +1393,33 @@ mod tests {
         );
     }
 
+    /// A housekeeping pass that fails (here a corrupt list of secrets kept
+    /// for later deletion) holds up neither the pending joins' check nor
+    /// the abandoning of the invites left registering.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_pass_still_checks_the_joins() {
+        let w = world();
+        let seen = (w.node.now_secs() - 120).to_string();
+        let (join, left) = connect_world(&w, &seen);
+        w.node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::kv::set(tx, crate::expire::KEPT_SECRETS, "x"))
+            .unwrap();
+        answer(&w, 200, json!({"status": "revoked"}));
+        answer(&w, 200, json!({}));
+        w.node.on_connected().await;
+        assert_eq!(
+            column(
+                &w,
+                &format!("SELECT status FROM joins WHERE invite_id = '{join}'")
+            ),
+            "failed"
+        );
+        assert_eq!(status(&w, &left).as_deref(), Some("revoked"));
+    }
+
     /// A check of the joins that fails (here a kept time that isn't one)
     /// is logged and holds up nothing after it: the invite an earlier run
     /// left registering is still abandoned, its secret gone.

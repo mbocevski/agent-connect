@@ -974,6 +974,40 @@ mod tests {
         assert_eq!(relay_text("internal", "down"), "internal: down");
     }
 
+    /// The runtime's own refusals carry the status of their code, a relay's
+    /// answer 502 with its code and `code: detail`, and any other failure
+    /// no answer of its own.
+    #[test]
+    fn errors_map_to_one_answer() {
+        let answer = |e: GroupError| match e {
+            GroupError::Refused(e) => Some((e.status, e.code, e.message)),
+            _ => None,
+        };
+        let own = |code: &str, message: &str| answer(refused(code, message)).unwrap();
+        assert_eq!(
+            own("not_found", "gone"),
+            (404, "not_found".into(), "gone".into())
+        );
+        assert_eq!(
+            own("something_new", "x"),
+            (409, "something_new".into(), "x".into())
+        );
+        let relayed = RelayError::Refused {
+            code: "rate_limited".into(),
+            detail: "slow".into(),
+            current_epoch: None,
+            retry_after: None,
+        };
+        assert_eq!(
+            answer(relay_refusal(&relayed)),
+            Some((502, "rate_limited".into(), "rate_limited: slow".into()))
+        );
+        assert_eq!(
+            answer(relay_refusal(&RelayError::NotConnected("closed".into()))),
+            None
+        );
+    }
+
     #[test]
     fn a_created_invite_never_shows_its_link() {
         let created = Created {

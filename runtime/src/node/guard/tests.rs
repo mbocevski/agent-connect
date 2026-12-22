@@ -228,6 +228,29 @@ fn a_group_is_paused_once_until_a_resume() {
     assert_eq!(queued(&node)[1]["reply_to"], json!(["m-3"]));
 }
 
+/// Every word this runtime sends in a control message of its own is a
+/// control word: the loop guard's pause reason, and what its adapters say
+/// they accept (their names aren't sent).
+#[test]
+fn every_word_this_code_sends_is_a_control_word() {
+    let (_dir, node, group) = node();
+    node.transact(None, |t| {
+        t.trip_loop_guard(&group, "m-1", "ac:v0:peer", 21, 20)
+    })
+    .unwrap();
+    let mut sent = vec![
+        queued(&node)[0]["body"]["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ];
+    sent.extend(crate::delivery::Capabilities::default().accepts);
+    assert_eq!(sent, ["loop_guard", "text", "data"]);
+    for word in sent {
+        assert!(crate::schemas::is_control_word(&word), "{word:?}");
+    }
+}
+
 /// A step that fails keeps nothing: neither its writes nor the events it
 /// raised, which are never told, while the transaction around it goes on
 /// and commits.
