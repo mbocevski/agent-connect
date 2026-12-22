@@ -25,6 +25,7 @@ use agentconnect_runtime::platform::{
     Clock, FakeClock, KeyStore, ManualTimer, MemoryKeyStore, NativeTransport, Spawn, SqlValue,
     Storage as _, TokioSpawn, TokioTimer,
 };
+use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -74,6 +75,17 @@ impl Tier {
     /// A node over a copy of the data-directory fixture, with its token
     /// files, and the directories the gate publishes to.
     fn new() -> Self {
+        Self::with(&[], |node| vec![node.delivery_queue()])
+    }
+
+    /// The same with each audience's event stream served.
+    fn streaming() -> Self {
+        Self::with(&["sse"], |node| {
+            vec![node.sse_hub(false), node.sse_hub(true)]
+        })
+    }
+
+    fn with(listed: &[&str], adapters: fn(&Arc<Native>) -> Vec<Arc<dyn Adapter>>) -> Self {
         let root = tempfile::tempdir().unwrap();
         for name in ["data", "agent", "tier", "run"] {
             std::fs::create_dir(root.path().join(name)).unwrap();
@@ -121,8 +133,8 @@ impl Tier {
         let node = Arc::new(node);
         // A group's view is served once the adapters run.
         let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
-        let queue: Vec<Arc<dyn Adapter>> = vec![node.delivery_queue()];
-        node.start_adapters(queue, Settings::default(), Vec::new(), &spawn)
+        let listed = listed.iter().map(|name| (*name).to_owned()).collect();
+        node.start_adapters(adapters(&node), Settings::default(), listed, &spawn)
             .unwrap();
         Self {
             root,
@@ -182,6 +194,13 @@ impl Tier {
     /// A group of the restricted tier's: made as the agent makes one, then
     /// marked as the tier's.
     async fn tier_group(&self) -> String {
+        let gid = self.group().await;
+        self.set_tier(&gid, true);
+        gid
+    }
+
+    /// A group of the main agent's.
+    async fn group(&self) -> String {
         let (status, made) = request(
             &self.main_socket(),
             &self.agent,
@@ -191,19 +210,36 @@ impl Tier {
         )
         .await;
         assert_eq!(status, 200, "{made}");
-        let gid = made["group_id"].as_str().unwrap().to_owned();
+        made["group_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Move the group into the restricted tier, or out of it.
+    fn set_tier(&self, gid: &str, tier: bool) {
         self.node
             .databases()
             .unwrap()
             .store()
             .transaction(|tx| {
                 tx.execute(
-                    "UPDATE groups SET tier = 1 WHERE group_id = ?",
-                    &[SqlValue::Text(gid.clone())],
+                    "UPDATE groups SET tier = ? WHERE group_id = ?",
+                    &[
+                        SqlValue::Integer(i64::from(tier)),
+                        SqlValue::Text(gid.to_owned()),
+                    ],
                 )
             })
             .unwrap();
-        gid
+    }
+
+    /// Raise an event of the group that both audiences may see.
+    fn raise(&self, gid: &str, identity: &str) {
+        let data = Json::Object(vec![(
+            "identity".to_owned(),
+            Json::String(identity.to_owned()),
+        )]);
+        self.node
+            .emit_event(Some(gid), "member_joined", Some(identity), &data)
+            .unwrap();
     }
 }
 
@@ -237,6 +273,81 @@ async fn request(
 
 async fn get(socket: &Path, token: &str, target: &str) -> (u16, Value) {
     request(socket, token, "GET", target, "").await
+}
+
+/// An event stream open on a socket.
+struct Events {
+    stream: UnixStream,
+    read: String,
+}
+
+impl Events {
+    /// Ask for one, `after` what was seen before: opened, or the refusal's
+    /// status and code.
+    async fn open(
+        socket: &Path,
+        token: &str,
+        target: &str,
+        after: Option<u64>,
+    ) -> Result<Self, (u16, String)> {
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        let resume = after.map_or_else(String::new, |id| format!("Last-Event-ID: {id}\r\n"));
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+             Accept: text/event-stream\r\n{resume}\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut events = Self {
+            stream,
+            read: String::new(),
+        };
+        let head = events.until("\r\n\r\n").await;
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        if status == 200 {
+            return Ok(events);
+        }
+        let mut body = std::mem::take(&mut events.read);
+        events.stream.read_to_string(&mut body).await.unwrap();
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        Err((status, answer["code"].as_str().unwrap().to_owned()))
+    }
+
+    /// What comes up to and with `end`.
+    async fn until(&mut self, end: &str) -> String {
+        loop {
+            if let Some(at) = self.read.find(end) {
+                let rest = self.read.split_off(at + end.len());
+                return std::mem::replace(&mut self.read, rest);
+            }
+            let mut buf = [0; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(10), self.stream.read(&mut buf))
+                .await
+                .expect("something comes")
+                .unwrap();
+            assert_ne!(n, 0, "the stream ended");
+            self.read.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+        }
+    }
+
+    /// The events up to the `member_joined` of `last`: each one's group and
+    /// the identity it names, and the last one's id.
+    async fn seen(&mut self, last: &str) -> (Vec<(String, String)>, u64) {
+        let mut seen = Vec::new();
+        loop {
+            let frame = self.until("\n\n").await;
+            let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name));
+            let Some(data) = field("data: ") else {
+                continue; // a comment that keeps the stream open
+            };
+            let data: Value = serde_json::from_str(data).unwrap();
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            let named = text(&data["data"]["identity"]);
+            seen.push((text(&data["group"]["id"]), named.clone()));
+            if named == last {
+                return (seen, field("id: ").unwrap().parse().unwrap());
+            }
+        }
+    }
 }
 
 fn mode(path: &Path) -> u32 {
@@ -417,4 +528,92 @@ async fn a_file_in_the_restricted_sockets_place_is_not_replaced() {
         std::fs::read_to_string(tier.tier_socket()).unwrap(),
         "not a socket"
     );
+}
+
+/// Each audience's stream carries its own groups' events and nothing of the
+/// other's, and a group moved out of the tier goes on in the main agent's
+/// stream alone, for a client that listens already and one that resumes.
+#[tokio::test]
+async fn each_audiences_stream_carries_only_its_own_groups() {
+    let tier = Tier::streaming();
+    let server = tier.serve();
+    let (ours, theirs) = (tier.group().await, tier.tier_group().await);
+    let (main, own) = (tier.main_socket(), tier.tier_socket());
+    let open = |socket, token, after| Events::open(socket, token, "/v0/events", after);
+    let mut agent = open(&main, &tier.agent, None).await.unwrap();
+    let mut restricted = open(&own, &tier.restricted, None).await.unwrap();
+    let pair = |gid: &str, who: &str| (gid.to_owned(), who.to_owned());
+
+    for (gid, who) in [
+        (&ours, "m1"),
+        (&theirs, "t1"),
+        (&ours, "m2"),
+        (&theirs, "t2"),
+    ] {
+        tier.raise(gid, who);
+    }
+    let (seen, _) = agent.seen("m2").await;
+    assert_eq!(seen, [pair(&ours, "m1"), pair(&ours, "m2")]);
+    let (seen, last) = restricted.seen("t2").await;
+    assert_eq!(seen, [pair(&theirs, "t1"), pair(&theirs, "t2")]);
+
+    tier.set_tier(&theirs, false);
+    tier.raise(&theirs, "moved");
+    let (seen, _) = agent.seen("moved").await;
+    assert_eq!(seen, [pair(&theirs, "moved")]);
+    // A group still in the tier marks the end of what its stream was given.
+    let still = tier.tier_group().await;
+    tier.raise(&still, "t3");
+    let (seen, _) = restricted.seen("t3").await;
+    assert_eq!(seen, [pair(&still, "t3")]);
+    // One OS user holds two streams at most: the agent's makes room as soon
+    // as the server has seen it close.
+    drop(agent);
+    let resumed = async {
+        loop {
+            match open(&own, &tier.restricted, Some(last)).await {
+                Err((503, _)) => tokio::task::yield_now().await,
+                opened => return opened.unwrap(),
+            }
+        }
+    };
+    let mut resumed = tokio::time::timeout(Duration::from_secs(10), resumed)
+        .await
+        .expect("a place is free");
+    let (seen, _) = resumed.seen("t3").await;
+    assert_eq!(seen, [pair(&still, "t3")]);
+    drop((restricted, resumed));
+    server.stop().await;
+}
+
+/// A stream is refused as any request is: by the socket for the other
+/// side's token, and as unknown for a group the tier doesn't have.
+#[tokio::test]
+async fn a_stream_opens_only_for_its_own_token_and_groups() {
+    let tier = Tier::streaming();
+    let server = tier.serve();
+    let (ours, theirs) = (tier.group().await, tier.tier_group().await);
+    let (main, own) = (tier.main_socket(), tier.tier_socket());
+    let of = |gid: &str| format!("/v0/events?group={gid}");
+    let all = "/v0/events".to_owned();
+    for (socket, token, target, refusal) in [
+        (&main, &tier.restricted, &all, (403, "peer_refused")),
+        (&own, &tier.agent, &all, (403, "peer_refused")),
+        (&own, &tier.human, &all, (403, "peer_refused")),
+        (&own, &tier.restricted, &of(&ours), (404, "not_found")),
+        (&main, &tier.agent, &of(&theirs), (404, "not_found")),
+    ] {
+        let refused = Events::open(socket, token, target, None).await.err();
+        let expected = (refusal.0, refusal.1.to_owned());
+        assert_eq!(refused, Some(expected), "{target}");
+    }
+    let mut one = Events::open(&own, &tier.restricted, &of(&theirs), None)
+        .await
+        .unwrap();
+    tier.raise(&tier.tier_group().await, "another");
+    tier.raise(&theirs, "t1");
+    let (seen, _) = one.seen("t1").await;
+    assert_eq!(seen, [(theirs, "t1".to_owned())]);
+    drop(one);
+    server.stop().await;
 }
