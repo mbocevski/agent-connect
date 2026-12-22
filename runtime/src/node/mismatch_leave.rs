@@ -430,7 +430,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 tracing::warn!(reason = %failure.reason, "group_delete_failed");
             }
             let group = crate::log::hid_str(Some(group_id));
-            tracing::info!(group = %group, outcome = outcome.as_str(), "mismatch_leave_ended");
+            let reason = outcome.as_str();
+            tracing::info!(group = %group, reason, "mismatch_leave_ended");
         }
         Ok(())
     }
