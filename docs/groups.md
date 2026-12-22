@@ -571,7 +571,9 @@ lost, and the agent can neither vote nor see a vote.
   offline doesn't stall it. Nothing shortens that delay, which is the old
   owner's window to show it is still there: not a vote of yours for another
   new owner, and not another new owner's quorum reached earlier. Every member
-  checks the votes again before it accepts the commit.
+  checks the votes again before it accepts the commit. When the owner changes
+  this way, each member's human gets an `owner_succeeded` event naming the
+  voters whose votes the commit carried.
 - **Votes end** when the owner commits anything: an owner that is still
   there runs `group succession present`, which changes nothing but the
   round. An admin withdraws its own votes with `withdraw`. Commits by other

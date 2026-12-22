@@ -1992,7 +1992,9 @@ Notes on the table:
   whether others accept the commit. What bounds a vote there is its round,
   which ends at the owner's next commit, and its `seq`, which ends when the
   voter withdraws. Each replacement (old and new owner) is committed on its
-  own, carrying only its votes. The daemon whose own vote completes the
+  own, carrying only its votes. A daemon that tells its human who voted for
+  a new owner names the voters of the votes the commit carried, not of the
+  votes it kept, which end with the commit's round. The daemon whose own vote completes the
   quorum for a replacement commits that replacement at once; another admin's
   daemon that sees a replacement reach the quorum, including one other than
   its own vote's, commits it only if no succession commit lands within a
