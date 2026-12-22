@@ -60,7 +60,7 @@ mod testing;
 mod timer;
 
 pub use deliverable::DeliverableCheck;
-pub use queue::DeliveryQueue;
+pub use queue::{DeliveryQueue, TakenBatch};
 use timer::NodeTimer;
 
 type Native = RustNode<NativeTransport, NodeTimer>;

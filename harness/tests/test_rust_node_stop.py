@@ -17,6 +17,18 @@ from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.relay import RelayProcess
 from agentconnect_harness.rust_node import RustNode
 
+type Taken = tuple[str, list[tuple[int, str]], bool]
+
+
+class Claimed:
+    """A take's batch, with what claiming it gives."""
+
+    def __init__(self, taken: Taken) -> None:
+        self.taken = taken
+
+    def claim(self) -> Taken:
+        return self.taken
+
 
 class StopFails:
     """A node whose stop raises."""
@@ -32,7 +44,7 @@ class NeverAnswers:
     def __init__(self) -> None:
         self.taking = asyncio.Event()
 
-    async def take(self, **_: Any) -> tuple[str, list[tuple[int, str]], bool]:
+    async def take(self, **_: Any) -> Claimed:
         self.taking.set()
         await asyncio.Event().wait()
         raise AssertionError  # never reached
@@ -60,19 +72,20 @@ async def test_a_failed_stop_still_ends_the_recorder(tmp_path: Path) -> None:
 
 
 class StopsBeforeTheAck:
-    """A node's delivery queue, whose node has stopped by the time a take
-    answers with messages: its ack is then refused."""
+    """A node's delivery queue, whose node stops once a take's messages are
+    claimed: their ack is then refused."""
 
     def __init__(self, node: RustNode, queue: ac.DeliveryQueue) -> None:
         self.node, self.queue = node, queue
 
-    async def take(self, **limits: Any) -> tuple[str | None, list[tuple[int, str]], bool]:
-        taken = await self.queue.take(**limits)
+    async def take(self, **limits: Any) -> Claimed:
+        batch = await self.queue.take(**limits)
+        taken = batch.claim()
         if taken[0]:
             native, self.node.native = self.node.native, None
             assert native is not None
             await native.stop()
-        return taken
+        return Claimed(taken)
 
     def ack(self, lease: str, delivery_ids: list[int]) -> list[int]:
         return self.queue.ack(lease, delivery_ids)
@@ -106,10 +119,10 @@ class RefusesTheAck:
     def __init__(self, node: RustNode, reason: str, *, stopping: bool) -> None:
         self.node, self.reason, self.stopping = node, reason, stopping
 
-    async def take(self, **_: Any) -> tuple[str, list[tuple[int, str]], bool]:
+    async def take(self, **_: Any) -> Claimed:
         if self.stopping:
             self.node.native = None
-        return "lease", [], False
+        return Claimed(("lease", [], False))
 
     def ack(self, _lease: str, _ids: list[int]) -> list[int]:
         raise RuntimeError(self.reason)

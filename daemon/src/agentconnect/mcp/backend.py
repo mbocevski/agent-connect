@@ -306,12 +306,14 @@ class HostBackend(_Routes):
 
     async def take(self, group: str | None, addressed_only: bool, wait_secs: float) -> Pulls:
         """From the queue itself, not its route: a take cancelled there
-        leases nothing."""
+        leaves nothing leased, also as its messages arrive."""
         if group is not None:
             await self.group_info(group)  # an unknown group is not_found, not silence
-        lease, items, more = await self.queue.take(
-            group, addressed_only=addressed_only, wait_secs=wait_secs
-        )
+        batch = await self.queue.take(group, addressed_only=addressed_only, wait_secs=wait_secs)
+        try:
+            lease, items, more = batch.claim()
+        except RuntimeError:  # its lease ran out before this ran: queued again
+            return Pulls("", [], more=False)
         return Pulls(lease, [Pulled(str(i), json.loads(payload)) for i, payload in items], more)
 
     async def ack(self, lease: str, delivery_ids: Sequence[str]) -> list[str]:

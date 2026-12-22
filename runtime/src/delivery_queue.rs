@@ -497,6 +497,24 @@ impl<M: Timer> DeliveryQueue<M> {
         held
     }
 
+    /// The ids of `delivery_ids` that `lease` still holds: none once it ran
+    /// out or the queue closed, and never one withdrawn or leased again.
+    #[must_use]
+    pub fn held_now(&self, lease: &str, delivery_ids: &[i64]) -> Vec<i64> {
+        if lease.is_empty() || self.closed.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let now = self.now();
+        let holders = lock(&self.holders);
+        let mut held = delivery_ids.to_vec();
+        held.retain(|d| {
+            holders
+                .get(d)
+                .is_some_and(|h| h.token == lease && h.ends > now)
+        });
+        held
+    }
+
     /// Take messages off the queue (a call returned them) and remember
     /// their keys as handled (`ack`). Only the ids `lease` holds, or held
     /// last if nobody leased them since: an id never leased, or leased

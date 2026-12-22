@@ -322,7 +322,13 @@ class RustNode:
         """Take what the node queues for its agent, record it and ack it,
         as an attached MCP session would, until the node stops."""
         while self._running():
-            lease, items, _more = await queue.take(wait_secs=TAKE_WAIT)
+            batch = await queue.take(wait_secs=TAKE_WAIT)
+            try:
+                lease, items, _more = batch.claim()
+            except RuntimeError as e:
+                if not str(e).endswith("no longer held"):
+                    raise
+                continue  # its lease ran out, or the node stopped meanwhile
             if not lease:
                 continue  # the wait ran out, or the queue closed
             for _, payload in items:
