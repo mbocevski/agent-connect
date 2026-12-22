@@ -271,7 +271,8 @@ class Node:
     def serve(self) -> None:
         """Serve the local API on the node's socket, once it started; on
         ``127.0.0.1:<api.tcp_port>`` over TLS with the pinned certificate
-        when the config sets a port."""
+        when the config sets a port. Raises ``OSError`` with the system's
+        ``errno`` for an address it can't bind."""
     @property
     def address(self) -> str | None:
         """Where the local API is served: the socket's path, or
