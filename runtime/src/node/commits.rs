@@ -498,6 +498,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         key: &str,
         env: &Json,
     ) -> Result<Json, CoreError> {
+        self.node
+            .failpoint("confirm", "before_core")
+            .map_err(|_| CoreError::Transient)?;
         let context = crate::journal::context(&value(env), false, None, None);
         let journaled = self
             .core(group_id, |c, g| {
@@ -604,7 +607,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     /// (`_await_earlier_frames`). Nothing is held while waiting.
     fn await_earlier_frames<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
         Box::pin(async move {
-            let (mark, _) = self.node.frames_counted();
+            let (mark, handled) = self.node.frames_counted();
+            if handled < mark {
+                self.node.failpoint("confirm", "waiting").map_err(stop_of)?;
+            }
             let until = self.node.clock.now() + Duration::from_secs_f64(CONFIRM_WAIT_SECS);
             loop {
                 let pulsed = self.node.pulsed();
@@ -636,6 +642,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
     fn finish<'a>(&'a self, env: &'a Json, summary: Json) -> BoxFuture<'a, Result<(), Stop>> {
         Box::pin(async move {
+            self.node
+                .failpoint("confirm", "after_core")
+                .map_err(stop_of)?;
             crate::receive::finish(self.node, &value(env), &value(&summary), false, "confirm")
                 .await
                 .map_err(stop_of)

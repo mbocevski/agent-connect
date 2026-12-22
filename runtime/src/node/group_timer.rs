@@ -122,9 +122,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 .and_then(|leaves| {
                     let timeout = self.transact(None, |t| {
                         let groups = super::groups::GroupsHost::new(t);
-                        super::apply::run_to_end(crate::groups::leave_timeout(&groups, gid))
-                            .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
-                            .map_err(|e| groups.failure(gid, e))
+                        let due =
+                            super::apply::run_to_end(crate::groups::leave_timeout(&groups, gid))
+                                .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
+                                .map_err(|e| groups.failure(gid, e))?;
+                        t.leave_timeout_failpoints(gid)?;
+                        Ok(due)
                     })?;
                     let succession = self.transact(None, |t| super::succession::check(t, gid))?;
                     Ok([leaves, timeout, succession])

@@ -295,6 +295,12 @@ class Node:
         """**Tests only**: the API server's sleeps waiting on its test
         clock: the certificate's renewal and each open connection's
         deadline."""
+    def _arm_node_failpoint_for_testing(self, name: str, action: str) -> None:
+        """**Tests only**: make the next pass of a failpoint fail
+        (``"raise"``), cut the node off (``"crash"``) or kill the process
+        (``"kill"``)."""
+    def _node_failpoints_fired_for_testing(self) -> list[str]:
+        """**Tests only**: the failpoints that fired, in order."""
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
         """**Tests only**: the state of the inbox row recorded under
         ``(sender, msg_id)``, or ``None``. A read only."""

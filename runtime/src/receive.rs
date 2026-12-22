@@ -884,6 +884,16 @@ pub trait Finishing {
     /// Any other failure.
     fn consume(&self, env: &Value) -> Result<(), Failure>;
 
+    /// The entry of a message finished on `path` is consumed: a failpoint
+    /// of the tests' (`<path>.after_consume`).
+    ///
+    /// # Errors
+    ///
+    /// A test's own.
+    fn consumed(&self, _path: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+
     /// Wake the delivery workers.
     fn wake_delivery(&self);
 
@@ -967,6 +977,7 @@ pub async fn finish<F: Finishing + ?Sized>(
         });
     }
     f.consume(env)?;
+    f.consumed(path)?;
     if state.as_deref() == Some("pending") {
         f.wake_delivery();
     }

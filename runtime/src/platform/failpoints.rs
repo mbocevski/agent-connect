@@ -13,6 +13,10 @@ pub enum Action {
     /// Panic: nothing in the runtime handles it, as if the process died
     /// there; the test starts the runtime again.
     Crash,
+    /// Kill the process (`SIGKILL`), where a test runs the node in one of
+    /// its own: what [`Action::Crash`] stands for.
+    #[cfg(unix)]
+    Kill,
 }
 
 /// An injected transient failure.
@@ -93,6 +97,13 @@ impl Failpoints for ArmedFailpoints {
         match action {
             Action::Error => Err(FailpointError(name.to_owned())),
             Action::Crash => panic!("simulated crash at failpoint {name}"),
+            #[cfg(unix)]
+            Action::Kill => {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &std::process::id().to_string()])
+                    .status();
+                panic!("not killed at failpoint {name}");
+            }
         }
     }
 }

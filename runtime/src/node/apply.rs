@@ -656,14 +656,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 msg_id,
                 max_turns: Cell::new(0),
             };
-            body(&applying).unwrap_or_else(|| {
+            let done = body(&applying).unwrap_or_else(|| {
                 tracing::error!(path, "transaction_body_suspended");
                 Err(Failure {
                     kind: Kind::Fails,
                     group_id: Some(group_id.to_owned()),
                     reason: "BodySuspendedError".into(),
                 })
-            })
+            })?;
+            t.failpoints(path)?;
+            Ok(done)
         })
     }
 

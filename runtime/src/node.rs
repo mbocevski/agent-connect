@@ -66,6 +66,7 @@ mod apply;
 #[allow(dead_code, reason = "the knocker's join calls send_capabilities, next")]
 mod capabilities;
 mod commits;
+mod crash;
 mod decide;
 mod deliveries;
 mod delivery_queue;
@@ -345,6 +346,9 @@ pub struct Node<T: Transport, M: Timer> {
     /// What a test says the check found, in place of `gate`'s.
     #[cfg(any(test, feature = "testing"))]
     isolation: std::sync::OnceLock<api::Isolation>,
+    /// The failpoints a test arms ([`Node::failpoint`]).
+    #[cfg(any(test, feature = "testing"))]
+    failpoints: crate::platform::ArmedFailpoints,
     /// Whether the rules that count for nothing here were told this start
     /// (`rules_inert_told`).
     rules_inert_told: std::sync::atomic::AtomicBool,
@@ -680,6 +684,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             gate,
             #[cfg(any(test, feature = "testing"))]
             isolation: std::sync::OnceLock::new(),
+            #[cfg(any(test, feature = "testing"))]
+            failpoints: crate::platform::ArmedFailpoints::new(),
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
