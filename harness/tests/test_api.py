@@ -836,11 +836,15 @@ HALF_OPEN = 80
 
 
 async def _until_closed(reader: asyncio.StreamReader) -> bytes:
-    """What the server sent before it closed the connection."""
-    try:
-        return await reader.read()
-    except ConnectionResetError:
-        return b""
+    """What the server sent before it closed the connection. A server that
+    closes with bytes still unread resets the connection after its answer, and
+    the stream then raises instead of giving up what it has: so read as it
+    comes, from before the close."""
+    sent = b""
+    with contextlib.suppress(ConnectionError):
+        while chunk := await reader.read(65536):
+            sent += chunk
+    return sent
 
 
 @pytest.mark.parametrize("over", OVER)
@@ -872,6 +876,7 @@ async def test_half_sent_connections_dont_keep_the_human_out(
             return await asyncio.open_unix_connection(str(unix.server.address))
 
     held = []
+    reads: list[asyncio.Task[bytes]] = []
     scopes = ("human", "agent", "human")
     try:
         for _ in range(HALF_OPEN):
@@ -879,6 +884,8 @@ async def test_half_sent_connections_dont_keep_the_human_out(
             writer.write(f"GET /v0/status HTTP/1.1\r\nhost: {host}\r\n".encode())
             await writer.drain()
             held.append((reader, writer))
+            if api.server is None:
+                reads.append(asyncio.create_task(_until_closed(reader)))
         if (server := api.server) is not None:
             await until(lambda: server._connections == min(HALF_OPEN, MAX_PENDING))
         api.waited()
@@ -894,14 +901,13 @@ async def test_half_sent_connections_dont_keep_the_human_out(
             # One was closed for each request: with a 503, or with nothing
             # where the server hadn't seen the end of the handshake yet, which
             # the client can't tell. Nor can it tell which has to go first.
-            reads = [asyncio.ensure_future(_until_closed(reader)) for reader, _ in held]
             await until(lambda: sum(r.done() for r in reads) >= len(scopes))
             closed = [r.result() for r in reads if r.done()]
             assert len(closed) == len(scopes)
             assert all(not answer or b" 503 " in answer for answer in closed)
-            for read in reads:
-                read.cancel()
     finally:
+        for read in reads:
+            read.cancel()
         for _, writer in held:
             writer.close()
         await api.stop()
