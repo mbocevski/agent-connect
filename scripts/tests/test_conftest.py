@@ -188,7 +188,10 @@ def _draws(project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, seed: str,
     monkeypatch.setenv("AC_TEST_SEED", seed)
     out = project.path / "draws"
     out.unlink(missing_ok=True)
-    project.runpytest_subprocess(*args).assert_outcomes(passed=1)
+    result = project.runpytest_subprocess(*args)
+    # A run that dies prints no summary, and only its status says how.
+    assert result.ret == 0, f"the run ended with {result.ret!r}"
+    result.assert_outcomes(passed=1)
     return out.read_text()
 
 
