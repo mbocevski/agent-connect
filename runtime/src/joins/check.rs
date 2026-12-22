@@ -8,7 +8,8 @@
 //! a join fails only once its invite has been seen closed for
 //! [`JOIN_CLOSED_GRACE_SECS`]: its Welcome may still be on the way. The
 //! check answers when it is due again, so a grace ends on a connection that
-//! stays up too. Nothing is checked while a Welcome waits for a locked
+//! stays up too. The check at a (re)connect ends no join: the drain, which
+//! may hold the Welcome, is still to come. Nothing is checked while a Welcome waits for a locked
 //! keystore: it may be this join's.
 //!
 //! A join sent again (its first answer was lost) that the relay refuses
@@ -140,7 +141,8 @@ pub fn await_welcome(
 
 /// Check each pending join's invite at the relay (`check_joins`). Answers
 /// when to check again: when the first join seen closed is due (a grace
-/// from now for one the relay couldn't tell about), `None` with none.
+/// from now for one the relay couldn't tell about), `None` with none. A join
+/// past its grace ends only with `ends`; without, it is due at once.
 ///
 /// A relay that can't answer for an invite skips that join, and so does a
 /// join whose kept first sight isn't a number (logged by its kind), where
@@ -151,7 +153,10 @@ pub fn await_welcome(
 /// # Errors
 ///
 /// The store's, or a kept Welcome-waiting time that isn't a number.
-pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<Option<i64>, Failure> {
+pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
+    host: &H,
+    ends: bool,
+) -> Result<Option<i64>, Failure> {
     if welcome_waiting(host)? {
         return Ok(None);
     }
@@ -190,7 +195,7 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<Option<
                 continue;
             }
         };
-        if host.now() - seen < JOIN_CLOSED_GRACE_SECS {
+        if !ends || host.now() - seen < JOIN_CLOSED_GRACE_SECS {
             again(seen + JOIN_CLOSED_GRACE_SECS);
             continue;
         }

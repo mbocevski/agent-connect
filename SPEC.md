@@ -351,6 +351,13 @@ address with an invite.
   waits for the Welcome for 60 seconds, and then ends the join and shows the
   warning above. It records that the request may have been sent before it
   sends it. When the relay refuses a first request, the join ends at once.
+- A joiner MUST NOT end a pending join because its invite is closed while the
+  Welcome may still be among the messages waiting at the relay. It ends the
+  join, with the warning above, only after it has seen the invite closed for
+  60 seconds, on a connection whose reconnect drain (§8.2) it has handled, and
+  after it has handled every frame that arrived before the 60 seconds ended.
+  A relay may never finish the drain, so the joiner MUST NOT wait for it more
+  than 60 seconds past the invite's expiry: the join ends then.
 
 ### 4.4 Link handling
 

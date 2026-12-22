@@ -144,7 +144,7 @@ fn the_pending_joins_are_checked_as_the_python_checks_them() {
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let host = Host::new(now, case);
-        let answer = block_on(check_joins(&host));
+        let answer = block_on(check_joins(&host, case["ends"].as_bool().unwrap()));
         let calls = host.calls.into_inner().unwrap();
         let expected = case["calls"].as_array().unwrap();
         let waiting_bad = case["waiting"]

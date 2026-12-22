@@ -1551,7 +1551,7 @@ class Engine:
         try:
             # A failing pass is logged and holds up nothing that follows.
             await self._housekeeping()
-            self._check_joins_at(await self.check_joins())
+            self._check_joins_at(await self.check_joins(ends=False))
             await self._abandon_unregistered_invites()
         except Exception as e:  # never let the reconnect hook die
             LOG.warning("check_joins_failed", error=type(e).__name__)
@@ -4815,8 +4815,11 @@ class Engine:
 
     async def _joins_timer(self) -> None:
         """Check the joins whose invite was seen closed again once their
-        grace is over, on a connection that stays up too. While the link is
-        down nothing is asked: the next connect checks them all."""
+        grace is over, on a connection that stays up too, and end those no
+        Welcome came for: only here, once the drain, which may hold their
+        Welcome, is handled (:meth:`_drain_handled`). A relay may never
+        finish the drain, nor send a frame, so the expired joins are ended
+        meanwhile. While the link is down nothing is asked."""
         while True:
             self._joins_wake.clear()
             due = self._joins_due
@@ -4831,10 +4834,35 @@ class Engine:
                 finally:
                     await cancel_and_wait(timer, waker)
                 continue
+            if not await self._drain_handled():
+                if self.link.connected:
+                    await self._housekeeping()
+                continue
             self._joins_due = None
-            if self.link.connected:
-                self._check_joins_at(await self.check_joins())
-                self._pulse()
+            self._check_joins_at(await self.check_joins(ends=True))
+            self._pulse()
+
+    async def _drain_handled(self) -> bool:
+        """Wait until a reconnect's drain is handled and so is every frame
+        that had arrived by now; ``False`` if they aren't within
+        :data:`JOIN_CLOSED_GRACE_SECS`."""
+        mark = self._frames_in
+
+        async def handled() -> None:
+            while True:
+                # Clear before checking: a pulse after the check isn't lost.
+                self._changed.clear()
+                if self.drained() and self._frames_done >= mark:
+                    return
+                await self._changed.wait()
+
+        waiter = asyncio.ensure_future(handled())
+        timer = asyncio.ensure_future(self.clock.sleep_until(self.now() + JOIN_CLOSED_GRACE_SECS))
+        try:
+            await asyncio.wait({waiter, timer}, return_when=asyncio.FIRST_COMPLETED)
+            return waiter.done()
+        finally:
+            await cancel_and_wait(waiter, timer)
 
     def _await_welcome(self, invite_id: str) -> None:
         """The relay refused a join sent again because its invite is closed.
@@ -4849,7 +4877,7 @@ class Engine:
             self.store.kv_set(key, str(self.now()))
         self._check_joins_at(int(self.store.kv_get(key) or 0) + JOIN_CLOSED_GRACE_SECS)
 
-    async def check_joins(self) -> int | None:
+    async def check_joins(self, *, ends: bool) -> int | None:
         """SPEC 4.3: a pending join whose invite was used up or revoked
         lapses with the "already used" warning, so a joiner beaten to a
         single-use link (perhaps by whoever intercepted it) hears about it.
@@ -4857,7 +4885,9 @@ class Engine:
         The relay marks an invite used only after the inviter sent the
         Welcome, so a join is failed only once the invite has been seen
         closed for :data:`JOIN_CLOSED_GRACE_SECS` (its Welcome may still be
-        on the way). Runs on every (re)connect, and at the time it returns:
+        on the way), and only with ``ends``: on a (re)connect the drain
+        that may hold the Welcome is still to come, so that check ends none.
+        Runs on every (re)connect, and at the time it returns:
         when the first join seen closed is due (a grace from now for one the
         relay couldn't tell about), ``None`` with none. Not while a Welcome
         waits for a locked keystore (``WELCOME_WAITING``): it may be this
@@ -4884,7 +4914,7 @@ class Engine:
                 self.store.kv_set(key, str(self.now()))
                 due.append(self.now() + JOIN_CLOSED_GRACE_SECS)
                 continue
-            if self.now() - int(seen) < JOIN_CLOSED_GRACE_SECS:
+            if not ends or self.now() - int(seen) < JOIN_CLOSED_GRACE_SECS:
                 due.append(int(seen) + JOIN_CLOSED_GRACE_SECS)
                 continue
             if self.store.join_status(invite_id) != ("pending", None):

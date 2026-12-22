@@ -730,7 +730,9 @@ async fn a_welcome_between_the_checks_read_and_its_fail_wins() {
         seen: "0",
         racing: true,
     };
-    crate::joins::check::check_joins(&racing).await.unwrap();
+    crate::joins::check::check_joins(&racing, true)
+        .await
+        .unwrap();
     assert_eq!(
         query(
             &node,
@@ -773,7 +775,7 @@ async fn a_join_with_a_bad_kept_time_is_skipped_and_the_rest_are_checked() {
         seen: "0",
         racing: false,
     };
-    crate::joins::check::check_joins(&host).await.unwrap();
+    crate::joins::check::check_joins(&host, true).await.unwrap();
     assert_eq!(
         query(
             &node,

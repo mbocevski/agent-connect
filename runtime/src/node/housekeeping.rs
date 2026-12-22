@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 use super::Node;
 use super::inbound::storage;
 use crate::config::Config;
-use crate::expire::{self, Expiring, Invite, PendingJoin, Undeleted};
+use crate::expire::{self, Expiring, Invite, JOIN_CLOSED_GRACE_SECS, PendingJoin, Undeleted};
 use crate::inbound::{BoxFuture, Failure};
 use crate::joins::check::{CheckJoinsHost, check_joins};
 use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
@@ -107,7 +107,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// next connect (where the Python's one `try` around the two does).
     pub(super) async fn on_connected(&self) {
         self.housekeep().await;
-        self.check_joins().await;
+        self.check_joins(false).await;
         if let Err(e) = crate::invites::abandon_unregistered_invites(&self.invites_host()).await {
             // By its kind alone: its text may carry a relay's detail.
             let kind = match e {
@@ -121,9 +121,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Check the pending joins at the relay ([`check_joins`]), and set when
-    /// to check again. A failure is logged by its kind.
-    async fn check_joins(&self) {
-        match check_joins(&Housekeeper(self)).await {
+    /// to check again. Those past their grace end only with `ends`. A failure
+    /// is logged by its kind.
+    pub(super) async fn check_joins(&self, ends: bool) {
+        match check_joins(&Housekeeper(self), ends).await {
             Ok(due) => self.check_joins_at(due),
             Err(failure) => tracing::warn!(kind = ?failure.kind, "check_joins_failed"),
         }
@@ -140,8 +141,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// Wait for the time a join seen closed is due (`_joins_timer`).
-    async fn joins_due(&self) {
+    /// Wait for the time a join seen closed is due (`_joins_timer`), then
+    /// for the drain, which may hold its Welcome: whether that was handled
+    /// ([`Self::drain_handled`]).
+    async fn joins_due(&self) -> bool {
         loop {
             let due = *self.joins_due.at();
             let sleep = async {
@@ -155,15 +158,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             tokio::select! {
                 () = self.joins_due.wake.notified() => {}
-                () = sleep => return,
+                () = sleep => return self.drain_handled().await,
+            }
+        }
+    }
+
+    /// Wait until a reconnect's drain is handled and so is every frame that
+    /// had arrived by now (`_drain_handled`); `false` if they aren't within
+    /// [`JOIN_CLOSED_GRACE_SECS`].
+    async fn drain_handled(&self) -> bool {
+        let (mark, _) = self.frames_counted();
+        let end = u64::try_from(self.now_secs() + JOIN_CLOSED_GRACE_SECS).unwrap_or(0);
+        let mut end = std::pin::pin!(
+            self.timer
+                .sleep_until(UNIX_EPOCH + Duration::from_secs(end))
+        );
+        loop {
+            let mut pulsed = std::pin::pin!(self.pulsed());
+            pulsed.as_mut().enable();
+            if self.link_drained() && self.frames_counted().1 >= mark {
+                return true;
+            }
+            tokio::select! {
+                () = pulsed => {}
+                () = &mut end => return false,
             }
         }
     }
 
     /// The connect worker: [`Node::on_connected`] once the link is up, and
     /// again each time it comes back. While it stays up, the joins whose
-    /// invite was seen closed are checked again once their grace is over;
-    /// while it is down nothing is asked, and the next connect checks them.
+    /// invite was seen closed are checked again once their grace is over and
+    /// the drain is handled, and end then if no Welcome came. A relay may
+    /// never finish the drain, nor send a frame, so the expired joins are
+    /// ended meanwhile. While the link is down nothing is asked, and the
+    /// next connect checks them.
     pub(super) async fn connect_worker(&self) {
         let mut link = self.link.connected_changes();
         loop {
@@ -179,10 +208,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         }
                         break;
                     }
-                    () = self.joins_due() => {
-                        *self.joins_due.at() = None;
-                        if self.link_connected() {
-                            self.check_joins().await;
+                    handled = self.joins_due() => {
+                        if handled {
+                            *self.joins_due.at() = None;
+                            self.check_joins(true).await;
+                        } else if self.link_connected() {
+                            self.housekeep().await;
                         }
                     }
                 }

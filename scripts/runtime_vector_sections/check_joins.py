@@ -8,7 +8,8 @@ seeds: the waiting Welcome's mark (none, recent, past the hop memory, or
 not a number), the pending joins in order, and for each its invite's answer
 at the relay (a metadata object with a status, one without, or a refusal by
 code), when its invite was first seen closed (never, recently, at or past
-the grace, or not a number) and its join's state when it is checked again.
+the grace, or not a number) and its join's state when it is checked again;
+and whether the check may end a join (one at a reconnect may not).
 Each case keeps every call the engine made, in order, and whether it
 raised, by the exception's type.
 """
@@ -139,7 +140,7 @@ def _run(case: dict[str, Any]) -> dict[str, Any]:
     calls: list[list[Any]] = []
     raised, due = None, None
     try:
-        due = asyncio.run(Engine.check_joins(_engine(case, calls)))
+        due = asyncio.run(Engine.check_joins(_engine(case, calls), ends=case["ends"]))
     except Exception as e:  # whatever the Python raises, by its type
         raised = type(e).__name__
     return {**case, "calls": calls, "raised": raised, "due": due}
@@ -177,8 +178,11 @@ def _scripted() -> list[dict[str, Any]]:
         ("waiting_mark_not_a_number", "soon", [join({"status": "revoked"}, late, pending)]),
         ("seen_not_a_number", "", [join({"status": "revoked"}, "soon", pending)]),
     ]
+    at_connect = ("past_the_grace_at_a_connect", "", [join({"status": "expired"}, late, pending)])
     return [
-        _run({"name": name, "waiting": waiting, "joins": joins}) for name, waiting, joins in cases
+        _run({"name": name, "waiting": waiting, "ends": ends, "joins": joins})
+        for ends, group in ((True, cases), (False, [at_connect]))
+        for name, waiting, joins in group
     ]
 
 
@@ -190,6 +194,7 @@ def vectors(gen: Any) -> dict[str, Any]:
             "name": f"drawn_{i}",
             "waiting": rng.choice(WAITING) if rng.random() < 0.98 else "soon",
             "joins": [_join(rng, n) for n in range(rng.randint(0, 4))],
+            "ends": i % 4 != 0,
         }
         drawn.append(_run(case))
     return {
@@ -197,8 +202,8 @@ def vectors(gen: Any) -> dict[str, Any]:
             "The Python engine's reconnect check of pending joins (Engine.check_joins, "
             "SPEC 4.3), on a stand-in engine: the waiting Welcome's mark, each pending join's "
             "invite answer at the relay, when it was first seen closed and its state when "
-            "checked again; every call the engine made, in order, what it raised and when it "
-            "is due again. The "
+            "checked again, and whether the check may end a join; every call the engine made, in "
+            "order, what it raised and when it is due again. The "
             f"clock is {NOW}; the grace is {JOIN_CLOSED_GRACE_SECS} s."
         ),
         "now": NOW,

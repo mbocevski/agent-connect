@@ -1492,10 +1492,11 @@ mod tests {
 
     /// On a (re)connect the node runs a housekeeping pass (the open invite
     /// past its expiry closes), then checks its pending joins at the relay
-    /// (a join whose invite was seen closed past the grace fails, its
-    /// secret goes, and the human is warned), then abandons an invite an
-    /// earlier run left registering (revoked at the relay, its secret
-    /// gone), in that order of requests.
+    /// (which ends none, as the drain may hold a Welcome), then abandons
+    /// an invite an earlier run left registering (revoked at the relay, its
+    /// secret gone), in that order of requests. The check after the drain
+    /// ends a join whose invite was seen closed past the grace: it fails,
+    /// its secret goes, and the human is warned.
     #[tokio::test(flavor = "current_thread")]
     async fn a_connect_checks_the_joins_then_abandons_unregistered_invites() {
         let w = world();
@@ -1509,13 +1510,17 @@ mod tests {
             Some("expired"),
             "housekeeping ran"
         );
-        assert_eq!(
+        let joining = || {
             column(
                 &w,
-                &format!("SELECT status FROM joins WHERE invite_id = '{join}'")
-            ),
-            "failed"
-        );
+                &format!("SELECT status FROM joins WHERE invite_id = '{join}'"),
+            )
+        };
+        assert_eq!(joining(), "pending");
+        assert!(w.keys.get(&format!("join/{join}")).unwrap().is_some());
+        answer(&w, 200, json!({"status": "revoked"}));
+        w.node.check_joins(true).await;
+        assert_eq!(joining(), "failed");
         assert!(
             w.keys.get(&format!("join/{join}")).unwrap().is_none(),
             "its secret went"
@@ -1537,7 +1542,8 @@ mod tests {
             asked,
             [
                 ("GET".to_owned(), format!("invites/{join}")),
-                ("DELETE".to_owned(), format!("invites/{left}"))
+                ("DELETE".to_owned(), format!("invites/{left}")),
+                ("GET".to_owned(), format!("invites/{join}"))
             ]
         );
     }
@@ -1559,13 +1565,8 @@ mod tests {
         answer(&w, 200, json!({"status": "revoked"}));
         answer(&w, 200, json!({}));
         w.node.on_connected().await;
-        assert_eq!(
-            column(
-                &w,
-                &format!("SELECT status FROM joins WHERE invite_id = '{join}'")
-            ),
-            "failed"
-        );
+        let asked = requests(&w);
+        assert_eq!(asked[0], ("GET".to_owned(), format!("invites/{join}")));
         assert_eq!(status(&w, &left).as_deref(), Some("revoked"));
     }
 
