@@ -181,7 +181,7 @@ impl InviteHost for Host<'_> {
     }
 
     fn wake(&self) {
-        unreachable!("not on these paths")
+        self.call("wake".into());
     }
 }
 
@@ -519,7 +519,7 @@ fn run(host: &Host<'_>) -> Value {
                 |c| json!({"url": c.url.as_str(), "invite_id": c.invite_id, "expires_at": c.expires_at}),
             )
         }
-        "revoke" => ended(block_on(revoke_invite(host, "inv0")), |()| Value::Null),
+        "revoke" => ended(block_on(revoke_invite(host, "inv0")), Value::Bool),
         "abandon" => ended(block_on(abandon_unregistered_invites(host)), |()| {
             Value::Null
         }),
@@ -623,8 +623,7 @@ fn the_vectors_reach_every_answer() {
         ("create", "too_many_invites"),
         ("revoke", "ok"),
         ("revoke", "not_found"),
-        ("revoke", "internal"),
-        ("revoke", "failed"),
+        ("revoke", "auth_failed"),
         ("abandon", "ok"),
         ("inspect", "ok"),
         ("inspect", "bad_request"),

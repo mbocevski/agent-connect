@@ -261,6 +261,16 @@ def test_revoke(fake: Fake) -> None:
     assert "Revoked" in fake.run("invite", "revoke", "abc").stdout
 
 
+def test_a_revoke_the_relay_hasnt_confirmed_is_not_called_revoked(fake: Fake) -> None:
+    fake.routes["DELETE /v0/invites/abc"] = {"revoking": "abc"}
+    code, out = fake.json("invite", "revoke", "abc")
+    assert (code, out) == (0, {"revoking": "abc"})
+    assert conforms(out, SCHEMAS["invite revoke"])
+    said = fake.run("invite", "revoke", "abc").stdout
+    assert "Revoked" not in said
+    assert "takes no more joins" in said
+
+
 # -- accept ----------------------------------------------------------------------------
 
 

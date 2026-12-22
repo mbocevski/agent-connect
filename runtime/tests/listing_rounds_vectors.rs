@@ -51,14 +51,20 @@ fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
     for name in ["mls.sqlite3", "daemon.sqlite3"] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
     }
+    let store = reopen(dir.path());
+    (dir, store)
+}
+
+/// The store kept in the data directory `dir`.
+fn reopen(dir: &std::path::Path) -> Store<SqlCipherStorage> {
     let keys = MemoryKeyStore::new();
     keys.put(
         DB_KEY,
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
     )
     .unwrap();
-    let data = DataDir::open(dir.path(), &keys).unwrap();
-    (dir, Store::new(data.daemon))
+    let data = DataDir::open(dir, &keys).unwrap();
+    Store::new(data.daemon)
 }
 
 fn cell(v: &SqlValue) -> Value {
@@ -851,6 +857,14 @@ async fn a_withdrawal_waits_for_a_renewal_in_flight_and_wins() {
 
 /// The worker case `name`, set up on a fresh copy of the fixture.
 fn worker_case(name: &str) -> (tempfile::TempDir, ListingManager<Host>) {
+    worker_case_failing(name, None)
+}
+
+/// [`worker_case`] with the failpoint `fail` armed.
+fn worker_case_failing(
+    name: &str,
+    fail: Option<&'static str>,
+) -> (tempfile::TempDir, ListingManager<Host>) {
     let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
     let case = v["cases"]
@@ -867,9 +881,218 @@ fn worker_case(name: &str) -> (tempfile::TempDir, ListingManager<Host>) {
             Ok(())
         })
         .unwrap();
-    let manager = ListingManager::new(host(&case, &v["context"], store, None));
+    let manager = ListingManager::new(host(&case, &v["context"], store, fail));
     manager.load_doors().unwrap();
     (dir, manager)
+}
+
+/// The manager of the next start: over the store kept in `dir`, with the
+/// relay and the directory taking everything.
+fn restarted(dir: &tempfile::TempDir) -> ListingManager<Host> {
+    let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = json!({"doors_made": []});
+    let manager = ListingManager::new(host(&case, &v["context"], reopen(dir.path()), None));
+    manager.load_doors().unwrap();
+    manager
+}
+
+/// A renewal that waits for the directory until `held` is dropped, and a
+/// withdrawal asked for meanwhile, which waits for it.
+async fn withdraw_behind_a_renewal(
+    manager: &std::sync::Arc<ListingManager<Host>>,
+) -> [tokio::task::JoinHandle<bool>; 2] {
+    let renewal = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.step().await.is_ok() }
+    });
+    while methods(manager) != ["create_door", "publish"] {
+        tokio::task::yield_now().await;
+    }
+    let withdrawal = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.withdraw(false, false).await.is_ok() }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!withdrawal.is_finished());
+    [renewal, withdrawal]
+}
+
+/// A withdrawal is stored when it is asked for: cut off while it waits for
+/// a renewal, by a stop, or by a crash once the directory took the renewal
+/// and nothing here recorded it, the next start withdraws the listing.
+#[tokio::test]
+async fn a_withdrawal_cut_off_behind_a_renewal_is_finished_by_the_next_start() {
+    for crash in [false, true] {
+        let (dir, manager) =
+            worker_case_failing("step_renews", crash.then_some("listing.after_post"));
+        let manager = std::sync::Arc::new(manager);
+        let held = manager.host().hold.lock().await;
+        let [renewal, withdrawal] = withdraw_behind_a_renewal(&manager).await;
+        withdrawal.abort();
+        assert!(withdrawal.await.unwrap_err().is_cancelled());
+        if crash {
+            drop(held);
+            assert!(!renewal.await.unwrap(), "the process ended here");
+        } else {
+            renewal.abort();
+            assert!(renewal.await.unwrap_err().is_cancelled());
+            drop(held);
+        }
+        drop(std::sync::Arc::into_inner(manager).unwrap());
+
+        let manager = restarted(&dir);
+        manager.step().await.unwrap();
+        assert_eq!(listing_row(&manager, "planner").state, "withdrawn");
+        assert_eq!(withdrawn_events(&manager), 1);
+        assert_eq!(methods(&manager).last().unwrap(), "withdraw");
+    }
+}
+
+/// Without a restart: the caller of a waiting withdrawal goes away, and
+/// the worker, woken for it, withdraws once the renewal ends.
+#[tokio::test]
+async fn a_withdrawal_whose_caller_went_away_is_the_workers() {
+    let (_dir, manager) = worker_case("step_renews");
+    let manager = std::sync::Arc::new(manager);
+    let held = manager.host().hold.lock().await;
+    let [renewal, withdrawal] = withdraw_behind_a_renewal(&manager).await;
+    let worker = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run().await }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    withdrawal.abort();
+    assert!(withdrawal.await.unwrap_err().is_cancelled());
+    drop(held);
+    assert!(renewal.await.unwrap());
+    for _ in 0..10_000 {
+        if withdrawn_events(&manager) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(listing_row(&manager, "planner").state, "withdrawn");
+    worker.abort();
+}
+
+/// The later word wins: a publish asked for after a withdrawal that was cut
+/// off stands, and one that was waiting before the withdrawal was asked for
+/// doesn't bring the listing back.
+#[tokio::test]
+async fn a_withdrawal_that_was_cut_off_keeps_its_place_among_publishes() {
+    for publish_first in [false, true] {
+        let (_dir, manager) = worker_case("step_renews");
+        let manager = std::sync::Arc::new(manager);
+        let held = manager.host().hold.lock().await;
+        let renewal = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.step().await.is_ok() }
+        });
+        while methods(&manager) != ["create_door", "publish"] {
+            tokio::task::yield_now().await;
+        }
+        let publish = || {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.publish(&publish_body()).await.is_ok() })
+        };
+        let mut published = publish_first.then(publish);
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        let withdrawal = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.withdraw(false, false).await.is_ok() }
+        });
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        withdrawal.abort();
+        assert!(withdrawal.await.unwrap_err().is_cancelled());
+        let published = published.take().unwrap_or_else(publish);
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        assert!(renewal.await.unwrap());
+        assert!(published.await.unwrap());
+        manager.step().await.unwrap();
+        let state = listing_row(&manager, "planner").state;
+        let want = if publish_first {
+            "withdrawn"
+        } else {
+            "published"
+        };
+        assert_eq!(state, want, "publish first: {publish_first}");
+    }
+}
+
+/// Withdrawn, then published again on purpose: nothing left over from the
+/// withdrawal takes the new listing back, after a restart either.
+#[tokio::test]
+async fn no_withdrawal_request_outlives_its_withdrawal() {
+    let (dir, manager) = worker_case("withdraw");
+    manager.withdraw(false, false).await.unwrap();
+    manager.publish(&publish_body()).await.unwrap();
+    drop(manager);
+    let manager = restarted(&dir);
+    manager.step().await.unwrap();
+    assert_eq!(listing_row(&manager, "planner").state, "published");
+    let left = manager
+        .host()
+        .store
+        .transaction(|tx| {
+            tx.query(
+                "SELECT key FROM kv WHERE key LIKE 'listing_withdraw/%'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A pass that was waiting before the withdrawal takes it up first: the
+/// request then answers what the pass did.
+#[tokio::test]
+async fn a_withdrawal_the_worker_took_up_first_is_answered() {
+    let (_dir, manager) = worker_case("step_renews");
+    let manager = std::sync::Arc::new(manager);
+    let held = manager.host().hold.lock().await;
+    let renewal = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.step().await.is_ok() }
+    });
+    while methods(&manager) != ["create_door", "publish"] {
+        tokio::task::yield_now().await;
+    }
+    let pass = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.step().await.is_ok() }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    let withdrawal = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.withdraw(false, false).await }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    assert!(renewal.await.unwrap());
+    assert!(pass.await.unwrap());
+    let answer = withdrawal.await.unwrap().unwrap();
+    assert_eq!(
+        (answer.state.as_str(), answer.doors_closed),
+        ("withdrawn", 0)
+    );
+    assert_eq!(answer.seq, listing_row(&manager, "planner").max_signed_seq);
+    assert_eq!(withdrawn_events(&manager), 1);
 }
 
 fn listing_row(

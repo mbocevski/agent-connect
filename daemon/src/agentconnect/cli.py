@@ -1068,9 +1068,14 @@ def invite_create(  # noqa: PLR0913, PLR0917
 def invite_revoke(invite_id: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     """Revoke an invite you created; its link stops working."""
     with guard(as_json):
-        connect(config).request("DELETE", f"/v0/invites/{invite_id}")
+        answer = connect(config).request("DELETE", f"/v0/invites/{invite_id}")
         if as_json:
-            emit_json({"revoked": invite_id})
+            emit_json(answer)
+        elif "revoking" in answer:
+            typer.echo(
+                f"Invite {invite_id} takes no more joins here. The relay hasn't confirmed the "
+                "revoke yet; the daemon tries again until it does."
+            )
         else:
             typer.echo(f"Revoked invite {invite_id}.")
 

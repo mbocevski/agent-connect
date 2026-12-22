@@ -24,7 +24,7 @@ use std::fmt;
 use serde_json::{Value, json};
 
 use crate::errors::ApiError;
-use crate::listing::says_human_approves;
+use crate::listing::{plan, says_human_approves};
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::trust::{AutoConnection, RuleRow};
@@ -804,6 +804,18 @@ pub fn disable(
         let text = |k: &str| listing[k].as_str().unwrap_or_default().to_owned();
         (text("directory"), text("name"))
     });
+    if let Some((directory, name)) = &withdraw_listing {
+        // Stored with the rule's change: the listing worker finishes one that
+        // is cut off. A listing that can't be read never keeps the rule on.
+        let stored = listings::all(h.tx()).and_then(|all| {
+            plan::withdrawable(&all)
+                .filter(|row| row.directory == *directory && row.name == *name)
+                .map_or(Ok(()), |row| plan::request_withdrawal(h.tx(), row))
+        });
+        if stored.is_err() {
+            tracing::warn!("rule_disabled_withdrawal_not_stored");
+        }
+    }
     Ok(Disabled {
         rule: existing_json(h.tx(), name)?,
         withdraw_listing,

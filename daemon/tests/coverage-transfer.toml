@@ -2712,6 +2712,18 @@ candidates = [
 ]
 note = ""
 
+["test_join_ledger.py::test_a_refused_revoke_is_an_error_and_the_invite_still_takes_no_join"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/src/node/invites.rs::a_revoke_says_whether_the_relay_confirmed_it"]
+candidates = [
+    "harness/tests/test_daemon_flows.py::test_invite_errors",
+    "testdata/join-requests.json",
+    "harness/tests/test_daemon_failures.py::test_join_and_proposal_errors",
+]
+note = ""
+
 ["test_join_ledger.py::test_a_rejected_request_is_dropped_on_replay_and_after_a_restart"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"
@@ -2780,6 +2792,30 @@ candidates = [
     "harness/tests/test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped",
     "core/tests/join_request_sig.rs::a_request_without_a_signature_is_refused",
     "testdata/join-requests.json",
+]
+note = ""
+
+["test_join_ledger.py::test_a_revoke_cut_off_at_the_relay_is_kept_and_finished"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/tests/node.rs::a_revoke_cut_off_at_the_relay_is_finished_by_the_next_start"]
+candidates = [
+    "runtime/tests/node.rs::a_revoke_cut_off_at_the_relay_is_finished_by_the_next_start",
+    "harness/tests/test_commit_wedge.py::test_a_wait_spent_cut_off_from_the_relay_doesnt_count",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_cut_off_behind_a_renewal_is_finished_by_the_next_start",
+]
+note = ""
+
+["test_join_ledger.py::test_a_revoke_says_whether_the_relay_confirmed_it"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/src/node/invites.rs::a_revoke_says_whether_the_relay_confirmed_it"]
+candidates = [
+    "runtime/src/node/invites.rs::a_revoke_says_whether_the_relay_confirmed_it",
+    "runtime/tests/join_receive_vectors.rs::the_core_refuses_as_the_generator_says",
+    "runtime/src/relay/tests.rs::a_restarting_relay_is_retried_once_and_only_when_it_says_when",
 ]
 note = ""
 
@@ -7115,6 +7151,34 @@ candidates = [
 ]
 note = ""
 
+["test_listing.py::test_a_publish_after_a_cut_off_withdrawal_is_the_later_word"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_that_was_cut_off_keeps_its_place_among_publishes",
+]
+candidates = [
+    "runtime/src/node/listing.rs::a_disables_withdrawal_that_was_cut_off_is_the_next_starts",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_cut_off_behind_a_renewal_is_finished_by_the_next_start",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_that_was_cut_off_keeps_its_place_among_publishes",
+]
+note = ""
+
+["test_listing.py::test_a_publish_that_was_waiting_doesnt_bring_the_listing_back"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_that_was_cut_off_keeps_its_place_among_publishes",
+]
+candidates = [
+    "testdata/runtime-listing-publish.json",
+    "testdata/listings.json",
+    "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
+]
+note = ""
+
 ["test_listing.py::test_a_refused_first_publish_closes_its_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
@@ -7346,6 +7410,34 @@ candidates = [
 ]
 note = ""
 
+["test_listing.py::test_a_withdrawal_asked_for_during_a_publish_wins"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_waits_for_a_renewal_in_flight_and_wins",
+]
+candidates = [
+    "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_waits_for_a_renewal_in_flight_and_wins",
+    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
+]
+note = ""
+
+["test_listing.py::test_a_withdrawal_cut_off_behind_a_publish_is_kept_and_finished"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_cut_off_behind_a_renewal_is_finished_by_the_next_start",
+]
+candidates = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_cut_off_behind_a_renewal_is_finished_by_the_next_start",
+    "runtime/src/node/listing.rs::a_disables_withdrawal_that_was_cut_off_is_the_next_starts",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_that_was_cut_off_keeps_its_place_among_publishes",
+]
+note = ""
+
 ["test_listing.py::test_a_withdrawal_that_is_never_taken_stops_blocking_and_can_be_forced"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
@@ -7367,6 +7459,34 @@ candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done",
     "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
     "testdata/withdrawals.json",
+]
+note = ""
+
+["test_listing.py::test_a_withdrawal_the_worker_took_up_first_is_answered"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_the_worker_took_up_first_is_answered",
+]
+candidates = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_the_worker_took_up_first_is_answered",
+    "runtime/tests/listing_rounds_vectors.rs::the_withdrawal_and_the_worker_go_as_the_pythons_go",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_caller_went_away_is_the_workers",
+]
+note = ""
+
+["test_listing.py::test_a_withdrawal_whose_caller_went_away_is_the_workers"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_caller_went_away_is_the_workers",
+]
+candidates = [
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_caller_went_away_is_the_workers",
+    "runtime/tests/listing_rounds_vectors.rs::the_withdrawal_and_the_worker_go_as_the_pythons_go",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_the_worker_took_up_first_is_answered",
 ]
 note = ""
 
@@ -7528,6 +7648,20 @@ candidates = [
     "testdata/listing-tokens.json",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "core/tests/listing_props.rs::renewal_never_changes_the_content",
+]
+note = ""
+
+["test_listing.py::test_no_withdrawal_request_outlives_its_withdrawal"]
+area = "listing"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/listing_rounds_vectors.rs::no_withdrawal_request_outlives_its_withdrawal",
+]
+candidates = [
+    "runtime/tests/listing_rounds_vectors.rs::no_withdrawal_request_outlives_its_withdrawal",
+    "testdata/withdrawals.json",
+    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
 ]
 note = ""
 
@@ -8015,6 +8149,34 @@ candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
 ]
 note = "HUMAN_EVENTS is the Python's list, which holds knock_received, knock_approved, knock_rejected, knock_expired and knock_approval_failed."
+
+["test_open_door.py::test_a_disables_withdrawal_that_is_cut_off_is_kept_and_finished"]
+area = "open_door"
+reaches = "uses OPEN_DOOR_SENTENCE from agentconnect.runtime.trust"
+status = "covered"
+covered_by = [
+    "runtime/src/node/listing.rs::a_disables_withdrawal_that_was_cut_off_is_the_next_starts",
+]
+candidates = [
+    "runtime/src/node/listing.rs::a_disables_withdrawal_that_was_cut_off_is_the_next_starts",
+    "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_cut_off_behind_a_renewal_is_finished_by_the_next_start",
+    "runtime/tests/node.rs::a_revoke_cut_off_at_the_relay_is_finished_by_the_next_start",
+]
+note = ""
+
+["test_open_door.py::test_a_listing_that_cant_be_read_never_keeps_the_rule_on"]
+area = "open_door"
+reaches = "patches rt._engine.listings (reads private rt._engine)"
+status = "covered"
+covered_by = [
+    "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
+]
+candidates = [
+    "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
+    "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
+    "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
+]
+note = ""
 
 ["test_open_door.py::test_a_listing_that_says_a_human_approves_refuses_an_open_rule"]
 area = "open_door"

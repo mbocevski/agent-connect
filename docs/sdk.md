@@ -121,7 +121,10 @@ file is left as it is: run the newer version again.
   mailbox. A crash loses nothing that was journalled or queued. An invite
   whose registration failed or was cut short is revoked at the relay, then
   or at the next connect, so its link never works for an invite the runtime
-  no longer tracks. What queued
+  no longer tracks. An invite you revoke and a listing you withdraw are
+  stored first: one that is cut off is finished on the next start, and
+  `DELETE /v0/invites/{invite_id}` answers `revoking` until the relay
+  confirmed it. What queued
   at the relay while it was away skips the per-minute rates, within a
   per-sender budget that reconnecting doesn't renew
   ([safety.md](safety.md)).

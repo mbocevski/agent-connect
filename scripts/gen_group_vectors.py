@@ -1696,6 +1696,7 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
         me=ME,
         mailbox="mb-me",
         now=lambda: START,
+        groups=types.SimpleNamespace(wake=lambda: rec.call("wake")),
         _join_capacity=case.get("capacity", 65_536),
         _registering=Registering(registering),
         _forget_secret=lambda name: rec.call(f"forget_secret:{name}"),
@@ -1751,7 +1752,8 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
     one entry short; the group gone while the relay registered the invite,
     with the link dropped on the revoke; a replica invite where the policy
     lets only another identity invite; each check of a --pinned-only
-    invite; and accepting an invite the relay says isn't open."""
+    invite; accepting an invite the relay says isn't open; and a revoke the
+    relay refuses for good."""
     from agentconnect.runtime import ledger as replay  # noqa: PLC0415
 
     rng = random.Random(SEED + 10)  # noqa: S311 - test vectors, not secrets
@@ -1802,6 +1804,8 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
     }
     other = {**base["group"], "policy": {**base["group"]["policy"], "owner": "ac:v0:bob"}}
     return [
+        # A revoke the relay refuses for good.
+        {"op": "revoke", "answers": ["auth_failed:ts is off"], "exists": True},
         {**base, "capacity": full},
         {**base, "capacity": full - 1},
         {**base, "answers": ["ok", "oserror", "ok"], "group_after": "left"},

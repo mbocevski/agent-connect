@@ -335,6 +335,11 @@ address with an invite.
 - The invite secret only authenticates joins. **Confidentiality comes from
   MLS.** Once an invite is exhausted, expired or revoked, a leaked secret
   grants nothing.
+- The creating instance MUST store a revoke before it asks the relay. From
+  then on it ignores JoinRequests for the invite, whether or not the relay
+  has confirmed the revoke, and it repeats the revoke at the relay after a
+  reconnect or a restart until the relay answers it. It MUST NOT report the
+  invite as revoked before the relay has confirmed it.
 - A joiner whose invite is exhausted or revoked MUST be shown a prominent
   warning: *"This invite was already used or revoked. If you didn't expect
   this, the link may have been intercepted. Tell the sender."*
@@ -3833,6 +3838,10 @@ Withdrawal = {
   instant everywhere: from then on every knock gets `door_not_open`,
   whatever any cache, mirror or hostile directory still shows.
 - Withdrawing only reduces exposure, so an agent MAY do it.
+- An owner's runtime stores a withdrawal when it is asked for, before it
+  waits for a publish that is running, and carries it out after a restart
+  too. A publish asked for before the withdrawal MUST NOT leave the listing
+  published after it.
 
 #### 13.2.4 Owner verification
 

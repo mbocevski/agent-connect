@@ -5,6 +5,7 @@ listing says a human approves every connection."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from collections.abc import AsyncIterator
@@ -16,6 +17,7 @@ import pytest
 
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
+from agentconnect.failpoints import SimulatedCrash
 from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
@@ -31,15 +33,15 @@ from agentconnect.runtime.trust import (
     rule_hash,
     says_human_approves,
 )
+from agentconnect.tasks import cancel_and_wait
 
 NOW = 1_800_000_000
 DIR = "directory.example.org"
 LISTING = {"directory": DIR, "name": "helper"}
 
 
-@pytest.fixture
-async def rt(tmp_path: Path, rng: random.Random) -> AsyncIterator[Runtime]:
-    runtime = Runtime(
+def _runtime(tmp_path: Path, rng: random.Random) -> Runtime:
+    return Runtime(
         Config(
             relay_url="ws://127.0.0.1:1",
             relay_host="127.0.0.1:1",
@@ -51,6 +53,11 @@ async def rt(tmp_path: Path, rng: random.Random) -> AsyncIterator[Runtime]:
         options=Options(testing=Seeded(rng.getrandbits(63))),
         serve_api=False,
     )
+
+
+@pytest.fixture
+async def rt(tmp_path: Path, rng: random.Random) -> AsyncIterator[Runtime]:
+    runtime = _runtime(tmp_path, rng)
     yield runtime
     await runtime.stop(flush=0)
 
@@ -222,6 +229,55 @@ async def test_disabling_with_withdraw_takes_the_listing_back_too(
     assert rule["enabled"] is False
     assert rule["withdrawal"] == {"state": "withdrawn"}
     assert calls == [{"human": True}]
+
+
+@pytest.mark.parametrize("cut", ["stop", "crash"])
+async def test_a_disables_withdrawal_that_is_cut_off_is_kept_and_finished(
+    rt: Runtime, tmp_path: Path, rng: random.Random, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    """The withdrawal is stored with the disable: once the rule is off, its
+    listing goes too, whatever happens before the withdrawal has begun."""
+    await _open_rule(rt)
+    _listing(rt, f"Anyone. {OPEN_DOOR_SENTENCE}")
+    store, manager = rt._engine.store, rt._engine.listings
+    if cut == "crash":  # the rule is off; the withdrawal never ran
+
+        async def never(**_kw: Any) -> dict[str, Any]:
+            raise SimulatedCrash("before the withdrawal")
+
+        monkeypatch.setattr(manager, "withdraw", never)
+        with pytest.raises(SimulatedCrash):
+            await rt._engine.rules.disable("door", withdraw_listing=True)
+    else:
+        async with manager._lock:  # as a publish holds it
+            disable = asyncio.ensure_future(rt._engine.rules.disable("door", withdraw_listing=True))
+            await rt._engine.wait_until(
+                lambda: not (store.trust_rule("door") or {"enabled": True})["enabled"]
+            )
+            await cancel_and_wait(disable)
+    await rt.stop(flush=0)
+    again = _runtime(tmp_path, rng)
+    try:
+        await again._engine.listings.step()
+        row = again._engine.store.listing(DIR, LISTING["name"])
+        assert row is not None
+        assert row["state"] == "withdrawn"
+    finally:
+        await again.stop(flush=0)
+
+
+async def test_a_listing_that_cant_be_read_never_keeps_the_rule_on(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _open_rule(rt)
+
+    def unreadable() -> None:
+        raise RuntimeError("the listings can't be read")
+
+    monkeypatch.setattr(rt._engine.listings, "withdrawable", unreadable)
+    with pytest.raises(RuntimeError):
+        await rt._engine.rules.disable("door", withdraw_listing=True)
+    assert (rt._engine.store.trust_rule("door") or {})["enabled"] is False
 
 
 async def test_withdraw_leaves_another_listing_and_needs_an_open_rule(

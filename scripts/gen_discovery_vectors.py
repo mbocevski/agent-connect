@@ -5347,6 +5347,16 @@ class _PlanStore:
             if host in (None, d["directory"]) and name in (None, d["name"])
         ]
 
+    def tx(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    # A request to withdraw, stored and taken: not a write to the listing.
+    def kv_set(self, key: str, value: str) -> None:
+        pass
+
+    def kv_delete(self, key: str) -> None:
+        pass
+
     def update_listing(self, host: str, name: str, **fields: Any) -> None:
         self.writes.append(["listing", host, name, {k: _cell(v) for k, v in fields.items()}])
 
@@ -5652,7 +5662,11 @@ def _with_withdraw(w: _PlanWorld, store: _PlanStore, events: list[Any]) -> tuple
     m._withdraw_round = round_
     m._lock = asyncio.Lock()
     m._wake = asyncio.Event()
-    m.withdraw = types.MethodType(ListingManager.withdraw, m)
+    m._withdrawals = 0
+    for name in (
+        "withdraw", "_withdraw_now", "_withdrawing", "request_withdrawal", "withdrawal_asked"
+    ):  # fmt: skip
+        setattr(m, name, types.MethodType(getattr(ListingManager, name), m))
     return m, picked
 
 
@@ -5964,6 +5978,7 @@ def _round_manager(  # noqa: PLR0913, PLR0917 - the case's state
         _close_retry={},
         _lock=asyncio.Lock(),
         _wake=asyncio.Event(),
+        _withdrawals=0,
     )
     for name in (
         "_lifetime", "_refresh", "_door_row", "_load_doors", "_commit", "_pending_door",
@@ -5973,7 +5988,8 @@ def _round_manager(  # noqa: PLR0913, PLR0917 - the case's state
         "_stop_renewing", "_current_expiry", "_retry_later", "withdraw", "_withdrawable",
         "_withdraw_round", "_send_withdrawal", "_listed_seq", "_close_due", "step",
         "_sweep_doors", "_tend", "_token_warning", "_door_checks", "_expire", "_next_due",
-        "publish", "_begin", "_draft", "_single", "_warnings",
+        "publish", "_begin", "_draft", "_single", "_warnings", "_withdraw_now", "_withdrawing",
+        "request_withdrawal", "withdrawal_asked", "_take_withdrawals",
     ):  # fmt: skip
         setattr(m, name, types.MethodType(getattr(ListingManager, name), m))
 

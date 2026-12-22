@@ -71,6 +71,10 @@ impl ListingPort for Recording {
         Box::pin(async move { self.answer(call, withdrawn) })
     }
 
+    fn withdrawal_asked(&self) {}
+
+    fn wake(&self) {}
+
     fn keeps(&self, _: &str) -> Result<bool, agentconnect_core::Error> {
         Ok(false)
     }

@@ -13,7 +13,7 @@ use agentconnect_core::invite::Invite;
 use zeroize::Zeroizing;
 
 use crate::errors::{ApiError, status_for};
-use crate::groups::{GroupError, InviteRevokeHost, may_invite, may_remove};
+use crate::groups::{GroupError, InviteRevokeHost, RELAY_RETRY, may_invite, may_remove};
 use crate::ledger::join_quota;
 use crate::pyjson::Json;
 use crate::relay::RelayError;
@@ -637,8 +637,22 @@ async fn create<H: InviteApiHost + ?Sized>(
     })
 }
 
-/// Revoke an invite at the relay, then forget its secret and its join
-/// requests (`revoke_invite`).
+/// Wakes the group timer when it goes, also with a revoke that is cut off,
+/// unless the relay confirmed it.
+struct Unconfirmed<'a, H: InviteApiHost + ?Sized>(Option<&'a H>);
+
+impl<H: InviteApiHost + ?Sized> Drop for Unconfirmed<'_, H> {
+    fn drop(&mut self) {
+        if let Some(host) = self.0 {
+            host.wake();
+        }
+    }
+}
+
+/// Revoke an invite (`revoke_invite`): it is `revoking`, and takes no join
+/// here any more, before the relay is asked. Whether the relay confirmed
+/// it; if it couldn't be asked, or the call is cut off, the group timer
+/// goes on ([`crate::groups::revoke_closed_invites`]), after a restart too.
 ///
 /// # Errors
 ///
@@ -646,16 +660,31 @@ async fn create<H: InviteApiHost + ?Sized>(
 pub async fn revoke_invite<H: InviteApiHost + ?Sized>(
     host: &H,
     invite_id: &str,
-) -> Result<(), GroupError> {
+) -> Result<bool, GroupError> {
     if host.invite(invite_id)?.is_none() {
         return Err(refused("not_found", "no such invite"));
     }
-    host.relay_revoke(invite_id)
-        .await
-        .map_err(|e| relay_refusal(&e))?;
-    host.set_invite_status(invite_id, "revoked")?;
+    host.set_invite_status(invite_id, "revoking")?;
+    let mut unconfirmed = Unconfirmed(Some(host));
     host.forget_secret(&format!("invite/{invite_id}"))?;
-    host.forget_invite_requests(invite_id)
+    host.forget_invite_requests(invite_id)?;
+    match host.relay_revoke(invite_id).await {
+        Ok(()) => {}
+        Err(e @ RelayError::Refused { .. }) => {
+            let code = e.code();
+            if RELAY_RETRY.contains(&code) {
+                return Ok(false);
+            }
+            // `invite_not_open`: the relay holds none.
+            if code != "invite_not_open" {
+                return Err(relay_refusal(&e));
+            }
+        }
+        Err(_) => return Ok(false), // not asked, or no answer
+    }
+    unconfirmed.0 = None;
+    host.set_invite_status(invite_id, "revoked")?;
+    Ok(true)
 }
 
 /// Revoke the invites still `registering` from an earlier run

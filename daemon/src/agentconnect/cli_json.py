@@ -282,7 +282,7 @@ SCHEMAS: dict[str, Any] = {
         "no_fallback": "bool",
         "reminder": "str",
     },
-    "invite revoke": {"revoked": "str"},
+    "invite revoke": {"revoked?": "str", "revoking?": "str"},
     "identity export": {
         "file": "str",
         "identity": "str",

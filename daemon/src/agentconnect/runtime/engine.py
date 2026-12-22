@@ -7021,13 +7021,35 @@ class Engine:
             return False
         return True
 
-    async def revoke_invite(self, invite_id: str) -> None:
+    async def revoke_invite(self, invite_id: str) -> bool:
+        """Revoke an invite. It is ``revoking``, and takes no join here any
+        more, before the relay is asked. Returns whether the relay confirmed
+        it; if it couldn't be asked, or the call is cut off, the group timer
+        goes on (:meth:`GroupService.revoke_closed_invites`), after a restart
+        too."""
+        from agentconnect.runtime.groups import RELAY_RETRY  # noqa: PLC0415 - import cycle
+
         if self.store.invite(invite_id) is None:
             raise DaemonError("not_found", "no such invite")
-        await self.rest.revoke_invite(invite_id)
-        self.store.set_invite_status(invite_id, "revoked")
+        self.store.set_invite_status(invite_id, "revoking")
         self._forget_secret(f"invite/{invite_id}")
         self._forget_invite_requests(invite_id)
+        confirmed = False
+        try:
+            await self.rest.revoke_invite(invite_id)
+            confirmed = True
+        except RelayError as e:
+            confirmed = e.code == "invite_not_open"  # the relay holds none
+            if not confirmed and e.code not in RELAY_RETRY:
+                raise
+        except OSError:
+            pass
+        finally:
+            if not confirmed:
+                self.groups.wake()
+        if confirmed:
+            self.store.set_invite_status(invite_id, "revoked")
+        return confirmed
 
     def _link(self, url: str) -> ac.InviteLink:
         try:
