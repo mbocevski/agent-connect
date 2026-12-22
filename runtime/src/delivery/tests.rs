@@ -277,6 +277,28 @@ async fn a_group_is_handed_over_in_order_and_a_retry_holds_the_ones_after() {
     assert_eq!(s.taken(), [("m1".into(), "ack"), ("m2".into(), "ack")]);
 }
 
+/// A message that comes after the worker's last read, and whose wake finds
+/// that worker still running, is handed over once the worker has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_that_comes_as_its_worker_ends_is_handed_over() {
+    let s = setup();
+    let (inbox, deliveries) = (s.inbox.clone(), Arc::downgrade(&s.deliveries));
+    let _ = s.inbox.last_read.hook.set(Box::new(move || {
+        inbox.receive("g", "ac:v0:peer", "m2", "{}");
+        deliveries.upgrade().unwrap().wake();
+    }));
+    s.add("g", "m1");
+    s.deliveries.wake();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while s.inbox.pending_count(1) > 0 || s.taken().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("m2 waits for the group's next wake");
+    assert_eq!(calls(&s), ["m1", "m2"]);
+}
+
 /// core-py maps an adapter's "drop" to an ack at the boundary, the row
 /// recorded as taken with `drop`: it isn't handed over again.
 #[tokio::test(flavor = "current_thread")]

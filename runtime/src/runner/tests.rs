@@ -177,6 +177,7 @@ struct Store {
     acks: Mutex<HashSet<(String, String)>>,
     notified: Mutex<Vec<String>>,
     failing_reads: AtomicUsize,
+    last_read: last_read::LastRead,
 }
 
 const SETTINGS: Settings = Settings {
@@ -214,6 +215,7 @@ impl Store {
             acks: Mutex::new(HashSet::new()),
             notified: Mutex::new(Vec::new()),
             failing_reads: AtomicUsize::new(0),
+            last_read: last_read::LastRead::default(),
         })
     }
 
@@ -286,6 +288,7 @@ impl Notifying for Store {
     type Timer = Arc<ManualTimer>;
 
     fn unnotified_groups(&self) -> Result<Vec<Option<String>>, Failure> {
+        self.last_read.look();
         let notified = self.notified.lock().unwrap();
         let waiting = self
             .events
@@ -326,7 +329,7 @@ impl Notifying for Store {
         }
         let notified = self.notified.lock().unwrap();
         let acks = self.acks.lock().unwrap();
-        Ok(self
+        let rows: Vec<Row> = self
             .events
             .lock()
             .unwrap()
@@ -340,7 +343,12 @@ impl Notifying for Store {
                 group_id: Some("g".into()),
                 data: Json::Object(Vec::new()),
             })
-            .collect())
+            .collect();
+        drop((notified, acks));
+        if rows.is_empty() {
+            self.last_read.empty();
+        }
+        Ok(rows)
     }
 
     fn view(&self, _: &str) -> Result<Option<Json>, Failure> {
@@ -585,4 +593,174 @@ async fn a_gate_closes_on_its_own_handlers_not_another_gates_on_the_same_adapter
     store.adapter("a").stop_gate.notify_waiters();
     settle().await;
     assert_eq!(store.running("a"), 0);
+}
+
+/// An event recorded after a worker's last read, whose wake finds that
+/// worker still running, is handed over once the worker has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_that_comes_as_a_worker_ends_is_handed_over() {
+    let store = Store::new();
+    let events = Arc::new(events(&store));
+    let (weak, waker) = (Arc::downgrade(&store), Arc::downgrade(&events));
+    let _ = store.last_read.hook.set(Box::new(move || {
+        weak.upgrade().unwrap().add("e2");
+        waker.upgrade().unwrap().wake();
+    }));
+    store.add("e1");
+    events.wake();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The acceptances: this store has no transactions, so on several
+        // threads both adapters can find an event complete and notify it.
+        while store.acks.lock().unwrap().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("e2 waits for the next wake");
+    assert_eq!(store.handed_to("a"), ["e1", "e2"]);
+    assert_eq!(store.handed_to("b"), ["e1", "e2"]);
+}
+
+/// Work split into two keys, each worker's end in the test's hands: it takes
+/// its key's rows, and reports its end once the test lets it.
+struct Held {
+    rows: [AtomicUsize; 2],
+    taken: [AtomicUsize; 2],
+    /// Keys whose rows no worker can take now: they stay, as a message
+    /// another adapter still has to accept does.
+    stuck: AtomicUsize,
+    report: [Notify; 2],
+    starts: AtomicUsize,
+    /// Each key's workers now.
+    workers: [AtomicUsize; 2],
+}
+
+impl Held {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            rows: Default::default(),
+            taken: Default::default(),
+            stuck: AtomicUsize::new(0),
+            report: Default::default(),
+            starts: AtomicUsize::new(0),
+            workers: Default::default(),
+        })
+    }
+
+    fn supervised(self: &Arc<Self>) -> (Arc<Notify>, watch::Sender<bool>) {
+        let wake = Arc::new(Notify::new());
+        let (stop, stopped) = watch::channel(false);
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        tokio::spawn(supervise(
+            Arc::clone(self),
+            spawn,
+            Arc::clone(&wake),
+            stopped,
+            Arc::new(Rng::for_test("held-runner")),
+        ));
+        (wake, stop)
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+}
+
+impl Jobs for Held {
+    const NAME: &'static str = "held";
+
+    type Key = usize;
+    type Settled = ();
+
+    fn start<'a>(
+        &'a self,
+        (): &'a mut (),
+        table: &'a mut Table<Self>,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            for (key, rows) in self.rows.iter().enumerate() {
+                if rows.load(Ordering::SeqCst) > 0 && !table.running(&key) {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                    table.start(key);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn work(self: Arc<Self>, key: usize, _: Backoff) -> BoxFuture<'static, Result<(), Failure>> {
+        Box::pin(async move {
+            let others = self.workers[key].fetch_add(1, Ordering::SeqCst);
+            assert_eq!(others, 0, "one worker a key");
+            if self.stuck.load(Ordering::SeqCst) == 0 {
+                let rows = self.rows[key].swap(0, Ordering::SeqCst);
+                self.taken[key].fetch_add(rows, Ordering::SeqCst);
+            }
+            self.report[key].notified().await;
+            self.workers[key].fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn backoff(&self, rng: Rng) -> Backoff {
+        Backoff::new(1.0, 2.0, Backoff::DEFAULT_FACTOR, rng).unwrap()
+    }
+
+    fn sleep(&self, _: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn ending(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    fn ended(&self) {}
+}
+
+/// Work recorded after a worker's last read, whose wake comes before the
+/// runner knows that the worker ended, gets a worker once it has.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wake_as_a_worker_ends_is_not_lost() {
+    let work = Held::new();
+    work.rows[0].store(1, Ordering::SeqCst);
+    let (wake, _stop) = work.supervised();
+    settle().await;
+    assert_eq!(work.taken[0].load(Ordering::SeqCst), 1);
+    work.rows[0].store(1, Ordering::SeqCst);
+    wake.notify_one();
+    settle().await;
+    assert_eq!(work.starts(), 1, "one worker a key");
+    work.report[0].notify_one();
+    settle().await;
+    assert_eq!(work.taken[0].load(Ordering::SeqCst), 2);
+    // Nothing woke the runner since: that worker's end starts no other.
+    work.report[0].notify_one();
+    settle().await;
+    assert_eq!(work.starts(), 2);
+}
+
+/// Two keys whose work no worker can take now don't start each other's
+/// workers again and again: only a wake asks for another look.
+#[tokio::test(flavor = "current_thread")]
+async fn workers_that_can_do_nothing_dont_restart_each_other() {
+    let work = Held::new();
+    work.stuck.store(1, Ordering::SeqCst);
+    for rows in &work.rows {
+        rows.store(1, Ordering::SeqCst);
+    }
+    let (wake, _stop) = work.supervised();
+    settle().await;
+    wake.notify_one();
+    settle().await;
+    for _ in 0..20 {
+        for report in &work.report {
+            report.notify_one();
+            settle().await;
+        }
+    }
+    assert!(work.starts() <= 6, "{} starts for one wake", work.starts());
 }
