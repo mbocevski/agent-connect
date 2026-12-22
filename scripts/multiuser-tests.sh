@@ -14,9 +14,10 @@ while IFS= read -r file; do files+=("$file"); done \
     < <(grep -rlF --include='test_*.py' 'pytest.mark.multiuser' daemon harness sdk | sort)
 [[ ${#files[@]} -gt 0 ]] || { echo "multiuser tests: found none" >&2; exit 1; }
 
-# No files of root's in the checkout: no bytecode, no pytest cache.
+# No files of root's in the checkout: no bytecode, no pytest cache. No colours:
+# the check for skipped tests below reads the report.
 run=(env AC_RUN_MULTIUSER=1 PYTHONDONTWRITEBYTECODE=1
-    .venv/bin/python -m pytest -q -n0 -rs -p no:cacheprovider -m multiuser "${files[@]}")
+    .venv/bin/python -m pytest -q -n0 -rs --color=no -p no:cacheprovider -m multiuser "${files[@]}")
 namespace=(unshare --map-auto --map-root-user)
 
 if [[ "$(id -u)" == 0 ]]; then
