@@ -338,7 +338,9 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
     }[grab]
     m.unchecked_commit(gid, policy=canonical(bad), meta=m.daemon.client.meta(raw(gid)))
     for honest in (a, b):
-        await honest.wait(lambda h=honest: bool(data(h, "unauthorized_commit")))
+        # The event comes first, then the group is marked: two writes.
+        await honest.wait(lambda h=honest: bool(info(h, gid)["out_of_sync_reason"]))
+        assert data(honest, "unauthorized_commit")
         view = info(honest, gid)
         assert (view["epoch"], honest.state(gid)) == (epoch, state)
         assert "sas" not in view
