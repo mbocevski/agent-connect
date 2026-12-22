@@ -855,7 +855,9 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
         # waits its turn for the suite lock, and a push that waited a quarter of
         # an hour with one open was lost after its tests passed. The hook then
         # skips the tier for exactly this commit (scripts/test-before-push.sh).
-        CARGO_TARGET_DIR="$target" "$here/test-before-push.sh" "$remote" "$name" || exit 3
+        # Its build waits for no other push's: a build lock of its own.
+        CARGO_TARGET_DIR="$target" AC_BUILD_LOCK="${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build-train" \
+            "$here/test-before-push.sh" "$remote" "$name" || exit 3
         # shellcheck source=scripts/ssh-keepalive.sh
         source "$here/ssh-keepalive.sh" || exit 1
         # The pre-push hooks run. Three of their checks are about one pull

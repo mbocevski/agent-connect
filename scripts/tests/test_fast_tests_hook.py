@@ -841,6 +841,7 @@ def test_without_flock_the_tests_run_all_the_same_and_the_hook_says_so(pushed: P
         "cksum",
         "mkdir",
         "nice",
+        "getconf",
     ):
         found = shutil.which(tool)
         assert found is not None, tool
@@ -889,11 +890,12 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
     # AC_SUITE_LOCK names where a skip is noted, after the decision is made;
     # CARGO_TARGET_DIR is where the tests build, when they run, and
     # AC_STRICT_TARGET only makes the hook refuse more: another checkout's target directory.
-    # AC_BUILD_LOCK names the lock builds take turns on.
+    # AC_BUILD_LOCK names the lock a build takes, and CARGO_BUILD_JOBS how wide it is.
     assert read == [
         "AC_BUILD_LOCK",
         "AC_STRICT_TARGET",
         "AC_SUITE_LOCK",
+        "CARGO_BUILD_JOBS",
         "CARGO_TARGET_DIR",
         "PRE_COMMIT_REMOTE_BRANCH",
         "PRE_COMMIT_REMOTE_NAME",
@@ -907,8 +909,9 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
     # The other line that names it derives the build lock's file from it.
     named = [line for line in code.splitlines() if "AC_SUITE_LOCK" in line]
     notings = [line for line in named if ".log" in line]
-    assert [line for line in named if line not in notings] == [
-        '    AC_SUITE_LOCK="${AC_BUILD_LOCK:-${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build}" \\'
+    assert [line.strip().split("=")[0] for line in named if line not in notings] == [
+        "local base",
+        "AC_SUITE_LOCK",
     ]
     assert len(notings) == 3
     assert all(n.rstrip().endswith('>>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"') for n in notings)
@@ -1247,11 +1250,20 @@ def test_the_build_is_done_while_another_run_still_has_the_suite_lock(pushed: Pu
     assert pushed.tested()
 
 
+def _build_slots(pushed: Pushed) -> list[Path]:
+    return [pushed.tmp / f"suite.lock.build-{n}" for n in (1, 2)]
+
+
 @pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
-def test_one_build_at_a_time(pushed: Pushed) -> None:
+def test_two_pushes_build_at_once_and_a_third_waits(pushed: Pushed) -> None:
     pushed.commit("c.txt", "c\n", "feat: c")
-    with (pushed.tmp / "suite.lock.build").open("a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)  # another push is building
+    first, second = _build_slots(pushed)
+    with first.open("a") as one, second.open("a") as two:
+        fcntl.flock(one, fcntl.LOCK_EX)  # one other push is building
+        assert pushed.hook().returncode == 0
+        assert pushed.built()
+        (pushed.tmp / "just.log.build").unlink()
+        fcntl.flock(two, fcntl.LOCK_EX)  # and now a second
         with ThreadPoolExecutor(1) as pool:
             run = pool.submit(pushed.hook)
             try:
@@ -1259,8 +1271,23 @@ def test_one_build_at_a_time(pushed: Pushed) -> None:
                 assert not pushed.built()
                 assert not run.done()
             finally:
-                fcntl.flock(held, fcntl.LOCK_UN)
+                fcntl.flock(one, fcntl.LOCK_UN)
+                fcntl.flock(two, fcntl.LOCK_UN)
             assert run.result(timeout=15).returncode == 0
+    assert pushed.built()
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+def test_the_merge_train_builds_while_other_builds_wait(pushed: Pushed) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    train = (REPO / "scripts" / "merge-train.sh").read_text(encoding="utf-8")
+    assert 'AC_BUILD_LOCK="${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build-train"' in train
+    first, second = _build_slots(pushed)
+    with first.open("a") as one, second.open("a") as two:
+        fcntl.flock(one, fcntl.LOCK_EX)
+        fcntl.flock(two, fcntl.LOCK_EX)
+        result = pushed.hook(AC_BUILD_LOCK=str(pushed.tmp / "suite.lock.build-train"))
+    assert result.returncode == 0, result.stdout
     assert pushed.built()
     assert pushed.tested()
 
