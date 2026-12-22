@@ -90,7 +90,7 @@ vectors:
 contract:
     uv run --no-project python scripts/check_manifest.py
 
-# The python_internal tests mapped to their Rust coverage (daemon/tests/coverage-transfer.toml): checks it; --write adds new tests and keeps what was reviewed
+# The Python-only tests mapped to their Rust coverage (daemon/tests/coverage-transfer.toml and harness/tests/coverage-transfer/): checks them; --write adds new tests and keeps what was reviewed
 coverage-map *args:
     uv run --no-project python scripts/coverage_transfer.py {{args}}
 

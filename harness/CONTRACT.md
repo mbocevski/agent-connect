@@ -228,6 +228,21 @@ A contract test in `daemon/tests` still raises `RustRuntimeMissingError`
 on `rust` (`runtime_api`) until a Rust-backed runtime surface exists. The
 plugin marks it as it marks a file not yet wired.
 
+## What covers the scenarios that stay off the node
+
+A scenario runs on the Rust node when its file is marked `rust_wired`, its
+`hosts` mark (if any) names `rust` and it has no `rust_pending` mark. Every
+other scenario function is listed in `harness/tests/coverage-transfer/`, one
+file per area, with what covers its behaviour on the Rust runtime. The
+statuses and references are those of `daemon/tests/coverage-transfer.toml`
+(`scripts/coverage_transfer.py` explains them), except that a harness scenario
+covers one only if it runs on the node.
+
+`just coverage-map` fails when a scenario is missing from the map, and when a
+listed one is gone or runs on the node now. `just coverage-map --write` adds
+and drops entries and keeps what was reviewed. A new scenario file that runs
+off the node also needs an area, in the script's `HARNESS_AREAS`.
+
 ## What the Rust runtime must hold to
 
 Spike A ([the Python boundary](../docs/spikes/rust-python-boundary.md))

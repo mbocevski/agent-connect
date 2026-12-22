@@ -32,10 +32,19 @@ again for every unreviewed entry.
 classification's, if a status is unknown, if a ``covered`` entry names
 nothing or something that doesn't exist, or if a ``gap``, ``rewrite`` or
 ``obsolete`` entry has no note; it prints the count of each status.
+
+A second map does the same for the harness's scenarios that don't run on
+the Rust node: ``harness/tests/coverage-transfer/<area>.toml``, one file per
+area (``HARNESS_AREAS``). A scenario runs on the node when its file is
+marked ``rust_wired``, its ``hosts`` mark (if any) names ``rust`` and it has
+no ``rust_pending`` mark; every other ``test_*`` function has an entry, with
+``why`` in place of ``reaches``. There, a harness scenario in ``covered_by``
+must be one that runs on the node.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -54,6 +63,38 @@ OUT = ROOT / "daemon" / "tests" / "coverage-transfer.toml"
 RUST_ROOTS = ("runtime/src", "runtime/tests", "core/src", "core/tests", "core-py/src")
 HARNESS = "harness/tests"
 TESTDATA = "testdata"
+HARNESS_OUT = ROOT / "harness" / "tests" / "coverage-transfer"
+#: The areas of the harness's map, each with its scenario files (without
+#: ``test_`` and ``.py``). Every file with a scenario that doesn't run on the
+#: Rust node is in exactly one.
+HARNESS_AREAS = {
+    "a2a": "a2a_facade a2a_group a2a_inbound task_requests unsolicited_task_updates",
+    "delivery": (
+        "api api_shapes cancellation cli_lifecycle deliveries_api delivery_waits "
+        "directory_write_limit embedded embedded_lifecycle event_retention examples expiry "
+        "headless isolation_api multi_adapter offline_status readme review_t60 "
+        "sdk_attach_fallback sdk_modes sdk_task_followup sender_binding"
+    ),
+    "discovery": "knocks listing rule_group_close rules_auto rules_inert rust_knocks safety_policy",
+    "engine": (
+        "agent_names binaries cluster_close commit_wedge core_errors crash_consistency "
+        "daemon_failures daemon_flows data_dir_compat envelope_validation fail_alone "
+        "fail_alone_paths poison_messages storage_at_rest wal_decision"
+    ),
+    "freshness": (
+        "beacons fork_watch freshness freshness_anchored sas_mismatch sas_runs scenarios succession"
+    ),
+    "groups": (
+        "floor group_acceptance group_leave_safety group_membership group_release group_roles "
+        "inbox_retention instance_hint introductions invite_uses join_replay join_sender "
+        "limits_e2e loop_guard queue_overflow rejoin relay_limits replayed_daemon_messages "
+        "replica_provisioning settled_retention"
+    ),
+    "harness": (
+        "advance_until proxy_waits rust_host rust_marks rust_node_stop timeout_policy twin"
+    ),
+    "mcp": "mcp mcp_poison",
+}
 STATUSES = ("unreviewed", "covered", "gap", "rewrite", "obsolete")
 #: The statuses whose entry must say why in its note.
 NOTED = ("gap", "rewrite", "obsolete")
@@ -93,6 +134,23 @@ HEADER = """\
 # covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" or
 # "testdata/<file>.json#<case name>".
 # candidates: the generator's suggestions, by shared words; check them.
+"""
+
+
+HARNESS_HEADER = """\
+# The coverage-transfer map (ADR-011, phase 3) of the harness's scenarios that
+# don't run on the Rust node, area "{area}": what covers the same behaviour on
+# the Rust runtime. Written by scripts/coverage_transfer.py --write, which
+# keeps each entry's status, covered_by and note; edit those three by hand.
+#
+# status: unreviewed | covered (covered_by names it) | gap (note: what a new
+# test must show) | rewrite (note: a test of Python code that stays, to
+# rewrite without the Python runtime) | obsolete (note: why there is no
+# behaviour to keep).
+# covered_by: "<path>.rs::<test fn>", "harness/tests/<file>.py::<test>" (one
+# that runs on the node) or "testdata/<file>.json#<case name>".
+# candidates: the generator's suggestions, by shared words; check them.
+# why: what keeps the scenario off the node.
 """
 
 
@@ -143,6 +201,99 @@ def vector_files(root: Path = ROOT) -> dict[str, set[str]]:
     }
 
 
+Marks = list[tuple[str, list[str]]]
+
+
+def _marks(node: ast.AST, aliases: dict[str, Marks]) -> Marks:
+    """Every ``pytest.mark.<name>`` under ``node``, with its string
+    arguments; a module-level name whose value holds marks (a mark, or a
+    list of parameters) counts as those marks."""
+    found: Marks = []
+    for item in ast.walk(node):
+        if isinstance(item, ast.Name) and item.id in aliases:
+            found += aliases[item.id]
+            continue
+        call = item if isinstance(item, ast.Call) else None
+        attr = call.func if call else item
+        if (
+            isinstance(attr, ast.Attribute)
+            and isinstance(attr.value, ast.Attribute)
+            and attr.value.attr == "mark"
+        ):
+            args = call.args if call else []
+            values = [
+                str(a.value)
+                for a in args
+                if isinstance(a, ast.Constant) and isinstance(a.value, str)
+            ]
+            found.append((attr.attr, values))
+    return found
+
+
+def _module_marks(tree: ast.Module) -> tuple[Marks, dict[str, Marks]]:
+    """A file's ``pytestmark``, and the module-level names that hold marks."""
+    module: Marks = []
+    aliases: dict[str, Marks] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        found = _marks(node.value, aliases)
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if target.id == "pytestmark":
+                module = found
+            elif found:
+                aliases[target.id] = found
+    return module, aliases
+
+
+def _why(module: Marks, own: Marks) -> str | None:
+    """What keeps a test with these marks off the node, if anything does."""
+    if not any(name == "rust_wired" for name, _ in module):
+        return "not wired"
+    hosts = next((args for name, args in [*own, *module] if name == "hosts"), None)
+    if hosts is not None and "rust" not in hosts:
+        return f"hosts {', '.join(hosts)}"
+    if any(name == "rust_pending" for name, _ in [*module, *own]):
+        return "rust_pending"
+    return None
+
+
+def off_node(source: str) -> dict[str, str]:
+    """The test functions of a scenario file that don't run on the Rust node,
+    each with why."""
+    tree = ast.parse(source)
+    module, aliases = _module_marks(tree)
+    out = {}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        parts = [*node.decorator_list, node.args]
+        why = _why(module, [mark for part in parts for mark in _marks(part, aliases)])
+        if why is not None:
+            out[node.name] = why
+    return out
+
+
+def python_only_scenarios(root: Path = ROOT) -> dict[str, str]:
+    """``test_<file>.py::<test>`` of every scenario that doesn't run on the
+    Rust node, and why."""
+    out = {}
+    for path in sorted((root / HARNESS).glob("test_*.py")):
+        for name, why in off_node(path.read_text(encoding="utf-8")).items():
+            out[f"{path.name}::{name}"] = why
+    return out
+
+
+def harness_area(test: str) -> str | None:
+    """The area of a scenario's file, if it has one."""
+    name = area_of(test)
+    return next((a for a, files in HARNESS_AREAS.items() if name in files.split()), None)
+
+
 def internal_tests(contract: Path = CONTRACT) -> dict[str, str]:
     """The ``python_internal`` tests and what each reaches."""
     return dict(tomllib.loads(contract.read_text(encoding="utf-8"))["python_internal"])
@@ -173,6 +324,7 @@ def generate(
     pool: dict[str, set[str]],
     *,
     refresh_candidates: bool = False,
+    why: str = "reaches",
 ) -> dict[str, Entry]:
     """The map's entries: ``kept``'s fields over fresh ones. A kept candidate
     that is no longer in ``pool`` (its test or file is gone) is dropped. An
@@ -190,7 +342,7 @@ def generate(
         keep = had is not None and (still or not had) and (reviewed or not refresh_candidates)
         out[test] = {
             "area": area_of(test),
-            "reaches": tests[test],
+            why: tests[test],
             "status": old.get("status", "unreviewed"),
             "covered_by": list(old.get("covered_by", [])),
             "note": old.get("note", ""),
@@ -199,11 +351,11 @@ def generate(
     return out
 
 
-def render(entries: dict[str, Entry]) -> str:
-    lines = [HEADER]
+def render(entries: dict[str, Entry], header: str = HEADER, why: str = "reaches") -> str:
+    lines = [header]
     for test, e in entries.items():
         lines.append(f"[{json.dumps(test)}]")
-        for key in ("area", "reaches", "status"):
+        for key in ("area", why, "status"):
             lines.append(f"{key} = {json.dumps(e[key])}")
         for key in ("covered_by", "candidates"):
             lines.extend(_array(key, e[key]))
@@ -312,15 +464,81 @@ def counts(entries: dict[str, Entry]) -> dict[str, int]:
     return tally
 
 
+def load_harness(out: Path = HARNESS_OUT) -> dict[str, dict[str, Entry]]:
+    """The harness map's files, by area."""
+    return {
+        path.stem: tomllib.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(out.glob("*.toml"))
+    }
+
+
+def harness_problems(
+    files: dict[str, dict[str, Entry]],
+    tests: dict[str, str],
+    rust: dict[str, set[str]],
+    harness: dict[str, set[str]],
+    root: Path = ROOT,
+) -> list[str]:
+    """Why the harness map is wrong, one line each."""
+    out = [
+        f"{t}: its file has no area (add it to HARNESS_AREAS)"
+        for t in sorted(tests)
+        if harness_area(t) is None
+    ]
+    entries: dict[str, Entry] = {}
+    for area, listed in files.items():
+        out += [
+            f"{t}: in {area}.toml, not in its area's file ({WRITE})"
+            for t in listed
+            if t in tests and harness_area(t) != area
+        ]
+        entries |= listed
+    # Only a scenario that runs on the node covers anything.
+    on_node = {r: w for r, w in harness.items() if r.rsplit("/", 1)[-1] not in tests}
+    mapped = {t: w for t, w in tests.items() if harness_area(t) is not None}
+    out += [
+        f"{t}: runs on the Rust node now, or is gone ({WRITE})"
+        for t in sorted(set(entries) - set(tests))
+    ]
+    listed = {t: e for t, e in entries.items() if t in tests}
+    return out + problems(listed, mapped, rust, on_node, root)
+
+
+def write_harness(
+    tests: dict[str, str],
+    kept: dict[str, dict[str, Entry]],
+    pool: dict[str, set[str]],
+    *,
+    refresh_candidates: bool = False,
+    out: Path = HARNESS_OUT,
+) -> None:
+    """The harness map's files written again, one per area that has entries."""
+    pool = {r: w for r, w in pool.items() if r.rsplit("/", 1)[-1] not in tests}
+    old = {test: e for listed in kept.values() for test, e in listed.items()}
+    entries = generate(tests, old, pool, refresh_candidates=refresh_candidates, why="why")
+    out.mkdir(parents=True, exist_ok=True)
+    for area in sorted(set(kept) | set(HARNESS_AREAS)):
+        mine = {t: e | {"area": area} for t, e in entries.items() if harness_area(t) == area}
+        path = out / f"{area}.toml"
+        if mine:
+            path.write_text(
+                render(mine, HARNESS_HEADER.format(area=area), why="why"), encoding="utf-8"
+            )
+        else:
+            path.unlink(missing_ok=True)
+
+
 def main(argv: list[str]) -> int:
     tests = internal_tests()
     kept = tomllib.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {}
+    scenarios = python_only_scenarios()
     rust, harness = rust_tests(), harness_tests()
     if argv in (["--write"], ["--write", "--refresh-candidates"]):
         refresh = "--refresh-candidates" in argv
         pool = rust | harness | vector_files()
         entries = generate(tests, kept, pool, refresh_candidates=refresh)
         OUT.write_text(render(entries), encoding="utf-8")
+        write_harness(scenarios, load_harness(), pool, refresh_candidates=refresh)
     elif argv in ([], ["--check"]):
         entries = kept
     else:
@@ -329,15 +547,19 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
+    files = load_harness()
     found = problems(entries, tests, rust, harness)
+    found += harness_problems(files, scenarios, rust, harness)
     for line in found:
         print(line, file=sys.stderr)
     if found:
         print(
-            f"{OUT.name}: {len(found)} problem(s): fix covered_by and notes, or run {WRITE}",
+            f"coverage-transfer: {len(found)} problem(s): fix covered_by and notes, or run {WRITE}",
             file=sys.stderr,
         )
-    print(", ".join(f"{n} {status}" for status, n in counts(entries).items()))
+    print("daemon: " + ", ".join(f"{n} {status}" for status, n in counts(entries).items()))
+    listed = {test: e for area in files.values() for test, e in area.items()}
+    print("harness: " + ", ".join(f"{n} {status}" for status, n in counts(listed).items()))
     return 1 if found else 0
 
 
