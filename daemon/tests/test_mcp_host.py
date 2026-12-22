@@ -5,6 +5,7 @@ harness/tests/test_mcp.py."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import shutil
@@ -12,6 +13,8 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -352,3 +355,73 @@ async def test_a_cancelled_close_still_stops_the_node() -> None:
     with pytest.raises(asyncio.CancelledError):
         await closing
     assert not node.is_open
+
+
+class SilentRelay:
+    """A relay on loopback that takes every connection and never answers."""
+
+    def __init__(self) -> None:
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"ws://127.0.0.1:{self._listener.getsockname()[1]}"
+        self.invite_came = threading.Event()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._read, args=(conn,), daemon=True).start()
+
+    def _read(self, conn: socket.socket) -> None:
+        heard = b""
+        with conn, contextlib.suppress(OSError):
+            while data := conn.recv(65536):
+                heard += data
+                if b"POST /v0/invites" in heard:
+                    self.invite_came.set()
+
+    def close(self) -> None:
+        self._listener.close()
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["waiting", "cancelled"])
+def test_a_call_the_relay_never_answers_does_not_hold_up_the_exit(
+    tmp_path: Path, options: Options, cancelled: bool
+) -> None:
+    """The process ends promptly, its call's thread included (`asyncio.run`
+    waits for it), and the agent is told the call may have happened: the
+    relay has its request."""
+    relay = SilentRelay()
+    config, source = made(tmp_path, relay={"url": relay.url, "host": "relay.test"})
+
+    async def session() -> None:
+        host = await HostBackend.start(config, source, FakeClock(), options=options)
+        try:
+            gid = (await host.create_group("Ops", ""))["group_id"]
+            call = asyncio.ensure_future(host.create_invite(gid, 1, 600))
+            assert await asyncio.to_thread(relay.invite_came.wait, 5)
+            if cancelled:
+                call.cancel()
+        finally:
+            await host.close()
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            return
+        with pytest.raises(ToolError, match="may or may not have happened") as e:
+            await call
+        assert e.value.code == "interrupted"
+        # One made after the end never ran, and says so.
+        with pytest.raises(ToolError, match="nothing was done") as e:
+            await host.groups()
+        assert e.value.code == "not_running"
+
+    started = time.monotonic()
+    try:
+        asyncio.run(session())
+    finally:
+        relay.close()
+    assert time.monotonic() - started < 8  # a request waits 30 s for its answer
+    DataDirLock(config.data_dir).release()

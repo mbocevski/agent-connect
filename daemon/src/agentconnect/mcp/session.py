@@ -40,6 +40,7 @@ from agentconnect.config import ConfigSource
 from agentconnect.deliveries import LEASE_SECS, delivery_key
 from agentconnect.keystore import DataDirAccessError, DataDirLock
 from agentconnect.mcp.backend import (
+    INTERRUPTED,
     AttachBackend,
     Backend,
     HostBackend,
@@ -196,12 +197,7 @@ class Session:
         except OwnerGoneError as e:
             if e.sent and op not in REPEATABLE:
                 await self._recover(backend)
-                msg = (
-                    "the runtime went away during this call: it may or may not have "
-                    "happened; check (agentconnect_groups, agentconnect_events) before "
-                    "trying again"
-                )
-                raise ToolError("interrupted", msg, 503) from None
+                raise ToolError("interrupted", INTERRUPTED, 503) from None
             await self._recover(backend)
         try:
             return await getattr(await self._backend(), op)(*args, **kwargs)

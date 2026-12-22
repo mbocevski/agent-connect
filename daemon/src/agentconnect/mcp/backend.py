@@ -57,6 +57,13 @@ class ToolError(Exception):
         self.code, self.status = code, status
 
 
+#: A call whose runtime went away with the request already made.
+INTERRUPTED = (
+    "the runtime went away during this call: it may or may not have happened; check "
+    "(agentconnect_groups, agentconnect_events) before trying again"
+)
+
+
 class OwnerGoneError(Exception):
     """The runtime this session attached to doesn't answer. ``sent``: the
     request may have reached it before it went (so it may have happened)."""
@@ -277,14 +284,24 @@ class HostBackend(_Routes):
         """In a thread, as the call blocks until the node answers. A
         cancelled call's request still runs to its end, as one already sent
         over the socket does."""
-        status, answer = await asyncio.to_thread(
-            self.node.call,
-            method,
-            f"{path}?{urlencode(params)}" if params else path,
-            token=self._token,
-            restricted_socket=False,
-            body=None if body is None else json.dumps(body).encode(),
-        )
+        try:
+            status, answer = await asyncio.to_thread(
+                self.node.call,
+                method,
+                f"{path}?{urlencode(params)}" if params else path,
+                token=self._token,
+                restricted_socket=False,
+                body=None if body is None else json.dumps(body).encode(),
+            )
+        except ac.CallInterruptedError:
+            # Not an OwnerGoneError: this session is ending its own runtime,
+            # and must not connect to the directory again for a retry.
+            raise ToolError("interrupted", INTERRUPTED, 503) from None
+        except RuntimeError:
+            if self.node.is_open:
+                raise
+            msg = "this session has ended its runtime: nothing was done"
+            raise ToolError("not_running", msg, 503) from None
         return _answered(status, json.loads(answer))
 
     async def take(self, group: str | None, addressed_only: bool, wait_secs: float) -> Pulls:
