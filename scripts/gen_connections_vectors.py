@@ -634,6 +634,50 @@ class Scenario:
         self.run("ended", args, lambda: self.in_tx(lambda: svc.connection_ended(*args)))
         args2: list[Any] = [group, stranger, "no_instance"]
         self.run("failed", args2, lambda: self.in_tx(lambda: svc.removal_failed(*args2)))
+        self.lifetimes()
+
+    def lifetimes(self) -> None:
+        """A live connection approved with two hours to run, under a rule
+        whose lifetime then changes: lowered, it ends sooner at once; raised
+        or removed, or the rule deleted, it ends when it would have. Then the
+        end comes due, and the peer is removed."""
+        svc = self.svc
+        rule: list[Any] = [
+            "INSERT OR REPLACE INTO trust_rules (name, kind, enabled, created_at, changed_at, "
+            "caps, profile, purpose, fields) VALUES ('lifetimes', 'pinned', 1, 0, 0, ?, "
+            "'standard', NULL, ?)",
+            [None, json.dumps({"identities": []})],
+        ]
+        c = self.newcomer("knock", 1, rule="lifetimes", expires_at=self.engine.clock + 7200)
+        key = [c["group_id"], c["identity"]]
+        for lifetime in (600, None, 86_400):
+            caps = {"new_per_hour": 5, "new_per_day": 20, "open_at_once": 10}
+            rule[1][0] = json.dumps(caps | {"lifetime_secs": lifetime})
+            step: list[Any] = [rule[0], list(rule[1])]
+            self.run("sql", step, lambda step=step: self.exec_sql(step))
+            self.run(
+                "ends_at",
+                key,
+                lambda: svc.ends_at(self.store.auto_connections(key[0])[key[1]]),
+            )
+        gone: list[Any] = ["DELETE FROM trust_rules WHERE name = 'lifetimes'", []]
+        self.run("sql", gone, lambda: self.exec_sql(gone))
+        self.run("ends_at", key, lambda: svc.ends_at(self.store.auto_connections(key[0])[key[1]]))
+        self.engine.clock += 7200
+        self.run("tick", [self.engine.clock], lambda: None)
+        self.run("end_due", [], svc.end_due)
+        # A labelled pin's approval: the label is the event's detail, the
+        # human's to read. (The run may have deleted the pin: it is put back.)
+        pin: list[Any] = [
+            "INSERT OR REPLACE INTO trust_rules (name, kind, enabled, created_at, changed_at, "
+            "caps, profile, purpose, fields) VALUES ('pinned', 'pinned', 1, 0, 0, '{}', "
+            "'standard', NULL, ?)",
+            [json.dumps({"entries": [{"identity": self.people[0], "label": "bob's laptop"}]})],
+        ]
+        self.run("sql", pin, lambda: self.exec_sql(pin))
+        c = self.newcomer("knock", 1, identity=self.people[0], rule="pinned", anchor="pinned")
+        args: list[Any] = [c["group_id"], "knock", c["request_id"]]
+        self.run("approved", args, lambda: self.in_tx(lambda: svc.approved(*args)))
 
 
 def vectors() -> dict[str, Any]:
@@ -1222,6 +1266,83 @@ class RevokeScenario(Scenario):
         # Both abandon and all instances; more than one connection unnamed.
         self.revoke(self.groups[0], None, True, True)
         self.revoke(self.groups[0], None, False, False)
+        # A revoking fetch a knock's check folded into the history, then a
+        # file that can't be fetched: the connection's next re-check still
+        # reads it as revoked and ends it.
+        self.engine.clock += 1000
+        # Another identity's listing, so no earlier step's history is shared.
+        listing = next(x for x in self.listings if x[0] != listing[0])
+        self.owned("g2", "domains", listing, member=True)
+        folded: list[Any] = [
+            "INSERT OR REPLACE INTO owner_domain_history (domain, identity, directory, name, "
+            "last_vouched_at, last_negative_at, last_negative, latest_at, latest, "
+            "revoked_told_at) VALUES (?, ?, ?, ?, ?, ?, 'revoked', ?, 'revoked', NULL)",
+            [
+                org,
+                listing[0],
+                listing[1],
+                listing[2],
+                self.engine.clock - 600,
+                self.engine.clock - 300,
+                self.engine.clock - 300,
+            ],
+        ]
+        self.run("sql", folded, lambda: self.exec_sql(folded))
+        self.fetched(org, None)
+        self.recheck([org])
+        # One identity connected on two listings by two rules of the same
+        # domain; the file then vouches for it on one listing only. The
+        # re-check ends the other connection, and only that one, and says
+        # so with does_not_vouch.
+        self.engine.clock += 1000
+        identity, directory, kept = listing
+        dropped = f"{kept}-two"
+        second: list[Any] = [
+            "INSERT INTO trust_rules (name, kind, enabled, created_at, changed_at, caps, "
+            "profile, purpose, fields) VALUES ('domains-two', 'owner_domain', 1, 0, 0, '{}', "
+            "'standard', NULL, ?)",
+            [json.dumps({"domains": [org], "on_revoke": "remove"})],
+        ]
+        self.run("sql", second, lambda: self.exec_sql(second))
+        self.owned("g0", "domains", (identity, directory, kept), member=True)
+        self.owned("g1", "domains-two", (identity, directory, dropped), member=True)
+        moved: list[Any] = [
+            "UPDATE auto_connections SET owner_domain = ? "
+            "WHERE rule = 'domains-two' AND ended_at IS NULL",
+            [org],
+        ]
+        self.run("sql", moved, lambda: self.exec_sql(moved))
+        narrowed = {
+            "v": 0,
+            "identities": [{"identity": identity, "listings": [f"{directory}/a/{kept}"]}],
+        }
+        self.fetched(org, json.dumps(narrowed).encode())
+        self.recheck([org])
+        # A connection from before its mailbox was kept: while its knock row
+        # is, a revoke finds the knock's instance by that row's mailbox.
+        self.engine.clock += 1000
+        person = self.people[-1]
+        c = self.connection("g0", person)
+        c.update(rule="pinned", anchor=ANCHORS.get("pinned", "pinned"), via="knock")
+        c.update(mailbox_id=None, owner_domain=None, introducer=None, ending=None)
+        self.world.knocks[str(c["request_id"])] = "mb-knock-row"
+        self.world.members["g0"] = [
+            m for m in self.world.members["g0"] if m["identity"] != person
+        ] + [
+            {
+                "identity": person,
+                "verified": False,
+                "instances": [{"instance_id": "a" * 16, "mailbox_id": "mb-knock-row"}],
+            }
+        ]
+        for old in [x for x in self._live() if x["group_id"] == "g0" and x["identity"] == person]:
+            gone: list[Any] = [
+                "UPDATE auto_connections SET ended_at = ? WHERE group_id = 'g0' AND identity = ?",
+                [self.engine.clock, old["identity"]],
+            ]
+            self.run("sql", gone, lambda gone=gone: self.exec_sql(gone))
+        self.insert(c)
+        self.revoke("g0", person, False, False)
 
 
 def revoke_vectors() -> dict[str, Any]:

@@ -1626,10 +1626,18 @@ mod tests {
             r#"{"self": "unverified", "verified_members": 0, "auto_members": 1, "members": 2}"#
         );
         assert_eq!((state.1, state.2.as_deref()), (false, Some("Peer")));
-        write(
-            &node,
-            "UPDATE members SET verified = 1 WHERE identity = 'ac:v0:peer'",
-        );
+        // The human's SAS run changes the trust state only: the connection
+        // stays under its rule, as it was.
+        let connection = || query(&node, "SELECT * FROM auto_connections");
+        let before = connection();
+        assert!(store(&node, |tx| crate::store::membership::set_verified(
+            tx,
+            &group,
+            PEER,
+            true,
+            Some(1)
+        )));
+        assert_eq!(connection(), before);
         let state = decided(&node, &group, |d| (d.trust_state(), d.verified(PEER)));
         assert_eq!(
             pyjson::dumps(&state.0),
