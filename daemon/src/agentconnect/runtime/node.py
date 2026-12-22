@@ -224,7 +224,7 @@ def _group(group_id: str, what: str = "") -> str:
 
 
 def _source(config: Config) -> ConfigSource:
-    """What the node reads ``config`` from. Adapters no key can name (an
+    """What the node reads ``config`` from. Adapters it doesn't set up (an
     in-process host's own) are left out, with the list they are in: the node
     is told them as it starts (:func:`_delivers_to`)."""
     if not _in_config(config):
@@ -245,8 +245,15 @@ def _faces(adapters: AdapterRegistry) -> list[NodeAdapter]:
 
 
 def _in_config(config: Config) -> bool:
-    """Whether a config file can name every adapter ``config`` lists."""
-    return set(config.adapter_names) <= set(ADAPTER_NAMES)
+    """Whether ``config`` sets up every adapter it lists, as a config file
+    has to. It doesn't set up a webhook or A2A adapter that the host brings,
+    with options of its own."""
+    known = set(ADAPTER_NAMES)
+    if config.webhook_url is None and config.webhook_socket is None:
+        known.discard("webhook")
+    if not config.a2a_enabled:
+        known.discard("a2a")
+    return set(config.adapter_names) <= known
 
 
 def _delivers_to(config: Config, adapters: AdapterRegistry) -> list[str] | None:

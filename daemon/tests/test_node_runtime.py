@@ -201,6 +201,9 @@ async def test_the_delivery_queue_is_served_when_it_is_registered(
         ({"adapters": ("webhook",)}, "sse own"),
         ({"adapters": ("own", "webhook")}, "mcp webhook own"),
         ({"adapters": ("gone", "own")}, "mcp own"),
+        ({"default_adapter": "a2a"}, "own a2a"),
+        ({"default_adapter": "webhook", "webhook_url": None}, "own webhook"),
+        ({"adapters": ("a2a", "own")}, "own a2a"),
     ],
     ids=[
         "its own",
@@ -210,6 +213,9 @@ async def test_the_delivery_queue_is_served_when_it_is_registered(
         "none registered",
         "its own in a list",
         "its own beside one not registered",
+        "its own A2A adapter",
+        "its own webhook adapter",
+        "its own A2A adapter in a list",
     ],
 )
 async def test_a_group_delivers_where_the_python_runtime_delivers(
@@ -217,8 +223,9 @@ async def test_a_group_delivers_where_the_python_runtime_delivers(
 ) -> None:
     """The adapters the config lists that are registered. With a list none
     of which is, nowhere: its messages are held. With no list, the first one
-    the host registered, the node's own queue and stream among them."""
-    own = config.with_overrides(**listed, webhook_url="http://127.0.0.1:1/hook")
+    the host registered, the node's own queue and stream among them. An
+    A2A or webhook adapter the host brings needs nothing in the config."""
+    own = config.with_overrides(**{"webhook_url": "http://127.0.0.1:1/hook", **listed})
 
     def adapters() -> list[Adapter]:
         made: dict[str, Adapter] = {
