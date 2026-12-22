@@ -365,6 +365,29 @@ async def test_a_rust_nodes_stop_waits_for_a_queued_send_while_its_api_answers(
     await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)
 
 
+async def test_cancelling_a_stop_that_waits_for_another_leaves_that_one_alone(
+    cluster: Cluster,
+) -> None:
+    """The second stop waits for the first; cancelled, it ends alone: the
+    first still waits for its send, the local API answering, and ends with
+    the relay's answer."""
+    a, stopping, held, release = await _stopping_with_a_send_unanswered(cluster)
+    assert a.native is not None
+    second = asyncio.ensure_future(a.native.stop(flush=0))
+    done, _ = await asyncio.wait({stopping, second}, timeout=0.1)
+    assert not done, "both wait"
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert (await a.status())["relay"]["connected"]
+    assert not stopping.done()
+    release()
+    for frame in held:
+        await a.proxy.inject(frame)
+    await asyncio.wait_for(stopping, 10)
+    assert _lock_free(a.data_dir)
+
+
 async def test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped(
     cluster: Cluster,
 ) -> None:
