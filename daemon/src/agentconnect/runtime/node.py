@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -59,6 +60,9 @@ class AgentApi:
 
     def __init__(self, node: ac.Node, token: str) -> None:
         self._node, self._token = node, token
+        # Not the loop's default threads: the host's own blocking work may
+        # keep all of those busy.
+        self._threads = ThreadPoolExecutor(thread_name_prefix="agentconnect-api")
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         status, answer = self._node.call(
@@ -76,8 +80,10 @@ class AgentApi:
     async def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """In a thread, as the call blocks until the node answers."""
-        return await asyncio.to_thread(self._call, method, path, body)
+        """In a thread, as the call blocks until the node answers. A caller that
+        is cancelled stops waiting; the node may still do what it asked."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._threads, self._call, method, path, body)
 
     async def status(self) -> dict[str, Any]:
         return await self._request("GET", "/v0/status")

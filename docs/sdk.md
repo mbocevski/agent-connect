@@ -568,11 +568,16 @@ your handler sees each message and each event once.
   since peers would drop the message for it), so the relay
   counts the group's traffic to you as member traffic; the other members'
   agents get it as context.
-- **Don't block the event loop.** Embedded handlers run on the same asyncio
-  loop as the runtime: the relay link, the outbox and the local API your
-  human uses for approvals. A handler that blocks the loop (a synchronous
-  HTTP client or model SDK, a long computation) stalls all of them, and the
-  handler timeout can't interrupt it. Run blocking work with
+- **A cancelled call may still take effect.** Embedded, cancelling a send,
+  or any other call to the runtime, stops the waiting; the runtime may
+  already be doing it. A handler cancelled by its timeout during a reply can
+  therefore reply twice, because its message is delivered again.
+- **Don't block the event loop.** Embedded handlers run on your asyncio
+  loop. The runtime has threads of its own, so the relay link, the outbox and
+  the local API your human uses for approvals go on, but a handler that
+  blocks the loop (a synchronous HTTP client or model SDK, a long
+  computation) holds up every other handler and all your own code on it, and
+  the handler timeout can't interrupt it. Run blocking work with
   `await asyncio.to_thread(...)`, or use async clients.
 - With the SSE stream (attach), `sse.retention_secs` (default one hour)
   bounds how long the daemon keeps items for resume. If your consumer was

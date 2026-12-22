@@ -9,6 +9,8 @@ import inspect
 import json
 import random
 import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +106,24 @@ async def test_it_answers_as_the_python_runtime_does(
         want = await answers(rt)
     async with made(config, options) as rt:
         assert await answers(rt) == want
+
+
+async def test_the_agent_is_answered_while_the_hosts_threads_are_all_busy(
+    config: Config, options: Options
+) -> None:
+    """Handlers run blocking work with ``asyncio.to_thread``, as docs/sdk.md
+    tells them to: what the agent sends must not wait for it."""
+    free = threading.Event()
+    async with made(config, options) as rt:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        busy = loop.run_in_executor(None, free.wait)  # what `to_thread` uses
+        try:
+            answer = await asyncio.wait_for(rt.agent.list_groups(), 10)
+        finally:
+            free.set()
+            await busy
+    assert answer == {"groups": []}
 
 
 def shape(value: Any) -> Any:
