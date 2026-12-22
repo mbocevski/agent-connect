@@ -224,7 +224,33 @@ fn internal(reason: &str) -> ApiError {
     refuse(500, "internal", "internal error")
 }
 
+/// Why every member is unverified again (`VERIFICATIONS_RESET`).
+const VERIFICATIONS_RESET: &str = "This version derives the short code from a comparison run \
+    between two daemons (SPEC 11). Earlier verifications used a code an attacker in the middle \
+    could choose, so every member is unverified again: run `agentconnect verify <group> <member>` \
+    with each of them.";
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Tell the human why its members are unverified, once (SPEC 11.8): the
+    /// open that reset them left a notice, which goes in the transaction
+    /// that records the `verifications_reset` event. One that can't be
+    /// recorded is logged, and stays for the next start.
+    pub(super) fn announce_reset(&self) {
+        use crate::store::{kv, schema::SAS_RESET_NOTICE};
+        let told = self.transact(None, |t| {
+            let notice = t.stored(|tx| kv::get(tx, SAS_RESET_NOTICE))?;
+            if notice.is_none_or(|n| n.is_empty()) {
+                return Ok(());
+            }
+            let data = crate::json_object! { "reason": VERIFICATIONS_RESET };
+            t.emit(None, "verifications_reset", None, &data)?;
+            t.stored(|tx| kv::set(tx, SAS_RESET_NOTICE, ""))
+        });
+        if let Err(failure) = told {
+            tracing::warn!(reason = %failure.reason, "verifications_reset_unrecorded");
+        }
+    }
+
     /// **Tests only**: say what the open's check found, once, in place of
     /// what it did. No host has this: a node goes by its config alone.
     ///
@@ -533,6 +559,57 @@ mod tests {
             Stop::from(GrantError::Failed(Error::Storage(corrupt("floor")))),
             Stop::Storage(StorageError::Corrupt(what)) if what == "floor"
         ));
+    }
+
+    /// A database whose members were verified before the short code came
+    /// from a run (SPEC 11.8): the open takes the flags away, and the start
+    /// tells the human why, once; the next open does neither.
+    #[tokio::test]
+    async fn verifications_an_open_reset_are_told_to_the_human_once() {
+        use crate::node::test_support::{node_on, open_at};
+        use crate::platform::{FakeClock, TokioTimer};
+        use crate::store::schema::SAS_RUN_MARKER;
+
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let (dir, node, group) = node_on(Arc::clone(&clock), Arc::new(TokioTimer));
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, verified, verified_epoch, instances) \
+                 VALUES (?, 'ac:v0:early', 1, 1, '[]')",
+                &[SqlValue::Text(group)],
+            )?;
+            crate::store::kv::delete(tx, SAS_RUN_MARKER.0)
+        })
+        .unwrap();
+        node.stop().await;
+        drop(node);
+        let verified = "SELECT COUNT(*) FROM members WHERE verified = 1";
+        let told = "SELECT group_id, json_extract(data, '$.reason'), agent_seq FROM events \
+                    WHERE type = 'verifications_reset'";
+        for open in ["first", "second"] {
+            let node =
+                Arc::new(open_at(dir.path(), Arc::clone(&clock), Arc::new(TokioTimer)).unwrap());
+            assert_eq!(query(&node, verified), [[SqlValue::Integer(0)]], "{open}");
+            node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+            assert_eq!(
+                query(&node, told),
+                [[
+                    SqlValue::Null,
+                    SqlValue::Text(VERIFICATIONS_RESET.into()),
+                    SqlValue::Null,
+                ]],
+                "{open}: once, and the human's alone"
+            );
+            // Seen here too: an event raised again would have the same id,
+            // both opens' randomness being the test's.
+            assert_eq!(
+                query(&node, "SELECT value FROM kv WHERE key = 'notice/sas_reset'"),
+                [[SqlValue::Text(String::new())]],
+                "{open}: the notice is used"
+            );
+            node.stop().await;
+            drop(node);
+        }
     }
 
     fn inert(node: &Native) -> Vec<Vec<SqlValue>> {

@@ -980,8 +980,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let node = Arc::clone(&node);
             Box::pin(async move { node.erase_timer().await })
         });
-        // SPEC 11.8's notices for the human: rules that count for nothing
-        // here (`announce_inert`), read from what the open's check found.
+        // The notices for the human: why its members are unverified (SPEC
+        // 11.8, `announce_reset`), and the rules that count for nothing here
+        // (`announce_inert`), read from what the open's check found.
+        self.announce_reset();
         self.announce_inert();
         // The queued rows, sealed and sent.
         let node = Arc::clone(self);
