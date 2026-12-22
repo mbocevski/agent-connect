@@ -184,8 +184,10 @@ class EmbeddedHost:
 
     ``extra_adapters``, ``wrap``, ``clock``, ``options`` and ``serve_api`` are
     for tests and special setups; the defaults are what
-    :meth:`AgentConnect.embedded` uses. The keys are in the keystore the
-    config's ``daemon.keystore`` names.
+    :meth:`AgentConnect.embedded` uses. What ``wrap`` returns must pass on the
+    adapter's ``times_deliveries``: without it the runtime times the handlers
+    too, and one that ignores its cancellation can block its message. The keys
+    are in the keystore the config's ``daemon.keystore`` names.
     """
 
     def __init__(  # noqa: PLR0913

@@ -131,6 +131,10 @@ def _group_of(payload: dict[str, Any]) -> str | None:
 class CallbackAdapter:
     """Implements :class:`agentconnect.adapter.Adapter` with two callbacks."""
 
+    #: It times its callbacks itself (:meth:`_call`): only then does it know a
+    #: timeout from the runtime stopping, and tell ``on_abandon``.
+    times_deliveries = True
+
     def __init__(  # noqa: PLR0913
         self,
         on_message: PayloadCallback,

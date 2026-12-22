@@ -222,6 +222,10 @@ class EmbeddedTap(RecordingAdapter):
         self.inner = inner
         return self
 
+    @property
+    def times_deliveries(self) -> bool:
+        return self._callback().times_deliveries
+
     def _callback(self) -> CallbackAdapter:
         if self.inner is None:
             msg = "no embedded host attached"

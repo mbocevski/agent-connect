@@ -5,6 +5,7 @@ when the cluster's does."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 from collections.abc import Callable
 from pathlib import Path
@@ -274,6 +275,97 @@ async def test_the_callback_adapter_hands_a_rust_nodes_messages_and_events_to_it
     await a.wait(lambda: len(events) == len(tap.events))
     assert [(m["group"]["id"], m["msg_id"]) for m in messages] == [(gid, tap.deliveries[0].msg_id)]
     assert [e["event_id"] for e in events] == [e.event_id for e in tap.events]
+
+
+@pytest.mark.parametrize(("node_limit", "own_limit"), [(10, 60), (60, 10)])
+async def test_a_stubborn_callback_is_given_up_on_and_its_message_handed_over_again(
+    cluster: Cluster, node_limit: int, own_limit: int
+) -> None:
+    """The callback adapter times its callbacks itself: past the timeout and
+    its grace it leaves one that ignores its cancellation, says so
+    (``on_abandon``, where the SDK lets go of its claim on the message), and
+    the message comes again. The node's own limit has no say, whichever of the
+    two would end first."""
+    seen: list[str] = []
+    abandoned: list[str] = []
+    release = asyncio.Event()
+
+    async def on_message(payload: dict[str, Any]) -> None:
+        seen.append(payload["msg_id"])
+        while len(seen) == 1 and not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    async def on_event(_payload: dict[str, Any]) -> None:
+        return None
+
+    tap = EmbeddedTap()
+    callback = CallbackAdapter(
+        on_message,
+        on_event,
+        cluster.clock,
+        timeout=own_limit,
+        on_abandon=lambda payload: abandoned.append(payload["msg_id"]),
+    )
+    tap.attach(callback)
+    callback.open()
+    a, b, gid = await _joined(cluster, tap, handler_timeout=node_limit)
+    waited = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await cluster.advance(seconds)
+
+    try:
+        await a.send(gid, {"text": "hi b"}, to=[b.me])
+        await a.wait(lambda: len(seen) == 1)
+        await advance_until(advance, 5, lambda: len(seen) == 2)
+        assert waited >= own_limit
+        assert abandoned == [seen[0]]
+        assert seen[1] == seen[0]
+    finally:
+        release.set()  # nothing is left running
+
+
+@pytest.mark.parametrize(("node_limit", "own_limit"), [(10, 60), (60, 10)])
+async def test_a_stubborn_event_callback_is_given_up_on_and_its_event_handed_over_again(
+    cluster: Cluster, node_limit: int, own_limit: int
+) -> None:
+    """The same for an event: the node hands it to the adapter's queue, and
+    only the adapter times the callback, so the event comes again after the
+    adapter's own limit."""
+    seen: list[str] = []
+    release = asyncio.Event()
+
+    async def on_message(_payload: dict[str, Any]) -> None:
+        return None
+
+    async def on_event(payload: dict[str, Any]) -> None:
+        seen.append(payload["event_id"])
+        while len(seen) == 1 and not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    tap = EmbeddedTap()
+    callback = CallbackAdapter(on_message, on_event, cluster.clock, timeout=own_limit)
+    tap.attach(callback)
+    callback.open()
+    a, _b, _gid = await _joined(cluster, tap, handler_timeout=node_limit)
+    waited = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await cluster.advance(seconds)
+
+    try:
+        await a.wait(lambda: len(seen) == 1)
+        await advance_until(advance, 5, lambda: len(seen) >= 2)
+        assert waited >= own_limit
+        assert seen[1] == seen[0]
+    finally:
+        release.set()  # nothing is left running
 
 
 class Asks(RecordingAdapter):
