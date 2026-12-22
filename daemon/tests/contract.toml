@@ -1525,6 +1525,7 @@
 "test_sse.py::test_an_unbound_hub_refuses_to_run" = ""
 "test_store_schema.py::test_the_data_dir_fixture_is_what_the_generator_makes" = ""
 "test_tasks.py::test_a2a_close_lets_the_caller_be_cancelled_and_still_releases" = ""
+"test_tasks.py::test_a_cancellation_as_a_connection_opens_is_not_lost" = ""
 "test_tasks.py::test_webhook_close_lets_the_caller_be_cancelled" = ""
 "test_trust_rules.py::test_a_config_the_daemons_user_can_change_doesnt_count" = ""
 "test_trust_rules.py::test_attributes_only_instances_have_are_checked" = ""
