@@ -9,6 +9,10 @@
 //! - A worker that ended is reaped before the next start, so one that just
 //!   found nothing doesn't keep a key that has work since from getting a
 //!   new worker.
+//! - A wake while a key's worker runs is looked at again once that worker
+//!   ends: it may have read for the last time before the work came. A look
+//!   that a worker's end caused asks for no other, so workers that find
+//!   nothing they can do now don't start each other.
 //! - A worker that fails, or a start that fails, ends every worker (after
 //!   [`Jobs::ending`]: the deliveries let their hand-overs under way end as
 //!   a timeout does). The supervisor starts again after its backoff, 1 s up
@@ -180,6 +184,9 @@ async fn runner<J: Jobs>(
     };
     let mut settled = J::Settled::default();
     let mut woken = true;
+    // The keys whose worker was running at a wake, which that worker may
+    // have missed: looked at again when it ends.
+    let mut missed: HashSet<J::Key> = HashSet::new();
     // A worker that ended while the runner waited: reaped with the rest.
     let mut ended: Option<Done<J::Key>> = None;
     let failure = loop {
@@ -187,15 +194,22 @@ async fn runner<J: Jobs>(
         // with work since from getting a new worker. A failed one ends
         // every worker.
         let mut failed = None;
+        let mut again = false;
         let more = std::iter::from_fn(|| finished.try_recv().ok());
         for (key, result) in ended.take().into_iter().chain(more) {
             table.running.remove(&key);
+            again |= missed.remove(&key);
             failed = failed.or(result.err());
         }
         if let Some(failure) = failed {
             break failure;
         }
-        if woken && let Err(failure) = jobs.start(&mut settled, &mut table).await {
+        if woken {
+            missed.extend(table.running.iter().cloned());
+        }
+        if (woken || again)
+            && let Err(failure) = jobs.start(&mut settled, &mut table).await
+        {
             break failure;
         }
         tokio::select! {
@@ -353,5 +367,7 @@ where
     }
 }
 
+#[cfg(test)]
+pub(crate) mod last_read;
 #[cfg(test)]
 mod tests;

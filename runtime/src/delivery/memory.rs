@@ -72,6 +72,9 @@ pub struct Inbox {
     /// Reads of the pending groups that fail first (tests only).
     #[cfg(test)]
     pub(crate) failing_group_reads: std::sync::atomic::AtomicUsize,
+    /// Holds a worker's last read (tests only).
+    #[cfg(test)]
+    pub(crate) last_read: crate::runner::last_read::LastRead,
 }
 
 impl std::fmt::Debug for Inbox {
@@ -309,6 +312,8 @@ where
         if take_one(&self.inbox.failing_group_reads) {
             return Err(store_failed());
         }
+        #[cfg(test)]
+        self.inbox.last_read.look();
         let adapters = self.handlers.len();
         let mut groups: Vec<String> = Vec::new();
         for row in lock(&self.inbox.rows)
@@ -356,6 +361,10 @@ where
             && let Some(on_read) = self.inbox.on_read.get()
         {
             on_read();
+        }
+        #[cfg(test)]
+        if rows.is_empty() {
+            self.inbox.last_read.empty();
         }
         ok(rows)
     }
