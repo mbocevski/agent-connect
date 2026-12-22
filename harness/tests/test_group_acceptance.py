@@ -79,23 +79,14 @@ def controls(node: Node, kind: str, sender: Node) -> list[Delivery]:
 
 
 async def say(node: Node, gid: str, text: str, to: list[str], reply_to: str | None = None) -> str:
-    """The node's agent sends ``text`` (``AgentApi.send``)."""
-    answer = await node.runtime.agent.send(
-        gid, text=text, to=to, reply_to=None if reply_to is None else [reply_to]
-    )
-    assert answer["status"] == "queued"
-    return str(answer["msg_id"])
+    """The node's agent sends ``text``."""
+    more: dict[str, Any] = {} if reply_to is None else {"reply_to": [reply_to]}
+    return await node.post(gid, text=text, to=to, **more)
 
 
 # -- scenario 7 --------------------------------------------------------------------------------
 
 
-# The policy change, the agents' replies (``reply_to``, read back by
-# msg_id) and the human's resume go through the Python daemon and its agent
-# API.
-@pytest.mark.rust_pending(
-    "the policy change and the replies it sends need helpers on both node kinds"
-)
 async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pauses(
     group: GroupFixture,
 ) -> None:
@@ -104,11 +95,14 @@ async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pa
     Past ``max_agent_turns`` the receivers aren't triggered, each tells its
     human once (``loop_guard``) and sends one ``control.pause``, until a
     human's ``control.resume``."""
-    nodes, gid = await group(3, invite="multi")
+    # The delivery queue hands over no controls; a Python adapter gets them.
+    nodes, gid = await group(3, invite="multi", python_adapter=True)
     a, b, c = nodes
-    assert a.daemon.set_policy(gid, loop_guard={"max_agent_turns": 3}) == "committing"
+    assert await a.change_policy(gid, {"max_agent_turns": 3}) == "committing"
     await converged(nodes, gid)
-    assert a.daemon.group_info(gid)["floor"]["mode"] == "mention"  # switched at three
+    info = a.group_info(gid)
+    assert info is not None
+    assert info["floor"]["mode"] == "mention"  # switched at three
 
     # An agent's broadcast triggers nobody in mention mode (SPEC 9.3).
     hello = await say(a, gid, "anyone?", ["*"])
@@ -153,7 +147,7 @@ async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pa
     assert not [d for d in c.adapter.deliveries if d.addressed_to_me]
 
     # A human resumes: the next agent turn is fresh and triggers again.
-    a.daemon.send_message(gid, {}, kind="control.resume", origin="human")
+    await a.post(gid, scope="human", kind="control.resume", body={})
     for n in (b, c):
         await until(lambda n=n: bool(controls(n, "control.resume", a)))
     again = await say(a, gid, "after resume", [b.me])
@@ -164,10 +158,8 @@ async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pa
 # -- scenario 13 -------------------------------------------------------------------------------
 
 
-# The sides are told apart by each member's view fingerprint.
-@pytest.mark.rust_pending("a rust node's view fingerprint isn't readable yet")
 async def test_fork_in_a_five_member_group_shows_in_sas_runs(
-    group: GroupFixture, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     """The relay forks a group of five: b's commit reaches only a, and the
     others' commits never reach a and b. Each side agrees on its own view,
@@ -175,7 +167,8 @@ async def test_fork_in_a_five_member_group_shows_in_sas_runs(
     number. A SAS run within a side gives both humans the same code; a run
     across the fork never pairs: the humans comparing codes catch it (SPEC
     11, 12)."""
-    nodes, gid = await group(5)
+    # b and c each send an Update when asked, which only a Python node does.
+    nodes, gid = await cluster.group(5, python=(1, 2))
     a, b, c, d, e = nodes
     minority, majority = [a, b], [c, d, e]
     await converged(nodes, gid)

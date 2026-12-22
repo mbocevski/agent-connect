@@ -25,7 +25,7 @@ import asyncio
 import io
 import random
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -659,8 +659,9 @@ class Node:
         try:
             if scope == "agent":
                 return str((await self.runtime.agent.send(group_id, **fields))["msg_id"])
-            text = fields.pop("text", None)
-            body = fields.pop("body", None) or a2a_text(group_id, text, human=True)
+            text, body = fields.pop("text", None), fields.pop("body", None)
+            if body is None:
+                body = a2a_text(group_id, text, human=True)
             msg_id, _ = self.daemon.queue_message(group_id, body, origin="human", **fields)
         except Exception as e:
             raise _api_call_error(e) from e
@@ -1289,32 +1290,42 @@ class Cluster:
         """
         return "daemon" if self.host == "rust" else None
 
-    async def group(
+    async def group(  # noqa: PLR0913
         self,
         n: int,
         mode: str = "distinct",
         invite: str = "single",
         *,
         first_host: str | None = None,
+        python: Collection[int] = (),
+        python_adapter: bool = False,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
         invite with ``max_uses = n - 1``, one after the other.
         ``first_host``: the host of the first member, which creates the
         group and invites the others (:attr:`python_host` for one the
-        scenario drives through the Python daemon)."""
+        scenario drives through the Python daemon). ``python``: the members,
+        by their place in the list, that are on :attr:`python_host`.
+        ``python_adapter``: as :meth:`node` takes it, for every member."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
-        first = await self.node(host=first_host)
+        first = await self.node(
+            host=self.python_host if 0 in python else first_host, python_adapter=python_adapter
+        )
         gid = await first.create_group("Harness", "Exercise the daemon")
         await first.idle()
         nodes = [first]
         url = None
         if invite == "multi" and n > 1:
             url = (await first.create_invite(gid, max_uses=n - 1))["url"]
-        for _ in range(n - 1):
-            joiner = await self.node(identity_of=first if mode == "replicas" else None)
+        for i in range(1, n):
+            joiner = await self.node(
+                identity_of=first if mode == "replicas" else None,
+                host=self.python_host if i in python else None,
+                python_adapter=python_adapter,
+            )
             if url is None:
                 await self.invite(first, joiner, gid)
             else:

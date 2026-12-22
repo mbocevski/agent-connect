@@ -38,30 +38,6 @@ candidates = [
 ]
 note = ""
 
-["test_group_acceptance.py::test_fork_in_a_five_member_group_shows_in_sas_runs"]
-area = "groups"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-group-members.json",
-    "core/tests/group.rs::two_parallel_groups_have_different_sas",
-    "core/tests/group.rs::forked_group_view_gives_different_sas",
-]
-note = ""
-
-["test_group_acceptance.py::test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pauses"]
-area = "groups"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/group_invite_api_vectors.rs::an_agents_invite_is_a_plain_one",
-    "runtime/tests/group_store_savepoints.rs::the_loop_guard_starts_again_all_or_none",
-    "runtime/tests/group_store_savepoints.rs::the_loop_guard_trips_once_until_resumed",
-]
-note = ""
-
 ["test_group_leave_safety.py::test_a_commit_during_the_proposal_send_still_ends_the_leave"]
 area = "groups"
 why = "not wired"

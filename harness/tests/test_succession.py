@@ -89,14 +89,8 @@ async def succession_group(
     ``quorum``. On the rust host o is a Python node, and so are the admins
     ``python`` names: those that send what no node sends by itself (a commit
     or a vote made by hand, an Update asked for)."""
-    o = await cluster.node(host=cluster.python_host)
-    gid = await o.create_group("Harness", "Exercise the daemon")
-    await o.idle()
-    nodes = [o]
-    for name in "abc":
-        x = await cluster.node(host=cluster.python_host if name in python else None)
-        await cluster.invite(o, x, gid)
-        nodes.append(x)
+    nodes, gid = await cluster.group(4, python=["oabc".index(x) for x in "o" + python])
+    o = nodes[0]
     for x in nodes[1:]:
         assert await o.set_role(gid, x.me, "admin") == "committing"
         await converged(nodes, gid)
