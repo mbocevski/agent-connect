@@ -20,10 +20,11 @@ import agentconnect_core as ac
 HOOKS = ["withdraw", "bind_store", "bind_clock"]
 
 
-def _open(data: Path) -> ac.Node:
+def _open(data: Path, **daemon: object) -> ac.Node:
     tables = {
         "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
-        "daemon": {"data_dir": str(data), "keystore": "file"},
+        "daemon": {"data_dir": str(data), "keystore": "file", **daemon},
+        "webhook": {"callback_url": "http://127.0.0.1:9/hook"},
     }
     return ac.Node.open(
         json.dumps(tables),
@@ -81,7 +82,11 @@ def _dispatchers() -> int:
 
 
 def _start(
-    node: ac.Node, *adapters: object, deliveries: bool = False, sse: bool = False
+    node: ac.Node,
+    *adapters: object,
+    deliveries: bool = False,
+    sse: bool = False,
+    deliver_to: list[str] | None = None,
 ) -> Awaitable[None]:
     return node.start_with_adapters(
         rules_active=False,
@@ -89,6 +94,7 @@ def _start(
         adapters=cast("Any", list(adapters)),
         deliveries=deliveries,
         sse=sse,
+        deliver_to=deliver_to,
     )
 
 
@@ -198,6 +204,124 @@ async def test_an_adapter_named_as_the_nodes_own_sse_hub_is_refused(
     await _start(node, Face("a"), deliveries=True, sse=True)
     await node.stop()
     assert _dispatchers() == 0
+
+
+@pytest.mark.parametrize("deliveries", [False, True])
+async def test_a_name_no_registered_adapter_has_is_refused(
+    tmp_path: Path, deliveries: bool
+) -> None:
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="no adapter is named 'gone'"):
+        await _start(node, Face("a"), deliveries=deliveries, deliver_to=["a", "gone"])
+    assert _dispatchers() == 0
+    # Refused before anything started: the node starts as it was.
+    await _start(node, Face("a"), deliveries=deliveries, deliver_to=["a"])
+    await node.stop()
+
+
+def _delivers_to(node: ac.Node, data: Path) -> list[str]:
+    """Where a new group of the node's delivers."""
+    human = (data / "human-token").read_text().strip()
+
+    def call(method: str, path: str, body: bytes | None = None) -> dict[str, Any]:
+        code, answer = node.call(method, path, token=human, restricted_socket=False, body=body)
+        assert code == 200, answer
+        return cast("dict[str, Any]", json.loads(answer))
+
+    group = call("POST", "/v0/groups", b'{"name": "g"}')
+    return cast("list[str]", call("GET", f"/v0/groups/{group['group_id']}")["delivers_to"])
+
+
+@pytest.mark.parametrize(
+    ("host", "first"),
+    [({}, "a"), ({"sse": True}, "sse"), ({"deliveries": True}, "mcp")],
+    ids=["alone", "sse", "deliveries"],
+)
+@pytest.mark.parametrize("names", [None, []])
+async def test_no_names_mean_the_first_adapter_registered(
+    tmp_path: Path, names: list[str] | None, host: dict[str, bool], first: str
+) -> None:
+    """The node's own queue and event stream register before the host's
+    adapters."""
+    node = _open(tmp_path / "data")
+    await _start(node, Face("a"), Face("b"), deliver_to=names, **host)
+    assert _delivers_to(node, tmp_path / "data") == [first]
+    await node.stop()
+
+
+async def test_the_names_given_are_where_a_group_delivers(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    await _start(node, Face("a"), Face("b"), deliveries=True, deliver_to=["b", "mcp"])
+    assert _delivers_to(node, tmp_path / "data") == ["b", "mcp"]
+    await node.stop()
+
+
+@pytest.mark.parametrize("names", [None, []])
+async def test_no_names_leave_a_config_that_lists_adapters_as_it_is(
+    tmp_path: Path, names: list[str] | None
+) -> None:
+    node = _open(tmp_path / "data", adapters=["webhook"])
+    await _start(node, Face("sdk"), Face("webhook"), deliver_to=names)
+    assert _delivers_to(node, tmp_path / "data") == ["webhook"]
+    await node.stop()
+
+
+async def test_the_queue_is_named_only_when_it_is_on(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="no adapter is named 'mcp'"):
+        await _start(node, Face("a"), deliver_to=["mcp"])
+    await _start(node, Face("a"), deliveries=True, deliver_to=["mcp", "a"])
+    await node.stop()
+
+
+async def test_the_event_stream_is_named_only_when_it_is_on(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="no adapter is named 'sse'"):
+        await _start(node, Face("a"), deliver_to=["sse"])
+    await _start(node, Face("a"), sse=True, deliver_to=["sse", "a"])
+    await node.stop()
+
+
+async def test_a_restricted_tiers_endpoint_is_refused(tmp_path: Path) -> None:
+    """Only the tier's groups go there: named for the others, it would leave
+    their messages held."""
+    tier = Face("tier")
+    tier.restricted = True
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="'tier' is a restricted tier's endpoint"):
+        await _start(node, Face("a"), tier, deliver_to=["a", "tier"])
+    assert _dispatchers() == 0
+    await _start(node, Face("a"), tier, deliver_to=["a"])
+    await node.stop()
+
+
+async def test_a_name_given_twice_is_refused(tmp_path: Path) -> None:
+    node = _open(tmp_path / "data")
+    with pytest.raises(ValueError, match="deliver_to names 'a' more than once"):
+        await _start(node, Face("a"), deliver_to=["a", "a"])
+    assert _dispatchers() == 0
+    await node.stop()
+
+
+async def test_the_config_still_names_only_the_daemons_adapters(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown adapter 'sdk'"):
+        _open(tmp_path / "data", default_adapter="sdk")
+
+
+@pytest.mark.parametrize("listed", [{"default_adapter": "webhook"}, {"adapters": ["webhook"]}])
+async def test_a_config_that_lists_adapters_wins_over_the_hosts_names(
+    tmp_path: Path, listed: dict[str, object]
+) -> None:
+    node = _open(tmp_path / "data", **listed)
+    faces = (Face("webhook"), Face("sdk"))
+    for names in (["sdk"], ["webhook", "sdk"]):
+        with pytest.raises(ValueError, match="the config's adapters don't include 'sdk'"):
+            await _start(node, *faces, deliver_to=names)
+    with pytest.raises(ValueError, match="the config's adapters don't include 'mcp'"):
+        await _start(node, deliveries=True, deliver_to=["mcp"])
+    assert _dispatchers() == 0
+    await _start(node, *faces, deliver_to=["webhook"])
+    await node.stop()
 
 
 def test_adapters_need_the_hosts_running_loop(tmp_path: Path) -> None:

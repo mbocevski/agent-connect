@@ -68,8 +68,46 @@ use timer::NodeTimer;
 
 type Native = RustNode<NativeTransport, NodeTimer>;
 
+/// A host's own adapters, and the names a group goes to if it gave any.
+type HostAdapters<'a> = (&'a [Py<PyAny>], Option<Vec<String>>);
+
 fn rt() -> &'static tokio::runtime::Runtime {
     pyo3_async_runtimes::tokio::get_runtime()
+}
+
+/// The names a host gave for the adapters a group goes to, checked: each
+/// one `registered` (by name, with whether it is a restricted tier's
+/// endpoint, which only the tier's groups go to), none twice, and, when the
+/// config lists adapters (`listed`), none it doesn't list. The config is the
+/// human's, so a host can't send messages past it.
+fn checked_names(
+    names: Vec<String>,
+    registered: &BTreeMap<String, bool>,
+    listed: &[String],
+) -> PyResult<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        let restricted = registered.get(name);
+        let why = if restricted.is_none() {
+            format!("deliver_to: no adapter is named {}", py_repr(name))
+        } else if restricted == Some(&true) {
+            format!(
+                "deliver_to: {} is a restricted tier's endpoint: only its groups deliver there",
+                py_repr(name)
+            )
+        } else if !seen.insert(name) {
+            format!("deliver_to names {} more than once", py_repr(name))
+        } else if !listed.is_empty() && !listed.contains(name) {
+            format!(
+                "deliver_to: the config's adapters don't include {}",
+                py_repr(name)
+            )
+        } else {
+            continue;
+        };
+        return Err(PyValueError::new_err(why));
+    }
+    Ok(names)
 }
 
 /// Why the node didn't open, by kind: never a key, a path's content or a
@@ -322,9 +360,10 @@ impl Opening<'_> {
 /// The host's adapters as registered, refused when one has the name of
 /// another, the delivery queue's included, or of the node's own SSE hubs.
 fn named_apart(
-    registered: adapters::Registered,
+    registered: &adapters::Registered,
     deliveries: bool,
-) -> PyResult<adapters::Registered> {
+    sse: bool,
+) -> PyResult<BTreeMap<String, bool>> {
     // The event stream reads the node's own hubs only: one under their names
     // would take messages it never streams.
     if let Some(hub) = registered
@@ -338,21 +377,26 @@ fn named_apart(
             py_repr(hub.name())
         )));
     }
-    let mut names = std::collections::HashSet::new();
+    let mut names = BTreeMap::new();
     if deliveries {
-        names.insert(ADAPTER_NAME.to_owned());
+        names.insert(ADAPTER_NAME.to_owned(), false);
     }
-    match registered
-        .adapters
-        .iter()
-        .find(|a| !names.insert(a.name().to_owned()))
-    {
-        Some(twice) => Err(PyValueError::new_err(format!(
-            "two adapters are named {}",
-            py_repr(twice.name())
-        ))),
-        None => Ok(registered),
+    if sse {
+        names.insert(sse::ADAPTER_NAME.to_owned(), false);
     }
+    for adapter in &registered.adapters {
+        let restricted = adapter.restricted();
+        if names
+            .insert(adapter.name().to_owned(), restricted)
+            .is_some()
+        {
+            return Err(PyValueError::new_err(format!(
+                "two adapters are named {}",
+                py_repr(adapter.name())
+            )));
+        }
+    }
+    Ok(names)
 }
 
 #[pymethods]
@@ -631,12 +675,23 @@ impl Node {
     /// lists (`daemon.adapters`, else `daemon.default_adapter`), as the
     /// Python runtime does.
     ///
+    /// `deliver_to` names the adapters a group goes to, in order, the
+    /// host's own names included, which the config can't say. A config that
+    /// lists adapters wins: only those can be named. With no names, or an
+    /// empty list, a group goes where the config says; one that lists none
+    /// means the first adapter registered, the node's own queue and event
+    /// stream before the host's.
+    /// A group's own list, and a restricted tier's endpoints, stay above it.
+    ///
     /// Raises `ValueError` for an adapter that can't register (naming it,
     /// and the hook), one named as the node's own SSE hubs are, whether or
-    /// not they start, or two adapters of one name, the queue's included,
-    /// before anything starts; `RuntimeError` without a running loop, and
+    /// not they start, two adapters of one name, the queue's included, or a
+    /// `deliver_to` name that none of them has, that is a restricted tier's
+    /// endpoint, that is given twice or that the config leaves out, before
+    /// anything starts; `RuntimeError` without a running loop, and
     /// when the node was started already or stopped.
-    #[pyo3(signature = (rules_active, serves_restricted, adapters, *, deliveries=false, sse=false))]
+    #[pyo3(signature = (rules_active, serves_restricted, adapters, *, deliveries=false, sse=false, deliver_to=None))]
+    #[allow(clippy::too_many_arguments)] // the host's options, each by name
     fn start_with_adapters<'py>(
         &self,
         py: Python<'py>,
@@ -645,6 +700,7 @@ impl Node {
         adapters: Vec<Py<PyAny>>,
         deliveries: bool,
         sse: bool,
+        deliver_to: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (boundary, starts) = self
             .launch(
@@ -652,7 +708,7 @@ impl Node {
                 rules_active,
                 serves_restricted,
                 (deliveries, sse),
-                Some(&adapters),
+                Some((&adapters, deliver_to)),
             )?
             .ok_or_else(|| PyRuntimeError::new_err("the adapters didn't start"))?;
         boundary.starts(py, starts)
@@ -975,14 +1031,15 @@ impl Node {
         rules_active: bool,
         serves_restricted: bool,
         (deliveries, sse): (bool, bool),
-        adapters: Option<&[Py<PyAny>]>,
+        adapters: Option<HostAdapters<'_>>,
     ) -> PyResult<Option<(Arc<adapters::Boundary>, Vec<adapters::Start>)>> {
         let node = self.running(py)?;
+        let config = self.config.adapter_names();
         // The host's adapters are read and refused before anything starts,
         // so a refused one leaves the node as it was, startable; and before
         // the start's lock is taken, as reading them calls into Python, which
         // may let another thread's start take the GIL meanwhile.
-        let python = if let Some(adapters) = adapters {
+        let python = if let Some((adapters, deliver_to)) = adapters {
             // Each delivery is checked again at its handler's start, on the
             // loop thread: the worker's check came earlier, in a step of its
             // own, and a revoke may have committed since.
@@ -995,10 +1052,19 @@ impl Node {
                 });
             let boundary = adapters::Boundary::start(py, Some(deliverable))?;
             let registered =
-                adapters::register_all(py, adapters, &boundary, &Arc::downgrade(&node))
-                    .and_then(|registered| named_apart(registered, deliveries));
+                adapters::register_all(py, adapters, &boundary, &Arc::downgrade(&node)).and_then(
+                    |registered| {
+                        let names = named_apart(&registered, deliveries, sse)?;
+                        // An empty list names nothing, as none given.
+                        let named = deliver_to
+                            .filter(|to| !to.is_empty())
+                            .map(|to| checked_names(to, &names, &config))
+                            .transpose()?;
+                        Ok((registered, named))
+                    },
+                );
             match registered {
-                Ok(registered) => Some((boundary, registered)),
+                Ok((registered, named)) => Some((boundary, registered, named)),
                 Err(e) => {
                     py.detach(|| boundary.close());
                     return Err(e);
@@ -1010,7 +1076,7 @@ impl Node {
         let mut started = lock_attached(py, &self.started);
         if *started {
             drop(started);
-            if let Some((boundary, _)) = python {
+            if let Some((boundary, _, _)) = python {
                 py.detach(|| boundary.close());
             }
             return Err(PyRuntimeError::new_err("a node starts once"));
@@ -1020,7 +1086,7 @@ impl Node {
         // boundary is kept from here too, so the stop closes it whatever
         // fails below.
         *started = true;
-        if let Some((boundary, _)) = &python {
+        if let Some((boundary, _, _)) = &python {
             *lock_attached(py, &self.boundary) = Some(Arc::clone(boundary));
         }
         node.set_isolation(Isolation {
@@ -1049,14 +1115,15 @@ impl Node {
                 adapters.push(node.sse_hub(true));
             }
         }
-        if sse || python.is_some() {
-            names = self.config.adapter_names();
+        if sse {
+            names.clone_from(&config);
         }
         let mut starting = None;
-        if let Some((boundary, registered)) = python {
+        if let Some((boundary, registered, named)) = python {
             #[cfg(feature = "test-hooks")]
             lock_attached(py, &self.python_adapters).clone_from(&registered.adapters);
             adapters.extend(registered.adapters);
+            names = named.unwrap_or(config);
             starting = Some((boundary, registered.starts));
         }
         let spawn: Arc<dyn Spawn> = Arc::new(spawn);
