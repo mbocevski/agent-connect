@@ -86,6 +86,33 @@ async fn a_created_group_is_in_the_core_and_recorded() {
     );
 }
 
+/// A created group has what the Python's `_refresh` gives it: its creator,
+/// which a later rejoin is checked against (SPEC 9.1), and a floor row that
+/// nobody holds.
+#[tokio::test]
+async fn a_created_group_keeps_its_creator_and_a_floor_row() {
+    let (_dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let answer = node
+        .create_group(&human, &body(&json!({"name": "Ops"})))
+        .unwrap();
+    let group_id = Value::from(&answer)["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let creator = query(
+        &node,
+        &format!("SELECT value FROM kv WHERE key = 'group_creator/{group_id}'"),
+    );
+    assert_eq!(texts(&creator), [[node.me()]]);
+    let floor = query(
+        &node,
+        &format!("SELECT holder FROM floor_state WHERE group_id = '{group_id}'"),
+    );
+    assert_eq!(floor, [[SqlValue::Null]]);
+}
+
 /// The policy asked for is set in the first epoch: the human's fields, the
 /// agent's `require_verified` only; anything more from the agent, or
 /// succession at creation, is refused, and the core holds nothing new.
