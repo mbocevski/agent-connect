@@ -148,11 +148,19 @@ impl Cursors {
         self.with(|s| s.generation.get(group).copied().unwrap_or(0))
     }
 
-    /// `adapter` took row `seq` of `group`.
-    pub fn advance(&self, group: &str, adapter: &str, seq: i64) {
+    /// `adapter` took row `seq` of `group`, read at `generation`: whether
+    /// its worker goes on after it. Not when the group was rewound since:
+    /// an older row is pending, and the worker reads from the start. One
+    /// step, as the approval that rewinds may run on another thread.
+    #[must_use]
+    pub fn advance(&self, group: &str, adapter: &str, seq: i64, generation: u64) -> bool {
         self.with(|s| {
+            if s.generation.get(group).copied().unwrap_or(0) != generation {
+                return false;
+            }
             s.after.insert((group.to_owned(), adapter.to_owned()), seq);
-        });
+            true
+        })
     }
 
     /// A row of `group` turned pending again: every worker of it reads
@@ -1130,12 +1138,11 @@ async fn batch(
             release(host, group).await?;
         }
         delivered += 1;
-        if cursors.generation(group) != generation {
+        if !cursors.advance(group, adapter, row.seq, generation) {
             // An older row became pending meanwhile: read again from the
             // start, so it comes next.
             break;
         }
-        cursors.advance(group, adapter, row.seq);
         backoff.reset();
         host.pulse();
     }

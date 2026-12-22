@@ -38,6 +38,9 @@ struct Recorder {
     answers: bool,
     seen: Mutex<Vec<Json>>,
     calls: AtomicUsize,
+    /// While `false`, [`Mode::Ack`] keeps the adapter's calls waiting: they
+    /// have the delivery, and the node has no ack yet.
+    go: tokio::sync::watch::Sender<bool>,
 }
 
 impl Recorder {
@@ -48,6 +51,7 @@ impl Recorder {
             answers: true,
             seen: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
+            go: tokio::sync::watch::Sender::new(true),
         })
     }
 
@@ -90,7 +94,13 @@ impl Adapter for Recorder {
         };
         Handover {
             outcome: match outcome {
-                Some(o) => Box::pin(async move { o }),
+                Some(o) => {
+                    let mut go = self.go.subscribe();
+                    Box::pin(async move {
+                        let _ = go.wait_for(|go| *go).await;
+                        o
+                    })
+                }
                 None => Box::pin(std::future::pending()),
             },
             stopped: Box::pin(async {}),
@@ -173,6 +183,19 @@ fn receive(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str) {
 
 /// [`receive`], replying to `reply_to`.
 fn received(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str, reply_to: &[&str]) {
+    record(node, group, (msg_id, "pending"), kind, body, reply_to);
+    crate::settle::Settle::wake_delivery(node);
+}
+
+/// The row of a delivery received, in `state`; the delivery.
+fn record(
+    node: &Native,
+    group: &str,
+    (msg_id, state): (&str, &str),
+    kind: &str,
+    body: &str,
+    reply_to: &[&str],
+) -> Json {
     let reply_to = serde_json::to_string(reply_to).unwrap();
     let text = format!(
         r#"{{"group_id": "{group}", "msg_id": "{msg_id}", "kind": "{kind}", "body": {body},
@@ -187,14 +210,31 @@ fn received(node: &Native, group: &str, msg_id: &str, kind: &str, body: &str, re
             PEER,
             msg_id,
             Some(group),
-            "pending",
+            state,
             0,
             Some(&delivery),
             Some(0),
         )
     })
     .unwrap();
-    crate::settle::Settle::wake_delivery(node);
+    delivery
+}
+
+/// Hold a message of the peer's for the human, as one received is; its
+/// hold's id.
+fn hold(node: &Native, group: &str, msg_id: &str) -> String {
+    let delivery = record(node, group, (msg_id, "held"), "a2a.message", "{}", &[]);
+    node.transact(None, |t| {
+        crate::node::holds::hold_inbound(t, group, (PEER, msg_id), &delivery, 10)
+    })
+    .unwrap();
+    crate::held::hold_id(group, "in", msg_id)
+}
+
+fn approve(node: &Native, hold_id: &str) {
+    let digest = crate::tokens::HumanDigest::for_tests("human token");
+    node.approve_message(&digest.admit("human token").unwrap(), hold_id)
+        .unwrap();
 }
 
 fn state(node: &Native, msg_id: &str) -> String {
@@ -244,6 +284,67 @@ async fn pending_deliveries_reach_each_adapter_in_order() {
     for n in 0..4 {
         assert_eq!(state(&node, &format!("m-{n}")), "done");
     }
+}
+
+/// Regression: a held message approved after a newer one was delivered was
+/// never handed over, as each worker went on after the last row it took. It
+/// goes to every adapter, once, and what they have isn't handed over again;
+/// the node's own queue, which a tool server reads, is one of them.
+#[tokio::test(flavor = "current_thread")]
+async fn an_approved_message_older_than_one_delivered_reaches_every_adapter_once() {
+    let (_dir, node, group, _timer) = opened();
+    let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    let queue: Arc<dyn Adapter> = node.delivery_queue();
+    let names = ["a", "b", crate::delivery_queue::ADAPTER_NAME];
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    node.start_adapters(
+        vec![Arc::clone(&a) as _, Arc::clone(&b) as _, queue],
+        SETTINGS,
+        names.map(str::to_owned).to_vec(),
+        &spawn,
+    )
+    .unwrap();
+    let queued = || {
+        query(
+            &node,
+            "SELECT json_extract(payload, '$.msg_id') FROM adapter_events ORDER BY rowid",
+        )
+    };
+    let hid = hold(&node, &group, "m-0");
+    receive(&node, &group, "m-1", "a2a.message", "{}");
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1"], "the held one waits for the human");
+    approve(&node, &hid);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1", "m-0"]);
+    assert_eq!(b.msg_ids(), a.msg_ids());
+    assert_eq!(queued(), [[text("m-1")], [text("m-0")]]);
+    assert_eq!(state(&node, "m-0"), "done");
+    receive(&node, &group, "m-2", "a2a.message", "{}");
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1", "m-0", "m-2"]);
+}
+
+/// Approved while an adapter has a newer message in its hands: that call's
+/// ack must not take the worker past the approved one, which comes next.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_approved_mid_delivery_comes_next() {
+    let (_dir, node, group, _timer) = opened();
+    let a = Recorder::new("a", Mode::Ack);
+    a.go.send_replace(false);
+    start(&node, &[&a], &["a"]);
+    let hid = hold(&node, &group, "m-0");
+    for msg_id in ["m-1", "m-2"] {
+        receive(&node, &group, msg_id, "a2a.message", "{}");
+    }
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1"], "in its hands");
+    approve(&node, &hid);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1"]);
+    a.go.send_replace(true);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1", "m-0", "m-2"]);
 }
 
 /// A delivery is framed with the sender's trust now, not when it arrived:
@@ -988,6 +1089,7 @@ async fn an_adapter_that_doesnt_answer_gets_context_only() {
         answers: false,
         seen: Mutex::new(Vec::new()),
         calls: AtomicUsize::new(0),
+        go: tokio::sync::watch::Sender::new(true),
     });
     let b = Recorder::new("b", Mode::Ack);
     start(&node, &[&quiet, &b], &["quiet", "b"]);

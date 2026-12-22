@@ -227,7 +227,7 @@ async fn retries_back_off_and_an_ack_resets_the_backoff() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_cursor_skips_what_the_adapter_took_and_a_rewind_reads_from_the_start() {
     let fake = Fake::new(3, &[]);
-    fake.cursors.advance("g", "a", 2);
+    assert!(fake.cursors.advance("g", "a", 2, 0));
     deliver_group(&fake, "g", "a", &mut backoff())
         .await
         .unwrap();
@@ -244,11 +244,23 @@ async fn the_cursor_skips_what_the_adapter_took_and_a_rewind_reads_from_the_star
 #[test]
 fn a_rewind_leaves_other_groups_cursors() {
     let cursors = Cursors::default();
-    cursors.advance("g", "a", 4);
-    cursors.advance("h", "a", 7);
+    assert!(cursors.advance("g", "a", 4, 0) && cursors.advance("h", "a", 7, 0));
     cursors.rewind("g");
     assert_eq!((cursors.after("g", "a"), cursors.after("h", "a")), (0, 7));
     assert_eq!((cursors.generation("g"), cursors.generation("h")), (1, 0));
+}
+
+/// A worker that read its rows before a rewind doesn't move its cursor past
+/// the older row that turned pending, whichever thread the rewind ran on.
+#[test]
+fn a_row_read_before_a_rewind_moves_no_cursor() {
+    let cursors = Cursors::default();
+    let read = cursors.generation("g");
+    cursors.rewind("g");
+    assert!(!cursors.advance("g", "a", 4, read));
+    assert_eq!(cursors.after("g", "a"), 0);
+    assert!(cursors.advance("g", "a", 1, cursors.generation("g")));
+    assert_eq!(cursors.after("g", "a"), 1);
 }
 
 /// A stored delivery whose fields aren't of the types both runtimes write
