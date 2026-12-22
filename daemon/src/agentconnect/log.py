@@ -10,6 +10,8 @@ console renderer prints each frame's local variables with a traceback, and
 those locals are envelopes, plaintext and secrets). The chain:
 
 * drops events below the level set by :func:`configure` (INFO by default);
+* leaves out the lines of a kind that come too often, and counts them
+  (:mod:`agentconnect.log_limit`);
 * replaces the value of any field whose name suggests content
   (:data:`REDACTED_FIELDS`) with ``"[redacted]"``;
 * renders exceptions as a plain traceback: file, line and source text, never
@@ -23,11 +25,15 @@ import hashlib
 import json
 import logging
 import sys
+import threading
+import time
 import traceback
 from collections.abc import MutableMapping
 from typing import Any
 
 import structlog
+
+from agentconnect.log_limit import Limit
 
 EventDict = MutableMapping[str, Any]
 
@@ -84,6 +90,33 @@ def _filter(_logger: Any, method: str, event: EventDict) -> EventDict:
     return event
 
 
+class _Limited:
+    """Leaves out the lines of a kind beyond its budget. How many were is
+    logged before the next line, once a minute at most, and always before a
+    stop's last one."""
+
+    def __init__(self) -> None:
+        self._limit = Limit()
+        self._lock = threading.Lock()
+        self.now = time.monotonic
+
+    def reset(self) -> None:
+        with self._lock:
+            self._limit = Limit()
+
+    def __call__(self, _logger: Any, _method: str, event: EventDict) -> EventDict:
+        now = self.now()
+        kind, group = str(event.get("event")), event.get("group")
+        with self._lock:
+            due = self._limit.due(kind, now)
+            admitted = self._limit.admits(kind, None if group is None else str(group), now)
+        for left_out, count in due:
+            _LEFT_OUT.warning("log_lines_left_out", type=left_out, count=count)
+        if not admitted:
+            raise structlog.DropEvent
+        return event
+
+
 def _redact(_logger: Any, _method: str, event: EventDict) -> EventDict:
     for k in event:
         if k in REDACTED_FIELDS:
@@ -109,8 +142,12 @@ def _render(_logger: Any, _method: str, event: EventDict) -> str:
     return json.dumps(dict(event), default=str, sort_keys=True)
 
 
+#: One for the process: every logger's lines go to the same place.
+LIMITED = _Limited()
+
 PROCESSORS = [
     _filter,
+    LIMITED,
     structlog.contextvars.merge_contextvars,
     structlog.processors.add_log_level,
     structlog.processors.TimeStamper(fmt="iso", utc=True),
@@ -146,6 +183,9 @@ def get(name: str) -> Any:
         _Stderr(), processors=PROCESSORS, wrapper_class=structlog.BoundLogger
     ).bind(logger=name)
 
+
+#: Reports what :data:`LIMITED` left out.
+_LEFT_OUT = get("agentconnect.log")
 
 #: The fields every line carries already: a node's record can't set them.
 _OWN_KEYS = frozenset({"event", "level", "logger", "timestamp"})

@@ -969,6 +969,40 @@ mod tests {
         }
     }
 
+    /// However many frames a relay makes up, each kind of line has its
+    /// budget, and what was left out is told by its count.
+    #[tokio::test]
+    async fn made_up_frames_cant_fill_the_log() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let log = crate::log::Forwarder::new(10_000);
+        let sink = Arc::clone(&log);
+        let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::INFO,
+            move |r| sink.push_at(r, 0.0),
+        ));
+        for n in 0..1_000 {
+            for frame in [
+                json!({"t": format!("marzipan-{n}")}),
+                json!({"t": "deliver", "seq": n, "env": {"kind": "marzipan", "msg_id": 5}}),
+            ] {
+                let _ = crate::receive::dispatch_frame(&node, &frame).await;
+            }
+        }
+        tracing::info!("daemon_stopped");
+        let lines = log.take();
+        for event in ["relay_frame_ignored", "envelope_malformed"] {
+            let logged = lines.iter().filter(|r| r.event == event).count();
+            assert_eq!(logged, 200, "{event}");
+            let told = json!({"type": event, "count": 800});
+            assert!(
+                lines.iter().any(|r| r.event == "log_lines_left_out"
+                    && Value::Object(r.fields.iter().cloned().collect()) == told),
+                "{event}"
+            );
+        }
+        assert_eq!(lines.last().unwrap().event, "daemon_stopped");
+    }
+
     /// A frame nothing waits for is logged by a type and a code the runtime
     /// knows: the relay chooses both.
     #[tokio::test]

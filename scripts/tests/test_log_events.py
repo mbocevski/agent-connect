@@ -13,6 +13,13 @@ DOC = Path(__file__).resolve().parents[2] / "docs" / "config.md"
 MARKER = "<!-- log-events:"
 LEVELS = {"info": "info", "warning": "warn", "error": "error"}
 CALL = re.compile(r"\btracing::(info|warn|error)!\(")
+#: A record the log writes itself, past `tracing` (`runtime/src/log.rs`).
+RECORD = re.compile(
+    r'level: Level::(INFO|WARN|ERROR),\s*logger: [^\n]*,\s*event: "(\w+)"\.into\(\),'
+    r"\s*fields: vec!\[(.*?)\],\n",
+    re.DOTALL,
+)
+FIELD = re.compile(r'\("(\w+)"\.into\(\),')
 NAME = re.compile(r'^"(\w+)"$')
 
 
@@ -55,6 +62,14 @@ def logged(text: str) -> list[tuple[str, Shape]]:
     return out
 
 
+def recorded(text: str) -> list[tuple[str, Shape]]:
+    """Each record the log writes itself: its event, level and fields."""
+    return [
+        (event, (level.lower(), frozenset(FIELD.findall(fields))))
+        for level, event, fields in RECORD.findall(text)
+    ]
+
+
 def mismatches(events: dict[str, Shape], calls: list[tuple[str, Shape]]) -> list[str]:
     found = []
     for event, shape in events.items():
@@ -70,6 +85,7 @@ def test_the_documented_events_are_logged_at_their_level_with_their_fields() -> 
     events = documented(DOC.read_text(encoding="utf-8"))
     assert len(events) > 20
     calls = [c for path in lint.sources() for c in logged(path.read_text(encoding="utf-8"))]
+    calls += recorded(lint.LOG_RS.read_text(encoding="utf-8"))
     problems = mismatches(events, calls)
     assert not problems, f"{lint.RUNTIME}:\n" + "\n".join(problems)
 
@@ -89,3 +105,12 @@ def test_a_renamed_event_another_level_or_another_field_fails() -> None:
         'tracing::warn!("gone");',
     ):
         assert len(mismatches(events, logged(source))) == 1, source
+
+
+def test_a_record_the_log_writes_itself_is_read_too() -> None:
+    record = (
+        "Record {\n    level: Level::WARN,\n    logger: module_path!().to_owned(),\n"
+        '    event: "gone".into(),\n    fields: vec![\n        ("type".into(), a),\n'
+        '        ("count".into(), Value::Number(b.into())),\n    ],\n}'
+    )
+    assert recorded(record) == [("gone", ("warn", frozenset({"type", "count"})))]

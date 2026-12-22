@@ -1916,6 +1916,42 @@ async fn unparsable_frames_are_logged_once_per_connection() {
     link.stop();
 }
 
+/// A relay that ends the link after each bad frame gets a fresh connection
+/// for the next one, but no fresh budget in the log.
+#[tokio::test]
+async fn reconnecting_doesnt_help_a_relay_fill_the_log() {
+    const CONNECTIONS: usize = 250;
+    let log = crate::log::Forwarder::new(10_000);
+    let sink = Arc::clone(&log);
+    let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+        tracing::Level::INFO,
+        move |r| sink.push_at(r, 0.0),
+    ));
+    let w = world("relay-log-reconnects");
+    let (link, mut incoming, mut frames) = running(&w);
+    for connection in 1..=CONNECTIONS {
+        let peer = accept(&w, &mut incoming).await;
+        link.wait_connected().await;
+        peer.to_runtime.send("{ marzipan".into()).unwrap();
+        say(&peer, &json!({"t": "deliver", "seq": connection}));
+        assert_eq!(frames.recv().await.unwrap()["seq"], connection);
+        drop(peer);
+        until_waiting(&w).await;
+        w.timer.advance(Duration::from_secs(8));
+    }
+    link.stop();
+    let lines = log.take();
+    for event in [
+        "relay_connected",
+        "relay_frame_unparsable",
+        "relay_disconnected",
+        "relay_reconnect_scheduled",
+    ] {
+        let logged = lines.iter().filter(|r| r.event == event).count();
+        assert_eq!(logged, 200, "{event}");
+    }
+}
+
 /// A REST call the relay answered says its method, status and time, never
 /// its path (an invite's id is in it); a restarting relay's pause is said,
 /// and so is a stored `ts` far ahead of the clock.

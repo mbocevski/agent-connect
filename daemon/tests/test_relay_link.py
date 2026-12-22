@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import random
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -19,9 +20,11 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.http11 import Request, Response
 
 import agentconnect_core as ac
+from agentconnect import log
 from agentconnect.backoff import Backoff
 from agentconnect.clock import FakeClock
 from agentconnect.limits import MAX_PAYLOAD_DEPTH
+from agentconnect.log_limit import KIND_BURST
 from agentconnect.relay import (
     CAUGHT_UP,
     RELAY_CODES,
@@ -763,3 +766,48 @@ async def test_the_websocket_to_a_remote_relay_honours_the_proxy(
         with contextlib.suppress(asyncio.CancelledError):
             await task
     assert proxy.close()[0].startswith(b"CONNECT relay.example.org:8080 ")
+
+
+async def test_reconnecting_doesnt_help_a_relay_fill_the_log(
+    fake_relay: FakeRelay,
+    rng: random.Random,
+    fake_clock: FakeClock,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relay that ends the link after each bad frame gets a fresh connection
+    for the next one, but no fresh budget in the log."""
+    monkeypatch.setitem(log._state, "level", logging.INFO)  # whatever another test left
+    monkeypatch.setattr(log.LIMITED, "now", lambda: 0.0)
+    connections = 250
+    inst = instance(rng)
+
+    async def script(ws: ServerConnection) -> None:
+        await handshake(ws, inst, rng.randbytes(32), "relay.test")
+        await ws.send("{ marzipan")
+
+    fake_relay.script = script
+    watch = Watch()
+
+    async def on_frame(_frame: dict[str, Any]) -> None:
+        pass
+
+    link = RelayLink(
+        f"ws://127.0.0.1:{fake_relay.port}",
+        "relay.test",
+        inst,
+        fake_clock,
+        on_frame,
+        on_state=watch.poke,
+    )
+    running = asyncio.ensure_future(link.run())
+    for n in range(1, connections + 1):
+        await watch.until(lambda n=n: link.connections == n and fake_clock.sleepers > 0)
+        fake_clock.advance(60)
+    running.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await running
+    err = capfd.readouterr().err
+    events = [json.loads(line)["event"] for line in err.splitlines() if line.startswith("{")]
+    for event in ("relay_connected", "relay_frame_unparsable", "relay_reconnect_scheduled"):
+        assert events.count(event) == KIND_BURST, event
