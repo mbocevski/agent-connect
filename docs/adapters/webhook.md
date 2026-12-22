@@ -226,6 +226,8 @@ one can arrive again, so a receiver must do its work once per id.
 - **Shutdown.** Stopping the daemon cancels a request in flight. The
   message stays unacknowledged and is sent again after the restart, and the
   daemon stops even if it is interrupted again while the adapters close.
+  The local API stops with the daemon, so your agent may not reach it with
+  an answer then. Send the answer again once the daemon runs.
 
 ## Send
 
