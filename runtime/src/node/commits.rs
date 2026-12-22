@@ -970,7 +970,14 @@ fn same(a: &Json, b: &Json) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agentconnect_core::clock::FakeClock;
     use serde_json::json;
+
+    use super::super::test_support::open_at;
+    use crate::platform::TokioTimer;
 
     use super::super::outbox::tests::{Memory, connected, next, query, say};
     use super::*;
@@ -1524,56 +1531,140 @@ mod tests {
         assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
     }
 
+    /// A peer joins the group's core and is made its owner, with this
+    /// instance an admin and a quorum of one: the policy then.
+    fn peer_owned<T, M>(node: &Node<T, M>, gid: &[u8]) -> agentconnect_core::GroupPolicy
+    where
+        T: crate::platform::Transport + 'static,
+        M: crate::platform::Timer + 'static,
+    {
+        use agentconnect_core::group::Client;
+        use agentconnect_core::policy::Succession as Quorum;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node-commit-succession-owner");
+        let id = Identity::generate(&rng).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node-commit-succession-owner-client"),
+            id.create_instance(&rng, client.clock()).unwrap(),
+            std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
+                std::time::Duration::from_hours(482_136),
+            )),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(gid).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        let mut policy = g.policy().unwrap();
+        policy.owner = joiner.instance().identity().to_owned();
+        policy.admins = vec![node.me()];
+        policy.succession = Some(Quorum { quorum: 1 });
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        g.policy().unwrap()
+    }
+
+    /// The node stops after the core has merged its succession commit and
+    /// before it followed it, and the votes are gone by then (the new round
+    /// ends them): the next run finishes it from the journal and tells the
+    /// human the voters the commit carried.
+    #[tokio::test]
+    async fn a_succession_followed_after_a_restart_names_its_voters() {
+        let (dir, node, group) = super::super::test_support::node();
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let policy = peer_owned(&node, &gid);
+        let gid16: [u8; 16] = gid.clone().try_into().unwrap();
+        let now = u64::try_from(node.now_secs()).unwrap();
+        let vote =
+            SuccessionVote::sign(&node.identity, &policy, &gid16, &node.me(), now, 3600).unwrap();
+        let me = node.me();
+
+        let before = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            client.load_group(&gid).unwrap().unwrap().epoch()
+        };
+        let c = Committer::new(&node);
+        let out = c
+            .core(&group, |c, g| {
+                g.succession_commit(c, std::slice::from_ref(&vote))
+            })
+            .map_err(Call::core_error)
+            .unwrap();
+        let key = crate::envelope::journal_key(&node.mailbox(), &out.msg_id);
+        let env = pyjson::loads(
+            // A whole envelope: a replay drops an entry whose context isn't one.
+            json!({"v": 0, "kind": "commit", "sender": node.mailbox(), "msg_id": out.msg_id,
+                   "group_id": group, "epoch": before})
+            .to_string()
+            .as_bytes(),
+            4,
+        )
+        .unwrap();
+        c.confirm_pending_commit(&group, &out.msg_id, &key, &env)
+            .unwrap();
+        assert_eq!(c.journal_confirms(&key), Ok(true));
+        let told = "SELECT data FROM events WHERE type = 'owner_succeeded'";
+        let events = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(told, &[]))
+            .unwrap();
+        assert_eq!(events, Vec::<Vec<SqlValue>>::new());
+        let votes = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| crate::store::succession::votes(tx, &group))
+            .unwrap();
+        assert_eq!(votes, []);
+        node.stop().await;
+        drop(node);
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let node = open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap();
+        node.replay().await.map_err(|_| "replay").unwrap();
+        let events = node
+            .databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| tx.query(told, &[]))
+            .unwrap();
+        let [row] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let SqlValue::Text(data) = &row[0] else {
+            panic!("{row:?}");
+        };
+        let data: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(data["voters"], json!([me]));
+        node.stop().await;
+    }
+
     /// A succession at its quorum, with this instance an admin and a
     /// peer the owner: built from this instance's own vote, stored, sent
     /// and merged, and the row is done; the core then has this instance as
     /// the owner.
     #[tokio::test]
     async fn a_succession_at_its_quorum_is_built_and_sent() {
-        use agentconnect_core::group::Client;
-        use agentconnect_core::policy::Succession as Quorum;
-        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
-
         let (_dir, node, group, mut peer) = connected().await;
         let gid = b64_decode(&group, "group_id").unwrap();
-        // A peer joins the group's core, and is made its owner, with this
-        // instance an admin and a quorum of one.
-        let policy = {
-            let databases = node.databases().unwrap();
-            let client = databases.client().lock().unwrap();
-            let rng = Rng::for_test("node-commit-succession-owner");
-            let id = Identity::generate(&rng).unwrap();
-            let joiner = Client::new(
-                MemoryStore::new(),
-                Rng::for_test("node-commit-succession-owner-client"),
-                id.create_instance(&rng, client.clock()).unwrap(),
-                std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
-                    std::time::Duration::from_hours(482_136),
-                )),
-            )
-            .unwrap();
-            let invite = Invite::create(
-                client.rng(),
-                client.clock(),
-                "relay.example.org",
-                std::time::Duration::from_secs(60),
-            )
-            .unwrap();
-            let request = joiner.create_join_request(invite.secret(), "j").unwrap();
-            let verified = client
-                .verify_join_request(&request, &invite, &request.mailbox_id)
-                .unwrap();
-            let mut g = client.load_group(&gid).unwrap().unwrap();
-            let out = g.add_member(&client, &verified, &invite, true).unwrap();
-            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
-            let mut policy = g.policy().unwrap();
-            policy.owner = joiner.instance().identity().to_owned();
-            policy.admins = vec![node.me()];
-            policy.succession = Some(Quorum { quorum: 1 });
-            let out = g.set_policy(&client, &policy).unwrap();
-            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
-            g.policy().unwrap()
-        };
+        let policy = peer_owned(&node, &gid);
         let gid16: [u8; 16] = gid.clone().try_into().unwrap();
         let now = u64::try_from(node.now_secs()).unwrap();
         let vote =

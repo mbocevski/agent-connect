@@ -614,7 +614,7 @@ Two more events go to the human token only, never to the agent:
 | Event | Data | When |
 |---|---|---|
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
-| `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes this daemon kept. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |
+| `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes the commit carried. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |
 
 ### A group the relay deleted
 
