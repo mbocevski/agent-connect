@@ -1158,6 +1158,7 @@ area = "delivery"
 why = "not wired"
 status = "covered"
 covered_by = [
+    "runtime/src/node/notify.rs::no_human_event_reaches_an_adapter_after_a_crash",
     "runtime/src/node/notify.rs::a_restart_tells_only_the_adapter_that_hasnt_heard",
     "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
 ]
