@@ -118,6 +118,74 @@ async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> N
     assert refused.value.status == 404
 
 
+async def _rejoin(node: Any, url: str, gid: str) -> None:
+    """The human accepts an invite back into ``gid``, on either runtime; a
+    refusal raises."""
+    if isinstance(node, RustNode):
+        await node.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
+    else:
+        await node.daemon.accept_invite(url, rejoin=gid)
+
+
+def _state(node: Any, gid: str) -> str:
+    return str((node.group_info(gid) or {"status": "gone"})["status"])
+
+
+def _events(node: Any) -> list[str]:
+    """The types of the events the node's human can read."""
+    if isinstance(node, RustNode):
+        page = node.api_now("GET", "/v0/events?after=0") or {"events": []}
+        return [e["type"] for e in page["events"]]
+    return [e["type"] for e in node.daemon.store.events(limit=1000)]
+
+
+@pytest.mark.parametrize("host", ["daemon", "rust"])
+async def test_a_groups_creator_removed_from_it_rejoins_with_a_new_invite(
+    cluster: Cluster, host: str
+) -> None:
+    """The creator hands its group over and is removed. It kept who created
+    the group from the start, so it can check an invite back into it."""
+    a = await cluster.node("a", host=host)
+    b = await cluster.node("b", host="daemon")
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    if isinstance(a, RustNode):
+        await a.api("POST", f"/v0/groups/{gid}/owner", {"identity": b.me})
+    else:
+        a.daemon.transfer_ownership(gid, b.me)
+    await b.wait(lambda: (b.group_info(gid) or {})["policy"]["owner"] == b.me)
+    await cluster.settle(gid, b.epoch(gid))
+    await b.remove_member(gid, a.me)
+    await a.wait(lambda: _state(a, gid) == "removed")
+    await _rejoin(a, (await b.create_invite(gid))["url"], gid)
+    await a.wait(lambda: _state(a, gid) == "active")
+    await cluster.settle(gid, b.epoch(gid))
+    await b.send(gid, {"text": "welcome back"}, to=[a.me])
+    assert await a.wait_texts(gid, 1) == ["welcome back"]
+
+
+@pytest.mark.parametrize("host", ["daemon", "rust"])
+async def test_a_group_nobody_joined_is_rejoined_only_as_itself(
+    cluster: Cluster, host: str
+) -> None:
+    """The creator of a group nobody joined leaves it, then accepts an
+    invite to another member's group as that one: it is asked for, as it can
+    be checked, and the Welcome for the other group is refused."""
+    a = await cluster.node("a", host=host)
+    b = await cluster.node("b", host="daemon")
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await a.leave(gid)
+    await a.wait(lambda: _state(a, gid) == "left")
+    other = await b.create_group("Other", "Not the trip")
+    await b.idle()
+    await _rejoin(a, (await b.create_invite(other))["url"], gid)
+    await a.wait(lambda: "join_failed" in _events(a))
+    assert _state(a, gid) == "left"
+    assert a.group_info(other) is None
+
+
 async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) -> None:
     """The human's SAS calls on the rust host's node, with the human token:
     both humans compare codes and a's answers "same" (``verify``), a

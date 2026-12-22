@@ -601,8 +601,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 /// Re-read `group_id`'s members, policy and epoch from the core into the
-/// store (`groups::refresh`), in `tx`, a transaction a knock host was lent:
-/// the groups' host over it ([`super::groups::GroupsHost`]). A seam it
+/// store (`groups::refresh`), and keep its floor row and its creator
+/// (`Engine._refresh`), in `tx`, a transaction a knock host was lent: the
+/// groups' host over it ([`super::groups::GroupsHost`]). A seam it
 /// reaches is that port's wait (`StorageError::NotPorted`). A refusal, by
 /// the core or the groups, fails alone (`StorageError::Corrupt`, which no
 /// retry passes); only a failure that may pass is retried. A refresh that
@@ -627,7 +628,21 @@ pub(super) fn refresh_in<T: Transport + 'static, M: Timer + 'static>(
     if let Some(port) = host.seam() {
         return Err(StorageError::NotPorted(port));
     }
+    if refreshed.is_ok() {
+        super::groups::keep_floor_and_creator(&t, &host, group_id).map_err(lent_failure)?;
+    }
     refresh_answer(&t, group_id, refreshed)
+}
+
+/// A failure over a lent transaction, as the store's: one that would be
+/// the same on every try fails alone, as a store row no retry can read
+/// does; anything else may pass, and is retried.
+fn lent_failure(failure: crate::inbound::Failure) -> StorageError {
+    if failure.kind == crate::inbound::Kind::Fails {
+        StorageError::Corrupt(format!("refresh refused: {}", failure.reason))
+    } else {
+        StorageError::Backend(failure.reason)
+    }
 }
 
 /// What a knock's refresh over a lent transaction (`t`) answers: its
@@ -647,19 +662,10 @@ fn refresh_answer<T: Transport + 'static, M: Timer + 'static>(
             "a knock's refresh raised what only a node transaction tells".into(),
         )),
         // The groups' own reading: a refusal (the core's, or the groups')
-        // or a row that doesn't read fails alone, as a store row no retry
-        // can read does; anything else may pass, and is retried.
-        Err(e) => {
-            let failure = super::groups::group_failure(None, group_id, e);
-            if failure.kind == crate::inbound::Kind::Fails {
-                Err(StorageError::Corrupt(format!(
-                    "refresh refused: {}",
-                    failure.reason
-                )))
-            } else {
-                Err(StorageError::Backend(failure.reason))
-            }
-        }
+        // or a row that doesn't read fails alone.
+        Err(e) => Err(lent_failure(super::groups::group_failure(
+            None, group_id, e,
+        ))),
     }
 }
 
@@ -734,6 +740,49 @@ mod tests {
             .store()
             .transaction(|tx| refresh_in(&node, tx, &group));
         assert!(matches!(stopped, Err(StorageError::Backend(ref why)) if why == "stopped"));
+    }
+
+    /// A knock's refresh keeps the new group's creator, which a later rejoin
+    /// is checked against (SPEC 9.1), and gives it a floor row nobody holds,
+    /// as the Python's `_refresh` does. A creator kept already stays.
+    #[tokio::test]
+    async fn a_lent_refresh_keeps_the_creator_and_a_floor_row() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        let store = node.databases().unwrap();
+        let key = SqlValue::Text(format!("group_creator/{group}"));
+        let refresh = |setup: &str, params: &[SqlValue]| {
+            store
+                .store()
+                .transaction(|tx| {
+                    tx.execute(setup, params)?;
+                    tx.execute("DELETE FROM floor_state", &[])?;
+                    refresh_in(&node, tx, &group)?;
+                    Ok((
+                        tx.query(
+                            "SELECT value FROM kv WHERE key = ?",
+                            std::slice::from_ref(&key),
+                        )?,
+                        tx.query("SELECT holder FROM floor_state", &[])?,
+                    ))
+                })
+                .unwrap()
+        };
+        let created_by = {
+            let client = store.client().lock().unwrap();
+            let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+            let held = client.load_group(&gid).unwrap().unwrap();
+            held.meta().unwrap().created_by
+        };
+        let (creator, floor) = refresh("DELETE FROM kv WHERE key = ?", std::slice::from_ref(&key));
+        assert_eq!(creator, [[SqlValue::Text(created_by)]]);
+        assert_eq!(floor, [[SqlValue::Null]]);
+        let kept = SqlValue::Text("ac:v0:recorded-before".into());
+        let (creator, _) = refresh(
+            "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+            &[key.clone(), kept.clone()],
+        );
+        assert_eq!(creator, [[kept]]);
     }
 
     /// A knock's refresh over a lent transaction answers Ok only while that

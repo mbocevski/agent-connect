@@ -8,7 +8,7 @@
 use agentconnect_core::GroupPolicy;
 
 use super::super::Node;
-use super::super::groups::GroupsHost;
+use super::super::groups::{GroupsHost, keep_floor_and_creator};
 use super::super::tx::InTx;
 use super::{Caller, Stop};
 use crate::errors::ApiError;
@@ -43,8 +43,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// fields asked for ([`create_request`]: the human's any, the agent's
     /// `require_verified` only), set in its first epoch, so nothing changes
     /// before anyone joins. The core creates the group; the route's
-    /// transaction then records it (its row, its members from the core, this
-    /// identity's display name) and queues the relay's `group.create` frame.
+    /// transaction then records it (its row, its members from the core, a free
+    /// floor, its creator, this identity's display name) and queues the relay's `group.create` frame.
     /// If that transaction doesn't commit, the core's group is deleted too.
     ///
     /// The freshness timer isn't on the node yet; once it is, a created
@@ -148,6 +148,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         t.stored(|tx| membership::add(tx, &row)).map_err(stored)?;
         groups::refresh(host, &group_id)?;
+        keep_floor_and_creator(t, host, &group_id).map_err(stored)?;
         t.stored(|tx| membership::set_display_name(tx, &group_id, &me, &self.display_name))
             .map_err(stored)?;
         let msg_id = self

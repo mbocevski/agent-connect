@@ -372,6 +372,23 @@ pub(super) fn refresh_view_in<T: Transport + 'static, M: Timer + 'static>(
 ) -> Result<(), Failure> {
     let host = GroupsHost::new(t);
     crate::groups::refresh(&host, group_id).map_err(|e| host.failure(group_id, e))?;
+    keep_floor_and_creator(t, &host, group_id)
+}
+
+/// What the Python's `_refresh` does after `groups.refresh`: a floor row
+/// with nobody holding the floor if `group_id` has none, and its creator
+/// if none is kept. A rejoin is checked against the creator once the
+/// core's state is gone (SPEC 9.1), so every group made or joined here
+/// needs it from the start.
+///
+/// # Errors
+///
+/// The floor's or the store's failure.
+pub(super) fn keep_floor_and_creator<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    host: &GroupsHost<'_, '_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
     super::floor::ensure(t, group_id)?;
     let key = format!("{}/{group_id}", crate::invites::CREATOR_KEY);
     if t.stored(|tx| kv::get(tx, &key))?.is_none()
