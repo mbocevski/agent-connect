@@ -1321,6 +1321,7 @@ class Engine:
     async def start(self) -> None:
         self.adapters.close()
         self._recover()
+        await self.groups.finish_mismatches()
         self._migrate_group_adapters()
         self._fail_unsigned_approvals()
         self.store.settle_unseen_events()
@@ -7681,9 +7682,6 @@ class Engine:
         :meth:`GroupService.sas_mismatch`."""
         self.sas.mismatch(group_id, run)
         return await self.groups.sas_mismatch(group_id, run)
-
-    async def _transfer_ownership(self, group: GroupRow) -> dict[str, Any] | None:
-        return await self.groups.transfer_ownership(group)
 
     def group_info(self, group_id: str) -> dict[str, Any]:
         return self.groups.group_info(group_id)

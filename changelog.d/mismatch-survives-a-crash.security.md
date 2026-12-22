@@ -1,0 +1,1 @@
+- A short-code mismatch you report holds even if the daemon stops or crashes while the group's owner hands ownership over. It is recorded before the relay is asked, so the group is left at once. Before, a crash during that wait, up to 10 seconds, left the group active and the agent still talking to the suspect peer.

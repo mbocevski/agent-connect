@@ -74,7 +74,10 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, override
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS_OUT = ROOT / "testdata" / "runtime-groups.json"
@@ -2602,7 +2605,6 @@ def _mismatch_case(rng: random.Random) -> dict[str, Any]:
         "send": rng.choice(["ok", "ok", "error", "hang"]),
         "confirm": rng.choice(["ok", "ok", "raise"]),
         "policy_after": after,
-        "discard": rng.choice(["ok", "raise"]),
         "propose": rng.choice(["ok", "ok", "raise"]),
         "run": rng.choice([None, "r1"]),
         "auto": {},
@@ -2694,11 +2696,6 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
         if case["confirm"] == "raise":
             raise ac.AgentConnectError("scripted confirm")
 
-    def discard(gid: bytes) -> None:
-        rec.call(f"discard:{_b64(gid)}")
-        if case["discard"] == "raise":
-            raise ac.AgentConnectError("scripted discard")
-
     def propose_leave(gid: bytes) -> bytes:
         rec.call(f"propose_leave:{_b64(gid)}")
         if case["propose"] == "raise":
@@ -2711,12 +2708,15 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
     async def drop_holds(group_id: str) -> None:
         rec.call(f"drop_group_holds:{group_id}")
 
+    async def apply(_path: str, body: Callable[[], Coroutine[Any, Any, str]]) -> str:
+        return await body()
+
+    e._apply = apply
     e.store.group = group
     client.epoch = epoch
     client.policy = policy
     client.set_policy = set_policy
     client.confirm_pending_commit = confirm
-    client.discard_pending_commit = discard
     client.propose_leave = propose_leave
     e._request = request
     e._sleep = sleep
@@ -2730,6 +2730,7 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
         setattr(e, name, types.MethodType(getattr(Engine, name), e))
     for name in (
         "sas_mismatch",
+        "finish_mismatch",
         "_is_last_owner_instance",
         "_next_owner",
         "transfer_ownership",
@@ -2792,14 +2793,14 @@ def _scripted_mismatches(base: dict[str, Any]) -> list[dict[str, Any]]:
         owner | {"policy_after": json.dumps(core)},
         owner | {"set_policy": "raise"},
         owner | {"send": "hang"},
-        owner | {"send": "error", "discard": "raise"},
+        owner | {"send": "error"},
         owner | {"leaves": leaves[:1]},
         owner | {"leaves": [*leaves, {**leaves[0], "mailbox_id": "m9", "leaf_index": 3}]},
         owner | {"status": "left"},
         owner | {"stored_epoch": None},
         owner | {"propose": "raise", "stored_policy": {}},
         # Admins the way Python iterates them: a dict by its keys, a string by
-        # its characters; a core policy whose admins are null fails.
+        # its characters; a core policy whose admins are null hands nothing over.
         owner | {"stored_policy": {"owner": ME, "admins": {"ac:v0:alice": 1}}},
         owner | {"stored_policy": {"owner": ME, "admins": "ac:v0:bob"}},
         owner | {"policy": json.dumps(core | {"admins": {"ac:v0:bob": 1, "ac:v0:x": 2}})},

@@ -112,6 +112,23 @@ fn queued(node: &Memory) -> Vec<Vec<SqlValue>> {
     )
 }
 
+/// Whether the core still holds the group.
+fn held_by_core(node: &Memory, group: &str) -> bool {
+    let gid = b64_decode(group, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    client.load_group(&gid).unwrap().is_some()
+}
+
+/// Whether the core's group has a commit pending.
+fn pending(node: &Memory, group: &str) -> bool {
+    let gid = b64_decode(group, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let group = client.load_group(&gid).unwrap().unwrap();
+    group.has_pending_commit()
+}
+
 /// Wait until the action waits on the node's timer, then do `then`.
 async fn once_waiting(node: &Memory, base: usize) {
     while node.timer.waiting() == base {
@@ -239,20 +256,50 @@ async fn the_wait_holds_nothing_and_a_second_action_is_refused() {
     assert!(!node.sas_state.mismatches.held(&group), "released");
 }
 
-/// The leave failing after the hand-over landed answers `500 internal`;
-/// the hand-over was written to the store, so the human's next try sees
-/// this instance is no longer the owner: no second hand-over, only its own
-/// leave proposed, and the group left.
+/// A mismatch that can't be recorded answers `500 internal` with nothing
+/// sent and nothing changed, and the human's next try leaves.
 #[tokio::test]
-async fn a_retry_after_a_failed_leave_only_proposes_the_leave() {
+async fn a_mismatch_that_cant_be_recorded_changes_nothing() {
     let (_dir, node, group, mut peer) = connected().await;
-    let them = add_peer(&node, &group);
+    add_peer(&node, &group);
     let proof = HumanDigest::for_tests(TOKEN);
     let human = proof.admit(TOKEN).unwrap();
     write(
         &node,
         "CREATE TRIGGER leave_fails BEFORE UPDATE OF status ON groups \
          WHEN NEW.status = 'left' BEGIN SELECT RAISE(ABORT, 'the test fails it'); END",
+    );
+    let failed = node.sas_mismatch(&human, &group, None).await.unwrap_err();
+    assert_eq!((failed.status, failed.code.as_str()), (500, "internal"));
+    assert!(!node.sas_state.mismatches.held(&group), "released");
+    assert!(peer.from_runtime.try_recv().is_err(), "nothing sent");
+    assert!(!pending(&node, &group), "no commit built");
+    assert_eq!(ended(&node), [[text("active"), SqlValue::Null]]);
+    write(&node, "DROP TRIGGER leave_fails");
+    let relay = async {
+        let frame = next(&mut peer).await;
+        say(
+            &peer,
+            &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+        );
+    };
+    let (answer, ()) = tokio::join!(node.sas_mismatch(&human, &group, None), relay);
+    assert_eq!(Value::from(&answer.unwrap()), json!({"status": "left"}));
+    assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
+}
+
+/// The end failing after the wait undoes nothing: the group stays left, and
+/// the next start tells the human and deletes the core's state.
+#[tokio::test]
+async fn an_end_that_fails_is_done_at_the_next_start() {
+    let (_dir, node, group, mut peer) = connected().await;
+    let them = add_peer(&node, &group);
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    write(
+        &node,
+        "CREATE TRIGGER end_fails BEFORE INSERT ON events \
+         WHEN NEW.type = 'sas_mismatch' BEGIN SELECT RAISE(ABORT, 'the test fails it'); END",
     );
     let relay = async {
         let frame = next(&mut peer).await;
@@ -261,31 +308,64 @@ async fn a_retry_after_a_failed_leave_only_proposes_the_leave() {
             &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
         );
     };
-    let (failed, ()) = tokio::join!(node.sas_mismatch(&human, &group, None), relay);
-    let failed = failed.unwrap_err();
-    assert_eq!((failed.status, failed.code.as_str()), (500, "internal"));
-    assert!(
-        !node.sas_state.mismatches.held(&group),
-        "released on a failure"
-    );
-    assert_eq!(
-        query(
-            &node,
-            "SELECT status, json_extract(policy, '$.owner') FROM groups"
-        ),
-        [[text("active"), text(&them)]],
-        "the hand-over is the store's"
-    );
-    write(&node, "DROP TRIGGER leave_fails");
-    let answer = node.sas_mismatch(&human, &group, None).await.unwrap();
-    assert_eq!(Value::from(&answer), json!({"status": "left"}));
-    assert!(
-        peer.from_runtime.try_recv().is_err(),
-        "no second hand-over sent"
-    );
-    assert_eq!(told(&node).get("transfer"), None);
-    assert_eq!(queued(&node), [[text("proposal")]]);
+    let (answer, ()) = tokio::join!(node.sas_mismatch(&human, &group, Some("r1")), relay);
+    assert_eq!(Value::from(&answer.unwrap()), json!({"status": "left"}));
     assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
+    assert!(held_by_core(&node, &group));
+    write(&node, "DROP TRIGGER end_fails");
+    node.finish_mismatches();
+    assert_eq!(
+        told(&node),
+        json!({"epoch": 1, "run": "r1", "transfer": {"new_owner": them, "confirmed": false}})
+    );
+    assert!(!held_by_core(&node, &group), "its keys are gone");
+    node.finish_mismatches();
+    told(&node); // once
+}
+
+/// The mismatch is recorded before the relay is waited for: while the
+/// hand-over waits the group is left and out of sync, so a send is refused.
+#[tokio::test]
+async fn the_mismatch_is_recorded_before_the_wait() {
+    let (_dir, node, group, mut peer) = connected().await;
+    add_peer(&node, &group);
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let action = node.sas_mismatch(&human, &group, None);
+    tokio::pin!(action);
+    tokio::select! {
+        biased;
+        _ = &mut action => panic!("finished before the relay answered"),
+        frame = next(&mut peer) => assert_eq!(frame["env"]["kind"], "commit"),
+    }
+    assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
+}
+
+/// A group joined again while the hand-over waits keeps its new membership:
+/// the end finds its record gone and touches nothing.
+#[tokio::test]
+async fn an_end_leaves_a_group_joined_again_alone() {
+    let (_dir, node, group, mut peer) = connected().await;
+    add_peer(&node, &group);
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let relay = async {
+        let frame = next(&mut peer).await;
+        // What a rejoin leaves (`groups::rejoined`).
+        write(&node, "DELETE FROM kv WHERE key LIKE 'sas_mismatch/%'");
+        write(&node, "UPDATE groups SET status = 'active'");
+        say(
+            &peer,
+            &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+        );
+    };
+    let (answer, ()) = tokio::join!(node.sas_mismatch(&human, &group, None), relay);
+    answer.unwrap();
+    assert!(
+        held_by_core(&node, &group),
+        "the new membership's keys stay"
+    );
+    assert_eq!(queued(&node), Vec::<Vec<SqlValue>>::new(), "no leave");
 }
 
 /// A sole member has no one to hand over to: it leaves at once, with
@@ -302,26 +382,16 @@ async fn a_sole_member_leaves_at_once() {
     assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
 }
 
-/// The action's future dropped mid-wait (its caller gone): the claim is
-/// released and the core's pending hand-over discarded, so the group's
-/// other commits can be built; the group stays as it was, and the human's
-/// next try leaves.
+/// The action's future dropped mid-wait (its caller gone, or the node
+/// stopping): the mismatch holds. The claim is released, the human told the
+/// hand-over wasn't confirmed, and the core's state deleted, without a
+/// restart.
 #[tokio::test]
-async fn an_action_dropped_mid_wait_discards_its_hand_over() {
+async fn an_action_dropped_mid_wait_still_leaves() {
     let (_dir, node, group, mut peer) = connected().await;
-    add_peer(&node, &group);
+    let them = add_peer(&node, &group);
     let proof = HumanDigest::for_tests(TOKEN);
     let human = proof.admit(TOKEN).unwrap();
-    let pending = |node: &Memory| {
-        let gid = b64_decode(&group, "group_id").unwrap();
-        let databases = node.databases().unwrap();
-        let client = databases.client().lock().unwrap();
-        client
-            .load_group(&gid)
-            .unwrap()
-            .unwrap()
-            .has_pending_commit()
-    };
     {
         let action = node.sas_mismatch(&human, &group, None);
         tokio::pin!(action);
@@ -330,9 +400,13 @@ async fn an_action_dropped_mid_wait_discards_its_hand_over() {
             _ = &mut action => panic!("finished before the relay answered"),
             frame = next(&mut peer) => assert_eq!(frame["env"]["kind"], "commit"),
         }
-        assert!(pending(&node), "the hand-over waits");
+        assert!(pending(&node, &group), "the hand-over waits");
     }
     assert!(!node.sas_state.mismatches.held(&group), "released");
-    assert!(!pending(&node), "discarded with the action");
-    assert_eq!(ended(&node), [[text("active"), SqlValue::Null]]);
+    assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
+    assert_eq!(
+        told(&node)["transfer"],
+        json!({"new_owner": them, "confirmed": false})
+    );
+    assert!(!held_by_core(&node, &group), "its keys are gone");
 }

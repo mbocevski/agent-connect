@@ -150,6 +150,8 @@ run on every host through what both nodes offer: `create_group`,
 its local API (a read in a wait's predicate blocks until the node
 answers). One cluster can hold nodes on both runtimes (`host=` on
 `Cluster.node`), so a scenario can check that they talk to each other. A
+node keeps its keys in its data directory, so a scenario can restart it
+(`restart`), or open its files while it is stopped. A
 node that asks for what the Rust node doesn't take
 yet (a replica, extra adapters, the Python API server, `Options` seams or
 other config) raises `RustRuntimeMissingError`.

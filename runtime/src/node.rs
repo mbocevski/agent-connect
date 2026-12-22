@@ -828,6 +828,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Err(failure) = self.sas_recover() {
             tracing::warn!(reason = %failure.reason, "sas_recover_failed");
         }
+        // A human's mismatch that a crash cut off: its leave ends here.
+        self.finish_mismatches();
         // Before the relay connects: a knock it delivers finds its service,
         // and a rule's connection that lapsed while the node was down ends
         // before anything is delivered or sent.

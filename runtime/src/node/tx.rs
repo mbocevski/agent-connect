@@ -32,8 +32,9 @@ use crate::store::events;
 enum Forget {
     /// The whole group: it is gone ([`Node::forget_group`]).
     Group,
-    /// Its safety state alone: it was joined again, and the core's state
-    /// is the new membership's ([`Node::forget_safety`]).
+    /// Its safety state alone ([`Node::forget_safety`]): it was joined
+    /// again, and the core's state is the new membership's; or a mismatch's
+    /// hand-over still needs that state.
     Safety,
 }
 
@@ -126,7 +127,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     }
 
     /// Forget `group_id`'s safety state once it commits
-    /// ([`Node::forget_safety`]), its core state kept: it was joined again.
+    /// ([`Node::forget_safety`]), its core state kept.
     pub(super) fn forget_safety_later(&self, group_id: &str) {
         self.forget
             .borrow_mut()

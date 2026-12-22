@@ -881,13 +881,20 @@ class GroupService:
             await self.gone(group_id, "removed", by=by)
 
     async def gone(
-        self, group_id: str, kind: str, *, cause: str | None = None, **data: Any
+        self,
+        group_id: str,
+        kind: str,
+        *,
+        cause: str | None = None,
+        keep_core: bool = False,
+        **data: Any,
     ) -> None:
         """This instance is no longer in the group (removed or left).
 
         The daemon's record goes first and the core's state after it (a
         crash in between is cleaned up by ``Engine._recover``): the other way
-        round, a crash would leave an "active" group with no MLS state."""
+        round, a crash would leave an "active" group with no MLS state.
+        ``keep_core``: the caller deletes the core's state itself."""
         e = self._engine
         gid = unb64(group_id)
         e.store.update_group(group_id, status=kind)
@@ -900,12 +907,15 @@ class GroupService:
         self.close_invites(group_id)
         await e.emit(group_id, kind, cause=cause, **data)
 
-        def forget() -> None:
+        def forget_safety() -> None:
             e.safety.forget_group(group_id)
+
+        def forget() -> None:
+            forget_safety()
             with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
                 self._client.delete_group(gid)
 
-        e._defer(forget)
+        e._defer(forget_safety if keep_core else forget)
 
     def release(self, group_id: str) -> None:
         """Queue ``group.delete`` (SPEC §8.3): this instance was the
@@ -945,7 +955,14 @@ class GroupService:
         e.store.kv_delete(f"group_roster/{group_id}")
         self._end_leave(group_id)
         self.close_invites(group_id)
-        for key in ("close_pending", "card_held", "trigger_from", "trigger_hop", "trigger_msg"):
+        for key in (
+            "close_pending",
+            "card_held",
+            "trigger_from",
+            "trigger_hop",
+            "trigger_msg",
+            "sas_mismatch",
+        ):
             e.store.kv_delete(f"{key}/{group_id}")
         e.store.update_group(
             group_id,
@@ -1417,11 +1434,15 @@ class GroupService:
         accepted, whatever happened since. Leave at once and raise
         ``sas_mismatch``.
 
-        * The owner's last instance first makes a best-effort ownership
-          transfer (SPEC 9.2): a policy commit naming the lowest-index admin,
-          or else the lowest-index other member, sent and awaited for at most
-          ``TRANSFER_TIMEOUT_SECS``. If the relay confirms it, this
-          instance is now a plain member and proposes its own removal.
+        * The owner's last instance records the mismatch first: the group is
+          ``left`` and out of sync, so nothing passes in either direction,
+          and only its core state stays. Then it makes a best-effort
+          ownership transfer (SPEC 9.2): a policy commit naming the
+          lowest-index admin, or else the lowest-index other member, sent and
+          awaited for at most ``TRANSFER_TIMEOUT_SECS``. If the relay
+          confirms it, this instance is now a plain member and proposes its
+          own removal. A stop or a crash during the wait undoes nothing:
+          :meth:`finish_mismatch` runs then, or at the next start.
         * Anyone else sends a leave proposal when one is allowed.
         * A sole member just deletes.
 
@@ -1430,20 +1451,77 @@ class GroupService:
         e = self._engine
         group = e._group_or_raise(group_id)
         current = e._core_epoch(unb64(group_id))
-        transfer: dict[str, Any] | None = None
-        if self._is_last_owner_instance(group):
-            transfer = await self.transfer_ownership(group)
-        if transfer is None or transfer["confirmed"]:
-            self._propose_own_leave(group)
-        await self.gone(group_id, "left", confirmed=False)
-        e.store.update_group(group_id, out_of_sync=True, out_of_sync_reason="sas_mismatch")
-        data: dict[str, Any] = {"epoch": current}
-        if run is not None:
-            data["run"] = run
-        if transfer is not None:
-            data["transfer"] = transfer
-        await e.emit(group_id, "sas_mismatch", **data)
+        last_owner = self._is_last_owner_instance(group)
+        new_owner = self._next_owner(group) if last_owner else None
+
+        async def body() -> str:
+            if new_owner is None:
+                self._propose_own_leave(group_id)
+            await self.gone(group_id, "left", keep_core=new_owner is not None, confirmed=False)
+            e.store.update_group(group_id, out_of_sync=True, out_of_sync_reason="sas_mismatch")
+            data: dict[str, Any] = {"epoch": current}
+            if run is not None:
+                data["run"] = run
+            if new_owner is None:
+                await e.emit(group_id, "sas_mismatch", **data)
+            else:
+                data["transfer"] = {"new_owner": new_owner, "confirmed": False}
+                e.store.kv_set(f"sas_mismatch/{group_id}", json.dumps(data))
+            return "left"
+
+        await e._apply("sas_mismatch", body)
+        if new_owner is None:
+            return "left"
+        confirmed = False
+        try:
+            confirmed = await self.transfer_ownership(group, new_owner)
+        finally:
+            # Also when the caller is cancelled: the leave doesn't wait for
+            # a restart then.
+            try:
+                await self.finish_mismatch(group_id, confirmed=confirmed)
+            except Exception as err:
+                LOG.warning("sas_mismatch_unfinished", error=type(err).__name__)
         return "left"
+
+    async def finish_mismatch(self, group_id: str, *, confirmed: bool) -> None:
+        """End a mismatch recorded before its ownership transfer: propose
+        this instance's leave if the transfer landed (``confirmed``), raise
+        ``sas_mismatch`` and delete the core's state. Nothing if it was
+        ended already, or the group was joined again meanwhile."""
+        e = self._engine
+
+        async def body() -> str:
+            kept = self._kv(f"sas_mismatch/{group_id}")
+            if not kept:
+                return "none"
+            data = json.loads(kept)
+            data["transfer"]["confirmed"] = confirmed
+            if confirmed:
+                self._propose_own_leave(group_id)
+            e.store.kv_delete(f"sas_mismatch/{group_id}")
+            await e.emit(group_id, "sas_mismatch", **data)
+
+            def forget() -> None:
+                with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
+                    self._client.delete_group(unb64(group_id))
+
+            e._defer(forget)
+            return "left"
+
+        await e._apply("sas_mismatch_end", body)
+
+    async def finish_mismatches(self) -> None:
+        """At start: end the mismatches a crash cut off. Whether their
+        ownership transfer landed isn't known, so it counts as not
+        confirmed."""
+        for group in self._engine.store.groups():
+            if group.status == "active":
+                continue
+            try:
+                await self.finish_mismatch(group.group_id, confirmed=False)
+            except Exception as err:
+                LOG.warning("sas_mismatch_unfinished", error=type(err).__name__)
 
     def _is_last_owner_instance(self, group: GroupRow) -> bool:
         me = self._engine.me
@@ -1465,22 +1543,19 @@ class GroupService:
                 return str(m["identity"])
         return str(members[0]["identity"]) if members else None
 
-    async def transfer_ownership(self, group: GroupRow) -> dict[str, Any] | None:
-        """Commit ``owner = next owner`` and wait (bounded) for the relay.
-        ``None`` for a sole member; otherwise who and whether it landed."""
+    async def transfer_ownership(self, group: GroupRow, new_owner: str) -> bool:
+        """Commit ``owner = new_owner`` and wait (bounded) for the relay:
+        whether it landed. The caller deletes the group's core state after
+        it, and an unconfirmed commit with it."""
         e = self._engine
-        new_owner = self._next_owner(group)
-        if new_owner is None:
-            return None
         gid = unb64(group.group_id)
-        policy = {**json.loads(self._client.policy(gid)), "owner": new_owner}
-        policy["admins"] = [a for a in policy.get("admins", []) if a != new_owner]
-        result: dict[str, Any] = {"new_owner": new_owner, "confirmed": False}
         try:
+            policy = {**json.loads(self._client.policy(gid)), "owner": new_owner}
+            policy["admins"] = [a for a in policy.get("admins", []) if a != new_owner]
             out = self._client.set_policy(gid, canonical(policy))
-        except (ac.AgentConnectError, ac.CoreError) as err:
-            LOG.info("ownership_transfer_not_built", reason=str(err)[:60])
-            return result
+        except (ac.AgentConnectError, ac.CoreError, TypeError, ValueError) as err:
+            LOG.info("ownership_transfer_not_built", reason=type(err).__name__)
+            return False
         env = {
             "v": 0,
             "kind": "commit",
@@ -1508,19 +1583,15 @@ class GroupService:
         except (ac.AgentConnectError, ac.CoreError, ValueError):
             confirmed = False
         # Stops the send if it is still waiting; a cancellation of this task
-        # meanwhile propagates (a restart discards the unsent commit, §8.3).
+        # meanwhile propagates.
         await cancel_and_wait(send, timer, ignore=(Exception,))
-        if not confirmed:
-            with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
-                self._client.discard_pending_commit(gid)
-        result["confirmed"] = confirmed
         LOG.info("ownership_transfer", confirmed=confirmed)
-        return result
+        return bool(confirmed)
 
-    def _propose_own_leave(self, group: GroupRow) -> None:
+    def _propose_own_leave(self, group_id: str) -> None:
         """Queue a self-Remove proposal when SPEC 9.2 allows one."""
         e = self._engine
-        gid = unb64(group.group_id)
+        gid = unb64(group_id)
         try:
             # The envelope's epoch is what the relay and the members check
             # the proposal against: no proposal, rather than one at 0, when
@@ -1534,7 +1605,7 @@ class GroupService:
         env = {
             "v": 0,
             "kind": "proposal",
-            "group_id": group.group_id,
+            "group_id": group_id,
             "epoch": epoch,
             "msg_id": msg_id,
             "sender": e.mailbox,

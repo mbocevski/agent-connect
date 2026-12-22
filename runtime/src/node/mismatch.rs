@@ -1,23 +1,24 @@
 //! The SAS mismatch's group action on the node (`GroupService.sas_mismatch`,
-//! SPEC 11.5): [`crate::groups::sas_mismatch`] run in three steps, so no
+//! SPEC 11.5): [`crate::groups::sas_mismatch`] run in steps, so no
 //! transaction is held while the owner's last instance waits for the relay
-//! to take its ownership hand-over.
+//! to take its ownership hand-over, and nothing undoes the mismatch.
 //!
 //! 1. One transaction: the run is marked (`SasService.mismatch`), the group
-//!    checked and the hand-over built in the core
-//!    ([`crate::groups::prepare_mismatch`]).
-//! 2. No transaction, and the client lock taken only for each call into the
+//!    checked and the mismatch recorded ([`crate::groups::record_mismatch`]):
+//!    the group is left and out of sync from here on, so nothing passes in
+//!    either direction. Without a hand-over that is all of it.
+//! 2. The hand-over is built in the core, whose state of the group is kept
+//!    for it ([`crate::groups::build_hand_over`]).
+//! 3. No transaction, and the client lock taken only for each call into the
 //!    core, never across an await: the hand-over is sent on the link and
 //!    waited for, at most [`crate::groups::TRANSFER_TIMEOUT_SECS`] on the
 //!    node's clock ([`crate::groups::settle_hand_over`]). As in the Python
 //!    runtime it goes straight to the link, not the outbox: a restart during
-//!    the wait loses it, and the core discards the unsent commit (SPEC 8.3).
-//!    An action dropped mid-wait (its caller gone) discards it, as the
-//!    timeout does.
-//!    One that landed is written to the store at once ([`groups::refresh`]),
-//!    so if the last step fails, the human's next try sees this instance is
-//!    no longer the owner and only proposes its leave.
-//! 3. One transaction: the leave ([`crate::groups::finish_mismatch`]).
+//!    the wait loses the hand-over, never the leave.
+//! 4. One transaction: the end ([`crate::groups::finish_mismatch`]). An
+//!    action dropped mid-wait (its caller gone, or the node stopping) ends
+//!    here too, and one a crash cut off at the next start
+//!    ([`Node::finish_mismatches`]), with the hand-over not confirmed.
 //!
 //! One action at a time per group ([`Mismatches`]): a second, while the
 //! first is under way, is refused `409 mismatch_in_progress` with nothing
@@ -37,7 +38,7 @@ use super::api::Stop;
 use super::apply::run_to_end;
 use super::groups::GroupsHost;
 use crate::errors::ApiError;
-use crate::groups::{self, GroupError, HandOverHost, MismatchPlan, Transfer};
+use crate::groups::{self, GroupError, HandOverHost};
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::{self, Json};
 use crate::send::BoxFuture;
@@ -139,10 +140,6 @@ impl<T: Transport + 'static, M: Timer + 'static> HandOverHost for HandOverNode<'
         let _ = self.core(group_id, |c, g| g.confirm_pending_commit(c, msg_id));
     }
 
-    fn discard_pending_commit(&self, group_id: &str) {
-        let _ = self.core(group_id, |c, g| g.discard_pending_commit(c));
-    }
-
     fn core_policy(&self, group_id: &str) -> Result<Json, GroupError> {
         let text = self
             .core(group_id, |_, g| g.policy()?.to_json())
@@ -152,22 +149,17 @@ impl<T: Transport + 'static, M: Timer + 'static> HandOverHost for HandOverNode<'
     }
 }
 
-/// A hand-over whose wait hasn't settled it: if the action's future is
-/// dropped mid-wait (its caller gone), the core's pending commit is
-/// discarded, as the timeout does, so it doesn't stay pending and keep the
-/// group's other commits from being built.
-struct Unsettled<'h, T: Transport + 'static, M: Timer + 'static> {
-    host: &'h HandOverNode<'h, T, M>,
-    group_id: &'h str,
-    settled: bool,
+/// A recorded mismatch whose hand-over is under way: ended when dropped,
+/// so also when the action's future is dropped mid-wait.
+struct Recorded<'n, T: Transport + 'static, M: Timer + 'static> {
+    node: &'n Node<T, M>,
+    group_id: &'n str,
+    confirmed: bool,
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> Drop for Unsettled<'_, T, M> {
+impl<T: Transport + 'static, M: Timer + 'static> Drop for Recorded<'_, T, M> {
     fn drop(&mut self) {
-        if !self.settled {
-            tracing::info!("ownership_transfer_abandoned");
-            self.host.discard_pending_commit(self.group_id);
-        }
+        self.node.finish_mismatch(self.group_id, self.confirmed);
     }
 }
 
@@ -185,8 +177,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// `409 mismatch_in_progress` while another is under way for the group;
     /// `404 not_found` for a group that isn't active; `501 not_ported` for
-    /// a seam; `500 internal` for a failure. A failure of the last step
-    /// leaves the hand-over done.
+    /// a seam; `500 internal` for a failure, with nothing changed. Once the
+    /// mismatch is recorded the action answers `"left"`.
     pub(super) async fn mismatch_action(
         &self,
         human: &Human<'_>,
@@ -200,57 +192,68 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 "this group's mismatch action is already under way",
             ));
         };
-        let plan: MismatchPlan = self.route(|t| {
+        let new_owner = self.route(|t| {
             let host = GroupsHost::new(t);
             let answer = (|| {
                 self.with_runs(t, Some(group_id), |h, runs| {
                     crate::sas::run::mismatch(human, h, runs, group_id, run)
                 })
                 .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
-                Ok(groups::prepare_mismatch(human, &host, group_id)?)
+                ended(run_to_end(groups::record_mismatch(
+                    human, &host, group_id, run,
+                )))
             })();
             (answer, host.seam())
         })?;
-        let transfer: Option<Transfer> = match &plan.hand_over {
-            Some(hand_over) => {
+        if let Some(new_owner) = new_owner {
+            let mut recorded = Recorded {
+                node: self,
+                group_id,
+                confirmed: false,
+            };
+            let built = self.route(|t| {
+                let host = GroupsHost::new(t);
+                (
+                    Ok(groups::build_hand_over(&host, group_id, &new_owner)),
+                    host.seam(),
+                )
+            });
+            if let Ok(hand_over) = built {
                 let host = HandOverNode { node: self };
-                let mut unsettled = Unsettled {
-                    host: &host,
-                    group_id,
-                    settled: false,
-                };
-                let transfer = groups::settle_hand_over(&host, group_id, hand_over).await;
-                unsettled.settled = true;
-                if transfer.confirmed {
-                    self.hand_over_recorded(group_id);
-                }
-                Some(transfer)
+                recorded.confirmed = groups::settle_hand_over(&host, group_id, &hand_over).await;
             }
-            None => None,
-        };
-        self.route(|t| {
-            let host = GroupsHost::new(t);
-            let answer = ended(run_to_end(groups::finish_mismatch(
-                &host,
-                &plan,
-                transfer.as_ref(),
-                run,
-            )));
-            (answer, host.seam())
-        })
+        }
+        Ok("left")
     }
 
-    /// A hand-over that landed, written to the store's view of the group
-    /// in a transaction of its own (`refresh`). Best effort: a failure is
-    /// logged, and the leave goes on.
-    fn hand_over_recorded(&self, group_id: &str) {
-        let recorded = self.transact(None, |t| {
+    /// End `group_id`'s recorded mismatch ([`groups::finish_mismatch`]). A
+    /// failure is logged: the group stays left, and the next start ends it.
+    fn finish_mismatch(&self, group_id: &str, confirmed: bool) {
+        let done = self.transact(None, |t| {
             let host = GroupsHost::new(t);
-            groups::refresh(&host, group_id).map_err(|e| host.failure(group_id, e))
+            run_to_end(groups::finish_mismatch(&host, group_id, confirmed))
+                .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
+                .map_err(|e| host.failure(group_id, e))
         });
-        if let Err(failure) = recorded {
+        if let Err(failure) = done {
             let group = crate::log::hid_str(Some(group_id));
-            tracing::warn!(group = %group, reason = failure.reason, "ownership_transfer_unrecorded");
+            tracing::warn!(group = %group, reason = failure.reason, "sas_mismatch_unfinished");
+        }
+    }
+
+    /// At start: end the mismatches a crash cut off. Whether their
+    /// hand-over landed isn't known, so it counts as not confirmed.
+    pub(super) fn finish_mismatches(&self) {
+        let ended = self.transact(None, |t| t.stored(|tx| crate::store::groups::all(tx)));
+        match ended {
+            Ok(rows) => {
+                for group in rows.iter().filter(|g| g.status != "active") {
+                    self.finish_mismatch(&group.group_id, false);
+                }
+            }
+            Err(failure) => {
+                tracing::warn!(reason = failure.reason, "sas_mismatches_unread");
+            }
         }
     }
 }

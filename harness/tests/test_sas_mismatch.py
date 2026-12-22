@@ -4,6 +4,7 @@ group and raises ``sas_mismatch``. Human-only, like verification."""
 from __future__ import annotations
 
 import asyncio
+import shutil
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -12,7 +13,7 @@ import pytest
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
 from agentconnect_harness.cluster import Cluster, Node, advance_until, status
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
@@ -127,6 +128,97 @@ async def test_an_unconfirmed_transfer_still_deletes(
     assert alert.data["transfer"] == {"new_owner": b.me, "confirmed": False}
     # Nothing reached b: the group stays as it was there.
     assert owner(b, gid) == a.me
+
+
+async def _nothing_passes(a: Node, b: Node, gid: str, other: str, text: str) -> None:
+    """Neither ``b``'s message in ``gid`` reaches ``a``'s agent, nor may the
+    agent send there. ``b``'s next message in another group shows that ``a``
+    has handled the first one."""
+    await b.send(gid, {"text": text})
+    await b.idle()
+    before = len(a.adapter.texts(other))
+    await b.send(other, {"text": text})
+    await a.wait_texts(other, before + 1)
+    assert a.adapter.texts(gid) == []
+    with pytest.raises(ApiCallError) as refused:
+        await a.api("POST", f"/v0/groups/{gid}/messages", {"body": {"text": "x"}}, scope="agent")
+    assert refused.value.body["code"] == "not_found"
+
+
+@pytest.mark.parametrize("cut", ["socket", "call", "crash"])
+async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
+    cluster: Cluster, malicious_relay: Proxy, cut: str
+) -> None:
+    """The relay never answers the owner's hand-over, and the node stops
+    (the request came over the socket, or was a call in the process) or
+    crashes meanwhile. The mismatch was recorded before the wait: nothing
+    passes from then on, and after a restart the group is left, the human
+    told once and the agent still cut off."""
+    a = await cluster.node("a", serve_api=True)
+    b = await cluster.node("b")
+    gid = await a.create_group("Suspect", "")
+    other = await a.create_group("Other", "")
+    await a.idle()
+    for group in (gid, other):
+        await cluster.invite(a, b, group)
+    held = asyncio.Event()
+
+    def hold(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "send" and env.get("kind") == "commit":
+            held.set()
+            return []
+        return [frame]
+
+    malicious_relay(a).client_filters.append(hold)
+    path = f"/v0/groups/{gid}/sas/mismatch"
+    request: asyncio.Future[Any]
+    if cut == "call" and isinstance(a, RustNode):
+        native = a.native
+        assert native is not None
+        request = asyncio.ensure_future(
+            asyncio.to_thread(
+                lambda: native.call(
+                    "POST", path, token=a.token(), restricted_socket=False, body=b"{}"
+                )
+            )
+        )
+    elif cut == "call":
+        request = asyncio.ensure_future(a.sas_mismatch(gid))
+    else:
+        request = asyncio.ensure_future(a.api("POST", path, {}))
+    await asyncio.wait_for(held.wait(), 10)
+    info = _info(a, gid)
+    assert (info["status"], info["out_of_sync_reason"]) == ("left", "sas_mismatch")
+    await _nothing_passes(a, b, gid, other, "during")
+
+    data = a.data_dir if isinstance(a, RustNode) else a.config.data_dir
+    crashed = cluster.tmp / "crashed"
+    if cut == "crash":  # what a crash now would leave on disk
+        await asyncio.to_thread(shutil.copytree, data, crashed)
+    if isinstance(a, RustNode):
+        # The clock stands still, so the wait doesn't run out first: a request
+        # over the socket is dropped after the server's own 5 s, in real time.
+        await a.stop()
+    else:
+        # A Python host's stop lets the request finish: its wait runs on the
+        # test clock.
+        stopping = asyncio.ensure_future(a.stop())
+        await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, stopping.done)
+        await stopping
+    await asyncio.gather(request, return_exceptions=True)
+    if cut == "crash":
+        await asyncio.to_thread(shutil.rmtree, data)
+        await asyncio.to_thread(shutil.move, crashed, data)
+    malicious_relay(a).client_filters.clear()
+    await a.start()
+
+    info = _info(a, gid)
+    assert (info["status"], info["out_of_sync_reason"]) == ("left", "sas_mismatch")
+    await _nothing_passes(a, b, gid, other, "after")
+    events = await a.api("GET", "/v0/events?after=0")
+    alerts = [e["data"] for e in events["events"] if e["type"] == "sas_mismatch"]
+    assert [d["transfer"] for d in alerts] == [{"new_owner": b.me, "confirmed": False}]
 
 
 async def test_a_sole_owner_just_deletes(cluster: Cluster) -> None:

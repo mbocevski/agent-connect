@@ -410,7 +410,10 @@ member first (`agentconnect group transfer`, human token; see
 answers `403 forbidden` until then. One of several instances of the owner
 may leave. After a short-code mismatch the owner's last instance hands
 ownership over on its own before it deletes its state (SPEC
-[§11](../SPEC.md#11-short-authentication-string-sas)).
+[§11](../SPEC.md#11-short-authentication-string-sas)). The group is `left`
+from the moment you report the mismatch, also while the hand-over waits for
+the relay: the agent can't send to it and gets nothing from it. If the daemon
+stops or crashes meanwhile, it finishes at the next start.
 
 Two cases end a leave without a commit, and the leaver can tell:
 
