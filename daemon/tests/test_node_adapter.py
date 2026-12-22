@@ -5,6 +5,7 @@ runtime's delivery does."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -25,6 +26,8 @@ from agentconnect.adapter import (
     Sender,
     SendReceipt,
 )
+from agentconnect.callback import CallbackAdapter
+from agentconnect.clock import FakeClock
 from agentconnect.runtime import ApiError
 
 GROUP = GroupView(group_id="g1", name="Trip", purpose="Plan the offsite", epoch=3, floor="free")
@@ -383,3 +386,44 @@ async def test_the_node_takes_the_face_and_refuses_the_adapter_itself(tmp_path: 
         node.start_with_adapters(False, False, cast("Any", [Receiver()]))
     await node.start_with_adapters(False, False, [_face(Receiver())])
     await node.stop()
+
+
+async def test_an_event_no_callback_took_is_handed_over_after_the_nodes_restart(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
+    }
+    taken: list[str] = []
+    done = asyncio.Event()
+
+    async def callback(payload: dict[str, Any]) -> None:
+        taken.append(payload["event_id"])
+        done.set()
+
+    async def start() -> tuple[ac.Node, CallbackAdapter]:
+        node = ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+        )
+        adapter = CallbackAdapter(callback, callback, fake_clock)
+        await node.start_with_adapters(False, False, [NodeAdapter(adapter)])
+        return node, adapter
+
+    node, adapter = await start()
+    await adapter.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
+    await node.stop()  # the adapter never opened
+    assert taken == []
+
+    node, adapter = await start()
+    adapter.open()
+    await asyncio.wait_for(done.wait(), 5)
+    await node.stop()
+    assert taken == ["e1"]
+
+    node, _ = await start()
+    await node.stop()
+    assert taken == ["e1"]

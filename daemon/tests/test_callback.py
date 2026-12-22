@@ -13,7 +13,7 @@ import pytest
 
 from agentconnect import callback
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
-from agentconnect.callback import GRACE_SECS, CallbackAdapter
+from agentconnect.callback import GRACE_SECS, CallbackAdapter, StoreEvents
 from agentconnect.clock import FakeClock
 from agentconnect.store import Store
 from agentconnect_sdk.dedupe import Deduper
@@ -127,9 +127,9 @@ async def test_a_failing_message_callback_is_retry_and_logs_no_body(
     assert BODY_TEXT not in logs
 
 
-async def test_events_need_a_store() -> None:
+async def test_events_need_a_queue() -> None:
     a = CallbackAdapter(Recorder().message, Recorder().event, FakeClock())
-    with pytest.raises(RuntimeError, match="no store"):
+    with pytest.raises(RuntimeError, match="no event queue"):
         await a.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
 
 
@@ -138,7 +138,7 @@ async def test_events_are_queued_durably_and_retried_in_order(
 ) -> None:
     rec = Recorder()
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(store)
+    a.bind_events(StoreEvents(store, "sdk"))
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))  # one worker only
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
@@ -171,8 +171,8 @@ async def test_events_are_queued_durably_and_retried_in_order(
 
 
 class FlakyQueue:
-    """An event queue in memory whose ``call`` fails once, as the store's
-    does while its database can't answer."""
+    """An event queue in memory whose ``call`` fails once, as either
+    runtime's does while its database can't answer."""
 
     def __init__(self, call: str = "") -> None:
         self.rows: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -183,22 +183,22 @@ class FlakyQueue:
             self.failing = ""
             raise OSError(BODY_TEXT)
 
-    def adapter_event_add(self, adapter: str, event_id: str, payload: dict[str, Any]) -> bool:
+    def add(self, event_id: str, payload: dict[str, Any]) -> bool:
         self.rows[len(self.rows) + 1] = (event_id, payload)
         return True
 
-    def adapter_events(
-        self, adapter: str, group_id: str | None = None, limit: int = 100
+    def events(
+        self, group_id: str | None = None, limit: int = 100
     ) -> list[tuple[int, dict[str, Any]]]:
         self._answer("events")
         rows = [(seq, p) for seq, (_, p) in self.rows.items() if p["group"]["id"] == group_id]
         return rows[:limit]
 
-    def adapter_event_groups(self, adapter: str) -> list[str | None]:
+    def groups(self) -> list[str | None]:
         self._answer("groups")
         return list(dict.fromkeys(p["group"]["id"] for _, p in self.rows.values()))
 
-    def adapter_event_done(self, seq: int) -> None:
+    def done(self, seq: int) -> None:
         self._answer("done")
         del self.rows[seq]
 
@@ -213,7 +213,7 @@ async def test_events_go_on_after_the_queue_fails_and_none_is_handed_over_twice(
 ) -> None:
     rec, queue = Recorder(), FlakyQueue(call)
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(queue)
+    a.bind_events(queue)
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 2}, "e2"))
@@ -239,17 +239,17 @@ async def test_an_event_worker_that_dies_is_logged_and_replaced(
         odd = True
 
         @override
-        def adapter_events(
-            self, adapter: str, group_id: str | None = None, limit: int = 100
+        def events(
+            self, group_id: str | None = None, limit: int = 100
         ) -> list[tuple[int, dict[str, Any]]]:
             if self.odd:
                 self.odd = False
                 return cast("Any", [()])
-            return super().adapter_events(adapter, group_id, limit)
+            return super().events(group_id, limit)
 
     rec = Recorder()
     a = adapter(rec, fake_clock, rng)
-    a.bind_store(Odd())
+    a.bind_events(Odd())
     await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
     await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
     a.open()

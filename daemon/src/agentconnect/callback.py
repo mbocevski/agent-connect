@@ -70,7 +70,20 @@ PayloadCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 class EventQueue(Protocol):
-    """Where the adapter keeps events until a callback took them (the store)."""
+    """Where the adapter keeps its events until a callback took them: its own
+    queue in the runtime's encrypted database. A call raises when the
+    database can't answer."""
+
+    def add(self, event_id: str, payload: dict[str, Any]) -> bool: ...
+    def events(
+        self, group_id: str | None = None, limit: int = 100
+    ) -> list[tuple[int, dict[str, Any]]]: ...
+    def groups(self) -> list[str | None]: ...
+    def done(self, seq: int) -> None: ...
+
+
+class EventStore(Protocol):
+    """The Python runtime's store, as :class:`StoreEvents` uses it."""
 
     def adapter_event_add(self, adapter: str, event_id: str, payload: dict[str, Any]) -> bool: ...
     def adapter_events(
@@ -78,6 +91,30 @@ class EventQueue(Protocol):
     ) -> list[tuple[int, dict[str, Any]]]: ...
     def adapter_event_groups(self, adapter: str) -> list[str | None]: ...
     def adapter_event_done(self, seq: int) -> None: ...
+
+
+class StoreEvents:
+    """The :class:`EventQueue` of the adapter ``adapter`` in the Python
+    runtime's store. The Rust node gives an adapter its own."""
+
+    __slots__ = ("_adapter", "_store")
+
+    def __init__(self, store: EventStore, adapter: str) -> None:
+        self._store, self._adapter = store, adapter
+
+    def add(self, event_id: str, payload: dict[str, Any]) -> bool:
+        return self._store.adapter_event_add(self._adapter, event_id, payload)
+
+    def events(
+        self, group_id: str | None = None, limit: int = 100
+    ) -> list[tuple[int, dict[str, Any]]]:
+        return self._store.adapter_events(self._adapter, group_id, limit)
+
+    def groups(self) -> list[str | None]:
+        return self._store.adapter_event_groups(self._adapter)
+
+    def done(self, seq: int) -> None:
+        self._store.adapter_event_done(seq)
 
 
 class HandlerCancelledError(Exception):
@@ -130,8 +167,8 @@ class CallbackAdapter:
         # Sends go through the runtime's AgentApi, not through on_outbound.
         return Capabilities(accepts=["text", "data"], originates=False)
 
-    def bind_store(self, queue: EventQueue) -> None:
-        """Called by the runtime at start with its store."""
+    def bind_events(self, queue: EventQueue) -> None:
+        """Called by the runtime at start with the adapter's event queue."""
         self._queue = queue
 
     def bind_deliverable(self, check: Callable[[Delivery], bool]) -> None:
@@ -295,17 +332,18 @@ class CallbackAdapter:
 
     async def on_event(self, group: GroupView | None, event: Event) -> None:
         """Queue the event durably; a worker hands it over. Raises (so the
-        runtime keeps the event and sends it again) only without a store."""
+        runtime keeps the event and sends it again) without a queue, or when
+        the queue can't take it."""
         if self._queue is None:
-            msg = "the callback adapter has no store yet"
+            msg = "the callback adapter has no event queue yet"
             raise RuntimeError(msg)
-        self._queue.adapter_event_add(self.name, event.event_id, event_payload(group, event))
+        self._queue.add(event.event_id, event_payload(group, event))
         self._wake.set()
 
     def _queued(self, group: str | None) -> list[tuple[int, dict[str, Any]]]:
         if self._queue is None:
             return []
-        return self._queue.adapter_events(self.name, group_id=group)
+        return self._queue.events(group)
 
     async def _ask[T](self, call: Callable[[], T]) -> T:
         """What a call on the queue answers, asked again with a backoff while
@@ -319,7 +357,7 @@ class CallbackAdapter:
                 await self._clock.sleep(backoff.next())
 
     def _queued_groups(self) -> list[str | None]:
-        return [] if self._queue is None else self._queue.adapter_event_groups(self.name)
+        return [] if self._queue is None else self._queue.groups()
 
     async def _run_events(self) -> None:
         """Start a worker for every group with queued events."""
@@ -367,7 +405,7 @@ class CallbackAdapter:
                 if self._queue is not None:
                     # Asked again on its own: the callback took the event, so
                     # it isn't handed over a second time for this.
-                    await self._ask(partial(self._queue.adapter_event_done, seq))
+                    await self._ask(partial(self._queue.done, seq))
 
     async def close(self) -> None:
         """Called by the runtime when it stops."""

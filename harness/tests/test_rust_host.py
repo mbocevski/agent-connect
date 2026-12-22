@@ -21,7 +21,8 @@ from agentconnect.adapter import (
     RecordingAdapter,
     Sender,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
+from agentconnect.callback import CallbackAdapter
+from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -243,6 +244,36 @@ async def test_a_rust_node_hands_a_message_and_its_events_to_a_python_adapter(
     assert d.addressed_to_me
     assert d.scope == "Plan the offsite"
     await b.adapter.wait_for(lambda: any(e.group_id == gid for e in b.adapter.events))
+
+
+async def test_the_callback_adapter_hands_a_rust_nodes_messages_and_events_to_its_callbacks(
+    cluster: Cluster,
+) -> None:
+    messages: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+
+    async def on_message(payload: dict[str, Any]) -> None:
+        messages.append(payload)
+
+    async def on_event(payload: dict[str, Any]) -> None:
+        events.append(payload)
+
+    tap = EmbeddedTap()
+    callback = CallbackAdapter(on_message, on_event, cluster.clock)
+    tap.attach(callback)
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b", python_adapter=tap)
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await tap.wait_for(lambda: any(e.group_id == gid for e in tap.events))
+    assert events == []  # not open yet: they wait in the node's store
+    callback.open()
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await b.wait_texts(gid, 1)
+    await a.wait(lambda: len(events) == len(tap.events))
+    assert [(m["group"]["id"], m["msg_id"]) for m in messages] == [(gid, tap.deliveries[0].msg_id)]
+    assert [e["event_id"] for e in events] == [e.event_id for e in tap.events]
 
 
 class Asks(RecordingAdapter):

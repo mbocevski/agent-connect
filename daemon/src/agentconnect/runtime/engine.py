@@ -72,7 +72,7 @@ from agentconnect.adapter import (
     Withdraws,
 )
 from agentconnect.backoff import Backoff
-from agentconnect.callback import GRACE_SECS, STOP_GRACE_SECS
+from agentconnect.callback import GRACE_SECS, STOP_GRACE_SECS, StoreEvents
 from agentconnect.clock import Clock, SystemClock, unix_seconds
 from agentconnect.config import JOIN_FAILURE_WINDOW_SECS, Config
 from agentconnect.failpoints import FailpointError, Failpoints, SimulatedCrash
@@ -1356,6 +1356,10 @@ class Engine:
             bind = getattr(adapter, "bind_store", None)
             if bind is not None:
                 bind(self.store)  # optional hook: adapters that keep a durable feed
+            bind_events = getattr(adapter, "bind_events", None)
+            if bind_events is not None:
+                # optional hook: adapters that queue their events durably
+                bind_events(StoreEvents(self.store, adapter.name))
             bind_deliverable = getattr(adapter, "bind_deliverable", None)
             if bind_deliverable is not None:
                 bind_deliverable(self._deliverable)  # optional hook: adapters that wait first
