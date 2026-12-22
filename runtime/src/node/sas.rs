@@ -35,6 +35,7 @@ use serde_json::{Map, Value};
 use super::Node;
 use super::route::core_epoch_strict;
 use super::tx::InTx;
+use crate::backoff::Backoff;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -575,18 +576,31 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The SAS timer (`SasService._worker`): a pass when it is due or
-    /// woken, until the node stops. A pass that fails is tried again a
-    /// second later.
+    /// woken, until the node stops. A pass that fails is logged by its kind
+    /// only and tried again after a backoff (1 s up to 60 s), or at a wake
+    /// before then.
     pub(super) async fn sas_worker(&self) {
+        let mut backoff = Backoff::new(
+            1.0,
+            60.0,
+            Backoff::DEFAULT_FACTOR,
+            super::child(&self.backoff_rng),
+        )
+        .expect("constant settings");
         loop {
             let due = match self.sas_step() {
-                Ok(due) => due,
-                Err(_) => Some(self.now_secs() + 1),
+                Ok(due) => {
+                    backoff.reset();
+                    due.map(|at| UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap_or(0)))
+                }
+                Err(failure) => {
+                    tracing::warn!(kind = ?failure.kind, "sas_timer_failed");
+                    Some(self.clock.now() + backoff.next_duration())
+                }
             };
             let wake = self.sas_state.wake.notified();
             match due {
                 Some(at) => {
-                    let at = UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap_or(0));
                     tokio::select! {
                         () = wake => {}
                         () = self.timer.sleep_until(at) => {}
@@ -1676,13 +1690,24 @@ pub(super) mod tests {
         assert_eq!(failed.kind, Kind::Transient, "{failed:?}");
     }
 
-    /// A pass of the timer that fails is tried again a second later: the
-    /// worker goes on.
+    /// A pass of the timer that fails is logged by its kind and tried again
+    /// after a backoff that grows: the worker goes on, and a database that
+    /// stays broken doesn't fill the log.
     #[tokio::test]
-    async fn the_timer_tries_a_failed_pass_again() {
-        use std::sync::Arc;
+    async fn the_timer_logs_a_failed_pass_and_tries_again_later_and_later() {
+        use std::sync::{Arc, Mutex};
 
         use crate::platform::{FakeClock, ManualTimer};
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&records);
+        let collector =
+            crate::log::Collector::new(tracing::Level::INFO, move |r| sink.lock().unwrap().push(r));
+        let _collecting = tracing::subscriber::set_default(collector);
+        let failed = || {
+            let records = records.lock().unwrap();
+            let failed = records.iter().filter(|r| r.event == "sas_timer_failed");
+            failed.map(|r| r.fields.clone()).collect::<Vec<_>>()
+        };
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
         let (_dir, node, group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
@@ -1711,10 +1736,26 @@ pub(super) mod tests {
             }
             timer.waiting()
         };
-        // It failed at once, and sleeps a second before the next.
+        // It failed at once, twice if the run's start left it a wake, and
+        // then sleeps: nothing runs until the time moves.
         assert_eq!(waits().await, 1);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let first = failed();
+        assert!((1..=2).contains(&first.len()), "{first:?}");
+        assert_eq!(first[0].len(), 1, "its kind only: {first:?}");
+        assert_eq!(first[0][0].0, "kind");
         timer.advance(Duration::from_secs(1));
         assert_eq!(waits().await, 1, "still running");
+        // Ten more minutes: a wait of a minute at most, half of it at least
+        // once it has grown.
+        for _ in 0..600 {
+            timer.advance(Duration::from_secs(1));
+            assert_eq!(waits().await, 1);
+        }
+        let passes = failed().len();
+        assert!((10..=30).contains(&passes), "{passes} passes");
         assert!(!worker.is_finished());
         worker.abort();
     }

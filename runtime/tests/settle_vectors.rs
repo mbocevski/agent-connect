@@ -240,6 +240,7 @@ fn settling_leaves_what_the_python_runtime_leaves() {
             "inbound_unsettled",
             "journal_entry_unsettled",
             "message_failed_unreported",
+            "welcome_settle_deferred",
         ],
     );
 }
