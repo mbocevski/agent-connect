@@ -90,8 +90,8 @@ impl CheckJoinsHost for Host<'_> {
         Box::pin(async move {
             match answer["error"].as_str() {
                 Some(code) => Err(RelayError::Refused {
-                    code: code.to_owned(),
-                    detail: "the relay's words".to_owned(),
+                    code: code.into(),
+                    why: None,
                     current_epoch: None,
                     retry_after: None,
                 }),

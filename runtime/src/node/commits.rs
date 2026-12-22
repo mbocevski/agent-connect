@@ -1185,7 +1185,7 @@ mod tests {
     async fn a_commit_refused_for_good_goes_through_the_groups_refusal() {
         for (code, reason) in [
             ("unknown_group", Some("unknown_group")),
-            ("forbidden", None),
+            ("bad_request", None),
             ("not_member", None),
         ] {
             let (_dir, node, group, mut peer) = connected().await;

@@ -392,12 +392,10 @@ impl KnockSender for Host {
         let refused = self.step("refuse");
         Box::pin(async move {
             match refused.as_array() {
-                Some(r) => Err(RelayError::Refused {
-                    code: r[0].as_str().unwrap().to_owned(),
-                    detail: r[1].as_str().unwrap().to_owned(),
-                    current_epoch: None,
-                    retry_after: None,
-                }),
+                Some(r) => Err(RelayError::answered(
+                    r[0].as_str().unwrap(),
+                    r[1].as_str().unwrap(),
+                )),
                 None => Ok(()),
             }
         })

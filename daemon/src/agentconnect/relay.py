@@ -16,6 +16,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine
+from enum import StrEnum
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -109,16 +110,97 @@ class NotConnectedError(ConnectionError):
     """The relay link is down; the request will be retried after reconnect."""
 
 
-class RelayError(Exception):
-    """An ``error`` frame or REST error from the relay (SPEC §8.4)."""
+#: SPEC 8.4's error codes: all that a relay's ``code`` can say.
+RELAY_CODES = frozenset(
+    {
+        "auth_failed",
+        "epoch_conflict",
+        "not_member",
+        "unknown_group",
+        "invite_not_open",
+        "door_not_open",
+        "rate_limited",
+        "too_large",
+        "quota_exceeded",
+        "storage_full",
+        "over_budget",
+        "bad_request",
+        "internal",
+    }
+)
+UNREACHABLE = "relay_unreachable"  # the relay couldn't be asked
+BAD_RESPONSE = "bad_response"  # its answer was no answer
+OTHER = "other"  # a code SPEC 8.4 doesn't list
+#: The client's own codes, never the relay's.
+_OWN_CODES = frozenset({UNREACHABLE, BAD_RESPONSE})
+#: The frame types a relay sends (SPEC 8.2).
+_FRAME_TYPES = frozenset(
+    {"challenge", "ready", "accepted", "error", "deliver", "queue_overflow", "drained"}
+)
 
-    def __init__(self, code: str, detail: str = "", current_epoch: int | None = None) -> None:
-        super().__init__(f"{code}: {detail}" if detail else code)
-        self.code = code
-        self.detail = detail
-        self.current_epoch = current_epoch
+
+def relay_code(code: object) -> str:
+    """The code a relay answered with: one SPEC 8.4 lists, or ``other``. The
+    client's own codes are not a relay's to use: they are ``other`` too."""
+    return code if isinstance(code, str) and code in RELAY_CODES else OTHER
+
+
+def frame_type(t: object) -> str:
+    """A frame's type as it may be logged: one the SPEC has, or ``other``."""
+    return t if isinstance(t, str) and t in _FRAME_TYPES else OTHER
+
+
+class Why(StrEnum):
+    """What a relay's ``detail`` says beyond its code, where the runtime acts
+    on it. The detail itself is the relay's text and goes no further."""
+
+    #: ``rate_limited`` before the relay read the frame (SPEC 8.2): nothing
+    #: was charged or delivered.
+    NOT_PROCESSED = "not_processed"
+    #: ``bad_request``: what was to be registered already is.
+    ALREADY_EXISTS = "already_exists"
+    #: ``bad_request``: the expiry isn't one the relay takes.
+    EXPIRY = "expiry"
+
+
+def _why(code: str, detail: str) -> Why | None:
+    if code == "rate_limited" and detail in ("frame rate exceeded", "send rate exceeded"):
+        return Why.NOT_PROCESSED
+    if code == "bad_request" and "already exists" in detail:
+        return Why.ALREADY_EXISTS
+    if code == "bad_request" and "expires_at" in detail:
+        return Why.EXPIRY
+    return None
+
+
+class RelayError(Exception):
+    """An ``error`` frame or REST error from the relay (SPEC §8.4).
+
+    The relay is untrusted and words its refusals itself. Its text ends here:
+    ``code`` is one the runtime knows, or ``other``, and ``why`` is what the
+    ``detail`` meant, so both can go to the log, an event, the agent or the
+    human as they are."""
+
+    def __init__(self, code: str, detail: str = "", current_epoch: object = None) -> None:
+        self.code = code if code in _OWN_CODES else relay_code(code)
+        super().__init__(self.code)
+        self.why = _why(self.code, detail)
+        #: The group's epoch now, on an epoch conflict.
+        self.current_epoch = (
+            current_epoch
+            if isinstance(current_epoch, int) and not isinstance(current_epoch, bool)
+            else None
+        )
         # Seconds until a retry, when the relay says (REST `retry_after`).
         self.retry_after: int | None = None
+
+    def told(self) -> str:
+        """What a person or an agent is told of the refusal."""
+        if self.code == UNREACHABLE:
+            return "the relay can't be reached"
+        if self.code == BAD_RESPONSE:
+            return "the relay's answer can't be read"
+        return f"the relay refused the request ({self.code})"
 
 
 FrameHandler = Callable[[dict[str, Any]], Awaitable[None]]
@@ -314,7 +396,9 @@ class RelayLink:
             self._pending.pop(msg_id, None)
         if reply.get("t") == "error":
             raise RelayError(
-                str(reply.get("code")), str(reply.get("detail", "")), reply.get("current_epoch")
+                relay_code(reply.get("code")),
+                str(reply.get("detail", "")),
+                reply.get("current_epoch"),
             )
         return reply
 
@@ -409,9 +493,9 @@ class RelayRest:
                 trust_env=not on_loopback(self._base),
             ) as http:
                 resp = await http.request(method, self._base + path, content=body, headers=headers)
-        except httpx.HTTPError as e:
+        except httpx.HTTPError:
             # Connection refused, DNS, timeouts: all "relay unreachable".
-            raise RelayError("relay_unreachable", type(e).__name__) from None
+            raise RelayError(UNREACHABLE) from None
         LOG.debug(
             "relay_rest",
             method=method,
@@ -424,10 +508,13 @@ class RelayRest:
             data = None
         if not isinstance(data, dict):
             # A proxy's HTML error page, or a non-object body.
-            code = "internal" if resp.status_code >= 400 else "bad_response"  # noqa: PLR2004
-            raise RelayError(code, f"HTTP {resp.status_code} without a JSON object")
+            raise RelayError("internal" if resp.status_code >= 400 else BAD_RESPONSE)  # noqa: PLR2004
         if resp.status_code >= 400:  # noqa: PLR2004
-            err = RelayError(str(data.get("code", "internal")), str(data.get("detail", "")))
+            code = data.get("code")
+            err = RelayError(
+                relay_code(code) if isinstance(code, str) else "internal",
+                str(data.get("detail", "")),
+            )
             retry_after = data.get("retry_after")
             if isinstance(retry_after, int) and not isinstance(retry_after, bool):
                 err.retry_after = max(1, retry_after)

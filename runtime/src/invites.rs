@@ -16,7 +16,7 @@ use crate::errors::{ApiError, status_for};
 use crate::groups::{GroupError, InviteRevokeHost, RELAY_RETRY, may_invite, may_remove};
 use crate::ledger::join_quota;
 use crate::pyjson::Json;
-use crate::relay::RelayError;
+use crate::relay::{RelayCode, RelayError};
 use crate::send::BoxFuture;
 use crate::store::GroupRow;
 use crate::store::invites::{InviteRow, NewInvite};
@@ -41,23 +41,20 @@ fn refused(code: &str, message: impl Into<String>) -> GroupError {
     GroupError::Refused(ApiError::new(status_for(code), code, message))
 }
 
-/// A relay error as the Python's `str(RelayError)`: its code, then its
-/// detail if it has one.
-fn relay_text(code: &str, detail: &str) -> String {
-    if detail.is_empty() {
-        code.to_owned()
-    } else {
-        format!("{code}: {detail}")
-    }
-}
-
-/// A relay error the API answers as the Python's does (`api_error`): `502`
-/// with the relay's code.
+/// A relay error the API answers as the Python's does (`error_reply`): `502`
+/// `relay`, whatever code the relay gave, so that its refusal is never read
+/// as one of the runtime's own; `relay_unreachable` when it gave no answer.
 fn relay_refusal(e: &RelayError) -> GroupError {
     match e {
-        RelayError::Refused { code, detail, .. } => {
-            GroupError::Refused(ApiError::new(502, code, relay_text(code, detail)))
-        }
+        RelayError::Refused { code, .. } => GroupError::Refused(ApiError::new(
+            502,
+            if *code == RelayCode::UNREACHABLE {
+                code.known()
+            } else {
+                "relay"
+            },
+            code.told(),
+        )),
         other => GroupError::Failed(other.to_string()),
     }
 }
@@ -515,7 +512,7 @@ async fn register_invite<H: InviteApiHost + ?Sized>(
                 (Err(e), _) | (Ok(()), Failure::Group(e)) => Err(e),
                 (Ok(()), Failure::Relay(RelayError::Refused { code, .. })) => Err(refused(
                     "relay",
-                    format!("invite registration failed: {code}"),
+                    format!("the relay didn't register the invite ({code})"),
                 )),
                 (Ok(()), Failure::Relay(other)) => Err(GroupError::Failed(other.to_string())),
             }
@@ -793,7 +790,8 @@ pub fn link<H: InviteApiHost + ?Sized>(host: &H, url: &str) -> Result<InviteLink
 ///
 /// # Errors
 ///
-/// As [`link`]; `invite_not_open` for the relay's refusal.
+/// As [`link`]; `invite_not_open` when the relay says so, `relay` or
+/// `relay_unreachable` for any other refusal of it.
 pub async fn inspect_invite<H: InviteApiHost + ?Sized>(
     host: &H,
     url: &str,
@@ -801,16 +799,12 @@ pub async fn inspect_invite<H: InviteApiHost + ?Sized>(
     let link = link(host, url)?;
     let meta = match host.invite_meta(&link.secret().id_b64()).await {
         Ok(meta) => meta,
-        Err(RelayError::Refused { code, detail, .. }) => {
-            let message = if code == "invite_not_open" {
-                INVITE_WARNING.to_owned()
-            } else {
-                relay_text(&code, &detail)
-            };
-            return Err(refused("invite_not_open", message));
+        Err(RelayError::Refused { code, .. }) if code == "invite_not_open" => {
+            return Err(refused("invite_not_open", INVITE_WARNING));
         }
-        // A dropped link: no answer to show.
-        Err(e) => return Err(GroupError::Failed(e.to_string())),
+        // Any other refusal says nothing of the invite, and a dropped link
+        // has no answer to show.
+        Err(e) => return Err(relay_refusal(&e)),
     };
     let closed = matches!(
         meta.get("status"),
@@ -1050,14 +1044,8 @@ async fn accept<H: InviteApiHost + ?Sized>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_relay_error_reads_as_the_pythons() {
-        assert_eq!(relay_text("internal", ""), "internal");
-        assert_eq!(relay_text("internal", "down"), "internal: down");
-    }
-
     /// The runtime's own refusals carry the status of their code, a relay's
-    /// answer 502 with its code and `code: detail`, and any other failure
+    /// answer 502 `relay`, and any other failure
     /// no answer of its own.
     #[test]
     fn errors_map_to_one_answer() {
@@ -1074,16 +1062,22 @@ mod tests {
             own("something_new", "x"),
             (409, "something_new".into(), "x".into())
         );
-        let relayed = RelayError::Refused {
-            code: "rate_limited".into(),
-            detail: "slow".into(),
-            current_epoch: None,
-            retry_after: None,
-        };
-        assert_eq!(
-            answer(relay_refusal(&relayed)),
-            Some((502, "rate_limited".into(), "rate_limited: slow".into()))
-        );
+        // Whatever code the relay gives, the answer is the relay's refusal.
+        for (code, shown) in [
+            ("rate_limited", "rate_limited"),
+            ("human_only", "other"),
+            ("relay_unreachable", "other"),
+            ("marzipan\u{1b}[2J", "other"),
+        ] {
+            assert_eq!(
+                answer(relay_refusal(&RelayError::answered(code, "marzipan"))),
+                Some((
+                    502,
+                    "relay".into(),
+                    format!("the relay refused the request ({shown})")
+                ))
+            );
+        }
         assert_eq!(
             answer(relay_refusal(&RelayError::NotConnected("closed".into()))),
             None

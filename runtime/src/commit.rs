@@ -79,7 +79,7 @@ pub fn no_winner_key(group_id: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// Its code.
-    pub code: String,
+    pub code: crate::relay::RelayCode,
     /// The group's epoch at the relay, when it says.
     pub current_epoch: Option<u64>,
 }
@@ -728,7 +728,7 @@ async fn discard_refused<H: CommitHost + ?Sized>(
         fail_intent(host, &intent, &refusal.code)?;
         host.on_group_refused(&group.group_id, &refusal.code)
             .await?;
-        return Ok(Some(Ran::Failed(refusal.code.clone())));
+        return Ok(Some(Ran::Failed(refusal.code.to_string())));
     }
     // In the row: every lane waits, usually only until the winning commit
     // (already on its way) is processed.
@@ -877,7 +877,7 @@ async fn commit_followups<H: CommitHost + ?Sized>(
             if retry_welcome(&refusal.code) {
                 // Not now: the same Welcome again after a backoff, until the
                 // deadline above.
-                return Err(if PAUSE_RELAY_ERRORS.contains(&refusal.code.as_str()) {
+                return Err(if PAUSE_RELAY_ERRORS.contains(&refusal.code.known()) {
                     Stop::RateLimited
                 } else {
                     Stop::Transient

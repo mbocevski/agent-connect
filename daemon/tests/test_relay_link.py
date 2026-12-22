@@ -24,10 +24,12 @@ from agentconnect.clock import FakeClock
 from agentconnect.limits import MAX_PAYLOAD_DEPTH
 from agentconnect.relay import (
     CAUGHT_UP,
+    RELAY_CODES,
     NotConnectedError,
     RelayError,
     RelayLink,
     RelayRest,
+    Why,
     b64,
     unb64,
 )
@@ -440,6 +442,70 @@ async def test_link_retries_after_the_relay_refuses_a_connection_at_a_cap(
     assert link.connections == 1
     await link.stop()
     await asyncio.wait_for(task, 5)
+
+
+MARKER = "marzipan"  # in what a hostile relay words itself
+
+
+def refusing(rng: random.Random, clock: FakeClock, refusal: dict[str, object]) -> RelayRest:
+    """A client whose relay refuses every request so."""
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, json=refusal))
+    return RelayRest("http://relay.test/", "relay.test", instance(rng), clock, transport)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        *("relay_unreachable", "bad_response", "human_only", "relay"),
+        *(f"{MARKER} \x1b[2J", "", "Internal", MARKER * 20_000),
+    ],
+    ids=lambda c: str(c)[:12].encode("unicode_escape").decode() or "empty",
+)
+async def test_a_refusal_holds_no_text_of_the_relays(
+    rng: random.Random, fake_clock: FakeClock, code: object
+) -> None:
+    # Only the codes SPEC 8.4 lists come out of a refusal.
+    refusal = {"code": code, "detail": f"{MARKER}\x1b[2J"}
+    with pytest.raises(RelayError) as err:
+        await refusing(rng, fake_clock, refusal).invite_meta("i")
+    e = err.value
+    assert (e.code, e.told()) == ("other", "the relay refused the request (other)")
+    assert MARKER not in f"{e!r} {e} {vars(e)}"
+
+
+@pytest.mark.parametrize("code", sorted(RELAY_CODES))
+async def test_a_refusal_keeps_the_codes_of_the_spec(
+    rng: random.Random, fake_clock: FakeClock, code: str
+) -> None:
+    with pytest.raises(RelayError) as err:
+        await refusing(rng, fake_clock, {"code": code, "detail": MARKER}).invite_meta("i")
+    assert (err.value.code, str(err.value)) == (code, code)
+    assert MARKER not in f"{err.value!r} {vars(err.value)}"
+
+
+@pytest.mark.parametrize("refusal", [{}, {"code": 5}, {"code": None}, {"code": [1]}])
+async def test_a_refusal_with_no_code_is_the_relays_failure(
+    rng: random.Random, fake_clock: FakeClock, refusal: dict[str, object]
+) -> None:
+    with pytest.raises(RelayError) as err:
+        await refusing(rng, fake_clock, refusal).invite_meta("i")
+    assert err.value.code == "internal"
+
+
+@pytest.mark.parametrize(
+    ("code", "detail", "why"),
+    [
+        ("rate_limited", "frame rate exceeded", Why.NOT_PROCESSED),
+        ("rate_limited", "send rate exceeded", Why.NOT_PROCESSED),
+        ("rate_limited", "frame rate exceeded, too", None),
+        ("internal", "frame rate exceeded", None),
+        ("bad_request", "door already exists", Why.ALREADY_EXISTS),
+        ("bad_request", "expires_at must be in the future", Why.EXPIRY),
+        ("quota_exceeded", "door already exists", None),
+    ],
+)
+def test_a_detail_is_read_for_its_meaning(code: str, detail: str, why: Why | None) -> None:
+    assert RelayError(code, detail).why is why
 
 
 async def test_rest_signs_every_request_with_a_fresh_ts(

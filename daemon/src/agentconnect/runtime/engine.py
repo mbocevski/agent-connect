@@ -127,6 +127,8 @@ from agentconnect.relay import (
     RelayLink,
     RelayRest,
     b64,
+    frame_type,
+    relay_code,
     unb64,
 )
 from agentconnect.runtime import ledger as replay
@@ -495,6 +497,17 @@ def _expiry_ok(meta: dict[str, Any], now: int) -> bool:
     return type(expires) is int and 0 <= expires <= latest
 
 
+def _marker(frame: dict[str, Any]) -> dict[str, Any]:
+    """The ``msg_id`` and ``epoch`` a ``queue_overflow`` marker names, as an
+    event may tell them: the relay wrote them, so anything that isn't an id's
+    characters, or an epoch, is ``None``."""
+    msg_id, epoch = frame.get("msg_id"), frame.get("epoch")
+    return {
+        "msg_id": msg_id if isinstance(msg_id, str) and MARKER_ID.fullmatch(msg_id) else None,
+        "epoch": epoch if type(epoch) is int and 0 <= epoch < 1 << 64 else None,
+    }
+
+
 def _core_error(e: Exception) -> str:
     """What a core failure means for the message, by the error's kind: a
     panic (``CoreError``) and storage, key, randomness or internal failures
@@ -682,6 +695,7 @@ ENVELOPE_KINDS = frozenset(
     {"commit", "proposal", "application", "welcome_wrapped", "join_request", "knock"}
 )
 MAX_ID_LEN = 64
+MARKER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 ID16_CHARS = 22  # 16 bytes, base64url without padding: a door_id, a join's msg_id
 GROUP_FIELDS = ("group_id", "epoch", "to", "routing")  # never on a knock (SPEC 7.1)
 # The last signed relay request's ts (RelayRest), kept across restarts.
@@ -2720,16 +2734,15 @@ class Engine:
                     group_id,
                     "application_gap",
                     cause=f"application_gap/{group_id}/{group.epoch}",
-                    msg_id=frame.get("msg_id"),
-                    epoch=frame.get("epoch"),
+                    **_marker(frame),
                 )
             elif group is not None:
-                await self.mark_out_of_sync(
-                    group_id, "queue_overflow", msg_id=frame.get("msg_id"), epoch=frame.get("epoch")
-                )
+                await self.mark_out_of_sync(group_id, "queue_overflow", **_marker(frame))
             await self._ack(str(frame.get("msg_id", "")))
         else:
-            LOG.info("relay_frame_ignored", t=t, code=frame.get("code"))
+            # The type and the code are the relay's to choose.
+            code = relay_code(frame["code"]) if "code" in frame else ""
+            LOG.info("relay_frame_ignored", t=frame_type(t), code=code)
 
     async def _malformed(self, env: dict[str, Any], problem: str) -> None:
         """SPEC 7.1: relay-visible fields are unauthenticated. A malformed
@@ -7035,7 +7048,9 @@ class Engine:
                     self.store.delete_invite(invite_id)
                     self._forget_secret(f"invite/{invite_id}")
             if isinstance(e, RelayError):
-                raise DaemonError("relay", f"invite registration failed: {e.code}") from None
+                raise DaemonError(
+                    "relay", f"the relay didn't register the invite ({e.code})"
+                ) from None
             raise
 
     def _check_instance_pin(self, instance: str | None, *, replica: bool) -> None:
@@ -7110,9 +7125,9 @@ class Engine:
         try:
             meta = await self.rest.invite_meta(link.invite_id_b64)
         except RelayError as e:
-            raise DaemonError(
-                "invite_not_open", INVITE_WARNING if e.code == "invite_not_open" else str(e)
-            ) from None
+            if e.code != "invite_not_open":
+                raise  # it says nothing of the invite: answered as the relay's
+            raise DaemonError("invite_not_open", INVITE_WARNING) from None
         warning = INVITE_WARNING if meta.get("status") in ("exhausted", "revoked") else None
         return {"meta": meta, "warning": warning, "untrusted": True}
 

@@ -894,6 +894,9 @@ class Cluster:
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
         self._proxies: list[RelayProxy] = []
+        #: Where the nodes made from now on send their REST requests, in
+        #: place of the relay (a ``RefusingRest``'s URL).
+        self.rest_url: str | None = None
 
     async def node(  # noqa: PLR0913
         self,
@@ -956,7 +959,7 @@ class Cluster:
         config = Config(
             relay_url=proxy.url,
             relay_host=self.relay.host,
-            relay_rest_url=self.relay.http_url,
+            relay_rest_url=self.rest_url or self.relay.http_url,
             data_dir=data_dir,
             display_name=name,
             default_adapter=default_adapter,
@@ -1035,7 +1038,7 @@ class Cluster:
             proxy,
             self.clock,
             self.rng.getrandbits(63),
-            rest_url=self.relay.http_url,
+            rest_url=self.rest_url or self.relay.http_url,
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,
@@ -1078,7 +1081,7 @@ class Cluster:
         )
         config = config_from_tables(
             source.tables, source.root_owned, source.path, source.environ
-        ).with_overrides(relay_rest_url=self.relay.http_url)
+        ).with_overrides(relay_rest_url=self.rest_url or self.relay.http_url)
         instance = McpInstance(name, config, source, self.clock, self.rng.getrandbits(63))
         self.mcps.append(instance)
         if start:

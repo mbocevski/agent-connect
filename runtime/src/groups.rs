@@ -947,7 +947,7 @@ pub const RELAY_RETRY: [&str; 3] = ["relay_unreachable", "rate_limited", "intern
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RevokeFailure {
     /// The relay answered with this error code (`RelayError.code`).
-    Relay(String),
+    Relay(crate::relay::RelayCode),
     /// Anything else, such as a dropped connection: the pass stops there,
     /// as the Python's exception does.
     Other(String),
@@ -1119,7 +1119,7 @@ pub async fn revoke_closed_invites<H: InviteRevokeHost + ?Sized>(
                 if host.now() >= invite.expires_at {
                     host.set_invite_status(invite_id, "expired")?;
                 } else {
-                    tracing::info!(code, "invite_revoke_retry");
+                    tracing::info!(code = code.known(), "invite_revoke_retry");
                     retry = true;
                 }
                 continue;

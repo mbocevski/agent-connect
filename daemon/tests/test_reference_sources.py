@@ -109,10 +109,6 @@ NEVER_ANSWERED = {
         "a policy intent is made by the runtime itself (a policy change, an ownership or role "
         "change), never read from a request; an unknown one is a bug that fails the outbox row"
     ),
-    "bad_relay_url": (
-        "the relay URL is checked by the config loader when the daemon starts; the check in "
-        "the relay client is a second guard that a loaded configuration cannot fail"
-    ),
     "lifetime": (
         "an automatic approval's Add found its connection's lifetime over: the worker records "
         "it as the request's failure reason; no request is answering"

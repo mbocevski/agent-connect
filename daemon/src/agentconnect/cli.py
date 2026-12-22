@@ -1141,7 +1141,7 @@ def accept(  # noqa: PLR0913, PLR0917
             as_json=as_json,
         )
         if count is not None:
-            _say(f"Members    {count} (from the relay, not verified)", as_json=as_json)
+            _say(f"Members    {clean(count)} (from the relay, not verified)", as_json=as_json)
         if not _confirm("Join this group?", yes=yes, as_json=as_json):
             raise CliError("declined", "not joining; no join request was sent", EXIT_REFUSED)
         body: dict[str, Any] = {"url": url, "display_name": name}

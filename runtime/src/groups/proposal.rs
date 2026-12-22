@@ -203,7 +203,7 @@ pub async fn run_proposal<H: ProposalHost + ?Sized>(
         Ok(()) => Ok(Ran::Done),
         Err(refusal) => {
             // A stale proposal: the next commit processed proposes again.
-            tracing::info!(code = %refusal.code, "proposal_failed");
+            tracing::info!(code = refusal.code.known(), "proposal_failed");
             host.on_group_refused(group_id, &refusal.code).await?;
             Ok(failed())
         }

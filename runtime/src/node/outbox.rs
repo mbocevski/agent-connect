@@ -126,8 +126,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 ..
             }) => {
                 let t = frame.get("t").and_then(Value::as_str).unwrap_or_default();
-                let known = crate::log::known_code(&code);
-                tracing::info!(t, code = known, "relay_request_failed");
+                tracing::info!(t, code = code.known(), "relay_request_failed");
                 Ok(Err(Refusal {
                     code,
                     current_epoch,
@@ -140,6 +139,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // A frame on the link is never signed; were it refused one,
             // it fails alone rather than retrying a refusal.
             Err(RelayError::NotSigned(_)) => Err(Stop::Error("not_signed".into())),
+            // The link checked its URL when it was made.
+            Err(RelayError::BadUrl(_)) => Err(Stop::Error("bad_relay_url".into())),
         }
     }
 
@@ -675,7 +676,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
                 .node
                 .outbox_request(&frame, msg_id)
                 .await?
-                .map_err(|refusal| refusal.code))
+                .map_err(|refusal| refusal.code.to_string()))
         })
     }
 

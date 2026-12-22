@@ -16,6 +16,7 @@ from typing import cast
 
 import pytest
 
+import agentconnect.runtime
 import agentconnect_core as ac
 from agentconnect.adapter import RecordingAdapter
 from agentconnect.apiclient import ApiClient
@@ -25,6 +26,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock, FileKeystore
 from agentconnect.relay import RelayError
 from agentconnect.runtime import AdapterRegistry, ApiError, Runtime, error_reply
+from agentconnect.runtime import engine as engine_module
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.sockets import MAX_SOCKET_PATH, bind_path
 from agentconnect.tokens import HUMAN_TOKEN_FILE, TokenDigest
@@ -34,10 +36,22 @@ def test_errors_map_to_one_answer_in_every_host() -> None:
     assert error_reply(ApiError(403, "human_only", "no")) == (403, "human_only", "no")
     assert error_reply(DaemonError("not_found", "gone")) == (404, "not_found", "gone")
     assert error_reply(DaemonError("something_new", "x")) == (409, "something_new", "x")
-    assert error_reply(RelayError("rate_limited", "slow")) == (
+    # A relay's refusal is never read as one of the runtime's own.
+    for code, shown in (("rate_limited", "rate_limited"), ("human_only", "other")):
+        assert error_reply(RelayError(code, "slow")) == (
+            502,
+            "relay",
+            f"the relay refused the request ({shown})",
+        )
+    assert error_reply(RelayError("relay_unreachable")) == (
         502,
-        "rate_limited",
-        "rate_limited: slow",
+        "relay_unreachable",
+        "the relay can't be reached",
+    )
+    assert error_reply(RelayError("bad_response")) == (
+        502,
+        "relay",
+        "the relay's answer can't be read",
     )
     assert error_reply(ValueError("a bug")) is None
 
@@ -91,6 +105,38 @@ async def test_a_create_whose_records_fail_leaves_no_core_group(
         with pytest.raises((ac.AgentConnectError, ac.CoreError)):
             real.policy(gid)
         assert engine.store.groups() == []
+
+
+async def test_an_ignored_frame_is_logged_without_the_relays_text(
+    tmp_path: Path, rng: random.Random, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told: list[tuple[str, dict[str, object]]] = []
+
+    class Log:
+        def info(self, event: str, **fields: object) -> None:
+            told.append((event, fields))
+
+    async with runtime(agentconnect.runtime, tmp_path, rng, fake_clock, serve_api=False) as rt:
+        monkeypatch.setattr(engine_module, "LOG", Log())
+        for frame in (
+            {"t": "error", "code": "rate_limited"},
+            {"t": "error", "code": "marzipan\x1b[2J"},
+            {"t": "error", "code": "relay_unreachable"},
+            {"t": "marzipan\x1b[2J"},
+            {"t": ["marzipan"]},
+        ):
+            await rt._engine._dispatch_frame(frame)
+        monkeypatch.undo()
+    assert told == [
+        ("relay_frame_ignored", {"t": t, "code": code})
+        for t, code in (
+            ("error", "rate_limited"),
+            ("error", "other"),
+            ("error", "other"),
+            ("other", ""),
+            ("other", ""),
+        )
+    ]
 
 
 def config(tmp_path: Path) -> Config:

@@ -49,23 +49,9 @@ pub const MAX_SEARCH_TEXT: usize = 200;
 /// The owner domain this daemon's knocks claim (`trust claim-domain`).
 pub const CLAIM_KEY: &str = "knock/owner_domain";
 
-/// SPEC 8.4's error codes. A relay is untrusted: anything else it answers is
-/// reported as `relay`, so no relay text reaches an event or the agent.
-pub const RELAY_CODES: [&str; 13] = [
-    "auth_failed",
-    "epoch_conflict",
-    "not_member",
-    "unknown_group",
-    "invite_not_open",
-    "door_not_open",
-    "rate_limited",
-    "too_large",
-    "quota_exceeded",
-    "storage_full",
-    "over_budget",
-    "bad_request",
-    "internal",
-];
+/// SPEC 8.4's error codes: anything else a relay answers is reported as
+/// `relay`.
+pub use crate::relay::RELAY_CODES;
 
 /// Answers to a Welcome that say "not now": the outbox tries again.
 pub const RETRY_WELCOME: [&str; 5] = [

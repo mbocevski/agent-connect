@@ -969,6 +969,46 @@ mod tests {
         }
     }
 
+    /// A frame nothing waits for is logged by a type and a code the runtime
+    /// knows: the relay chooses both.
+    #[tokio::test]
+    async fn an_ignored_frame_is_logged_without_the_relays_text() {
+        let (_dir, node, _) = crate::node::test_support::node();
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&records);
+        let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::INFO,
+            move |r| sink.lock().unwrap().push(r),
+        ));
+        for (frame, t, code) in [
+            (
+                json!({"t": "error", "code": "rate_limited"}),
+                "error",
+                "rate_limited",
+            ),
+            (
+                json!({"t": "error", "code": "marzipan\u{1b}[2J"}),
+                "error",
+                "other",
+            ),
+            (
+                json!({"t": "error", "code": "relay_unreachable"}),
+                "error",
+                "other",
+            ),
+            (json!({"t": "marzipan\u{1b}[2J", "code": 5}), "other", ""),
+            (json!({"t": ["marzipan"]}), "other", ""),
+        ] {
+            assert_eq!(crate::receive::dispatch_frame(&node, &frame).await, Ok(()));
+            let r = records.lock().unwrap().pop().unwrap();
+            assert_eq!(r.event, "relay_frame_ignored");
+            assert_eq!(
+                Value::Object(r.fields.into_iter().collect()),
+                json!({"t": t, "code": code})
+            );
+        }
+    }
+
     /// A frame that waits on something the node doesn't serve (a path not
     /// ported yet) is tried once: nothing changes within a backoff, and
     /// retrying it in place would hold every frame behind it, so whoever

@@ -18,7 +18,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.failpoints import SimulatedCrash
-from agentconnect.relay import RelayError, b64
+from agentconnect.relay import RelayError, Why, b64
 from agentconnect.runtime.api import ROUTE_SPECS
 from agentconnect.shapes import conforms
 from agentconnect_harness.cluster import Cluster, Node, api_token, serve_api
@@ -65,7 +65,7 @@ async def registered(node: Node, door_id: str, expires_at: int) -> bool:
     try:
         await node.daemon.rest.create_door(door_id, expires_at)
     except RelayError as e:
-        return e.code == "bad_request" and "already exists" in e.detail
+        return e.why is Why.ALREADY_EXISTS
     return False
 
 

@@ -438,6 +438,9 @@ sole member's `leave()` answers `left` at once, and the relay deletes the
 group then too.
 After the owner's `control.close`, `leave()` raises `human_decides` (409)
 until your human answers it (`agentconnect stay` or `leave`).
+What the relay refuses is `relay` (502), and the message names the relay's code
+if SPEC 8.4 lists it, else `other`. No text of the relay's own is passed on, here
+or in an event such as `send_failed`.
 
 `Message` has `text`, `raw_text`, `data`, `parts`, `a2a` (the raw A2A JSON),
 `sender`, `to`, `addressed_to_me`, `scope`, `trust_state`, `origin`, `hop`,

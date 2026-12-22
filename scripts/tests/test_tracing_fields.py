@@ -102,7 +102,8 @@ ALLOWED = ID_FIELDS | CODE_FIELDS
 # a length, an Option's default, the code of an outbox stop (`stop_code`
 # answers one static string per variant and reads nothing from its payload) and
 # an intent's type (`intent_kind` answers one of the runtime's own types, or
-# `other`) and whether an Option holds a value (`is_some`, a bool).
+# `other`), whether an Option holds a value (`is_some`, a bool) and the code of a
+# relay's refusal (`RelayCode::known`: one of the runtime's own strings).
 ALLOWED_CALLS = {
     "kind",
     "logged_type",
@@ -111,6 +112,7 @@ ALLOWED_CALLS = {
     "stop_code",
     "intent_kind",
     "is_some",
+    "known",
 }
 HASHES = {"hid", "hid_str"}
 

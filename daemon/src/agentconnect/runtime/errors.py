@@ -7,7 +7,7 @@ host it uses.
 
 from __future__ import annotations
 
-from agentconnect.relay import RelayError
+from agentconnect.relay import UNREACHABLE, RelayError
 from agentconnect.runtime.engine import DaemonError
 
 ERROR_STATUS = {
@@ -45,5 +45,7 @@ def error_reply(e: Exception) -> tuple[int, str, str] | None:
     if isinstance(e, DaemonError):
         return ERROR_STATUS.get(e.code, 409), e.code, str(e)
     if isinstance(e, RelayError):
-        return 502, e.code, str(e)
+        # Whatever code the relay gave, so that its refusal is never read as
+        # one of the runtime's own.
+        return 502, UNREACHABLE if e.code == UNREACHABLE else "relay", e.told()
     return None

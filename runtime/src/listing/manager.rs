@@ -38,7 +38,7 @@ use crate::emit::{self, Causes, Recording};
 use crate::errors::ApiError;
 use crate::inbound::Failure;
 use crate::platform::{FailpointError, SqlValue, Storage, StorageError};
-use crate::relay::RelayError;
+use crate::relay::{RelayError, Why};
 use crate::store::Store;
 use crate::store::doors::{self, DoorRow};
 use crate::store::listings::{self, ListingRow};
@@ -261,13 +261,10 @@ impl Outcome {
 
 type Result<T, E = ListingError> = std::result::Result<T, E>;
 
-fn detail(e: &RelayError) -> &str {
+fn why(e: &RelayError) -> Option<Why> {
     match e {
-        RelayError::Refused { detail, .. } => detail,
-        RelayError::NotConnected(d)
-        | RelayError::Pending(d)
-        | RelayError::TsNotKept(d)
-        | RelayError::NotSigned(d) => d,
+        RelayError::Refused { why, .. } => *why,
+        _ => None,
     }
 }
 
@@ -714,16 +711,16 @@ impl<H: ListingHost> ListingManager<H> {
                 .create_door(&door.door_id, unsigned(door.expires_at))
                 .await;
             if let Err(e) = answer {
-                let (code, detail) = (e.code(), detail(&e));
-                if code == "bad_request" && detail.contains("already exists") {
+                let why = why(&e);
+                if why == Some(Why::AlreadyExists) {
                     // Registered by an earlier attempt.
-                } else if code == "bad_request" && detail.contains("expires_at") && !shortened {
+                } else if why == Some(Why::Expiry) && !shortened {
                     // The relay's clock is behind ours: ask for an hour less.
                     shortened = true;
                     self.drop_door(&door.door_id)?;
                     door = self.new_door(row, Some(door.expires_at - EXPIRY_SLACK_SECS))?;
                     continue;
-                } else if code == "quota_exceeded" && !freed {
+                } else if e.code() == "quota_exceeded" && !freed {
                     freed = true;
                     self.free_door_slot(&door.door_id, row).await?;
                     continue;

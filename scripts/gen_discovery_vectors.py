@@ -6406,18 +6406,18 @@ def round_vectors() -> dict[str, Any]:
         {
             "name": "relay_down",
             "interactive": True,
-            "script": {"create_door": [["unavailable", "x"]]},
+            "script": {"create_door": [["internal", "x"]]},
         },
         {
-            "name": "relay_not_connected",
+            "name": "relay_unreachable",
             "interactive": True,
-            "script": {"create_door": [["not_connected", "link down"]]},
+            "script": {"create_door": [["relay_unreachable", "link down"]]},
         },
         {
             "name": "unreadable_key",
             "doors": [("registered", now + 3 * day, now - 100, "unreadable")],
         },
-        {"name": "relay_down_worker", "script": {"create_door": [["unavailable", "x"]]}},
+        {"name": "relay_down_worker", "script": {"create_door": [["internal", "x"]]}},
         {"name": "timeout", "interactive": True, "script": {"publish": [refused("timeout", 0)]}},
         {"name": "server_error", "script": {"publish": [refused("internal", 503)]}},
         {

@@ -211,18 +211,162 @@ pub enum RelayError {
     /// Python's signing raises a `CoreError` rather than a `RelayError`.
     #[error("not signed: {0}")]
     NotSigned(String),
-    /// The relay's `error` frame, or a REST error (SPEC §8.4).
-    #[error("{code}: {detail}")]
+    /// The relay's URL isn't one this runtime connects to: nothing was
+    /// sent. The text names its scheme, host and port only.
+    #[error("bad_relay_url: {0}")]
+    BadUrl(String),
+    /// The relay's `error` frame, or a REST error (SPEC §8.4). It holds no
+    /// text of the relay's.
+    #[error("{}", .code.told())]
     Refused {
         /// The error code.
-        code: String,
-        /// The relay's detail, possibly empty.
-        detail: String,
+        code: RelayCode,
+        /// What the relay's detail meant, where the runtime acts on it.
+        why: Option<Why>,
         /// The group's epoch now, on an epoch conflict.
         current_epoch: Option<u64>,
         /// Seconds until a retry, when the relay says (REST).
         retry_after: Option<u64>,
     },
+}
+
+/// SPEC 8.4's error codes: all that a relay's `code` can say.
+pub const RELAY_CODES: [&str; 13] = [
+    "auth_failed",
+    "epoch_conflict",
+    "not_member",
+    "unknown_group",
+    "invite_not_open",
+    "door_not_open",
+    "rate_limited",
+    "too_large",
+    "quota_exceeded",
+    "storage_full",
+    "over_budget",
+    "bad_request",
+    "internal",
+];
+
+/// The frame types a relay sends (SPEC §8.2).
+const FRAME_TYPES: [&str; 7] = [
+    "challenge",
+    "ready",
+    "accepted",
+    "error",
+    "deliver",
+    "queue_overflow",
+    "drained",
+];
+
+/// A frame's type as it may be logged: one the SPEC has, or `other`.
+pub(crate) fn known_type(t: &str) -> &'static str {
+    FRAME_TYPES
+        .iter()
+        .find(|known| **known == t)
+        .copied()
+        .unwrap_or("other")
+}
+
+/// The code of a relay's refusal: one the runtime knows, or `other`.
+///
+/// The relay is untrusted and words its refusals itself. Its text ends here:
+/// this type holds only the runtime's own strings, so a code can go to the
+/// log, an event, the agent or the human as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RelayCode(&'static str);
+
+impl RelayCode {
+    /// The relay couldn't be asked: the client's own code, never the relay's.
+    pub const UNREACHABLE: Self = Self("relay_unreachable");
+    /// The relay's answer was no answer: the client's own code.
+    pub const BAD_RESPONSE: Self = Self("bad_response");
+    /// The relay failed, or refused with no code.
+    pub const INTERNAL: Self = Self("internal");
+    /// Any code SPEC 8.4 doesn't list.
+    pub const OTHER: Self = Self("other");
+
+    /// The code a relay answered with. The client's own codes are not a
+    /// relay's to use: they are `other` too.
+    #[must_use]
+    pub fn from_relay(code: &str) -> Self {
+        RELAY_CODES
+            .iter()
+            .find(|known| **known == code)
+            .map_or(Self::OTHER, |known| Self(known))
+    }
+
+    /// The code: always one of the runtime's own strings.
+    #[must_use]
+    pub const fn known(self) -> &'static str {
+        self.0
+    }
+
+    /// What a person or an agent is told of the refusal.
+    #[must_use]
+    pub fn told(self) -> String {
+        match self {
+            Self::UNREACHABLE => "the relay can't be reached".into(),
+            Self::BAD_RESPONSE => "the relay's answer can't be read".into(),
+            Self(code) => format!("the relay refused the request ({code})"),
+        }
+    }
+}
+
+/// A code the runtime holds already: the client's own, or as
+/// [`RelayCode::from_relay`].
+impl From<&str> for RelayCode {
+    fn from(code: &str) -> Self {
+        [Self::UNREACHABLE, Self::BAD_RESPONSE]
+            .into_iter()
+            .find(|own| own.0 == code)
+            .unwrap_or_else(|| Self::from_relay(code))
+    }
+}
+
+impl std::ops::Deref for RelayCode {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for RelayCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl PartialEq<&str> for RelayCode {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// What a relay's `detail` says beyond its code, where the runtime acts on
+/// it. The detail itself is the relay's text and goes no further.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// `rate_limited` before the relay read the frame (SPEC 8.2): nothing
+    /// was charged or delivered (`NOT_PROCESSED`).
+    NotProcessed,
+    /// `bad_request`: what was to be registered already is.
+    AlreadyExists,
+    /// `bad_request`: the expiry isn't one the relay takes.
+    Expiry,
+}
+
+impl Why {
+    fn of(code: RelayCode, detail: &str) -> Option<Self> {
+        match code.known() {
+            "rate_limited" if matches!(detail, "frame rate exceeded" | "send rate exceeded") => {
+                Some(Self::NotProcessed)
+            }
+            "bad_request" if detail.contains("already exists") => Some(Self::AlreadyExists),
+            "bad_request" if detail.contains("expires_at") => Some(Self::Expiry),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `host` is this machine, as the Python runtime's config decides
@@ -237,21 +381,16 @@ fn loopback(host: &str) -> bool {
 ///
 /// # Errors
 ///
-/// [`RelayError::Refused`] with `bad_relay_url`.
+/// [`RelayError::BadUrl`].
 pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), RelayError> {
     // The URL's userinfo, path and query never go into the error: only its
     // scheme, host and port.
     let Some((scheme, rest)) = url.split_once("://") else {
-        return Err(RelayError::refused("bad_relay_url", "not a URL"));
+        return Err(RelayError::BadUrl("not a URL".into()));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let bad = |why: &str| {
-        Err(RelayError::refused(
-            "bad_relay_url",
-            format!("{why}: {scheme}://{host_port}"),
-        ))
-    };
+    let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{host_port}")));
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host_port.split(':').next().unwrap_or_default(),
@@ -271,10 +410,23 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
 }
 
 impl RelayError {
-    fn refused(code: impl Into<String>, detail: impl Into<String>) -> Self {
+    /// The relay's own refusal, with the `code` and `detail` it gave.
+    #[must_use]
+    pub fn answered(code: &str, detail: &str) -> Self {
+        let code = RelayCode::from_relay(code);
         Self::Refused {
-            code: code.into(),
-            detail: detail.into(),
+            code,
+            why: Why::of(code, detail),
+            current_epoch: None,
+            retry_after: None,
+        }
+    }
+
+    /// The client's: no usable answer.
+    fn unanswered(code: RelayCode) -> Self {
+        Self::Refused {
+            code,
+            why: None,
             current_epoch: None,
             retry_after: None,
         }
@@ -282,13 +434,14 @@ impl RelayError {
 
     /// The error code: the relay's, or `not_connected`.
     #[must_use]
-    pub fn code(&self) -> &str {
+    pub fn code(&self) -> &'static str {
         match self {
+            Self::BadUrl(_) => "bad_relay_url",
             Self::NotConnected(_) => "not_connected",
             Self::Pending(_) => "request_pending",
             Self::TsNotKept(_) => "ts_not_kept",
             Self::NotSigned(_) => "bad_request",
-            Self::Refused { code, .. } => code,
+            Self::Refused { code, .. } => code.known(),
         }
     }
 }
@@ -868,9 +1021,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 Some(other) if !other.is_null() => other.to_string(),
                 _ => String::new(),
             };
+            let code = RelayCode::from_relay(&text("code"));
             return Err(RelayError::Refused {
-                code: text("code"),
-                detail: text("detail"),
+                code,
+                why: Why::of(code, &text("detail")),
                 current_epoch: reply.get("current_epoch").and_then(Value::as_u64),
                 retry_after: None,
             });
@@ -1024,7 +1178,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
                 ref code,
                 retry_after: Some(wait),
                 ..
-            }) if signed && code == "rate_limited" && wait <= RESTART_RETRY_MAX_SECS => {
+            }) if signed && *code == "rate_limited" && wait <= RESTART_RETRY_MAX_SECS => {
                 tracing::info!(wait, "relay_restarting_retry");
                 after(
                     self.timer.as_ref(),
@@ -1062,11 +1216,11 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         let response = tokio::select! {
             r = self.transport.request(request) => r,
             () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
-                return Err(RelayError::refused("relay_unreachable", "timeout"));
+                return Err(RelayError::unanswered(RelayCode::UNREACHABLE));
             }
         }
         // Connection refused, DNS, timeouts: all "relay unreachable".
-        .map_err(|e| RelayError::refused("relay_unreachable", e.to_string()))?;
+        .map_err(|_| RelayError::unanswered(RelayCode::UNREACHABLE))?;
         // Never the path: an invite's or a door's id is in it.
         let (status, ms) = (
             response.status,
@@ -1080,21 +1234,18 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
         };
         let Some(Value::Object(data)) = data else {
             // A proxy's HTML error page, or a body that isn't an object.
-            let code = if response.status >= 400 {
-                "internal"
+            return Err(RelayError::unanswered(if response.status >= 400 {
+                RelayCode::INTERNAL
             } else {
-                "bad_response"
-            };
-            return Err(RelayError::refused(
-                code,
-                format!("HTTP {} without a JSON object", response.status),
-            ));
+                RelayCode::BAD_RESPONSE
+            }));
         };
         if response.status >= 400 {
-            let text = |k: &str| data.get(k).and_then(Value::as_str).map(str::to_owned);
+            let text = |k: &str| data.get(k).and_then(Value::as_str);
+            let code = text("code").map_or(RelayCode::INTERNAL, RelayCode::from_relay);
             return Err(RelayError::Refused {
-                code: text("code").unwrap_or_else(|| "internal".into()),
-                detail: text("detail").unwrap_or_default(),
+                code,
+                why: Why::of(code, text("detail").unwrap_or_default()),
                 current_epoch: None,
                 retry_after: data
                     .get("retry_after")

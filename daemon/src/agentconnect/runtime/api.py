@@ -1840,7 +1840,12 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "Too many requests (knocks: one per door in 10 minutes, `knock.per_hour`).",
     ),
     (500, "internal", "An unexpected failure; the daemon logs it."),
-    (502, "relay", "The relay reported an error."),
+    (
+        502,
+        "relay",
+        "The relay refused the request. The message names its code when SPEC 8.4 lists it, "
+        "else `other`; no other text of the relay's is passed on.",
+    ),
     (
         502,
         "directory",

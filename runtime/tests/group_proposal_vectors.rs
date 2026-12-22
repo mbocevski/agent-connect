@@ -148,7 +148,7 @@ impl ProposalHost for Host<'_> {
             Err(Stop::NotConnected)
         } else if let Some(code) = answer.get("refused").and_then(Value::as_str) {
             Ok(Err(Refusal {
-                code: code.to_owned(),
+                code: code.into(),
                 current_epoch: None,
             }))
         } else {
