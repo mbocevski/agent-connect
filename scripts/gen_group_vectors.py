@@ -1282,28 +1282,28 @@ RELAY_ANSWERS = (
     "rate_limited",
     "internal",
     "invite_not_open",
+    "auth_failed",
     "oserror",
 )
 
 
+def _invite_row(rng: random.Random, i: int) -> dict[str, Any]:
+    return {
+        "invite_id": f"inv{i}",
+        "group_id": rng.choice([GROUP, OTHER_GROUP]),
+        "expires_at": START + rng.choice([-10, 0, 1, 600]),
+        "max_uses": 5,
+        "status": rng.choice(["open", "open", "revoking", "revoking", "revoked"]),
+        "replica": rng.random() < 0.3,
+        "instance": None,
+        "pinned_only": False,
+        "no_fallback": False,
+        "or_introduced": False,
+    }
+
+
 def _invite_rows(rng: random.Random) -> list[dict[str, Any]]:
-    rows = []
-    for i in range(rng.randint(0, 6)):
-        rows.append(
-            {
-                "invite_id": f"inv{i}",
-                "group_id": rng.choice([GROUP, OTHER_GROUP]),
-                "expires_at": START + rng.choice([-10, 0, 1, 600]),
-                "max_uses": 5,
-                "status": rng.choice(["open", "open", "revoking", "revoking", "revoked"]),
-                "replica": rng.random() < 0.3,
-                "instance": None,
-                "pinned_only": False,
-                "no_fallback": False,
-                "or_introduced": False,
-            }
-        )
-    return rows
+    return [_invite_row(rng, i) for i in range(rng.randint(0, 6))]
 
 
 def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
@@ -1371,12 +1371,13 @@ def _invites_run(case: dict[str, Any]) -> dict[str, Any]:
     service._now = lambda: START
     for name in ("close_invites", "_group_gone", "revoke_closed_invites"):
         setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    ended: dict[str, Any] = {"ok": None}
     try:
         if case["op"] == "close":
             service.close_invites(case["group_id"], keep_replica=case["keep_replica"])
-            ended: dict[str, Any] = {"ok": None}
         else:
-            ended = {"ok": asyncio.run(service.revoke_closed_invites())}
+            for _ in range(case.get("passes", 1)):
+                ended = {"ok": asyncio.run(service.revoke_closed_invites())}
     except OSError as exc:
         ended = {"failed": str(exc)}
     return {"calls": rec.calls, "ended": ended}
@@ -1399,6 +1400,27 @@ def invite_ops_vectors() -> dict[str, Any]:
             },
             "connected": rng.random() < 0.75,
             "answers": [rng.choice(RELAY_ANSWERS) for _ in range(6)],
+        }
+        cases.append({"case": case, **_invites_run(case)})
+    # What the relay says, pass after pass: a refusal is asked again until it
+    # confirms or holds none, or until the invite expired.
+    refused = "auth_failed"
+    for left, passes, answers in (
+        (600, 4, [refused, refused, None]),
+        (600, 2, ["invite_not_open"]),
+        (0, 2, [None]),
+        (0, 2, [refused]),
+    ):
+        invite = {**_invite_row(rng, 0), "group_id": GROUP, "status": "revoking"}
+        case = {
+            "op": "revoke",
+            "passes": passes,
+            "group_id": GROUP,
+            "keep_replica": False,
+            "invites": [{**invite, "expires_at": START + left}],
+            "groups": {GROUP: "active"},
+            "connected": True,
+            "answers": answers,
         }
         cases.append({"case": case, **_invites_run(case)})
     return {"cases": cases}

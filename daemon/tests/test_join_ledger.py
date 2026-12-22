@@ -1058,6 +1058,56 @@ async def test_a_gone_groups_invite_is_revoked_then_forgotten(
     assert owner.ledger() == 0
 
 
+async def test_a_revoke_the_relay_refused_stays_open_until_it_confirms(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal, such as `auth_failed` while this machine's clock is wrong,
+    leaves the invite open at the relay: the caller hears of it, and the
+    timer asks again, later each time, until the relay confirms."""
+    iid = invite_id(await owner.invite())
+    answers = [RelayError("auth_failed", "the timestamp is off")] * 3
+
+    async def revoke(_invite_id: str) -> None:
+        if answers:
+            raise answers.pop()
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    with pytest.raises(RelayError, match="auth_failed"):
+        await owner.rt.agent.revoke_invite(iid)
+    for left in (1, 0):
+        assert await owner.engine.groups.revoke_closed_invites() is not None
+        assert len(answers) == left
+        assert owner.engine.store.invite(iid)["status"] == "revoking"  # ty: ignore[not-subscriptable]
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert owner.engine.store.invite(iid)["status"] == "revoked"  # ty: ignore[not-subscriptable]
+
+
+async def test_a_revoke_the_relay_never_takes_ends_with_the_invites_lifetime(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never `revoked`, which the relay didn't confirm: it expired."""
+    iid = invite_id(await owner.invite(ttl_secs=600))
+    asked: list[str] = []
+
+    async def refuse(invite: str) -> None:
+        asked.append(invite)
+        raise RelayError("auth_failed", "the timestamp is off")
+
+    monkeypatch.setattr(owner.engine.rest, "revoke_invite", refuse)
+    monkeypatch.setattr(type(owner.engine.link), "connected", property(lambda _self: True))
+    with pytest.raises(RelayError):
+        await owner.rt.agent.revoke_invite(iid)
+    owner.clock.advance(599)
+    assert await owner.engine.groups.revoke_closed_invites() is not None
+    owner.clock.advance(1)
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert owner.engine.store.invite(iid)["status"] == "expired"  # ty: ignore[not-subscriptable]
+    tries = len(asked)
+    assert await owner.engine.groups.revoke_closed_invites() is None
+    assert len(asked) == tries, "not asked again"
+
+
 async def test_a_gone_groups_invite_the_relay_keeps_refusing_goes_at_its_expiry(
     owner: Owner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

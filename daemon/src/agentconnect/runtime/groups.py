@@ -740,11 +740,13 @@ class GroupService:
 
     async def revoke_closed_invites(self) -> float | None:
         """Drop the secrets of the invites :meth:`close_invites` closed and
-        revoke them at the relay. One the relay refused for now (while this
-        runtime is connected) stays ``revoking``: returns when to try again,
-        after a backoff. Offline, the reconnect wakes the timer. An invite of
-        a group this instance is no longer in goes once the relay revoked
-        it, or once it expired (the relay refuses it then anyway)."""
+        revoke them at the relay. One the relay refused (while this runtime
+        is connected) stays ``revoking``, whatever the reason, unless the
+        relay holds no such invite: returns when to try again, after a
+        backoff. The tries end when the invite does: it is ``expired`` then.
+        Offline, the reconnect wakes the timer. An invite of a group this
+        instance is no longer in goes once the relay revoked it, or once it
+        expired (the relay refuses it then anyway)."""
         e = self._engine
         retry = False
         for invite in e.store.invites("revoking"):
@@ -760,9 +762,12 @@ class GroupService:
             try:
                 await e.rest.revoke_invite(invite_id)
             except RelayError as err:
-                if err.code in RELAY_RETRY:
-                    LOG.info("invite_revoke_retry", code=err.code)
-                    retry = True
+                if err.code != "invite_not_open":  # the relay may still hold it
+                    if e.now() >= int(invite["expires_at"]):
+                        e.store.set_invite_status(invite_id, "expired")
+                    else:
+                        LOG.info("invite_revoke_retry", code=err.code)
+                        retry = True
                     continue
             e.store.set_invite_status(invite_id, "revoked")
             if gone:

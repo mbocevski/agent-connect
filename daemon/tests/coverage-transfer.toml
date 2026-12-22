@@ -2819,6 +2819,34 @@ candidates = [
 ]
 note = ""
 
+["test_join_ledger.py::test_a_revoke_the_relay_never_takes_ends_with_the_invites_lifetime"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
+]
+candidates = [
+    "runtime/tests/node.rs::the_group_timer_revokes_a_closed_invite_at_the_relay",
+    "runtime/tests/rule_connections_vectors.rs::a_lifetime_too_long_to_add_never_ends",
+    "runtime/tests/rule_connections_vectors.rs::a_tier_lifetime_too_long_to_add_never_ends",
+]
+note = ""
+
+["test_join_ledger.py::test_a_revoke_the_relay_refused_stays_open_until_it_confirms"]
+area = "join_ledger"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
+]
+candidates = [
+    "core/tests/join_request_sig.rs::a_request_without_a_signature_is_refused",
+    "runtime/src/node/joins.rs::a_refused_add_keeps_what_its_refusal_wrote",
+    "harness/tests/test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped",
+]
+note = ""
+
 ["test_join_ledger.py::test_a_rule_approves_a_signed_join_and_the_joiner_is_auto"]
 area = "join_ledger"
 reaches = "uses Engine from agentconnect.runtime.engine"

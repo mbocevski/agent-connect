@@ -863,9 +863,8 @@ async fn the_group_timer_revokes_a_closed_invite_at_the_relay() {
         no_fallback: false,
         or_introduced: false,
     };
-    // One the relay never had: it refuses it with a code that isn't
-    // worth trying again, so the invite is taken as revoked, as the
-    // Python takes it.
+    // One the relay never had: it answers that it holds none, so the
+    // invite is taken as revoked, as the Python takes it.
     let unknown = agentconnect_core::encoding::b64(&Sha256::digest(b"timer-unknown")[..16]);
     let never_made = NewInvite {
         invite_id: &unknown,

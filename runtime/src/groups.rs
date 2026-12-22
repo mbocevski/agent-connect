@@ -938,8 +938,9 @@ pub fn transfer_to<H: PolicyHost + ?Sized>(
 
 // -- closing and revoking invites (GroupService) ----------------------------------
 
-/// The relay's answers to an invite revocation that are worth trying again
-/// later (`RELAY_RETRY`).
+/// The relay's answers that say nothing about the invite, only that it
+/// can't revoke it now (`RELAY_RETRY`): the caller isn't given them as an
+/// error. The timer tries again after others too.
 pub const RELAY_RETRY: [&str; 3] = ["relay_unreachable", "rate_limited", "internal"];
 
 /// Why the relay didn't revoke an invite.
@@ -1072,11 +1073,13 @@ pub fn close_invites<H: InviteHost + ?Sized>(
 }
 
 /// Drop the secrets of the invites [`close_invites`] closed and revoke them
-/// at the relay (`revoke_closed_invites`). One the relay refused for now
-/// (while connected) stays `revoking`: the answer is when to try again,
-/// after `delay`. Offline, the reconnect wakes the timer. An invite of a
-/// group this instance is no longer in goes once the relay revoked it, or
-/// once it expired (the relay refuses it then anyway).
+/// at the relay (`revoke_closed_invites`). One the relay refused (while
+/// connected) stays `revoking`, whatever the reason, unless the relay holds
+/// no such invite: the answer is when to try again, after `delay`. The tries
+/// end when the invite does: it is `expired` then. Offline, the reconnect
+/// wakes the timer. An invite of a group this instance is no longer in goes
+/// once the relay revoked it, or once it expired (the relay refuses it then
+/// anyway).
 ///
 /// # Errors
 ///
@@ -1101,8 +1104,14 @@ pub async fn revoke_closed_invites<H: InviteRevokeHost + ?Sized>(
             continue;
         }
         match host.revoke_invite(invite_id).await {
-            Err(RevokeFailure::Relay(code)) if RELAY_RETRY.contains(&code.as_str()) => {
-                retry = true;
+            // The relay may still hold it.
+            Err(RevokeFailure::Relay(code)) if code != "invite_not_open" => {
+                if host.now() >= invite.expires_at {
+                    host.set_invite_status(invite_id, "expired")?;
+                } else {
+                    tracing::info!(code, "invite_revoke_retry");
+                    retry = true;
+                }
                 continue;
             }
             Err(RevokeFailure::Other(why)) => return Err(GroupError::Failed(why)),
