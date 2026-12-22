@@ -11,6 +11,18 @@
 # "testdata/<file>.json#<case name>".
 # candidates: the generator's suggestions, by shared words; check them.
 
+["test_a2a_adapter.py::test_a_cancel_an_agent_that_is_up_never_settles_is_given_up"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group",
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
+    "harness/tests/test_multi_adapter.py::test_an_adapter_that_never_returns_from_an_event_holds_up_nothing_else",
+]
+note = "Leans on the module-level Store import; pins that a cancel an agent never answers, or answers with try later each time, is given up after a fixed number of tries while its card still answers, and that the next cancel gets its own tries. Keep it, with a store of its own in place of the runtime's."
+
 ["test_a2a_adapter.py::test_a_cancel_around_the_adapters_start_reaches_the_agent"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -23,6 +35,18 @@ candidates = [
 ]
 note = "Leans on the module-level Store import; pins that a cancel is acknowledged only once the local agent has it: retried before the adapter starts, and waiting for a client while the start fetches the card. Keep it, with a store of its own in place of the runtime's."
 
+["test_a2a_adapter.py::test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_long_stream_is_not_cut_off_but_a_flood_is",
+    "harness/tests/test_commit_wedge.py::test_a_wait_spent_cut_off_from_the_relay_doesnt_count",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+]
+note = "Leans on the module-level Store import; pins that a cancel the handler timeout cut off counts as a try, so a short handler timeout can't make the adapter send it for ever. Keep it, with a store of its own in place of the runtime's."
+
 ["test_a2a_adapter.py::test_a_cancel_delivered_as_context_does_not_cancel"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -34,6 +58,18 @@ candidates = [
     "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
 ]
 note = "Leans on the module-level Store import only; pins that an a2a.task_cancel not addressed to the agent is context and cancels nothing, while an addressed one cancels the task. Keep it as is, feeding Delivery objects through the adapter interface without the Store import."
+
+["test_a2a_adapter.py::test_a_cancel_is_never_given_up_while_the_agent_is_down"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group",
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
+    "harness/tests/test_multi_adapter.py::test_an_adapter_that_never_returns_from_an_event_holds_up_nothing_else",
+]
+note = "Leans on the module-level Store import; pins that a cancel is retried without a limit while the agent refuses connections, or a gateway answers without its agent. Keep it, with a store of its own in place of the runtime's."
 
 ["test_a2a_adapter.py::test_a_cancel_is_retried_while_the_agent_is_down"]
 area = "a2a_adapter"

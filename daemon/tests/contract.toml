@@ -20,8 +20,11 @@
 "test_trust_rules.py::test_the_agent_api_the_sdk_and_the_tools_have_no_way_to_a_rule" = ""
 
 [python_internal]
+"test_a2a_adapter.py::test_a_cancel_an_agent_that_is_up_never_settles_is_given_up" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_cancel_around_the_adapters_start_reaches_the_agent" = "uses Store from agentconnect.store"
+"test_a2a_adapter.py::test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_cancel_delivered_as_context_does_not_cancel" = "uses Store from agentconnect.store"
+"test_a2a_adapter.py::test_a_cancel_is_never_given_up_while_the_agent_is_down" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_cancel_is_retried_while_the_agent_is_down" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on" = "uses Store from agentconnect.store"
 "test_a2a_adapter.py::test_a_cancel_the_agent_answered_is_not_retried" = "uses Store from agentconnect.store"

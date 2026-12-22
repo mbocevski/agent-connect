@@ -11,7 +11,7 @@ import socket
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 import pytest_asyncio
@@ -35,7 +35,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, cards, convert
 from agentconnect.a2a_adapter import adapter as adapter_module
-from agentconnect.a2a_adapter.adapter import message_id
+from agentconnect.a2a_adapter.adapter import CANCEL_TRIES, message_id
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
 from agentconnect.clock import FakeClock
@@ -920,8 +920,8 @@ def _restarted(agent: AgentServer, store: Store, data_dir: Path) -> A2AAdapter:
     return adapter
 
 
-async def _cancel(adapter: A2AAdapter, task: str) -> DeliveryResult:
-    d = delivery("c1", convert.cancel_body(task), kind="a2a.task_cancel")
+async def _cancel(adapter: A2AAdapter, task: str, msg_id: str = "c1") -> DeliveryResult:
+    d = delivery(msg_id, convert.cancel_body(task), kind="a2a.task_cancel")
     return await adapter.deliver(view(), d.sender, d.to, d)
 
 
@@ -1052,6 +1052,82 @@ async def test_a_cancel_without_an_answer_is_retried(
         assert adapter._http is not None
         await adapter._http.aclose()
     assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+class _Silent(Response):
+    """Takes the request and never answers it."""
+
+    @override
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("answer", ["silent", "later"])
+async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answer: str,
+) -> None:
+    """Its card answers, so later messages could go out: the cancel has a
+    time limit and a few tries. The next cancel gets its own."""
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(_Silent() if answer == "silent" else PlainTextResponse("later", 503))
+    results = [await _cancel(adapter, task) for _ in range(CANCEL_TRIES)]
+    assert results == [DeliveryResult.RETRY] * (CANCEL_TRIES - 1) + [DeliveryResult.ACK]
+    assert agent.refused_cancels == CANCEL_TRIES
+    logged = capsys.readouterr().err
+    assert "a2a_cancel_given_up" in logged
+    assert "a2a_task_canceled" not in logged
+    assert await _cancel(adapter, task, "c2") is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+async def test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    """A host may allow a handler less time than the cancel's own limit."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(_Silent())
+    for n in range(CANCEL_TRIES):
+        cancelling = asyncio.ensure_future(_cancel(adapter, task))
+        while agent.refused_cancels == n:  # noqa: ASYNC110 - the server's own count
+            await asyncio.sleep(0)
+        cancelling.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelling
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert agent.refused_cancels == CANCEL_TRIES, "not sent once more"
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("gone", ["refuses connections", "gateway without its agent"])
+async def test_a_cancel_is_never_given_up_while_the_agent_is_down(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, gone: str
+) -> None:
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    up = agent._holder["app"]
+    if gone == "refuses connections":
+        await agent.stop()
+    else:
+        agent._holder["app"] = JSONResponse({"error": "down"}, status_code=503)
+    for _ in range(2 * CANCEL_TRIES):
+        assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    if gone != "refuses connections":
+        agent._holder["app"] = up
+        assert await _cancel(adapter, task) is DeliveryResult.ACK
+        assert executor.canceled == [task]
     await adapter.aclose()
 
 

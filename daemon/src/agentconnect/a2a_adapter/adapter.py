@@ -91,6 +91,10 @@ MAX_CONTEXT_ENTRY = 64 * 1024  # bytes of JSON; bigger context entries are summa
 MAX_TASKS = 1024  # local agent tasks kept in memory (a cache of the database's)
 TASKS_PER_PEER = 64  # tasks kept per requesting instance in the database
 CARD_TIMEOUT = 5.0
+# How long the local agent has to answer a cancel, and how often one it
+# doesn't settle is sent while the agent is up.
+CANCEL_TIMEOUT = 10.0
+CANCEL_TRIES = 5
 # HTTP statuses that say "not now" rather than "no": a request timeout, too
 # many requests, and a gateway whose agent is down.
 _TRY_LATER = frozenset({408, 429, 502, 503, 504})
@@ -109,6 +113,8 @@ def _answered(e: Exception) -> bool:
     and a status that says to try later are none."""
     if isinstance(e, A2AError) and not isinstance(e, A2AClientError):
         return True
+    if isinstance(e, TimeoutError):
+        return False
     cause = e if isinstance(e, httpx.HTTPError) else e.__cause__
     if isinstance(cause, httpx.HTTPStatusError):
         return cause.response.status_code not in _TRY_LATER
@@ -243,6 +249,8 @@ class A2AAdapter:
         # and the runtime's clock for its entries.
         self._store: Store | None = None
         self._clock: Clock | None = None
+        # Per group: the cancel being delivered and how often it was sent.
+        self._cancel_tries: dict[str, tuple[str, int]] = {}
         self._running: set[asyncio.Task[None]] = set()
         self.facade: Facade | None = None
         self.facade_token: str | None = None
@@ -709,7 +717,9 @@ class A2AAdapter:
         addressed to another member): it has no command's standing. While
         the agent can't be reached it is retried. Any answer is final: an
         agent may take messages and refuse every cancel, and a retry would
-        hold up the group's later messages."""
+        hold up the group's later messages. So would an agent that is up and
+        never settles a cancel, which is given up after a few tries; no
+        message kind tells the requester, whose task isn't canceled."""
         request = convert.parse_cancel(d.body)
         ref = None if request is None else self._task(request.id)
         if (
@@ -726,19 +736,56 @@ class A2AAdapter:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
         if self._deliverable is not None and not self._deliverable(d):
             return DeliveryResult.ACK  # dropped meanwhile: the local agent never sees it
+        return await self._cancel(self._client, d, request)
+
+    async def _cancel(
+        self, client: Client, d: Delivery, request: CancelTaskRequest
+    ) -> DeliveryResult:
+        """Send the local agent the cancel ``d``, at most
+        :data:`CANCEL_TRIES` times while the agent is up."""
+        msg, tries = self._cancel_tries.get(d.group_id, ("", 0))
+        key = message_id(d)
+        tries = tries if msg == key else 0
+        if tries >= CANCEL_TRIES:  # the handler timeout cut the last one off
+            return self._cancel_given_up(d, tries)
+        # Counted before the call, which the handler timeout may cut off.
+        self._cancel_tries[d.group_id] = (key, tries + 1)
         try:
-            await self._client.cancel_task(CancelTaskRequest(id=request.id))
-        except (A2AError, httpx.HTTPError, ParseError) as e:
+            async with asyncio.timeout(CANCEL_TIMEOUT):
+                await client.cancel_task(CancelTaskRequest(id=request.id))
+        except (A2AError, httpx.HTTPError, ParseError, TimeoutError) as e:
             # A client closed under the call (the adapter is stopping) sent
             # nothing.
             closed = self._http is None or self._http.is_closed
             if closed or not _answered(e):
                 LOG.warning("a2a_local_unreachable", group=log.hid(d.group_id), **_failure(e))
+                if closed or not await self._agent_up():
+                    # Later messages couldn't go out either.
+                    self._cancel_tries[d.group_id] = (key, tries)
+                elif tries + 1 >= CANCEL_TRIES:
+                    return self._cancel_given_up(d, tries + 1)
                 return DeliveryResult.RETRY
             LOG.info("a2a_cancel_refused", group=log.hid(d.group_id), **_failure(e))
-            return DeliveryResult.ACK
-        LOG.info("a2a_task_canceled", group=log.hid(d.group_id))
+        else:
+            LOG.info("a2a_task_canceled", group=log.hid(d.group_id))
+        self._cancel_tries.pop(d.group_id, None)
         return DeliveryResult.ACK
+
+    def _cancel_given_up(self, d: Delivery, tries: int) -> DeliveryResult:
+        self._cancel_tries.pop(d.group_id, None)
+        LOG.warning("a2a_cancel_given_up", group=log.hid(d.group_id), tries=tries)
+        return DeliveryResult.ACK
+
+    async def _agent_up(self) -> bool:
+        """Whether the local agent answers for its card now."""
+        if self._http is None or self.options.local_agent_url is None:
+            return False
+        try:
+            async with asyncio.timeout(CARD_TIMEOUT):
+                await A2ACardResolver(self._http, self.options.local_agent_url).get_agent_card()
+        except (A2AError, httpx.HTTPError, TimeoutError) as e:
+            return _refusal(e) is None and _answered(e)
+        return True
 
     # -- the local agent's card ----------------------------------------------
 
