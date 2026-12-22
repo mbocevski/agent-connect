@@ -79,7 +79,7 @@ HARNESS_AREAS = {
         "api api_shapes cancellation cli_lifecycle deliveries_api delivery_waits "
         "directory_write_limit embedded embedded_lifecycle event_retention examples expiry "
         "headless isolation_api multi_adapter offline_status readme review_t60 "
-        "sdk_attach_fallback sdk_modes sdk_task_followup sender_binding"
+        "sdk_attach_fallback sdk_modes sdk_task_followup sender_binding slow_agents"
     ),
     "discovery": "knocks listing rule_group_close rules_auto rules_inert rust_knocks safety_policy",
     "engine": (
