@@ -486,7 +486,10 @@ your handler sees each message and each event once.
 - **Embedded:** the ids your handlers finished with are kept in the
   runtime's encrypted database (the newest 50 000), so a delivery repeated
   after a crash or restart doesn't reach your handler again. The one gap is
-  a crash between your handler returning and the SDK recording it.
+  a crash between your handler returning and the SDK recording it. If the
+  database fails at that moment, the SDK logs `handled_not_recorded`,
+  keeps the id in memory (the last 4096) and records it with a later message
+  or event. A restart before that forgets it.
 - **Attach:** the SDK keeps the ids in memory (the last 4096). A restart
   forgets them, so the first redelivery after a restart can run a handler
   again. Make handlers idempotent, or pass `dedupe=` your own `Deduper` to
