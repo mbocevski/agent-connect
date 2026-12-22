@@ -182,12 +182,18 @@ def test_a_queue_beside_a_hosts_own_default_adapter_is_refused(
     assert not (config.data_dir / "daemon.lock").exists()
 
 
+class Keeps(RecordingAdapter):
+    """Keeps messages it acknowledged, which the node can't take back."""
+
+    def withdraw(self) -> None: ...
+
+
 async def test_an_adapter_the_node_refuses_registered_later_stops_the_start(
     config: Config, options: Options
 ) -> None:
     rt = made(config, options)
-    rt.adapters.register(RecordingAdapter("late"))
-    with pytest.raises(ValueError, match="adapter 'late' has on_outbound"):
+    rt.adapters.register(Keeps("late"))
+    with pytest.raises(ValueError, match="adapter 'late' has withdraw"):
         await rt.start()
     assert not rt.running
     DataDirLock(config.data_dir).release()
@@ -196,8 +202,10 @@ async def test_an_adapter_the_node_refuses_registered_later_stops_the_start(
 def test_what_the_node_cannot_take_is_refused_before_it_opens(
     tmp_path: Path, config: Config, options: Options
 ) -> None:
-    with pytest.raises(ValueError, match="adapter 'rec'"):
-        made(config, options, RecordingAdapter("rec"))
+    with pytest.raises(ValueError, match="adapter 'rec' has withdraw"):
+        made(config, options, Keeps("rec"))
+    with pytest.raises(ValueError, match=r"several adapters.*'one', 'two'"):
+        made(config, options, RecordingAdapter("one"), RecordingAdapter("two"))
     with pytest.raises(ValueError, match="keystore"):
         Runtime(config, keystore=FileKeystore(tmp_path / "other"), options=options)
     with pytest.raises(ValueError, match="clock"):

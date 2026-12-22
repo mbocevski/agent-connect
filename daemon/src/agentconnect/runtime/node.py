@@ -239,16 +239,18 @@ def _faces(config: Config, adapters: AdapterRegistry) -> tuple[bool, list[NodeAd
     as the node takes them. ``ValueError`` for one it can't run yet.
 
     The node can't be told a host's own adapter name (:func:`_source`): its
-    groups go to the first adapter registered. So the default one is put
-    first, and refused beside the queue, which the node puts before all."""
+    groups go to the first adapter registered. So a host brings one, and a
+    default one is refused beside the queue, which the node puts first."""
     queue = any(isinstance(a, DeliveryQueue) for a in adapters.values())
     others = [a for a in adapters.values() if not isinstance(a, DeliveryQueue)]
+    if len(others) > 1:
+        names = ", ".join(repr(a.name) for a in others)
+        msg = f"the node doesn't run several adapters of a host's own yet: {names}"
+        raise ValueError(msg)
     default = config.default_adapter
-    if default in adapters and default not in ADAPTER_NAMES:
-        if queue:
-            msg = f"the node doesn't run the default adapter {default!r} beside its queue yet"
-            raise ValueError(msg)
-        others.sort(key=lambda a: a.name != default)
+    if queue and default in adapters and default not in ADAPTER_NAMES:
+        msg = f"the node doesn't run the default adapter {default!r} beside its queue yet"
+        raise ValueError(msg)
     return queue, [NodeAdapter(a) for a in others]
 
 
@@ -321,6 +323,12 @@ class Runtime:
         once started; ``None`` before, or when the API isn't served."""
         return self._address
 
+    @property
+    def handled(self) -> ac.HandledIds:
+        """The ids an in-process agent's handlers finished with. Take it
+        while the runtime is open: it answers until the databases close."""
+        return self._node.handled
+
     def status(self) -> dict[str, Any]:
         """The agent-scope status (what ``GET /v0/status`` answers the agent
         token)."""
@@ -338,11 +346,8 @@ class Runtime:
         active = self._gate.enabled and self._gate.config_locked
         try:
             queue, faces = _faces(self.config, self.adapters)
-            self._node.start(
-                rules_active=active,
-                serves_restricted=active and self._gate.serves_restricted,
-                deliveries=queue,
-                adapters=faces,
+            await self._node.start_with_adapters(
+                active, active and self._gate.serves_restricted, faces, deliveries=queue
             )
             if self._serve_api:
                 self._node.serve()
@@ -362,7 +367,7 @@ class Runtime:
             return
         self._stopped = True
         try:
-            await to_its_end(self._node.stop())
+            await to_its_end(self._node.stop(flush=flush))
         finally:
             self._address = None
 
