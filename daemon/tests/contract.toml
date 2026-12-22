@@ -1384,6 +1384,7 @@
 "test_mcp.py::test_a_lost_owner_is_reattached_or_reported" = ""
 "test_mcp.py::test_a_message_that_cant_be_written_out_fails_alone" = ""
 "test_mcp.py::test_a_relative_data_dir_in_the_config_file_is_next_to_it" = ""
+"test_mcp.py::test_a_relay_that_cant_be_reached_is_on_stderr" = ""
 "test_mcp.py::test_a_result_that_cant_be_written_out_is_an_error" = ""
 "test_mcp.py::test_a_result_that_was_never_written_is_not_acknowledged" = ""
 "test_mcp.py::test_a_search_result_keeps_its_own_notice_ahead_of_the_general_one" = ""

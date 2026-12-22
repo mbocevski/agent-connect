@@ -698,6 +698,8 @@ async fn count_missing_winner<H: CommitHost + ?Sized>(
         None | Some("") => 0,
         Some(n) => n.parse::<u32>().map_err(|e| Stop::Error(e.to_string()))?,
     } + 1;
+    let group = crate::log::hid_str(Some(group_id));
+    tracing::warn!(group = %group, count = missed, "no_winning_commit");
     host.kv_set(&no_winner_key(group_id), &missed.to_string())?;
     if missed >= NO_WINNER_LIMIT {
         let cause = format!("out_of_sync/{group_id}/no_winning_commit/{built_epoch}");

@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, override
@@ -449,6 +451,39 @@ def test_the_command_runs_a_session_until_stdin_ends(command: list[str], tmp_pat
     assert result.stdout == ""  # the MCP channel is the claimed descriptor, not stdout
     assert '"mcp_session"' in result.stderr
     DataDirLock(tmp_path / "data").release()  # released
+
+
+def test_a_relay_that_cant_be_reached_is_on_stderr(tmp_path: Path) -> None:
+    """The server as a client starts it: whoever reads its stderr sees that
+    the relay link is down and is tried again, with no URL in the line."""
+    toml = tmp_path / "mcp.toml"
+    toml.write_text(
+        '[relay]\nurl = "ws://127.0.0.1:9/"\n[daemon]\nkeystore = "file"\n', encoding="utf-8"
+    )
+    argv = [sys.executable, "-c", "from agentconnect.cli import app; app()", "mcp"]
+    argv += ["--data-dir", str(tmp_path / "data"), "--config", str(toml)]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    pipe = subprocess.PIPE
+    wanted = ("relay_disconnected", "relay_reconnect_scheduled")
+    seen: dict[str, dict[str, object]] = {}
+    with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, env=env) as server:
+        assert server.stdin is not None
+        assert server.stderr is not None
+        for line in server.stderr:
+            record = json.loads(line)
+            if record["event"] in wanted:
+                assert b"127.0.0.1" not in line
+                seen[record["event"]] = record
+            if len(seen) == len(wanted):
+                break
+        server.stdin.close()
+        server.stderr.read()
+        assert server.wait(30) == 0
+    assert seen["relay_disconnected"]["reason"] == "connect_failed"
+    assert seen["relay_disconnected"]["level"] == "info"
+    delay = seen["relay_reconnect_scheduled"]["delay"]
+    assert isinstance(delay, float)
+    assert delay > 0
 
 
 def test_the_command_refuses_a_bad_setup(command: list[str], tmp_path: Path) -> None:

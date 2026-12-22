@@ -82,6 +82,34 @@ pub fn hid_str(value: Option<&str>) -> String {
     hid(value.map(str::as_bytes))
 }
 
+/// The runtime's own codes for a relay or a directory that gave no usable
+/// answer.
+const NO_ANSWER_CODES: [&str; 10] = [
+    "relay_unreachable",
+    "bad_response",
+    "directory",
+    "unreachable",
+    "timeout",
+    "blocked",
+    "unreadable",
+    "redirect",
+    "bad_directory_url",
+    "unknown_directory",
+];
+
+/// A refusal's code as it may be logged. The other side chose it, so one
+/// the runtime doesn't know is `other`: it could hold any text.
+#[must_use]
+pub fn known_code(code: &str) -> &'static str {
+    crate::knocks::RELAY_CODES
+        .iter()
+        .chain(&crate::directory::DIRECTORY_CODES)
+        .chain(&NO_ANSWER_CODES)
+        .find(|known| **known == code)
+        .copied()
+        .unwrap_or("other")
+}
+
 /// The level's name as the Python runtime's lines give it.
 #[must_use]
 pub fn level_name(level: Level) -> &'static str {
@@ -809,5 +837,22 @@ mod tests {
         .map(level_name)
         .collect();
         assert_eq!(names, ["error", "warning", "info", "debug", "trace"]);
+    }
+
+    /// Every code SPEC §8.4 lists is logged as itself, and a code no relay
+    /// or directory is meant to send as `other`, whatever it holds.
+    #[test]
+    fn only_a_code_the_runtime_knows_is_logged() {
+        let spec = include_str!("../../SPEC.md");
+        let (_, section) = spec.split_once("### 8.4 Error codes").unwrap();
+        let (list, _) = section.trim_start().split_once("\n\n").unwrap();
+        let codes: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+        assert!(codes.len() > 10, "{codes:?}");
+        for code in codes.into_iter().chain(crate::directory::DIRECTORY_CODES) {
+            assert_eq!(known_code(code), code);
+        }
+        for code in ["", "Internal", "internal ", "https://x.example.org/?t=1"] {
+            assert_eq!(known_code(code), "other");
+        }
     }
 }

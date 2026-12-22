@@ -313,3 +313,44 @@ A set variable wins over the file.
 `agentconnect daemon run --config PATH` reads another file, and `--tcp-port N`
 overrides `api.tcp_port`. An invalid value stops the daemon with
 `config error: ...` and exit code 2.
+
+## Log events
+
+The runtime writes its log to stderr, one JSON object per line. `event` is
+the event's name and `level` its level; the other fields depend on the event.
+These are the events to filter or alert on. Their names, levels and fields
+stay the same from one version to the next. The values of `reason` and
+`error` can change.
+
+<!-- log-events: scripts/tests/test_log_events.py checks this table -->
+
+| Event | Level | Fields | Meaning |
+|---|---|---|---|
+| `daemon_started` | info | `identity`, `keystore` | The runtime started |
+| `daemon_stopped` | info | none | The runtime stopped |
+| `relay_connected` | info | `connections` | The relay link is up; `connections` counts them since the start |
+| `relay_disconnected` | info | `reason` | A connection to the relay couldn't be made, or ended |
+| `relay_reconnect_scheduled` | info | `delay` | The next try, in `delay` seconds |
+| `relay_frame_unparsable` | warning | none | The relay sent a frame that isn't JSON |
+| `relay_request_failed` | info | `t`, `code` | The relay refused a frame of type `t` |
+| `relay_rest` | info | `method`, `status`, `ms` | The relay answered an HTTP request in `ms` milliseconds |
+| `relay_restarting_retry` | info | `wait` | The relay restarted; the request goes again in `wait` seconds |
+| `relay_rest_ts_reset` | warning | `reason` | This machine's clock is far behind the time of the last signed request |
+| `outbox_throttled` | warning | `kind` | The relay's send limit is used up; every send waits |
+| `outbox_transient` | warning | `kind` | One queued item waits and is tried again |
+| `outbox_failed` | error | `kind` | One queued item failed for good on an error in the runtime |
+| `no_winning_commit` | warning | `group`, `count` | The relay says the group moved on, but the commit that moved it never came |
+| `listing_refused` | warning | `code` | The directory refused the listing |
+| `listing_retry` | info | `code`, `attempts` | A request to the directory goes again later |
+| `discovery_step_failed` | warning | `error` | Work on the listing and its doors failed; it is tried again |
+| `door_key_unreadable` | warning | none | A stored door key can't be used; its door is closed |
+| `kept_secret_not_deleted` | warning | `error` | The keystore still can't delete a secret that is no longer needed |
+| `adapter_not_registered` | warning | `adapter` | A group names an adapter that doesn't run |
+| `handler_ignored_cancel` | warning | `adapter`, `group` | A handler kept running after its time was up |
+| `own_card_refused` | warning | `code` | The agent's own card can't be used |
+| `api_peer_refused` | warning | `uid`, `pid`, `restricted` | A process of another OS user was refused at the local API |
+| `worker_died` | error | `worker`, `reason` | One of the runtime's tasks ended and is started again |
+
+A group is logged as a short hash of its id. In `relay_request_failed`,
+`listing_refused` and `listing_retry`, a `code` that the runtime doesn't know
+is logged as `other`.

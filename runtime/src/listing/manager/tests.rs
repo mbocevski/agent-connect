@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
-use super::{ListingManager, MAX_IDLE_PASSES, after_pass};
+use super::{
+    ApiError, DirectoryError, ListingError, ListingManager, MAX_IDLE_PASSES, RelayError, after_pass,
+};
 use crate::backoff::Backoff;
 use crate::data_dir::{DB_KEY, DataDir};
 use crate::emit::Recording;
@@ -254,4 +256,46 @@ fn a_listing_that_must_exist_and_does_not_is_an_error() {
         Ok(crate::store::listings::get_existing(tx, "directory.example.org", "nobody").is_err())
     });
     assert!(got.unwrap());
+}
+
+/// A step's failure is logged by its kind alone, a fixed word: the text of
+/// each can name the directory, the listing or what the relay said.
+#[test]
+fn every_failure_of_a_step_has_its_kind() {
+    let text = "marzipan".to_owned();
+    let failures = [
+        (ListingError::Api(ApiError::new(409, &text, &*text)), "api"),
+        (
+            ListingError::Relay(RelayError::NotConnected(text.clone())),
+            "relay",
+        ),
+        (
+            ListingError::Directory(DirectoryError::new(&text, 409, &text)),
+            "directory",
+        ),
+        (
+            ListingError::Storage(StorageError::Backend(text.clone())),
+            "storage",
+        ),
+        (
+            ListingError::Failpoint(crate::platform::FailpointError(text.clone())),
+            "failpoint",
+        ),
+        (
+            ListingError::Core(agentconnect_core::Error::Malformed("marzipan")),
+            "core",
+        ),
+        (
+            ListingError::Event(Failure {
+                kind: Kind::Fails,
+                reason: text,
+                group_id: None,
+            }),
+            "event",
+        ),
+        (ListingError::NoDoorKey, "no_door_key"),
+    ];
+    for (e, kind) in failures {
+        assert_eq!(e.kind(), kind);
+    }
 }

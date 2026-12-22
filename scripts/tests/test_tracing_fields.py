@@ -51,7 +51,12 @@ ID_FIELDS = {
 CODE_FIELDS = {
     "adapter",
     "attempt",
+    "attempts",
     "code",
+    "connections",
+    "count",
+    # Seconds to the next try, of the reconnect backoff.
+    "delay",
     "error",
     "event",
     "failure",
@@ -61,6 +66,9 @@ CODE_FIELDS = {
     "kind",
     "length",
     "max",
+    # An HTTP method and a duration in milliseconds.
+    "method",
+    "ms",
     # The local API's TCP certificate's expiry, unix seconds: a time.
     "not_after",
     "owner",
@@ -75,10 +83,14 @@ CODE_FIELDS = {
     "rules",
     "runs",
     "seam",
+    # An HTTP status.
+    "status",
     "step",
     "t",
     "transport",
     "uid",
+    # Seconds a restarting relay asked for.
+    "wait",
     "what",
     "why",
     "worker",
