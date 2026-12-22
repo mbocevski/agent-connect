@@ -484,6 +484,16 @@ class Node:
             raise _api_call_error(e) from e
         return {"status": "removing"}
 
+    async def set_safety(
+        self, group_id: str, changes: dict[str, Any], sender: str | None = None
+    ) -> None:
+        """The human changes the group's safety policy, for ``sender`` only
+        when one is given; a refusal raises :class:`ApiCallError`."""
+        try:
+            self.daemon.update_safety(group_id, changes, sender)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
     async def remove_instances(
         self, group_id: str, identity: str, instances: list[str]
     ) -> dict[str, Any]:
