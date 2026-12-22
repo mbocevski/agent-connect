@@ -9,8 +9,10 @@ use agentconnect_core::clock::FakeClock;
 use crate::delivery::{Adapter, Handover, Outcome, Settings, View};
 use crate::emit::Event;
 use crate::node::lock;
-use crate::node::test_support::node_on;
-use crate::platform::{ManualTimer, NativeTransport, Spawn, SqlValue, Storage as _, TokioSpawn};
+use crate::node::test_support::{node_on, open_at};
+use crate::platform::{
+    ManualTimer, NativeTransport, Spawn, SqlValue, Storage as _, TokioSpawn, TokioTimer,
+};
 use crate::pyjson::{self, Json};
 use crate::store::{inbox, trust};
 
@@ -1112,7 +1114,64 @@ async fn a_restricted_adapter_sends_to_its_tiers_groups_only() {
     );
 }
 
-/// Once the node is stopping, an adapter's send and withdrawal answer busy
+/// The stop gives a handler still running its grace, and records the message
+/// it then acks as handled. What it sends meanwhile, its answer, is queued,
+/// or taken back, as ever: refused, the answer would be lost, since the
+/// message doesn't come again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handler_the_stop_waits_for_can_still_send_its_answer() {
+    let (dir, node, group, _timer) = opened();
+    let agent = Recorder::new("a", Mode::Ack);
+    agent.go.send_replace(false);
+    start(&node, &[&agent], &["a"]);
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    settle().await;
+    assert_eq!(agent.msg_ids(), ["m-0"], "the handler has it");
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.stop().await }
+    });
+    settle().await;
+    assert!(!stopping.is_finished(), "the stop waits for the handler");
+    let answer = node
+        .adapter_send(
+            "a",
+            false,
+            &group,
+            crate::json_object! {"text": "the answer"},
+            None,
+            "a2a.message",
+            Some(vec!["m-0".to_owned()]),
+            None,
+            None,
+        )
+        .unwrap();
+    node.withdraw_send("no-such-hold").unwrap();
+    agent.go.send_replace(true);
+    stopping.await.unwrap();
+    drop(node);
+    let again = open_at(
+        dir.path(),
+        Arc::new(FakeClock::default()),
+        Arc::new(TokioTimer),
+    )
+    .unwrap();
+    let queued = again
+        .tx(|tx| {
+            tx.query(
+                "SELECT 1 FROM outbox WHERE instr(payload, ?) > 0",
+                &[text(&answer.msg_id)],
+            )
+        })
+        .unwrap();
+    assert_eq!(queued.len(), 1, "it goes out after the next start");
+    let handled = again
+        .tx(|tx| tx.query("SELECT state FROM inbox WHERE msg_id = 'm-0'", &[]))
+        .unwrap();
+    assert_ne!(handled, [[text("pending")]], "and the message is done");
+}
+
+/// Once the node has stopped, an adapter's send and withdrawal answer busy
 /// and touch nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn an_adapters_send_after_the_stop_answers_busy() {

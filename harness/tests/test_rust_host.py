@@ -867,6 +867,59 @@ async def test_a_waiting_adapters_check_is_due_until_the_stop_and_then_raises(
     assert adapter.texts(gid) == []
 
 
+class Replies(Checks):
+    """An adapter whose agent answers each message once released."""
+
+    asked: tuple[Delivery, ...] = ()
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        self.asked = (*self.asked, inner)
+        result = await super().deliver(group, sender, to, inner)
+        assert self.send is not None
+        text = f"re: {inner.body['text']}"
+        await self.send(inner.group_id, {"text": text}, to=["*"], reply_to=[inner.msg_id])
+        return result
+
+    def stopping(self) -> bool:
+        """The node refuses its check from the stop's start."""
+        assert self.deliverable is not None
+        try:
+            self.deliverable(self.asked[0])
+        except RuntimeError:
+            return True
+        return False
+
+
+async def test_an_answer_given_while_the_node_stops_goes_out_once_after_the_next_start(
+    cluster: Cluster,
+) -> None:
+    """The stop lets a handler finish, and its message is done then: so the
+    answer it sends is kept, and the agent isn't asked again."""
+    adapter = Replies()
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "which day?"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    stopping = asyncio.ensure_future(b.stop())
+
+    async def pause(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    await advance_until(pause, 0, adapter.stopping)
+    assert not stopping.done()
+    adapter.release.set()
+    await asyncio.wait_for(stopping, WAIT)
+    assert adapter.cancelled == 0
+    await b.start()
+    assert await a.wait_texts(gid, 1) == ["re: which day?"]
+    # Whatever came twice would be there before the next answer.
+    await a.send(gid, {"text": "when?"}, to=[b.me])
+    assert await a.wait_texts(gid, 2) == ["re: which day?", "re: when?"]
+    assert [d.body["text"] for d in adapter.asked] == ["which day?", "when?"]
+
+
 async def test_a_test_nodes_own_stop_cancels_a_delivery_that_never_returns(
     cluster: Cluster,
 ) -> None:

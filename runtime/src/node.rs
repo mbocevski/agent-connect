@@ -1032,7 +1032,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Count a piece of work a host runs on the node outside its workers
-    /// (an adapter's check or send through the binding) among its running
+    /// (an adapter's check through the binding) among its running
     /// ones, so [`Node::stop`] waits for it before letting go of the
     /// databases. `None` once the node is stopping: the work isn't run.
     /// The guard takes it off the count however it ends.
