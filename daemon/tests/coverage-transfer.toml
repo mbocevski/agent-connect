@@ -3562,14 +3562,16 @@ note = "A failed owner check approves nothing even with an open rule matching; t
 ["test_knocks.py::test_a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::a_claimed_knock_waits_for_its_fetch_then_a_vouch_approves_it",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
     "testdata/runtime-knock-approve.json",
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
 ]
-note = "The wait is pinned by the owner vectors (pending check). The timer's pass must then fetch the owner file and, when it vouches, settle the knock as approving under the owner-domain rule with anchor owner_domain, and the group and rule views show the anchor without the domain."
+note = ""
 
 ["test_knocks.py::test_a_clock_ahead_at_boot_forgets_no_knock"]
 area = "knocks"
@@ -4063,14 +4065,16 @@ note = ""
 ["test_knocks.py::test_a_knock_on_another_listing_doesnt_mask_a_revocation"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::a_knock_on_another_listing_doesnt_mask_a_revocation",
+]
 candidates = [
     "core/src/knock.rs::a_knock_expectation_comes_from_the_listing",
     "testdata/knocks.json",
     "core/src/group/knock_tests.rs::a_welcome_from_another_identity_than_the_listing_is_refused",
 ]
-note = "a fetch made for a knock on another listing must not keep alive a connection the file no longer vouches for"
+note = ""
 
 ["test_knocks.py::test_a_knock_only_a_full_open_door_matched_is_dropped"]
 area = "knocks"
@@ -4759,14 +4763,16 @@ note = "A rule's knock approval writes an auto_approved audit row and tells auto
 ["test_knocks.py::test_a_rules_uses_count_even_when_its_approval_fails"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::a_rules_uses_count_even_when_its_approval_fails",
+]
 candidates = [
     "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
     "runtime/tests/knock_approve_vectors.rs::a_rules_knock_without_its_rule_fails",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
 ]
-note = "a rule's use must stay counted after its approval fails (add_failed): the next knock under a cap of one waits for the human"
+note = ""
 
 ["test_knocks.py::test_a_search_goes_only_to_a_pinned_directory"]
 area = "knocks"
@@ -5290,14 +5296,16 @@ note = ""
 ["test_knocks.py::test_an_introduction_decides_a_knock_that_waited_for_its_domain"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::an_introduction_decides_a_knock_that_waited_for_its_domain",
+]
 candidates = [
     "testdata/knocks.json",
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
     "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
-note = "A knock waiting for its owner-domain check must be decided at the next pass by an introduction that arrived meanwhile, ahead of the domain rule: approving under the introductions rule with anchor introduction and the introduction recorded."
+note = ""
 
 ["test_knocks.py::test_an_introduction_dies_with_the_instance_that_signed_it"]
 area = "knocks"
@@ -5790,14 +5798,16 @@ note = ""
 ["test_knocks.py::test_one_open_knock_per_identity_whoever_decides_it"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::one_open_knock_per_identity_whoever_decides_it",
+]
 candidates = [
     "core/src/knock.rs::a_knock_opens_and_verifies",
     "harness/tests/test_knocks.py::test_after_a_withdrawal_a_knock_gets_door_not_open",
     "testdata/knocks.json",
 ]
-note = "One open knock per identity is pinned by the requests, owner and approve vectors. A knock a rule decided (auto) or one being approved must also count as the identity's open knock, so a second knock from it is dropped as knock_identity_pending, and a decided knock whose rule is disabled goes to the human on the next pass."
+note = ""
 
 ["test_knocks.py::test_one_pending_knock_per_identity_and_a_full_door"]
 area = "knocks"
@@ -6336,14 +6346,17 @@ note = "An open door's anchor reads as the human's: trust auto with no rule show
 ["test_knocks.py::test_the_owner_domain_check_uses_the_guarded_fetcher_and_a_rebinding_is_blocked"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::the_owner_domain_check_never_dials_a_private_address",
+    "runtime/tests/ownerfile_vectors.rs::owner_files_are_fetched_as_the_python_fetches_them",
+]
 candidates = [
     "core/src/knock.rs::owner_checks_1_to_3",
     "core/src/knock.rs::owner_checks_4_and_5",
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
 ]
-note = "The guarded fetch answers blocked for a private address (ownerfile_vectors.rs owner_files_are_fetched_as_the_python_fetches_them). The knock timer's owner-domain check must fetch through that guarded fetcher, so a domain that later resolves to a private address is never dialled there and the check fails with owner_domain_check_failed blocked."
+note = ""
 
 ["test_knocks.py::test_the_owner_domain_is_checked_by_this_runtime"]
 area = "knocks"
@@ -6425,14 +6438,16 @@ note = "add vectors: the after_add that sends the Welcome, to the knock's mailbo
 ["test_knocks.py::test_two_knocks_at_once_under_a_cap_of_one_get_one_approval"]
 area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::two_knocks_at_once_under_a_cap_of_one_get_one_approval",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
     "harness/tests/test_knocks.py::test_a_received_knock_is_recorded_once",
     "harness/tests/test_knocks.py::test_the_welcome_of_an_approval_goes_once",
 ]
-note = "two knocks decided at once under a cap of one must get one approval and tell each cap once"
+note = ""
 
 ["test_knocks.py::test_unpinning_stops_the_next_knock_being_approved"]
 area = "knocks"
@@ -7947,8 +7962,9 @@ note = "It tests the MCP session's schema_too_new tool error, which stays in Pyt
 ["test_no_auto_approve.py::test_auto_approve_leaves_a_knock_for_the_human"]
 area = "no_auto_approve"
 reaches = "uses unb64 from agentconnect.relay"
-status = "gap"
+status = "covered"
 covered_by = [
+    "runtime/src/node/knocks/scenarios.rs::auto_approve_leaves_a_knock_for_the_human",
     "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
 ]
 candidates = [
@@ -7956,7 +7972,7 @@ candidates = [
     "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
 ]
-note = "The knock owner holds a verified knock for the human (knock_received, a human-only event) and lapses it, and takes no setting that approves. No test runs the node with policy.auto_approve on: one must deliver the knocks.json valid knock and show a pending request, knock_received only, no outbox row, no active group, and expiry at its lapse."
+note = ""
 
 ["test_no_auto_approve.py::test_every_route_that_decides_needs_the_human_token"]
 area = "no_auto_approve"
@@ -11497,14 +11513,14 @@ note = ""
 ["test_store_discovery.py::test_sent_knocks_lose_their_secret_when_they_end"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_store.rs::sent_knocks_lose_their_secret_when_they_end"]
 candidates = [
     "core/src/knock.rs::doors_knocks_and_secrets_print_their_ids_only",
     "harness/tests/test_expiry.py::test_expired_invites_and_joins_lose_their_secrets",
     "testdata/knocks.json",
 ]
-note = "the knocker's store calls on the knocks table (add, read, count, end, joined, purge) must be pinned: the knocks rows, with whether the secret is kept, after a knock is sent, ends, ends again and is joined from the journal, and purging the knocks that ended before a time"
+note = ""
 
 ["test_store_discovery.py::test_the_agents_events_get_a_sequence_of_their_own"]
 area = "store_discovery"
@@ -11521,14 +11537,14 @@ note = ""
 ["test_store_discovery.py::test_the_ledger_and_its_table_agree_with_a_reference"]
 area = "store_discovery"
 reaches = "uses Store from agentconnect.store"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/knock_store.rs::the_knock_ledger_and_its_table_agree_with_a_reference"]
 candidates = [
     "runtime/tests/floor_store_vectors.rs::the_floor_tables_are_the_pythons_call_by_call",
     "runtime/tests/introductions_store_vectors.rs::the_introductions_table_is_the_pythons_call_by_call",
     "runtime/tests/sas_store_vectors.rs::the_sas_tables_are_the_pythons_call_by_call",
 ]
-note = "the knock ledger and its table must agree with a reference model across transactions that roll back; the ledger vectors roll nothing back"
+note = ""
 
 ["test_store_discovery.py::test_the_limit_counts_only_live_marks_that_nothing_pins"]
 area = "store_discovery"
