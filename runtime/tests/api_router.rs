@@ -651,3 +651,59 @@ async fn the_introduction_routes_check_their_bodies() {
         (200, serde_json::json!({"introducer": "x", "ending": []}))
     );
 }
+
+/// The connection and rule routes' bodies are read strictly: a value of
+/// another type, or a key the route doesn't know, is `400 bad_request`, and
+/// a well-formed one reaches the node, which answers for itself.
+#[tokio::test]
+async fn the_connection_routes_check_their_bodies() {
+    let (_dir, node, tokens) = node();
+    let router = Router::new(node);
+    let post = async |path: &str, body: &str| {
+        let request = head(&format!(
+            "POST {path} HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            tokens.human
+        ));
+        let Ok(routed) = router.route(&request, &MAIN) else {
+            panic!("refused: {path}");
+        };
+        let answer = router
+            .run(routed, body.as_bytes().to_vec(), Watch::detached())
+            .await
+            .expect("answered");
+        let code = answer.payload.get("code").map(Value::from);
+        (answer.status, code)
+    };
+    let bad = (400, Some(Value::from("bad_request")));
+    let revoke = "/v0/trust/connections/revoke";
+    let introduce = "/v0/groups/no-such-group/introductions";
+    let disable = "/v0/trust/rules/no-such-rule/disable";
+    for (path, body) in [
+        (revoke, r"{}"),
+        (revoke, r#"{"group_id": 1}"#),
+        (revoke, r#"{"group_id": "g", "identity": 1}"#),
+        (revoke, r#"{"group_id": "g", "all_instances": "yes"}"#),
+        (revoke, r#"{"group_id": "g", "abandon": 1}"#),
+        (introduce, r"{}"),
+        (introduce, r"[]"),
+        (introduce, r#"{"identity": "x", "confirm_stale": 1}"#),
+        (introduce, r#"{"identity": "x", "confirm": true}"#),
+        (disable, r#"{"end_connections": "yes"}"#),
+        (disable, r#"{"withdraw_listing": 1}"#),
+        (disable, r#"{"withdraw": null}"#),
+        (disable, r#"{"everything": true}"#),
+    ] {
+        assert_eq!(post(path, body).await, bad, "{path} {body}");
+    }
+    let missing = (404, Some(Value::from("not_found")));
+    for (path, body) in [
+        (
+            revoke,
+            r#"{"group_id": "g", "identity": null, "all_instances": true, "abandon": false}"#,
+        ),
+        (introduce, r#"{"identity": "x", "confirm_stale": true}"#),
+        (disable, r#"{"end_connections": true}"#),
+    ] {
+        assert_eq!(post(path, body).await, missing, "{path} {body}");
+    }
+}

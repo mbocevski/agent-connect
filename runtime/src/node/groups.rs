@@ -1237,6 +1237,12 @@ mod tests {
         let refused = crate::errors::ApiError::new(409, "gone", "x");
         let failed = group_failure(None, &group, GroupError::Refused(refused));
         assert_eq!((failed.kind, failed.reason.as_str()), (Kind::Fails, "gone"));
+        // A locked keystore is waited out, however long the human takes.
+        let failed = group_failure(None, &group, GroupError::Locked);
+        assert_eq!(
+            (failed.kind, failed.group_id, failed.reason.as_str()),
+            (Kind::WaitsUnbounded, Some(group.clone()), "keystore")
+        );
         // Only what the groups answer with decides: a core refusal a
         // service met and got past doesn't make a later store failure
         // fail the message for good.

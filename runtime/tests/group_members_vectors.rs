@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use agentconnect_runtime::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, HandOverHost, InviteHost, InviteRevokeHost,
     LeaveTimeoutHost, MemberHost, MismatchHost, PolicyCommit, PolicyHost, Revoked, after_commit,
-    check_leaves, follow_policy, leave_timeout, on_leave_proposed, on_removed, refresh,
-    sas_mismatch, trust_state,
+    check_leaves, finish_mismatch, follow_policy, leave_timeout, on_leave_proposed, on_removed,
+    refresh, sas_mismatch, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::BoxFuture;
@@ -832,4 +832,56 @@ fn a_leave_no_commit_completes_times_out_as_the_python_does() {
         gone >= 10 && told >= 10 && raised >= 10,
         "{gone} {told} {raised}"
     );
+}
+
+/// The first contract case where the owner's last instance hands over.
+fn a_hand_over() -> Value {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-mismatch.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    let hands_over = |c: &&Value| {
+        let mut calls = c["calls"].as_array().unwrap().iter();
+        calls.any(|call| call.as_str().unwrap().starts_with("set_policy:"))
+    };
+    cases.iter().find(hands_over).unwrap()["case"].clone()
+}
+
+/// A stored policy whose admins aren't a list (store damage) fails the
+/// mismatch as a corrupt row before anything is written: no half-ended
+/// group.
+#[test]
+fn a_mismatch_over_admins_that_dont_read_changes_nothing() {
+    let digest = HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let mut case = a_hand_over();
+    case["stored_policy"]["admins"] = json!(7);
+    let host = host_for(&case);
+    let gid = case["group_id"].as_str().unwrap();
+    let ended = block_on(sas_mismatch(&human, &host, gid, None));
+    assert!(matches!(ended, Err(GroupError::Corrupt(_))), "{ended:?}");
+    let calls = host.calls.lock().unwrap().clone();
+    let reads = ["group:", "epoch:", "leaves:"];
+    assert!(
+        calls.iter().all(|c| reads.iter().any(|r| c.starts_with(r))),
+        "{calls:?}"
+    );
+}
+
+/// A mismatch kept for its hand-over that doesn't read (store damage) is a
+/// corrupt row, never an end told with a wrong owner: no leave is proposed,
+/// no event raised, and the row stays.
+#[test]
+fn a_kept_mismatch_that_doesnt_read_ends_nothing() {
+    let mut case = a_hand_over();
+    let gid = case["group_id"].as_str().unwrap().to_owned();
+    let key = format!("sas_mismatch/{gid}");
+    for kept in ["{", "{}", r#"{"transfer": {"new_owner": 7}}"#] {
+        case["kv"][&key] = json!(kept);
+        let host = host_for(&case);
+        let ended = block_on(finish_mismatch(&host, &gid, true));
+        assert!(matches!(ended, Err(GroupError::Corrupt(_))), "{kept}");
+        let calls = host.calls.lock().unwrap().clone();
+        assert_eq!(calls, [format!("kv:{key}")], "{kept}");
+    }
 }
