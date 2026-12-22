@@ -21,6 +21,7 @@ import asyncio
 import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, override
 
@@ -43,11 +44,13 @@ from agentconnect.runtime import (
     host_options,
     load_config,
 )
-from agentconnect_sdk.dedupe import Deduper
+from agentconnect_sdk import _log
+from agentconnect_sdk.dedupe import DEFAULT_CAPACITY, Deduper
 from agentconnect_sdk.errors import AgentConnectError
 from agentconnect_sdk.errors import DataDirLockedError as LockedError
 from agentconnect_sdk.errors import SchemaTooNewError as TooNewError
 
+RECORD_MISSED = 16  # ids a failure left unrecorded, written with the next one (on the loop)
 ADAPTER_NAME = "sdk"  # the name groups created by an embedded agent are bound to
 
 Dispatch = Callable[[dict[str, Any]], Awaitable[Literal["handled", "duplicate", "busy"]]]
@@ -80,6 +83,9 @@ class StoredDeduper(Deduper):
         # The store an id was claimed against, so done() records it there
         # even while the runtime is stopping.
         self._claims: dict[str, HandledIds] = {}
+        # Handled, but the database failed as they were recorded: written
+        # with the next ones, oldest first.
+        self._unrecorded: dict[str, None] = {}
 
     @override
     def claim(self, key: str) -> bool:
@@ -91,9 +97,22 @@ class StoredDeduper(Deduper):
 
     @override
     def done(self, key: str) -> None:
-        store = self._claims.pop(key, None) or self._handled()
-        store.add(key)
+        # In memory first: the handler has finished, whether or not the
+        # database can record it now. A claim that stayed would refuse every
+        # redelivery as in progress, and hold up the group's later messages.
         super().done(key)
+        missed = list(islice(self._unrecorded, RECORD_MISSED))
+        self._unrecorded[key] = None
+        claimed = self._claims.pop(key, None)
+        try:
+            store = claimed or self._handled()
+            for one in (key, *missed):
+                store.add(one)
+                self._unrecorded.pop(one, None)
+        except Exception as e:
+            _log.LOG.warning("handled_not_recorded: %s", type(e).__name__)
+            while len(self._unrecorded) > DEFAULT_CAPACITY:
+                del self._unrecorded[next(iter(self._unrecorded))]
 
     @override
     def release(self, key: str) -> None:

@@ -5,15 +5,30 @@ is in harness/tests/test_embedded.py and every harness scenario."""
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 import agentconnect_core as ac
 from agentconnect.identity import Seeded
-from agentconnect.runtime import Config, Options
-from agentconnect_sdk import AgentConnect, AgentConnectError, Deduper, SchemaTooNewError
-from agentconnect_sdk.embedded import ADAPTER_NAME, EmbeddedHost, default_data_dir
+from agentconnect.runtime import Config, HandledIds, Options
+from agentconnect_sdk import (
+    AgentConnect,
+    AgentConnectError,
+    Deduper,
+    Group,
+    Message,
+    SchemaTooNewError,
+)
+from agentconnect_sdk.embedded import (
+    ADAPTER_NAME,
+    EmbeddedHost,
+    StoredDeduper,
+    default_data_dir,
+)
+from agentconnect_sdk.models import idempotency_key
 
 RELAY = "wss://relay.example.org"
 
@@ -173,6 +188,83 @@ async def test_an_unstarted_embedded_client(tmp_path: Path) -> None:
         await ac.receive({}, b"{}")
     await ac.aclose()  # nothing started, nothing to stop
     assert not (tmp_path / "bot").exists()  # nothing was created
+
+
+class FailingIds:
+    """The runtime's handled ids, on a database that fails while ``down``."""
+
+    def __init__(self) -> None:
+        self.kept: set[str] = set()
+        self.down = False
+        self.fails_after_a_handler = True
+
+    def _check(self) -> None:
+        if self.down:
+            msg = "the database is busy"
+            raise RuntimeError(msg)
+
+    def __contains__(self, key: object) -> bool:
+        self._check()
+        return key in self.kept
+
+    def add(self, key: str) -> None:
+        self._check()
+        self.kept.add(key)
+
+
+async def test_a_message_whose_handling_isnt_recorded_is_neither_stuck_nor_run_again(
+    tmp_path: Path, make_payload: Callable[..., dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The database fails just as the handler finishes: the message counts as
+    handled, so it holds up nothing after it and user code gets it once."""
+    ids = FailingIds()
+    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY, dedupe=dedupe)
+    seen: list[str] = []
+
+    @agent.on_message
+    async def handle(msg: Message, _group: Group) -> None:
+        seen.append(msg.msg_id)
+        ids.down = ids.fails_after_a_handler
+
+    first = make_payload(msg_id="m1")
+    assert await agent.dispatch(first) == "handled"
+    assert "the database is busy" not in caplog.text
+    assert "handled_not_recorded: RuntimeError" in caplog.text
+
+    # Handed over again: refused while nobody can tell, a duplicate after.
+    with pytest.raises(RuntimeError):
+        await agent.dispatch(first)
+    ids.down = False
+    assert await agent.dispatch(first) == "duplicate"
+    assert ids.kept == set()
+    # The next message is recorded, and what was missed with it, so a restart
+    # finds it there too.
+    ids.fails_after_a_handler = False
+    second = make_payload(msg_id="m2")
+    assert await agent.dispatch(second) == "handled"
+    assert seen == ["m1", "m2"]
+    assert ids.kept == {idempotency_key(first), idempotency_key(second)}
+
+
+def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
+    """Recording runs on the agent's event loop: one message never writes all
+    that a long failure left behind."""
+    ids = FailingIds()
+    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    for n in range(40):
+        ids.down = False
+        assert dedupe.claim(f"m{n}")
+        ids.down = True
+        dedupe.done(f"m{n}")
+    ids.down = False
+    written = []
+    for n in range(40, 43):
+        assert dedupe.claim(f"m{n}")
+        dedupe.done(f"m{n}")
+        written.append(len(ids.kept))
+    assert written == [17, 34, 43]
+    assert ids.kept == {f"m{n}" for n in range(43)}
 
 
 async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(
