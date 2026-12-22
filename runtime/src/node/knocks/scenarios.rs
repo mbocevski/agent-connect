@@ -522,3 +522,59 @@ async fn auto_approve_leaves_a_knock_for_the_human() {
     w.pass().await;
     assert_eq!(w.knocks("status"), ["expired"]);
 }
+
+/// A rule's approval and the human's make the same group and queue the same
+/// frames for it, so what the knocker gets doesn't say who approved it; only
+/// how long it took does (ADR-007 Decision 2).
+#[tokio::test]
+async fn a_rules_approval_sends_the_knocker_what_the_humans_does() {
+    let approved = async |by_rule: bool| {
+        let w = world(&["alice"]);
+        let bob = w.knocker("bob");
+        if by_rule {
+            w.pinned("pinned", 10, &[&bob.identity]);
+        }
+        let last = "SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) FROM outbox";
+        let before = w.texts(last).remove(0);
+        w.knock(&w.doors[0], &bob, None).await;
+        let request = w.knocks("request_id").remove(0);
+        if !by_rule {
+            assert_eq!(w.knocks("status"), ["pending"]);
+            let digest = crate::tokens::HumanDigest::for_tests("human token");
+            let human = digest.admit("human token").unwrap();
+            w.node.approve(&human, &request, None).unwrap();
+        }
+        assert_eq!(w.knocks("status"), ["approving"]);
+        let group = w.knocks("group_id").remove(0);
+        assert_eq!(
+            w.rows("SELECT rule FROM auto_connections").len(),
+            usize::from(by_rule)
+        );
+        let queued = w.texts(&format!(
+            "SELECT kind || ' ' || payload FROM outbox WHERE seq > {before} ORDER BY seq"
+        ));
+        assert_eq!(queued.len(), 2, "its group's frame and the Add");
+        // The ids are random; nothing else may differ.
+        let queued: Vec<String> = queued
+            .iter()
+            .map(|row| {
+                let (kind, payload) = row.split_once(' ').unwrap();
+                let mut payload: Value = serde_json::from_str(payload).unwrap();
+                if kind == "frame" {
+                    for id in ["/msg_id", "/frame/msg_id"] {
+                        *payload.pointer_mut(id).unwrap() = json!("id");
+                    }
+                }
+                format!("{kind} {payload}")
+                    .replace(&group, "group")
+                    .replace(&request, "request")
+            })
+            .collect();
+        let made = w.rows(&format!(
+            "SELECT name, purpose, policy, origin, hidden, epoch FROM groups \
+             WHERE group_id = '{group}'"
+        ));
+        (queued, made)
+    };
+    assert_eq!(approved(true).await, approved(false).await);
+}

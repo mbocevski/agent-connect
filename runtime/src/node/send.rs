@@ -1067,6 +1067,29 @@ mod tests {
         assert_eq!(node.outbox_wakes(), wakes, "nothing to send");
     }
 
+    /// What this instance sends is kept in full only in a group whose
+    /// transcript the human turned on.
+    #[tokio::test]
+    async fn a_sent_message_is_transcribed_only_when_the_group_keeps_a_transcript() {
+        let (_dir, node, group) = node();
+        let sent = || {
+            done(
+                node.queue_message(&agents(&group, "a2a.message", &text()))
+                    .unwrap(),
+            )
+            .0
+        };
+        let transcript = || query(&node, "SELECT direction, msg_id FROM transcript");
+        sent();
+        assert_eq!(transcript(), Vec::<Vec<SqlValue>>::new());
+        overrides(&node, &group, &json!({"transcript": true}));
+        let kept = sent();
+        assert_eq!(
+            transcript(),
+            [vec![SqlValue::Text("out".into()), SqlValue::Text(kept)]]
+        );
+    }
+
     /// The message's own writes are one step of the caller's transaction
     /// ([`InTx::step`]): a caller that goes on after a step failed and
     /// commits keeps nothing of the message (its hop, its audit row, its task

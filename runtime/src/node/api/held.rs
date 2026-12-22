@@ -187,8 +187,72 @@ mod tests {
         crate::held::hold_id(group, "in", msg_id)
     }
 
+    /// The agent's own held send `h-out` (`o-1`).
+    fn hold_send(node: &Native, group: &str) {
+        let payload = Json::from(&json!({"msg_id": "o-1", "inner": {"kind": "a2a.message"}}));
+        node.transact(None, |t| {
+            let now = t.now_secs();
+            let row = table::HeldRow {
+                hold_id: "h-out".into(),
+                group_id: group.into(),
+                direction: "out".into(),
+                sender: node.me(),
+                instance: "00".into(),
+                msg_id: "o-1".into(),
+                kind: "a2a.message".into(),
+                size: 10,
+                task_id: None,
+                inbox_seq: None,
+                payload: Some(payload),
+                created_at: now,
+                expires_at: now + 3600,
+                status: "pending".into(),
+            };
+            t.stored(|tx| table::add_held(tx, &row))
+        })
+        .unwrap();
+    }
+
     fn one(node: &Native, sql: &str) -> SqlValue {
         query(node, sql).remove(0).remove(0)
+    }
+
+    /// What waits of its peers' messages is the human's to know: the
+    /// agent's status and list count and show its own held sends only.
+    #[tokio::test]
+    async fn the_agent_sees_only_its_own_held_sends() {
+        let (_dir, node, group, _) = fixture();
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = Caller::Human(digest.admit(TOKEN).unwrap());
+        hold(&node, &group, "m-1");
+        hold_send(&node, &group);
+        let held = |caller: &Caller<'_>| {
+            Value::from(&node.status(caller).unwrap())["held_messages"].clone()
+        };
+        assert_eq!((held(&Caller::Agent), held(&human)), (json!(1), json!(2)));
+        let listed = Value::from(&node.approvals_list(&Caller::Agent).unwrap());
+        assert_eq!(listed["approvals"], json!([]));
+        let ids: Vec<_> = listed["messages"].as_array().unwrap().iter().collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0]["msg_id"], "o-1");
+    }
+
+    /// An adapter takes back only a send of its own: a peer's held message
+    /// named by its hold's id still waits for the human.
+    #[tokio::test]
+    async fn an_adapter_cant_withdraw_a_peers_held_message() {
+        let (_dir, node, group, _) = fixture();
+        let peers = hold(&node, &group, "m-1");
+        hold_send(&node, &group);
+        let node = Arc::new(node);
+        node.withdraw_send(&peers).unwrap();
+        node.withdraw_send("h-out").unwrap();
+        let status = |id: &str| {
+            let sql = format!("SELECT status FROM held WHERE hold_id = '{id}'");
+            one(&node, &sql)
+        };
+        assert_eq!(status(&peers), SqlValue::Text("pending".into()));
+        assert_eq!(status("h-out"), SqlValue::Text("cancelled".into()));
     }
 
     /// The human lists a held message without its content, reads it whole
@@ -451,28 +515,7 @@ mod tests {
         let (_dir, node, group, _) = fixture();
         let digest = HumanDigest::for_tests(TOKEN);
         let human = digest.admit(TOKEN).unwrap();
-        let payload = Json::from(&json!({"msg_id": "o-1", "inner": {"kind": "a2a.message"}}));
-        node.transact(None, |t| {
-            let now = t.now_secs();
-            let row = table::HeldRow {
-                hold_id: "h-out".into(),
-                group_id: group.clone(),
-                direction: "out".into(),
-                sender: node.me(),
-                instance: "00".into(),
-                msg_id: "o-1".into(),
-                kind: "a2a.message".into(),
-                size: 10,
-                task_id: None,
-                inbox_seq: None,
-                payload: Some(payload.clone()),
-                created_at: now,
-                expires_at: now + 3600,
-                status: "pending".into(),
-            };
-            t.stored(|tx| table::add_held(tx, &row))
-        })
-        .unwrap();
+        hold_send(&node, &group);
         let wakes = node.outbox_wakes();
         let approved = node.approve_message(&human, "h-out").unwrap();
         assert_eq!(

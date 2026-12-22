@@ -1493,6 +1493,17 @@ mod tests {
         );
     }
 
+    /// The human turns framing off for a group (SPEC 10.1): what is
+    /// delivered in it says so, and says framed until then.
+    #[tokio::test]
+    async fn a_delivery_carries_the_groups_framing() {
+        let (_dir, node, group) = node();
+        let framed = |node: &Native| decided(node, &group, |d| d.frame_text());
+        assert!(framed(&node), "the default");
+        overrides(&node, &group, &json!({"frame_text": false}));
+        assert!(!framed(&node), "turned off");
+    }
+
     fn store<R>(node: &Native, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> R {
         node.databases().unwrap().store().transaction(f).unwrap()
     }
