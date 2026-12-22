@@ -11,8 +11,8 @@
 //! the caller goes on and commits. A refused message's audit row is the
 //! caller's to keep: it is written whatever the caller does next, as the
 //! Python writes it outside the message's transaction. The outbox wakes once
-//! the caller's transaction commits ([`InTx::wake_outbox`]); the worker that
-//! seals and sends a queued row runs on the node later.
+//! the caller's transaction commits ([`InTx::wake_outbox`]), and its worker
+//! seals and sends the row.
 //!
 //! What isn't ported yet is a seam, naming its port and failing the whole
 //! of it: a hold, when the group requires the human's approval (the holds
@@ -22,6 +22,7 @@
 //! answers the strict value; the message then fails on it.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
@@ -30,6 +31,7 @@ use tokio::sync::Notify;
 use super::Node;
 use super::inbound::{not_ported, storage};
 use super::tx::InTx;
+use crate::after_commit;
 use crate::errors::ApiError;
 use crate::floor::addressed_to_me;
 use crate::inbound::Failure;
@@ -56,15 +58,29 @@ pub(super) struct SendState {
     pub(super) on_wake: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
+impl SendState {
+    fn wake_outbox(&self) {
+        #[cfg(test)]
+        if let Some(hook) = self.on_wake.lock().unwrap().as_ref() {
+            hook();
+        }
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Wake the outbox worker: a row was queued.
     pub(super) fn wake_outbox(&self) {
-        #[cfg(test)]
-        if let Some(hook) = self.send.on_wake.lock().unwrap().as_ref() {
-            hook();
-        }
-        self.send.wakes.fetch_add(1, Ordering::SeqCst);
-        self.send.wake.notify_one();
+        self.send.wake_outbox();
+    }
+
+    /// Wake the outbox worker once the transaction open on this thread
+    /// commits, or now if none is: a pass that ran before the commit would
+    /// not find the row and sleep on.
+    pub(super) fn wake_outbox_after_commit(&self) {
+        let send = Arc::clone(&self.send);
+        after_commit::after_commit(Box::new(move || send.wake_outbox()));
     }
 
     /// Resolves once the outbox is woken (at once if it was woken since

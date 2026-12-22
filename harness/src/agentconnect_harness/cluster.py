@@ -25,7 +25,7 @@ import asyncio
 import io
 import random
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -44,7 +44,7 @@ from agentconnect.adapter import (
 )
 from agentconnect.callback import CallbackAdapter
 from agentconnect.clock import Clock, FakeClock
-from agentconnect.config import Config
+from agentconnect.config import Config, DirectoryConfig
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError, b64, unb64
@@ -840,7 +840,7 @@ class Cluster:
                 or identity_of is not None
                 or make_adapters
                 or options is not None
-                or overrides
+                or set(overrides) - {"directories"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
                 # replicas, extra adapters, Options seams and other config.
@@ -848,7 +848,12 @@ class Cluster:
                 # nothing more there.
                 raise RustRuntimeMissingError
             return await self._rust_node(
-                name, auto_approve, default_adapter, data_dir, python_adapter=python_adapter
+                name,
+                auto_approve,
+                default_adapter,
+                data_dir,
+                python_adapter=python_adapter,
+                directories=overrides.get("directories", ()),
             )
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
@@ -888,7 +893,7 @@ class Cluster:
         self.nodes.append(node)
         return node
 
-    async def _rust_node(
+    async def _rust_node(  # noqa: PLR0913
         self,
         name: str,
         auto_approve: bool,
@@ -896,6 +901,7 @@ class Cluster:
         data_dir: Path | None,
         *,
         python_adapter: bool | RecordingAdapter = False,
+        directories: Sequence[DirectoryConfig] = (),
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -920,6 +926,10 @@ class Cluster:
                 "keystore": "file",
             },
             "policy": {"auto_approve": auto_approve},
+            "directory": [
+                {"host": d.host, "keys": [b64(k) for k in d.keys], "url": d.url}
+                for d in directories
+            ],
         }
         node = RustNode(
             name,

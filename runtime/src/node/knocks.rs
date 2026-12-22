@@ -595,10 +595,19 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             .array::<16>()
             .map_or_else(|_| String::new(), |id| b64(&id))
     }
-    /// The outbox worker isn't on the node yet: nothing to wake.
-    fn wake_outbox(&self) {}
-    /// The invites' timer isn't on the node yet: nothing to wake.
-    fn wake_invites(&self) {}
+    /// Called in the transaction that queues a row: woken once it commits.
+    fn wake_outbox(&self) {
+        if let Some(node) = self.node.get() {
+            node.wake_outbox_after_commit();
+        }
+    }
+    /// The group timer revokes a closed group's invites: woken once the
+    /// transaction that closes them commits.
+    fn wake_invites(&self) {
+        if let Some(node) = self.node.get() {
+            node.wake_groups();
+        }
+    }
     /// A rule's approval, for the human (`RuleService.approved`): its
     /// audit row and `auto_approved`, recorded in the approval's own
     /// transaction through the routes' host over it. The event is handed
@@ -2869,8 +2878,7 @@ mod tests {
 
     /// The host answers for the node: its identity and mailbox, a fresh
     /// message id each time (16 random bytes), no adapter or name of its
-    /// own, and wake-ups and acks that are no-ops while their workers
-    /// aren't on the node.
+    /// own, and wake-ups and acks that end with nothing waiting for them.
     #[tokio::test]
     async fn the_knock_host_answers_for_its_node() {
         let (_dir, node, _group) = node();
@@ -2897,6 +2905,31 @@ mod tests {
         host.approve_soon("kn-1");
         host.ack("m-1").await;
         host.tell_capped(&[("r".into(), "hour")]).await;
+    }
+
+    /// An approval's rows wake the outbox, and its closed invites the group
+    /// timer, once their transaction commits: never before (neither would
+    /// be found), nor for one that rolled back.
+    #[tokio::test]
+    async fn the_owners_wakes_wait_for_the_commit() {
+        let (_dir, node, _group) = node();
+        let host = NodeKnockHost::new(&node).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let timer = node.group_wake.notified();
+        tokio::pin!(timer);
+        let wakes = node.outbox_wakes();
+        for commit in [false, true] {
+            let done = after_commit::transaction(|| {
+                host.wake_outbox();
+                host.wake_invites();
+                assert_eq!(node.outbox_wakes(), wakes, "not before the commit");
+                assert!(timer.as_mut().poll(&mut cx).is_pending());
+                if commit { Ok(()) } else { Err("rolled back") }
+            });
+            assert_eq!(done.is_ok(), commit);
+            assert_eq!(node.outbox_wakes(), wakes + u64::from(commit));
+            assert_eq!(timer.as_mut().poll(&mut cx).is_ready(), commit);
+        }
     }
 
     /// A group deleted "soon" stays in the core until the host's work
