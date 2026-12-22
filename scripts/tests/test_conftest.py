@@ -256,6 +256,25 @@ def test_hypothesis_profiles_are_registered() -> None:
     assert nightly.max_examples > ci.max_examples
 
 
+def test_a_log_level_one_test_leaves_raised_doesnt_reach_the_next(
+    project: pytest.Pytester,
+) -> None:
+    project.makepyfile(
+        """
+        import logging
+        from agentconnect import log
+
+        def test_raises_it():
+            log.configure(logging.WARNING)
+
+        def test_after_it(capsys):
+            log.get("x").info("said")
+            assert "said" in capsys.readouterr().err
+        """
+    )
+    project.runpytest_subprocess("-p", "no:randomly").assert_outcomes(passed=2)
+
+
 def test_a_failure_is_named_as_it_happens(project: pytest.Pytester) -> None:
     project.makepyfile(
         "def test_good(): pass\n"
