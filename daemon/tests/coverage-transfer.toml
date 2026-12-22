@@ -59,6 +59,28 @@ candidates = [
 ]
 note = "Leans on the module-level Store import; pins that a cancel no longer due after the wait for the card is acknowledged and not passed on. Keep it, with a store of its own in place of the runtime's."
 
+["test_a2a_adapter.py::test_a_cancel_the_agent_answered_is_not_retried"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+]
+note = "Leans on the module-level Store import; pins that any answer to a cancel is final, an error or a reply the client can't read included. Keep it, with a store of its own in place of the runtime's."
+
+["test_a2a_adapter.py::test_a_cancel_the_agent_could_not_take_yet_is_retried"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+]
+note = "Leans on the module-level Store import; pins that a cancel is retried after an HTTP status that says to try later. Keep it, with a store of its own in place of the runtime's."
+
 ["test_a2a_adapter.py::test_a_cancel_with_nothing_left_to_cancel_is_not_retried"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -82,6 +104,17 @@ candidates = [
     "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
 ]
 note = "Leans on the module-level Store import; pins that a cancel is acknowledged when the config has no local agent, whatever tasks the store remembers. Keep it, with a store of its own in place of the runtime's."
+
+["test_a2a_adapter.py::test_a_cancel_without_an_answer_is_retried"]
+area = "a2a_adapter"
+reaches = "uses Store from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
+    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
+]
+note = "Leans on the module-level Store import; pins that a cancel is retried when the agent is gone or the adapter's own client is closed. Keep it, with a store of its own in place of the runtime's."
 
 ["test_a2a_adapter.py::test_a_card_naming_another_endpoint_is_refused"]
 area = "a2a_adapter"

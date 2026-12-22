@@ -31,7 +31,7 @@ from a2a.utils.signing import create_agent_card_signer
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt import PyJWK
 from jwt.utils import base64url_encode
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, cards, convert
 from agentconnect.a2a_adapter import adapter as adapter_module
@@ -985,6 +985,73 @@ async def test_a_cancel_is_retried_while_the_agent_is_down(
     agent._holder["app"] = up
     assert await _cancel(adapter, task) is DeliveryResult.ACK
     assert executor.canceled == [task]
+    await adapter.aclose()
+
+
+def _rpc_error(code: int, status: int = 200) -> JSONResponse:
+    error = {"code": code, "message": "no"}
+    return JSONResponse({"jsonrpc": "2.0", "id": "1", "error": error}, status_code=status)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_rpc_error(-32601), id="method-not-found"),
+        pytest.param(_rpc_error(-32603, 500), id="internal-error"),
+        pytest.param(_rpc_error(-32603, 503), id="internal-error-as-unavailable"),
+        pytest.param(_rpc_error(-32050), id="unknown-code"),
+        pytest.param(PlainTextResponse("no", 404), id="http-404"),
+        pytest.param(PlainTextResponse("no", 405), id="http-405"),
+        pytest.param(PlainTextResponse("no", 500), id="http-500"),
+        pytest.param(PlainTextResponse("no", 501), id="http-501"),
+        pytest.param(PlainTextResponse("ok"), id="not-json"),
+        pytest.param(JSONResponse({"jsonrpc": "2.0", "id": "1"}), id="no-result"),
+        pytest.param(
+            JSONResponse({"jsonrpc": "2.0", "id": "1", "result": "ok"}), id="result-not-a-task"
+        ),
+    ],
+)
+async def test_a_cancel_the_agent_answered_is_not_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, answer: Response
+) -> None:
+    """Any answer is final, also one the client can't read: a retry would
+    hold up the group's later messages, which the agent does take."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(answer)
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert agent.refused_cancels == 1
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("status", [408, 429, 502, 503, 504])
+async def test_a_cancel_the_agent_could_not_take_yet_is_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, status: int
+) -> None:
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(PlainTextResponse("later", status))
+    assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("gone", ["agent", "client"])
+async def test_a_cancel_without_an_answer_is_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, gone: str
+) -> None:
+    """The agent stopped after the adapter had its card, or the adapter is
+    closing its own client."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    if gone == "agent":
+        await agent.stop()
+    else:
+        assert adapter._http is not None
+        await adapter._http.aclose()
+    assert await _cancel(adapter, task) is DeliveryResult.RETRY
     await adapter.aclose()
 
 

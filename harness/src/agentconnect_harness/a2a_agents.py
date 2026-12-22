@@ -49,7 +49,7 @@ from a2a.types import (
     TaskState,
 )
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
 from agentconnect.a2a_adapter.serve import LoopbackServer
@@ -277,6 +277,8 @@ class AgentServer:
         self._server: LoopbackServer | None = None
         self.url = ""
         self.card = AgentCard()
+        #: The cancels ``refuse_cancels`` answered.
+        self.refused_cancels = 0
 
     async def start(self) -> str:
         _server_errors_to_stderr()
@@ -319,6 +321,30 @@ class AgentServer:
         holder["handler"] = handler
         self._holder = holder
         return self.url
+
+    def refuse_cancels(self, answer: Response) -> None:
+        """Answer every ``CancelTask`` with ``answer`` from now on, before
+        the agent sees it; everything else reaches the agent as before."""
+        agent = self._holder["app"]
+
+        async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope["type"] != "http" or scope["method"] != "POST":
+                await agent(scope, receive, send)
+                return
+            events = [await receive()]
+            while events[-1].get("more_body", False):
+                events.append(await receive())
+            if b'"CancelTask"' in b"".join(e.get("body", b"") for e in events):
+                self.refused_cancels += 1
+                await answer(scope, receive, send)
+                return
+
+            async def replay() -> Any:
+                return events.pop(0) if events else await receive()
+
+            await agent(scope, replay, send)
+
+        self._holder["app"] = app
 
     def expire_idle_connections(self) -> None:
         """Close every idle keep-alive connection as uvicorn does once it

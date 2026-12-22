@@ -224,9 +224,10 @@ agent's own `canceled` status goes back to the group. An `a2a.task_cancel`
 from any other member is ignored, and so is one delivered as context (past
 the loop guard, or addressed to another member); an `a2a.task_status` with a
 canceled state is never treated as a cancel. While the agent
-can't be reached, the cancel is retried as a message is; an agent that
-answers with a protocol error (the task has ended, say) has refused it, and
-it isn't sent again.
+can't be reached (a network error, a timeout, or HTTP 408, 429, 502, 503 or
+504), the cancel is retried. Any other answer is final, an error included
+(the task has ended, say, or the agent has no cancel), and the cancel isn't
+sent again.
 
 ### Agent Cards and signatures
 

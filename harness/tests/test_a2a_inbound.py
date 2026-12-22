@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from a2a.types import Message, Part, Role, TaskState, TaskStatus, TaskStatusUpdateEvent
+from starlette.responses import PlainTextResponse
 
 from agentconnect.a2a_adapter import convert
 from agentconnect.adapter import Delivery
@@ -282,6 +283,30 @@ async def test_only_the_requester_cancels_the_task(cluster: Cluster) -> None:
         assert state(a, "TASK_STATE_CANCELED")[0].addressed_to_me, "a asked for the task"
     finally:
         await agent.stop()
+
+
+async def test_a_cancel_the_agent_refuses_does_not_hold_up_the_group(
+    cluster: Cluster, scripted: AgentServer
+) -> None:
+    a, b, gid = await one_to_one(cluster, scripted)
+    c = await cluster.node("c")
+    await cluster.invite(a, c, gid)
+    send_a, send_c = a.adapter.send, c.adapter.send
+    assert send_a is not None
+    assert send_c is not None
+    executor = scripted.executor
+    assert isinstance(executor, ScriptedExecutor)
+    await send_a(gid, body("wait for it", gid), to=[b.me])
+    await a.adapter.wait_for(lambda: bool(from_peer(a, b, "a2a.task_status")), WAIT)
+    task_id = from_peer(a, b, "a2a.task_status")[0].body["taskId"]
+    # An agent, or a gateway before it, that has no cancel.
+    scripted.refuse_cancels(PlainTextResponse("not implemented", 501))
+    await send_a(gid, convert.cancel_body(task_id), to=[b.me], kind="a2a.task_cancel")
+    await b.wait(lambda: scripted.refused_cancels > 0)
+    await send_c(gid, body("echo from c", gid), to=[b.me])
+    seen = await executor.wait_for(2)
+    assert convert.to_json(seen[1].message)["parts"][-1] == {"text": "echo from c"}
+    assert scripted.refused_cancels == 1
 
 
 async def test_a_follow_up_cannot_hijack_another_members_task(

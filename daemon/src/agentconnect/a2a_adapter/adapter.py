@@ -57,6 +57,7 @@ from a2a.types import (
     StreamResponse,
 )
 from a2a.utils.errors import A2AError, UnsupportedOperationError
+from google.protobuf.json_format import ParseError
 from jwt import PyJWK
 
 from agentconnect import log
@@ -90,6 +91,9 @@ MAX_CONTEXT_ENTRY = 64 * 1024  # bytes of JSON; bigger context entries are summa
 MAX_TASKS = 1024  # local agent tasks kept in memory (a cache of the database's)
 TASKS_PER_PEER = 64  # tasks kept per requesting instance in the database
 CARD_TIMEOUT = 5.0
+# HTTP statuses that say "not now" rather than "no": a request timeout, too
+# many requests, and a gateway whose agent is down.
+_TRY_LATER = frozenset({408, 429, 502, 503, 504})
 
 
 def _connection_dropped(e: BaseException) -> bool:
@@ -97,6 +101,18 @@ def _connection_dropped(e: BaseException) -> bool:
     (read, write or protocol error), not because the agent couldn't be
     reached or answered with an error."""
     return isinstance(e.__cause__, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError))
+
+
+def _answered(e: Exception) -> bool:
+    """Whether a failed call got the agent's answer: a protocol error, an
+    HTTP error, or a reply the client can't read. A network error, a timeout
+    and a status that says to try later are none."""
+    if isinstance(e, A2AError) and not isinstance(e, A2AClientError):
+        return True
+    cause = e if isinstance(e, httpx.HTTPError) else e.__cause__
+    if isinstance(cause, httpx.HTTPStatusError):
+        return cause.response.status_code not in _TRY_LATER
+    return not isinstance(cause, httpx.TransportError)
 
 
 def _failure(e: BaseException) -> dict[str, Any]:
@@ -691,7 +707,9 @@ class A2AAdapter:
         the task's requester cancels the agent's task; from anyone else it is
         ignored, and so is one delivered as context (past the loop guard, or
         addressed to another member): it has no command's standing. While
-        the agent can't be reached it is retried, as a message is."""
+        the agent can't be reached it is retried. Any answer is final: an
+        agent may take messages and refuse every cancel, and a retry would
+        hold up the group's later messages."""
         request = convert.parse_cancel(d.body)
         ref = None if request is None else self._task(request.id)
         if (
@@ -710,12 +728,14 @@ class A2AAdapter:
             return DeliveryResult.ACK  # dropped meanwhile: the local agent never sees it
         try:
             await self._client.cancel_task(CancelTaskRequest(id=request.id))
-        except (A2AClientError, httpx.HTTPError) as e:
-            LOG.warning("a2a_local_unreachable", group=log.hid(d.group_id), **_failure(e))
-            return DeliveryResult.RETRY
-        except A2AError as e:
-            # The agent's answer: the task has ended, or it can't cancel it.
-            LOG.info("a2a_cancel_refused", group=log.hid(d.group_id), error=type(e).__name__)
+        except (A2AError, httpx.HTTPError, ParseError) as e:
+            # A client closed under the call (the adapter is stopping) sent
+            # nothing.
+            closed = self._http is None or self._http.is_closed
+            if closed or not _answered(e):
+                LOG.warning("a2a_local_unreachable", group=log.hid(d.group_id), **_failure(e))
+                return DeliveryResult.RETRY
+            LOG.info("a2a_cancel_refused", group=log.hid(d.group_id), **_failure(e))
             return DeliveryResult.ACK
         LOG.info("a2a_task_canceled", group=log.hid(d.group_id))
         return DeliveryResult.ACK
