@@ -671,6 +671,30 @@ async def test_a_dead_worker_is_restarted(cluster: Cluster, advance: Advance) ->
     n.daemon.running = True
 
 
+async def test_a_stray_cancelled_error_restarts_a_supervised_worker(
+    cluster: Cluster, capfd: pytest.CaptureFixture[str]
+) -> None:
+    node = await cluster.node("n")
+    calls: list[int] = []
+    again = asyncio.Event()
+
+    async def worker() -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise asyncio.CancelledError  # not a cancellation of the worker
+        again.set()
+        await asyncio.Event().wait()
+
+    probe = asyncio.ensure_future(node.daemon._supervised("probe", worker))
+    await node.wait(lambda: node.clock.sleepers > 0)
+    await cluster.advance(120)
+    await asyncio.wait_for(again.wait(), WAIT)
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe  # its own cancellation still ends it
+    assert '"reason": "CancelledError"' in capfd.readouterr().err
+
+
 def refuse_kind(proxy: RelayProxy, gid: str, kind: str, code: str, times: int) -> list[int]:
     """Answer the node's next ``times`` sends of ``kind`` in ``gid`` with
     ``code``, without forwarding them. Returns the count left (a list, so

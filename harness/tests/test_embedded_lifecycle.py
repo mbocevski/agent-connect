@@ -357,25 +357,3 @@ async def test_a_handler_ignoring_cancellation_is_abandoned_after_the_timeout(
         release.set()  # whatever failed: nothing is left running
     for _ in range(10):  # loop turns, not a poll: the handler finishes
         await asyncio.sleep(0)
-
-
-async def test_a_stray_cancelled_error_restarts_a_supervised_worker(
-    cluster: Cluster, capfd: pytest.CaptureFixture[str]
-) -> None:
-    node = await cluster.node("n")
-    calls: list[int] = []
-
-    async def worker() -> None:
-        calls.append(1)
-        if len(calls) == 1:
-            raise asyncio.CancelledError  # not a cancellation of the worker
-        await asyncio.Event().wait()
-
-    probe = asyncio.ensure_future(node.daemon._supervised("probe", worker))
-    await node.wait(lambda: node.clock.sleepers > 0)
-    await cluster.advance(120)
-    await until(lambda: len(calls) == 2)
-    probe.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await probe  # its own cancellation still ends it
-    assert '"reason": "CancelledError"' in capfd.readouterr().err

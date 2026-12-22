@@ -642,14 +642,6 @@ candidates = [
 ]
 note = ""
 
-["test_embedded_lifecycle.py::test_a_stray_cancelled_error_restarts_a_supervised_worker"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["runtime/src/delivery/tests.rs::close_ends_a_worker_waiting_for_a_cancelled_handler"]
-note = ""
-
 ["test_embedded_lifecycle.py::test_a_stuck_handler_holds_up_its_group_only"]
 area = "delivery"
 why = "not wired"
