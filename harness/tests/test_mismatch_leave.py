@@ -275,8 +275,8 @@ async def test_the_limit_counts_from_the_report_through_a_restart(
     await c.proxy.cut()
     await c.proxy.wait_no_sessions()
     await _leave(c, gid, "mismatch")
-    await cluster.advance(DAY // 2)
     await c.stop()
+    await cluster.advance(DAY // 2)
     await c.start(offline=True)
     assert _leave_state(c, gid) == "pending"
     await cluster.advance(DAY // 2 - 60)
