@@ -5,34 +5,60 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::Node;
+use tokio::sync::watch;
+
 use super::deliveries::DELIVERABLE_WAIT;
+use super::{Node, lock};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::retention::HANDLED_KEEP;
 use crate::store::queue;
+
+/// A call counted while it lives, off the count however it ends.
+struct Counted<'a>(&'a watch::Sender<usize>);
+
+impl<'a> Counted<'a> {
+    fn new(calls: &'a watch::Sender<usize>) -> Self {
+        calls.send_modify(|n| *n += 1);
+        Self(calls)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// One transaction of the node's store for a host's in-process agent,
     /// waiting at most `limit` for the store: the call is made on the host's
     /// event loop.
     ///
-    /// It is answered while the node stops, until the databases close: the
-    /// stop waits for the handlers still running, and what one finished
-    /// meanwhile has to be recorded, or it is handed over again after the
-    /// next start. (A delivery's check is refused from the stop's start
+    /// It is answered while the node stops, until the stop takes the
+    /// databases: the stop waits for the handlers still running, and what one
+    /// finished meanwhile has to be recorded, or it is handed over again
+    /// after the next start. The stop then waits for the calls that have the
+    /// databases, so once it returns none holds the data directory. (A delivery's check is refused from the stop's start
     /// instead, [`Node::deliverable`]: nothing new is handed over then.)
     pub(crate) fn host_tx<R>(
         self: &Arc<Self>,
         limit: Duration,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        // Counted, if the stop hasn't begun, so the stop waits for it; after
-        // that the databases it holds here stay open until it is done.
-        let _tracked = self.track();
-        let databases = self
-            .databases()
-            .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
-        databases.store().transaction_within(limit, f)
+        // Counted under the lock the stop takes the databases under: it
+        // either sees this call, or this call finds them gone.
+        let (counted, databases) = {
+            let open = lock(&self.databases);
+            let databases = open
+                .clone()
+                .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
+            (Counted::new(&self.host_calls), databases)
+        };
+        let done = databases.store().transaction_within(limit, f);
+        // Let go of before the call is off the count (as an unwind does).
+        drop(databases);
+        drop(counted);
+        done
     }
 
     /// Whether a handler finished with `key` (`Store.handled_has`).
@@ -60,6 +86,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Waker};
+
     use super::*;
     use crate::node::test_support::{node, open_at};
     use crate::platform::{FakeClock, Storage as _, TokioTimer};
@@ -140,5 +168,49 @@ mod tests {
         holder.join().unwrap();
         assert!(!node.handled_has("m1").unwrap());
         node.stop().await;
+    }
+
+    /// A call that came while the node stops, from another thread, holds the
+    /// stop until it is done: once the stop returns, the data directory is
+    /// free to be opened again. The stop refuses new calls before it waits,
+    /// so calls that keep coming can't hold it.
+    #[tokio::test]
+    async fn a_stop_waits_for_a_call_that_came_meanwhile_and_takes_no_more() {
+        let (dir, node, _) = node();
+        let node = Arc::new(node);
+        let handler = node.track().unwrap();
+        let mut stop = Box::pin(node.stop());
+        let mut waiting = |why: &str| {
+            let polled = stop.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_pending(), "it waits for {why}");
+        };
+        waiting("the handler");
+
+        let (entered, inside) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let call = std::thread::spawn({
+            let node = Arc::clone(&node);
+            move || {
+                node.host_tx(DELIVERABLE_WAIT, |tx| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    queue::handled_add(tx, "m1", HANDLED_KEEP)
+                })
+            }
+        });
+        inside.recv().unwrap();
+        drop(handler);
+        waiting("the call");
+        assert!(node.handled_add("m2").is_err(), "and takes no more");
+
+        release.send(()).unwrap();
+        call.join().unwrap().unwrap();
+        stop.await;
+        // The node is still held here, as a host may hold it.
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let again = Arc::new(open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap());
+        assert!(again.handled_has("m1").unwrap());
+        assert!(!again.handled_has("m2").unwrap());
+        again.stop().await;
     }
 }
