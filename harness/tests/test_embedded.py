@@ -25,7 +25,7 @@ from agentconnect.adapter import OutboundSend, RecordingAdapter
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
-from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
+from agentconnect.runtime import ApiError, NodeAgentApi, NodeRuntime, Options
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
@@ -37,7 +37,8 @@ from agentconnect_sdk import (
     Group,
     Message,
 )
-from agentconnect_sdk.embedded import EmbeddedHost
+from agentconnect_sdk.embedded import EmbeddedHost, HandledIds
+from agentconnect_sdk.models import idempotency_key
 
 # The peers; the agent here is always embedded.
 pytestmark = pytest.mark.hosts("daemon")
@@ -141,7 +142,7 @@ async def test_agent_code_has_no_way_to_the_human_operations(
     await cluster.invite(agent, peer, gid)
 
     # No SDK or runtime surface names a human operation.
-    for surface in (AgentConnect, Group, AgentApi, EmbeddedHost, Runtime):
+    for surface in (AgentConnect, Group, NodeAgentApi, EmbeddedHost, NodeRuntime):
         public = [n for n, _ in inspect.getmembers(surface) if not n.startswith("_")]
         assert not [n for n in public if any(w in n for w in HUMAN_ONLY)], surface
 
@@ -329,6 +330,66 @@ async def pair(cluster: Cluster) -> tuple[Node, Node, str]:
     b = await cluster.node("b", host="embedded")
     await cluster.invite(a, b, gid)
     return a, b, gid
+
+
+class FailingWrites:
+    """The runtime's handled ids, whose writes fail while ``down``."""
+
+    down = False
+
+    def __init__(self, ids: HandledIds) -> None:
+        self._ids = ids
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._ids
+
+    def add(self, key: str) -> None:
+        if FailingWrites.down:
+            msg = "the database is busy"
+            raise RuntimeError(msg)
+        self._ids.add(key)
+
+
+async def test_a_message_not_recorded_as_handled_is_recorded_with_the_next(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's database fails just as a handler finishes: the message
+    holds up nothing after it, and once the database works again it is
+    recorded there, for the next run of the agent."""
+    a, b, gid = await pair(cluster)
+    sdk = sdk_of(b)
+    real = NodeRuntime.handled.fget
+    assert real is not None
+    monkeypatch.setattr(NodeRuntime, "handled", property(lambda rt: FailingWrites(real(rt))))
+    monkeypatch.setattr(FailingWrites, "down", False)
+    calls: list[Message] = []
+
+    @sdk.on_message
+    async def handle(msg: Message, _group: Group) -> None:
+        calls.append(msg)
+        FailingWrites.down = msg.raw_text == "one"
+
+    def recorded() -> list[bool]:
+        keys = [
+            idempotency_key(
+                {
+                    "msg_id": m.msg_id,
+                    "group": {"id": gid},
+                    "sender": {"identity": m.sender.identity},
+                }
+            )
+            for m in calls
+        ]
+        return [key in b.runtime.handled for key in keys]
+
+    await a.send(gid, {"text": "one"})
+    await b.wait(lambda: len(calls) == 1)
+    await a.send(gid, {"text": "two"})
+    await advance_until(cluster.advance, 300, lambda: len(calls) == 2)
+    await b.wait(lambda: recorded() == [True, True])
+    await b.restart()
+    assert recorded() == [True, True]
+    assert [m.raw_text for m in calls] == ["one", "two"]
 
 
 async def test_a_failing_handler_is_retried_like_a_failing_webhook(
