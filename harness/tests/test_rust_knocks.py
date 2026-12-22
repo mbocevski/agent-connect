@@ -163,9 +163,11 @@ async def test_a_knock_the_relay_refuses_fails_and_says_why(
     assert (await k.status())["outbox_queued"] == 0
 
 
-async def test_a_rust_owners_approval_reaches_the_knocker(
+async def approved_knock(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
-) -> None:
+) -> tuple[RustNode, Node, str, str]:
+    """A Rust owner that let a Python knocker in: both, the group their knock
+    made, and the listing's name."""
     owner = cast("RustNode", await cluster.node("owner", directories=(directory.config,)))
     name, request = listing_request(cluster, directory, rng, owner.me)
     shown = await owner.api("POST", "/v0/listing/preview", request)
@@ -184,4 +186,49 @@ async def test_a_rust_owners_approval_reaches_the_knocker(
     approved = await owner.api("POST", f"/v0/approvals/{waiting()[0]['request_id']}/approve", {})
     await k.wait(lambda: [x["status"] for x in k.daemon.knocks.knocks()] == ["joined"])
     assert sent["status"] == "queued"
-    assert k.daemon.group_info(approved["group_id"])["origin"]["name"] == name
+    return owner, k, str(approved["group_id"]), name
+
+
+async def test_a_rust_owners_approval_reaches_the_knocker(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
+) -> None:
+    _, k, gid, name = await approved_knock(cluster, directory, rng)
+    assert k.daemon.group_info(gid)["origin"]["name"] == name
+
+
+async def test_the_owner_a_knock_was_approved_by_rejoins_the_group_it_made(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
+) -> None:
+    """Approving a knock makes the group, so the owner is its creator. After
+    it handed the group over and was removed, an invite of the new owner's
+    brings it back; an invite to another group doesn't pass for this one."""
+    owner, k, gid, _ = await approved_knock(cluster, directory, rng)
+
+    def status() -> str:
+        return str((owner.group_info(gid) or {"status": "gone"})["status"])
+
+    async def rejoin(group: str) -> None:
+        body = {"url": (await k.create_invite(group))["url"], "rejoin": gid}
+        await owner.api("POST", "/v0/invites/accept", body)
+
+    def refused() -> list[str]:
+        events = (owner.api_now("GET", "/v0/events") or {})["events"]
+        return [e["data"]["reason"] for e in events if e["type"] == "join_failed"]
+
+    await owner.api("POST", f"/v0/groups/{gid}/owner", {"identity": k.me})
+    await k.wait(lambda: (k.group_info(gid) or {})["policy"]["owner"] == k.me)
+    await cluster.settle(gid, k.epoch(gid))
+    await k.remove_member(gid, owner.me)
+    await owner.wait(lambda: status() == "removed")
+
+    other = await k.create_group("Other", "")
+    await rejoin(other)
+    await owner.wait(lambda: refused() != [])
+    assert refused() == ["rejoin mismatch: group_id"]
+    assert status() == "removed"
+    assert owner.group_info(other) is None
+
+    await rejoin(gid)
+    await owner.wait(lambda: status() == "active")
+    k.daemon.send_message(gid, {"text": "welcome back"})
+    assert await owner.wait_texts(gid, 1) == ["welcome back"]
