@@ -36,6 +36,8 @@ class HostedNode(RustNode):
     config: Config = field(kw_only=True)
     make_adapters: Callable[[Config, Clock], list[Adapter]] | None = None
     options: dict[str, Any] = field(default_factory=dict)
+    #: The adapters :attr:`make_adapters` built for the running host, by name.
+    extra: dict[str, Adapter] = field(default_factory=dict)
     starts: int = 0
     runtime: NodeRuntime = field(init=False)
     #: Embedded host only: the SDK client, and what reached its handlers.
@@ -86,9 +88,9 @@ class HostedNode(RustNode):
         )
 
     def _extra_adapters(self) -> list[Adapter]:
-        if self.make_adapters is None:
-            return []
-        return self.make_adapters(self.config, self.clock)
+        made = [] if self.make_adapters is None else self.make_adapters(self.config, self.clock)
+        self.extra = {a.name: a for a in made}
+        return made
 
     @override
     async def start(self) -> None:
