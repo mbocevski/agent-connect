@@ -191,6 +191,12 @@ pub struct DeliveryQueue<M: Timer> {
     /// Each leased row's holder, by its seq: shared with the forget a
     /// withdrawal leaves to run after its step commits.
     holders: Arc<Mutex<HashMap<i64, Holder>>>,
+    /// Held by a take from reading which rows are leased until it has leased
+    /// its own, and by an ack from ending the lease until its rows are gone:
+    /// both run on several threads, and no row is to be offered in between.
+    /// Taken before the store's transaction, never inside one, and never
+    /// held over a wait.
+    picking: Mutex<()>,
     changed: Notify,
     closed: AtomicBool,
     waiting: AtomicUsize,
@@ -217,6 +223,7 @@ impl<M: Timer> DeliveryQueue<M> {
             rng,
             store: Mutex::new(None),
             holders: Arc::default(),
+            picking: Mutex::default(),
             changed: Notify::new(),
             closed: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
@@ -410,29 +417,8 @@ impl<M: Timer> DeliveryQueue<M> {
                 return Ok(Batch::empty());
             }
             let now = self.now();
-            let skip = self.leased(now);
-            let group = ask.group.as_deref();
-            let picked = self.tx(|tx| self.pick(&*tx, group, limit, ask.addressed_only, &skip))?;
-            if let Some((rows, more)) = picked {
-                let holder = Holder {
-                    token: self.token()?,
-                    ends: now + LEASE_SECS,
-                };
-                let mut holders = lock(&self.holders);
-                for (seq, _) in &rows {
-                    holders.insert(*seq, holder.clone());
-                }
-                return Ok(Batch {
-                    lease: holder.token,
-                    items: rows
-                        .into_iter()
-                        .map(|(delivery_id, payload)| Taken {
-                            delivery_id,
-                            payload,
-                        })
-                        .collect(),
-                    more,
-                });
+            if let Some(batch) = self.lease(ask, limit, now)? {
+                return Ok(batch);
             }
             if now >= deadline {
                 return Ok(Batch::empty());
@@ -464,17 +450,51 @@ impl<M: Timer> DeliveryQueue<M> {
         self.leased(self.now())
     }
 
-    /// The ids of `delivery_ids` that `lease` holds (`_held`).
-    fn held(&self, lease: &str, delivery_ids: &[i64]) -> Vec<i64> {
+    /// Pick what a take gets at `now` and lease it, as one step among the
+    /// takes and acks; `None` when it has to wait.
+    fn lease(&self, ask: &Ask, limit: usize, now: f64) -> Result<Option<Batch>, QueueError> {
+        let _picking = lock(&self.picking);
+        let skip = self.leased(now);
+        let group = ask.group.as_deref();
+        let picked = self.tx(|tx| self.pick(&*tx, group, limit, ask.addressed_only, &skip))?;
+        let Some((rows, more)) = picked else {
+            return Ok(None);
+        };
+        let holder = Holder {
+            token: self.token()?,
+            ends: now + LEASE_SECS,
+        };
+        let mut holders = lock(&self.holders);
+        for (seq, _) in &rows {
+            holders.insert(*seq, holder.clone());
+        }
+        Ok(Some(Batch {
+            lease: holder.token,
+            items: rows
+                .into_iter()
+                .map(|(delivery_id, payload)| Taken {
+                    delivery_id,
+                    payload,
+                })
+                .collect(),
+            more,
+        }))
+    }
+
+    /// End `lease`'s hold on those of `delivery_ids` it holds (`_held`), in
+    /// one step: a row leased again meanwhile is the next holder's. The ids
+    /// it held.
+    fn let_go(&self, lease: &str, delivery_ids: &[i64]) -> Vec<i64> {
         if lease.is_empty() {
             return Vec::new();
         }
-        let holders = lock(&self.holders);
-        delivery_ids
-            .iter()
-            .copied()
-            .filter(|d| holders.get(d).is_some_and(|h| h.token == lease))
-            .collect()
+        let mut holders = lock(&self.holders);
+        let mut held = delivery_ids.to_vec();
+        held.retain(|d| holders.get(d).is_some_and(|h| h.token == lease));
+        for d in &held {
+            holders.remove(d);
+        }
+        held
     }
 
     /// Take messages off the queue (a call returned them) and remember
@@ -486,13 +506,8 @@ impl<M: Timer> DeliveryQueue<M> {
     ///
     /// [`QueueError`]: no store, or the store's failure.
     pub fn ack(&self, lease: &str, delivery_ids: &[i64]) -> Result<Vec<i64>, QueueError> {
-        let held = self.held(lease, delivery_ids);
-        {
-            let mut holders = lock(&self.holders);
-            for d in &held {
-                holders.remove(d);
-            }
-        }
+        let _picking = lock(&self.picking);
+        let held = self.let_go(lease, delivery_ids);
         self.tx(|tx| {
             let mut done = Vec::new();
             for d in &held {
@@ -507,13 +522,7 @@ impl<M: Timer> DeliveryQueue<M> {
     /// End `lease`'s hold early (`release`): the messages are queued again
     /// for any waiter. Ids it doesn't hold are left alone.
     pub fn release(&self, lease: &str, delivery_ids: &[i64]) {
-        let held = self.held(lease, delivery_ids);
-        {
-            let mut holders = lock(&self.holders);
-            for d in &held {
-                holders.remove(d);
-            }
-        }
+        self.let_go(lease, delivery_ids);
         self.changed.notify_waiters();
     }
 }
