@@ -238,6 +238,10 @@ class A2AAdapter:
 
     # The restricted tier's agent (ADR-007 Decision 6): its groups only.
     restricted = False
+    #: The local agent answers a message when it is done with it, however long
+    #: that takes; what else a delivery asks of it has a limit of its own. The
+    #: runtime's handler timeout would send the agent the message again.
+    times_deliveries = True
 
     def __init__(self, options: A2AOptions, name: str = "a2a", *, restricted: bool = False) -> None:
         self.name = name
@@ -764,9 +768,9 @@ class A2AAdapter:
         msg, tries = self._cancel_tries.get(d.group_id, ("", 0))
         key = message_id(d)
         tries = tries if msg == key else 0
-        if tries >= allowed:  # the handler timeout cut the last one off
+        if tries >= allowed:  # the last one was cut off, by a stop, say
             return self._cancel_given_up(d, tries)
-        # Counted before the call, which the handler timeout may cut off.
+        # Counted before the call, which a stop may cut off.
         self._cancel_tries[d.group_id] = (key, tries + 1)
         try:
             async with asyncio.timeout(CANCEL_TIMEOUT):

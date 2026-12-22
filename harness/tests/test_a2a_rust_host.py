@@ -4,12 +4,16 @@ tasks, the seen set) in the node's store."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
 import httpx
 import pytest
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events import EventQueue
 from a2a.types import Message, Part, Role, SendMessageRequest
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
@@ -21,7 +25,7 @@ from agentconnect_harness.a2a_agents import (
     a2a_node,
     a2a_of,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.rust_node import RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -207,4 +211,71 @@ async def test_a_local_client_asks_a_group_through_the_rust_node(cluster: Cluste
         assert reply.message.parts[0].text.endswith("echo hello")
         assert cast("Any", reply.message.metadata)["sender"] == b.me
     finally:
+        await agent.stop()
+
+
+#: The node's limit on the SDK's handlers, in seconds of its clock.
+LIMIT = 10
+#: Real seconds a stop may take here; it has nothing to wait for.
+STOP = 5
+
+
+async def _long_past_the_limit(cluster: Cluster, again: Callable[[], bool]) -> None:
+    """Four times the limit, or until the message comes ``again``. Each step
+    gives the node's own timers time to act."""
+    waited = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal waited
+        waited += seconds
+        await cluster.advance(seconds)
+
+    await advance_until(advance, LIMIT, lambda: again() or waited >= 4 * LIMIT)
+
+
+class Slow(AgentExecutor):
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.first, self.done = asyncio.Event(), asyncio.Event()
+
+    @override
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        assert context.message is not None
+        self.asked.append(context.message.message_id)
+        self.first.set()
+        await self.done.wait()
+        reply = Message(role=Role.ROLE_AGENT, message_id="r1", parts=[Part(text="done")])
+        await event_queue.enqueue_event(reply)
+
+    @override
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        raise NotImplementedError
+
+
+async def test_a_slow_a2a_agent_gets_a_message_once_unless_stopped(cluster: Cluster) -> None:
+    executor = Slow()
+    agent = AgentServer(executor, "slow")
+    await agent.start()
+    try:
+        a = await cluster.node("a", host="daemon")
+        b = await a2a_node(cluster, "b", agent, sdk_handler_timeout=LIMIT)
+        gid = await a.create_group("Trip", "Plan the offsite")
+        await a.idle()
+        await cluster.invite(a, b, gid)
+        asked = Message(role=Role.ROLE_USER, message_id="m1", parts=[Part(text="take your time")])
+        await a.send(gid, convert.to_json(asked), to=[b.me])
+        await asyncio.wait_for(executor.first.wait(), WAIT)
+        await _long_past_the_limit(cluster, lambda: len(executor.asked) > 1)
+        await asyncio.wait_for(b.stop(), STOP)
+        assert len(executor.asked) == 1
+        executor.done.set()
+        await b.start()
+        await a.adapter.wait_for(
+            lambda: any(d.kind == "a2a.message" for d in a.adapter.deliveries), WAIT
+        )
+        # The same id, by which the agent can tell that it is a repeat.
+        assert len(executor.asked) == 2
+        assert len(set(executor.asked)) == 1
+    finally:
+        executor.done.set()
         await agent.stop()

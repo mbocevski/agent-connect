@@ -234,8 +234,7 @@ but doesn't answer the cancel within 10 seconds, or answers with HTTP 408,
 so it doesn't hold up the group's later messages, and sends the group's next
 cancels once each, until the agent answers one. It logs
 `a2a_cancel_given_up`, and the requester isn't told: its task is not
-canceled, and no message kind says so. With `sdk.handler_timeout_secs` under
-10, that limit ends each try instead.
+canceled, and no message kind says so.
 
 ### Agent Cards and signatures
 
@@ -451,9 +450,15 @@ Deliveries are in order within each group, and groups don't wait for each
 other: while the agent is unreachable, later deliveries in that group wait,
 and other groups' calls go on.
 
+The daemon sets no limit on how long the agent takes to answer a message:
+`webhook.timeout_secs` and `sdk.handler_timeout_secs` don't apply to it. Until
+the agent's first answer, which is at once for one that streams, the group's
+later messages to this adapter wait.
+
 Stopping the daemon cancels calls to the agent that are still running and
 stops the facade, even if the daemon is interrupted again while the adapter
-closes.
+closes. A message the agent hadn't answered yet comes again after the next
+start, with the same `messageId`.
 
 ## Limits
 
