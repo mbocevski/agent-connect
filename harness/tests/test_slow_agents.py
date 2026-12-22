@@ -5,6 +5,7 @@ that limit is for the SDK's handlers and for events. A webhook has
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 
 import httpx
@@ -16,6 +17,8 @@ from agentconnect.webhook import WebhookAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, advance_until
 
 LIMIT = 10
+#: Real seconds a stop may take here; it has nothing to wait for.
+STOP = 5
 
 
 async def _long_past_the_limit(cluster: Cluster, again: Callable[[], bool]) -> None:
@@ -31,7 +34,7 @@ async def _long_past_the_limit(cluster: Cluster, again: Callable[[], bool]) -> N
     await advance_until(advance, LIMIT, lambda: again() or waited >= 4 * LIMIT)
 
 
-async def test_a_slow_webhook_gets_a_message_once(cluster: Cluster) -> None:
+async def test_a_slow_webhook_gets_a_message_once_unless_stopped(cluster: Cluster) -> None:
     asked: list[bytes] = []
     first, done = asyncio.Event(), asyncio.Event()
 
@@ -56,6 +59,14 @@ async def test_a_slow_webhook_gets_a_message_once(cluster: Cluster) -> None:
     await a.send(gid, {"text": "take your time"}, to=[b.me])
     await asyncio.wait_for(first.wait(), WAIT)
     await _long_past_the_limit(cluster, lambda: len(asked) > 1)
-    done.set()
-    await b.idle()
+    # A stop ends it at once, not after a limit: the clock stands still. The
+    # message wasn't answered, so it comes again after the start.
+    await asyncio.wait_for(b.stop(), STOP)
     assert len(asked) == 1
+    done.set()
+    first.clear()
+    await b.start()
+    await asyncio.wait_for(first.wait(), WAIT)
+    await b.idle()
+    assert len(asked) == 2
+    assert len({json.loads(body)["msg_id"] for body in asked}) == 1

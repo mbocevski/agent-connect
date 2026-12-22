@@ -586,7 +586,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "How long a handler may run (1 to 3600): the embedded SDK's message and event "
         "handlers, and every adapter's hand-over of an event. A handler still running "
         "then is cancelled and the delivery or event retried with backoff, as for a "
-        "webhook that timed out. Allow for a slow model call.",
+        "webhook that timed out. Allow for a slow model call. A message handed to a "
+        "webhook has `webhook.timeout_secs` instead, and one handed to a local A2A "
+        "agent has no limit ([adapters/a2a.md](adapters/a2a.md)).",
     ),
     ConfigKey(
         "sse.retention_secs",
