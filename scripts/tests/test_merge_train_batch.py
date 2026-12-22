@@ -529,7 +529,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     origin = tmp_path / "origin.git"
     repo = tmp_path / "repo"
     env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("GIT_") and k != "CARGO_TARGET_DIR"
+        },
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "GIT_CONFIG_GLOBAL": str(gitconfig),
         "GIT_CONFIG_NOSYSTEM": "1",
