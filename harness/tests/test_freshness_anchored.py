@@ -10,33 +10,44 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import Frame, RelayProxy
+from agentconnect_harness.rust_node import ApiCallError
 
-from .test_freshness import FRESHNESS, T, events, stale, tick
+from .test_freshness import FRESHNESS, T, members, said, stale, tick
 
 Proxy = Callable[[Node], RelayProxy]
 
+pytestmark = pytest.mark.rust_wired
 
-def problem(node: Node, gid: str) -> dict[str, Any] | None:
-    group = node.daemon.store.group(gid)
-    assert group is not None
-    return node.daemon.freshness.anchor_problem(group)
+
+async def told(node: Node, gid: str, reason: str) -> dict[str, Any]:
+    """What the human of ``node`` is told once its anchor makes the group
+    stale for ``reason``."""
+
+    def found() -> list[dict[str, Any]]:
+        return [d for d in node.human_events(gid, "group_stale") if d["reason"] == reason]
+
+    await node.wait(lambda: bool(found()))
+    return found()[-1]
 
 
 async def _anchored(cluster: Cluster) -> tuple[list[Node], str, str]:
-    nodes, fleet = await cluster.group(4)
-    s, h, d1, _d2 = nodes
+    s = await cluster.node(serve_api=True)
+    nodes = [s, *[await cluster.node() for _ in range(3)]]
+    _, h, d1, d2 = nodes
+    fleet = await s.create_group("Fleet", "Every device")
+    for n in (h, d1, d2):
+        await cluster.invite(s, n, fleet)
     epoch = s.epoch(fleet)
-    s.daemon.change_policy(fleet, {"freshness": FRESHNESS})
+    await s.change_policy(fleet, {"freshness": FRESHNESS})
     await cluster.settle(fleet, epoch + 1)
-    gid = s.daemon.create_group("Host", "The host and its devices")
+    gid = await s.create_group("Host", "The host and its devices")
     await s.idle()
     for n in (h, d1):
         await cluster.invite(s, n, gid)
     epoch = s.epoch(gid)
-    s.daemon.change_policy(gid, {"freshness": {"anchor": fleet, "identities": 2}})
+    await s.change_policy(gid, {"freshness": {"anchor": fleet, "identities": 2}})
     await cluster.settle(gid, epoch + 1)
     await tick(cluster, nodes, fleet, T)
     for n in nodes:
@@ -51,11 +62,14 @@ def _commits_of(group_id: str) -> Callable[[Frame], bool]:
 
 async def test_an_anchored_group_is_fresh_with_its_anchor(cluster: Cluster) -> None:
     """It sends no beacons of its own, and is fresh while the anchor is."""
-    nodes, _fleet, gid = await _anchored(cluster)
+    nodes, fleet, gid = await _anchored(cluster)
     h = nodes[1]
-    assert problem(h, gid) is None
-    assert h.daemon.freshness.next_beacon(gid) is None
-    h.daemon.send_message(gid, {"text": "fresh"})
+    sent = len(h.proxy.delivered)
+    await tick(cluster, nodes, fleet, 2 * T)
+    kinds = [f["env"]["kind"] for f in h.proxy.delivered[sent:] if f["env"]["group_id"] == gid]
+    assert kinds == [], "no beacon in the group itself"
+    assert not stale(h, gid)
+    await h.send(gid, {"text": "fresh"})
     assert await nodes[2].wait_texts(gid, 1) == ["fresh"]
 
 
@@ -64,24 +78,18 @@ async def test_a_removal_withheld_in_the_group_but_not_the_anchor_makes_it_stale
 ) -> None:
     """d1 goes from A first, then from G; the relay shows h A's removal and
     withholds G's. h's rosters differ: G is stale, naming d1's instance."""
-    (s, h, d1, d2), fleet, gid = await _anchored(cluster)
+    (s, h, d1, _d2), fleet, gid = await _anchored(cluster)
     malicious_relay(h).drop_deliveries(_commits_of(gid))
-    s.daemon.groups.remove_member(fleet, d1.me)
-    await h.wait(lambda: d1.me not in {m.identity for m in h.daemon.store.members(fleet)})
-    s.daemon.groups.remove_member(gid, d1.me)
-    await s.wait(lambda: d1.me not in {m.identity for m in s.daemon.store.members(gid)})
-    assert d1.me in {m.identity for m in h.daemon.store.members(gid)}
+    await s.remove_member(fleet, d1.me)
+    await h.wait(lambda: d1.me not in members(h, fleet))
+    await s.remove_member(gid, d1.me)
+    await s.wait(lambda: d1.me not in members(s, gid))
+    assert d1.me in members(h, gid)
     await h.wait(lambda: stale(h, gid))
-    found = problem(h, gid)
-    assert found is not None
-    assert found["reason"] == "missing_from_anchor"
+    found = await told(h, gid, "missing_from_anchor")
     assert [m["identity"] for m in found["missing"]] == [d1.me]
-    sent = await h.runtime.agent.send(gid, text="not for d1")
+    sent = await said(h, gid, "not for d1")
     assert sent.get("stale") is True
-    await tick(cluster, [s, h, d2], fleet, T)
-    await h.wait(
-        lambda: any(e["data"]["reason"] == "missing_from_anchor" for e in events(h, "group_stale"))
-    )
 
 
 async def test_both_removals_withheld_make_the_anchor_stale_and_the_group_too(
@@ -90,15 +98,11 @@ async def test_both_removals_withheld_make_the_anchor_stale_and_the_group_too(
     """The relay withholds from h everything s and d2 send: h stays in the
     old epochs of both groups, hears too few in A, and so G is stale too."""
     (s, h, d1, d2), fleet, gid = await _anchored(cluster)
-    malicious_relay(h).drop_deliveries(
-        lambda env: env.get("sender") in {s.daemon.mailbox, d2.daemon.mailbox}
-    )
+    malicious_relay(h).drop_deliveries(lambda env: env.get("sender") in {s.mailbox, d2.mailbox})
     await tick(cluster, [s, h, d1, d2], fleet, 3 * T)
     await h.wait(lambda: stale(h, fleet))
     await h.wait(lambda: stale(h, gid))
-    found = problem(h, gid)
-    assert found is not None
-    assert found["reason"] == "anchor_stale"
+    await told(h, gid, "anchor_stale")
 
 
 async def test_lowering_the_anchors_k_below_n_makes_the_group_stale(cluster: Cluster) -> None:
@@ -106,15 +110,11 @@ async def test_lowering_the_anchors_k_below_n_makes_the_group_stale(cluster: Clu
     human hears why."""
     (s, h, _d1, _d2), fleet, gid = await _anchored(cluster)
     epoch = s.epoch(fleet)
-    s.daemon.change_policy(fleet, {"freshness": {"interval": T, "identities": 1}})
+    await s.change_policy(fleet, {"freshness": {"interval": T, "identities": 1}})
     await cluster.settle(fleet, epoch + 1)
     await h.wait(lambda: stale(h, gid))
-    found = problem(h, gid)
-    assert found is not None
-    assert (found["reason"], found["anchor_k"], found["needed"]) == ("anchor_below", 1, 2)
-    await h.wait(
-        lambda: any(e["data"]["reason"] == "anchor_below" for e in events(h, "group_stale"))
-    )
+    found = await told(h, gid, "anchor_below")
+    assert (found["anchor_k"], found["needed"]) == (1, 2)
 
 
 async def test_an_instance_in_the_group_but_not_the_anchor_makes_it_stale(
@@ -126,20 +126,20 @@ async def test_an_instance_in_the_group_but_not_the_anchor_makes_it_stale(
     e = await cluster.node("e")
     await cluster.invite(s, e, gid, approve=False)
     await h.wait(lambda: stale(h, gid))
-    found = problem(h, gid)
-    assert found is not None
+    found = await told(h, gid, "missing_from_anchor")
     assert [m["identity"] for m in found["missing"]] == [e.me]
 
 
 async def test_an_anchor_that_is_the_group_or_anchored_is_refused(cluster: Cluster) -> None:
     (s, _h, _d1, _d2), fleet, gid = await _anchored(cluster)
-    for anchor, why in ((gid, "the group"), (gid, "anchored")):
-        target = fleet if why == "anchored" else gid
-        with pytest.raises(DaemonError) as e:
-            s.daemon.freshness.anchor_warning(target, {"freshness": {"anchor": anchor}})
-        assert e.value.code == "bad_request"
-    other = s.daemon.create_group("Elsewhere", "No freshness")
+    anchored = {"freshness": {"anchor": gid, "identities": 2}}
+    for target in (gid, fleet):  # itself, and one that is anchored
+        with pytest.raises(ApiCallError) as e:
+            await s.api("POST", f"/v0/groups/{target}/policy", anchored)
+        assert (e.value.status, e.value.body["code"]) == (400, "bad_request")
+    other = await s.create_group("Elsewhere", "No freshness")
     await s.idle()
-    warning = s.daemon.freshness.anchor_warning(gid, {"freshness": {"anchor": other}})
-    assert warning is not None
-    assert "no freshness" in warning
+    answer = await s.api(
+        "POST", f"/v0/groups/{gid}/policy", {"freshness": {"anchor": other, "identities": 2}}
+    )
+    assert "no freshness" in answer["warning"]

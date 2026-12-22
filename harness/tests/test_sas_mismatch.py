@@ -15,7 +15,7 @@ from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingA
 from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
 from agentconnect.relay import unb64
 from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
-from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of, status
+from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
@@ -34,26 +34,32 @@ def _members(node: Node, gid: str) -> set[str]:
     return {m["identity"] for m in _info(node, gid)["members"]}
 
 
-# The fork is shown by each member's view fingerprint.
-@pytest.mark.rust_pending("a rust node's view fingerprint isn't readable yet")
-async def test_a_mismatch_leaves_and_alerts(group: GroupFixture, malicious_relay: Proxy) -> None:
+async def _make_admin(cluster: Cluster, owned: Node, member: Node, gid: str) -> None:
+    epoch = owned.epoch(gid)
+    assert await owned.set_role(gid, member.me, "admin") == "committing"
+    await cluster.settle(gid, epoch + 1)
+
+
+async def test_a_mismatch_leaves_and_alerts(
+    cluster: Cluster, group: GroupFixture, malicious_relay: Proxy
+) -> None:
     (a, _b, c), gid = await group(3)
+    await _make_admin(cluster, a, c, gid)  # c's human may commit
     # A fork: c's next commit reaches only c, so c's code differs.
     malicious_relay(c).fork_own_commits()
-    c.daemon.update(gid)
+    assert await c.change_policy(gid, {"floor": "moderated"}) == "committing"
     await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)
     assert c.state(gid) != a.state(gid)
     epoch = c.epoch(gid)
     # "Differ" is always accepted (SPEC 11.5), for an unknown run too.
-    assert await c.daemon.sas_mismatch(gid, "no-such-run") == "left"
+    assert await c.sas_mismatch(gid, "no-such-run") == {"status": "left"}
     await c.wait(lambda: bool(c.adapter.of_type("sas_mismatch")))
     (alert,) = c.adapter.of_type("sas_mismatch")
     assert alert.data == {"epoch": epoch, "run": "no-such-run"}
-    assert "sas" not in alert.data
-    assert status(c, gid) == "left"
-    assert c.daemon.group_info(gid)["out_of_sync_reason"] == "sas_mismatch"
-    with pytest.raises(DaemonError):
-        c.daemon.send_message(gid, {"text": "gone"})
+    assert _info(c, gid)["status"] == "left"
+    assert _info(c, gid)["out_of_sync_reason"] == "sas_mismatch"
+    with pytest.raises((DaemonError, ApiCallError)):
+        await c.send(gid, {"text": "gone"})
 
 
 async def test_a_non_owner_mismatch_removes_its_leaf(cluster: Cluster, group: GroupFixture) -> None:
@@ -87,20 +93,13 @@ async def test_the_owner_hands_over_then_deletes(cluster: Cluster, group: GroupF
     assert _info(b, gid)["status"] == _info(c, gid)["status"] == "active"
 
 
-# The admin is named through a policy change.
-@pytest.mark.rust_pending("the policy change needs a helper on both node kinds")
-async def test_the_owner_hands_over_to_an_admin_first(group: GroupFixture) -> None:
+async def test_the_owner_hands_over_to_an_admin_first(
+    cluster: Cluster, group: GroupFixture
+) -> None:
     # b has the lower leaf, but c is an admin: an admin takes over first.
     (a, b, c), gid = await group(3)
-    assert a.daemon.set_policy(gid, admins=[c.me]) == "committing"
-
-    def admins(n: Node) -> list[str]:
-        g = n.daemon.store.group(gid)
-        return [] if g is None else list(g.policy.get("admins", []))
-
-    for n in (a, b, c):
-        await n.wait(lambda n=n: c.me in admins(n))
-    assert await a.daemon.sas_mismatch(gid) == "left"
+    await _make_admin(cluster, a, c, gid)
+    assert await a.sas_mismatch(gid) == {"status": "left"}
     await a.wait(lambda: bool(a.adapter.of_type("sas_mismatch")))
     (alert,) = a.adapter.of_type("sas_mismatch")
     assert alert.data["transfer"] == {"new_owner": c.me, "confirmed": True}
