@@ -120,8 +120,8 @@ code they test.
 On `rust`, `Cluster.node` starts a node on the Rust runtime through
 core-py's `agentconnect_core.Node` (`agentconnect_harness/rust_node.py`).
 It gets the config tables a Python host's config gives (the node's relay
-proxy, data directory, display name and `auto_approve`), the cluster's
-seed, and a clock that starts at the cluster's and moves when
+proxy, data directory, display name, `auto_approve` and
+`sdk_handler_timeout`), the cluster's seed, and a clock that starts at the cluster's and moves when
 `Cluster.advance` moves the cluster's. It starts with its delivery queue
 as its adapter, which takes the recording adapter's place: the harness
 takes from the queue, records each message in `node.adapter.deliveries` as
