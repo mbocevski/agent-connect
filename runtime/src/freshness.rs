@@ -1070,6 +1070,24 @@ mod tests {
         assert!(h.told.lock().unwrap().is_empty());
     }
 
+    /// The timer may step after a commit stored its new member and before
+    /// freshness heard of it: the members that count are then the ones
+    /// freshness knows, not the store's.
+    #[test]
+    fn a_member_freshness_hasnt_heard_of_doesnt_count() {
+        let h = host(false);
+        let g = group(json!({"freshness": {"interval": 60, "identities": 1}}));
+        let ann = BTreeSet::from(["ac:v0:ann".to_owned()]);
+        let mut state = State::new(ann.clone(), ann.clone());
+        state.credits.insert("ac:v0:ann".into(), 1_060.0);
+        block(settle(&h, &g, &mut state, 1_000.0)).unwrap();
+        assert!(!state.stale);
+        // The store has bob already.
+        assert_eq!(identities(&h, "g").unwrap().len(), 2);
+        assert_eq!(state.countable, ann);
+        assert_eq!(countable(&h, "g").unwrap(), ann);
+    }
+
     #[test]
     fn a_store_that_fails_fails_the_beacon() {
         let h = host(true);

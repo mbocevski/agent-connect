@@ -24,8 +24,8 @@ use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
-use agentconnect_runtime::sas::label;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
+use agentconnect_runtime::sas::{BUDGET, label};
 use agentconnect_runtime::store::{MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Map, Value, json};
@@ -1162,4 +1162,128 @@ fn a_cancel_after_the_epoch_moved_on_sends_nothing() {
             .count();
         assert_eq!(cancels, usize::from(!moved), "epoch moved: {moved}");
     }
+}
+
+/// A ceremony message of `from` to the member `to`, as another client could
+/// send it: a commitment or its cancel.
+fn ceremony(from: &Side, kind: &str, to: &str, commitment: &[u8; 32]) -> Map<String, Value> {
+    let mut body = json!({"epoch": from.group.epoch(), "commitment": b64(commitment)});
+    if kind == "control.sas_commit" {
+        body["peer"] = json!(to);
+    }
+    let inner = json!({
+        "kind": kind,
+        "sender": from.identity(),
+        "instance_id": from.instance(),
+        "origin": "human",
+        "hop": 0,
+        "to": [to],
+        "body": body,
+    });
+    inner.as_object().unwrap().clone()
+}
+
+/// A reveal answering another commitment than the run's own, such as the
+/// one of an earlier run in the same epoch, is none of this run's: it goes
+/// on waiting, without a warning.
+#[test]
+fn a_reveal_answering_an_earlier_run_is_ignored() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let run_a = start(&store, &human, &mut a, &b.identity());
+    let before = (
+        view(&store, &human, &mut a, &run_a),
+        a.queued.len(),
+        a.told.len(),
+    );
+    let rng = Rng::for_test("sas-e2e/earlier-run");
+    let (earlier, nonce) = (rng.array::<32>().unwrap(), rng.array::<32>().unwrap());
+    let reveal = json!({
+        "kind": "control.sas_reveal",
+        "sender": b.identity(),
+        "instance_id": b.instance(),
+        "origin": "human",
+        "hop": 0,
+        "to": [a.identity()],
+        "body": {"epoch": b.group.epoch(), "answers": b64(&earlier), "nonce": b64(&nonce)},
+    });
+    receive(&store, &b, &mut a, reveal.as_object().unwrap());
+    assert!(a.errors.is_empty(), "{:?}", a.errors);
+    let after = (
+        view(&store, &human, &mut a, &run_a),
+        a.queued.len(),
+        a.told.len(),
+    );
+    assert_eq!(before, after);
+}
+
+/// Only what is addressed to this member counts toward a sender's budget:
+/// commitments for others, however many, don't keep one for this member
+/// out.
+#[test]
+fn commitments_for_others_dont_use_up_the_budget() {
+    let (a, mut b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let third = client("c", &clock).instance().identity().to_owned();
+    let rng = Rng::for_test("sas-e2e/budget");
+    let commit = |to: &str| {
+        let commitment = rng.array::<32>().unwrap();
+        ceremony(&a, "control.sas_commit", to, &commitment)
+    };
+    for _ in 0..2 * BUDGET {
+        receive(&store, &a, &mut b, &commit(&third));
+    }
+    assert!(b.told.is_empty());
+    let me = b.identity();
+    receive(&store, &a, &mut b, &commit(&me));
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    let told: Vec<_> = b.told.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(told, ["sas_requested"]);
+}
+
+/// A commitment names its peer twice, in the body and as the addressee; one
+/// that names two different members is malformed, and holds nothing.
+#[test]
+fn a_commitment_addressed_past_its_peer_is_ignored() {
+    let (a, mut b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let third = client("c", &clock).instance().identity().to_owned();
+    let me = b.identity();
+    let nonce = Rng::for_test("sas-e2e/past-its-peer")
+        .array::<32>()
+        .unwrap();
+    let mut commit = ceremony(&a, "control.sas_commit", &me, &nonce);
+    commit.insert("to".into(), json!([third]));
+    receive(&store, &a, &mut b, &commit);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    assert!(b.told.is_empty(), "nothing held, nobody asked");
+}
+
+/// A cancel addressed to another member doesn't drop the commitment held
+/// here.
+#[test]
+fn a_cancel_addressed_to_another_member_is_ignored() {
+    let (a, mut b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let third = client("c", &clock).instance().identity().to_owned();
+    let me = b.identity();
+    let commitment = Rng::for_test("sas-e2e/cancel-elsewhere")
+        .array::<32>()
+        .unwrap();
+    let commit = ceremony(&a, "control.sas_commit", &me, &commitment);
+    receive(&store, &a, &mut b, &commit);
+    let cancel = ceremony(&a, "control.sas_cancel", &third, &commitment);
+    receive(&store, &a, &mut b, &cancel);
+    // Still held: the same commitment again is no new request.
+    receive(&store, &a, &mut b, &commit);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    let asked = |b: &Side| b.told.iter().filter(|(k, _)| k == "sas_requested").count();
+    assert_eq!(asked(&b), 1);
+    // One addressed here drops it: then it is one.
+    let cancel = ceremony(&a, "control.sas_cancel", &me, &commitment);
+    receive(&store, &a, &mut b, &cancel);
+    receive(&store, &a, &mut b, &commit);
+    assert_eq!(asked(&b), 2);
 }
