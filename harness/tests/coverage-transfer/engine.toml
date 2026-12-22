@@ -600,6 +600,18 @@ candidates = [
 ]
 note = ""
 
+["test_daemon_failures.py::test_a_restart_goes_on_with_a_leave"]
+area = "engine"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_leave_turns.py::test_commits_without_the_leave_dont_restart_the_wait",
+    "testdata/runtime-leaves.json",
+    "harness/tests/test_join_replay.py::test_a_replay_after_a_restart_is_dropped",
+]
+note = ""
+
 ["test_daemon_failures.py::test_a_send_refused_for_now_holds_up_only_its_group"]
 area = "engine"
 why = "not wired"
@@ -777,14 +789,6 @@ candidates = [
     "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
     "harness/tests/test_api.py::test_api_errors",
 ]
-note = ""
-
-["test_daemon_failures.py::test_restart_recovers_unsent_commits_and_leaving"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
 note = ""
 
 ["test_daemon_failures.py::test_storage_full_pauses_every_group_until_the_relay_takes_messages_again"]
@@ -1723,6 +1727,18 @@ candidates = [
     "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
     "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
     "runtime/tests/node.rs::a_corrupt_row_fails_its_message_alone",
+]
+note = ""
+
+["test_fail_alone_paths.py::test_an_unreadable_journal_deletes_no_ended_group"]
+area = "engine"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/recover.rs::an_unreadable_journal_deletes_no_group",
+    "runtime/src/node/recover.rs::unreadable_groups_are_left_and_the_rest_goes_on",
+    "runtime/src/node/recover.rs::a_group_the_core_cant_delete_goes_at_the_next_start",
 ]
 note = ""
 
