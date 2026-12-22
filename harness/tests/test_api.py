@@ -726,7 +726,10 @@ async def _signalled(task: asyncio.Task[None]) -> None:
 async def test_daemon_run_serves_until_signalled(cluster: Cluster, sockdir: Path) -> None:
     lacks(cluster, NO_DAEMON_RUN)
     cfg = (await cluster.node("seed")).config.with_overrides(
-        data_dir=cluster.tmp / "run", api_socket=sockdir / "run.sock", keystore="file"
+        data_dir=cluster.tmp / "run",
+        api_socket=sockdir / "run.sock",
+        keystore="file",
+        default_adapter="none",
     )
     sock = sockdir / "run.sock"
     task = await _started(cfg)
@@ -751,6 +754,7 @@ async def test_daemon_run_starts_the_a2a_adapter(cluster: Cluster, sockdir: Path
                 data_dir=cluster.tmp / "run-a2a",
                 api_socket=sockdir / "a2a.sock",
                 keystore="file",
+                default_adapter="none",
                 a2a_local_agent_url=agent.url,
                 a2a_facade_port=port,
             )
