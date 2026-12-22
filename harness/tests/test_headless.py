@@ -7,6 +7,7 @@ stream consumer. Replies go back through the local API with the agent token.
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from collections.abc import Callable
 from pathlib import Path
@@ -612,6 +613,18 @@ async def test_every_agent_route_answers_a_hidden_group_as_an_unknown_one(
     ]
     routes += [("GET", "/v0/events?group={gid}", b""), ("GET", "/v0/deliveries?group={gid}", b"")]
     assert len(routes) > 20
+    # These refuse the empty body before they look at the group: asked again
+    # with one they take, the group is what they refuse.
+    takes: dict[str, Any] = {
+        "messages": {"body": {"text": "hi"}},
+        "floor": {"holder": None},
+        "introductions": {"identity": h.node.me},
+        "policy": {"require_verified": True},
+    }
+    for name, request in takes.items():
+        path, body = f"/v0/groups/{{gid}}/{name}", json.dumps(request).encode()
+        routes.append(("POST", path, body))
+        assert (await answer("POST", path.format(gid=unknown), body)).startswith(b"HTTP/1.1 404")
     for method, path, body in routes:
         fill = {"identity": "ac:v0:x", "run": "r1"}
         hidden = await answer(method, path.format(gid=gid, **fill), body)
