@@ -61,6 +61,7 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
     "sdk_attach_fallback": None,
     "sdk_modes": None,
     "sdk_task_followup": None,
+    "slow_agents": None,
 }
 
 
