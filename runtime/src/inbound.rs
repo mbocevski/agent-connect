@@ -37,10 +37,10 @@
 //! ordering rule) is recorded there, ported from the Python runtime's once
 //! that lands, so both runtimes keep the same rule.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentconnect_core::clock::Clock;
 use serde_json::Value;
@@ -415,11 +415,26 @@ pub async fn fail_frame<F: FrameFailing + ?Sized>(
 pub struct Counter<'a, A, C> {
     attempts: &'a A,
     clock: &'a C,
-    counted: Arc<Mutex<HashSet<String>>>,
+    counted: Counted,
 }
 
-/// What a frame has counted so far ([`Counter`]), for counters that share it.
-pub type Counted = Arc<Mutex<HashSet<String>>>;
+/// What a frame has counted so far ([`Counter`]), for counters that share
+/// it: each message's stored count, 0 for one whose count couldn't be stored
+/// or went since.
+pub type Counted = Arc<Mutex<HashMap<String, i64>>>;
+
+/// Whether delivering again what a frame counted in `counted` ends: one of
+/// its counts is stored, this handling in it, and has not passed
+/// [`MAX_ENTRY_ATTEMPTS`]. Each delivery raises such a count, so each message
+/// has at most that many. With none, nothing would ever end them.
+#[must_use]
+pub fn attempts_left(counted: &Counted) -> bool {
+    counted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .any(|n| (1..=MAX_ENTRY_ATTEMPTS).contains(n))
+}
 
 impl<A, C> std::fmt::Debug for Counter<'_, A, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -447,23 +462,22 @@ impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
 
     /// A new frame: nothing is counted for it yet.
     pub fn begin(&self) {
-        self.counted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.noted().clear();
+    }
+
+    fn noted(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        self.counted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The handlings of `key` so far, this one included. A count that
     /// can't be stored is 0: tried again.
+    #[must_use]
     pub fn count(&self, key: Option<&str>) -> i64 {
         let Some(key) = key else {
             return 0;
         };
-        let first = self
-            .counted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned());
+        // 0 until the count is stored, should storing it panic.
+        let first = self.noted().insert(key.to_owned(), 0).is_none();
         let counted = if first {
             let now = self.clock.unix_millis() / 1000;
             self.attempts
@@ -471,16 +485,21 @@ impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
         } else {
             self.attempts.count(key)
         };
-        counted.unwrap_or_else(|_| {
+        let counted = counted.unwrap_or_else(|_| {
             // The type only: the error's text may quote what it handled.
             tracing::warn!(error = "StorageError", "attempt_not_counted");
             0
-        })
+        });
+        self.noted().insert(key.to_owned(), counted);
+        counted
     }
 
     /// `key` is handled or failed alone: its count goes.
     pub fn uncount(&self, key: Option<&str>) {
         if let Some(key) = key {
+            if let Some(counted) = self.noted().get_mut(key) {
+                *counted = 0;
+            }
             // One that can't be cleared is counted again, and still fails
             // alone only past the limit.
             if self.attempts.clear(key).is_err() {

@@ -234,15 +234,51 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// [`Node::frame_done`] once what this answers is dropped, also by a
-    /// panic in the frame's handling.
+    /// panic in the frame's handling. The panic leaves the frame unhandled:
+    /// first, the node isn't caught up, as for a frame given up for now. And
+    /// it asks for a reconnect if the frame's deliveries end
+    /// ([`crate::inbound::attempts_left`]): one that is never counted, or
+    /// whose count can't be stored, would panic and reconnect for ever.
+    ///
+    /// Without a reconnect the node stays not caught up until the link next
+    /// drops, which can take long. What waits for a drain waits as long, the
+    /// leave timeouts and the fork watch too, as after a frame the node
+    /// doesn't serve.
     pub(super) fn counted_when_done(&self) -> impl Drop + '_ {
         struct Counted<'a, T: Transport + 'static, M: Timer + 'static>(&'a Node<T, M>);
         impl<T: Transport + 'static, M: Timer + 'static> Drop for Counted<'_, T, M> {
             fn drop(&mut self) {
+                // Nothing here may panic, or reach the store: a second panic
+                // while the first unwinds ends the process.
+                if std::thread::panicking() {
+                    self.0.unsettled();
+                    if crate::inbound::attempts_left(&self.0.inbound.counted) {
+                        self.0.ask_reconnect();
+                    }
+                }
                 self.0.frame_done();
             }
         }
+        // The frame before this one counts no more, should this one panic
+        // before anything is counted for it.
+        lock(&self.inbound.counted).clear();
         Counted(self)
+    }
+
+    /// A frame is left unhandled for now (`_unsettled`): the node isn't
+    /// caught up until a later drain completes.
+    fn unsettled(&self) {
+        self.inbound.caught_up.store(0, Ordering::SeqCst);
+        self.inbound
+            .gave_up
+            .store(self.link.connections(), Ordering::SeqCst);
+    }
+
+    /// Ask for a reconnect, paced ([`Node::reconnects`]), so the relay
+    /// delivers again what wasn't acked.
+    fn ask_reconnect(&self) {
+        lock(&self.inbound.reconnect).asked = true;
+        self.inbound.reconnect_wake.notify_one();
     }
 
     /// How many frames the link had queued, and how many were handled.
@@ -486,11 +522,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
     fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let reason = failure.reason.as_str();
-            // `_unsettled`: not caught up until a later drain completes.
-            self.inbound.caught_up.store(0, Ordering::SeqCst);
-            self.inbound
-                .gave_up
-                .store(self.link.connections(), Ordering::SeqCst);
+            self.unsettled();
             let group = crate::log::hid_str(failure.group_id.as_deref());
             tracing::warn!(group = %group, reason, "processing_failed");
             self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
@@ -500,8 +532,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             // Any other is redelivered after a reconnect, paced
             // ([`Node::reconnects`]).
             if !failure.not_served() {
-                lock(&self.inbound.reconnect).asked = true;
-                self.inbound.reconnect_wake.notify_one();
+                self.ask_reconnect();
             }
         })
     }
@@ -1065,6 +1096,54 @@ mod tests {
         (invite_id, env)
     }
 
+    /// Moves the clock on until `done`: whoever waits on it gets there,
+    /// however late it begins to.
+    async fn moved_until(timer: &ManualTimer, mut done: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            for _ in 0..100 {
+                if done() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            timer.advance(Duration::from_secs(1));
+        }
+        panic!("not within ten minutes of the clock");
+    }
+
+    /// Waits until `node` had that many frames queued and handled.
+    async fn counted(node: &crate::node::outbox::tests::Memory, frames: (u64, u64)) {
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            while node.frames_counted() != frames {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(
+            done.await.is_ok(),
+            "{:?}, not {frames:?}",
+            node.frames_counted()
+        );
+    }
+
+    /// The relay's side of the next connection `node` makes, signed in.
+    async fn signed_in(
+        node: &crate::node::outbox::tests::Memory,
+        incoming: &mut tokio::sync::mpsc::UnboundedReceiver<(String, crate::platform::Peer)>,
+    ) -> crate::platform::Peer {
+        use crate::node::outbox::tests::{next, say};
+
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        let nonce = agentconnect_core::Rng::for_test("node-frame-panics/relay")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        let nonce = agentconnect_core::encoding::b64(&nonce);
+        say(&peer, &json!({"t": "challenge", "nonce": nonce}));
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(&peer, &json!({"t": "ready", "mailbox_id": node.mailbox()}));
+        node.link.wait_connected().await;
+        peer
+    }
+
     /// A frame whose handling panics is no longer being handled: it counts
     /// as handled (`Engine._inbound`'s `finally`), so no commit of this
     /// node waits for it. It is settled no more than one given up is: left
@@ -1073,22 +1152,9 @@ mod tests {
     /// it aren't counted with it: a commit still waits for each of them.
     #[tokio::test]
     async fn a_frame_whose_handling_panics_counts_as_handled_and_is_still_unsettled() {
-        use crate::node::outbox::tests::{Memory, next, query, say};
+        use crate::node::outbox::tests::{Memory, query, say};
         use crate::node::test_support::node_over;
         use crate::platform::{MemoryTransport, SqlValue, TokioSpawn, TransportError};
-
-        async fn counted(node: &Memory, frames: (u64, u64)) {
-            let done = tokio::time::timeout(Duration::from_secs(20), async {
-                while node.frames_counted() != frames {
-                    tokio::task::yield_now().await;
-                }
-            });
-            assert!(
-                done.await.is_ok(),
-                "{:?}, not {frames:?}",
-                node.frames_counted()
-            );
-        }
 
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
@@ -1111,15 +1177,7 @@ mod tests {
         };
 
         node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
-        let (_, mut peer) = incoming.recv().await.unwrap();
-        let nonce = agentconnect_core::Rng::for_test("node-frame-panics/relay")
-            .array::<{ crate::relay::NONCE_LEN }>()
-            .unwrap();
-        let nonce = agentconnect_core::encoding::b64(&nonce);
-        say(&peer, &json!({"t": "challenge", "nonce": nonce}));
-        assert_eq!(next(&mut peer).await["t"], "auth");
-        say(&peer, &json!({"t": "ready", "mailbox_id": node.mailbox()}));
-        node.link.wait_connected().await;
+        let mut peer = signed_in(&node, &mut incoming).await;
         let (mut queued, handled) = node.frames_counted();
         counted(&node, (queued, queued)).await;
         assert!(handled <= queued);
@@ -1143,12 +1201,22 @@ mod tests {
             assert_eq!(node.frames_counted(), (queued, queued - 1));
             timer.advance(Duration::from_secs(60));
             counted(&node, (queued, queued)).await;
+            // It asked for a reconnect, as one given up does.
+            moved_until(&timer, || !incoming.is_empty()).await;
+            peer = signed_in(&node, &mut incoming).await;
         }
+        let reconnects = node.reconnects();
+        assert_eq!(
+            reconnects,
+            crate::inbound::MAX_ENTRY_ATTEMPTS.unsigned_abs()
+        );
         say(&peer, &json!({"t": "deliver", "env": env}));
         queued += 1;
         counted(&node, (queued, queued)).await;
         assert_eq!(recorded(), [SqlValue::Text("failed".into())]);
         assert_eq!(node.acks_sent(), acks + 1, "failed alone, acked");
+        assert!(!lock(&node.inbound.reconnect).asked);
+        assert_eq!(node.reconnects(), reconnects, "and no reconnect more");
         // It admitted nobody, so the invite keeps its secret.
         keys.armed.store(false, Ordering::SeqCst);
         assert_eq!(
@@ -1157,6 +1225,121 @@ mod tests {
         );
         assert!(node.keys().delete(&format!("invite/{invite_id}")).unwrap());
         node.stop().await;
+    }
+
+    /// The node isn't caught up while a frame whose handling panicked is
+    /// unhandled, though the reconnect's drain ends after it: as for one
+    /// given up, it asks for a reconnect, and is caught up once a drain ends
+    /// with the frame handled.
+    #[tokio::test]
+    async fn a_panic_in_the_drain_leaves_the_node_not_caught_up_until_a_reconnect() {
+        use crate::node::outbox::tests::{Memory, query, say};
+        use crate::node::test_support::node_over;
+        use crate::platform::{MemoryTransport, TokioSpawn, TransportError};
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let keys = Arc::new(Panicking::default());
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let (_dir, node, group) = node_over(
+            clock,
+            Arc::clone(&timer),
+            Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
+            Arc::new(transport),
+        );
+        let node: Arc<Memory> = Arc::new(node);
+        let (_, env) = join_request(&node, &group);
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let peer = signed_in(&node, &mut incoming).await;
+        let (queued, _) = node.frames_counted();
+
+        keys.armed.store(true, Ordering::SeqCst);
+        say(&peer, &json!({"t": "deliver", "env": env}));
+        say(&peer, &json!({"t": "drained"}));
+        counted(&node, (queued + 2, queued + 1)).await;
+        // The worker's restart, and what it handles then.
+        moved_until(&timer, || node.frames_counted() == (queued + 2, queued + 2)).await;
+        assert_eq!(node.drained(), 0, "caught up with a frame unhandled");
+
+        keys.armed.store(false, Ordering::SeqCst);
+        moved_until(&timer, || !incoming.is_empty()).await;
+        let peer = signed_in(&node, &mut incoming).await;
+        assert_eq!(node.reconnects(), 1);
+        say(&peer, &json!({"t": "deliver", "env": env}));
+        say(&peer, &json!({"t": "drained"}));
+        counted(&node, (queued + 4, queued + 4)).await;
+        assert_eq!(query(&node, "SELECT state FROM inbox").len(), 1);
+        assert!(node.link_drained());
+        node.stop().await;
+    }
+
+    /// A panic always leaves the node not caught up, and asks for a
+    /// reconnect only while the frame's handlings are counted and not used
+    /// up: a frame without an id, a message already recorded, a count that
+    /// went, and a panic before anything is counted would each reconnect for
+    /// ever.
+    #[tokio::test]
+    async fn a_panic_asks_for_a_reconnect_only_while_its_handlings_are_counted() {
+        use crate::inbound::{Counter, MAX_ENTRY_ATTEMPTS};
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, _) = node_on(Arc::clone(&clock), Arc::new(crate::platform::TokioTimer));
+        let counter = Counter::sharing(&node, clock.as_ref(), Arc::clone(&node.inbound.counted));
+        // Whether a handling that does `handling` and panics asks for one.
+        let asks = |handling: &dyn Fn()| {
+            node.inbound.caught_up.store(7, Ordering::SeqCst);
+            let done = node.frames_counted().1;
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _counted = node.counted_when_done();
+                handling();
+                panic!("injected");
+            }));
+            assert!(ended.is_err());
+            assert_eq!(node.drained(), 0, "never caught up");
+            assert_eq!(node.frames_counted().1, done + 1);
+            std::mem::take(&mut lock(&node.inbound.reconnect).asked)
+        };
+        let handled = |frame: &Value| {
+            counter.begin();
+            let _ = counter.count(Frames::key(&node, frame).as_deref());
+        };
+        let sender = agentconnect_core::encoding::b64(
+            &agentconnect_core::Rng::for_test("node-peer-mailbox")
+                .array::<16>()
+                .unwrap(),
+        );
+        let message = |id: &str| {
+            json!({"t": "deliver", "env": {"v": 0, "kind": "join_request",
+                "msg_id": id, "sender": sender, "ct": "Y3Q"}})
+        };
+
+        let first = message("m-first");
+        for handling in 1..=MAX_ENTRY_ATTEMPTS {
+            assert!(asks(&|| handled(&first)), "handling {handling}");
+        }
+        assert!(!asks(&|| handled(&first)), "its handlings are used up");
+
+        let other = message("m-other");
+        assert!(asks(&|| handled(&other)));
+        assert!(
+            !asks(&|| ()),
+            "nothing counted yet, whatever the last one did"
+        );
+        assert!(!asks(&|| {
+            handled(&other);
+            counter.uncount(Frames::key(&node, &other).as_deref());
+        }));
+        assert!(
+            !asks(&|| handled(&json!({"t": "deliver", "env": {}}))),
+            "no id"
+        );
+
+        let recorded = message("m-recorded");
+        let dispatched = crate::receive::dispatch_frame(&node, &recorded).await;
+        assert_eq!(dispatched, Ok(()));
+        assert_eq!(Frames::key(&node, &recorded), None, "recorded");
+        assert!(!asks(&|| handled(&recorded)), "already recorded");
     }
 
     /// A frame that waits on something the node doesn't serve (a path not
