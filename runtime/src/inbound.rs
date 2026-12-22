@@ -477,8 +477,8 @@ impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
             return 0;
         };
         // 0 until the count is stored, should storing it panic.
-        let first = self.noted().insert(key.to_owned(), 0).is_none();
-        let counted = if first {
+        let noted = self.noted().insert(key.to_owned(), 0);
+        let counted = if noted.is_none() {
             let now = self.clock.unix_millis() / 1000;
             self.attempts
                 .attempt(key, i64::try_from(now).unwrap_or(i64::MAX))
@@ -490,7 +490,11 @@ impl<'a, A: Attempts, C: Clock> Counter<'a, A, C> {
             tracing::warn!(error = "StorageError", "attempt_not_counted");
             0
         });
-        self.noted().insert(key.to_owned(), counted);
+        // One this handling couldn't store stays 0: a later ask reads what
+        // earlier handlings left.
+        if noted != Some(0) {
+            self.noted().insert(key.to_owned(), counted);
+        }
         counted
     }
 

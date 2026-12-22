@@ -679,3 +679,34 @@ fn a_failed_frame_of_any_other_type_logs_no_part_of_it() {
         );
     }
 }
+
+/// A full disk with an older count kept: no handling's count is stored, and
+/// a later ask in the same handling, which reads the old count, doesn't
+/// make it one that was. So no delivery is asked for that nothing would
+/// end.
+#[test]
+fn a_count_that_wasnt_stored_leaves_no_attempts_on_a_later_ask() {
+    struct Full;
+    impl Attempts for Full {
+        fn attempt(&self, _: &str, _: i64) -> Result<i64, String> {
+            Err("full".into())
+        }
+        fn count(&self, _: &str) -> Result<i64, String> {
+            Ok(3)
+        }
+        fn clear(&self, _: &str) -> Result<(), String> {
+            Err("full".into())
+        }
+    }
+    let clock = FakeClock::new(Duration::from_secs(1));
+    let noted = Counted::default();
+    let counter = Counter::sharing(&Full, &clock, Arc::clone(&noted));
+    for _ in 0..2 {
+        counter.begin();
+        assert_eq!(counter.count(Some("m")), 0);
+        assert!(!attempts_left(&noted));
+        // What the caller decides on is still the count that is kept.
+        assert_eq!(counter.count(Some("m")), 3);
+        assert!(!attempts_left(&noted));
+    }
+}
