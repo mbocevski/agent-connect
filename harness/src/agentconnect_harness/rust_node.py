@@ -245,15 +245,15 @@ class RustNode:
     #: (``recording``, when given one), in place of its delivery queue.
     python_adapter: bool = False
     recording: RecordingAdapter | None = field(default=None, repr=False)
+    _recording: asyncio.Task[None] | None = field(default=None, repr=False)
+    # A short directory for the API socket: pytest's paths can be too long.
+    _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
     #: Serve the local API on this loopback TCP port, in place of the socket.
     api_tcp_port: int = 0
     #: Give the API server a clock the scenario drives (:class:`ApiClock`),
     #: starting now: clients check the certificate's dates on the system's.
     drive_api_clock: bool = False
     api_clock: ApiClock | None = field(default=None, repr=False)
-    _recording: asyncio.Task[None] | None = field(default=None, repr=False)
-    # A short directory for the API socket: pytest's paths can be too long.
-    _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
 
     def __post_init__(self) -> None:
         if self.python_adapter:
@@ -293,12 +293,16 @@ class RustNode:
             now_secs=self.clock.now().timestamp(),
             relay_rest_url=self.rest_url,
         )
+        if self.drive_api_clock:
+            self.native._set_api_clock_for_testing(SystemClock().now().timestamp())
+            self.api_clock = ApiClock(self.native)
+
         if self.python_adapter:
             await self.native.start_with_adapters([NodeAdapter(self.adapter)])
-            await self._serve(self.native)
+            self.native.serve()
         else:
             self.native.start(deliveries=True)
-            await self._serve(self.native)
+            self.native.serve()
             self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
         self.starts += 1
         await self.connected()
@@ -308,18 +312,6 @@ class RustNode:
         await self.stop()
         await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
         await self.start()
-
-    async def _serve(self, native: ac.Node) -> None:
-        """Serve the local API; a port another process took is raised with
-        its errno, once the node has stopped (``relay.on_free_port``)."""
-        if self.drive_api_clock:
-            native._set_api_clock_for_testing(SystemClock().now().timestamp())
-            self.api_clock = ApiClock(native)
-        try:
-            native.serve()
-        except OSError:
-            await self.stop()
-            raise
 
     async def stop(self) -> None:
         """Stop without any flush, as the Python hosts' nodes do."""

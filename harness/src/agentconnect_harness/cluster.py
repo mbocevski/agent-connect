@@ -1045,15 +1045,16 @@ class Cluster:
             self.clock,
             self.rng.getrandbits(63),
             rest_url=self.rest_url or self.relay.http_url,
+            api_tcp_port=api_tcp_port,
+            drive_api_clock=drive_api_clock,
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,
-            api_tcp_port=api_tcp_port,
-            drive_api_clock=drive_api_clock,
         )
         try:
             await node.start()
         except OSError:  # its TCP port was taken: the caller tries another
+            await node.stop()
             await proxy.stop()
             raise
         self.nodes.append(cast("Node", node))
