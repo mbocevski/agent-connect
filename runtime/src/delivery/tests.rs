@@ -588,6 +588,30 @@ async fn close_returns_false_when_a_handler_ignores_its_cancellation() {
     assert_eq!(s.adapter.running.load(Ordering::SeqCst), 1);
 }
 
+/// The group's worker may try its next hand-over while close waits for a
+/// cancelled handler, and looks whether that one still runs: close still
+/// returns as soon as it stops, not at the end of the cancel grace.
+#[tokio::test(flavor = "current_thread")]
+async fn close_hears_a_cancelled_handler_stop_after_a_worker_asked_about_it() {
+    let s = setup();
+    s.adapter.answer("m1", &[Answer::Never]);
+    s.add("g", "m1");
+    s.deliveries.wake();
+    settle().await;
+    let deliveries = s.deliveries.clone();
+    let closing = tokio::spawn(async move { deliveries.close(Duration::ZERO).await });
+    settle().await;
+    let handed = s.handlers.hand_over("g", &Json::Null, &Json::Null).await;
+    assert_eq!(handed, Handed::Retry, "nothing starts any more");
+    s.adapter.stop_gate.notify_waiters();
+    settle().await;
+    assert!(
+        closing.is_finished(),
+        "close waits though the handler stopped"
+    );
+    assert!(closing.await.unwrap());
+}
+
 /// Once the group's abandoned handler has stopped, the next handler that
 /// ignores its cancellation takes its place, and is reported too.
 #[tokio::test(flavor = "current_thread")]

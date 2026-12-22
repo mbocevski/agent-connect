@@ -516,6 +516,9 @@ pub struct Handlers<C, T> {
     /// Each group's handlers left running after they ignored their
     /// cancellation: at most [`MAX_ABANDONED`].
     abandoned: Mutex<HashMap<String, Vec<BoxFuture<()>>>>,
+    /// A hand-over looked at them, so each wakes that one now when it stops:
+    /// [`Handlers::idle`] looks again, to be woken itself.
+    looked_at: Notify,
 }
 
 impl<C, T> std::fmt::Debug for Handlers<C, T> {
@@ -537,6 +540,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             adapter,
             gate,
             abandoned: Mutex::new(HashMap::new()),
+            looked_at: Notify::new(),
         })
     }
 
@@ -708,19 +712,26 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
     /// the events is waited for by each gate apart.
     pub async fn idle(&self) {
         self.gate.quiet().await;
-        std::future::poll_fn(|cx| {
-            let mut abandoned = lock(&self.abandoned);
-            abandoned.retain(|_, held| {
-                held.retain_mut(|h| h.as_mut().poll(cx).is_pending());
-                !held.is_empty()
+        loop {
+            let looked_at = self.looked_at.notified();
+            let stopped = std::future::poll_fn(|cx| {
+                let mut abandoned = lock(&self.abandoned);
+                abandoned.retain(|_, held| {
+                    held.retain_mut(|h| h.as_mut().poll(cx).is_pending());
+                    !held.is_empty()
+                });
+                if abandoned.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
             });
-            if abandoned.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+            tokio::select! {
+                biased;
+                () = stopped => return,
+                () = looked_at => {}
             }
-        })
-        .await;
+        }
     }
 
     // The handlers left running stay in `abandoned` throughout, polled in
@@ -739,6 +750,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             if left == 0 {
                 abandoned.remove(group);
             }
+            self.looked_at.notify_waiters();
             Poll::Ready(left)
         })
         .await
@@ -753,6 +765,7 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
             };
             let before = held.len();
             held.retain_mut(|h| h.as_mut().poll(cx).is_pending());
+            self.looked_at.notify_waiters();
             if held.len() < before {
                 Poll::Ready(())
             } else {
