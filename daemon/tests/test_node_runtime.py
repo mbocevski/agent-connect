@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 import random
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,8 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock, FileKeystore
 from agentconnect.runtime import DataDirLockedError, DeliveryQueue, IsolationError, Options
 from agentconnect.runtime.node import AgentApi, ApiError, Runtime
+from agentconnect.runtime.runtime import Runtime as PythonRuntime
+from agentconnect.sse import SseAdapter
 
 
 @pytest.fixture
@@ -151,7 +154,7 @@ async def test_the_tcp_port_and_a_hosts_own_adapter_name_reach_the_node(
     """What a host sets on its Config the node reads; a default adapter that
     is an in-process host's own, which no config file can name, is no error."""
     own = config.with_overrides(api_tcp_port=unused_tcp_port, default_adapter="sdk")
-    async with made(own, options) as rt:
+    async with made(own, options, RecordingAdapter("sdk")) as rt:
         assert rt.api_address == f"https://127.0.0.1:{unused_tcp_port}"
         assert rt.config is own
 
@@ -170,22 +173,67 @@ async def test_the_delivery_queue_is_served_when_it_is_registered(
         assert (status == 200) is queue, json.loads(answer)
 
 
-def test_a_queue_beside_a_hosts_own_default_adapter_is_refused(
-    config: Config, options: Options
+@pytest.mark.parametrize(
+    ("listed", "registered"),
+    [
+        ({"default_adapter": "own"}, "other own mcp sse"),
+        ({"default_adapter": "none"}, "own mcp sse"),
+        ({"default_adapter": "webhook"}, "own mcp"),
+        ({"adapters": ("mcp", "sse", "webhook")}, "webhook sse own"),
+        ({"adapters": ("webhook",)}, "sse own"),
+        ({"adapters": ("own", "webhook")}, "mcp webhook own"),
+        ({"adapters": ("gone", "own")}, "mcp own"),
+    ],
+    ids=[
+        "its own",
+        "no list",
+        "one, not registered",
+        "some registered",
+        "none registered",
+        "its own in a list",
+        "its own beside one not registered",
+    ],
+)
+async def test_a_group_delivers_where_the_python_runtime_delivers(
+    config: Config, options: Options, listed: dict[str, Any], registered: str
 ) -> None:
-    """The node puts its queue first, so it would get what the host's
-    default adapter is due."""
+    """The adapters the config lists that are registered. With a list none
+    of which is, nowhere: its messages are held. With no list, the first one
+    the host registered, the node's own queue and stream among them."""
+    own = config.with_overrides(**listed, webhook_url="http://127.0.0.1:1/hook")
 
-    own = config.with_overrides(default_adapter="own")
-    with pytest.raises(ValueError, match="default adapter 'own'"):
-        made(own, options, DeliveryQueue(FakeClock()), RecordingAdapter("own"))
-    assert not (config.data_dir / "daemon.lock").exists()
+    def adapters() -> list[Adapter]:
+        made: dict[str, Adapter] = {
+            "mcp": DeliveryQueue(FakeClock()),
+            "sse": SseAdapter(FakeClock()),
+        }
+        return [made.get(n) or RecordingAdapter(n) for n in registered.split()]
+
+    async def delivers_to(runtime: Any) -> list[str]:
+        async with runtime:
+            gid = (await runtime.agent.create_group("Ops"))["group_id"]
+            return list((await runtime.agent.group_info(gid))["delivers_to"])
+
+    want = await delivers_to(
+        PythonRuntime(own, adapters=adapters(), clock=FakeClock(), options=options)
+    )
+    shutil.rmtree(config.data_dir)
+    assert await delivers_to(made(own, options, *adapters())) == want
 
 
 class Keeps(RecordingAdapter):
     """Keeps messages it acknowledged, which the node can't take back."""
 
     def withdraw(self) -> None: ...
+
+
+async def test_a_hosts_own_default_adapter_must_be_registered(
+    config: Config, options: Options
+) -> None:
+    rt = made(config.with_overrides(default_adapter="gone"), options, RecordingAdapter("own"))
+    with pytest.raises(ValueError, match=r"none of the adapters .* is registered: gone"):
+        await rt.start()
+    DataDirLock(config.data_dir).release()
 
 
 async def test_an_adapter_the_node_refuses_registered_later_stops_the_start(
@@ -204,8 +252,6 @@ def test_what_the_node_cannot_take_is_refused_before_it_opens(
 ) -> None:
     with pytest.raises(ValueError, match="adapter 'rec' has withdraw"):
         made(config, options, Keeps("rec"))
-    with pytest.raises(ValueError, match=r"several adapters.*'one', 'two'"):
-        made(config, options, RecordingAdapter("one"), RecordingAdapter("two"))
     with pytest.raises(ValueError, match="keystore"):
         Runtime(config, keystore=FileKeystore(tmp_path / "other"), options=options)
     with pytest.raises(ValueError, match="clock"):

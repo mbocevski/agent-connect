@@ -30,6 +30,7 @@ from agentconnect.runtime.engine import Options
 from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.runtime import STOP_FLUSH_SECS, host_options
+from agentconnect.sse import SseAdapter
 from agentconnect.tokens import API_TOKEN_FILE
 
 __all__ = [
@@ -222,11 +223,11 @@ def _group(group_id: str, what: str = "") -> str:
 
 
 def _source(config: Config) -> ConfigSource:
-    """What the node reads ``config`` from. A default adapter no key can
-    name (an in-process host's own) is left out: a group with none named
-    goes to the first one registered, which is that host's."""
-    if config.default_adapter not in (*ADAPTER_NAMES, "none"):
-        config = config.with_overrides(default_adapter="none")
+    """What the node reads ``config`` from. Adapters no key can name (an
+    in-process host's own) are left out, with the list they are in: the node
+    is told them as it starts (:func:`_delivers_to`)."""
+    if not _in_config(config):
+        config = config.with_overrides(default_adapter="none", adapters=())
     # No key says it; open_node hands it to a test node by itself.
     tables, environ = config_tables(config.with_overrides(relay_rest_url=None))
     # Every path in the tables is absolute, so the file's own only names it.
@@ -234,24 +235,35 @@ def _source(config: Config) -> ConfigSource:
     return ConfigSource(tables, path, config.config_root_owned, environ)
 
 
-def _faces(config: Config, adapters: AdapterRegistry) -> tuple[bool, list[NodeAdapter]]:
-    """Whether the node's delivery queue is on, and the host's other adapters
-    as the node takes them. ``ValueError`` for one it can't run yet.
+def _faces(adapters: AdapterRegistry) -> list[NodeAdapter]:
+    """The host's adapters as the node takes them, but the delivery queue and
+    the event stream, which the node has of its own. ``ValueError`` for one
+    it can't run yet."""
+    own = (DeliveryQueue, SseAdapter)
+    return [NodeAdapter(a) for a in adapters.values() if not isinstance(a, own)]
 
-    The node can't be told a host's own adapter name (:func:`_source`): its
-    groups go to the first adapter registered. So a host brings one, and a
-    default one is refused beside the queue, which the node puts first."""
-    queue = any(isinstance(a, DeliveryQueue) for a in adapters.values())
-    others = [a for a in adapters.values() if not isinstance(a, DeliveryQueue)]
-    if len(others) > 1:
-        names = ", ".join(repr(a.name) for a in others)
-        msg = f"the node doesn't run several adapters of a host's own yet: {names}"
+
+def _in_config(config: Config) -> bool:
+    """Whether a config file can name every adapter ``config`` lists."""
+    return set(config.adapter_names) <= set(ADAPTER_NAMES)
+
+
+def _delivers_to(config: Config, adapters: AdapterRegistry) -> list[str] | None:
+    """Where a group delivers unless pinned, for what the config the node
+    reads can't say; ``None`` where it does. Listed adapters that don't run
+    are the node's to skip, and a group none of whose adapters runs is held
+    there, never sent elsewhere. A list with a host's own name in it must
+    have one that runs (``ValueError``)."""
+    listed = config.adapter_names
+    if not listed:
+        # The first the host registered; the node's own come first there.
+        return [n for n, a in adapters.items() if not getattr(a, "restricted", False)][:1]
+    if _in_config(config):
+        return None
+    if not (runs := [n for n in listed if n in adapters]):
+        msg = f"none of the adapters a group delivers to is registered: {', '.join(listed)}"
         raise ValueError(msg)
-    default = config.default_adapter
-    if queue and default in adapters and default not in ADAPTER_NAMES:
-        msg = f"the node doesn't run the default adapter {default!r} beside its queue yet"
-        raise ValueError(msg)
-    return queue, [NodeAdapter(a) for a in others]
+    return runs
 
 
 def _check_keystore(config: Config, keystore: Keystore | None) -> None:
@@ -291,7 +303,7 @@ class Runtime:
     ) -> None:
         self.config = config
         self.adapters = AdapterRegistry(adapters)
-        _faces(config, self.adapters)  # what the node refuses, before it opens
+        _faces(self.adapters)  # what the node refuses, before it opens
         options = host_options(options)
         clock = clock or SystemClock()
         if options.testing is None and not isinstance(clock, SystemClock):
@@ -345,9 +357,14 @@ class Runtime:
         # Rules count only as the gate's checks found the mode (ADR-007).
         active = self._gate.enabled and self._gate.config_locked
         try:
-            queue, faces = _faces(self.config, self.adapters)
+            registered = self.adapters.values()
             await self._node.start_with_adapters(
-                active, active and self._gate.serves_restricted, faces, deliveries=queue
+                active,
+                active and self._gate.serves_restricted,
+                _faces(self.adapters),
+                deliveries=any(isinstance(a, DeliveryQueue) for a in registered),
+                sse=any(isinstance(a, SseAdapter) for a in registered),
+                deliver_to=_delivers_to(self.config, self.adapters),
             )
             if self._serve_api:
                 self._node.serve()
