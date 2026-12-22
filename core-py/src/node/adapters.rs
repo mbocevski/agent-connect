@@ -60,8 +60,7 @@ use tokio::sync::{Notify, oneshot};
 const BRIDGE: &str = include_str!("../bridge.py");
 
 /// The hooks of an adapter that keeps what it acknowledged, or sends: none
-/// can run on the node yet. Each
-/// with why, for the refusal.
+/// can run on the node yet. Each with why, for the refusal.
 pub(super) const REFUSED: &[(&str, &str)] = &[
     (
         "withdraw",
