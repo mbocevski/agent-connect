@@ -96,7 +96,9 @@ fn identities<H: PolicyHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<St
 /// overrides and holds, a leave under way, open invites (closed), and
 /// anything queued to send to the old membership, which fails with code
 /// `rejoined`; a loop-guard pause goes
-/// with the group's keys too. The group's adapters and the inbox stay: the
+/// with the group's keys too. A mismatch whose hand-over is still waited
+/// for is told first (`sas_mismatch`, not confirmed): its end finds nothing
+/// left to do. The group's adapters and the inbox stay: the
 /// first is the human's, and what arrived while it was a member was its
 /// own. The group's creator is kept: it is what a later rejoin is checked
 /// against. What the group was before, for [`tell_rejoined`].
@@ -118,6 +120,14 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
         members =
             serde_json::from_str::<Vec<String>>(if roster.is_empty() { "[]" } else { &roster })
                 .map_err(|_| GroupError::Corrupt(format!("kv: {roster_key}")))?;
+    }
+    // A mismatch the human reported, its hand-over still waited for: they
+    // are told now, as its record goes with the old membership.
+    let mismatch_key = super::mismatch_key(group_id);
+    if let Some(kept) = host.kv(&mismatch_key)?.filter(|k| !k.is_empty()) {
+        let data = crate::pyjson::loads(kept.as_bytes(), crate::limits::MAX_DEPTH)
+            .map_err(|_| GroupError::Corrupt(format!("kv: {mismatch_key}")))?;
+        host.emit(group_id, "sas_mismatch", None, data).await?;
     }
     host.drop_group_holds(group_id).await?;
     host.delete_group_data(group_id)?;

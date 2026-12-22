@@ -3059,7 +3059,8 @@ fn transfer(new_owner: &str, confirmed: bool) -> Json {
 /// End a mismatch recorded before its hand-over (`finish_mismatch`), in the
 /// caller's transaction: this instance's leave is proposed if the hand-over
 /// landed (`confirmed`), `sas_mismatch` is told and the core's state goes.
-/// Nothing if it was ended already, or the group was joined again meanwhile.
+/// Nothing if it was ended already, or the group was joined again meanwhile
+/// ([`rejoin::rejoined`] told the human then).
 ///
 /// It takes no proof of the human: only [`record_mismatch`], which does,
 /// leaves something to end.

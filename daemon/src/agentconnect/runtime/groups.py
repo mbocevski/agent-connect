@@ -947,7 +947,9 @@ class GroupService:
         the introductions received in it, floor, tasks, SAS state, safety
         overrides and holds, a loop-guard pause, a leave under way, and
         anything queued to send to the old membership, which fails
-        (``send_failed``, code ``rejoined``). The group's adapter list and
+        (``send_failed``, code ``rejoined``). A mismatch whose ownership
+        transfer is still waited for is told first (``sas_mismatch``, not
+        confirmed): its end finds nothing left to do. The group's adapter list and
         the inbox stay: the first is the human's, and what arrived while it
         was a member was its own."""
         e = self._engine
@@ -958,6 +960,11 @@ class GroupService:
             "members": sorted(m.identity for m in e.store.members(group_id))
             or json.loads(e.store.kv_get(f"group_roster/{group_id}") or "[]"),
         }
+        # A mismatch the human reported, its ownership transfer still waited
+        # for: they are told now, as its record goes with the old membership.
+        mismatch = self._kv(f"sas_mismatch/{group_id}")
+        if mismatch:
+            await e.emit(group_id, "sas_mismatch", **json.loads(mismatch))
         await e._drop_group_holds(group_id)
         e.store.delete_group_data(group_id)
         e.store.forget_group_introductions(group_id)
@@ -1499,7 +1506,8 @@ class GroupService:
         """End a mismatch recorded before its ownership transfer: propose
         this instance's leave if the transfer landed (``confirmed``), raise
         ``sas_mismatch`` and delete the core's state. Nothing if it was
-        ended already, or the group was joined again meanwhile."""
+        ended already, or the group was joined again meanwhile
+        (:meth:`rejoined` told the human then)."""
         e = self._engine
 
         async def body() -> str:

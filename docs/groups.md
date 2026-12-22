@@ -423,7 +423,9 @@ session that didn't acknowledge them are dropped, and one held for your
 approval can't be approved any more. The audit log lists each of the queued
 ones with the reason `sas_mismatch`. After an ordinary leave, what was
 received before it still reaches the agent. If the daemon
-stops or crashes meanwhile, it finishes at the next start.
+stops or crashes meanwhile, it finishes at the next start. You get the
+`sas_mismatch` alert once the hand-over is over, or as soon as you rejoin the
+group, if that comes first.
 
 Two cases end a leave without a commit, and the leaver can tell:
 
