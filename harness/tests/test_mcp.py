@@ -14,17 +14,16 @@ from typing import Any
 
 import pytest
 
-from agentconnect.deliveries import DeliveryQueue
 from agentconnect.keystore import DataDirLock
 from agentconnect.mcp.tools import HUMAN_ONLY_NOTE, UNTRUSTED_NOTE
-from agentconnect.runtime.agent import a2a_text
 from agentconnect.tokens import HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.mcp import McpClient, McpInstance
 
-# Scenarios about the MCP host itself: the cluster's own host doesn't matter.
-pytestmark = pytest.mark.hosts("daemon")
+# An MCP server that hosts its agent runs the Rust node, and so does the
+# daemon a session attaches to.
+pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 
 AGENT_TOOLS = {
@@ -78,6 +77,11 @@ async def approve_join(inviter: McpInstance) -> None:
         human_cli, inviter, "approvals", "approve", request["request_id"], "--yes"
     )
     assert code == 0, out
+
+
+async def mcp_owner(cluster: Cluster) -> Node:
+    """A daemon whose delivery queue is left to the sessions attached to it."""
+    return await cluster.node("owner", default_adapter="mcp")
 
 
 async def joined_pair(cluster: Cluster) -> tuple[McpInstance, McpInstance, str]:
@@ -378,28 +382,19 @@ async def test_a_message_whose_ack_missed_the_owner_is_returned_again_after_the_
 
 
 async def test_attaches_to_a_running_daemon(cluster: Cluster) -> None:
-    owner = await cluster.node(
-        "owner",
-        auto_approve=True,
-        default_adapter="mcp",
-        make_adapters=lambda _cfg, clock: [DeliveryQueue(clock)],
-        serve_api=True,
-    )
-    peer = await cluster.node("peer", auto_approve=True)
+    await mcp_owner(cluster)
+    data_dir = cluster.tmp / "owner"
+    peer = await cluster.node("peer")
     # The MCP server never reads the human token: make it unreadable.
-    owner.config.data_dir.joinpath(HUMAN_TOKEN_FILE).chmod(0)
-    session = await cluster.mcp("owner-mcp", data_dir=owner.config.data_dir)
+    data_dir.joinpath(HUMAN_TOKEN_FILE).chmod(0)
+    session = await cluster.mcp("owner-mcp", data_dir=data_dir)
     assert session.mode == "attach"
 
     gid = (await session.client.ok("agentconnect_create_group", {"purpose": "Ops"}))["group_id"]
     invite = await session.client.ok("agentconnect_invite", {"group": gid})
-    await owner.idle()
-    await peer.daemon.accept_invite(invite["url"])
-    await peer.wait(lambda: peer.daemon.store.group(gid) is not None)
-    await cluster.settle(gid, 1)
-    peer.daemon.queue_message(
-        gid, a2a_text(gid, "hello owner", human=False), to=["*"], kind="a2a.message", origin="agent"
-    )
+    await peer.accept_invite(invite["url"])
+    await peer.wait(lambda: (peer.group_info(gid) or {}).get("status") == "active")
+    await peer.send(gid, {"text": "hello owner"}, to=["*"])
     got = await session.client.ok("agentconnect_wait", {"timeout_s": 300})
     (msg,) = got["messages"]
     assert msg["text"].endswith("hello owner")
@@ -415,16 +410,6 @@ async def test_attaches_to_a_running_daemon(cluster: Cluster) -> None:
 
 
 # -- review regressions -------------------------------------------------------------
-
-
-def mcp_owner(cluster: Cluster) -> Any:
-    return cluster.node(
-        "owner",
-        auto_approve=True,
-        default_adapter="mcp",
-        make_adapters=lambda _cfg, clock: [DeliveryQueue(clock)],
-        serve_api=True,
-    )
 
 
 async def test_parallel_waits_cannot_lock_the_human_out(cluster: Cluster) -> None:
@@ -454,10 +439,11 @@ async def test_takeover_follows_the_current_holder(cluster: Cluster) -> None:
     """M4: daemon, then an MCP host, then that host ends: the attached
     session takes over, deciding from the holder now, not the first one."""
     owner = await mcp_owner(cluster)
-    session = await cluster.mcp("session", data_dir=owner.config.data_dir)
+    data_dir = cluster.tmp / "owner"
+    session = await cluster.mcp("session", data_dir=data_dir)
     assert session.mode == "attach"
     await owner.stop()
-    host = await cluster.mcp("host", data_dir=owner.config.data_dir)
+    host = await cluster.mcp("host", data_dir=data_dir)
     assert host.mode == "host"
     await session.client.ok("agentconnect_groups", {})  # attached to the new host
     assert session.mode == "attach"

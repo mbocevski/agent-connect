@@ -918,7 +918,9 @@ class Cluster:
         otherwise. ``options`` adds Options seams to each start.
         ``python_adapter`` registers a rust node's recording adapter (this
         one, when given one) on the node as a Python adapter, in place of its
-        delivery queue; a Python host registers it so anyway."""
+        delivery queue; a Python host registers it so anyway. A rust node
+        with ``default_adapter="mcp"`` records nothing: its queue is left to
+        the :meth:`mcp` sessions attached to its data directory."""
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
@@ -1039,6 +1041,7 @@ class Cluster:
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,
+            for_sessions=default_adapter == "mcp",
         )
         await node.start()
         self.nodes.append(cast("Node", node))

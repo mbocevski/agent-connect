@@ -135,6 +135,8 @@ the other `policy_*` settings and `sdk_handler_timeout`), the cluster's seed, an
 as its adapter, which takes the recording adapter's place: the harness
 takes from the queue, records each message in `node.adapter.deliveries` as
 the recording adapter would, and acks it, as an attached MCP session does.
+With `default_adapter="mcp"` it takes nothing: the queue is left to the
+sessions `Cluster.mcp` attaches to the node's data directory.
 Of the inner message, the queue's payload keeps only the reply references
 and the addressees, so a recorded delivery's `inner` holds just those.
 Its events, in `node.adapter.events`, are read from its events route

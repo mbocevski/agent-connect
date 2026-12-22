@@ -1301,8 +1301,11 @@ note = ""
 ["test_multi_adapter.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_rust_host.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery",
+    "runtime/src/node/deliveries/tests.rs::a_message_approved_mid_delivery_comes_next",
+]
 candidates = [
     "runtime/src/node/adapter_events.rs::an_adapter_reaches_no_other_adapters_rows",
     "harness/tests/test_sas_mismatch.py::test_a_message_held_for_approval_cant_be_approved_after_a_mismatch",
