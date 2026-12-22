@@ -29,6 +29,9 @@ pytestmark = [
 ]
 
 FAKE_JUST = """#!/bin/sh
+if [ "$1" = test-build ]; then
+    exit "${BUILD_STATUS:-0}"
+fi
 echo "tests" >>"$LOG"
 echo "the tests' own output"
 exit "${JUST_STATUS:-0}"
@@ -43,6 +46,13 @@ case "$1 $2" in
     esac ;;
 "pr create") echo "https://example.com/pull/9" ;;
 esac
+"""
+
+# The start of a fake `just` that a test writes: it acts on the test run, not on
+# the build before it.
+TEST_RUN = """#!/bin/sh
+[ "$1" = test ] || exit 0
+echo tests >>"$LOG"
 """
 
 REAL_GIT = shutil.which("git") or "git"
@@ -100,6 +110,10 @@ class Checkout:
             k: v
             for k, v in os.environ.items()
             if not k.startswith(("GIT_", "PRE_COMMIT_", "SKIP_", "JUST_"))
+            # The outer run's own, when these tests run inside the hook: the
+            # hook under test would record a temporary checkout in the real
+            # build directory.
+            and k not in ("CARGO_TARGET_DIR", "AC_BUILD_LOCK", "AC_STRICT_TARGET")
         }
         env |= {
             "PATH": f"{self.tmp / 'bin'}{os.pathsep}{env['PATH']}",
@@ -202,6 +216,14 @@ def test_failing_tests_record_nothing_and_fail_the_script(checkout: Checkout) ->
     assert not checkout.marker.exists()
 
 
+def test_a_failed_build_records_nothing_and_runs_no_tests(checkout: Checkout) -> None:
+    result = checkout.run(BUILD_STATUS="1")
+    assert result.returncode == 1
+    assert "fast-tests: the build failed (exit 1)" in result.stdout
+    assert checkout.calls() == []
+    assert not checkout.marker.exists()
+
+
 def test_a_marker_of_an_earlier_run_does_not_outlive_a_failed_one(checkout: Checkout) -> None:
     assert checkout.run().returncode == 0
     checkout.commit("b.txt", "b\n", "feat: b")
@@ -230,7 +252,8 @@ def test_a_tree_with_changes_isnt_tested_and_records_nothing(
 def test_a_tree_that_changes_during_the_tests_records_nothing(checkout: Checkout) -> None:
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\necho "hand-made" >"$PWD/during.txt"\n', encoding="utf-8"
+        TEST_RUN + 'echo "hand-made" >"$PWD/during.txt"\n',
+        encoding="utf-8",
     )
     result = checkout.run()
     assert result.returncode == 1
@@ -317,7 +340,7 @@ def test_a_tracked_file_changed_and_put_back_during_the_run_records_nothing(
     """The status is clean afterwards, and the tests ran on other content."""
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\necho broken >"$PWD/a.txt"\ngit checkout -q -- a.txt\n',
+        TEST_RUN + 'echo broken >"$PWD/a.txt"\ngit checkout -q -- a.txt\n',
         encoding="utf-8",
     )
     result = checkout.run()
@@ -347,8 +370,7 @@ def test_without_find_cnewer_a_tracked_file_put_back_still_records_nothing(
     _find_without_cnewer(checkout)
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\nsleep 1\necho broken >"$PWD/a.txt"\n'
-        "git checkout -q -- a.txt\n",
+        TEST_RUN + 'sleep 1\necho broken >"$PWD/a.txt"\ngit checkout -q -- a.txt\n',
         encoding="utf-8",
     )
     result = checkout.run()
@@ -369,8 +391,7 @@ def test_a_write_of_the_same_content_during_the_run_records_nothing_either(
 ) -> None:
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\n'
-        'cp "$PWD/a.txt" "$PWD/a.txt.copy" && mv "$PWD/a.txt.copy" "$PWD/a.txt"\n',
+        TEST_RUN + 'cp "$PWD/a.txt" "$PWD/a.txt.copy" && mv "$PWD/a.txt.copy" "$PWD/a.txt"\n',
         encoding="utf-8",
     )
     result = checkout.run()
@@ -386,7 +407,7 @@ def test_files_that_are_not_tracked_may_be_written_during_the_run(checkout: Chec
     (checkout.work / "out").mkdir()  # as a build's output directory is, before a run
     working = checkout.tmp / "bin" / "just"
     working.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\nmkdir -p "$PWD/out" && echo built >"$PWD/out/x"\n'
+        TEST_RUN + 'mkdir -p "$PWD/out" && echo built >"$PWD/out/x"\n'
         'echo "fast-tests: passed in 0 s"\n',
         encoding="utf-8",
     )
@@ -409,7 +430,7 @@ def test_ignored_entries_made_during_the_run_in_directories_of_tracked_files_sti
     checkout.commit("sub/m.txt", "m\n", "chore: ignore caches, add sub")
     working = checkout.tmp / "bin" / "just"
     working.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\n'
+        TEST_RUN + ""
         'mkdir -p "$PWD/.venv" "$PWD/.pytest_cache" "$PWD/sub/__pycache__"\n'
         'echo x >"$PWD/.venv/x"\necho x >"$PWD/sub/__pycache__/y"\n'
         'echo "fast-tests: passed in 0 s"\n',
@@ -429,7 +450,7 @@ def test_an_entry_git_does_not_ignore_added_during_the_run_records_nothing(
     checkout.git("commit", "-qm", "chore: ignore venv")
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\nmkdir -p "$PWD/.venv" && echo x >"$PWD/new_module.py"\n',
+        TEST_RUN + 'mkdir -p "$PWD/.venv" && echo x >"$PWD/new_module.py"\n',
         encoding="utf-8",
     )
     result = checkout.run()
@@ -450,7 +471,7 @@ def test_an_ignored_entry_removed_or_made_again_during_the_run_still_records(
     (checkout.work / "pkg" / "_core.so").write_text("old\n", encoding="utf-8")
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\nrm -rf "$PWD/scratch" && mkdir "$PWD/scratch"\n'
+        TEST_RUN + 'rm -rf "$PWD/scratch" && mkdir "$PWD/scratch"\n'
         'rm "$PWD/pkg/_core.so" && echo new >"$PWD/pkg/_core.so"\n'
         'echo "fast-tests: passed in 0 s"\n',
         encoding="utf-8",
@@ -466,7 +487,7 @@ def test_a_tracked_file_moved_aside_and_back_during_the_run_records_nothing(
     """The file that comes back keeps its modification time, not its change time."""
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        '#!/bin/sh\necho tests >>"$LOG"\n'
+        TEST_RUN + ""
         'mv "$PWD/a.txt" "$PWD/.aside" && echo broken >"$PWD/a.txt"\n'
         'echo tests-ran-on-broken >>"$LOG"\nmv -f "$PWD/.aside" "$PWD/a.txt"\n',
         encoding="utf-8",
@@ -489,7 +510,7 @@ def test_an_untracked_file_made_and_removed_during_the_run_is_not_seen(
     checkout.commit("sub/m.txt", "m\n", "feat: m")
     changing = checkout.tmp / "bin" / "just"
     changing.write_text(
-        f'#!/bin/sh\necho tests >>"$LOG"\necho x >"$PWD/{where}/imported.py"\n'
+        TEST_RUN + f'echo x >"$PWD/{where}/imported.py"\n'
         f'rm "$PWD/{where}/imported.py"\necho "fast-tests: passed in 0 s"\n',
         encoding="utf-8",
     )

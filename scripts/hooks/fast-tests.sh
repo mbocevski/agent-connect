@@ -93,6 +93,19 @@ run_tests() {
     fi
     echo "fast-tests: running the fast tier: $1"
     out="$(mktemp)" || exit 1
+    # Compiled first, outside the suite lock, so the next run in line isn't held
+    # up by a build. One build at a time, on a lock of its own, and niced: it
+    # overlaps someone's test run, whose tests have time limits. Nothing that
+    # holds the build lock waits for the suite lock.
+    AC_SUITE_LOCK="${AC_BUILD_LOCK:-${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build}" \
+        nice "$root/scripts/suite-lock.sh" just test-build >"$out" 2>&1
+    status=$?
+    if [[ "$status" != 0 ]]; then
+        cat "$out"
+        echo "fast-tests: the build failed (exit $status)"
+        rm -f "$out"
+        exit "$status"
+    fi
     "$root/scripts/suite-lock.sh" just test >"$out" 2>&1
     status=$?
     if [[ "$status" == 0 ]]; then
