@@ -3,15 +3,18 @@ agent (a2a-sdk, on loopback), and what it streams back reaches the group."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 import pytest_asyncio
 from a2a.types import Message, Part, Role, TaskState, TaskStatus, TaskStatusUpdateEvent
+from starlette.responses import PlainTextResponse, Response
 
 from agentconnect.a2a_adapter import convert
+from agentconnect.a2a_adapter.adapter import CANCEL_TRIES
 from agentconnect.adapter import Delivery
 from agentconnect.limits import SENDER_PER_MINUTE
 from agentconnect.runtime.engine import DaemonError
@@ -22,7 +25,7 @@ from agentconnect_harness.a2a_agents import (
     a2a_node,
     a2a_of,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 
 
 def body(
@@ -282,6 +285,79 @@ async def test_only_the_requester_cancels_the_task(cluster: Cluster) -> None:
         assert state(a, "TASK_STATE_CANCELED")[0].addressed_to_me, "a asked for the task"
     finally:
         await agent.stop()
+
+
+async def test_a_cancel_the_agent_refuses_does_not_hold_up_the_group(
+    cluster: Cluster, scripted: AgentServer
+) -> None:
+    a, b, gid = await one_to_one(cluster, scripted)
+    c = await cluster.node("c")
+    await cluster.invite(a, c, gid)
+    send_a, send_c = a.adapter.send, c.adapter.send
+    assert send_a is not None
+    assert send_c is not None
+    executor = scripted.executor
+    assert isinstance(executor, ScriptedExecutor)
+    await send_a(gid, body("wait for it", gid), to=[b.me])
+    await a.adapter.wait_for(lambda: bool(from_peer(a, b, "a2a.task_status")), WAIT)
+    task_id = from_peer(a, b, "a2a.task_status")[0].body["taskId"]
+    # An agent, or a gateway before it, that has no cancel.
+    scripted.refuse_cancels(PlainTextResponse("not implemented", 501))
+    await send_a(gid, convert.cancel_body(task_id), to=[b.me], kind="a2a.task_cancel")
+    await b.wait(lambda: scripted.refused_cancels > 0)
+    await send_c(gid, body("echo from c", gid), to=[b.me])
+    seen = await executor.wait_for(2)
+    assert convert.to_json(seen[1].message)["parts"][-1] == {"text": "echo from c"}
+    assert scripted.refused_cancels == 1
+
+
+class Silent(Response):
+    """Takes the request and never answers it."""
+
+    @override
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    "unsettled", [("silent", 1), ("later", 1), ("silent", 10)], ids=["silent", "later", "silent-10"]
+)
+async def test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group(
+    cluster: Cluster,
+    scripted: AgentServer,
+    advance: Callable[[float], Awaitable[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    unsettled: tuple[str, int],
+) -> None:
+    """The agent works, but it never answers a cancel, or says to try later
+    each time: after a few tries another member's message gets through, and
+    nobody hears that the task was canceled. More cancels ahead of it get no
+    tries of their own: each is sent once."""
+    answer, cancels = unsettled
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    a, b, gid = await one_to_one(cluster, scripted)
+    c = await cluster.node("c")
+    await cluster.invite(a, c, gid)
+    send_a, send_c = a.adapter.send, c.adapter.send
+    assert send_a is not None
+    assert send_c is not None
+    executor = scripted.executor
+    assert isinstance(executor, ScriptedExecutor)
+    await send_a(gid, body("wait for it", gid), to=[b.me])
+    await a.adapter.wait_for(lambda: bool(from_peer(a, b, "a2a.task_status")), WAIT)
+    task_id = from_peer(a, b, "a2a.task_status")[0].body["taskId"]
+    scripted.refuse_cancels(Silent() if answer == "silent" else PlainTextResponse("later", 503))
+    for _ in range(cancels):
+        await send_a(gid, convert.cancel_body(task_id), to=[b.me], kind="a2a.task_cancel")
+    await a.idle()  # they are ahead of c's message
+    await send_c(gid, body("echo from c", gid), to=[b.me])
+    await advance_until(advance, 60, lambda: len(executor.received) == 2)
+    parts = convert.to_json(executor.received[1].message)["parts"]
+    assert parts[-1] == {"text": "echo from c"}
+    # One whose time runs out before the agent has read it isn't counted.
+    assert 0 < scripted.refused_cancels <= CANCEL_TRIES + cancels - 1
+    states = [d.body["status"]["state"] for d in from_peer(a, b, "a2a.task_status")]
+    assert "TASK_STATE_CANCELED" not in states
 
 
 async def test_a_follow_up_cannot_hijack_another_members_task(

@@ -223,7 +223,17 @@ member (SPEC §7.2). The adapter calls `CancelTask` on the agent, and the
 agent's own `canceled` status goes back to the group. An `a2a.task_cancel`
 from any other member is ignored, and so is one delivered as context (past
 the loop guard, or addressed to another member); an `a2a.task_status` with a
-canceled state is never treated as a cancel.
+canceled state is never treated as a cancel. While the agent
+can't be reached, the cancel is retried. Any answer is final, an error
+included (the task has ended, say, or the agent has no cancel), and the
+cancel isn't sent again. An agent that is up (it answers for its Agent Card)
+but doesn't answer the cancel within 10 seconds, or answers with HTTP 408,
+429, 502, 503 or 504, gets it 5 times. The adapter then gives the cancel up,
+so it doesn't hold up the group's later messages, and sends the group's next
+cancels once each, until the agent answers one. It logs
+`a2a_cancel_given_up`, and the requester isn't told: its task is not
+canceled, and no message kind says so. With `sdk.handler_timeout_secs` under
+10, that limit ends each try instead.
 
 ### Agent Cards and signatures
 

@@ -4,6 +4,7 @@ retry and refusal, untrusted framing, context batching and Agent Cards."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -11,7 +12,7 @@ import socket
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 import pytest_asyncio
@@ -31,13 +32,14 @@ from a2a.utils.signing import create_agent_card_signer
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt import PyJWK
 from jwt.utils import base64url_encode
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, cards, convert
 from agentconnect.a2a_adapter import adapter as adapter_module
-from agentconnect.a2a_adapter.adapter import message_id
+from agentconnect.a2a_adapter.adapter import CANCEL_TRIES, message_id
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
+from agentconnect.clock import FakeClock
 from agentconnect.isolation import PeerCred
 from agentconnect.runtime.engine import DaemonError
 from agentconnect.schemas import MAX_SIGNATURES, normalize
@@ -885,6 +887,348 @@ async def test_a_cancel_delivered_as_context_does_not_cancel(tmp_path: Path) -> 
         await adapter.aclose()
     finally:
         await agent.stop()
+
+
+@pytest_asyncio.fixture
+async def waiting(tmp_path: Path) -> AsyncIterator[tuple[AgentServer, Store, str]]:
+    """An agent with a task that runs until it is canceled, started for a
+    peer by an adapter that has stopped since: the agent, the daemon's
+    store, which remembers the task, and the task's id."""
+    agent = AgentServer(ScriptedExecutor(), "tasks")
+    await agent.start()
+    store = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
+    try:
+        before = A2AAdapter(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+        before.bind_store(store)
+        before.bind_clock(FakeClock())
+        sent = Sent()
+        await before.on_outbound(sent)
+        d = delivery("m0", text("wait here"))
+        await before.deliver(view(), d.sender, d.to, d)
+        (*_, working) = await sent.wait_for(2)
+        await before.aclose()
+        yield agent, store, str(working["body"]["taskId"])
+    finally:
+        await agent.stop()
+        store.close()
+
+
+def _restarted(agent: AgentServer, store: Store, data_dir: Path) -> A2AAdapter:
+    """The adapter of the daemon's next run, not started yet."""
+    adapter = A2AAdapter(A2AOptions(local_agent_url=agent.url, data_dir=data_dir))
+    adapter.bind_store(store)
+    adapter.bind_clock(FakeClock())
+    return adapter
+
+
+async def _cancel(adapter: A2AAdapter, task: str, msg_id: str = "c1") -> DeliveryResult:
+    d = delivery(msg_id, convert.cancel_body(task), kind="a2a.task_cancel")
+    return await adapter.deliver(view(), d.sender, d.to, d)
+
+
+@pytest.mark.parametrize("when", ["before", "during", "after"])
+async def test_a_cancel_around_the_adapters_start_reaches_the_agent(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    """A cancel is acknowledged once the local agent has it: before the
+    adapter's start it is a retry, and while the start fetches the agent's
+    card it waits for a client of its own."""
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    if when == "before":
+        assert await _cancel(adapter, task) is DeliveryResult.RETRY
+        assert executor.canceled == []
+    if when == "during":
+        load, fetching, go = adapter._load_card, asyncio.Event(), asyncio.Event()
+
+        async def slow() -> bool:
+            fetching.set()
+            await go.wait()
+            return await load()
+
+        monkeypatch.setattr(adapter, "_load_card", slow)
+        starting = asyncio.ensure_future(adapter.on_outbound(Sent()))
+        await fetching.wait()
+        cancelling = asyncio.ensure_future(_cancel(adapter, task))
+        go.set()
+        assert await cancelling is DeliveryResult.ACK
+        await starting
+    else:
+        await adapter.on_outbound(Sent())
+        assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert executor.canceled == [task]
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("had_card", [False, True])
+async def test_a_cancel_is_retried_while_the_agent_is_down(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, *, had_card: bool
+) -> None:
+    """The agent fails before the adapter has its card, or after."""
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    up, down = agent._holder["app"], JSONResponse({"error": "down"}, status_code=503)
+    if had_card:
+        await adapter.on_outbound(Sent())
+        agent._holder["app"] = down
+    else:
+        agent._holder["app"] = down
+        await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    assert executor.canceled == []
+    agent._holder["app"] = up
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert executor.canceled == [task]
+    await adapter.aclose()
+
+
+def _rpc_error(code: int, status: int = 200) -> JSONResponse:
+    error = {"code": code, "message": "no"}
+    return JSONResponse({"jsonrpc": "2.0", "id": "1", "error": error}, status_code=status)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_rpc_error(-32601), id="method-not-found"),
+        pytest.param(_rpc_error(-32603, 500), id="internal-error"),
+        pytest.param(_rpc_error(-32603, 503), id="internal-error-as-unavailable"),
+        pytest.param(_rpc_error(-32050), id="unknown-code"),
+        pytest.param(PlainTextResponse("no", 404), id="http-404"),
+        pytest.param(PlainTextResponse("no", 405), id="http-405"),
+        pytest.param(PlainTextResponse("no", 500), id="http-500"),
+        pytest.param(PlainTextResponse("no", 501), id="http-501"),
+        pytest.param(PlainTextResponse("ok"), id="not-json"),
+        pytest.param(JSONResponse({"jsonrpc": "2.0", "id": "1"}), id="no-result"),
+        pytest.param(
+            JSONResponse({"jsonrpc": "2.0", "id": "1", "result": "ok"}), id="result-not-a-task"
+        ),
+    ],
+)
+async def test_a_cancel_the_agent_answered_is_not_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, answer: Response
+) -> None:
+    """Any answer is final, also one the client can't read: a retry would
+    hold up the group's later messages, which the agent does take."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(answer)
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert agent.refused_cancels == 1
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("status", [408, 429, 502, 503, 504])
+async def test_a_cancel_the_agent_could_not_take_yet_is_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, status: int
+) -> None:
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(PlainTextResponse("later", status))
+    assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("gone", ["agent", "client"])
+async def test_a_cancel_without_an_answer_is_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, gone: str
+) -> None:
+    """The agent stopped after the adapter had its card, or the adapter is
+    closing its own client."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    if gone == "agent":
+        await agent.stop()
+    else:
+        assert adapter._http is not None
+        await adapter._http.aclose()
+    assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+class _Silent(Response):
+    """Takes the request and never answers it."""
+
+    @override
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("answer", ["silent", "later"])
+async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answer: str,
+) -> None:
+    """Its card answers, so later messages could go out: the cancel has a
+    time limit and a few tries."""
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(_Silent() if answer == "silent" else PlainTextResponse("later", 503))
+    results = [await _cancel(adapter, task) for _ in range(CANCEL_TRIES)]
+    assert results == [DeliveryResult.RETRY] * (CANCEL_TRIES - 1) + [DeliveryResult.ACK]
+    assert agent.refused_cancels == CANCEL_TRIES
+    logged = capsys.readouterr().err
+    assert "a2a_cancel_given_up" in logged
+    assert "a2a_task_canceled" not in logged
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("silent", ["cancel", "card"])
+async def test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    silent: str,
+) -> None:
+    """A cancellation that comes just as the connection opens is swallowed
+    under the HTTP client, and the call goes on: here every one is. The
+    request must end all the same, or the group waits for good."""
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CARD_TIMEOUT", 0.05)
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    if silent == "card":
+        agent._holder["app"] = _Silent()
+    else:
+        agent.refuse_cancels(_Silent())
+    monkeypatch.setattr(asyncio, "timeout", lambda _delay: contextlib.nullcontext())
+    assert await asyncio.wait_for(_cancel(adapter, task), 5) is DeliveryResult.RETRY
+    monkeypatch.undo()
+    await adapter.aclose()
+
+
+async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered(
+    waiting: tuple[AgentServer, Store, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each cancel with tries of its own would let a peer hold up its group
+    for as long as it goes on sending them."""
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    up = agent._holder["app"]
+    agent.refuse_cancels(_Silent())
+    for _ in range(CANCEL_TRIES):
+        await _cancel(adapter, task)
+    for n in range(1, 4):
+        assert await _cancel(adapter, task, f"again{n}") is DeliveryResult.ACK
+        assert agent.refused_cancels == CANCEL_TRIES + n
+    # Down, the agent is waited for as before.
+    agent._holder["app"] = JSONResponse({"error": "down"}, status_code=503)
+    assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
+    assert await _cancel(adapter, task, "down") is DeliveryResult.RETRY
+    # One it answers gives the next ones their tries back.
+    agent._holder["app"] = up
+    assert await _cancel(adapter, task, "down") is DeliveryResult.ACK
+    assert executor.canceled == [task]
+    agent.refuse_cancels(_Silent())
+    assert await _cancel(adapter, task, "later") is DeliveryResult.RETRY
+    await adapter.aclose()
+
+
+async def test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    """A host may allow a handler less time than the cancel's own limit."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    agent.refuse_cancels(_Silent())
+    for n in range(CANCEL_TRIES):
+        cancelling = asyncio.ensure_future(_cancel(adapter, task))
+        while agent.refused_cancels == n:  # noqa: ASYNC110 - the server's own count
+            await asyncio.sleep(0)
+        cancelling.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelling
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert agent.refused_cancels == CANCEL_TRIES, "not sent once more"
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("gone", ["refuses connections", "gateway without its agent"])
+async def test_a_cancel_is_never_given_up_while_the_agent_is_down(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path, gone: str
+) -> None:
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    await adapter.on_outbound(Sent())
+    up = agent._holder["app"]
+    if gone == "refuses connections":
+        await agent.stop()
+    else:
+        agent._holder["app"] = JSONResponse({"error": "down"}, status_code=503)
+    for _ in range(2 * CANCEL_TRIES):
+        assert await _cancel(adapter, task) is DeliveryResult.RETRY
+    if gone != "refuses connections":
+        agent._holder["app"] = up
+        assert await _cancel(adapter, task) is DeliveryResult.ACK
+        assert executor.canceled == [task]
+    await adapter.aclose()
+
+
+async def test_a_cancel_with_nothing_left_to_cancel_is_not_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    """A task the adapter doesn't know is ignored even while the agent is
+    down; one that ended is the agent's to refuse, and its answer is final."""
+    agent, store, task = waiting
+    adapter = _restarted(agent, store, tmp_path)
+    assert await _cancel(adapter, "unknown") is DeliveryResult.ACK
+    await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    again = delivery("c2", convert.cancel_body(task), kind="a2a.task_cancel")
+    assert await adapter.deliver(view(), again.sender, again.to, again) is DeliveryResult.ACK
+    await adapter.aclose()
+
+
+async def test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    agent, store, task = waiting
+    executor = agent.executor
+    assert isinstance(executor, ScriptedExecutor)
+    adapter = _restarted(agent, store, tmp_path)
+    adapter.bind_deliverable(lambda _d: False)
+    await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    assert executor.canceled == []
+    await adapter.aclose()
+
+
+async def test_a_cancel_without_a_local_agent_is_not_retried(
+    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+) -> None:
+    """The store may remember a task of an agent the config no longer has."""
+    _, store, task = waiting
+    adapter = A2AAdapter(A2AOptions(data_dir=tmp_path))
+    adapter.bind_store(store)
+    adapter.bind_clock(FakeClock())
+    await adapter.on_outbound(Sent())
+    assert await _cancel(adapter, task) is DeliveryResult.ACK
+    await adapter.aclose()
 
 
 # -- R2-2: cards are checked, never rewritten -----------------------------------------
