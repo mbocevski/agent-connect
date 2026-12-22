@@ -234,8 +234,16 @@ pub struct Routed {
     _held: Held,
 }
 
-/// The router, over a node.
+/// The router, over a node. Every handle on it (a clone) is the same
+/// router: all it keeps is in `Shared`, behind one `Arc`.
 pub struct Router<T: Transport + 'static, M: Timer + 'static> {
+    shared: Arc<Shared<T, M>>,
+}
+
+/// What every handle on a router shares: the node, and every count a
+/// request is held to. A new count goes here, so no clone can start one of
+/// its own.
+struct Shared<T: Transport + 'static, M: Timer + 'static> {
     node: Arc<Node<T, M>>,
     caps: Arc<Caps>,
     /// The long polls waiting, per token.
@@ -251,9 +259,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             "a bound name is outside the table or bound twice"
         );
         Self {
-            node,
-            caps: Arc::new(Caps::default()),
-            polls: Arc::new(Polls::default()),
+            shared: Arc::new(Shared {
+                node,
+                caps: Arc::new(Caps::default()),
+                polls: Arc::new(Polls::default()),
+            }),
+        }
+    }
+}
+
+/// Another handle on the same router (`Shared`), so a request through
+/// either counts against the one limit.
+impl<T: Transport + 'static, M: Timer + 'static> Clone for Router<T, M> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
         }
     }
 }
@@ -283,7 +303,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
             restricted_allowed: conn.restricted_allowed,
         };
         let token = bearer(head);
-        let admitted = self.node.admit(token.as_ref(), access, peer);
+        let admitted = self.shared.node.admit(token.as_ref(), access, peer);
         if let Err(e) = &admitted
             && e.message == HUMAN_REFUSED
         {
@@ -300,7 +320,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Routes for Router<T, M> {
             Caller::Agent => Scope::Agent,
             Caller::Restricted => Scope::Restricted,
         };
-        let counted = take(&self.caps, scope)?;
+        let counted = take(&self.shared.caps, scope)?;
         Ok(Routed {
             entry,
             params,
@@ -331,6 +351,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
         // Admitted again from the token kept with the request: the
         // proof borrows it, so it lives no longer than this request.
         let caller = match self
+            .shared
             .node
             .admit(Some(&routed.token), routed.access, routed.peer)
         {
@@ -343,10 +364,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             body,
             accept: &routed.accept,
             watch,
-            polls: &self.polls,
+            polls: &self.shared.polls,
             departed: AtomicBool::new(false),
         };
-        let answer = match handlers::serve(&*self.node, &routed.entry.handler, &request) {
+        let answer = match handlers::serve(&*self.shared.node, &routed.entry.handler, &request) {
             Some(served) => match served.await {
                 Ok(payload) => Answer {
                     status: 200,
