@@ -593,7 +593,25 @@ impl Adapter for PyNodeAdapter {
             });
             return None;
         }
-        Some(self.hand("_close", Vec::new(), label, None, false, notified))
+        let Handover { outcome, stopped } =
+            self.hand("_close", Vec::new(), label, None, false, notified);
+        // The host's loop may have ended before it got to the close, and
+        // would never report it: the exit doesn't wait for that.
+        Some(Handover {
+            outcome: Box::pin(async {
+                tokio::select! {
+                    biased;
+                    outcome = outcome => outcome,
+                    () = crate::exit::begun() => Outcome::Retry,
+                }
+            }),
+            stopped: Box::pin(async {
+                tokio::select! {
+                    () = stopped => {}
+                    () = crate::exit::begun() => {}
+                }
+            }),
+        })
     }
 
     fn idle(&self) -> BoxFuture<()> {
@@ -785,7 +803,11 @@ fn dispatcher(weak: &Weak<Boundary>, rx: &mpsc::Receiver<Job>) {
             return;
         };
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            Python::attach(|py| run_batch(py, &boundary, batch));
+            // Not once the interpreter exits: what was asked for is dropped,
+            // and its hand-overs retried after the next start.
+            crate::exit::attach(crate::exit::Doing::Adapters, |py| {
+                run_batch(py, &boundary, batch)
+            });
         }));
         if ran.is_err() {
             eprintln!(
