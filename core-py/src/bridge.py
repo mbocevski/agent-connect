@@ -54,10 +54,19 @@ class Call:
             self._report("cancelled", None)
             return
         # The start-time check runs on the loop thread, as one step with the
-        # eager start below: nothing else on the loop runs between them.
-        if self.check is not None and not self.check():
-            self._report("dropped", None)
-            return
+        # eager start below: nothing else on the loop runs between them. A
+        # check that can't answer (its runtime stopping, its store busy)
+        # reports `raised`, so the hand-over is retried, and the batch's
+        # other starts go on.
+        if self.check is not None:
+            try:
+                due = self.check()
+            except Exception as e:
+                self._report("raised", repr(e))
+                return
+            if not due:
+                self._report("dropped", None)
+                return
         ctx = contextvars.copy_context()
         ctx.run(IN_HANDLER.set, self.label)
         try:

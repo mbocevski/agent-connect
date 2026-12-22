@@ -59,6 +59,9 @@ internal = [
     # daemon: plumbing behind the CLI, the API and the adapters.
     "daemon/src/agentconnect/__init__.py",
     "daemon/src/agentconnect/adapter.py",
+    # daemon: an adapter's face for the Rust node, cut-over glue with no
+    # user API yet.
+    "daemon/src/agentconnect/_node_adapter.py",
     "daemon/src/agentconnect/apiclient.py",
     "daemon/src/agentconnect/backoff.py",
     "daemon/src/agentconnect/clock.py",

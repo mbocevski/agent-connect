@@ -8,8 +8,10 @@ the module function ``_authorize_for_testing``, the node's drop gate,
 ``_arm_drop_gate_for_testing``, ``_drop_gate_for_testing`` and
 ``_open_drop_gate_for_testing``, ``_set_isolation_for_testing``,
 ``_in_the_runtime_for_testing``, the node's inbox read,
-``Node._inbox_state_for_testing``, ``_BUILT_FROM_FOR_TESTING``, the directory
-the extension was built from, which a release wheel must not carry, and a
+``Node._inbox_state_for_testing``, a hand-over to a Python adapter,
+``Node._hand_over_for_testing``, ``_BUILT_FROM_FOR_TESTING``, the directory
+the extension was built from, which a release wheel must not carry,
+``_node_dispatchers_for_testing``, and a
 test node's seed and clock, ``Node._open_for_testing`` and
 ``Node._advance_for_testing``), and the switch that writes a node's log
 records to stderr, ``AC_TEST_NODE_LOG``. Release and reproducible builds
@@ -42,6 +44,8 @@ TEST_HOOKS = (
     b"_open_for_testing",
     b"_advance_for_testing",
     b"_inbox_state_for_testing",
+    b"_hand_over_for_testing",
+    b"_node_dispatchers_for_testing",
 )
 
 #: Strings only the ``test-hooks`` build carries that no binding exports:

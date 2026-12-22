@@ -1,0 +1,128 @@
+"""A Python adapter as the Rust node takes it (internal; ADR-011 section 3).
+
+``agentconnect_core.Node.start(adapters=...)`` hands each delivery and event
+to an adapter as JSON text, so the binding needs none of this package's
+types. :class:`NodeAdapter` is that face of an adapter that only receives:
+it reads the node's JSON into the objects the adapter takes, as the Python
+runtime builds them, and answers in JSON text again.
+
+Only an adapter that keeps nothing runs on the node. An adapter that keeps
+what it acknowledged (``withdraw``, ``bind_store``, ``bind_clock``), waits
+before handing a delivery over (``bind_deliverable``) or sends
+(``on_outbound``) is refused here, with an error naming it and the hook: the
+node can't yet take back what a Python adapter keeps inside the step that
+ends a connection, check a delivery is still due after an adapter's wait,
+or send for an adapter. The binding refuses the same hooks on the face.
+
+The refusal goes by hook name only: an adapter that keeps deliveries some
+other way (a list of its own, say) has none of those hooks and is taken.
+Keeping nothing is its author's promise, which the node can't check, and
+the node never asks it to give anything back.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Protocol
+
+from .adapter import Capabilities, Delivery, DeliveryResult, Event, GroupView, Sender
+
+#: The hooks the node can't honour yet, each with why.
+REFUSED: dict[str, str] = {
+    "withdraw": "keeps messages after acknowledging them, "
+    "which the node can't take back from a Python adapter",
+    "bind_store": "keeps a durable feed, which the node can't take back from a Python adapter",
+    "bind_clock": "stamps what it keeps, which the node can't take back from a Python adapter",
+    "bind_deliverable": "waits before handing a delivery over, "
+    "and the node has no check of whether it is still due",
+    "on_outbound": "sends messages, and the node has no adapter send",
+}
+
+
+class Receives(Protocol):
+    """An adapter that only receives: what the node takes. It may also
+    have ``ignored_cancel(group)`` and a ``restricted`` flag."""
+
+    name: str
+
+    def capabilities(self) -> Capabilities: ...
+
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult: ...
+
+    async def on_event(self, group: GroupView | None, event: Event) -> None: ...
+
+
+class NodeAdapter:
+    """``adapter``'s face for the Rust node. Raises ``ValueError`` for an
+    adapter with a hook the node can't honour yet, naming it and the hook.
+    The refusal goes by hook name: keeping nothing otherwise is the adapter
+    author's promise."""
+
+    __slots__ = ("_adapter", "name", "restricted")
+
+    def __init__(self, adapter: Receives) -> None:
+        name = getattr(adapter, "name", None)
+        if not isinstance(name, str):
+            msg = "an adapter's name is a string"
+            raise ValueError(msg)
+        for hook, why in REFUSED.items():
+            if hasattr(adapter, hook):
+                msg = f"adapter {name!r} has {hook}: it {why}, so it can't run on the Rust node yet"
+                raise ValueError(msg)
+        self._adapter = adapter
+        self.name = name
+        self.restricted = bool(getattr(adapter, "restricted", False))
+
+    def capabilities_json(self) -> str:
+        """The adapter's capabilities, as the node reads them."""
+        caps = self._adapter.capabilities()
+        return json.dumps(
+            {"accepts": list(caps.accepts), "agent_card": caps.agent_card, "answers": caps.answers}
+        )
+
+    async def deliver_json(self, view: str, delivery: str) -> str:
+        """Hand the node's delivery over: ``"ack"`` only when the adapter
+        says ``ACK``. An exception reaches the node, which retries it."""
+        group = _view(view)
+        inner = _delivery(delivery)
+        result = await self._adapter.deliver(group, inner.sender, inner.to, inner)
+        return "ack" if result is DeliveryResult.ACK else "retry"
+
+    async def event_json(self, view: str | None, event: str) -> None:
+        """Hand the node's event over. An exception reaches the node, which
+        retries it."""
+        raw: dict[str, Any] = json.loads(event)
+        await self._adapter.on_event(
+            None if view is None else _view(view),
+            Event(
+                type=str(raw["type"]),
+                group_id=None if raw.get("group_id") is None else str(raw["group_id"]),
+                data=dict(raw.get("data") or {}),
+                event_id=str(raw.get("event_id", "")),
+            ),
+        )
+
+    def ignored_cancel(self, group: str) -> None:
+        """The node gave up waiting for a cancelled handler of ``group``."""
+        hook = getattr(self._adapter, "ignored_cancel", None)
+        if hook is not None:
+            hook(group)
+
+
+def _view(text: str) -> GroupView:
+    raw: dict[str, Any] = json.loads(text)
+    holder = raw.get("floor_holder")
+    return GroupView(
+        group_id=str(raw["group_id"]),
+        name=str(raw["name"]),
+        purpose=str(raw["purpose"]),
+        epoch=int(raw["epoch"]),
+        floor=str(raw["floor"]),
+        floor_holder=None if holder is None else str(holder),
+    )
+
+
+def _delivery(text: str) -> Delivery:
+    return Delivery.from_json(json.loads(text))

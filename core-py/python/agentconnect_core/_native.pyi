@@ -1,7 +1,7 @@
 import builtins
 import os
-from collections.abc import Awaitable, Callable
-from typing import Any, final, override
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from typing import Any, Protocol, final, override
 
 PROTOCOL_VERSION: int
 CIPHERSUITE_V0: str
@@ -119,6 +119,16 @@ class Runtime:
     def stats(self) -> dict[str, int | bool]: ...
     def aclose(self, grace: float = 5.0) -> Awaitable[bool]: ...
 
+class NodeAdapterFace(Protocol):
+    """What ``Node.start`` takes for a Python adapter: the host's face of
+    one that keeps nothing (a promise its author makes: the node refuses only
+    the hooks for keeping, waiting and sending), JSON text in and out."""
+
+    name: str
+    def capabilities_json(self) -> str: ...
+    def deliver_json(self, view: str, delivery: str) -> Coroutine[Any, Any, str]: ...
+    def event_json(self, view: str | None, event: str) -> Coroutine[Any, Any, None]: ...
+
 @final
 class Node:
     """A node of the Rust runtime on one data directory (ADR-011 phase 3)."""
@@ -158,13 +168,25 @@ class Node:
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
         """**Tests only**: the state of the inbox row recorded under
         ``(sender, msg_id)``, or ``None``. A read only."""
+    def _hand_over_for_testing(self, name: str, view: str, delivery: str) -> Awaitable[str]:
+        """**Tests only**: hand the registered Python adapter ``name`` one
+        delivery (JSON text), as the delivery worker does after its own
+        check: ``"ack"`` or ``"retry"``."""
     @property
     def me(self) -> str: ...
     @property
     def is_open(self) -> bool: ...
     def start(
-        self, rules_active: bool, serves_restricted: bool, *, deliveries: bool = False
-    ) -> None: ...
+        self,
+        rules_active: bool,
+        serves_restricted: bool,
+        *,
+        deliveries: bool = False,
+        adapters: Sequence[NodeAdapterFace] = (),
+    ) -> None:
+        """``adapters`` are given each delivery and event on the running
+        loop the start is called from; one that keeps, waits or sends is
+        refused (``ValueError``)."""
     def serve(self) -> None:
         """Serve the local API on the node's socket, once it started; on
         ``127.0.0.1:<api.tcp_port>`` over TLS with the pinned certificate
@@ -711,6 +733,7 @@ def _drop_gate_for_testing() -> str: ...
 def _open_drop_gate_for_testing() -> None: ...
 def _set_isolation_for_testing(node: Node) -> None: ...
 def _in_the_runtime_for_testing(f: Callable[[], object]) -> object: ...
+def _node_dispatchers_for_testing() -> int: ...
 def join_request_mac(
     invite_id: bytes, secret: bytes, key_package: bytes, mailbox_id: str, display_name: str
 ) -> bytes: ...

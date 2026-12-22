@@ -820,6 +820,7 @@ class Cluster:
         serve_api: bool = False,
         data_dir: Path | None = None,
         options: dict[str, Any] | None = None,
+        python_adapter: bool | RecordingAdapter = False,
         **overrides: Any,
     ) -> Node:
         """A started node. ``identity_of`` makes it a replica (another
@@ -827,7 +828,10 @@ class Cluster:
         built from its config. ``host`` overrides the cluster's host;
         ``serve_api`` serves the local API on the node's socket, in
         ``data_dir`` (default ``<tmp>/<name>``) unless ``api_socket`` says
-        otherwise. ``options`` adds Options seams to each start."""
+        otherwise. ``options`` adds Options seams to each start.
+        ``python_adapter`` registers a rust node's recording adapter (this
+        one, when given one) on the node as a Python adapter, in place of its
+        delivery queue; a Python host registers it so anyway."""
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
@@ -844,7 +848,9 @@ class Cluster:
                 # It always serves its local API, so ``serve_api`` asks for
                 # nothing more there.
                 raise RustRuntimeMissingError
-            return await self._rust_node(name, auto_approve, default_adapter, data_dir)
+            return await self._rust_node(
+                name, auto_approve, default_adapter, data_dir, python_adapter=python_adapter
+            )
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
@@ -884,7 +890,13 @@ class Cluster:
         return node
 
     async def _rust_node(
-        self, name: str, auto_approve: bool, default_adapter: str, data_dir: Path | None
+        self,
+        name: str,
+        auto_approve: bool,
+        default_adapter: str,
+        data_dir: Path | None,
+        *,
+        python_adapter: bool | RecordingAdapter = False,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
@@ -892,13 +904,20 @@ class Cluster:
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
+        if default_adapter != "recording":
+            listed = default_adapter
+        elif python_adapter is not False:
+            # None listed: a group delivers to the one adapter registered.
+            listed = "none"
+        else:
+            # The recording adapter's place is the node's delivery queue.
+            listed = "mcp"
         tables = {
             "relay": {"url": proxy.url, "host": self.relay.host},
             "daemon": {
                 "data_dir": str(data_dir),
                 "display_name": name,
-                # The recording adapter's place is the node's delivery queue.
-                "default_adapter": "mcp" if default_adapter == "recording" else default_adapter,
+                "default_adapter": listed,
                 "keystore": "file",
             },
             "policy": {"auto_approve": auto_approve},
@@ -912,6 +931,8 @@ class Cluster:
             self.rng.getrandbits(63),
             rest_url=self.relay.http_url,
             peers=self.nodes,
+            recording=None if isinstance(python_adapter, bool) else python_adapter,
+            python_adapter=python_adapter is not False,
         )
         await node.start()
         self.nodes.append(cast("Node", node))

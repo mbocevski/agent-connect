@@ -5,11 +5,12 @@ when the cluster's does."""
 from __future__ import annotations
 
 import asyncio
-from typing import cast
+from typing import cast, override
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, advance_until, verify
+from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -142,6 +143,146 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
     with pytest.raises(ApiCallError) as refused:
         await a.remove_member(gid, "ac:v0:nobody")
     assert refused.value.status == 404
+
+
+async def test_a_rust_node_hands_a_message_and_its_events_to_a_python_adapter(
+    cluster: Cluster,
+) -> None:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b", python_adapter=True)
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    assert await b.wait_texts(gid, 1) == ["hi b"]
+    (d,) = b.adapter.deliveries
+    assert (d.group_id, d.kind, d.sender.identity) == (gid, "a2a.message", a.me)
+    assert d.addressed_to_me
+    assert d.scope == "Plan the offsite"
+    await b.adapter.wait_for(lambda: any(e.group_id == gid for e in b.adapter.events))
+
+
+class RaisesOnce(RecordingAdapter):
+    """A recording adapter whose first delivery raises."""
+
+    raised = 0
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        if not self.raised:
+            self.raised += 1
+            self._poke()
+            msg = "the agent is down"
+            raise RuntimeError(msg)
+        return await super().deliver(group, sender, to, inner)
+
+
+class Hangs(RecordingAdapter):
+    """A recording adapter whose delivery waits until released; one that
+    ignores its cancellation goes on waiting."""
+
+    def __init__(self, *, ignores_cancel: bool = False) -> None:
+        super().__init__()
+        self.ignores_cancel = ignores_cancel
+        self.entered = 0
+        self.cancelled = 0
+        self.ignored: list[str] = []
+        self.release = asyncio.Event()
+
+    @override
+    async def deliver(
+        self, group: GroupView, sender: Sender, to: list[str], inner: Delivery
+    ) -> DeliveryResult:
+        self.entered += 1
+        self._poke()
+        while True:
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                self._poke()
+                if not self.ignores_cancel:
+                    raise
+            else:
+                return DeliveryResult.ACK
+
+    def ignored_cancel(self, group: str) -> None:
+        self.ignored.append(group)
+        self._poke()
+
+
+async def _joined(cluster: Cluster, adapter: RecordingAdapter) -> tuple[Node, Node, str]:
+    a = await cluster.node("a", host="daemon")
+    b = await cluster.node("b", python_adapter=adapter)
+    gid = await a.create_group("Trip", "Plan the offsite")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    return a, b, gid
+
+
+async def _stop_advancing(b: Node) -> None:
+    """Stop ``b`` from this loop, the one its adapter's handlers run on,
+    moving its clock through the adapters' grace until the stop returns."""
+    native = cast("RustNode", b).native
+    assert native is not None
+    stopping = asyncio.ensure_future(b.stop())
+
+    async def advance(seconds: float) -> None:
+        native._advance_for_testing(seconds)
+
+    await advance_until(advance, 1, stopping.done)
+    await stopping
+
+
+async def test_a_delivery_whose_adapter_raises_is_retried(cluster: Cluster) -> None:
+    adapter = RaisesOnce()
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.raised == 1)
+    assert adapter.texts(gid) == []
+    await advance_until(cluster.advance, 1, lambda: adapter.texts(gid) == ["hi b"])
+
+
+async def test_a_stop_from_the_host_loop_cancels_a_delivery_that_never_returns(
+    cluster: Cluster,
+) -> None:
+    adapter = Hangs()
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    await _stop_advancing(b)
+    assert (adapter.cancelled, adapter.ignored) == (1, [])
+    assert adapter.texts(gid) == []
+
+
+async def test_a_test_nodes_own_stop_cancels_a_delivery_that_never_returns(
+    cluster: Cluster,
+) -> None:
+    """Nothing advances the clock here: the test node's stop drives its own
+    timer through the adapters' grace."""
+    adapter = Hangs()
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    await asyncio.wait_for(b.stop(), WAIT)
+    assert adapter.cancelled == 1
+    assert adapter.texts(gid) == []
+
+
+async def test_a_stop_gives_up_on_a_handler_that_ignores_its_cancellation(
+    cluster: Cluster,
+) -> None:
+    adapter = Hangs(ignores_cancel=True)
+    a, b, gid = await _joined(cluster, adapter)
+    await a.send(gid, {"text": "hi b"}, to=[b.me])
+    await adapter.wait_for(lambda: adapter.entered == 1)
+    try:
+        await _stop_advancing(b)
+        assert adapter.cancelled == 1
+    finally:
+        adapter.release.set()  # nothing of the test is left running
 
 
 async def test_two_rust_nodes_exchange_messages(cluster: Cluster) -> None:
