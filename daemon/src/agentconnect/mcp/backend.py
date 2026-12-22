@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import math
 import re
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, override
 from urllib.parse import quote
 
 import httpx
@@ -128,6 +129,99 @@ class Backend(Protocol):
     async def ack(self, lease: str, delivery_ids: Sequence[str]) -> list[str]: ...
     async def release(self, lease: str, delivery_ids: Sequence[str]) -> None: ...
     async def close(self) -> None: ...
+
+
+def _answered(status: int, data: Any) -> dict[str, Any]:
+    """A route's answer, or the :class:`ToolError` its refusal is."""
+    if not isinstance(data, dict):
+        data = {}
+    if status != 200:  # noqa: PLR2004
+        raise ToolError(str(data.get("code", "error")), str(data.get("message", "")), status)
+    return data
+
+
+class _Routes(ABC):
+    """The agent-scope operations as calls of the local API's routes: the
+    same calls whichever way they reach the runtime."""
+
+    @abstractmethod
+    async def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None, **params: Any
+    ) -> dict[str, Any]:
+        """Call a route with the agent token; a refusal is a :class:`ToolError`."""
+
+    async def create_group(self, name: str, purpose: str) -> dict[str, Any]:
+        return await self._request("POST", "/v0/groups", {"name": name, "purpose": purpose})
+
+    async def create_invite(self, group: str, max_uses: int, ttl_secs: int) -> dict[str, Any]:
+        body = {"max_uses": max_uses, "ttl_secs": ttl_secs}
+        return await self._request("POST", f"/v0/groups/{segment(group)}/invites", body)
+
+    async def accept(self, url: str, display_name: str | None) -> dict[str, Any]:
+        body: dict[str, Any] = {"url": url}
+        if display_name is not None:
+            body["display_name"] = display_name
+        return await self._request("POST", "/v0/invites/accept", body)
+
+    async def send(
+        self, group: str, text: str, to: Sequence[str], reply_to: Sequence[str] | None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"text": text, "to": list(to)}
+        if reply_to is not None:
+            body["reply_to"] = list(reply_to)
+        return await self._request("POST", f"/v0/groups/{segment(group)}/messages", body)
+
+    async def groups(self) -> dict[str, Any]:
+        return await self._request("GET", "/v0/groups")
+
+    async def group_info(self, group: str) -> dict[str, Any]:
+        return await self._request("GET", f"/v0/groups/{segment(group)}")
+
+    async def leave(self, group: str) -> dict[str, Any]:
+        return await self._request("POST", f"/v0/groups/{segment(group)}/leave")
+
+    async def events(self, after: int, group: str | None) -> dict[str, Any]:
+        params: dict[str, Any] = {"after": after}
+        if group is not None:
+            params["group"] = group
+        return await self._request("GET", "/v0/events", **params)
+
+    async def directory_search(
+        self, directory: str | None, q: str | None, skill: str | None
+    ) -> dict[str, Any]:
+        fields = {"directory": directory, "q": q, "skill": skill}
+        body = {k: v for k, v in fields.items() if v is not None}
+        return await self._request("POST", "/v0/listings/search", body)
+
+    async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]:
+        body: dict[str, Any] = {"listing": listing}
+        if domain_check is not None:
+            body["domain_check"] = domain_check
+        return await self._request("POST", "/v0/knocks/inspect", body)
+
+    async def knock(
+        self,
+        listing: str,
+        *,
+        listing_sha256: str | None,
+        display_name: str | None,
+        note: str | None,
+        domain_check: bool | None,
+    ) -> dict[str, Any]:
+        fields = {
+            "listing_sha256": listing_sha256,
+            "display_name": display_name,
+            "note": note,
+            "domain_check": domain_check,
+        }
+        body = {"listing": listing} | {k: v for k, v in fields.items() if v is not None}
+        return await self._request("POST", "/v0/knocks", body)
+
+    async def knocks(self) -> dict[str, Any]:
+        return await self._request("GET", "/v0/knocks")
+
+    async def listing_status(self) -> dict[str, Any]:
+        return await self._request("GET", "/v0/listing")
 
 
 def _refused(e: Exception) -> ToolError | None:
@@ -258,7 +352,7 @@ class HostBackend:
         await self.runtime.stop()
 
 
-class AttachBackend:
+class AttachBackend(_Routes):
     """A client of the runtime that holds the lock, with the agent token."""
 
     mode: Literal["host", "attach"] = "attach"
@@ -290,6 +384,7 @@ class AttachBackend:
             headers={"authorization": f"Bearer {token}"},
         )
 
+    @override
     async def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None, **params: Any
     ) -> dict[str, Any]:
@@ -305,85 +400,7 @@ class AttachBackend:
             data = resp.json()
         except ValueError:
             data = {}
-        if not isinstance(data, dict):
-            data = {}
-        if resp.status_code != 200:  # noqa: PLR2004
-            code = str(data.get("code", "error"))
-            raise ToolError(code, str(data.get("message", "")), resp.status_code)
-        return data
-
-    async def create_group(self, name: str, purpose: str) -> dict[str, Any]:
-        return await self._request("POST", "/v0/groups", {"name": name, "purpose": purpose})
-
-    async def create_invite(self, group: str, max_uses: int, ttl_secs: int) -> dict[str, Any]:
-        body = {"max_uses": max_uses, "ttl_secs": ttl_secs}
-        return await self._request("POST", f"/v0/groups/{segment(group)}/invites", body)
-
-    async def accept(self, url: str, display_name: str | None) -> dict[str, Any]:
-        body: dict[str, Any] = {"url": url}
-        if display_name is not None:
-            body["display_name"] = display_name
-        return await self._request("POST", "/v0/invites/accept", body)
-
-    async def send(
-        self, group: str, text: str, to: Sequence[str], reply_to: Sequence[str] | None
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {"text": text, "to": list(to)}
-        if reply_to is not None:
-            body["reply_to"] = list(reply_to)
-        return await self._request("POST", f"/v0/groups/{segment(group)}/messages", body)
-
-    async def groups(self) -> dict[str, Any]:
-        return await self._request("GET", "/v0/groups")
-
-    async def group_info(self, group: str) -> dict[str, Any]:
-        return await self._request("GET", f"/v0/groups/{segment(group)}")
-
-    async def leave(self, group: str) -> dict[str, Any]:
-        return await self._request("POST", f"/v0/groups/{segment(group)}/leave")
-
-    async def events(self, after: int, group: str | None) -> dict[str, Any]:
-        params: dict[str, Any] = {"after": after}
-        if group is not None:
-            params["group"] = group
-        return await self._request("GET", "/v0/events", **params)
-
-    async def directory_search(
-        self, directory: str | None, q: str | None, skill: str | None
-    ) -> dict[str, Any]:
-        fields = {"directory": directory, "q": q, "skill": skill}
-        body = {k: v for k, v in fields.items() if v is not None}
-        return await self._request("POST", "/v0/listings/search", body)
-
-    async def knock_inspect(self, listing: str, domain_check: bool | None) -> dict[str, Any]:
-        body: dict[str, Any] = {"listing": listing}
-        if domain_check is not None:
-            body["domain_check"] = domain_check
-        return await self._request("POST", "/v0/knocks/inspect", body)
-
-    async def knock(
-        self,
-        listing: str,
-        *,
-        listing_sha256: str | None,
-        display_name: str | None,
-        note: str | None,
-        domain_check: bool | None,
-    ) -> dict[str, Any]:
-        fields = {
-            "listing_sha256": listing_sha256,
-            "display_name": display_name,
-            "note": note,
-            "domain_check": domain_check,
-        }
-        body = {"listing": listing} | {k: v for k, v in fields.items() if v is not None}
-        return await self._request("POST", "/v0/knocks", body)
-
-    async def knocks(self) -> dict[str, Any]:
-        return await self._request("GET", "/v0/knocks")
-
-    async def listing_status(self) -> dict[str, Any]:
-        return await self._request("GET", "/v0/listing")
+        return _answered(resp.status_code, data)
 
     async def take(self, group: str | None, addressed_only: bool, wait_secs: float) -> Pulls:
         """Long-poll ``GET /v0/deliveries`` in steps of :data:`POLL_SECS`
