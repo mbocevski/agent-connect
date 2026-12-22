@@ -100,7 +100,7 @@ class Lines:
             if line.startswith("{{"):
                 got = json.loads(line)
                 self.lines.append(got)
-                if got["event"] == "flooded":
+                if got["event"].startswith("flooded"):
                     self.accounted += 1
                 elif got["event"] == "node_log_dropped":
                     self.accounted += got["count"]
@@ -116,12 +116,17 @@ assert log.forward_node_logs()
 assert not log.forward_node_logs(), "the process's own, once"
 if mode == "one":
     ac._native._log_for_testing("warning", "relay_error", "{_NODE_MARKER}", "kept")
+elif mode == "same":
+    for n in range(10_000):
+        ac._native._log_for_testing("info", "same", "{_NODE_MARKER}", str(n))
+    ac._native._log_for_testing("warning", "relay_error", "{_NODE_MARKER}", "kept")
 else:
     # The host holds the GIL through the flood: no switch to the writer
-    # until it is over, and each record is handed over without waiting.
+    # until it is over, and each record is handed over without waiting. Each
+    # is of a kind of its own: of one kind only so many are logged.
     sys.setswitchinterval(1000)
     for n in range(10_000):
-        ac._native._log_for_testing("info", "flooded", "{_NODE_MARKER}", str(n))
+        ac._native._log_for_testing("info", f"flooded_{{n}}", "{_NODE_MARKER}", str(n))
     sys.setswitchinterval(0.005)
 assert out.seen.wait(30)
 print(json.dumps(out.lines), file=sys.__stdout__)
@@ -148,6 +153,12 @@ def test_a_node_record_reaches_the_chain_redacted() -> None:
     assert line["note"] == "kept"
 
 
+def test_a_node_logs_only_so_many_lines_of_a_kind() -> None:
+    lines = _forwarded("same")
+    assert [r["note"] for r in lines if r["event"] == "same"] == [str(n) for n in range(200)]
+    assert lines[-1]["event"] == "relay_error"
+
+
 def test_a_flood_while_the_host_holds_the_gil_never_blocks_the_node() -> None:
     """The node hands its records over without waiting for the host: a
     flood logged while the GIL is held completes, the oldest records are
@@ -156,7 +167,7 @@ def test_a_flood_while_the_host_holds_the_gil_never_blocks_the_node() -> None:
     more than once."""
     lines = _forwarded("flood")
     told = [r for r in lines if r["event"] == "node_log_dropped"]
-    flooded = [r for r in lines if r["event"] == "flooded"]
+    flooded = [r for r in lines if str(r["event"]).startswith("flooded")]
     assert {r["level"] for r in told} == {"warning"}
     dropped = sum(int(str(r["count"])) for r in told)
     assert dropped == 10_000 - len(flooded) > 0

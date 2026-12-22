@@ -27,7 +27,7 @@ use agentconnect_runtime::platform::{
     FailpointError, KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
-use agentconnect_runtime::relay::RelayError;
+use agentconnect_runtime::relay::{RelayCode, RelayError};
 use agentconnect_runtime::store::events;
 use agentconnect_runtime::store::{Store, listings};
 use serde_json::{Map, Value, json};
@@ -158,16 +158,17 @@ impl Host {
     fn relay(answer: &Value) -> Result<(), RelayError> {
         match answer {
             Value::Null => Ok(()),
-            a if a[0] == "not_connected" => {
-                Err(RelayError::NotConnected(a[1].as_str().unwrap().into()))
-            }
-            a if a[0] == "ts_not_kept" => Err(RelayError::TsNotKept(a[1].as_str().unwrap().into())),
-            a => Err(RelayError::Refused {
-                code: a[0].as_str().unwrap().into(),
-                detail: a[1].as_str().unwrap().into(),
+            a if a[0] == "relay_unreachable" => Err(RelayError::Refused {
+                code: RelayCode::UNREACHABLE,
+                why: None,
                 current_epoch: None,
                 retry_after: None,
             }),
+            a if a[0] == "ts_not_kept" => Err(RelayError::TsNotKept(a[1].as_str().unwrap().into())),
+            a => Err(RelayError::answered(
+                a[0].as_str().unwrap(),
+                a[1].as_str().unwrap(),
+            )),
         }
     }
 

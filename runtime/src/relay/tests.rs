@@ -183,7 +183,7 @@ async fn a_request_gets_its_own_answer_and_others_pass_on() {
         refused.await.unwrap(),
         Err(RelayError::Refused {
             code: "epoch_conflict".into(),
-            detail: "behind".into(),
+            why: None,
             current_epoch: Some(7),
             retry_after: None,
         })
@@ -492,7 +492,7 @@ async fn rest_calls_are_signed_and_their_errors_mapped() {
     assert_eq!(r.create_invite(meta).await.unwrap()["status"], "open");
     assert_eq!(
         r.invite_meta("i").await,
-        Err(RelayError::refused("invite_not_open", "gone"))
+        Err(RelayError::answered("invite_not_open", "gone"))
     );
     assert_eq!(r.close_door("d").await.unwrap_err().code(), "internal");
 
@@ -686,7 +686,7 @@ async fn an_error_frame_with_odd_fields_is_still_a_refusal() {
         &peer,
         &json!({"t": "error", "msg_id": "m", "code": 5, "detail": null}),
     );
-    assert_eq!(refused.await.unwrap(), Err(RelayError::refused("5", "")));
+    assert_eq!(refused.await.unwrap(), Err(RelayError::answered("5", "")));
     link.stop();
 }
 
@@ -858,7 +858,7 @@ async fn rest_edges_an_empty_body_a_host_it_cant_sign_for_and_no_answer() {
     w.timer.advance(REQUEST_TIMEOUT);
     assert_eq!(
         call.await.unwrap(),
-        Err(RelayError::refused("relay_unreachable", "timeout"))
+        Err(RelayError::unanswered(RelayCode::UNREACHABLE))
     );
 }
 
@@ -1603,6 +1603,67 @@ async fn a_restarting_relay_is_retried_once_and_only_when_it_says_when() {
     assert_eq!(r.transport.requests().len(), 1, "no wait to retry after");
 }
 
+/// Only the codes SPEC 8.4 lists come out of a refusal: not the relay's
+/// other text, nor a code the client or the runtime itself uses.
+#[tokio::test]
+async fn a_refusal_holds_no_text_of_the_relays() {
+    let w = world("relay-text");
+    let long = "marzipan".repeat(20_000);
+    let own = ["relay_unreachable", "bad_response", "human_only", "relay"];
+    let texts = ["marzipan \u{1b}[2J", "", "Internal", &long];
+    for code in own.into_iter().chain(texts) {
+        let body = json!({"code": code, "detail": "marzipan\u{1b}[2J", "retry_after": 1});
+        let (r, _) = rest(&w, 0, move |_| json_answer(400, &body));
+        let refused = r.invite_meta("i").await.unwrap_err();
+        assert_eq!(refused.code(), "other");
+        assert_eq!(refused.to_string(), "the relay refused the request (other)");
+        assert!(!format!("{refused:?}").contains("marzipan"));
+    }
+    for code in RELAY_CODES {
+        let body = json!({"code": code, "detail": "marzipan"});
+        let (r, _) = rest(&w, 0, move |_| json_answer(400, &body));
+        let refused = r.invite_meta("i").await.unwrap_err();
+        assert_eq!(refused.code(), code);
+        assert!(!format!("{refused:?} {refused}").contains("marzipan"));
+    }
+    // No code at all is the relay's failure.
+    let (r, _) = rest(&w, 0, |_| json_answer(500, &json!({"code": 5})));
+    assert_eq!(r.invite_meta("i").await.unwrap_err().code(), "internal");
+    // What the client says of a relay that gave no answer names no URL.
+    let (r, _) = rest(&w, 0, |_| {
+        Err(TransportError::Request(
+            "https://marzipan.example.org/".into(),
+        ))
+    });
+    assert_eq!(
+        r.invite_meta("i").await.unwrap_err().to_string(),
+        "the relay can't be reached"
+    );
+}
+
+/// What the runtime acts on in a detail, for the code it belongs to only.
+#[test]
+fn a_detail_is_read_for_its_meaning() {
+    let why = |code, detail| match RelayError::answered(code, detail) {
+        RelayError::Refused { why, .. } => why,
+        _ => None,
+    };
+    for detail in ["frame rate exceeded", "send rate exceeded"] {
+        assert_eq!(why("rate_limited", detail), Some(Why::NotProcessed));
+        assert_eq!(why("internal", detail), None);
+    }
+    assert_eq!(why("rate_limited", "frame rate exceeded, too"), None);
+    assert_eq!(
+        why("bad_request", "door already exists"),
+        Some(Why::AlreadyExists)
+    );
+    assert_eq!(
+        why("bad_request", "expires_at must be in the future"),
+        Some(Why::Expiry)
+    );
+    assert_eq!(why("quota_exceeded", "door already exists"), None);
+}
+
 /// What this test's thread logs, from here until the guard goes.
 fn logging() -> (
     tracing::subscriber::DefaultGuard,
@@ -1853,6 +1914,42 @@ async fn unparsable_frames_are_logged_once_per_connection() {
         w.timer.advance(Duration::from_secs(2));
     }
     link.stop();
+}
+
+/// A relay that ends the link after each bad frame gets a fresh connection
+/// for the next one, but no fresh budget in the log.
+#[tokio::test]
+async fn reconnecting_doesnt_help_a_relay_fill_the_log() {
+    const CONNECTIONS: usize = 250;
+    let log = crate::log::Forwarder::new(10_000);
+    let sink = Arc::clone(&log);
+    let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+        tracing::Level::INFO,
+        move |r| sink.push_at(r, 0.0),
+    ));
+    let w = world("relay-log-reconnects");
+    let (link, mut incoming, mut frames) = running(&w);
+    for connection in 1..=CONNECTIONS {
+        let peer = accept(&w, &mut incoming).await;
+        link.wait_connected().await;
+        peer.to_runtime.send("{ marzipan".into()).unwrap();
+        say(&peer, &json!({"t": "deliver", "seq": connection}));
+        assert_eq!(frames.recv().await.unwrap()["seq"], connection);
+        drop(peer);
+        until_waiting(&w).await;
+        w.timer.advance(Duration::from_secs(8));
+    }
+    link.stop();
+    let lines = log.take();
+    for event in [
+        "relay_connected",
+        "relay_frame_unparsable",
+        "relay_disconnected",
+        "relay_reconnect_scheduled",
+    ] {
+        let logged = lines.iter().filter(|r| r.event == event).count();
+        assert_eq!(logged, 200, "{event}");
+    }
 }
 
 /// A REST call the relay answered says its method, status and time, never

@@ -87,10 +87,10 @@ impl Host<'_> {
             "ok" => Ok(()),
             "oserror" => Err(RelayError::NotConnected("connection reset".into())),
             other => {
-                let (code, detail) = other.split_once(':').unwrap_or((other, ""));
+                let (code, _) = other.split_once(':').unwrap_or((other, ""));
                 Err(RelayError::Refused {
                     code: code.into(),
-                    detail: detail.into(),
+                    why: None,
                     current_epoch: None,
                     retry_after: None,
                 })
@@ -636,7 +636,7 @@ fn the_vectors_reach_every_answer() {
         ("create", "invite_revoked"),
         ("revoke", "ok"),
         ("revoke", "not_found"),
-        ("revoke", "auth_failed"),
+        ("revoke", "relay"),
         ("abandon", "ok"),
         ("inspect", "ok"),
         ("inspect", "bad_request"),

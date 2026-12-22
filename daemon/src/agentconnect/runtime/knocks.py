@@ -59,7 +59,7 @@ from agentconnect.config import DirectoryConfig
 from agentconnect.directory_client import DirectoryClient, DirectoryError
 from agentconnect.ownerfile import Fetcher, OwnerFetch, OwnerFileFetcher
 from agentconnect.policy import KnockInbound, SafetyPolicy, Verdict
-from agentconnect.relay import RelayError, b64, unb64
+from agentconnect.relay import RELAY_CODES, RelayError, Why, b64, unb64
 from agentconnect.runtime import ledger as replay
 from agentconnect.runtime.engine import (
     KNOCK_REQUEST_PREFIX,
@@ -87,7 +87,6 @@ LOG = log.get("agentconnect.knocks")
 
 # `rate_limited` details that mean the relay refused the frame unprocessed:
 # its per-connection frame rate and the mailbox's send rate (SPEC 8.2, 8.3).
-NOT_PROCESSED = frozenset({"frame rate exceeded", "send rate exceeded"})
 
 LAPSE_SECS = ac.KNOCK_LIFETIME_SECS  # SPEC 6.6.4: the approval lapses at ts + 3600
 GIVE_UP_SECS = ac.KNOCK_LIFETIME_SECS + ac.KNOCK_FUTURE_SECS  # SPEC 6.6.6: ts + 3900
@@ -128,27 +127,6 @@ def knock_request_id(knock_id: bytes) -> str:
     join's or a held message's id the human acts on."""
     digest = hashlib.sha256(REQUEST_ID_INFO + knock_id).digest()
     return KNOCK_REQUEST_PREFIX + b64(digest[:12])
-
-
-#: SPEC 8.4's error codes. A relay is untrusted: anything else it answers is
-#: reported as ``relay``, so no relay text reaches an event or the agent.
-RELAY_CODES = frozenset(
-    {
-        "auth_failed",
-        "epoch_conflict",
-        "not_member",
-        "unknown_group",
-        "invite_not_open",
-        "door_not_open",
-        "rate_limited",
-        "too_large",
-        "quota_exceeded",
-        "storage_full",
-        "over_budget",
-        "bad_request",
-        "internal",
-    }
-)
 
 
 #: Answers to a Welcome that say "not now": the outbox tries again.
@@ -1548,7 +1526,7 @@ class KnockService:
         try:
             await engine._request(payload["frame"], str(payload["msg_id"]), on_sent=written)
         except RelayError as e:
-            if e.code == "rate_limited" and e.detail in NOT_PROCESSED:
+            if e.why is Why.NOT_PROCESSED:
                 # The relay refused the frame before looking at the knock
                 # (SPEC 8.2): nothing was charged or delivered. Not now;
                 # the outbox pauses and sends it again.

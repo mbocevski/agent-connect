@@ -18,7 +18,7 @@ use crate::errors::ApiError;
 use crate::inbound::Failure;
 use crate::platform::{FailpointError, StorageError, Tx};
 use crate::pyjson::Json;
-use crate::relay::RelayError;
+use crate::relay::{RelayError, Why};
 use crate::send::{BoxFuture, Stop};
 use crate::store::sent::{self, SentKnock};
 use crate::store::{kv, outbox};
@@ -35,9 +35,6 @@ pub const DOOR_REPEAT_SECS: i64 = 600;
 const HOUR_SECS: i64 = 3_600;
 /// Where the owner domain this daemon's knocks claim is kept (`CLAIM_KEY`).
 pub const CLAIM_KEY: &str = "knock/owner_domain";
-/// The relay's `rate_limited` details that refused a frame before reading
-/// it (SPEC 8.2): nothing was charged or delivered (`NOT_PROCESSED`).
-const NOT_PROCESSED: [&str; 2] = ["frame rate exceeded", "send rate exceeded"];
 
 /// What sending a knock needs from the runtime besides its lookups.
 pub trait KnockSender: KnockerHost {
@@ -635,11 +632,11 @@ impl<H: KnockSender> Knocks<H> {
         };
         match host.request(frame, &msg_id, Box::new(written)).await {
             Ok(()) => {}
-            Err(RelayError::Refused { code, detail, .. }) => {
-                if code == "rate_limited" && NOT_PROCESSED.contains(&detail.as_str()) {
+            Err(RelayError::Refused { code, why, .. }) => {
+                if why == Some(Why::NotProcessed) {
                     // Refused before the relay looked at the knock: not now;
                     // the outbox pauses and sends it again.
-                    tracing::info!(code = %code, "knock_retry");
+                    tracing::info!(code = code.known(), "knock_retry");
                     return Err(Stop::RateLimited);
                 }
                 // The relay answers any retry within 10 minutes with

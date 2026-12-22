@@ -229,7 +229,14 @@ class RelayProxy:
 
         return refuse
 
-    def fail_next(self, t: str, code: str, kind: str | None = None, times: int = 1) -> None:
+    def fail_next(
+        self,
+        t: str,
+        code: str,
+        kind: str | None = None,
+        times: int = 1,
+        detail: str = "forged",
+    ) -> None:
         """Answer the daemon's next ``times`` frames of type ``t`` (and
         envelope ``kind``) with an ``error`` without forwarding them."""
         left = times
@@ -240,7 +247,7 @@ class RelayProxy:
             if left > 0 and frame.get("t") == t and (kind is None or env.get("kind") == kind):
                 left -= 1
                 msg_id = env.get("msg_id") if t in ("send", "join") else frame.get("msg_id")
-                error = {"t": "error", "msg_id": msg_id, "code": code, "detail": "forged"}
+                error = {"t": "error", "msg_id": msg_id, "code": code, "detail": detail}
                 if code == "epoch_conflict":
                     error["current_epoch"] = int(env.get("epoch", 0)) + 1
                 self._forged.append(error)
@@ -356,3 +363,43 @@ class RelayProxy:
             self._sessions.discard(session)
             await client.close()
             self._gone.set()
+
+
+class RefusingRest:
+    """A relay's REST side that refuses every request with ``status`` and
+    ``answer``, whatever is asked. The WebSocket proxy doesn't pass REST on:
+    a node is given this one's URL instead (``Cluster.rest_url``)."""
+
+    def __init__(self) -> None:
+        self.status = 400
+        self.answer: Frame = {"code": "bad_request", "detail": "forged"}
+        self._server: asyncio.Server | None = None
+        self.port = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = int(self._server.sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").lower()
+            for line in head.split("\r\n"):
+                name, _, value = line.partition(":")
+                if name == "content-length":
+                    await reader.readexactly(int(value))
+            body = json.dumps(self.answer).encode()
+            writer.write(
+                f"HTTP/1.1 {self.status} Refused\r\ncontent-type: application/json\r\n"
+                f"content-length: {len(body)}\r\nconnection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+        writer.close()

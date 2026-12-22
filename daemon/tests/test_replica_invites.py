@@ -324,14 +324,14 @@ async def test_a_registration_whose_revoke_cant_reach_the_relay_waits_for_the_sw
     owner: Owner,
 ) -> None:
     async def refused(_meta: dict[str, Any]) -> dict[str, Any]:
-        raise RelayError("unavailable", "down")
+        raise RelayError("internal", "down")
 
     async def unreachable(_invite_id: str) -> None:
         raise OSError("connection refused")
 
     owner.monkeypatch.setattr(owner.engine.rest, "create_invite", refused)
     owner.monkeypatch.setattr(owner.engine.rest, "revoke_invite", unreachable)
-    with pytest.raises(DaemonError, match="unavailable"):
+    with pytest.raises(DaemonError, match="internal"):
         await owner.engine.create_invite(owner.gid)
     (row,) = owner.engine.store.invites("registering")
     assert owner.engine.keystore.get(f"invite/{row['invite_id']}") is not None
@@ -343,9 +343,9 @@ async def test_the_sweep_keeps_retrying_a_revoke_until_the_relay_takes_it(owner:
     tries again."""
 
     async def refused(_meta: dict[str, Any]) -> dict[str, Any]:
-        raise RelayError("unavailable", "down")
+        raise RelayError("internal", "down")
 
-    answers: list[Exception | None] = [OSError("refused"), RelayError("unavailable"), None]
+    answers: list[Exception | None] = [OSError("refused"), RelayError("internal"), None]
     revoked: list[str] = []
 
     async def revoke(invite_id: str) -> None:
@@ -356,7 +356,7 @@ async def test_the_sweep_keeps_retrying_a_revoke_until_the_relay_takes_it(owner:
 
     owner.monkeypatch.setattr(owner.engine.rest, "create_invite", refused)
     owner.monkeypatch.setattr(owner.engine.rest, "revoke_invite", revoke)
-    with pytest.raises(DaemonError, match="unavailable"):
+    with pytest.raises(DaemonError, match="internal"):
         await owner.engine.create_invite(owner.gid)
     (row,) = owner.engine.store.invites("registering")
     invite_id = str(row["invite_id"])

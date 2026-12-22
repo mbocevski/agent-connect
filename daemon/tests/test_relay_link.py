@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import random
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -19,15 +20,19 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.http11 import Request, Response
 
 import agentconnect_core as ac
+from agentconnect import log
 from agentconnect.backoff import Backoff
 from agentconnect.clock import FakeClock
 from agentconnect.limits import MAX_PAYLOAD_DEPTH
+from agentconnect.log_limit import KIND_BURST
 from agentconnect.relay import (
     CAUGHT_UP,
+    RELAY_CODES,
     NotConnectedError,
     RelayError,
     RelayLink,
     RelayRest,
+    Why,
     b64,
     unb64,
 )
@@ -442,6 +447,70 @@ async def test_link_retries_after_the_relay_refuses_a_connection_at_a_cap(
     await asyncio.wait_for(task, 5)
 
 
+MARKER = "marzipan"  # in what a hostile relay words itself
+
+
+def refusing(rng: random.Random, clock: FakeClock, refusal: dict[str, object]) -> RelayRest:
+    """A client whose relay refuses every request so."""
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, json=refusal))
+    return RelayRest("http://relay.test/", "relay.test", instance(rng), clock, transport)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        *("relay_unreachable", "bad_response", "human_only", "relay"),
+        *(f"{MARKER} \x1b[2J", "", "Internal", MARKER * 20_000),
+    ],
+    ids=lambda c: str(c)[:12].encode("unicode_escape").decode() or "empty",
+)
+async def test_a_refusal_holds_no_text_of_the_relays(
+    rng: random.Random, fake_clock: FakeClock, code: object
+) -> None:
+    # Only the codes SPEC 8.4 lists come out of a refusal.
+    refusal = {"code": code, "detail": f"{MARKER}\x1b[2J"}
+    with pytest.raises(RelayError) as err:
+        await refusing(rng, fake_clock, refusal).invite_meta("i")
+    e = err.value
+    assert (e.code, e.told()) == ("other", "the relay refused the request (other)")
+    assert MARKER not in f"{e!r} {e} {vars(e)}"
+
+
+@pytest.mark.parametrize("code", sorted(RELAY_CODES))
+async def test_a_refusal_keeps_the_codes_of_the_spec(
+    rng: random.Random, fake_clock: FakeClock, code: str
+) -> None:
+    with pytest.raises(RelayError) as err:
+        await refusing(rng, fake_clock, {"code": code, "detail": MARKER}).invite_meta("i")
+    assert (err.value.code, str(err.value)) == (code, code)
+    assert MARKER not in f"{err.value!r} {vars(err.value)}"
+
+
+@pytest.mark.parametrize("refusal", [{}, {"code": 5}, {"code": None}, {"code": [1]}])
+async def test_a_refusal_with_no_code_is_the_relays_failure(
+    rng: random.Random, fake_clock: FakeClock, refusal: dict[str, object]
+) -> None:
+    with pytest.raises(RelayError) as err:
+        await refusing(rng, fake_clock, refusal).invite_meta("i")
+    assert err.value.code == "internal"
+
+
+@pytest.mark.parametrize(
+    ("code", "detail", "why"),
+    [
+        ("rate_limited", "frame rate exceeded", Why.NOT_PROCESSED),
+        ("rate_limited", "send rate exceeded", Why.NOT_PROCESSED),
+        ("rate_limited", "frame rate exceeded, too", None),
+        ("internal", "frame rate exceeded", None),
+        ("bad_request", "door already exists", Why.ALREADY_EXISTS),
+        ("bad_request", "expires_at must be in the future", Why.EXPIRY),
+        ("quota_exceeded", "door already exists", None),
+    ],
+)
+def test_a_detail_is_read_for_its_meaning(code: str, detail: str, why: Why | None) -> None:
+    assert RelayError(code, detail).why is why
+
+
 async def test_rest_signs_every_request_with_a_fresh_ts(
     rng: random.Random, fake_clock: FakeClock
 ) -> None:
@@ -697,3 +766,48 @@ async def test_the_websocket_to_a_remote_relay_honours_the_proxy(
         with contextlib.suppress(asyncio.CancelledError):
             await task
     assert proxy.close()[0].startswith(b"CONNECT relay.example.org:8080 ")
+
+
+async def test_reconnecting_doesnt_help_a_relay_fill_the_log(
+    fake_relay: FakeRelay,
+    rng: random.Random,
+    fake_clock: FakeClock,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relay that ends the link after each bad frame gets a fresh connection
+    for the next one, but no fresh budget in the log."""
+    monkeypatch.setitem(log._state, "level", logging.INFO)  # whatever another test left
+    monkeypatch.setattr(log.LIMITED, "now", lambda: 0.0)
+    connections = 250
+    inst = instance(rng)
+
+    async def script(ws: ServerConnection) -> None:
+        await handshake(ws, inst, rng.randbytes(32), "relay.test")
+        await ws.send("{ marzipan")
+
+    fake_relay.script = script
+    watch = Watch()
+
+    async def on_frame(_frame: dict[str, Any]) -> None:
+        pass
+
+    link = RelayLink(
+        f"ws://127.0.0.1:{fake_relay.port}",
+        "relay.test",
+        inst,
+        fake_clock,
+        on_frame,
+        on_state=watch.poke,
+    )
+    running = asyncio.ensure_future(link.run())
+    for n in range(1, connections + 1):
+        await watch.until(lambda n=n: link.connections == n and fake_clock.sleepers > 0)
+        fake_clock.advance(60)
+    running.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await running
+    err = capfd.readouterr().err
+    events = [json.loads(line)["event"] for line in err.splitlines() if line.startswith("{")]
+    for event in ("relay_connected", "relay_frame_unparsable", "relay_reconnect_scheduled"):
+        assert events.count(event) == KIND_BURST, event

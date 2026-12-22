@@ -164,7 +164,9 @@ def emit_error(error: CliError, as_json: bool) -> None:
     if as_json:
         emit_json({"error": {"code": error.code, "message": error.message}})
     else:
-        typer.echo(error.message, err=True)
+        # The last defence: whatever the message quotes, it can't drive the
+        # terminal.
+        typer.echo("\n".join(clean(line) for line in error.message.split("\n")), err=True)
 
 
 def map_api_error(e: ApiClientError) -> CliError:  # noqa: PLR0911

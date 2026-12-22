@@ -1831,6 +1831,11 @@ one group's share of the budget, so a client holds up only that group.
 `quota_exceeded` is final, except for a Welcome (the recipient's queue
 may drain) and as §4.2 and the creation limits say.
 
+The relay words its refusals itself, so a client MUST treat any other code
+as one final refusal of no known cause, and MUST NOT pass the relay's own
+code or `detail` on to the agent, the human or a log. It says that the relay
+refused, so that no code reads as a refusal of the client's own.
+
 Mapping of the cases above:
 
 | Case | Code |

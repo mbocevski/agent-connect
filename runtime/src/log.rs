@@ -27,6 +27,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,8 @@ use tracing::span::{Attributes, Id, Record as Values};
 use tracing::{Event, Level, Metadata, Subscriber};
 
 use crate::pyjson::{self, Json};
+
+pub mod limit;
 
 /// The fields whose name suggests content: their values are never logged
 /// (`log.REDACTED_FIELDS`).
@@ -318,17 +321,44 @@ pub const FORWARD_QUEUE: usize = 4096;
 /// ([`forwarding`]): a node's workers hand each one over without waiting
 /// for the host (a Python host's writer takes the GIL), and one writer
 /// takes them in order. When the queue is full the oldest go, counted, and
-/// the writer is told how many once it has caught up.
+/// the writer is told how many once it has caught up. Of each kind only so
+/// many are taken ([`limit`]): what a relay sends can't fill the log.
 pub struct Forwarder {
     queue: Mutex<Queued>,
     ready: Condvar,
     capacity: usize,
+    since: Instant,
 }
 
 #[derive(Default)]
 struct Queued {
     records: VecDeque<Record>,
     dropped: u64,
+    limit: limit::Limit,
+}
+
+impl Queued {
+    /// Queue `record`; the oldest goes, counted, when `capacity` is reached.
+    fn add(&mut self, record: Record, capacity: usize) {
+        if self.records.len() >= capacity {
+            self.records.pop_front();
+            self.dropped += 1;
+        }
+        self.records.push_back(record);
+    }
+}
+
+/// How many lines named `event` were left out ([`limit`]).
+fn left_out(event: String, count: u64) -> Record {
+    Record {
+        level: Level::WARN,
+        logger: module_path!().to_owned(),
+        event: "log_lines_left_out".into(),
+        fields: vec![
+            ("type".into(), Value::String(event)),
+            ("count".into(), Value::Number(count.into())),
+        ],
+    }
 }
 
 impl Forwarder {
@@ -339,6 +369,7 @@ impl Forwarder {
             queue: Mutex::new(Queued::default()),
             ready: Condvar::new(),
             capacity: capacity.max(1),
+            since: Instant::now(),
         })
     }
 
@@ -351,7 +382,16 @@ impl Forwarder {
     /// While this thread reports a panic, the queue is only tried, never
     /// waited for: the panicking thread may hold it, and the report is on
     /// stderr already.
+    ///
+    /// A record of a kind whose budget is spent is left out, and counted; how
+    /// many were is logged before the next record, once a minute at most, and
+    /// always before a stop's last one.
     pub fn push(&self, record: Record) {
+        self.push_at(record, self.since.elapsed().as_secs_f64());
+    }
+
+    /// [`Forwarder::push`] at `now`, in seconds since the start.
+    pub(crate) fn push_at(&self, record: Record, now: f64) {
         let mut q = if reporting() {
             match self.queue.try_lock() {
                 Ok(q) => q,
@@ -362,11 +402,17 @@ impl Forwarder {
         } else {
             self.queue()
         };
-        if q.records.len() >= self.capacity {
-            q.records.pop_front();
-            q.dropped += 1;
+        let field = |name: &str| {
+            let found = record.fields.iter().find(|(n, _)| n == name);
+            found.and_then(|(_, value)| value.as_str())
+        };
+        let kind = limit::kind_of(&record.event, field("type"));
+        for (left, count) in q.limit.due(&kind, now) {
+            q.add(left_out(left, count), self.capacity);
         }
-        q.records.push_back(record);
+        if q.limit.admits(&kind, field("group"), now) {
+            q.add(record, self.capacity);
+        }
         drop(q);
         self.ready.notify_one();
     }
@@ -699,7 +745,8 @@ mod tests {
             forwarder.push(Record {
                 level: Level::INFO,
                 logger: "t".into(),
-                event: "e".into(),
+                // Of one kind only so many are taken.
+                event: format!("e{n}"),
                 fields: vec![("n".into(), Value::Number(n.into()))],
             });
         }
@@ -723,6 +770,97 @@ mod tests {
         let next = forwarder.take();
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].event, "after");
+    }
+
+    /// What a relay sends can't fill the log: of a kind of line only so many
+    /// are taken, whatever else is logged meanwhile, and the lines left out
+    /// are told by their count.
+    #[test]
+    fn a_flood_of_one_kind_is_left_out_and_told() {
+        let record = |event: &str, group: Option<&str>| Record {
+            level: Level::INFO,
+            logger: "t".into(),
+            event: event.into(),
+            fields: group
+                .map(|g| ("group".into(), Value::String(g.into())))
+                .into_iter()
+                .collect(),
+        };
+        let forwarder = Forwarder::new(FORWARD_QUEUE);
+        for _ in 0..3_000 {
+            // As a relay that ends the link after each bad frame.
+            for event in ["relay_connected", "relay_frame_ignored"] {
+                forwarder.push_at(record(event, None), 0.0);
+            }
+            forwarder.push_at(record("event", Some("a")), 0.0);
+        }
+        forwarder.push_at(record("event", Some("b")), 0.0);
+        let batch = forwarder.take();
+        let count = |event: &str| batch.iter().filter(|r| r.event == event).count();
+        assert_eq!(count("relay_connected"), 200);
+        assert_eq!(count("relay_frame_ignored"), 200);
+        assert_eq!(count("event"), 41);
+        assert_eq!(batch.len(), 441);
+
+        forwarder.push_at(record("daemon_stopped", None), 0.0);
+        let batch = forwarder.take();
+        let told: Vec<_> = batch[..3]
+            .iter()
+            .map(|r| (r.event.as_str(), r.level, r.fields.clone()))
+            .collect();
+        let expected = |kind: &str, count: u64| {
+            let fields = vec![
+                ("type".to_owned(), Value::from(kind)),
+                ("count".to_owned(), Value::from(count)),
+            ];
+            ("log_lines_left_out", Level::WARN, fields)
+        };
+        assert_eq!(
+            told,
+            [
+                expected("event", 2_960),
+                expected("relay_connected", 2_800),
+                expected("relay_frame_ignored", 2_800),
+            ]
+        );
+        assert_eq!(batch[3].event, "daemon_stopped");
+        assert_eq!(batch.len(), 4);
+    }
+
+    /// A relay that repeats one event can't keep another out of the log: each
+    /// type has a budget of its own.
+    #[test]
+    fn a_flood_of_one_event_leaves_the_others_theirs() {
+        let event = |kind: &str| Record {
+            level: Level::INFO,
+            logger: "t".into(),
+            event: "event".into(),
+            fields: vec![
+                ("type".into(), Value::from(kind)),
+                ("group".into(), Value::from("a")),
+            ],
+        };
+        let forwarder = Forwarder::new(FORWARD_QUEUE);
+        for _ in 0..300 {
+            forwarder.push_at(event("application_gap"), 0.0);
+        }
+        forwarder.push_at(event("member_removed"), 0.0);
+        forwarder.push_at(event("application_gap"), 60.0);
+        let batch = forwarder.take();
+        let logged = |kind: &str| {
+            let of = |r: &&Record| r.event == "event" && r.fields[0].1 == *kind;
+            batch.iter().filter(of).count()
+        };
+        assert_eq!(logged("application_gap"), 41);
+        assert_eq!(logged("member_removed"), 1);
+        let told = batch.iter().find(|r| r.event == "log_lines_left_out");
+        assert_eq!(
+            told.unwrap().fields,
+            vec![
+                ("type".to_owned(), Value::from("event/application_gap")),
+                ("count".to_owned(), Value::from(260)),
+            ]
+        );
     }
 
     /// The writer waits for records, and a node's record reaches it

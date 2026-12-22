@@ -350,6 +350,15 @@ stay the same from one version to the next. The values of `reason` and
 | `own_card_refused` | warning | `code` | The agent's own card can't be used |
 | `api_peer_refused` | warning | `uid`, `pid`, `restricted` | A process of another OS user was refused at the local API |
 | `worker_died` | error | `worker`, `reason` | One of the runtime's tasks ended and is started again |
+| `log_lines_left_out` | warning | `type`, `count` | Lines of this kind came too often, and `count` of them weren't written |
+
+Of each kind of line at most 200 are written at once, and 40 about one group;
+one more comes back every 5 seconds. Each type of `event` line is a kind of
+its own (`event/member_removed`), so a flood of one doesn't hide another. So a relay that floods the runtime can't
+fill the log, and reconnecting doesn't help it. Lines beyond that are counted,
+and `log_lines_left_out` says how many of which kind: once a minute at most,
+and when the runtime stops. A few kinds have no limit: those that nothing a
+relay or a peer sends can bring about, such as the start and the stop.
 
 A group is logged as a short hash of its id. In `relay_request_failed`,
 `listing_refused` and `listing_retry`, a `code` that the runtime doesn't know

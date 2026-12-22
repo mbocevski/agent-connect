@@ -62,7 +62,7 @@ from agentconnect.directory_client import (
     owner_state,
 )
 from agentconnect.ownerfile import Fetcher, OwnerFileFetcher
-from agentconnect.relay import RelayError, b64
+from agentconnect.relay import RelayError, Why, b64
 from agentconnect.runtime.engine import Engine, canonical
 from agentconnect.runtime.errors import ApiError
 from agentconnect.runtime.trust import OPEN_DOOR_SENTENCE, says_human_approves
@@ -602,9 +602,9 @@ class ListingManager:
             try:
                 await self._engine.rest.create_door(str(door["door_id"]), int(door["expires_at"]))
             except RelayError as e:
-                if e.code == "bad_request" and "already exists" in e.detail:
+                if e.why is Why.ALREADY_EXISTS:
                     pass
-                elif e.code == "bad_request" and "expires_at" in e.detail and not shortened:
+                elif e.why is Why.EXPIRY and not shortened:
                     # The relay's clock is behind ours: ask for an hour less.
                     shortened = True
                     self._drop_door(str(door["door_id"]))

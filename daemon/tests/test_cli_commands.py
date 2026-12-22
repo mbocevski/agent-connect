@@ -13,6 +13,8 @@ from typer.testing import CliRunner
 from agentconnect import cli, cli_support
 from agentconnect.apiclient import ApiClientError
 from agentconnect.cli_json import SCHEMAS
+from agentconnect.relay import RELAY_CODES, RelayError
+from agentconnect.runtime.errors import error_reply
 from agentconnect.sas_emoji import SAS_EMOJI
 from agentconnect.shapes import conforms
 
@@ -1126,6 +1128,24 @@ def test_config_errors_are_usage(tmp_path: Path) -> None:
 
 def test_clean_strips_control_characters() -> None:
     assert cli_support.clean("a\x1b[31mb" + BIDI + "c\n") == "a?[31mb?c?"
+
+
+@pytest.mark.parametrize("code", [*sorted(RELAY_CODES), "other", "relay_unreachable"])
+def test_a_relays_refusal_is_never_explained_as_our_own(code: str) -> None:
+    # Whatever code a relay gives, the API's answer has none the CLI or the
+    # MCP server has an explanation or an exit code of its own for.
+    answered = error_reply(RelayError(code, "detail"))
+    assert answered is not None
+    status, told, message = answered
+    assert (status, told in {"relay", "relay_unreachable"}) == (502, True)
+    shown = cli_support.map_api_error(ApiClientError(status, told, message))
+    assert (shown.code, shown.message, shown.exit_code) == (told, message, 1)
+
+
+def test_an_error_line_cant_drive_the_terminal(fake: Fake) -> None:
+    fake.routes["GET /v0/groups"] = ApiClientError(502, "relay", "a\x1b[2J" + BIDI + "b\nc")
+    result = fake.run("groups")
+    assert result.output == "a?[2J?b\nc\n"
 
 
 def test_status_over_fake(fake: Fake) -> None:

@@ -38,6 +38,7 @@ from types import ModuleType
 import pytest
 import pytest_asyncio
 
+from agentconnect import log
 from agentconnect_harness.cluster import (
     HOSTS,
     BrowserRuntimeMissingError,
@@ -148,6 +149,13 @@ def _runs_on_its_host(item: pytest.Item) -> bool:
     if marker is None or callspec is None or "cluster" not in callspec.params:
         return True
     return callspec.params["cluster"] in marker.args
+
+
+@pytest.fixture(autouse=True)
+def fresh_log_budgets() -> None:
+    """The limit on each kind of log line is the process's: what one test
+    logged mustn't leave out the lines another one reads."""
+    log.LIMITED.reset()
 
 
 @pytest.fixture(scope="session")

@@ -192,7 +192,7 @@ pub async fn run_frame<H: FrameHost + ?Sized>(host: &H, row: &OutboxRow) -> Resu
         host.keep_payload(row.seq, &marked(&row.payload))?;
     }
     if let Err(refusal) = host.request(frame, &msg_id).await? {
-        let code = refusal.code.as_str();
+        let code = refusal.code.known();
         if PAUSE_RELAY_ERRORS.contains(&code) {
             // The mailbox's send rate (group.create, join), or the relay's
             // storage: not now, for the whole outbox.

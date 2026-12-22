@@ -1215,11 +1215,11 @@ fn relay_answer(
         Err(RelayError::NotConnected(_)) => Err(Stop::NotConnected),
         // Another request on the id still waiting: not now.
         Err(RelayError::Pending(_)) => Err(Stop::Transient),
-        Err(e @ (RelayError::TsNotKept(_) | RelayError::NotSigned(_))) => {
-            let code = if matches!(e, RelayError::TsNotKept(_)) {
-                "TsNotKept"
-            } else {
-                "NotSigned"
+        Err(e @ (RelayError::TsNotKept(_) | RelayError::NotSigned(_) | RelayError::BadUrl(_))) => {
+            let code = match e {
+                RelayError::TsNotKept(_) => "TsNotKept",
+                RelayError::BadUrl(_) => "BadUrl",
+                _ => "NotSigned",
             };
             if cfg!(debug_assertions) {
                 panic!("a knock's Add met a REST request's failure: {code}");
@@ -3156,7 +3156,7 @@ mod tests {
             relay_answer(
                 Err(RelayError::Refused {
                     code: "epoch_conflict".into(),
-                    detail: "x".into(),
+                    why: None,
                     current_epoch: Some(4),
                     retry_after: None,
                 }),

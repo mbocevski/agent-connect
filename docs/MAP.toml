@@ -70,6 +70,7 @@ internal = [
     "daemon/src/agentconnect/failpoints.py",
     "daemon/src/agentconnect/identity.py",
     "daemon/src/agentconnect/log.py",
+    "daemon/src/agentconnect/log_limit.py",
     "daemon/src/agentconnect/relay.py",
     "daemon/src/agentconnect/sas_emoji.py",
     "daemon/src/agentconnect/shapes.py",

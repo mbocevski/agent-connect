@@ -740,7 +740,7 @@ mod tests {
             (404, "invite_not_open", Ok("revoked")), // the relay holds none
             (429, "rate_limited", Ok("revoking")),
             (500, "internal", Ok("revoking")),
-            (403, "forbidden", Err("forbidden")),
+            (403, "auth_failed", Err("relay")),
         ];
         for (http, code, want) in cases {
             let w = world();

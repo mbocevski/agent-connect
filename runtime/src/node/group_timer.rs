@@ -208,6 +208,7 @@ fn revoke_failure(e: RelayError) -> RevokeFailure {
         RelayError::TsNotKept(why)
         | RelayError::NotSigned(why)
         | RelayError::NotConnected(why)
+        | RelayError::BadUrl(why)
         | RelayError::Pending(why) => RevokeFailure::Other(why),
         // The relay's own answer, by its code.
         RelayError::Refused { code, .. } => RevokeFailure::Relay(code),
@@ -1019,7 +1020,7 @@ mod tests {
         assert_eq!(
             revoke_failure(RelayError::Refused {
                 code: "invite_not_open".into(),
-                detail: "gone".into(),
+                why: None,
                 current_epoch: None,
                 retry_after: None,
             }),

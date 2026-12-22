@@ -73,7 +73,7 @@ impl FrameHost for Host<'_> {
             Ok(())
         } else {
             Err(Refusal {
-                code: answer,
+                code: answer.as_str().into(),
                 current_epoch: None,
             })
         }))

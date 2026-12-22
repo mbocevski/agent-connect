@@ -671,8 +671,8 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
             let group_id = text(frame, "group_id").unwrap_or_default();
             if let Some(epoch) = d.group_epoch(group_id) {
                 let data = Json::Object(vec![
-                    ("msg_id".into(), json_of(frame.get("msg_id"))),
-                    ("epoch".into(), json_of(frame.get("epoch"))),
+                    ("msg_id".into(), marker_id(frame.get("msg_id"))),
+                    ("epoch".into(), marker_epoch(frame.get("epoch"))),
                 ]);
                 if frame.get("lost").and_then(Value::as_str) == Some("application") {
                     let cause = format!("application_gap/{group_id}/{epoch}");
@@ -685,13 +685,39 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
             Ok(())
         }
         _ => {
+            // The type and the code are the relay's to choose.
+            let t = crate::relay::known_type(t.unwrap_or_default());
             let code = frame
                 .get("code")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            tracing::info!(t = t.unwrap_or_default(), code, "relay_frame_ignored");
+                .map_or("", |c| crate::relay::RelayCode::from_relay(c).known());
+            tracing::info!(t, code, "relay_frame_ignored");
             Ok(())
         }
+    }
+}
+
+/// The id a `queue_overflow` marker names, as an event may tell it: the
+/// relay wrote it, so anything that isn't an id's characters is `null`.
+fn marker_id(value: Option<&Value>) -> Json {
+    match value.and_then(Value::as_str) {
+        Some(id)
+            if (1..=envelope::MAX_ID_LEN).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            Json::String(id.into())
+        }
+        _ => Json::Null,
+    }
+}
+
+/// The epoch a `queue_overflow` marker names, if it is one.
+fn marker_epoch(value: Option<&Value>) -> Json {
+    match value.and_then(Value::as_u64) {
+        Some(_) => json_of(value),
+        None => Json::Null,
     }
 }
 

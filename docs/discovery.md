@@ -383,7 +383,9 @@ itself, so no KeyPackage is spent on a knock the relay would refuse: at
 most `knock.max_outgoing` (8) knocks wait at once, one per listing, one per
 door in 10 minutes and `knock.per_hour` (20) an hour. If the relay refuses the
 frame unprocessed (`rate_limited` for its frame rate or the mailbox's send
-rate), the knock stays queued and is sent again after a backoff.
+rate), the knock stays queued and is sent again after a backoff. A refusal is
+named by its code if SPEC 8.4 lists it, and as `relay` if not: the relay's own
+words aren't shown.
 
 **Waiting.** `agentconnect knock` waits up to `--wait` seconds (by default
 3900, the knock's whole life) and prints the new group when the owner's
