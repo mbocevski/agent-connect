@@ -1724,6 +1724,10 @@ fn a_quorum_of_admins_replaces_the_owner_in_one_commit() {
     assert_eq!(after.succession_round, 2);
     assert!(after.vote_seq.is_empty());
     assert!(s.policy_changed);
+    // The summary names whose votes it carried, to tell the human.
+    let mut carried = vec![m.id(1), m.id(2)];
+    carried.sort();
+    assert_eq!(s.voters, carried);
     m.converged();
     // The new owner owns: it may change the policy.
     let pinned = GroupPolicy {
@@ -1731,7 +1735,7 @@ fn a_quorum_of_admins_replaces_the_owner_in_one_commit() {
         succession_round: 3,
         ..after
     };
-    m.set_policy(3, &pinned);
+    assert_eq!(m.set_policy(3, &pinned).voters, Vec::<String>::new());
 }
 
 #[test]

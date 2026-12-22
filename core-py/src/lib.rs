@@ -811,6 +811,9 @@ fn summary<'py>(py: Python<'py>, s: &CommitSummary) -> PyResult<Bound<'py, PyDic
     };
     d.set_item("previous_policy", policy_json(&s.previous_policy)?)?;
     d.set_item("policy", policy_json(&s.policy)?)?;
+    if !s.voters.is_empty() {
+        d.set_item("voters", &s.voters)?;
+    }
     d.set_item("discarded_own_pending", s.discarded_own_pending)?;
     d.set_item("routing", routing(py, &s.routing())?)?;
     Ok(d)

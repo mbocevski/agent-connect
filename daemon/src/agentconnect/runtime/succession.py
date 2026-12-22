@@ -390,7 +390,9 @@ class SuccessionService:
                 == int(previous.get("succession_round", 0)) + 1
             )
             if succeeded:
-                voters = sorted(
+                # The commit's own list: the kept votes may be gone by now. A
+                # summary journalled before it named any falls back to them.
+                voters = summary.get("voters") or sorted(
                     {
                         v["voter"]
                         for v in self._store.succession_votes(group_id)

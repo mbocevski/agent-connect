@@ -45,6 +45,9 @@ fn summary(kind: &str, s: &CommitSummary) -> Map<String, Value> {
     d.insert("policy_changed".into(), s.policy_changed.into());
     d.insert("previous_policy".into(), policy(s.previous_policy.as_ref()));
     d.insert("policy".into(), policy(s.policy.as_ref()));
+    if !s.voters.is_empty() {
+        d.insert("voters".into(), s.voters.clone().into());
+    }
     d.insert(
         "discarded_own_pending".into(),
         s.discarded_own_pending.into(),
@@ -128,6 +131,7 @@ mod tests {
             policy_changed: policy.is_some(),
             previous_policy: None,
             policy,
+            voters: Vec::new(),
             discarded_own_pending: false,
         }
     }

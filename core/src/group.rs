@@ -164,6 +164,10 @@ pub struct CommitSummary {
     /// what it was isn't known.
     #[serde(default)]
     pub policy: Option<GroupPolicy>,
+    /// For a succession commit (SPEC §9.2), the identities whose votes it
+    /// carried, sorted; empty for any other commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voters: Vec<String>,
     /// Whether this commit (another member's, at the epoch of this
     /// instance's own pending commit) won the epoch: the pending commit was
     /// discarded and should be rebuilt if still needed (SPEC §8.3).
@@ -1415,6 +1419,15 @@ struct Inspection {
     left: Vec<MemberInfo>,
     /// The policy before and after, if the commit changes it.
     policy_change: Option<(GroupPolicy, GroupPolicy)>,
+    /// Whose succession votes it carried, sorted.
+    voters: Vec<String>,
+}
+
+/// Whose votes a succession commit carried, sorted, each once.
+fn voters_of(succession: Option<&SuccessionFacts>) -> Vec<String> {
+    let votes = succession.iter().flat_map(|s| &s.votes.votes);
+    let carried: BTreeSet<&String> = votes.map(|v| &v.voter).collect();
+    carried.into_iter().cloned().collect()
 }
 
 #[derive(Deserialize)]
@@ -2579,6 +2592,7 @@ impl Group {
         let mut identities_after = identities_kept.clone();
         identities_after.extend(added.iter().map(|a| a.identity.clone()));
         let new_policy = new_ctx.map(|c| c.policy);
+        let voters = voters_of(succession.as_ref());
         let policy_change = new_policy
             .as_ref()
             .filter(|p| **p != current.policy)
@@ -2605,6 +2619,7 @@ impl Group {
             removed,
             left,
             policy_change,
+            voters,
         })
     }
 
@@ -2635,6 +2650,7 @@ impl Group {
             policy_changed: policy.is_some(),
             previous_policy,
             policy,
+            voters: inspection.voters,
             discarded_own_pending,
         })
     }
