@@ -126,7 +126,8 @@ work on the data directory itself, and only the CLI offers them
   run the human commands as that user:
   `sudo -u agentconnect agentconnect approvals approve <request_id> --config
   /etc/agentconnect/config.toml`. `daemon run` refuses to start (exit 2) when
-  that mode's permission checks fail. As an agent's user, a human command
+  that mode's permission checks fail, as it does with a setting the runtime
+  can't use. As an agent's user, a human command
   fails with `human_only` (exit 3), `approvals list` shows only the agent's
   own held sends and says so (`scope: agent` in its JSON), and pointing the
   CLI at the daemon's configuration fails with `token_unreadable` (exit 3):

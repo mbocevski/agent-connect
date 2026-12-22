@@ -1505,6 +1505,21 @@ candidates = [
 ]
 note = ""
 
+["test_slow_agents.py::test_a_slow_a2a_agent_gets_a_message_once_unless_stopped"]
+area = "delivery"
+why = "not wired"
+status = "covered"
+covered_by = [
+    "runtime/src/delivery/tests.rs::an_adapter_that_times_its_deliveries_is_cancelled_by_close_only",
+    "harness/tests/test_rust_host.py::test_a_delivery_to_an_adapter_that_times_its_own_is_cancelled_by_the_stop_only",
+]
+candidates = [
+    "testdata/runtime-agent-card.json",
+    "runtime/src/node/api/send/tests.rs::a_stale_groups_answer_says_so_unless_the_message_goes_at_once",
+    "testdata/runtime-agent-card-sig.json",
+]
+note = "Runs on the hosts as they ship, so on the Rust node once a host is switched to it."
+
 ["test_slow_agents.py::test_a_slow_webhook_gets_a_message_once_unless_stopped"]
 area = "delivery"
 why = "not wired"
