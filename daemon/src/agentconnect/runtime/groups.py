@@ -1507,7 +1507,9 @@ class GroupService:
         this instance's leave if the transfer landed (``confirmed``), raise
         ``sas_mismatch`` and delete the core's state. Nothing if it was
         ended already, or the group was joined again meanwhile
-        (:meth:`rejoined` told the human then)."""
+        (:meth:`rejoined` told the human then). A rejoin the core made and
+        nothing recorded yet keeps its state: the replay of the core's
+        journal records it."""
         e = self._engine
 
         async def body() -> str:
@@ -1516,7 +1518,8 @@ class GroupService:
                 return "none"
             data = json.loads(kept)
             data["transfer"]["confirmed"] = confirmed
-            if confirmed:
+            again = e.joined_again(group_id)
+            if confirmed and not again:
                 self._propose_own_leave(group_id)
             e.store.kv_delete(f"sas_mismatch/{group_id}")
             await e.emit(group_id, "sas_mismatch", **data)
@@ -1525,7 +1528,8 @@ class GroupService:
                 with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
                     self._client.delete_group(unb64(group_id))
 
-            e._defer(forget)
+            if not again:
+                e._defer(forget)
             return "left"
 
         await e._apply("sas_mismatch_end", body)

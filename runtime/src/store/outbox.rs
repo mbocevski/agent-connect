@@ -12,6 +12,8 @@
 //! A group's rows form its lane ([`lanes`]): they go out in the order they
 //! were queued.
 
+use std::collections::BTreeSet;
+
 use super::{bad, int, opt_text, t, text};
 use crate::limits;
 use crate::platform::{SqlValue, StorageError, Tx};
@@ -202,6 +204,31 @@ pub fn in_state(tx: &dyn Tx, state: &str) -> Result<Vec<OutboxRow>, StorageError
         &format!("{ROW} WHERE state = ? ORDER BY seq"),
         &[t(state)],
     )
+}
+
+/// The groups with a queued commit row that holds its built commit (`env`),
+/// which may have been sent. A row whose payload doesn't read as an object
+/// might hold one, so its group counts.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn groups_with_a_commit(tx: &dyn Tx) -> Result<BTreeSet<String>, StorageError> {
+    let queued = tx.query(
+        "SELECT group_id, payload FROM outbox WHERE state = 'queued' AND kind = 'commit'",
+        &[],
+    )?;
+    let mut held = BTreeSet::new();
+    for r in &queued {
+        let SqlValue::Text(group) = &r[0] else {
+            continue; // a commit row always names its group
+        };
+        let unbuilt = matches!(payload(&r[1]), Ok(p @ Json::Object(_)) if p.get("env").is_none());
+        if !unbuilt {
+            held.insert(group.clone());
+        }
+    }
+    Ok(held)
 }
 
 /// The state of the latest row that sends `msg_id`, if one is kept.

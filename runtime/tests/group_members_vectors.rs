@@ -535,6 +535,11 @@ impl MismatchHost for Host<'_> {
         Ok(())
     }
 
+    fn joined_again(&self, group_id: &str) -> bool {
+        self.call(format!("joined_again:{group_id}"));
+        false
+    }
+
     fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
         self.call(format!(
             "set_policy:{group_id}:{}",
