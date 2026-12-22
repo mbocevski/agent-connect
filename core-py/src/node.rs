@@ -120,8 +120,10 @@ fn card_keys_reason(e: &KeysError) -> String {
 /// `repr` does, [`py_repr`]), and a relay, webhook, agent or directory URL
 /// may carry a password (`user:pass@`) or a token in its path or query,
 /// even when it is too malformed to look like a URL. The message is never
-/// parsed. Each value is replaced wherever it appears, quoted, and bare
-/// unless it is a plain word, longest first. The values replaced are:
+/// parsed. The config no longer shows a URL itself; this covers one put
+/// where another value belongs. Each value is replaced wherever it appears,
+/// quoted, and bare unless it is a plain word, longest first. The values
+/// replaced are:
 /// - every value of a URL key in the tables (`url`, or a key ending in
 ///   `_url`, at any depth);
 /// - every value of an environment variable ending in `_URL`;

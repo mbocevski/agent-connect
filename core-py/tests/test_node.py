@@ -298,10 +298,10 @@ def _refused_relay_url(tmp_path: Path, url: str, *, from_environ: bool = False) 
 def test_a_refused_url_is_redacted_whatever_surrounds_it(
     tmp_path: Path, url: str, from_environ: bool
 ) -> None:
-    """The error's text isn't parsed for URLs: the config's own value is
-    found in it, so a leading space, a control character, a character before
-    the scheme, a missing slash, a missing scheme or a quote inside it
-    changes nothing, from the tables or from the environment."""
+    """The error doesn't show the URL, so a leading space, a control
+    character, a character before the scheme, a missing slash, a missing
+    scheme or a quote inside it changes nothing, from the tables or from the
+    environment."""
     secret = "pw-" + "x" * 8
     text = _refused_relay_url(tmp_path, url.format(secret=secret), from_environ=from_environ)
     for kept_out in (secret, "agent", "relay.example.org/v0"):
@@ -374,37 +374,44 @@ def test_a_directory_url_is_redacted(tmp_path: Path, rng: random.Random, url: st
 
 @pytest.mark.parametrize("inside", ["", "/", "?", "#", "'", " ", '"', "'\\\"", "@"])
 def test_a_refused_url_leaves_out_its_credentials_and_query(tmp_path: Path, inside: str) -> None:
-    """A config error quotes the value it refused; a URL with an `@` after
-    its scheme crosses to Python as `<redacted>`, however its password is
-    spelled. The trailing space is why the URL is refused."""
+    """A config error doesn't show the URL it refused, however its password
+    is spelled. The trailing space is why the URL is refused."""
     secret, token = "pw-" + "x" * 8, "tok-" + "y" * 8
     password = f"pa{inside}{secret}"
     text = _refused_relay_url(
         tmp_path, f"wss://agent:{password}@relay.example.org/v0?token={token} "
     )
-    assert "<redacted>" in text, text
     for kept_out in (secret, token, "agent", "relay.example.org"):
         assert kept_out not in text, text
 
 
 @pytest.mark.parametrize(
-    ("url", "shown"),
+    ("value", "shown"),
     [
-        ("wss://relay.example.org/v0 ", "'wss://relay.example.org'"),
-        ("wss://relay.example.org:8443/v0?token={token} ", "'wss://relay.example.org:8443'"),
-        ("wss://relay.example.org#{token} ", "'wss://relay.example.org'"),
-        ("wss://relay {token}.example.org/v0 ", "'<redacted>'"),
+        ("wss://agent:{secret}@relay.example.org/v0", "'<redacted>'"),
+        ("wss://relay.example.org/v0?token={secret}", "'wss://relay.example.org'"),
+        ("wss://relay.example.org:8443#{secret}", "'wss://relay.example.org:8443'"),
+        ("wss://relay {secret}.example.org/v0", "'<redacted>'"),
     ],
 )
-def test_a_refused_url_without_credentials_shows_its_scheme_and_host(
-    tmp_path: Path, url: str, shown: str
+def test_a_url_in_another_settings_place_is_redacted(
+    tmp_path: Path, value: str, shown: str
 ) -> None:
-    """Without an `@`, a refused URL shows its scheme and host when the host
-    is well formed, and nothing of its path, query or fragment."""
-    token = "tok-" + "y" * 8
-    text = _refused_relay_url(tmp_path, url.format(token=token))
+    """A setting that isn't a URL is quoted when it is refused; a URL put
+    there by mistake shows its scheme and host at most, and those only when
+    it is well formed and has no `@`."""
+    secret = "pw-" + "x" * 8
+    tables = {"daemon": {"default_adapter": value.format(secret=secret)}}
+    with pytest.raises(ValueError, match="unknown adapter") as refused:
+        ac.Node.open(
+            json.dumps(tables),
+            config_path=tmp_path / "config.toml",
+            root_owned=False,
+            environ={},
+        )
+    text = str(refused.value)
     assert shown in text, text
-    assert token not in text, text
+    assert secret not in text, text
 
 
 def test_a_node_is_dropped_without_holding_the_gil(tmp_path: Path) -> None:

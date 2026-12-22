@@ -1720,8 +1720,11 @@ def refused_cases() -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of case
 
     add("a section that isn't a table", {"daemon": "x"})
     add("an http relay", {"relay": {"url": "https://relay.example.org"}})
-    add("a quote in a quoted value", {"relay": {"url": "https://it's"}})
-    add("quotes and escapes in a quoted value", {"relay": {"url": "h:\\'\"\n\t\r\x01\x7f"}})
+    add("a quote in a quoted value", {"daemon": {"default_adapter": "it's"}})
+    add(
+        "quotes and escapes in a quoted value",
+        {"daemon": {"default_adapter": "h:\\'\"\n\t\r\x01\x7f"}},
+    )
     add("a number for a bool", {"policy": {"auto_approve": 1}})
     add("a relay URL without a host", {"relay": {"url": "wss://"}})
     add("plain ws off loopback", {"relay": {"url": "ws://relay.example.org"}})

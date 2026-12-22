@@ -1,9 +1,13 @@
+import base64
+import random
 import secrets
+import traceback
 from pathlib import Path
 
 import pytest
 
 import agentconnect.config as config_module
+import agentconnect_core as ac
 from agentconnect.a2a_adapter import A2AOptions
 from agentconnect.config import (
     ConfigError,
@@ -250,6 +254,83 @@ def test_a_path_from_the_environment_is_not_moved_next_to_the_file(
 def test_invalid_values_are_rejected(tmp_path: Path, text: str, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         load_config(write(tmp_path, text), environ={"HOME": str(tmp_path)})
+
+
+RELAY = '[relay]\nurl = "{url}"'
+WEBHOOK = '[webhook]\ncallback_url = "{url}"'
+REMOTE_WEBHOOK = WEBHOOK + "\nallow_remote = true"
+AGENT = '[a2a]\nlocal_agent_url = "{url}"'
+DIRECTORY = '[[directory]]\nhost = "directory.example.org"\nkeys = ["{key}"]\nurl = "{url}"'
+REST = "/{s}?token={s}#{s}"
+#: What each setting is called in its errors, and one URL for each reason to
+#: refuse it; ``{s}`` is a secret.
+REFUSED_URLS = [
+    (RELAY, "relay url", " wss://u:{s}@relay.example.org" + REST),
+    (RELAY, "relay url", "wss://u:{s}@[::1" + REST),
+    (RELAY, "relay url", "wss://u:{s}@relay\u2100.example.org" + REST),  # refused by urlsplit
+    (RELAY, "relay url", "https://u:{s}@relay.example.org" + REST),
+    (RELAY, "relay url", "{s}://relay.example.org" + REST),
+    (RELAY, "relay url", "u:{s}@relay.example.org" + REST),
+    (RELAY, "relay url", "wss://" + REST),
+    (RELAY, "ws://", "ws://u:{s}@relay.example.org" + REST),
+    (RELAY, "relay's host", "wss://u:{s}@relay.example.org:{s}" + REST),
+    (RELAY, "relay's host", "wss://u:{s}/x@relay.example.org" + REST),
+    (WEBHOOK, "webhook callback_url", "http://u:{s}@127.0.0.1" + REST + " "),
+    (WEBHOOK, "webhook callback_url", "http://u:{s}@127.0.0.1]" + REST),
+    (WEBHOOK, "webhook callback_url", "ftp://u:{s}@127.0.0.1" + REST),
+    (WEBHOOK, "webhook callback_url", "http://u:{s}@127.0.0.1" + REST),
+    (WEBHOOK, "webhook callback_url", "https://hooks.example.org" + REST),
+    (REMOTE_WEBHOOK, "webhook callback_url", "http://hooks.example.org" + REST),
+    (AGENT, "a2a.local_agent_url", " http://u:{s}@127.0.0.1" + REST),
+    (AGENT, "a2a.local_agent_url", "http://u:{s}@[::1" + REST),
+    (AGENT, "a2a.local_agent_url", "ftp://u:{s}@127.0.0.1" + REST),
+    (AGENT, "a2a.local_agent_url", "http://u:{s}@127.0.0.1" + REST),
+    (AGENT, "a2a.local_agent_url", "http://agent.example.org" + REST),
+    (AGENT, "a2a.local_agent_url", "http://127.0.0.1:{s}" + REST),
+    (DIRECTORY, "directory.url", " https://u:{s}@directory.example.org" + REST),
+    (DIRECTORY, "directory.url", "https://u:{s}@[::1" + REST),
+    (DIRECTORY, "directory.url", "http://u:{s}@directory.example.org" + REST),
+    (DIRECTORY, "directory.url", "https://u:{s}@directory.example.org"),
+    (DIRECTORY, "directory.url", "https://directory.example.org?token={s}"),
+    (DIRECTORY, "directory.url", "https://directory.example.org#{s}"),
+    (DIRECTORY, "directory.url", "https://directory.example.org/{s}"),
+]
+
+
+@pytest.mark.parametrize(("table", "named", "url"), REFUSED_URLS)
+def test_a_refused_url_is_not_shown(
+    tmp_path: Path, rng: random.Random, table: str, named: str, url: str
+) -> None:
+    """A URL may carry a password or a token, and the error goes to a log:
+    neither its text, nor what it came from, nor its traceback has any."""
+    secret = f"pw{rng.randbytes(12).hex()}"
+    dk = ac.DirectoryKey._generate_for_testing(rng.getrandbits(63))
+    key = base64.urlsafe_b64encode(dk.public_key).rstrip(b"=").decode()
+    path = write(tmp_path, table.format(url=url.format(s=secret), key=key))
+    with pytest.raises(ConfigError) as refused:
+        load_config(path, environ={"HOME": str(tmp_path)})
+    assert named in str(refused.value)
+    shown = "".join(traceback.format_exception(refused.value))
+    error: BaseException | None = refused.value
+    while error is not None:
+        shown += repr(error)
+        error = error.__cause__ or error.__context__
+    assert secret not in shown.lower()
+
+
+def test_a_url_put_where_a_host_belongs_is_not_shown(tmp_path: Path, rng: random.Random) -> None:
+    secret = f"pw{rng.randbytes(12).hex()}"
+    url = f"https://u:{secret}@example.org/{secret}"
+    directory = write(tmp_path, f'[[directory]]\nhost = "{url}"\nkeys = []')
+    home = {"HOME": str(tmp_path)}
+    for path, env, named in (
+        (None, home | {"AC_RELAY_HOST": url}, "relay's host"),
+        (directory, home, r"directory\.host"),
+    ):
+        with pytest.raises(ConfigError, match=named) as refused:
+            load_config(path, environ=env)
+        assert secret not in "".join(traceback.format_exception(refused.value))
+        assert refused.value.__context__ is None
 
 
 def test_the_relay_host_is_canonical(tmp_path: Path) -> None:

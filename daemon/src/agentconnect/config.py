@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import errno
 import ipaddress
 import os
@@ -883,15 +884,33 @@ def _split(url: str, what: str) -> SplitResult:
     """``url`` split, or a :class:`ConfigError` naming ``what``. urlsplit
     drops control characters and surrounding whitespace that the stored URL
     would keep, so a URL with any is refused; and one it can't split (an
-    unbalanced ``[`` or ``]``) is refused too."""
+    unbalanced ``[`` or ``]``) is refused too. No refusal of a URL shows any
+    of it, nor carries the parser's own error, which may quote it: it may
+    hold a password or a token, and the error goes to a log."""
     if url != url.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):  # noqa: PLR2004
-        msg = f"{what} must not have control characters or surrounding whitespace: {url!r}"
+        msg = f"{what} must not have control characters or surrounding whitespace"
         raise ConfigError(msg)
-    try:
+    with contextlib.suppress(ValueError):
         return urlsplit(url)
+    msg = f"{what} is not a valid URL"
+    raise ConfigError(msg)
+
+
+def _port_ok(parts: SplitResult) -> bool:
+    try:
+        _ = parts.port
     except ValueError:
-        msg = f"{what} is not a valid URL: {url!r}"
-        raise ConfigError(msg) from None
+        return False
+    return True
+
+
+def _canonical_host(raw: str) -> str | None:
+    """``raw`` as a canonical host, or None: a refusal doesn't show it, as
+    someone may have put a whole URL there, password included."""
+    try:
+        return ac.canonical_relay_host(raw)
+    except ac.AgentConnectError:
+        return None
 
 
 def _expand(raw: str, what: str) -> Path:
@@ -907,7 +926,7 @@ def _expand(raw: str, what: str) -> Path:
 def _check_relay_url(url: str) -> str:
     parts = _split(url, "relay url")
     if parts.scheme not in ("ws", "wss") or not parts.netloc:
-        msg = f"relay url must be ws:// or wss://, got {url!r}"
+        msg = "relay url must be a ws:// or wss:// URL with a host"
         raise ConfigError(msg)
     if parts.scheme == "ws" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         msg = "plain ws:// is only allowed for loopback relays"
@@ -936,7 +955,7 @@ def check_callback_url(url: str, allow_remote: bool) -> str:
     parts = _split(url, "webhook callback_url")
     host = parts.hostname
     if parts.scheme not in ("http", "https") or host is None or host == "":
-        msg = f"webhook callback_url must be http:// or https://, got {url!r}"
+        msg = "webhook callback_url must be an http:// or https:// URL with a host"
         raise ConfigError(msg)
     if "@" in parts.netloc:
         msg = "webhook callback_url must not carry credentials"
@@ -1021,20 +1040,18 @@ def _a2a(data: Mapping[str, Any], base: Path | None) -> dict[str, Any]:
     if url is not None:
         parts = _split(url, "a2a.local_agent_url")
         if parts.scheme not in ("http", "https") or parts.hostname is None or parts.hostname == "":
-            msg = f"a2a.local_agent_url must be http:// or https://, got {url!r}"
+            msg = "a2a.local_agent_url must be an http:// or https:// URL with a host"
             raise ConfigError(msg)
         if "@" in parts.netloc:
             msg = "a2a.local_agent_url must not carry credentials"
             raise ConfigError(msg)
         if not _is_loopback(parts.hostname):
             # The local agent gets every message and its token: this host only.
-            msg = f"a2a.local_agent_url must be loopback, got {url!r}"
+            msg = "a2a.local_agent_url must be loopback"
             raise ConfigError(msg)
-        try:
-            _ = parts.port
-        except ValueError:
-            msg = f"a2a.local_agent_url has an invalid port: {url!r}"
-            raise ConfigError(msg) from None
+        if not _port_ok(parts):
+            msg = "a2a.local_agent_url has an invalid port"
+            raise ConfigError(msg)
     uds = _path(table, "local_agent_socket", base)
     if uds is not None and url is None:
         msg = "a2a.local_agent_socket needs a2a.local_agent_url (its Host and paths)"
@@ -1185,7 +1202,7 @@ def _directory_url(url: str, host: str) -> str:
     parts = _split(url, "directory.url")
     plain = parts.scheme == "http" and parts.hostname is not None and _is_loopback(parts.hostname)
     if parts.scheme != "https" and not plain:
-        msg = f"directory.url must be https:// (or http:// for a loopback directory), got {url!r}"
+        msg = "directory.url must be https:// (or http:// for a loopback directory)"
         raise ConfigError(msg)
     if parts.hostname in (None, "") or "@" in parts.netloc or parts.query or parts.fragment:
         msg = f"directory.url for {host} must be a plain base URL"
@@ -1227,11 +1244,10 @@ def _directories(data: Mapping[str, Any]) -> tuple[DirectoryConfig, ...]:
     for table in raw:
         _closed(table, "directory", frozenset({"host", "keys", "url"}))
         host_raw = _typed(table, "host", str, "")
-        try:
-            host = ac.canonical_relay_host(host_raw)
-        except ac.AgentConnectError:
-            msg = f"directory.host {host_raw!r} is not a valid host"
-            raise ConfigError(msg) from None
+        host = _canonical_host(host_raw)
+        if host is None:
+            msg = "directory.host is not a valid host"
+            raise ConfigError(msg)
         texts = _typed(table, "keys", list, [])
         if not 1 <= len(texts) <= MAX_DIRECTORY_KEYS or not all(isinstance(k, str) for k in texts):
             msg = f"directory.keys for {host} must list one or two DK.pub values"
@@ -1358,11 +1374,12 @@ def _resolve_relay(values: dict[str, Any]) -> None:
         # The URL's authority without any userinfo (SPEC 8.1.1).
         values["relay_host"] = urlsplit(values["relay_url"]).netloc.rpartition("@")[2]
     if values["relay_host"]:
-        try:
-            values["relay_host"] = ac.canonical_relay_host(values["relay_host"])
-        except ac.AgentConnectError:
-            msg = f"relay host {values['relay_host']!r} is not a valid host[:port]"
-            raise ConfigError(msg) from None
+        host = _canonical_host(values["relay_host"])
+        if host is None:
+            # Not shown: a slash in a URL's password leaves part of it here.
+            msg = "the relay's host is not a valid host[:port]"
+            raise ConfigError(msg)
+        values["relay_host"] = host
 
 
 def _event_retention(daemon: Mapping[str, Any]) -> int:

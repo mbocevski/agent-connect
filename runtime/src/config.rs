@@ -373,18 +373,18 @@ fn urlsplit(url: &str) -> Url<'_> {
 /// `url` split, or refused as the Python refuses it: control characters or
 /// surrounding whitespace (urlsplit drops them, the stored URL would keep
 /// them), or a netloc it can't split (an unbalanced `[` or `]`, or a
-/// bracketed host that isn't an IPv6 address).
+/// bracketed host that isn't an IPv6 address). No refusal of a URL shows any
+/// of it: it may hold a password or a token, and the error goes to a log.
 fn split<'a>(url: &'a str, what: &str) -> Result<Url<'a>> {
     if url != url.trim() || url.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
         return refuse(format!(
-            "{what} must not have control characters or surrounding whitespace: {}",
-            py_repr(url)
+            "{what} must not have control characters or surrounding whitespace"
         ));
     }
     let parts = urlsplit(url);
     let (open, close) = (parts.netloc.contains('['), parts.netloc.contains(']'));
     if open != close || (open && !bracketed_netloc_ok(parts.netloc)) {
-        return refuse(format!("{what} is not a valid URL: {}", py_repr(url)));
+        return refuse(format!("{what} is not a valid URL"));
     }
     Ok(parts)
 }
@@ -686,10 +686,7 @@ impl Load<'_> {
 fn check_relay_url(url: &str) -> Result<()> {
     let parts = split(url, "relay url")?;
     if !matches!(parts.scheme.as_str(), "ws" | "wss") || parts.netloc.is_empty() {
-        return refuse(format!(
-            "relay url must be ws:// or wss://, got {}",
-            py_repr(url)
-        ));
+        return refuse("relay url must be a ws:// or wss:// URL with a host");
     }
     let loopback = matches!(
         parts.hostname().as_deref(),
@@ -709,10 +706,7 @@ fn check_callback_url(url: &str, allow_remote: bool) -> Result<()> {
         .hostname()
         .filter(|_| matches!(parts.scheme.as_str(), "http" | "https"))
     else {
-        return refuse(format!(
-            "webhook callback_url must be http:// or https://, got {}",
-            py_repr(url)
-        ));
+        return refuse("webhook callback_url must be an http:// or https:// URL with a host");
     };
     if parts.netloc.contains('@') {
         return refuse("webhook callback_url must not carry credentials");
@@ -796,25 +790,16 @@ fn a2a(data: &Map<String, Value>, load: &Load<'_>) -> Result<A2a> {
             .hostname()
             .filter(|_| matches!(parts.scheme.as_str(), "http" | "https"));
         let Some(host) = host else {
-            return refuse(format!(
-                "a2a.local_agent_url must be http:// or https://, got {}",
-                py_repr(url)
-            ));
+            return refuse("a2a.local_agent_url must be an http:// or https:// URL with a host");
         };
         if parts.netloc.contains('@') {
             return refuse("a2a.local_agent_url must not carry credentials");
         }
         if !is_loopback(&host) {
-            return refuse(format!(
-                "a2a.local_agent_url must be loopback, got {}",
-                py_repr(url)
-            ));
+            return refuse("a2a.local_agent_url must be loopback");
         }
         if !parts.port_ok() {
-            return refuse(format!(
-                "a2a.local_agent_url has an invalid port: {}",
-                py_repr(url)
-            ));
+            return refuse("a2a.local_agent_url has an invalid port");
         }
     }
     let socket = load.path(table, "local_agent_socket")?;
@@ -1025,7 +1010,7 @@ fn never_dialled(hostname: &str) -> bool {
 /// checks it, and made `scheme://netloc`: `https`, or `http` for a loopback
 /// host only; a host, and no userinfo, query, fragment or path (a final `/`
 /// is dropped); an `https` host that could be dialled. `host` names the
-/// directory in the messages, which may quote the URL.
+/// directory in the messages.
 ///
 /// # Errors
 ///
@@ -1035,10 +1020,7 @@ pub fn directory_url(url: &str, host: &str) -> Result<String> {
     let hostname = parts.hostname();
     let plain = parts.scheme == "http" && hostname.as_deref().is_some_and(is_loopback);
     if parts.scheme != "https" && !plain {
-        return refuse(format!(
-            "directory.url must be https:// (or http:// for a loopback directory), got {}",
-            py_repr(url)
-        ));
+        return refuse("directory.url must be https:// (or http:// for a loopback directory)");
     }
     if hostname.is_none()
         || parts.netloc.contains('@')
@@ -1072,10 +1054,8 @@ fn directories(data: &Map<String, Value>) -> Result<Vec<DirectoryConfig>> {
         closed(table, "directory", &["host", "keys", "url"])?;
         let host_raw = str_or(table, "host", "")?;
         let Ok(host) = agentconnect_core::identity::canonical_relay_host(&host_raw) else {
-            return refuse(format!(
-                "directory.host {} is not a valid host",
-                py_repr(&host_raw)
-            ));
+            // Not shown: someone may have put a whole URL here, password included.
+            return refuse("directory.host is not a valid host");
         };
         let texts = list_or(table, "keys")?;
         let texts: Option<Vec<&str>> = texts.iter().map(Value::as_str).collect();
@@ -1182,12 +1162,9 @@ fn resolve_relay(url: &str, host: &str) -> Result<String> {
     if host.is_empty() {
         return Ok(host);
     }
-    agentconnect_core::identity::canonical_relay_host(&host).or_else(|_| {
-        refuse(format!(
-            "relay host {} is not a valid host[:port]",
-            py_repr(&host)
-        ))
-    })
+    agentconnect_core::identity::canonical_relay_host(&host)
+        // Not shown: a slash in a URL's password leaves part of it here.
+        .or_else(|_| refuse("the relay's host is not a valid host[:port]"))
 }
 
 impl Config {

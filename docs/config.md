@@ -28,7 +28,8 @@ paths only: its directory may be one the agent can write, so a relative path
 is a configuration error there. `~` means your home directory, as `~` or
 `~/…`; `~user` is a configuration error. A URL in the file (the relay, the
 webhook callback, the A2A agent, a directory) can't have control characters
-or surrounding whitespace.
+or surrounding whitespace. An error about a refused URL names the setting and
+the rule, and doesn't show the URL, which may hold a password or a token.
 
 ```toml
 [relay]
