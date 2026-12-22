@@ -361,6 +361,9 @@ async def test_a_delivery_whose_adapter_raises_is_retried(cluster: Cluster) -> N
     await advance_until(cluster.advance, 1, lambda: adapter.texts(gid) == ["hi b"])
 
 
+# The longer limit is 30 moves of the clock, each with its pause: 7.5 s before
+# any work, too close to the usual limits.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize(("limit", "below"), [(30, 120), (300, 420)])
 async def test_a_delivery_is_cancelled_at_the_configured_handler_timeout(
     cluster: Cluster, limit: int, below: int
@@ -379,7 +382,7 @@ async def test_a_delivery_is_cancelled_at_the_configured_handler_timeout(
         await cluster.advance(seconds)
 
     try:
-        await advance_until(advance, 10, lambda: adapter.cancelled == 1)
+        await advance_until(advance, 10, lambda: adapter.cancelled == 1, within=30)
         assert limit <= waited < below
     finally:
         adapter.release.set()  # the retry returns, so the stop waits for nothing
