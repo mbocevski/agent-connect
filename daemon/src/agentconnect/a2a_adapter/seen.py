@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from agentconnect.store import Store
+    from agentconnect.store import Store  # noqa: TID251 - the type bind_store gives it
 
 LIMIT = 50_000
 PRUNE_EVERY = 1_000

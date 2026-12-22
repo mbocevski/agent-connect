@@ -321,7 +321,9 @@ class Runtime:
   amendment at the end.)
 - Hosts may import only from `agentconnect.runtime` (the package root), never
   from `runtime.engine` or the other submodules. Ruff's banned-API rule
-  (`TID251`) enforces it.
+  (`TID251`) enforces it. (Amended: the same rule keeps hosts and adapters
+  off `agentconnect.store`, the runtime's database; the root re-exports
+  `SchemaTooNewError`.)
 
 ### The refactor (embedded-mode task)
 

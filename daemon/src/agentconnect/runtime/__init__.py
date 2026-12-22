@@ -19,6 +19,7 @@ from agentconnect.runtime.engine import Options
 from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.runtime import STOP_FLUSH_SECS, HandledIds, Runtime, host_options
+from agentconnect.store import SchemaTooNewError
 
 __all__ = [
     "MAX_WAIT_SECS",
@@ -39,6 +40,7 @@ __all__ = [
     "Options",
     "PayloadCallback",
     "Runtime",
+    "SchemaTooNewError",
     "SystemClock",
     "Taken",
     "error_reply",

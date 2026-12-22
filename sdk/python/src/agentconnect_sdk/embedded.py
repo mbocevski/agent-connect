@@ -37,12 +37,12 @@ from agentconnect.runtime import (
     HandledIds,
     Options,
     Runtime,
+    SchemaTooNewError,
     SystemClock,
     error_reply,
     host_options,
     load_config,
 )
-from agentconnect.store import SchemaTooNewError
 from agentconnect_sdk.dedupe import Deduper
 from agentconnect_sdk.errors import AgentConnectError
 from agentconnect_sdk.errors import DataDirLockedError as LockedError

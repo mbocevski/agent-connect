@@ -45,8 +45,14 @@ from agentconnect.mcp.backend import (
     Pulled,
     ToolError,
 )
-from agentconnect.runtime import Clock, Config, DataDirLockedError, Options, host_options
-from agentconnect.store import SchemaTooNewError
+from agentconnect.runtime import (
+    Clock,
+    Config,
+    DataDirLockedError,
+    Options,
+    SchemaTooNewError,
+    host_options,
+)
 
 LOG = log.get("agentconnect.mcp")
 

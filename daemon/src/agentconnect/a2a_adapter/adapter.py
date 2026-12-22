@@ -80,7 +80,7 @@ from agentconnect.tasks import cancel_and_wait
 
 if TYPE_CHECKING:
     from agentconnect.config import Config
-    from agentconnect.store import Store
+    from agentconnect.store import Store  # noqa: TID251 - the type bind_store gives it
 
 LOG = log.get("a2a")
 FACADE_TOKEN_FILE = "a2a-facade-token"  # noqa: S105 - a file name
