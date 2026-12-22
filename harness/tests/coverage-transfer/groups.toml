@@ -358,38 +358,46 @@ note = ""
 ["test_inbox_retention.py::test_a_row_a_pending_journal_entry_relies_on_is_kept"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/housekeeping/tests.rs::a_settled_message_the_journal_still_holds_is_kept",
+    "runtime/tests/retention_vectors.rs::settled_inbox_rows_are_purged_as_the_python_purges_them",
+]
 candidates = [
     "runtime/src/store/inbox.rs::a_groups_pending_rows_are_read_from_the_index_in_order",
     "runtime/src/journal/tests.rs::a_welcomes_entry_is_kept_whatever_failed",
     "core/src/group/knock_tests.rs::an_invite_journal_entry_does_not_replay_as_a_knock_join",
 ]
-note = ""
+note = "The first fails when the node gives the purge no journal keys, the second when the purge ignores them."
 
 ["test_inbox_retention.py::test_nothing_is_purged_when_the_journal_cant_be_read"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/housekeeping/tests.rs::a_pass_that_cant_read_the_journal_trims_no_settled_message",
+]
 candidates = [
     "runtime/tests/journal_read_vectors.rs::the_journal_reads_are_the_pythons",
     "testdata/runtime-journal-read.json",
     "runtime/src/node/api/journal.rs::the_node_reads_its_journal_for_the_human",
 ]
-note = ""
+note = "Fails when an unreadable journal counts as an empty one."
 
 ["test_inbox_retention.py::test_settled_inbox_rows_go_after_the_horizon"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/retention_vectors.rs::settled_inbox_rows_are_purged_as_the_python_purges_them",
+    "runtime/src/node/housekeeping/tests.rs::the_passes_are_the_pythons",
+]
 candidates = [
     "runtime/tests/retention_vectors.rs::settled_inbox_rows_are_purged_as_the_python_purges_them",
     "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
     "testdata/runtime-inbox.json",
 ]
-note = ""
+note = "Fails when pending, held or unacked rows are purged."
 
 ["test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked"]
 area = "groups"
@@ -615,47 +623,59 @@ note = ""
 ["test_replayed_daemon_messages.py::test_a_vote_whose_first_handling_failed_is_kept_on_its_retry"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/succession.rs::a_vote_whose_first_attempt_rolled_back_is_handled_on_its_replay",
+]
 candidates = [
     "core/src/db.rs::a_failed_first_open_is_the_failure_of_every_open_after_it",
     "runtime/src/journal/tests.rs::a_welcomes_entry_is_kept_whatever_failed",
     "runtime/src/node/succession.rs::an_admins_vote_is_kept_told_and_audited",
 ]
-note = ""
+note = "Fails when a replayed message without an inbox row counts as done."
 
 ["test_replayed_daemon_messages.py::test_an_introduction_whose_first_handling_failed_is_received_on_its_retry"]
 area = "groups"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/succession.rs::a_vote_whose_first_attempt_rolled_back_is_handled_on_its_replay",
+    "runtime/src/node/apply.rs::an_introduction_whose_store_fails_is_retried",
+]
 candidates = [
     "core/src/db.rs::a_failed_first_open_is_the_failure_of_every_open_after_it",
     "testdata/introductions.json",
     "runtime/src/node/commits.rs::a_failed_read_of_a_policy_build_keeps_the_first_cause",
 ]
-note = ""
+note = "The replay rule is one for every kind the daemon keeps, held by the first; that an introduction's failure is retried was only read, in the second."
 
 ["test_settled_retention.py::test_a_group_left_takes_its_rows_and_keys"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/groups_vectors.rs::a_groups_records_are_written_as_the_python_writes_them",
+    "runtime/tests/group_members_vectors.rs::a_leave_proposal_and_the_commit_of_pending_leaves_are_followed_as_the_python_does",
+    "runtime/src/node/apply.rs::a_removal_drops_the_groups_held_items_in_its_transaction",
+]
 candidates = [
     "core/src/provider.rs::old_keys_and_a_left_groups_secrets_leave_the_store",
     "runtime/src/node/api/send/tests.rs::only_a_group_the_caller_sees_takes_its_message",
     "runtime/src/node/api/trust.rs::a_group_that_is_ending_takes_no_vote_or_commit",
 ]
-note = ""
+note = "The first fails when the group's keys are kept, the last when the node deletes nothing; that a leave gets there was only read, in the second."
 
 ["test_settled_retention.py::test_the_retention_pass_retires_settled_rows"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
+    "runtime/src/node/housekeeping/tests.rs::the_passes_are_the_pythons",
+]
 candidates = [
     "runtime/tests/retention_vectors.rs::settled_rows_are_retired_as_the_python_retires_them",
     "runtime/tests/retention_vectors.rs::settled_inbox_rows_are_purged_as_the_python_purges_them",
     "testdata/runtime-retention.json",
 ]
-note = ""
+note = "The first fails when settled sends are kept, the second also when the node skips the pass."

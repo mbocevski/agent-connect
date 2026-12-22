@@ -1373,38 +1373,47 @@ note = ""
 ["test_review_t60.py::test_a_rule_decides_no_join_into_a_full_group"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "runtime/src/node/join_requests/tests.rs::the_pinned_rule_approves_a_pinned_join",
     "runtime/src/node/joiner/tests.rs::a_welcome_for_a_pending_join_joins_its_group",
 ]
-note = ""
+note = "Fails when a rule may decide a join into a full group."
 
 ["test_review_t60.py::test_a_rule_decides_no_join_on_a_replica_invite"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "runtime/src/node/join_requests/tests.rs::the_pinned_rule_approves_a_pinned_join",
     "runtime/src/node/join_requests/tests.rs::a_rule_at_its_cap_leaves_the_join_to_the_human",
 ]
-note = ""
+note = "Fails when a rule may decide a request on a replica invite."
 
 ["test_review_t60.py::test_received_messages_count_towards_the_cadence_update"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/effects_vectors.rs::a_groups_events_have_the_pythons_effects",
+    "runtime/tests/update_due_vectors.rs::an_update_is_due_when_the_pythons_is",
+    "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
+    "runtime/src/node/outbox.rs::a_due_cadence_update_goes_before_the_message",
+]
 candidates = [
     "runtime/src/node/outbox.rs::a_due_cadence_update_goes_before_the_message",
     "runtime/src/send/safety_tests.rs::every_message_counts_against_the_one_limiter",
     "core/tests/review_t60.rs::a_message_from_two_epochs_back_is_refused",
 ]
-note = ""
+note = "The first three fail when a received message isn't counted, when the count makes no Update due and when a commit doesn't start it again; the last was only read."
 
 ["test_review_t60.py::test_the_relay_holds_no_knock_in_clear"]
 area = "delivery"

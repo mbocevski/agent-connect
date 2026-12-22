@@ -952,6 +952,50 @@ async fn a_pass_that_cant_read_the_journal_trims_no_settled_message() {
     w.node.stop().await;
 }
 
+/// A settled message whose journal entry is still pending (a crash between
+/// recording it and consuming the entry) is kept past the horizon: the
+/// replay reads its row to know that the message is recorded already. The
+/// entry consumed, the next pass trims it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_settled_message_the_journal_still_holds_is_kept() {
+    let w = world();
+    let now = w.node.now_secs() + 30 * 86_400;
+    w.at(now);
+    for msg_id in ["m-journalled", "m-consumed"] {
+        w.execute(
+            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
+             VALUES ('ac:v0:peer', ?, ?, 'done', ?)",
+            &[
+                SqlValue::Text(msg_id.into()),
+                SqlValue::Text(w.group.clone()),
+                SqlValue::Integer(now - crate::retention::HOP_MEMORY_SECS - 100),
+            ],
+        );
+    }
+    let kept = || query(&w.node, "SELECT msg_id FROM inbox ORDER BY msg_id");
+    let key = w.keys.get(crate::data_dir::DB_KEY).unwrap().unwrap();
+    let mls = agentconnect_core::provider::open_keyed(
+        &w.dir.path().join(crate::data_dir::MLS_DB),
+        &agentconnect_core::DbKey::from_bytes(&key).unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    // What the entry holds doesn't matter here, only its key.
+    mls.execute_batch(
+        "INSERT INTO agentconnect_journal (scope, key, group_id, hash, at, result) \
+         VALUES (x'01', 'ac:v0:peer/m-journalled', x'01', 'h', 0, CAST('{\"t\":\"joined\"}' AS BLOB))",
+    )
+    .unwrap();
+    w.node.housekeep().await;
+    assert_eq!(kept(), [[SqlValue::Text("m-journalled".into())]]);
+    mls.execute_batch("UPDATE agentconnect_journal SET result = NULL")
+        .unwrap();
+    w.at(now + crate::retention::RETENTION_EVERY_SECS);
+    w.node.housekeep().await;
+    assert_eq!(kept(), Vec::<Vec<SqlValue>>::new());
+    w.node.stop().await;
+}
+
 /// A secret that can be neither deleted now nor kept for a later pass is
 /// logged by the failure's kind: its name, which says whose join it was,
 /// isn't. The transaction it followed stays committed.
