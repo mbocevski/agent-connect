@@ -118,7 +118,9 @@ file is left as it is: run the newer version again.
 - **Restart.** On start, the runtime first finishes whatever a crash left in
   its processing journal ([ADR-004](adr/004-processing-journal.md)), then
   resends its own pending commit, then drains its outbox and its relay
-  mailbox. A crash loses nothing that was journalled or queued. An invite
+  mailbox. A crash loses nothing that was journalled or queued. A group
+  you joined again shortly before is kept, even if the crash came before the
+  runtime recorded it. An invite
   whose registration failed or was cut short is revoked at the relay, then
   or at the next connect, so its link never works for an invite the runtime
   no longer tracks. An invite you revoke and a listing you withdraw are
