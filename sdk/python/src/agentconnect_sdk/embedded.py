@@ -135,7 +135,8 @@ class StoredDeduper(Deduper):
 
 class _Operations:
     """The SDK's operations over the runtime's :class:`AgentApi`, with its
-    errors turned into :class:`AgentConnectError` as the local API would."""
+    errors turned into :class:`AgentConnectError` as the local API would. A
+    call the runtime's stop refuses or ends is ``not_running``."""
 
     def __init__(self, host: EmbeddedHost) -> None:
         self._host = host
@@ -143,11 +144,14 @@ class _Operations:
     async def _call(
         self, call: Callable[[NodeAgentApi], Awaitable[dict[str, Any]]]
     ) -> dict[str, Any]:
-        agent = self._host.agent()
+        runtime = self._host.running()
         try:
-            return await call(agent)
+            return await call(runtime.agent)
         except Exception as e:
             reply = error_reply(e)
+            if reply is None and isinstance(e, RuntimeError) and not runtime.running:
+                # Its text says whether the call may have taken effect.
+                raise AgentConnectError("not_running", str(e)) from None
             if reply is None:
                 raise
             status, code, message = reply
@@ -299,17 +303,15 @@ class EmbeddedHost:
     def operations(self) -> _Operations:
         return _Operations(self)
 
-    def _running(self) -> NodeRuntime:
+    def running(self) -> NodeRuntime:
+        """The runtime, or ``not_running`` before the start and after the stop."""
         if self._runtime is None:
             msg = "the embedded runtime isn't running: use async with, or await start()"
             raise AgentConnectError("not_running", msg)
         return self._runtime
 
     def _handled(self) -> HandledIds:
-        return self._running().handled
-
-    def agent(self) -> NodeAgentApi:
-        return self._running().agent
+        return self.running().handled
 
     @property
     def runtime(self) -> NodeRuntime | None:
@@ -374,7 +376,7 @@ class EmbeddedHost:
 
     async def serve(self, ready: asyncio.Event | None = None) -> None:
         """Hand deliveries to the handlers until cancelled or stopped."""
-        self._running()
+        self.running()
         adapter = self._adapter
         if adapter is None:  # pragma: no cover - set together with the runtime
             return

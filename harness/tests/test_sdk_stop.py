@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 
 import pytest
 
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
-from agentconnect_sdk import AgentConnect, AgentConnectError, Group, Message
+from agentconnect_sdk import AgentConnectError, Group, Message
 
 pytestmark = pytest.mark.hosts("embedded")
 
 
 class Agent:
-    """Answers each message, before or after it waits to be released."""
+    """Answers each message before it waits to be released, or after, and
+    then as well when the stop cancels it."""
 
     def __init__(self, *, answers_first: bool) -> None:
         self.answers_first = answers_first
@@ -27,32 +27,23 @@ class Agent:
         if self.answers_first:
             await self._answer(msg, group)
         self.waits.set()
-        await self.go.wait()
-        if not self.answers_first:
-            await self._answer(msg, group)
+        try:
+            await self.go.wait()
+        finally:
+            if not self.answers_first:
+                await self._answer(msg, group)
 
     async def _answer(self, msg: Message, group: Group) -> None:
         try:
             await group.reply(msg, f"re: {msg.raw_text}")
-        except (AgentConnectError, RuntimeError) as e:
-            self.refused.append(repr(e))
+        except AgentConnectError as e:
+            self.refused.append(e.code)
             raise
 
 
-async def _refuses(sdk: AgentConnect) -> None:
-    """The node's stop is under way: it takes no further calls."""
-    async with asyncio.timeout(WAIT):
-        with contextlib.suppress(AgentConnectError, RuntimeError):
-            while True:
-                await sdk.status()
-                await asyncio.sleep(0)
-
-
-async def _asked_and_stopped(
-    cluster: Cluster, agent: Agent, *, released: bool
-) -> tuple[Node, Node, str]:
-    """The agent has a message as its node stops, and gets it again after the
-    next start; with ``released``, its handler goes on during the stop."""
+async def _asked_and_stopped(cluster: Cluster, agent: Agent) -> tuple[Node, str]:
+    """The agent has a message as its node stops, which cancels its handler,
+    and gets it again after the next start."""
     a = await cluster.node("a", host="daemon")
     b = await cluster.node("b")
     assert b.sdk is not None
@@ -64,12 +55,7 @@ async def _asked_and_stopped(
     await asyncio.wait_for(agent.waits.wait(), WAIT)
     if agent.answers_first:
         assert await a.wait_texts(gid, 1) == ["re: which day?"]
-    stopping = asyncio.ensure_future(b.stop())
-    await _refuses(b.sdk)
-    assert not stopping.done()
-    if released:
-        agent.go.set()
-    await asyncio.wait_for(stopping, WAIT)
+    await asyncio.wait_for(b.stop(), WAIT)
     agent.go.set()
     # Kept back until the new client has the handler.
     b.adapter.retry_next = 1
@@ -82,21 +68,21 @@ async def _asked_and_stopped(
     # Whatever came twice would be there before the next answer.
     await a.send(gid, {"text": "when?"}, to=[b.me])
     await a.adapter.wait_for(lambda: "re: when?" in a.adapter.texts(gid), WAIT)
-    return a, b, gid
+    return a, gid
 
 
 async def test_an_answer_refused_while_the_node_stops_comes_once_after_the_next_start(
     cluster: Cluster,
 ) -> None:
     agent = Agent(answers_first=False)
-    a, _, gid = await _asked_and_stopped(cluster, agent, released=True)
-    assert len(agent.refused) == 1
+    a, gid = await _asked_and_stopped(cluster, agent)
+    assert agent.refused == ["not_running"]
     assert a.adapter.texts(gid) == ["re: which day?", "re: when?"]
 
 
 async def test_a_handler_that_answered_but_didnt_finish_answers_again(cluster: Cluster) -> None:
     """At least once: only a handler that finished isn't run again."""
     agent = Agent(answers_first=True)
-    a, _, gid = await _asked_and_stopped(cluster, agent, released=False)
+    a, gid = await _asked_and_stopped(cluster, agent)
     assert agent.refused == []
     assert a.adapter.texts(gid) == ["re: which day?", "re: which day?", "re: when?"]

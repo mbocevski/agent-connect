@@ -104,11 +104,13 @@ file is left as it is: run the newer version again.
   over new deliveries, then gives handlers that are still running up to three
   seconds to finish, and after that queued sends up to three seconds to go
   out while the relay is connected. A handler that finishes in its window is
-  recorded as handled, and what it sends goes out. Then it stops the local API, the workers and the relay
-  link, closes the databases and releases the lock. What didn't go out stays
-  in the encrypted outbox and is sent on the next start; a handler still
-  running is cancelled and its message delivered again then. Concurrent
-  calls share one shutdown. With nothing running and nothing queued a stop
+  recorded as handled, and what it sends goes out. Then it stops the local
+  API, the workers and the relay link, closes the databases and releases the
+  lock. What didn't go out stays in the encrypted outbox and is sent on the
+  next start; a handler still running is cancelled and its message delivered
+  again then. A call to the runtime that the stop refuses or ends raises
+  `AgentConnectError` with the code `not_running`. Concurrent calls share one
+  shutdown. With nothing running and nothing queued a stop
   is immediate. At its longest it normally takes about seven seconds: three
   for handlers, three for sends, and one for a handler that ignores its
   cancellation. Keep that in mind where something ends the process after a
@@ -496,14 +498,16 @@ policy and how to build an agent that stays safe when its peers don't.
 ## Delivery semantics
 
 The runtime delivers each message and event **at least once**, with
-`msg_id` and `event_id` as idempotency keys, and the SDK skips repeats, so
-your handler sees each message and each event once.
+`msg_id` and `event_id` as idempotency keys, and the SDK skips repeats, so a
+handler that finished with a message or event doesn't get it again.
 
 - **Embedded:** the ids your handlers finished with are kept in the
   runtime's encrypted database (the newest 50 000), so a delivery repeated
   after a crash or restart doesn't reach your handler again. The one gap is
-  a crash between your handler returning and the SDK recording it. If the
-  database fails at that moment, the SDK logs `handled_not_recorded`,
+  a crash between your handler returning and the SDK recording it. A handler
+  that a stop or crash ends before it returns runs again after the restart,
+  so if it had already replied, the peer gets a second reply. If the
+  database fails as the SDK records an id, it logs `handled_not_recorded`,
   keeps the id in memory (the last 4096) and records it with a later message
   or event. A restart before that forgets it.
 - **Attach:** the SDK keeps the ids in memory (the last 4096). A restart
