@@ -1897,6 +1897,61 @@ def test_a_merge_by_someone_else_during_the_merge_is_reported_loudly(world: Worl
     assert "main moved during the merge" in result.stderr
 
 
+def _fetching_main_fails_after_the_merge(world: World, times: int) -> Path:
+    """The first `times` fetches of main once the merge has moved it fail, as when
+    another worktree is updating the same ref. Returns the file that counts them."""
+    real = shutil.which("git")
+    assert real is not None
+    before = world.git("rev-parse", "origin/main")
+    count = world.repo.parent / "failed-fetches"
+    count.write_text("", encoding="utf-8")
+    wrapper = world.repo.parent / "bin" / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case "$1 $*" in fetch*+refs/heads/main:*)\n'
+        f'    now=$("{real}" --git-dir="$FAKE_ORIGIN" rev-parse refs/heads/main)\n'
+        f'    if [ "$now" != {before} ] && [ "$(wc -l <"{count}")" -lt {times} ]; then\n'
+        f'        echo . >>"{count}"; echo "error: cannot lock ref" >&2; exit 1\n'
+        "    fi ;;\n"
+        "esac\n"
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return count
+
+
+def test_a_fetch_of_main_that_fails_once_after_a_merge_is_tried_again(world: World) -> None:
+    world.prs(1)
+    world.build_train("train/t", 1)
+    failed = _fetching_main_fails_after_the_merge(world, 1)
+    result = world.merge("1", "train/t")
+    assert result.returncode == 0, result.stderr
+    assert len(failed.read_text(encoding="utf-8").splitlines()) == 1
+    assert "with the tested tree" in result.stdout
+    assert "INCIDENT" not in result.stderr
+    assert "couldn't confirm" not in result.stderr
+
+
+def test_a_main_that_cant_be_fetched_after_a_merge_stops_without_an_incident(
+    world: World,
+) -> None:
+    """What landed is unknown: everything stops, and git says why. It is no
+    finding that main is wrong."""
+    world.prs(1, 2)
+    failed = _fetching_main_fails_after_the_merge(world, 100)
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert world.merged() == ["1"]
+    assert len(failed.read_text(encoding="utf-8").splitlines()) == 4
+    said = "couldn't confirm what landed on main; stop all merges. #1 merged"
+    assert f"merge-train: stopped: {said}" in result.stderr
+    assert "error: cannot lock ref" in result.stdout + result.stderr
+    assert "INCIDENT" not in result.stdout + result.stderr
+    assert "is not the tree" not in result.stdout + result.stderr
+    assert "not merged: #2" in result.stderr
+
+
 @pytest.mark.parametrize("name", ["main", "feat-1", "train/", "train/a b", "train/../main", "-x"])
 def test_only_a_train_branch_can_be_named(world: World, name: str) -> None:
     world.prs(1)

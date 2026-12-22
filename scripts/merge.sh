@@ -340,11 +340,21 @@ check_train() {
 }
 
 # After a batch merge: main is the main that was checked plus one commit, with
-# the tested tree. Anything else means an untested tree is on main.
+# the tested tree. Anything else means an untested tree is on main. A fetch can
+# fail for a moment (another worktree updating the same ref, the network), so it
+# is tried again; if main can't be fetched at all, what landed is unknown, which
+# stops everything as well but is no finding about main.
 confirm_landing() {
-    local now
-    git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" 2>/dev/null \
-        || { echo "INCIDENT: an untested tree may have landed on main; stop all merges. #$pr merged, but main couldn't be fetched to confirm what landed." >&2; exit 3; }
+    local now try error tries=4
+    for ((try = 1; ; try++)); do
+        error="$(git fetch --quiet "$remote" "+refs/heads/main:refs/remotes/$remote/main" 2>&1)" && break
+        if ((try == tries)); then
+            printf '%s\n' "$error" >&2
+            echo "couldn't confirm what landed on main; stop all merges. #$pr merged, but main couldn't be fetched in $tries tries (git's last error is above). Before any other merge, fetch main and check that it is one commit after ${main_before:0:12} with the tree ${landing_tree:0:12}." >&2
+            exit 3
+        fi
+        sleep "$((2 * try))"
+    done
     now="$(git rev-parse "refs/remotes/$remote/main")"
     if [[ "$(git rev-parse --verify --quiet "$now~1" || true)" != "$main_before" \
         || "$(git rev-parse "$now^{tree}")" != "$landing_tree" ]]; then
