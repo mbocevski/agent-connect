@@ -237,6 +237,27 @@ fn the_filesystems_failures_are_reported_by_kind() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// A deletion counts only once it lasts across a power cut: with the
+/// directory out of reach of a sync it is an error, and so is trying again,
+/// although the file is gone by then. Regression: nothing synced it.
+#[test]
+fn a_deletion_that_cant_be_synced_is_an_error_until_it_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let store = FileKeyStore::open(&keys).unwrap();
+    store.put("instance", &secret("deleted")).unwrap();
+    chmod(&keys, 0o300); // entries can go, but it can't be opened to sync
+    for _ in 0..2 {
+        assert!(matches!(
+            store.delete("instance"),
+            Err(KeyStoreError::Backend(why)) if why.starts_with("key file: ")
+        ));
+        assert!(!keys.join("instance").exists());
+    }
+    chmod(&keys, 0o700);
+    assert!(!store.delete("instance").unwrap());
+}
+
 /// When every temporary name it would try is taken, a write gives up
 /// rather than trying for ever. (Each test runs in its own process, so the
 /// next names are known.)
@@ -331,7 +352,23 @@ fn the_next_start_removes_temporary_files_a_crash_left() {
     );
 }
 
-/// Only what this keystore writes goes: not a name that differs from the
+/// `agentconnect identity import` writes the keys from Python, under random
+/// temporary names: what one that was cut off left goes at the next start
+/// too. Regression: the imported identity's secret stayed there.
+#[test]
+fn the_next_start_removes_what_a_cut_off_import_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let store = FileKeyStore::open(&keys).unwrap();
+    store.put("identity", &secret("import")).unwrap();
+    for left in [".identity.a1b2c3d4.tmp", ".instance.x_0_9zqk.tmp"] {
+        fs::write(keys.join(left), secret("import")).unwrap();
+    }
+    store.remove_leftovers();
+    assert_eq!(names(&keys), ["identity"]);
+}
+
+/// Only what writes the key files makes goes: not a name that differs from the
 /// pattern in anything, nor a symlink, what it points to, or a directory at
 /// a name that matches.
 #[test]
@@ -352,7 +389,11 @@ fn only_this_keystores_own_temporary_files_are_removed() {
         ".identity.+12-0.tmp",
         ".identity.12-0-0.tmp",
         ".identity.4294967296-0.tmp",
-        ".identity.a1b2c3d4.tmp",
+        ".identity.a1b2c3d.tmp",
+        ".identity.a1b2c3d4e.tmp",
+        ".identity.A1b2c3d4.tmp",
+        ".identity.a1b2-3d4.tmp",
+        ".my notes.a1b2c3d4.tmp",
         ".Identity.12-0.tmp",
         ".my notes.12-0.tmp",
         ".join__.12-0.tmp",

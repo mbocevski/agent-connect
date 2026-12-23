@@ -8,7 +8,8 @@
 //! it, synced, then renamed into place, and the directory synced).
 //!
 //! A crash before the rename leaves the fresh file, with its secret. The next
-//! start removes it ([`FileKeyStore::remove_leftovers`]). It is never the only
+//! start removes it ([`FileKeyStore::remove_leftovers`]), and what an
+//! `agentconnect identity import` that was cut off left. It is never the only
 //! copy of a key in use: a write answers only once the key is in place for
 //! good, and nothing uses a key before that.
 //!
@@ -63,20 +64,27 @@ fn discard(tmp: &Path, e: std::io::Error) -> KeyStoreError {
     io(e)
 }
 
-/// Whether `file` is a temporary file's name as [`FileKeyStore::fresh`]
-/// makes it, to the character: `.<key file>.<pid>-<n>.tmp`.
+/// Whether `file` is a temporary file's name, to the character, as
+/// [`FileKeyStore::fresh`] makes it, `.<key file>.<pid>-<n>.tmp`, or as the
+/// Python that imports an identity does (`keystore.write_private`, which
+/// `tempfile.mkstemp` gives the name), `.<key file>.<8 of a-z0-9_>.tmp`.
 fn is_temporary(file: &str) -> bool {
     let parts = file
         .strip_prefix('.')
         .and_then(|f| f.strip_suffix(".tmp"))
-        .and_then(|f| f.rsplit_once('.'))
-        .and_then(|(key, run)| Some((key, run.split_once('-')?)));
-    let Some((key, (pid, n))) = parts else {
+        .and_then(|f| f.rsplit_once('.'));
+    let Some((key, run)) = parts else {
         return false;
     };
-    pid.parse::<u32>().is_ok_and(|p| p.to_string() == pid)
-        && n.parse::<u64>().is_ok_and(|p| p.to_string() == n)
-        && check_name(&key.replacen("__", "/", 1)).is_ok()
+    let numbered = run.split_once('-').is_some_and(|(pid, n)| {
+        pid.parse::<u32>().is_ok_and(|p| p.to_string() == pid)
+            && n.parse::<u64>().is_ok_and(|p| p.to_string() == n)
+    });
+    let random = run.len() == 8
+        && run
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+    (numbered || random) && check_name(&key.replacen("__", "/", 1)).is_ok()
 }
 
 /// [`KeyStore`] over a directory of key files, as the Python keeps them.
@@ -124,7 +132,7 @@ impl FileKeyStore {
         })
     }
 
-    /// Remove the temporary files a crash left ([`Self::fresh`]): only
+    /// Remove the temporary files a crash left ([`is_temporary`]): only
     /// regular files whose names are exactly such a file's. A symlink is
     /// left, and never followed. What can't be removed is logged by its kind
     /// and tried again at the next start.
@@ -155,7 +163,8 @@ impl FileKeyStore {
     }
 
     /// The directory's entries, kept across a power cut: until then a key
-    /// just put in place may still be only in its temporary file.
+    /// just put in place may still be only in its temporary file, and a
+    /// deleted one may come back.
     fn sync_dir(&self) -> Result<(), KeyStoreError> {
         File::open(&self.dir)
             .and_then(|dir| dir.sync_all())
@@ -244,11 +253,13 @@ impl KeyStore for FileKeyStore {
     }
 
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
-        match fs::remove_file(self.path(name)?) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(io(e)),
-        }
+        let removed = match fs::remove_file(self.path(name)?) {
+            Ok(()) => true,
+            // Synced too: it may be gone by a deletion whose sync failed.
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(io(e)),
+        };
+        self.sync_dir().map(|()| removed)
     }
 }
 
