@@ -40,6 +40,7 @@ if [ "$1" = test-build ]; then
 fi
 echo "just $*" >>"$JUST_LOG"
 echo "${CARGO_TARGET_DIR-<unset>}" >"$JUST_LOG.target"
+echo "${GIT_DIR-<unset>} ${GIT_WORK_TREE-<unset>} ${GIT_INDEX_FILE-<unset>}" >"$JUST_LOG.git"
 echo "the tests' own output"
 exit "${JUST_STATUS:-0}"
 """
@@ -793,6 +794,15 @@ def test_a_tag_when_the_remote_cannot_be_asked_runs_the_fast_tier(pushed: Pushed
     result = _tag_hook(pushed, pushed.git("rev-parse", "elsewhere/main"))
     assert pushed.tested(), result.stdout
     assert "skipped" not in result.stdout
+
+
+def test_the_tests_are_not_told_which_repository_the_hook_runs_in(pushed: Pushed) -> None:
+    """Git names it in the environment of a hook in a linked worktree, and a
+    test's own `git` calls would then act there, not in its temporary directory."""
+    git_dir = pushed.git("rev-parse", "--absolute-git-dir")
+    result = pushed.hook(new="0" * 39 + "1", GIT_DIR=git_dir, GIT_INDEX_FILE=f"{git_dir}/index")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (pushed.tmp / "just.log.git").read_text().split() == ["<unset>"] * 3
 
 
 # -- running it -----------------------------------------------------------------------

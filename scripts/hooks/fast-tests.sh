@@ -70,7 +70,14 @@ build_lock() {
 }
 
 run_tests() {
-    local out status started="$SECONDS"
+    local out status repo_vars started="$SECONDS"
+    # In a linked worktree git tells a hook which repository it runs in
+    # (GIT_DIR, GIT_INDEX_FILE). Every `git` a test starts in a temporary
+    # directory would act on that repository instead: commit to its branch and
+    # rewrite its shared config. The tests are told nothing of it.
+    repo_vars="$(git rev-parse --local-env-vars)" || exit 1
+    # shellcheck disable=SC2086 # one variable name per word
+    unset $repo_vars
     # The tests build the workspace. With no CARGO_TARGET_DIR that is this
     # checkout's own target/, tens of gigabytes under the home directory for
     # each checkout; a directory of its own under /tmp (scripts/target-dir.sh)
