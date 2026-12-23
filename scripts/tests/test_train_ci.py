@@ -256,8 +256,12 @@ def test_the_lock_tests_that_the_job_runs_skip_themselves_without_flock() -> Non
 
 PLATFORMS = (WORKFLOWS / "platform-tests.yml").read_text(encoding="utf-8")
 NIGHTLY = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
-LINUX_ONLY = '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"}]'
-BOTH = '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"},{"name":"macos-arm64","os":"macos-15"}]'
+LINUX_ONLY = '[{"name":"linux-arm64","os":"ubuntu-24.04-arm","suite":"all"}]'
+BOTH = (
+    '[{"name":"linux-arm64","os":"ubuntu-24.04-arm","suite":"all"},'
+    '{"name":"macos-arm64-rust","os":"macos-15","suite":"rust"},'
+    '{"name":"macos-arm64-python","os":"macos-15","suite":"python"}]'
+)
 
 
 def test_the_platform_workflow_runs_macos_unless_its_caller_says_not_to() -> None:
@@ -269,7 +273,7 @@ def test_the_platform_workflow_runs_macos_unless_its_caller_says_not_to() -> Non
         f"        include: ${{{{ fromJSON(inputs.macos && '{BOTH}' || '{LINUX_ONLY}') }}}}\n"
     ) in PLATFORMS
     # Nothing else decides which platforms run.
-    assert PLATFORMS.count("macos-15") == 1
+    assert PLATFORMS.count("macos-15") == 2
     assert PLATFORMS.count("inputs.macos") == 1
 
 

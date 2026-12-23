@@ -93,8 +93,8 @@ run that a newer one replaced doesn't stop it), then `just merge`. The gates are
 the required check (`ci-ok`), code scanning (`CodeQL` has to have reported
 and passed, and no `Analyze (<language>)` check may be pending) and the
 integration jobs (`integration (stores)` and `integration (demos)`, which test
-security behaviour end to end), and the macOS job. A pull request's run has
-the macOS job only when no batch takes the PR or it carries the `macos` label
+security behaviour end to end), and both macOS jobs. A pull request's run has
+the macOS jobs only when no batch takes the PR or it carries the `macos` label
 (`TESTING.md`, "Where macOS runs"); for any other the train stops at once and
 names `just merge-train --batch <pr-number>`, which is how such a PR merges.
 A check that is none of these, the Linux arm64 and
@@ -197,7 +197,7 @@ repository, not a pull request's, so the train refuses the whole list, before
 it builds anything, if one of the PRs comes from a fork, is by a bot (Dependabot
 included) or changes a file under `.github/`. Merge those with the train
 without `--batch`, which tests each as a pull request: for these three kinds
-the pull request's own run includes the macOS job, and the train waits for it.
+the pull request's own run includes the macOS jobs, and the train waits for them.
 
 With a batch `just merge` prints every check it makes: the train branch's tip
 and its run, the PR's commit and recorded head, where `main` is, GitHub's merge
@@ -473,7 +473,7 @@ the next release, and so is a fix found while the release is made: it goes to
    characters for a Release body.
 4. Commit it as `chore: release X.Y.Z` and run `just pr macos`, which opens
    the release PR against `release/X.Y.Z` with the `macos` label: no batch
-   takes a release PR, so its own run has to include the macOS job. When its
+   takes a release PR, so its own run has to include the macOS jobs. When its
    checks are green, `just merge <pr-number>` merges it there. That merge is a
    push to the release branch, and the `ci` run it starts has every job, macOS
    included.
@@ -492,8 +492,8 @@ the next release, and so is a fix found while the release is made: it goes to
      ancestor of it. Anyone who can push can make a `release/` branch at any
      commit, so this is checked at the tag, not only when the branch is made;
    - `ci` passed on that commit, on the release branch: the latest run of it
-     that the push or a manual dispatch started, with `ci-ok` and the macOS job
-     in it (`scripts/check_ci.py`). Wait for the run the merge started. A
+     that the push or a manual dispatch started, with `ci-ok` and both macOS
+     jobs in it (`scripts/check_ci.py`). Wait for the run the merge started. A
      re-run's result counts (the attempt made last, of whichever run), so a job
      that failed on its own can be run again;
    - the latest completed nightly of the commit's files, or of its parent's,

@@ -685,9 +685,20 @@ def actions(*attempts: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]
     return {"7": run}
 
 
-MAC = "platforms / test (macos-arm64)"
-LOST = [check_of("ci-ok", "pass", 7), check_of(MAC, "cancel", 7), SCANNED]
-FOUND = [check_of("ci-ok", "pass", 7), check_of(MAC, "pass", 7), SCANNED]
+MAC_RUST = "platforms / test (macos-arm64-rust)"
+MAC = "platforms / test (macos-arm64-python)"
+LOST = [
+    check_of("ci-ok", "pass", 7),
+    check_of(MAC_RUST, "pass", 7),
+    check_of(MAC, "cancel", 7),
+    SCANNED,
+]
+FOUND = [
+    check_of("ci-ok", "pass", 7),
+    check_of(MAC_RUST, "pass", 7),
+    check_of(MAC, "pass", 7),
+    SCANNED,
+]
 PASSED = [job("ci-ok", "success"), job(MAC, "success")]
 NEVER = [job("ci-ok", "success"), unstarted(MAC)]
 
@@ -1043,7 +1054,13 @@ def test_the_prs_own_classifier_is_not_the_one_that_decides(train: Train) -> Non
     assert train.recipes() == []
 
 
-MAC_PENDING = {"name": "platforms / test (macos-arm64)", "bucket": "pending"}
+MAC_PENDING = [
+    {"name": name, "bucket": "pending"}
+    for name in (
+        "platforms / test (macos-arm64-rust)",
+        "platforms / test (macos-arm64-python)",
+    )
+]
 
 
 def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> None:
@@ -1051,7 +1068,7 @@ def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> 
     the push to main runs the platform and image jobs again."""
     running = [
         *GREEN,
-        MAC_PENDING,
+        *MAC_PENDING,
         {"name": "image (relay, amd64)", "bucket": "pending"},
         {"name": "integration (demos)", "bucket": "pass"},
     ]
@@ -1060,7 +1077,8 @@ def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> 
     assert result.returncode == 0, result.stderr
     assert (
         "checks: not waiting for what the gates don't need: "
-        "platforms / test (macos-arm64), image (relay, amd64)"
+        "platforms / test (macos-arm64-rust), "
+        "platforms / test (macos-arm64-python), image (relay, amd64)"
     ) in result.stdout
     assert train.recipes() == ["merge 1"]
 
@@ -1069,7 +1087,7 @@ def test_a_running_check_that_is_no_gate_doesnt_hold_the_merge(train: Train) -> 
 def test_a_running_integration_job_holds_the_merge(train: Train, half: str) -> None:
     """It tests security behaviour end to end, the malicious relay among it."""
     name = f"integration ({half})"
-    running = [*GREEN, MAC_PENDING, {"name": name, "bucket": "pending"}]
+    running = [*GREEN, *MAC_PENDING, {"name": name, "bucket": "pending"}]
     train.prs(p1={"checks": [running]})
     result = train.run("1", timeout=0)
     assert result.returncode == 1
@@ -1078,13 +1096,13 @@ def test_a_running_integration_job_holds_the_merge(train: Train, half: str) -> N
 
 
 def test_it_merges_once_the_integration_jobs_have_passed(train: Train) -> None:
-    waiting = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
-    done = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "pass"}]
+    waiting = [*GREEN, *MAC_PENDING, {"name": "integration (demos)", "bucket": "pending"}]
+    done = [*GREEN, *MAC_PENDING, {"name": "integration (demos)", "bucket": "pass"}]
     train.prs(p1={"checks": [waiting, waiting, done]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert train.calls().count("sleep") == 2
-    assert "not waiting for what the gates don't need: platforms / test (macos-arm64)" in (
+    assert "not waiting for what the gates don't need: platforms / test (macos-arm64-rust)" in (
         result.stdout
     )
     assert train.recipes() == ["merge 1"]
@@ -1099,7 +1117,7 @@ def test_integration_jobs_the_change_doesnt_need_dont_hold_the_merge(train: Trai
 
 
 def test_a_check_that_is_no_gate_and_has_failed_still_stops_the_train(train: Train) -> None:
-    failed = [*GREEN, MAC_PENDING, {"name": "integration (demos)", "bucket": "fail"}]
+    failed = [*GREEN, *MAC_PENDING, {"name": "integration (demos)", "bucket": "fail"}]
     train.prs(p1={"checks": [failed]}, p2={})
     result = train.run("1", "2")
     assert result.returncode == 1
@@ -1132,7 +1150,7 @@ def test_code_scanning_has_to_have_reported(train: Train, bucket: str) -> None:
 
 def test_it_merges_once_code_scanning_reports(train: Train) -> None:
     unscanned = [c for c in GREEN if c != SCANNED]
-    train.prs(p1={"checks": [unscanned, [*unscanned, MAC_PENDING], [*GREEN, MAC_PENDING]]})
+    train.prs(p1={"checks": [unscanned, [*unscanned, *MAC_PENDING], [*GREEN, *MAC_PENDING]]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
     assert train.calls().count("sleep") == 2
@@ -1168,7 +1186,8 @@ def test_jobs_that_were_skipped_dont_hold_the_merge(train: Train) -> None:
     skipped: that is not a failure, and the required check decides."""
     skipped = [
         *GREEN,
-        {"name": "platforms / test (macos-arm64)", "bucket": "skipping"},
+        {"name": "platforms / test (macos-arm64-rust)", "bucket": "skipping"},
+        {"name": MAC, "bucket": "skipping"},
         {"name": "image (relay, amd64)", "bucket": "skipping"},
         {"name": "integration (demos)", "bucket": "skipping"},
         {"name": "quick-checks", "bucket": "pass"},

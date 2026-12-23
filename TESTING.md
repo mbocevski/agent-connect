@@ -80,7 +80,10 @@ doesn't start the heavy jobs.
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
-**Where macOS runs.** The macOS job runs on every push to `main`, to a train
+**Where macOS runs.** On macOS `just test` runs as two jobs,
+`platforms / test (macos-arm64-rust)` (the Rust tests and the keyring test)
+and `platforms / test (macos-arm64-python)` (the manifest check and the Python
+tests); both have to pass. They run on every push to `main`, to a train
 branch and to a release branch, in the nightly, and in a pull request's own run only when no batch
 will test that pull request: its author is a bot (Dependabot), it comes from a
 fork, or it changes a file under `.github/`. Those are the three kinds
@@ -97,7 +100,7 @@ batch, takes the label for the same reason (`just pr macos`).
 **The merge train's tests and bash 3.2.** The train's scripts have to work
 with the bash macOS ships, 3.2. Their three test files
 (`scripts/tests/test_merge_train*.py`) start hundreds of processes each, which
-took a third of the macOS job's Python time, so they are skipped on macOS and
+took a third of the macOS Python time, so they are skipped on macOS and
 run under bash 3.2 on Linux: the `train-tests` job, which always runs and
 which `ci-ok` waits for. It runs `scripts/train-tests-bash32.sh` inside the
 official bash 3.2 image, pinned by digest in `scripts/train-tests-bash32.image`,

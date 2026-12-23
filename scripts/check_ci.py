@@ -14,8 +14,9 @@ that a push or a manual dispatch started. The latest, by when its newest attempt
 started, must have completed successfully, and in it:
 
 * the required job `ci-ok` succeeded;
-* there is a macOS job (`platforms / test (macos-arm64)`), and every job of
-  that name succeeded.
+* both macOS jobs (`platforms / test (macos-arm64-rust)` and
+  `platforms / test (macos-arm64-python)`) are there, and every job of those
+  names succeeded.
 
 A re-run's result counts: what is judged is the attempt made last, of whichever
 run, so a job that failed on its own can be run again, and an older run that is
@@ -42,7 +43,11 @@ from typing import Any
 REPO = "repos/{owner}/{repo}"  # gh fills these in
 EVENTS = ("push", "workflow_dispatch")
 REQUIRED_JOB = "ci-ok"
-MACOS = "platforms / test (macos-arm64)"
+# The macOS tests run as two jobs.
+MACOS = (
+    "platforms / test (macos-arm64-rust)",
+    "platforms / test (macos-arm64-python)",
+)
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 ARGV = 3  # the script, the commit and the version
@@ -112,16 +117,17 @@ def check(sha: str, version: str) -> str:
     required = [job.get("conclusion") for job in jobs if job.get("name") == REQUIRED_JOB]
     if required != ["success"]:
         raise GateError(f"the latest ci run on {sha[:8]} has no successful {REQUIRED_JOB}: {named}")
-    macos = [job for job in jobs if job.get("name") == MACOS]
-    if not macos:
-        raise GateError(f"the latest ci run on {sha[:8]} has no macOS job (`{MACOS}`): {named}")
-    for job in macos:
-        if job.get("status") != "completed" or job.get("conclusion") != "success":
-            state = job.get("conclusion") or job.get("status")
-            raise GateError(
-                f"the macOS job of the latest ci run on {sha[:8]} has not succeeded ({state}): "
-                f"{named}"
-            )
+    for name in MACOS:
+        macos = [job for job in jobs if job.get("name") == name]
+        if not macos:
+            raise GateError(f"the latest ci run on {sha[:8]} has no macOS job (`{name}`): {named}")
+        for job in macos:
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
+                state = job.get("conclusion") or job.get("status")
+                raise GateError(
+                    f"the macOS job of the latest ci run on {sha[:8]} has not succeeded "
+                    f"(`{name}`: {state}): {named}"
+                )
     return f"ci passed, macOS included: {named} on {sha[:8]}"
 
 

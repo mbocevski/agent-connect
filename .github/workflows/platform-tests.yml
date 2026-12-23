@@ -26,15 +26,17 @@ jobs:
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # The macOS run takes 24-39 min, "just test" 18-30 of them: the runner's
-    # speed and the Rust cache vary it (the build alone took 4-11 min). A slow
-    # runner with a cold cache must still finish: a cancelled run costs a
-    # batch; a longer limit costs only minutes when a job hangs.
+    # macOS takes about twice as long as Linux, so `just test` runs there as
+    # two jobs: the Rust tests, and the manifest check with the Python tests. A
+    # slow runner with a cold cache must still finish: a cancelled run costs a
+    # batch; a longer limit costs only minutes when a job hangs. The names of
+    # the macOS jobs are what `just merge`, the train and the release check
+    # look for.
     timeout-minutes: 60
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        include: ${{ fromJSON(inputs.macos && '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"},{"name":"macos-arm64","os":"macos-15"}]' || '[{"name":"linux-arm64","os":"ubuntu-24.04-arm"}]') }}
+        include: ${{ fromJSON(inputs.macos && '[{"name":"linux-arm64","os":"ubuntu-24.04-arm","suite":"all"},{"name":"macos-arm64-rust","os":"macos-15","suite":"rust"},{"name":"macos-arm64-python","os":"macos-15","suite":"python"}]' || '[{"name":"linux-arm64","os":"ubuntu-24.04-arm","suite":"all"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +49,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: ${{ matrix.suite }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
@@ -74,18 +77,29 @@ jobs:
       # starts, and every phase (set-up, call, teardown) of every test that
       # takes a second or more, instead of the slowest 15.
       - name: CPUs
+        if: matrix.suite != 'rust'
         run: |
           uv run --all-packages python -c "import importlib.util, os; print('cpu_count', os.cpu_count(), 'process_cpu_count', os.process_cpu_count(), 'psutil', importlib.util.find_spec('psutil') is not None)"
-      - run: just test
+      - if: matrix.suite == 'all'
+        run: just test
         env:
           AC_PYTEST_DURATIONS: "0"
           PYTEST_ADDOPTS: "--durations-min=1"
+      - if: matrix.suite == 'rust'
+        run: just test-rust
+      - if: matrix.suite == 'python'
+        run: just contract test-py
+        env:
+          AC_PYTEST_DURATIONS: "0"
+          PYTEST_ADDOPTS: "--durations-min=1"
+          # A trial: does a fourth worker help on the three-CPU runner?
+          PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
       - name: Space used on the RAM disk (macOS)
         if: always() && runner.os == 'macOS'
         run: df -h /Volumes/ac-tests
       # No Homebrew or system crypto: record what the binaries link against.
       - name: Linkage (macOS)
-        if: runner.os == 'macOS'
+        if: matrix.suite == 'python'
         run: |
           native="$(uv run --all-packages python -c 'import agentconnect_core._native as m; print(m.__file__)')"
           scripts/check-macos-linkage.sh target/debug/agentconnect-relay "$native"
@@ -96,17 +110,19 @@ jobs:
           ldd target/debug/agentconnect-relay "$native"
       # Informational: is the login Keychain usable on a hosted runner?
       - name: Keychain probe (macOS)
-        if: runner.os == 'macOS'
+        if: matrix.suite == 'python'
         continue-on-error: true
         run: uv run --all-packages python scripts/keychain_probe.py
       # The Rust runtime's keyring keystore and the Python runtime's share the
       # login Keychain's entries: each reads what the other wrote (the probe
       # above showed the Keychain usable on a hosted runner, no unlock needed).
+      # The packages selected as for `just test-rust`, so that its build is
+      # reused: selecting the runtime alone rebuilt it with other features.
       - name: Keyring shared with the Python runtime (macOS)
-        if: runner.os == 'macOS'
+        if: matrix.suite == 'rust'
         env:
           AC_KEYRING_TEST: "1"
-        run: cargo nextest run -p agentconnect-runtime --locked -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)'
+        run: cargo nextest run --workspace --exclude agentconnect-core-py --locked -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)'
 
   # The same round trip through a Secret Service on Linux: gnome-keyring,
   # unlocked with a password made for the run, on a session bus both runtimes

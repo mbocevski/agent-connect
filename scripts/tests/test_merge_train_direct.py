@@ -220,12 +220,13 @@ else:
 """
 
 SCANNED = {"name": "CodeQL", "bucket": "pass"}
-MAC = "platforms / test (macos-arm64)"
+MAC_RUST = "platforms / test (macos-arm64-rust)"
+MAC = "platforms / test (macos-arm64-python)"
 LINUX_ARM = "platforms / test (linux-arm64)"
-ON_MACOS = {"name": MAC, "bucket": "pass"}
+ON_MACOS = [{"name": name, "bucket": "pass"} for name in (MAC_RUST, MAC)]
 NO_PLATFORMS = {"name": "platforms", "bucket": "skipping"}
 GATES = [{"name": "ci-ok", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}, SCANNED]
-GREEN = [*GATES, ON_MACOS]
+GREEN = [*GATES, *ON_MACOS]
 PENDING = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "pass"}]
 FAILED = [{"name": "ci-ok", "bucket": "pending"}, {"name": "lint", "bucket": "fail"}]
 
@@ -463,7 +464,7 @@ def test_a_cancelled_superseded_run_doesnt_stop_the_train(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(2), run_of(1)]],
-            "checks": [superseded, superseded, [check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]],
+            "checks": [superseded, superseded, [check_of("ci-ok", "pass", 2), SCANNED, *ON_MACOS]],
         }
     )
     result = train.run("1")
@@ -477,7 +478,7 @@ def test_a_failure_in_a_superseded_run_doesnt_stop_the_train(train: Train) -> No
         p1={
             "runs": [[run_of(1), run_of(2)]],
             "checks": [
-                [check_of("lint", "fail", 1), check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]
+                [check_of("lint", "fail", 1), check_of("ci-ok", "pass", 2), SCANNED, *ON_MACOS]
             ],
         }
     )
@@ -569,9 +570,19 @@ def actions(*attempts: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]
     return {"7": run}
 
 
-LOST = [check_of("ci-ok", "pass", 7), check_of(MAC, "cancel", 7), SCANNED]
-FOUND = [check_of("ci-ok", "pass", 7), check_of(MAC, "pass", 7), SCANNED]
-PASSED = [job("ci-ok", "success"), job(MAC, "success")]
+LOST = [
+    check_of("ci-ok", "pass", 7),
+    check_of(MAC_RUST, "pass", 7),
+    check_of(MAC, "cancel", 7),
+    SCANNED,
+]
+FOUND = [
+    check_of("ci-ok", "pass", 7),
+    check_of(MAC_RUST, "pass", 7),
+    check_of(MAC, "pass", 7),
+    SCANNED,
+]
+PASSED = [job("ci-ok", "success"), job(MAC_RUST, "success"), job(MAC, "success")]
 NEVER = [job("ci-ok", "success"), unstarted(MAC)]
 
 
@@ -625,7 +636,7 @@ def test_a_required_job_that_never_started_takes_the_gates_failure_with_it(train
     second = [job("ci-ok", "success"), job("python (3.14)", "success")]
     train.prs(
         p1={
-            "checks": [lost, [check_of("ci-ok", "pass", 7), SCANNED, ON_MACOS]],
+            "checks": [lost, [check_of("ci-ok", "pass", 7), SCANNED, *ON_MACOS]],
             "actions": actions(first, second),
         }
     )
@@ -1475,7 +1486,7 @@ def test_a_green_rerun_of_the_lower_numbered_run_counts(train: Train) -> None:
         p1={
             "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
             "checks": [
-                [check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED, ON_MACOS]
+                [check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED, *ON_MACOS]
             ],
         }
     )
@@ -1497,7 +1508,7 @@ def test_the_cancelled_run_of_the_higher_id_says_nothing_beside_a_green_rerun(
                     check_of("ci-ok", "pass", 1),
                     check_of("lint", "pass", 1),
                     SCANNED,
-                    ON_MACOS,
+                    *ON_MACOS,
                 ]
             ],
         }
@@ -1512,7 +1523,7 @@ def test_a_failure_in_the_rerun_that_started_last_stops_the_train(train: Train) 
         p1={
             "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
             "checks": [
-                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, ON_MACOS],
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, *ON_MACOS],
             ],
         }
     )
@@ -1527,7 +1538,7 @@ def test_a_pass_in_the_run_a_rerun_replaced_doesnt_count(train: Train) -> None:
     train.prs(
         p1={
             "runs": [[run_of(2, started=EARLIER), run_of(1, started=LATER)]],
-            "checks": [[check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]],
+            "checks": [[check_of("ci-ok", "pass", 2), SCANNED, *ON_MACOS]],
         }
     )
     result = train.run("1", timeout=0)
@@ -1541,7 +1552,7 @@ def test_runs_that_started_together_are_told_apart_by_id(train: Train) -> None:
         p1={
             "runs": [[run_of(1, started=LATER), run_of(2, started=LATER)]],
             "checks": [
-                [check_of("ci-ok", "cancel", 1), check_of("ci-ok", "pass", 2), SCANNED, ON_MACOS]
+                [check_of("ci-ok", "cancel", 1), check_of("ci-ok", "pass", 2), SCANNED, *ON_MACOS]
             ],
         }
     )
@@ -1565,6 +1576,7 @@ def test_another_workflows_runs_are_judged_on_their_own_start(train: Train) -> N
                     check_of("ci-ok", "pass", 4),
                     check_of("lint", "pass", 4),
                     check_of("CodeQL", "pass", 9),
+                    check_of(MAC_RUST, "pass", 4),
                     check_of(MAC, "pass", 4),
                 ]
             ],
@@ -1578,7 +1590,7 @@ def test_another_workflows_runs_are_judged_on_their_own_start(train: Train) -> N
 
 
 def test_a_wait_names_the_required_check_that_is_missing(train: Train) -> None:
-    without = [check_of("lint", "pass", 1), SCANNED, ON_MACOS]
+    without = [check_of("lint", "pass", 1), SCANNED, *ON_MACOS]
     train.prs(
         p1={
             "runs": [[run_of(1)]],
@@ -1591,7 +1603,7 @@ def test_a_wait_names_the_required_check_that_is_missing(train: Train) -> None:
 
 
 def test_a_long_wait_says_so_again_every_fourth_poll(train: Train) -> None:
-    without = [check_of("lint", "pass", 1), SCANNED, ON_MACOS]
+    without = [check_of("lint", "pass", 1), SCANNED, *ON_MACOS]
     stuck = [without] * 9
     train.prs(
         p1={"runs": [[run_of(1)]], "checks": [*stuck, [check_of("ci-ok", "pass", 1), *without]]}
@@ -1642,7 +1654,7 @@ def test_two_workflows_with_one_name_dont_drop_each_others_failing_check(train: 
                 ]
             ],
             "checks": [
-                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, ON_MACOS],
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, *ON_MACOS],
             ],
         }
     )
@@ -1662,7 +1674,7 @@ def test_runs_of_one_workflow_id_are_still_judged_together(train: Train) -> None
                 ]
             ],
             "checks": [
-                [check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED, ON_MACOS]
+                [check_of("ci-ok", "pass", 1), check_of("lint", "pass", 1), SCANNED, *ON_MACOS]
             ],
         }
     )
@@ -1683,7 +1695,7 @@ def test_a_run_without_a_workflow_id_is_never_superseded(train: Train) -> None:
                 ]
             ],
             "checks": [
-                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, ON_MACOS]
+                [check_of("ci-ok", "pass", 2), check_of("lint", "fail", 1), SCANNED, *ON_MACOS]
             ],
         }
     )
@@ -1748,7 +1760,7 @@ def test_one_reading_without_the_macos_job_is_not_taken_for_its_absence(train: T
 
 
 def test_a_pending_macos_job_is_waited_for(train: Train) -> None:
-    running = [*GATES, {"name": MAC, "bucket": "pending"}]
+    running = [*GATES, ON_MACOS[0], {"name": MAC, "bucket": "pending"}]
     train.prs(p1={"checks": [running, running, GREEN]})
     result = train.run("1")
     assert result.returncode == 0, result.stderr
@@ -1758,7 +1770,7 @@ def test_a_pending_macos_job_is_waited_for(train: Train) -> None:
 
 
 def test_a_macos_job_that_stays_pending_times_the_train_out(train: Train) -> None:
-    train.prs(p1={"checks": [[*GATES, {"name": MAC, "bucket": "pending"}]]})
+    train.prs(p1={"checks": [[*GATES, ON_MACOS[0], {"name": MAC, "bucket": "pending"}]]})
     result = train.run("1", timeout=0)
     assert result.returncode == 1
     assert "timed out" in result.stderr
@@ -1766,7 +1778,7 @@ def test_a_macos_job_that_stays_pending_times_the_train_out(train: Train) -> Non
 
 
 def test_a_failed_macos_job_stops_the_train(train: Train) -> None:
-    train.prs(p1={"checks": [[*GATES, {"name": MAC, "bucket": "fail"}]]})
+    train.prs(p1={"checks": [[*GATES, ON_MACOS[0], {"name": MAC, "bucket": "fail"}]]})
     result = train.run("1")
     assert result.returncode == 1
     assert f"failed checks: {MAC}" in result.stderr
@@ -1788,7 +1800,10 @@ def test_a_pr_that_needed_no_platform_job_merges(train: Train) -> None:
         [{"name": "platforms", "bucket": "pass"}],
         [{"name": "platforms", "bucket": "pending"}],
         [{"name": MAC + " ", "bucket": "pass"}],
-        [{"name": "test (macos-arm64)", "bucket": "pass"}],
+        [{"name": "test (macos-arm64-python)", "bucket": "pass"}],
+        # One of the two macOS jobs is not enough.
+        ON_MACOS[:1],
+        ON_MACOS[1:],
     ],
 )
 def test_green_gates_without_a_macos_result_dont_merge(
@@ -1838,7 +1853,7 @@ def test_a_gate_listed_twice_has_to_have_passed_both_times(
 def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
     train: Train, first: str, second: str
 ) -> None:
-    train.prs(p1={"checks": [[*GATES, *_two(MAC, first, second)]]})
+    train.prs(p1={"checks": [[*GATES, ON_MACOS[0], *_two(MAC, first, second)]]})
     result = train.run("1")
     assert result.returncode == 1
     assert "stopped at #1: its run has no macOS job" in result.stderr

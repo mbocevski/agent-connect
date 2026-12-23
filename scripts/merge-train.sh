@@ -349,12 +349,16 @@ waited='^integration \(.+\)$'
 # otherwise, and the train says so as soon as it can tell. The run includes it
 # when no batch will take the PR or it has the `macos` label. A change that
 # needed no platform job (the `platforms` job skipped) needs no macOS result.
-macos_check='platforms / test (macos-arm64)'
+macos_checks=('platforms / test (macos-arm64-rust)' 'platforms / test (macos-arm64-python)')
 linux_arm_check='platforms / test (linux-arm64)'
 platforms_job='platforms'
+# The names as a JSON array, for jq.
+macos_json() {
+    jq -cn '$ARGS.positional' --args "${macos_checks[@]}"
+}
 need_macos=0
 no_macos() {
-    stop "its run has no macOS job, which CI leaves out of a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, then run the train again"
+    stop "its run has no macOS jobs, which CI leaves out of a pull request that a batch can test. Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, then run the train again"
 }
 # Prints "pass" when the checks ($2) have at least one of the name ($1) and
 # every one of them passed; otherwise the bucket of the first that didn't (a
@@ -368,19 +372,19 @@ all_passed() {
           else (map(select(. != "pass"))[0] | tostring) end' <<<"$2" 2>/dev/null || echo missing
 }
 # Succeeds when the checks show a run whose platform jobs started without the
-# macOS one: the Linux arm64 job is there and the macOS job is not.
+# macOS ones: the Linux arm64 job is there and neither macOS job is.
 macos_left_out() {
-    jq -e --arg mac "$macos_check" --arg linux "$linux_arm_check" \
-        'any(.[]; .name == $linux) and (any(.[]; .name == $mac) | not)' <<<"$1" >/dev/null 2>&1
+    jq -e --argjson mac "$(macos_json)" --arg linux "$linux_arm_check" \
+        'any(.[]; .name == $linux) and (any(.[]; .name as $n | $mac | index($n) != null) | not)' <<<"$1" >/dev/null 2>&1
 }
-# Prints "pass" when macOS passed, "skipped" when the platform jobs were skipped
-# for the change, "pending" while the macOS job runs, and "none" otherwise. A
-# name can be listed twice: every check of it has to have passed, or to be
-# skipped.
+# Prints "pass" when both macOS jobs passed, "skipped" when the platform jobs
+# were skipped for the change, "pending" while a macOS job runs, and "none"
+# otherwise. A name can be listed twice: every check of it has to have passed,
+# or to be skipped.
 macos_state() {
-    jq -r --arg mac "$macos_check" --arg job "$platforms_job" '
-        [.[] | select(.name == $mac)] as $m | [.[] | select(.name == $job)] as $p
-        | if ($m | length) > 0 then (if all($m[]; .bucket == "pass") then "pass" elif any($m[]; .bucket == "pending") then "pending" else "none" end)
+    jq -r --argjson mac "$(macos_json)" --arg job "$platforms_job" '
+        [.[] | select(.name as $n | $mac | index($n) != null)] as $m | [.[] | select(.name == $job)] as $p
+        | if ($m | length) > 0 then (if ([$m[].name] | unique | length) == ($mac | length) and all($m[]; .bucket == "pass") then "pass" elif any($m[]; .bucket == "pending") then "pending" else "none" end)
           elif ($p | length) > 0 and all($p[]; .bucket == "skipping") then "skipped"
           else "none" end' <<<"$1" 2>/dev/null
 }
@@ -495,9 +499,9 @@ wait_for_checks() {
                 # integration job, or a code scanning check that scans
                 # something the PR changes.
                 pending="$(jq -r --arg skip "$unawaited" --arg scans "$scans" --arg waited "$waited" --argjson gate "$gate" \
-                    --arg mac "$([[ "$need_macos" == 1 ]] && echo "$macos_check")" \
+                    --argjson mac "$([[ "$need_macos" == 1 ]] && macos_json || echo '[]')" \
                     '[.[] | select(.bucket == "pending" and (.name as $n
-                        | ($gate | index($n) != null) or ($n | test($waited)) or ($mac != "" and $n == $mac)
+                        | ($gate | index($n) != null) or ($n | test($waited)) or ($mac | index($n) != null)
                           or (($n | test($scans)) and ($n | test($skip) | not))))]
                      | length' <<<"$checks")"
                 missing=0

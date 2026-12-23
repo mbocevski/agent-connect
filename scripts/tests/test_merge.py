@@ -256,10 +256,13 @@ def test_a_flagged_title_on_a_dependabot_pr_is_refused(tmp_path: Path) -> None:
     assert "AI-tool attribution" in result.stderr
 
 
-MACOS = "platforms / test (macos-arm64)"
+# The macOS tests run as two jobs, and both have to have passed.
+MACOS_RUST = "platforms / test (macos-arm64-rust)"
+MACOS = "platforms / test (macos-arm64-python)"
+MACOS_PASSED = [{"name": name, "bucket": "pass"} for name in (MACOS_RUST, MACOS)]
 LINUX_ARM = "platforms / test (linux-arm64)"
 CI_OK = {"name": "ci-ok", "bucket": "pass"}
-CHECKS = json.dumps([CI_OK, {"name": MACOS, "bucket": "pass"}])
+CHECKS = json.dumps([CI_OK, *MACOS_PASSED])
 QUEUED = json.dumps(
     {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}}
 )
@@ -395,7 +398,12 @@ def test_a_pr_with_no_platform_check_at_all_is_not_merged_by_itself(tmp_path: Pa
 def test_a_macos_job_that_hasnt_passed_refuses_the_merge(tmp_path: Path, bucket: str) -> None:
     result = _merge_with(
         tmp_path,
-        [CI_OK, {"name": MACOS, "bucket": bucket}, {"name": "platforms", "bucket": "pass"}],
+        [
+            CI_OK,
+            MACOS_PASSED[0],
+            {"name": MACOS, "bucket": bucket},
+            {"name": "platforms", "bucket": "pass"},
+        ],
     )
     assert result.returncode == 1
     assert f"the macOS job of #7 ('{MACOS}') has not passed (it is: {bucket})" in result.stderr
@@ -463,7 +471,7 @@ def test_a_required_check_listed_twice_has_to_have_passed_both_times(
     tmp_path: Path, other: str, order: int
 ) -> None:
     twice = _both_orders(CI_OK, {"name": "ci-ok", "bucket": other})[order]
-    result = _merge_with(tmp_path, [*twice, {"name": MACOS, "bucket": "pass"}])
+    result = _merge_with(tmp_path, [*twice, *MACOS_PASSED])
     assert result.returncode == 1
     assert f"required check 'ci-ok': {other}" in result.stderr
     assert "required checks are not all green" in result.stderr
@@ -476,7 +484,7 @@ def test_a_macos_job_listed_twice_has_to_have_passed_both_times(
     tmp_path: Path, other: str, order: int
 ) -> None:
     twice = _both_orders({"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": other})
-    result = _merge_with(tmp_path, [CI_OK, *twice[order]])
+    result = _merge_with(tmp_path, [CI_OK, MACOS_PASSED[0], *twice[order]])
     assert result.returncode == 1
     assert f"has not passed (it is: {other})" in result.stderr
     assert _not_merged(tmp_path)
@@ -497,7 +505,7 @@ def test_the_platform_jobs_count_as_skipped_only_when_every_such_check_is(
 
 
 def test_checks_listed_twice_that_agree_are_taken(tmp_path: Path) -> None:
-    passed = [CI_OK, CI_OK, {"name": MACOS, "bucket": "pass"}, {"name": MACOS, "bucket": "pass"}]
+    passed = [CI_OK, CI_OK, *MACOS_PASSED, *MACOS_PASSED]
     assert _merge_with(tmp_path, passed).returncode == 0
     again = tmp_path / "again"
     again.mkdir()
@@ -507,9 +515,20 @@ def test_checks_listed_twice_that_agree_are_taken(tmp_path: Path) -> None:
 
 
 def test_a_macos_pass_is_said_in_the_output(tmp_path: Path) -> None:
-    result = _merge_with(tmp_path, [CI_OK, {"name": MACOS, "bucket": "pass"}])
+    result = _merge_with(tmp_path, [CI_OK, *MACOS_PASSED])
     assert result.returncode == 0, result.stderr
-    assert f"macOS: '{MACOS}' passed on this head" in result.stdout
+    for name in (MACOS_RUST, MACOS):
+        assert f"macOS: '{name}' passed on this head" in result.stdout
+
+
+@pytest.mark.parametrize("passed", [0, 1])
+def test_one_macos_job_is_not_enough(tmp_path: Path, passed: int) -> None:
+    result = _merge_with(
+        tmp_path, [CI_OK, MACOS_PASSED[passed], {"name": "platforms", "bucket": "skipping"}]
+    )
+    assert result.returncode == 1
+    assert "#7 has no macOS result" in result.stderr
+    assert _not_merged(tmp_path)
 
 
 def test_with_a_merge_queue_the_macos_rule_is_not_applied(tmp_path: Path) -> None:
@@ -531,11 +550,13 @@ def test_the_macos_checks_name_is_the_one_ci_gives_it() -> None:
     platforms = (workflows / "platform-tests.yml").read_text(encoding="utf-8")
     assert "\n  platforms:\n" in ci
     assert "    name: test (${{ matrix.name }})\n" in platforms
-    assert '"name":"macos-arm64"' in platforms
+    for name in (MACOS_RUST, MACOS):
+        job = name.removeprefix("platforms / test (").removesuffix(")")
+        assert f'"name":"{job}"' in platforms
     assert '"name":"linux-arm64"' in platforms
     for script in ("merge.sh", "merge-train.sh"):
         text = (REPO / "scripts" / script).read_text(encoding="utf-8")
-        assert f"macos_check='{MACOS}'" in text, script
+        assert f"macos_checks=('{MACOS_RUST}' '{MACOS}')" in text, script
         assert "platforms_job='platforms'" in text, script
     assert f"linux_arm_check='{LINUX_ARM}'" in (REPO / "scripts" / "merge-train.sh").read_text(
         encoding="utf-8"
@@ -939,7 +960,7 @@ def test_a_release_pr_needs_a_macos_result_of_its_own_like_any_other(
 
 @pytest.mark.parametrize("bucket", ["pending", "fail", "cancel", "skipping", ""])
 def test_a_release_prs_macos_job_has_to_have_passed(tmp_path: Path, bucket: str) -> None:
-    checks = [CI_OK, {"name": MACOS, "bucket": bucket}]
+    checks = [CI_OK, MACOS_PASSED[0], {"name": MACOS, "bucket": bucket}]
     result = _release_merge(tmp_path, FAKE_CHECKS_JSON=json.dumps(checks))
     assert result.returncode == 1
     assert f"has not passed (it is: {bucket})" in result.stderr
@@ -958,7 +979,7 @@ def test_nothing_in_the_script_excuses_a_release_pr_from_macos() -> None:
     assert "not asked of a release PR" not in text
     assert "release-tag" not in text
     # One condition decides whether the rule applies, and it doesn't name the base.
-    assert text.count('if [[ "$queue" == 0 && -z "$train" ]]; then\n    macos=') == 1
+    assert text.count('if [[ "$queue" == 0 && -z "$train" ]]; then\n    # Both jobs') == 1
 
 
 @pytest.mark.parametrize(

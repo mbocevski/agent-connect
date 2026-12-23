@@ -200,11 +200,15 @@ elif args[0] == "api" and "/actions/runs/" in args[1] and args[1].endswith("/job
              "runner_name": "" if status == "queued" else "r"}
             for name, status, minutes in state["jobs_now"]]}))
         sys.exit(0)
-    mac = "platforms / test (macos-arm64)"
+    rust, mac = (f"platforms / test (macos-arm64-{half})" for half in ("rust", "python"))
     print(json.dumps({"jobs": {
-        "lost": [job("ci-ok", "success"), job(mac, "cancelled", started=False)],
+        "lost": [
+            job("ci-ok", "success"),
+            job(rust, "success"),
+            job(mac, "cancelled", started=False),
+        ],
         "red": [job("ci-ok", "failure"), job("rust", "failure")],
-        "green": [job("ci-ok", "success"), job(mac, "success")],
+        "green": [job("ci-ok", "success"), job(rust, "success"), job(mac, "success")],
     }[state["verdict"]]}))
 elif args[:2] == ["run", "rerun"]:
     log("rerun " + " ".join(args[2:]))
@@ -2002,8 +2006,8 @@ def test_a_merge_leaves_a_local_branch_and_its_worktree_alone(world: World) -> N
     assert "delete heads/feat-1" in world.calls("delete ")
 
 
-MACOS = "platforms / test (macos-arm64)"
-PASSED_ALONE = [*({"name": n, "bucket": "pass"} for n in ("ci-ok", "CodeQL", MACOS))]
+MACOS = tuple(f"platforms / test (macos-arm64-{half})" for half in ("rust", "python"))
+PASSED_ALONE = [*({"name": n, "bucket": "pass"} for n in ("ci-ok", "CodeQL", *MACOS))]
 
 
 def test_an_up_to_date_pr_still_merges_without_a_train_branch(world: World) -> None:
