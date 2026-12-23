@@ -632,6 +632,22 @@ class Node:
         """This instance's id."""
         return self.daemon.instance.instance_id_hex
 
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the local
+        API's route takes (``text`` or ``body``, ``to``, ``kind``,
+        ``reply_to``, ``addressee``, ``instance``); its ``msg_id``. A refusal
+        raises :class:`ApiCallError`."""
+        try:
+            if scope == "agent":
+                return str((await self.runtime.agent.send(group_id, **fields))["msg_id"])
+            text, body = fields.pop("text", None), fields.pop("body", None)
+            if body is None:
+                body = a2a_text(group_id, text, human=True)
+            msg_id, _ = self.daemon.queue_message(group_id, body, origin="human", **fields)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return msg_id
+
     async def grant_floor(
         self, group_id: str, holder: str | None, *, scope: str = "agent"
     ) -> dict[str, Any]:
@@ -643,21 +659,6 @@ class Node:
             return self.daemon.grant_floor(group_id, holder, origin="human")
         except Exception as e:
             raise _api_call_error(e) from e
-
-    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
-        """Send a message as the agent or the human, with the fields the local
-        API's route takes (``text`` or ``body``, ``to``, ``kind``,
-        ``reply_to``, ``addressee``, ``instance``); its ``msg_id``. A refusal
-        raises :class:`ApiCallError`."""
-        try:
-            if scope == "agent":
-                return str((await self.runtime.agent.send(group_id, **fields))["msg_id"])
-            text = fields.pop("text", None)
-            body = fields.pop("body", None) or a2a_text(group_id, text, human=True)
-            msg_id, _ = self.daemon.queue_message(group_id, body, origin="human", **fields)
-        except Exception as e:
-            raise _api_call_error(e) from e
-        return msg_id
 
     def has_group(self, group_id: str) -> bool:
         return self.daemon.store.group(group_id) is not None
