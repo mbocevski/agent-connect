@@ -1,7 +1,10 @@
-//! What the relay link learns of a native connection between two whole
+//! What the native transport does about a network that went away: what the
+//! relay link learns of a connection between two whole
 //! frames: the answer to its ping, and a message that is still arriving.
 
-use agentconnect_runtime::platform::{Connection, NativeTransport, Transport};
+use std::time::Duration;
+
+use agentconnect_runtime::platform::{Connection, HttpRequest, NativeTransport, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -70,4 +73,40 @@ async fn a_pong_and_part_of_a_message_show_in_the_traffic() {
     arrive!(4);
     server.write_all(b"llo").await.unwrap();
     assert_eq!(conn.recv().await.unwrap().as_deref(), Some("hello"));
+}
+
+/// The network goes away between two REST calls and nothing closes the first
+/// one's connection: the next call makes its own, and is answered at once.
+#[tokio::test]
+async fn a_request_never_waits_on_an_earlier_ones_dead_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v0/invites/x", listener.local_addr().unwrap());
+    let transport = NativeTransport::for_relay(&url).unwrap();
+    let ask = || {
+        transport.request(HttpRequest {
+            method: "GET".into(),
+            url: url.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    };
+    // Answers one request on a connection, and leaves it open and silent.
+    let answer = async || {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tcp.read_u8().await.unwrap());
+        }
+        tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        tcp
+    };
+    let (first, _dead) = tokio::join!(ask(), answer());
+    assert_eq!(first.unwrap().status, 200);
+    let again = async { tokio::join!(ask(), answer()) };
+    let (second, _open) = tokio::time::timeout(Duration::from_secs(5), again)
+        .await
+        .expect("the call waits on a dead connection");
+    assert_eq!(second.unwrap().status, 200);
 }

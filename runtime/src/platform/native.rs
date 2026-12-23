@@ -202,7 +202,12 @@ impl NativeTransport {
             .enable_http1()
             .wrap_connector(tcp);
         Self {
-            http: Client::builder(TokioExecutor::new()).build(https),
+            // No connection is kept for the next request, as in the Python
+            // runtime: one whose network went away meanwhile looks open, and
+            // the request on it would wait for its whole timeout.
+            http: Client::builder(TokioExecutor::new())
+                .pool_max_idle_per_host(0)
+                .build(https),
             tls,
             has_roots,
             proxy_env: ProxyEnv::Process,
