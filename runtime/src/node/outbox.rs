@@ -1891,6 +1891,58 @@ pub(super) mod tests {
         );
     }
 
+    /// A removal that undoes a join fails for good: the event names the joiner
+    /// while the core has it in the group. If it is gone already, nothing
+    /// failed, and a row that doesn't say which instance it was names nobody.
+    #[tokio::test]
+    async fn a_failed_undo_names_the_joiner_only_while_it_is_a_member() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let own = node.instance().cert().instance_id_hex();
+        let there = App::new(&node)
+            .core(&group, |_, g| g.members())
+            .unwrap()
+            .iter()
+            .map(agentconnect_core::group::MemberInfo::instance_id_hex)
+            .find(|id| *id != own)
+            .unwrap();
+        // The store's view ended, the core's didn't: no commit is built.
+        write(&node, "UPDATE groups SET status = 'left'");
+        let mut intent =
+            json!({"type": "remove_instances", "identity": "ac:v0:jo", "instances": [there]});
+        let mut undo = |instances: Option<Value>| {
+            match instances {
+                Some(ids) => intent["instances"] = ids,
+                None => drop(intent.as_object_mut().unwrap().remove("instances")),
+            }
+            let payload = json!({"intent": intent, crate::worker::UNDOES_JOIN: true});
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                     VALUES ('commit', '{group}', '{payload}', 0)"
+                ),
+            );
+        };
+        let events = || {
+            let sql = "SELECT data FROM events WHERE type = 'commit_failed' ORDER BY seq";
+            query(&node, sql)
+        };
+        undo(Some(json!([there])));
+        step(&node).await;
+        let named =
+            r#"{"intent": "remove_instances", "code": "failed", "still_member": "ac:v0:jo"}"#;
+        assert_eq!(events(), [[SqlValue::Text(named.into())]]);
+        undo(Some(json!(["ffffffffffffffff"])));
+        step(&node).await;
+        assert_eq!(events().len(), 1, "gone already");
+        undo(None);
+        step(&node).await;
+        let unnamed = r#"{"intent": "remove_instances", "code": "failed"}"#;
+        assert_eq!(events()[1..], [[SqlValue::Text(unnamed.into())]]);
+        let states = query(&node, "SELECT DISTINCT state FROM outbox");
+        assert_eq!(states, [[SqlValue::Text("failed".into())]]);
+    }
+
     /// A rule's join whose rule stops approving after its Add is accepted is
     /// undone, and the agent hears nothing of the rule: only that the Add
     /// wasn't built.
