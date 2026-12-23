@@ -993,7 +993,7 @@ mod tests {
         assert_eq!(kinds, ["app", "commit"], "{queued:?}");
         assert_eq!(
             queued[1].1["intent"],
-            json!({"type": "succession", "old_owner": owner, "new_owner": me})
+            json!({"type": "succession", "old_owner": owner, "new_owner": me, "round": 1})
         );
     }
 

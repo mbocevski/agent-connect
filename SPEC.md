@@ -2043,7 +2043,10 @@ Notes on the table:
   daemon that sees a replacement reach the quorum, including one other than
   its own vote's, commits it only if no succession commit lands within a
   random 30 to 120 seconds from when it first saw that replacement at the
-  quorum. A replacement that reaches the quorum later waits its own delay. Two that race
+  quorum. A replacement that reaches the quorum later waits its own delay. A
+  daemon whose succession commit failed for good SHOULD commit it again while
+  its round lasts and the votes reach the quorum, after a delay that grows
+  with each failure. Two that race
   are ordered by the relay (§8.3): the second gets `epoch_conflict`.
 - **Add.** Receivers can't tell which instance created an invite (only that
   instance holds its secret, §4.3), so they check the committer's identity

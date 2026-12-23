@@ -129,6 +129,14 @@ pub trait WorkerHost: Sync {
     /// The store's.
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop>;
 
+    /// A succession commit failed for good (`Engine._succession_failed`):
+    /// whether the human is to hear of it.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop>;
+
     /// Emit an event about the group; `cause`, if any, names it (the
     /// Python's `emit(..., cause=...)`, from which its id comes), and is
     /// never part of its data.
@@ -209,6 +217,14 @@ pub trait RowFailedHost {
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str)
     -> Result<(), Self::Error>;
 
+    /// A succession commit failed for good (`Engine._succession_failed`):
+    /// whether the human is to hear of it.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Self::Error>;
+
     /// Emit an event about the group, named by `cause` if any.
     fn emit<'a>(
         &'a self,
@@ -228,6 +244,10 @@ impl<H: WorkerHost + ?Sized> RowFailedHost for H {
 
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
         WorkerHost::removal_failed(self, group_id, identity, code)
+    }
+
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
+        WorkerHost::succession_failed(self, group_id, intent)
     }
 
     fn emit<'a>(
@@ -273,6 +293,12 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
             // The removal that ends a rule's connection: the human hears.
             let identity = py_str(intent.and_then(|i| i.get("identity")));
             host.removal_failed(group_id, &identity, code)?;
+        }
+        if let (Some(i), Some(Json::String(k))) = (intent, kind)
+            && k == "succession"
+            && !host.succession_failed(group_id, i)?
+        {
+            return Ok(());
         }
         // (An approved knock's Add failing is the human's to hear.)
         // Named by its row, as the Python names it (`cause=`): the event's

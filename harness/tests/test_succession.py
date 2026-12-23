@@ -37,6 +37,10 @@ RESTART = "the harness can't restart a node on the Rust runtime yet"
 MARKER = "the succession's queued and due markers are kept only in a Python node's store"
 SIGNED = "a vote is signed by hand only with a Python node's identity"
 
+# An admin whose succession commit was refused tries again later: refused
+# this often, another admin's timer is the one that commits it.
+EVERY = 99
+
 
 def raw(gid: str) -> bytes:
     return base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
@@ -271,7 +275,7 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     assert kept(c, gid) == [(a.me, c.me)]
     # b's vote completes the quorum, but its own commit fails: the others
     # see the quorum and one of them commits after its 30 to 120 seconds.
-    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
     await b.succession_vote(gid, c.me)
     # b queued its commit: neither its timer nor another look queues another.
     queued = len(b.daemon.store.outbox())
@@ -299,7 +303,7 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     # waits out its delay, the old owner's window to show presence.
     await a.succession_vote(gid, c.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
     await b.succession_vote(gid, c.me)
     await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
@@ -316,6 +320,79 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     await advance(due - now(cluster))
     await converged([a, b, c], gid)
     assert policy(a, gid)["owner"] == c.me
+
+
+async def refused_alone(
+    cluster: Cluster, malicious_relay: Proxy, partition: Cut, times: int = 1
+) -> tuple[list[Node], str]:
+    """The owner and the new owner are away. a votes and goes away too; b's
+    vote completes the quorum, and the relay refuses b's commit."""
+    nodes, gid = await succession_group(cluster)
+    o, a, b, c = nodes
+    await partition(o)
+    await partition(c)
+    await a.succession_vote(gid, c.me)
+    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
+    await partition(a)
+    malicious_relay(b).fail_next("send", "not_member", kind="commit", times=times)
+    await b.succession_vote(gid, c.me)
+    await b.wait(lambda: bool(human(b, gid, "commit_failed")))
+    await b.wait(lambda: b.succession(gid)["commit_due"] is not None)
+    return nodes, gid
+
+
+async def test_a_refused_succession_is_committed_again_after_a_delay(
+    cluster: Cluster, malicious_relay: Proxy, partition: Cut, advance: Advance
+) -> None:
+    """No other admin is there to commit it: b does, after its own delay."""
+    (o, _, b, c), gid = await refused_alone(cluster, malicious_relay, partition)
+    due = b.succession(gid)["commit_due"]
+    assert 30 <= due - now(cluster) <= 120
+    assert policy(b, gid)["owner"] == o.me
+    await advance(due - now(cluster))
+    await b.wait(lambda: policy(b, gid)["owner"] == c.me)
+    assert [d["code"] for d in human(b, gid, "commit_failed")] == ["not_member"]
+
+
+async def test_a_new_vote_commits_a_refused_succession_at_once(
+    cluster: Cluster, malicious_relay: Proxy, partition: Cut
+) -> None:
+    (_, _, b, c), gid = await refused_alone(cluster, malicious_relay, partition)
+    await b.succession_vote(gid, c.me)
+    await b.wait(lambda: policy(b, gid)["owner"] == c.me)
+
+
+async def test_a_succession_refused_again_waits_longer_and_is_told_once(
+    cluster: Cluster, malicious_relay: Proxy, partition: Cut, advance: Advance
+) -> None:
+    (_, _, b, c), gid = await refused_alone(cluster, malicious_relay, partition, times=3)
+    first = b.succession(gid)["commit_due"]
+    delay = first - now(cluster)
+    for factor in (2, 4):
+        due = b.succession(gid)["commit_due"]
+        await advance(due - now(cluster))
+        await b.wait(lambda due=due: (b.succession(gid)["commit_due"] or due) > due)
+        assert b.succession(gid)["commit_due"] - now(cluster) == delay * factor
+    assert len(human(b, gid, "commit_failed")) == 1
+    await advance(b.succession(gid)["commit_due"] - now(cluster))
+    await b.wait(lambda: policy(b, gid)["owner"] == c.me)
+
+
+async def test_a_retry_ends_quietly_when_another_admin_committed_first(
+    cluster: Cluster, malicious_relay: Proxy, partition: Cut, heal: Cut, advance: Advance
+) -> None:
+    """a is back and commits the succession while b waits to try again."""
+    (_, a, b, c), gid = await refused_alone(cluster, malicious_relay, partition, times=9)
+    await heal(a)
+    await a.wait(lambda: a.succession(gid)["commit_due"] is not None)
+    while policy(a, gid)["owner"] != c.me:
+        await advance(60)
+    await b.wait(lambda: policy(b, gid)["owner"] == c.me)
+    await advance(600)
+    await converged([a, b], gid)
+    assert b.succession(gid)["commit_due"] is None
+    assert len(human(b, gid, "commit_failed")) == 1
+    assert len(human(b, gid, "owner_succeeded")) == 1
 
 
 async def five_with_succession(cluster: Cluster) -> tuple[list[Node], str]:
@@ -340,7 +417,7 @@ async def test_an_own_vote_commits_the_pair_it_completes_not_the_first(
     # pair waits out its delay everywhere.
     await a.succession_vote(gid, d.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, d.me)])
-    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
     await b.succession_vote(gid, d.me)
     await c.wait(lambda: kept(c, gid) == sorted([(a.me, d.me), (b.me, d.me)]))
     await advance(1)  # o -> d is the first pair at the quorum
@@ -362,12 +439,12 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     (o, a, b, c, d), gid = await five_with_succession(cluster)
     await partition(o)
     # a and b reach the quorum for o -> d, and b's commit fails: c's delay
-    # for that pair starts. The next commit of every other admin fails too,
-    # so only c's timer commits in this round.
+    # for that pair starts. Every commit of the other admins fails, their
+    # later tries too, so only c's timer commits in this round.
     await a.succession_vote(gid, d.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, d.me)])
     for x in (a, b, d):
-        malicious_relay(x).fail_next("send", "not_member", kind="commit")
+        malicious_relay(x).fail_next("send", "not_member", kind="commit", times=EVERY)
     await b.succession_vote(gid, d.me)
     await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
@@ -402,7 +479,7 @@ async def quorum_waiting_at_c(
     await partition(o)
     await a.succession_vote(gid, c.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    malicious_relay(b).fail_next("send", "not_member", kind="commit")
+    malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
     await b.succession_vote(gid, c.me)
     await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)

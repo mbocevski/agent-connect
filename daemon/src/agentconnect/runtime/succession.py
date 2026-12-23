@@ -51,6 +51,9 @@ DELAY_MIN_SECS, DELAY_MAX_SECS = 30, 120
 #: policy's per-sender rates.
 VOTES_PER_MINUTE = 10
 MINUTE = 60
+#: The longest a daemon whose succession commit failed for good waits before
+#: it commits it again: its delay doubles with each failure in the round.
+RETRY_MAX_SECS = 3600
 DELAY_INFO = "agentconnect/succession-delay"
 
 
@@ -281,7 +284,9 @@ class SuccessionService:
         pair's delay (the group timer). ``own`` is the pair this human's vote
         was for, if it was this human's: only that pair's quorum skips the
         delay, the old owner's window to show presence, so a vote for one
-        candidate never hurries the succession of another."""
+        candidate never hurries the succession of another. It skips the wait
+        after a failed commit too, and starts the count of failures over, so
+        the human hears whether this one lands."""
         _, policy = self._policy(unb64(group_id))
         if not self._admin(policy):
             return
@@ -290,20 +295,26 @@ class SuccessionService:
             return
         round_ = int(policy.get("succession_round", 0))
         if own is not None and own in reached:
+            if not self._queued(group_id, round_):
+                self._store.kv_delete(f"succession/failed/{group_id}")
             self._queue(group_id, round_, own)
         else:
             self._engine.groups.wake()
 
-    def _queue(self, group_id: str, round_: int, pair: tuple[str, str]) -> None:
-        """Queue the succession commit of ``pair``, once per round: the commit
-        carries only that pair's votes (:meth:`build_commit`)."""
+    def _queued(self, group_id: str, round_: int) -> bool:
+        """Whether a succession commit is queued in ``round_``."""
         queued = self._kv(f"succession/queued/{group_id}")
-        if queued is not None and queued.get("round") == round_:
+        return queued is not None and bool(queued.get("round") == round_)
+
+    def _queue(self, group_id: str, round_: int, pair: tuple[str, str]) -> None:
+        """Queue the succession commit of ``pair``, one at a time in a round:
+        the commit carries only that pair's votes (:meth:`build_commit`)."""
+        if self._queued(group_id, round_):
             return
         old, new = pair
         row = {"round": round_, "old_owner": old, "new_owner": new}
         self._store.kv_set(f"succession/queued/{group_id}", json.dumps(row))
-        intent = {"type": "succession", "old_owner": old, "new_owner": new}
+        intent = {"type": "succession", "old_owner": old, "new_owner": new, "round": round_}
         self._engine._enqueue("commit", group_id, {"intent": intent})
         LOG.info("succession_commit_queued")
 
@@ -320,8 +331,7 @@ class SuccessionService:
         if not reached:
             self._store.kv_delete(key)
             return None
-        queued = self._kv(f"succession/queued/{group_id}")
-        if queued is not None and queued.get("round") == round_:
+        if self._queued(group_id, round_):
             return None
         due_row = self._kv(key)
         kept = _dues(due_row, round_)
@@ -342,6 +352,43 @@ class SuccessionService:
                 self._queue(group_id, round_, (old, new))
                 return None
         return float(min(dues.values()))
+
+    def commit_failed(self, group_id: str, intent: dict[str, Any]) -> bool:
+        """The succession commit queued with ``intent`` failed for good. While
+        its round lasts, its pair is committed again after this daemon's
+        delay, twice as long after each further failure in the round (at most
+        :data:`RETRY_MAX_SECS`), if its votes still reach the quorum then
+        (:meth:`check`). Nothing is left to do once its round ended: another
+        succession landed, or the owner is there. Whether the human is to
+        hear of it: of the first failure in a round, not of each try."""
+        _, policy = self._policy(unb64(group_id))
+        round_ = int(policy.get("succession_round", 0))
+        # An intent an older daemon queued names no round: this one's.
+        if int(intent.get("round", round_)) != round_:
+            return False
+        failed = self._kv(f"succession/failed/{group_id}")
+        tries = int(failed["tries"]) if failed is not None and failed["round"] == round_ else 0
+        delay = commit_delay(group_id, round_, self._engine.instance.instance_id_hex)
+        # The shift is bounded: the delay is at its longest long before.
+        due = self._engine.now() + min(delay << min(tries, 16), RETRY_MAX_SECS)
+        key = f"succession/due/{group_id}"
+        dues = _dues(self._kv(key), round_)
+        old, new = intent.get("old_owner"), intent.get("new_owner")
+        if old is not None and new is not None:
+            dues[f"{old} {new}"] = due
+        row = {"round": round_, "tries": tries + 1}
+        with self._store.tx():
+            self._store.kv_set(f"succession/failed/{group_id}", json.dumps(row))
+            self._store.kv_set(key, json.dumps({"round": round_, "due": dues}))
+            self._store.kv_delete(f"succession/queued/{group_id}")
+        self._engine.groups.wake()
+        return tries == 0
+
+    def recover(self) -> None:
+        """After a restart: a round marked as having its commit queued, with
+        none in the outbox, is free again. A crash after the commit failed
+        and before :meth:`commit_failed` leaves it so."""
+        self._store.forget_unqueued_successions()
 
     def next_expiry(self) -> float | None:
         """When the next kept vote expires (the timer purges it then)."""
@@ -409,7 +456,7 @@ class SuccessionService:
                     epoch=summary["epoch"],
                 )
         self.valid_votes(group_id)
-        for key in ("due", "queued"):
+        for key in ("due", "queued", "failed"):
             self._store.kv_delete(f"succession/{key}/{group_id}")
 
     # -- the human -----------------------------------------------------------------

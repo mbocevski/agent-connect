@@ -150,6 +150,25 @@ pub fn purge(tx: &mut dyn Tx, now: i64) -> Result<i64, StorageError> {
     Ok(i64::try_from(done.changes).unwrap_or(i64::MAX))
 }
 
+/// Forget each round marked as having its succession commit queued, with
+/// none in the outbox (`forget_unqueued_successions`). A row whose payload
+/// doesn't read might hold one, so its group's mark stays.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget_unqueued(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM kv WHERE key GLOB 'succession/queued/*' AND NOT EXISTS (\
+         SELECT 1 FROM outbox WHERE state = 'queued' AND kind = 'commit' \
+         AND group_id = substr(kv.key, length('succession/queued/') + 1) \
+         AND CASE WHEN json_valid(payload) \
+         THEN json_extract(payload, '$.intent.type') = 'succession' ELSE 1 END)",
+        &[],
+    )
+    .map(drop)
+}
+
 /// When the next kept vote expires (`next_succession_expiry`).
 ///
 /// # Errors
