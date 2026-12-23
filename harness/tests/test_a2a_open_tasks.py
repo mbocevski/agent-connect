@@ -158,3 +158,40 @@ async def test_a_members_last_message_arrives_though_it_is_gone(
     finally:
         go.set()
         await agent.stop()
+
+
+async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) -> None:
+    executor = ScriptedExecutor()
+    agent = AgentServer(executor, "tasks")
+    await agent.start()
+    try:
+        c = await cluster.node("c", host="daemon")
+        b = await a2a_node(cluster, "b", agent)
+        gid = await b.create_group("Group", "Gone and back")
+
+        def status() -> str:
+            return str((c.group_info(gid) or {}).get("status"))
+
+        await b.idle()
+        await cluster.invite(b, c, gid)
+        for i in range(PER_PEER + 3):
+            await c.send(gid, body(f"wait {i}"), to=[b.me])
+        open_tasks = a2a_of(b)._open
+        await cluster.until_passing(lambda: bool(open_tasks._waiting), WAIT)
+        await b.remove_member(gid, c.me)
+        await cluster.until_passing(lambda: status() == "removed", WAIT)
+        await cluster.until_passing(lambda: open_tasks.gone(gid, c.me), WAIT)
+        epoch = b.epoch(gid)
+        await c.daemon.accept_invite((await b.create_invite(gid))["url"], rejoin=gid)
+        await c.wait(lambda: status() == "active")
+        await cluster.settle(gid, epoch + 1)
+        await c.send(gid, body("wait after the return"), to=[b.me])
+        await cluster.until_passing(
+            lambda: executor.received[-1].message.parts[-1].text == "wait after the return", WAIT
+        )
+        # And as a member's: its task stays open.
+        assert not open_tasks.departed(gid, c.me)
+        await cluster.until_passing(lambda: len(open_tasks._counted) == 1, WAIT)
+        assert len(executor.received) == PER_PEER + 1
+    finally:
+        await agent.stop()

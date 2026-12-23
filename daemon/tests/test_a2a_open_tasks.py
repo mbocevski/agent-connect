@@ -17,8 +17,15 @@ from a2a.server.events import EventQueue
 from a2a.types import Message, Part, Role
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
-from agentconnect.a2a_adapter import adapter as adapter_module
-from agentconnect.a2a_adapter.open_tasks import PER_GROUP, PER_PEER, TOTAL, OpenTasks, Turn
+from agentconnect.a2a_adapter import open_tasks as open_tasks_module
+from agentconnect.a2a_adapter.open_tasks import (
+    GONE_SECS,
+    PER_GROUP,
+    PER_PEER,
+    TOTAL,
+    OpenTasks,
+    Turn,
+)
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor
 
@@ -312,7 +319,7 @@ async def test_a_gone_members_message_at_a_limit_is_dropped_not_kept_waiting(hos
 async def test_an_agent_that_never_answers_a_gone_member_holds_nobody_up(
     host: Host, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(adapter_module, "GONE_ANSWER_TIMEOUT", 0.2)
+    monkeypatch.setattr(open_tasks_module, "GONE_SECS", 0.2)
     _thinks(host, monkeypatch)
     peer = "ac:v0:busy"
     await host.adapter.on_event(None, _gone("one", "member_left", peer))
@@ -323,6 +330,20 @@ async def test_an_agent_that_never_answers_a_gone_member_holds_nobody_up(
     assert len(host.executor.received) == 1
     assert capfd.readouterr().err.count("a2a_message_dropped") == 2
     await host.greeted("ac:v0:c", "one")
+
+
+async def test_a_gone_members_messages_share_one_time_limit(host: Host) -> None:
+    peer = "ac:v0:busy"
+    await host.adapter.on_event(None, _gone("one", "member_left", peer))
+    await host.greeted("ac:v0:c", "one")
+    assert host.adapter._open.patience("one", peer) == GONE_SECS  # another's don't count
+    await host.greeted(peer, "one")
+    first = host.adapter._open.patience("one", peer)
+    await host.greeted(peer, "one")
+    second = host.adapter._open.patience("one", peer)
+    assert first is not None
+    assert second is not None
+    assert second < first < GONE_SECS
 
 
 async def test_an_agent_that_never_answers_lets_go_of_a_gone_member(
@@ -420,6 +441,21 @@ async def test_a_message_cancelled_while_it_waits_takes_no_share(when: str) -> N
         first.sent()
     await _fill(tasks, "a", 1, 1)
     await cancelled(await _waits(tasks, "a", "a-p0"))
+
+
+async def test_a_gone_members_time_ends_until_it_is_back() -> None:
+    tasks = OpenTasks()
+    tasks.spent("a", "p", GONE_SECS)
+    assert tasks.patience("a", "p") is None  # a member has all the time
+    tasks.drop("a", "p")
+    tasks.spent("a", "p", GONE_SECS - 1)
+    tasks.drop("a", "p")  # told again
+    assert tasks.patience("a", "p") == 1
+    assert not tasks.gone("a", "p")
+    tasks.spent("a", "p", 1)
+    assert tasks.gone("a", "p")
+    tasks.back("a", "p")
+    assert (tasks.gone("a", "p"), tasks.patience("a", "p")) == (False, None)
 
 
 async def test_a_drop_never_hides_that_the_runtime_stops() -> None:

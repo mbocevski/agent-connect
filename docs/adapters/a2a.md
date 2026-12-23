@@ -491,8 +491,8 @@ the connection is closed. The rest is dropped if:
   one later;
 - the agent was still working on its first answer to the member when somebody
   removed it;
-- the agent takes more than 60 seconds for its first answer to a message of the
-  member that is gone.
+- the agent has taken 60 seconds, all told, for its first answers to what the
+  member had left behind.
 
 The log says `a2a_message_dropped` for each message dropped. The audit log has
 it as delivered all the same: it records what the policy let through to the

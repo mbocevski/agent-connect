@@ -111,9 +111,6 @@ CARD_TIMEOUT = 5.0
 # doesn't settle is sent while the agent is up.
 CANCEL_TIMEOUT = 10.0
 CANCEL_TRIES = 5
-# How long the local agent's first answer may hold up a group when the member
-# that asked is gone: nobody could free the group by removing it any more.
-GONE_ANSWER_TIMEOUT = 60.0
 # HTTP statuses that say "not now" rather than "no": a request timeout, too
 # many requests, and a gateway whose agent is down.
 _TRY_LATER = frozenset({408, 429, 502, 503, 504})
@@ -648,8 +645,8 @@ class A2AAdapter:
         if not await self._ensure_client() or self._client is None or self._plain is None:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
         turn = self._open.turn(d.group_id, d.sender.identity)
-        departed = self._open.departed(d.group_id, d.sender.identity)
-        patience = asyncio.timeout(GONE_ANSWER_TIMEOUT if departed else None)
+        patience = asyncio.timeout(self._open.patience(d.group_id, d.sender.identity))
+        began = asyncio.get_running_loop().time()
         try:
             if not await turn.begin():
                 return self._drop_gone(d)
@@ -659,7 +656,7 @@ class A2AAdapter:
             if not patience.expired():
                 raise
             # The agent was given it, and nobody waits for the answer. The
-            # sender's next ones could each take as long.
+            # sender, which is gone, had its time: its next ones are dropped.
             self._open.give_up(d.group_id, d.sender.identity)
             return DeliveryResult.ACK
         except asyncio.CancelledError:
@@ -675,6 +672,8 @@ class A2AAdapter:
             )
             return DeliveryResult.RETRY if due else DeliveryResult.ACK
         finally:
+            took = asyncio.get_running_loop().time() - began
+            self._open.spent(d.group_id, d.sender.identity, took)
             turn.sent()
 
     @staticmethod
