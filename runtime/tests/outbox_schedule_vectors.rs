@@ -75,6 +75,11 @@ impl Queue for Host<'_> {
     fn awaits_commit(&self, group_id: &str) -> bool {
         self.leaves.contains(group_id)
     }
+
+    /// The Python runtime gives up a message whose sender is behind.
+    fn awaits_epoch(&self, _: &str, _: u64) -> bool {
+        false
+    }
 }
 
 fn state_json(s: &State) -> Value {

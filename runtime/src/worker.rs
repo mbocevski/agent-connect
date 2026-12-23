@@ -379,6 +379,12 @@ pub async fn step<H: WorkerHost + ?Sized>(
             sched.await_commit(row.group_id.as_deref().unwrap_or_default());
             return Ok(());
         }
+        Err(Stop::Behind) => {
+            // The row stays queued until the next commit comes, and only its
+            // own lane waits for it: the scheduler has it already.
+            tracing::info!(kind = %row.kind, "outbox_behind");
+            return Ok(());
+        }
         Err(Stop::Error(_)) => {
             // Its kind only: the error's text can hold what the row does.
             tracing::error!(kind = %row.kind, "outbox_failed");

@@ -189,6 +189,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
         Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),
         Err(Stop::NotConnected) => json!({"raised": "NotConnectedError"}),
         Err(Stop::LeftMeanwhile) => json!({"raised": "LeftMeanwhileError"}),
+        Err(Stop::Behind) => json!({"raised": "behind"}),
         Err(Stop::Error(e)) => json!({"raised": e}),
     }
 }

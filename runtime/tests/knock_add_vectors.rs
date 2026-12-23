@@ -688,6 +688,7 @@ fn stopped(s: Stop) -> Value {
         Stop::ProposalPending => json!({"stop": "ProposalPendingError"}),
         Stop::NotConnected => json!({"stop": "NotConnectedError"}),
         Stop::LeftMeanwhile => json!({"stop": "LeftMeanwhileError"}),
+        Stop::Behind => json!({"stop": "behind"}),
         Stop::Error(reason) => json!({"raised": reason}),
     }
 }

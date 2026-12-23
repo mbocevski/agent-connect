@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use agentconnect_runtime::outbox::{Refused, Scheduler};
+use agentconnect_runtime::commit::Refusal;
+use agentconnect_runtime::outbox::{Conflict, MAX_COMMIT_ATTEMPTS, Refused, Scheduler};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{AppHost, BoxFuture, Ran, SealSteps, SealTx, Stop, run_app};
 use agentconnect_runtime::store::GroupRow;
@@ -72,6 +73,7 @@ struct Host<'a> {
     taken: Mutex<std::collections::BTreeMap<&'static str, usize>>,
     scheduler: Mutex<Scheduler>,
     last_epoch: Mutex<u64>,
+    conflicts: Mutex<u32>,
 }
 
 impl Host<'_> {
@@ -248,7 +250,7 @@ impl AppHost for Host<'_> {
         &'a self,
         frame: Json,
         msg_id: &'a str,
-    ) -> BoxFuture<'a, Result<Result<(), String>, Stop>> {
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
         let answer = self.next("answers").as_str().unwrap().to_owned();
         self.call(format!(
             "request:{}:{msg_id}:{answer}",
@@ -257,7 +259,38 @@ impl AppHost for Host<'_> {
         ready(match answer.as_str() {
             "not_connected" => Err(Stop::NotConnected),
             "ok" => Ok(Ok(())),
-            code => Ok(Err(code.to_owned())),
+            code => Ok(Err(Refusal {
+                code: code.into(),
+                current_epoch: self.case["current_epoch"].as_u64(),
+            })),
+        })
+    }
+
+    /// As the Python runtime: sealed again at once, up to the last try. A
+    /// case that `waits` does so when it may.
+    fn conflicted(
+        &self,
+        seq: i64,
+        payload: &Json,
+        group_id: &str,
+        sealed: u64,
+        late: bool,
+    ) -> Result<Conflict, Stop> {
+        if self.case["waits"] == true {
+            let payload = pyjson::dumps(payload);
+            self.call(format!(
+                "conflicted:{seq}:{payload}:{group_id}:{sealed}:{late}"
+            ));
+            if late {
+                return Ok(Conflict::Wait);
+            }
+        }
+        let mut conflicts = self.conflicts.lock().unwrap();
+        *conflicts += 1;
+        Ok(if *conflicts < MAX_COMMIT_ATTEMPTS {
+            Conflict::Again
+        } else {
+            Conflict::Fail
         })
     }
 
@@ -357,6 +390,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
         Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),
         Err(Stop::NotConnected) => json!({"raised": "NotConnectedError"}),
         Err(Stop::LeftMeanwhile) => json!({"raised": "LeftMeanwhileError"}),
+        Err(Stop::Behind) => json!({"raised": "behind"}),
         Err(Stop::Error(e)) => json!({"raised": e}),
     }
 }
@@ -385,6 +419,7 @@ fn an_application_message_is_sealed_and_sent_as_the_python_does() {
             taken: Mutex::default(),
             scheduler: Mutex::new(scheduler),
             last_epoch: Mutex::new(0),
+            conflicts: Mutex::new(0),
         };
         let row = OutboxRow {
             seq: 1,
@@ -493,6 +528,7 @@ fn run_plain(case: &Value) -> (Result<Ran, Stop>, Vec<String>) {
         taken: Mutex::default(),
         scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
         last_epoch: Mutex::new(0),
+        conflicts: Mutex::new(0),
     };
     let row = OutboxRow {
         seq: 1,
@@ -537,6 +573,35 @@ fn a_msg_id_of_another_type_is_sent_as_python_prints_it() {
         assert_eq!(result, Ok(Ran::Done), "{msg_id}");
         let request = calls.iter().find(|c| c.starts_with("request:")).unwrap();
         assert!(request.ends_with(&format!(":{sent}:ok")), "{request}");
+    }
+}
+
+/// A message refused as of an epoch the relay is well past waits, handed over
+/// without the envelope it won't send again. One refused as of an epoch the
+/// relay should take, and a ceremony message, which a new epoch ends, don't.
+#[test]
+fn only_a_message_with_a_commit_on_its_way_waits_for_it() {
+    let run = |payload: &str, current_epoch: Value| {
+        let mut case = plain_case(payload, &["epoch_conflict", "ok"]);
+        case["update_due"] = json!([false]);
+        case["current_epoch"] = current_epoch;
+        case["waits"] = json!(true);
+        run_plain(&case)
+    };
+    let message = r#"{"msg_id": "m", "inner": {}}"#;
+    for named in [json!(3), json!(null)] {
+        let (result, calls) = run(message, named);
+        assert_eq!(result, Err(Stop::Behind));
+        assert_eq!(
+            calls.last(),
+            Some(&format!("conflicted:1:{message}:{GROUP}:1:true"))
+        );
+    }
+    let ceremony = r#"{"msg_id": "m", "inner": {}, "sas": {"run": "r"}}"#;
+    for (payload, named) in [(message, 2), (message, 0), (ceremony, 3)] {
+        let (result, calls) = run(payload, json!(named));
+        assert_eq!(result, Ok(Ran::Done), "{payload} {named}");
+        assert!(calls.contains(&format!("conflicted:1:{payload}:{GROUP}:1:false")));
     }
 }
 

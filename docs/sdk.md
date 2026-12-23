@@ -589,7 +589,12 @@ handler that finished with a message or event doesn't get it again.
   enough. A send answered `internal` 8 times fails (`send_failed` or
   `commit_failed`, code `attempts_exhausted`); `rate_limited`,
   `storage_full` and `over_budget` answers don't count toward that, however
-  long they last. A message to a group nobody else is in fails too, code
+  long they last. A message the relay refuses because this member hasn't
+  got the group's latest commits yet waits for them, with a limit
+  ([groups.md](groups.md#a-message-sent-while-commits-are-on-their-way)).
+  Its `send_failed`, if it comes, can come minutes after the send: don't
+  send the message again before that, or the group may get it twice.
+  A message to a group nobody else is in fails too, code
   `no_recipients`: whoever joins later can't read it, so send it again
   then. Right after joining a group, the runtime sends it a
   `control.capabilities` message (the part kinds your adapters accept, and

@@ -1546,7 +1546,15 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 - **Application messages:** accepted when `env.epoch == current_epoch` or
   `current_epoch - 1` (a grace window), and the sender is a member. They are
   fanned out to every member except the sender. A message from any other
-  epoch gets `epoch_conflict{current_epoch}`.
+  epoch gets `epoch_conflict{current_epoch}`. The sender is then behind the
+  group, not wrong: it SHOULD drop that envelope for good, and SHOULD
+  seal the message anew once it has processed the next commit from its
+  queue, rather than at once in the epoch it is still in. The wait MUST be
+  limited, it MUST NOT hold up the sender's other groups, and the sender's
+  later messages to the group keep their order behind it. The reference
+  daemon waits up to 60 seconds for each commit. It counts the conflicts no
+  commit follows, and from 10 minutes after the first one every conflict,
+  and gives the message up at the eighth.
 
 - **Grace window at the endpoints:** members keep the previous epoch's
   application secrets for exactly one epoch, matching the relay. A message
