@@ -592,7 +592,16 @@ pub async fn run_app<H: AppHost + ?Sized>(
             if moved {
                 overtaken += 1;
                 if overtaken < MAX_OVERTAKEN {
-                    // Nothing is in the way: at once, in the new epoch.
+                    // Nothing is in the way: at once, in the new epoch, with
+                    // the group as it is now, as a new run would read it.
+                    let now = host.group(&group.group_id)?;
+                    let Some(now) = now.filter(|g| g.status == "active") else {
+                        return Ok(Ran::Failed("failed".into()));
+                    };
+                    if now.out_of_sync {
+                        return Ok(Ran::Failed("out_of_sync".into()));
+                    }
+                    group = now;
                     continue;
                 }
             }

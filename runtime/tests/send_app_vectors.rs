@@ -625,6 +625,7 @@ fn an_epoch_that_moves_between_its_read_and_the_seal_rolls_the_seal_back() {
     let mut case = plain_case(r#"{"msg_id": "m", "inner": {"kind": "beacon"}}"#, &["ok"]);
     case["update_due"] = json!([false]);
     case["epoch_moves"] = json!(1);
+    case["group_after"] = case["group"].clone();
     let (result, calls) = run_plain(&case);
     assert_eq!(result, Err(Stop::Transient));
     assert_eq!(calls.last().map(String::as_str), Some("tx_rollback"));
