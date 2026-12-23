@@ -790,7 +790,9 @@ async def test_a_delivery_to_an_adapter_that_times_its_own_is_cancelled_by_the_s
     a, b, gid = await _joined(cluster, adapter, handler_timeout=10)
     await a.send(gid, {"text": "hi b"}, to=[b.me])
     await adapter.wait_for(lambda: adapter.entered == 1)
-    for _ in range(20):
+    # Not many more steps: with nothing waited for between them, the relay's
+    # answer to a ping comes too late by this clock, and the node reconnects.
+    for _ in range(3):
         await cluster.advance(10)
     assert (adapter.entered, adapter.cancelled) == (1, 0)
 
