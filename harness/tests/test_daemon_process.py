@@ -14,8 +14,9 @@ import tempfile
 import threading
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import ThreadingTCPServer
 from typing import Any, Protocol, override
 
 import pytest
@@ -50,6 +51,13 @@ class Held(Protocol):
     def release(self) -> None: ...
 
 
+class LocalServer(ThreadingTCPServer):
+    """``ThreadingHTTPServer`` without its look-up of the address's name,
+    which took half a minute on a macOS runner."""
+
+    daemon_threads = True
+
+
 class HeldWebhook:
     def __init__(self) -> None:
         self.asked: list[str] = []
@@ -72,8 +80,9 @@ class HeldWebhook:
                 except OSError:
                     pass  # the daemon has gone
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.config = f'[webhook]\ncallback_url = "http://127.0.0.1:{self.server.server_port}/"\n'
+        self.server = LocalServer(("127.0.0.1", 0), Handler)
+        port = self.server.server_address[1]
+        self.config = f'[webhook]\ncallback_url = "http://127.0.0.1:{port}/"\n'
 
     def release(self) -> None:
         self._go.set()
