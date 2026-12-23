@@ -31,7 +31,9 @@ use tokio::sync::Notify;
 use super::Node;
 use super::inbound::storage;
 use crate::config::Config;
-use crate::expire::{self, Expiring, Invite, JOIN_CLOSED_GRACE_SECS, PendingJoin, Undeleted};
+use crate::expire::{
+    self, Expiring, Invite, JOIN_CLOSED_GRACE_SECS, KEPT_SECRETS, PendingJoin, Undeleted,
+};
 use crate::inbound::{BoxFuture, Failure};
 use crate::joins::check::{CheckJoinsHost, check_joins};
 use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
@@ -242,6 +244,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Delete the secret `name`, unless it is a join's and that join is
+    /// pending: the same invite was accepted again since the deletion was
+    /// decided, and its new join keeps its secret under the same name.
+    /// Whether it was deleted. The join is read and the secret deleted under
+    /// the join secrets' lock, so a join being started is waited for.
+    ///
+    /// Only a join's name comes back: an invite's own (`invite/<id>`) is
+    /// random, and its secret is kept once, when it is made.
+    ///
+    /// # Errors
+    ///
+    /// The store's; within, the keystore's.
+    pub(super) fn delete_ended(&self, name: &str) -> Result<Result<bool, KeyStoreError>, Failure> {
+        let Some(invite_id) = name.strip_prefix("join/") else {
+            return Ok(self.keys().delete(name).map(|_| true));
+        };
+        let _sweeping = self.sweeping_join_secrets();
+        match self.tx(|tx| invites::join_status(tx, invite_id))? {
+            Some((status, _)) if status == "pending" => Ok(Ok(false)),
+            _ => Ok(self.keys().delete(name).map(|_| true)),
+        }
+    }
+
     /// Delete the secrets of joins that ended (`_forget_join_secrets`,
     /// SPEC §6.3): each joined, failed or expired join's `join/<invite_id>`;
     /// a pending join's stays. One the keystore can't delete now is kept
@@ -382,6 +407,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
             Err(KeyStoreError::Name) => Err(Undeleted::Refused),
             Err(KeyStoreError::Backend(_)) => Err(Undeleted::Deferred),
         }
+    }
+
+    fn delete_kept(&self, name: &str) -> Result<bool, Undeleted> {
+        match self.0.delete_ended(name) {
+            Ok(Ok(deleted)) => Ok(deleted),
+            Ok(Err(KeyStoreError::Name)) => Err(Undeleted::Refused),
+            Ok(Err(KeyStoreError::Backend(_))) => Err(Undeleted::Deferred),
+            Err(_) => {
+                // Not known whether a join needs it: it stays on the list.
+                tracing::warn!(error = "StorageError", "kept_secret_not_deleted");
+                Ok(false)
+            }
+        }
+    }
+
+    fn change_kept(&self, change: &dyn Fn(&mut Vec<String>)) -> Result<(), Failure> {
+        self.tx(|tx| {
+            let mut names = expire::names_in(kv::get(tx, KEPT_SECRETS)?)
+                .map_err(|_| StorageError::Corrupt(format!("kv.{KEPT_SECRETS}")))?;
+            change(&mut names);
+            kv::set(tx, KEPT_SECRETS, &expire::names_json(&names))
+        })
     }
 
     fn open_invites(&self) -> Result<Vec<Invite>, Failure> {

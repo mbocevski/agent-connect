@@ -112,6 +112,30 @@ pub trait Expiring {
     /// Why it couldn't.
     fn delete_secret(&self, name: &str) -> Result<(), Undeleted>;
 
+    /// Delete a secret kept for later, unless something uses its name again
+    /// (an invite accepted once more while its join is pending): whether it
+    /// may leave the list.
+    ///
+    /// # Errors
+    ///
+    /// Why it couldn't.
+    fn delete_kept(&self, name: &str) -> Result<bool, Undeleted> {
+        self.delete_secret(name).map(|()| true)
+    }
+
+    /// Change the list of the names kept for later. The node reads and
+    /// writes it in one transaction, so a name another worker adds
+    /// meanwhile isn't lost.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or a kept list that isn't a list of names.
+    fn change_kept(&self, change: &dyn Fn(&mut Vec<String>)) -> Result<(), Failure> {
+        let mut names = names_in(self.kv_get(KEPT_SECRETS)?)?;
+        change(&mut names);
+        self.kv_set(KEPT_SECRETS, &names_json(&names))
+    }
+
     /// The open invites.
     ///
     /// # Errors
@@ -210,15 +234,19 @@ fn bug(reason: &str) -> Failure {
 }
 
 /// A list of names as Python's `json.dumps` writes it.
-fn names_json(names: &[String]) -> String {
+pub(crate) fn names_json(names: &[String]) -> String {
     pyjson::dumps(&Json::Array(
         names.iter().cloned().map(Json::String).collect(),
     ))
 }
 
-/// The names kept for a later deletion.
-fn kept<E: Expiring + ?Sized>(host: &E) -> Result<Vec<String>, Failure> {
-    let text = host.kv_get(KEPT_SECRETS)?.unwrap_or_default();
+/// The names in the list kept for a later deletion.
+///
+/// # Errors
+///
+/// A list that isn't one of names.
+pub(crate) fn names_in(list: Option<String>) -> Result<Vec<String>, Failure> {
+    let text = list.unwrap_or_default();
     let text = if text.is_empty() { "[]" } else { text.as_str() };
     serde_json::from_str(text).map_err(|_| bug("kept secrets aren't a list of names"))
 }
@@ -233,35 +261,33 @@ pub fn forget_secret<E: Expiring + ?Sized>(host: &E, name: &str) -> Result<(), F
     match host.delete_secret(name) {
         Ok(()) => Ok(()),
         Err(Undeleted::Refused) => Err(bug("the keystore refused a secret's name")),
-        Err(Undeleted::Deferred) => {
-            let mut names = kept(host)?;
+        Err(Undeleted::Deferred) => host.change_kept(&|names| {
             names.push(name.to_owned());
             names.sort();
             names.dedup();
-            host.kv_set(KEPT_SECRETS, &names_json(&names))
-        }
+        }),
     }
 }
 
 /// Delete the secrets kept for later (`_forget_kept_secrets`); one that
-/// fails, whatever the error, stays kept.
+/// fails, whatever the error, stays kept, and so does one that is in use
+/// again ([`Expiring::delete_kept`]).
 fn forget_kept_secrets<E: Expiring + ?Sized>(host: &E) -> Result<(), Failure> {
-    let names = kept(host)?;
+    let names = names_in(host.kv_get(KEPT_SECRETS)?)?;
     if names.is_empty() {
         return Ok(());
     }
-    let left: Vec<String> = names
+    let gone: Vec<String> = names
         .into_iter()
         .filter(|name| {
-            let failed = host.delete_secret(name).is_err();
-            if failed {
+            host.delete_kept(name).unwrap_or_else(|_| {
                 // Never the name: it says whose join or invite it was.
                 tracing::warn!(error = "KeyStoreError", "kept_secret_not_deleted");
-            }
-            failed
+                false
+            })
         })
         .collect();
-    host.kv_set(KEPT_SECRETS, &names_json(&left))
+    host.change_kept(&|names| names.retain(|name| !gone.contains(name)))
 }
 
 /// Whether a Welcome waits for a locked keystore and may still come
