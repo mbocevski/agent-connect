@@ -292,6 +292,14 @@ pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Res
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // One a crash left under this pid (in a container the daemon is the
+    // same small pid at every start) would block every write. Under the
+    // data directory's lock nothing else writes it, so it goes; a symlink
+    // is removed, not followed.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -475,6 +483,34 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["taken"]);
+    }
+
+    /// A crash before the rename leaves the temporary file, and in a container
+    /// the daemon has the same small pid at every start: the next write goes
+    /// ahead. A symlink at that name is removed, never followed. Regression:
+    /// the node never started again.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_temporary_file_a_crash_left_doesnt_stop_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"untouched").unwrap();
+        let tmp = |name: &str| {
+            dir.path()
+                .join(format!(".{name}.{}.tmp", std::process::id()))
+        };
+        std::fs::write(tmp(HUMAN_TOKEN_FILE), b"left by a crash").unwrap();
+        std::fs::write(tmp(API_TOKEN_FILE), b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tmp(RESTRICTED_TOKEN_FILE)).unwrap();
+
+        assert!(Tokens::load(dir.path()).is_ok());
+        for name in [HUMAN_TOKEN_FILE, API_TOKEN_FILE, RESTRICTED_TOKEN_FILE] {
+            // Its length only: a failure never prints a token.
+            let made = std::fs::read(dir.path().join(name)).unwrap();
+            assert_eq!(made.len(), 43, "{name}");
+            assert!(std::fs::symlink_metadata(tmp(name)).is_err(), "{name}");
+        }
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
     }
 
     /// A new token whose randomness fails is an error, and no token file is
