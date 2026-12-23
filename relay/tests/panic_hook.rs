@@ -51,7 +51,8 @@ fn a_panic_is_logged_by_its_location_never_its_message() {
     tracing::subscriber::set_global_default(logging::subscriber(Some("info"), logs.clone()))
         .unwrap();
     logging::install_panic_hook();
-    let value = format!("{:x}", std::process::id() ^ 0x5eed);
+    // Not the number alone: a short one turns up in a line's timestamp.
+    let value = format!("data-{:x}", std::process::id() ^ 0x5eed);
     let marker = value.clone();
     let at = line!() + 3;
     let unwound = std::thread::Builder::new()
