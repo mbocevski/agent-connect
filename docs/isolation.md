@@ -40,10 +40,9 @@ is no user boundary to put between them.
   be unfinished (their request line and headers not all in) before they
   give way: a user that opens more closes its own unfinished ones
   (`503 busy`), so an agent user can't open enough idle connections to
-  keep the human's request out. A user may hold at most 16 event streams,
-  so one agent user can't take all 48 of the agent token's requests in
-  progress and leave another agent user's requests `503 busy`
-  ([api.md](api.md#transport)).
+  keep the human's request out. A user may hold at most 2 event streams,
+  and one token at most 4, so a user of the restricted tier can't take all
+  the streams of the token that tier shares ([api.md](api.md#events)).
 - **Deliveries go only to the agents' users.** The webhook and A2A
   receivers are Unix sockets (`webhook.callback_socket`,
   `a2a.local_agent_socket`). Before the daemon writes a delivery, it checks

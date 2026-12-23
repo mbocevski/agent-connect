@@ -1869,9 +1869,9 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "A connection whose request line and headers hadn't arrived was closed to make "
         "room for a newer one (past 32 such connections, 8 per OS user in the "
         "separate-OS-user mode), too many requests with one token are in progress (48 "
-        "with the agent token, 16 with the human token), or one OS user holds 16 event "
-        "streams (separate-OS-user mode). Deliveries: `429` when 4 polls of the token "
-        "wait already.",
+        "with the agent token, 16 with the human token), or too many event streams are "
+        "open (4 with one token, 2 of one OS user in the separate-OS-user mode). "
+        "Deliveries: `429` when 4 polls of the token wait already.",
     ),
     (
         503,
