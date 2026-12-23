@@ -185,6 +185,19 @@ async def test_a_stuck_handler_holds_up_its_group_only(cluster: Cluster) -> None
     assert g1_calls == ["stuck", "stuck", "after, same group"]
 
 
+async def test_a_start_without_the_relay_delivers_once_it_is_back(cluster: Cluster) -> None:
+    a, b, gid = await pair(cluster)
+    await b.stop()
+    await b.proxy.cut()
+    await b.start(offline=True)
+    assert not (await b.status())["relay"]["connected"]
+    await a.send(gid, {"text": "sent while b had no relay"})
+    b.proxy.heal()
+    await advance_until(
+        cluster.advance, 1, lambda: "sent while b had no relay" in b.adapter.texts()
+    )
+
+
 async def test_concurrent_start_and_stop_share_one_runtime(cluster: Cluster) -> None:
     seed = await cluster.node("seed")
     config = seed.config.with_overrides(data_dir=cluster.tmp / "both")

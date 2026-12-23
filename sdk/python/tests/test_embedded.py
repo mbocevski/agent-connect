@@ -316,7 +316,7 @@ async def test_a_config_the_node_refuses_is_an_sdk_error(tmp_path: Path) -> None
     host = agent._host
     assert host is not None
     host.config = host.config.with_overrides(keystore="file", a2a_card_keys_file=keys)
-    with pytest.raises(AgentConnectError, match="the card keys file didn't load") as e:
+    with pytest.raises(AgentConnectError, match=r"keys\.json didn't load: it isn't JSON") as e:
         await agent.start()
     assert e.value.code == "bad_config"
 

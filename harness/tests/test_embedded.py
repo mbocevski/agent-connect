@@ -177,10 +177,14 @@ async def test_agent_code_has_no_way_to_the_human_operations(
     assert human not in repr([*vars(agent.runtime.agent).values()])
 
 
-async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
+async def test_one_runtime_per_data_directory(cluster: Cluster, tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
     daemon = await cluster.node("d")
     # An embedded agent can't take a running daemon's directory.
-    second = AgentConnect.embedded(data_dir=daemon.config.data_dir, relay=daemon.config.relay_url)
+    second = AgentConnect.embedded(
+        data_dir=daemon.config.data_dir, relay=daemon.config.relay_url, config=config
+    )
     with pytest.raises(DataDirLockedError, match=r"a daemon, pid \d+"):
         await second.start()
     await second.aclose()
@@ -188,7 +192,9 @@ async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
 
     # Nor a second embedded agent an embedded one's.
     first = await cluster.node("e", host="embedded")
-    again = AgentConnect.embedded(data_dir=first.config.data_dir, relay=first.config.relay_url)
+    again = AgentConnect.embedded(
+        data_dir=first.config.data_dir, relay=first.config.relay_url, config=config
+    )
     with pytest.raises(DataDirLockedError, match=r"an embedded agent, pid \d+") as e:
         await again.start()
     assert e.value.code == "locked"

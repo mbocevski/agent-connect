@@ -86,7 +86,8 @@ class HostedNode(RustNode):
         return made
 
     @override
-    async def start(self) -> None:
+    async def start(self, *, offline: bool = False) -> None:
+        """Start; ``offline``: without waiting for the relay, which is cut."""
         from agentconnect_harness.cluster import EmbeddedTap  # noqa: PLC0415 (a cycle)
 
         tap = self.adapter
@@ -119,7 +120,8 @@ class HostedNode(RustNode):
         self._serving = asyncio.ensure_future(sdk.serve(ready=ready))
         await asyncio.wait_for(ready.wait(), _wait())
         self.native = runtime._node
-        await self.connected()
+        if not offline:
+            await self.connected()
 
     async def _stop_serving(self) -> None:
         if self._serving is not None:
