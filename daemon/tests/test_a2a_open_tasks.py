@@ -366,14 +366,65 @@ async def test_an_agent_that_never_answers_lets_go_of_a_gone_member(
     await host.greeted("ac:v0:c", "one")
 
 
-async def test_a_message_still_due_comes_again(host: Host) -> None:
-    peer = "ac:v0:busy"
-    host.queue("two", peer, PER_PEER)
-    await host.executor.wait_for(PER_PEER, SOON)
-    last = asyncio.create_task(host.deliver(delivery("one", peer, "last", "wait")))
+@pytest.mark.parametrize("event", ["removed", "left"])
+async def test_what_comes_after_the_groups_end_keeps_nothing_open(host: Host, event: str) -> None:
+    """The runtime may still hand over what it had received before."""
+    await host.adapter.on_event(None, _gone("one", event))
+    for peer in ("ac:v0:a", "ac:v0:b"):
+        await asyncio.wait_for(host.queue("one", peer, PER_PEER + 2), SOON)
+    assert host.waits() == 2 * (PER_PEER + 2)
+    await _until(lambda: not host.adapter._open._counted and host.connections() == 0)
+
+
+@pytest.mark.parametrize("event", ["removed", "left"])
+async def test_a_group_that_ended_while_held_up_sends_the_agent_nothing_more(
+    host: Host, event: str
+) -> None:
+    queue = host.queue("one", "ac:v0:busy", MANY)
     await host.full()
+    await host.adapter.on_event(None, _gone("one", event))
+    await asyncio.wait_for(queue, SOON)
+    hello = delivery("one", "ac:v0:c", "hello", "hello")
+    assert await asyncio.wait_for(host.deliver(hello), SOON) is DeliveryResult.ACK
+    assert len(host.executor.received) == PER_PEER
+    # Until this agent is in it again.
+    await host.adapter.on_event(None, _gone("one", "joined"))
+    host.queue("one", "ac:v0:d", 1)
+    await host.executor.wait_for(PER_PEER + 1, SOON)
+    await host.greeted("ac:v0:c", "one")
+    # As any member's, its task stays open.
+    await _until(lambda: len(host.adapter._open._counted) == 1)
+
+
+@pytest.mark.parametrize(("event", "arrives"), [("removed", True), ("left", False)])
+async def test_leaving_a_group_the_agent_is_slow_in_frees_it(
+    host: Host, monkeypatch: pytest.MonkeyPatch, event: str, arrives: bool
+) -> None:
+    """Leaving is the human's way out; being removed isn't."""
+    _thinks(host, monkeypatch)
+    thinks = asyncio.create_task(host.deliver(delivery("one", "ac:v0:a", "think", "think")))
+    await host.executor.wait_for(1, SOON)
+    await host.adapter.on_event(None, _gone("one", event))
+    assert await asyncio.wait_for(thinks, SOON) is DeliveryResult.ACK
+    await asyncio.wait_for(host.queue("one", "ac:v0:c", 1), SOON)
+    assert len(host.executor.received) == 1 + arrives
+
+
+async def test_a_card_that_loads_slowly_keeps_no_joined_group_ended(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await host.adapter.on_event(None, _gone("one", "removed"))
-    assert await asyncio.wait_for(last, SOON) is DeliveryResult.RETRY
+    loading = asyncio.Event()
+
+    async def never() -> None:
+        loading.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host.adapter, "_load_card", never)
+    joined = asyncio.create_task(host.adapter.on_event(None, _gone("one", "joined")))
+    host.queues.append(cast("Any", joined))
+    await asyncio.wait_for(loading.wait(), SOON)
+    assert not host.adapter._open.departed("one", "ac:v0:c")
 
 
 # -- the count alone ---------------------------------------------------------
@@ -443,6 +494,17 @@ async def test_a_message_cancelled_while_it_waits_takes_no_share(when: str) -> N
     await cancelled(await _waits(tasks, "a", "a-p0"))
 
 
+@pytest.mark.parametrize("peer", ["b-p0", None])
+async def test_whoever_held_up_the_group_at_a_limit_is_gone_at_once(peer: str | None) -> None:
+    tasks = OpenTasks()
+    await _fill(tasks, "b", 1, PER_PEER)
+    waiting = await _waits(tasks, "a", "b-p0")
+    tasks.drop("a", peer)
+    assert tasks.gone("a", "b-p0")
+    assert tasks.gone("a", "another") is (peer is None)
+    await cancelled(waiting)
+
+
 async def test_a_gone_members_time_ends_until_it_is_back() -> None:
     tasks = OpenTasks()
     tasks.spent("a", "p", GONE_SECS)
@@ -456,6 +518,28 @@ async def test_a_gone_members_time_ends_until_it_is_back() -> None:
     assert tasks.gone("a", "p")
     tasks.back("a", "p")
     assert (tasks.gone("a", "p"), tasks.patience("a", "p")) == (False, None)
+
+
+async def test_an_ended_groups_messages_share_one_time_limit() -> None:
+    tasks = OpenTasks()
+    tasks.drop("a", "p")
+    tasks.spent("a", "p", GONE_SECS)
+    tasks.drop("a", "r")
+    tasks.drop("a")
+    assert not tasks.gone("a", "p")
+    tasks.spent("a", "p", GONE_SECS - 1)
+    tasks.drop("a")  # told again
+    assert tasks.patience("a", "q") == 1
+    tasks.spent("a", "q", 1)
+    assert tasks.gone("a", "p")
+    assert tasks.gone("a", "never seen")
+    assert not tasks.departed("b", "p")
+    tasks.back("a", "p")  # a member's return doesn't bring the group back
+    assert tasks.gone("a", "p")
+    tasks.back("a")
+    assert not tasks.departed("a", "p")
+    assert not tasks.departed("a", "r")  # it may have come back meanwhile
+    assert not tasks.gone("a", "q")
 
 
 async def test_a_drop_never_hides_that_the_runtime_stops() -> None:
@@ -477,6 +561,7 @@ async def test_a_drop_never_hides_that_the_runtime_stops() -> None:
         if stops:
             waiting.cancel()
         await asyncio.wait_for(waiting, SOON)
+        tasks.back("b")
         turn = tasks.turn("b", "a-p0")
     assert alone == [True, False]
 

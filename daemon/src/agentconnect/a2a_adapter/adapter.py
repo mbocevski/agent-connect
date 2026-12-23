@@ -411,17 +411,19 @@ class A2AAdapter:
             elif event.type in ("member_left", "member_removed"):
                 self._peers.get(gid, set()).discard(identity)
                 self._cards.get(gid, {}).pop(identity, None)
-                self._open.drop(gid, identity, removed=event.type == "member_removed")
+                self._open.drop(gid, identity, freed=event.type == "member_removed")
         if self.facade is not None and event.type in ("send_approved", "send_failed"):
             # A facade send the group held for the human: approved or not.
             hold_id = event.data.get("hold_id")
             if isinstance(hold_id, str):
                 self.facade.decided(hold_id, str(event.data.get("code", "approved")))
+        if gid is not None and event.type == "joined":
+            self._open.back(gid)  # before the card: messages don't wait for it
         if event.type == "joined" and self.options.local_agent_url is not None:
             # SPEC: the card goes out on join; fetch it fresh first.
             await self._load_card()
         if gid is not None and event.type in ("removed", "left"):
-            self._forget(gid)
+            self._forget(gid, left=event.type == "left")
         if event.event_id:
             self._seen.add("e", event.event_id)
 
@@ -664,13 +666,8 @@ class A2AAdapter:
                 raise
             if self._open.gone(d.group_id, d.sender.identity):
                 return self._drop_gone(d)
-            # The agent has what a gone member sent: it doesn't get it twice.
-            # If the group is gone and the message is still due after all, the
-            # runtime hands it over again.
-            due = not self._open.departed(d.group_id, d.sender.identity) and (
-                self._deliverable is None or self._deliverable(d)
-            )
-            return DeliveryResult.RETRY if due else DeliveryResult.ACK
+            # The agent has it already: it doesn't get it twice.
+            return DeliveryResult.ACK
         finally:
             took = asyncio.get_running_loop().time() - began
             self._open.spent(d.group_id, d.sender.identity, took)
@@ -942,11 +939,11 @@ class A2AAdapter:
                 LOG.warning("capabilities_notify_failed", adapter=self.name)
         return True
 
-    def _forget(self, group_id: str) -> None:
+    def _forget(self, group_id: str, *, left: bool) -> None:
         for table in (self._groups, self._cards, self._peers):
             table.pop(group_id, None)
         self._context.forget(group_id)
-        self._open.drop(group_id)
+        self._open.drop(group_id, freed=left)
 
 
 def _refusal(e: BaseException) -> PeerMismatchError | None:

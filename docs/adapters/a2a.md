@@ -484,8 +484,8 @@ and what the agent still says about those tasks reaches nobody. The agent isn't
 told to stop working on them.
 
 What a member had sent before it went still goes to the agent, but doesn't stay
-open and can't hold up the group for long: the group sees the agent's first answer, and then
-the connection is closed. The rest is dropped if:
+open and can't hold up the group for long: the group sees the agent's first
+answer, and then the connection is closed. The rest is dropped if:
 
 - one of the member's messages was waiting at a limit when it went, or reaches
   one later;
@@ -493,6 +493,12 @@ the connection is closed. The rest is dropped if:
   removed it;
 - the agent has taken 60 seconds, all told, for its first answers to what the
   member had left behind.
+
+The same goes for all messages of a group that this agent left or was removed
+from, as if everybody in it had gone: what it had received before may still
+reach the agent, though no answer can go out. The rest is dropped if a message
+of the group was waiting at a limit, if you left while the agent was still
+working on a first answer, or after 60 seconds.
 
 The log says `a2a_message_dropped` for each message dropped. The audit log has
 it as delivered all the same: it records what the policy let through to the

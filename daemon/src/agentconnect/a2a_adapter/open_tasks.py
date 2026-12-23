@@ -88,9 +88,10 @@ class OpenTasks:
         # of theirs doesn't.
         self._told: set[str] = set()
         # Members that went, by group, with what is left of GONE_SECS; and
-        # those of them whose messages are dropped from now on.
-        self._departed: dict[tuple[str, str], float] = {}
-        self._gone: set[tuple[str, str]] = set()
+        # those of them whose messages are dropped from now on. Without a
+        # member: a group that ended for this node, and so everybody in it.
+        self._departed: dict[tuple[str, str | None], float] = {}
+        self._gone: set[tuple[str, str | None]] = set()
 
     def turn(self, group_id: str, peer: str) -> Turn:
         return Turn(self, group_id, peer)
@@ -147,53 +148,64 @@ class OpenTasks:
                 self._count(waiting)
                 may_go.set_result(None)
 
-    def drop(self, group_id: str, peer: str | None = None, *, removed: bool = False) -> None:
+    def drop(self, group_id: str, peer: str | None = None, *, freed: bool = False) -> None:
         """``peer``, or without one everybody, is gone from ``group_id``:
-        what they have open or waiting there ends. If one of ``peer``'s was
-        waiting at a limit, or it was ``removed`` while the agent took its
-        time over one, its next ones would do the same and are dropped
-        (:meth:`gone`). Another member's message that holds up the group says
-        nothing about ``peer``'s."""
+        what they have open or waiting there ends. If one of those was
+        waiting at a limit, or the human ``freed`` the group so (by removing
+        ``peer`` or leaving) while the agent took its time over one, the next
+        ones would do the same and are dropped (:meth:`gone`). Another
+        member's message that holds up the group says nothing about
+        ``peer``'s."""
         turns = [t for t in (*self._waiting, *self._counted) if t.group_id == group_id]
         if peer is None:
             self._told.discard(group_id)
-            self._departed = {g: s for g, s in self._departed.items() if g[0] != group_id}
-            self._gone = {g for g in self._gone if g[0] != group_id}
         else:
             turns = [t for t in turns if t.peer == peer]
-            self._departed.setdefault((group_id, peer), GONE_SECS)
-            if any(t in self._waiting or (removed and t.is_sending()) for t in turns):
-                self.give_up(group_id, peer)
+        self._departed.setdefault((group_id, peer), GONE_SECS)
+        if any(t in self._waiting or (freed and t.is_sending()) for t in turns):
+            self._gone.add((group_id, peer))
         for turn in turns:
             turn.drop()
 
+    def _key(self, group_id: str, peer: str) -> tuple[str, str | None]:
+        """Whose departure counts for ``peer``: the whole group's, if it
+        ended."""
+        ended = (group_id, None)
+        return ended if ended in self._departed else (group_id, peer)
+
     def give_up(self, group_id: str, peer: str) -> None:
         """Drop what comes next of what ``peer``, which is gone, had sent."""
-        self._gone.add((group_id, peer))
+        self._gone.add(self._key(group_id, peer))
 
     def patience(self, group_id: str, peer: str) -> float | None:
         """How long the agent's first answer to ``peer`` may take: without
         end for a member."""
-        return self._departed.get((group_id, peer))
+        return self._departed.get(self._key(group_id, peer))
 
     def spent(self, group_id: str, peer: str, seconds: float) -> None:
         """The agent took ``seconds`` over a message of ``peer``'s."""
-        left = self._departed.get((group_id, peer))
+        key = self._key(group_id, peer)
+        left = self._departed.get(key)
         if left is not None:
-            self._departed[group_id, peer] = left - seconds
+            self._departed[key] = left - seconds
             if left <= seconds:
                 self.give_up(group_id, peer)
 
-    def back(self, group_id: str, peer: str) -> None:
-        """``peer`` is a member of ``group_id`` again."""
-        self._departed.pop((group_id, peer), None)
-        self._gone.discard((group_id, peer))
+    def back(self, group_id: str, peer: str | None = None) -> None:
+        """``peer`` is a member of ``group_id`` again, or without one, this
+        node is."""
+        if peer is None:
+            self._departed = {k: s for k, s in self._departed.items() if k[0] != group_id}
+            self._gone = {k for k in self._gone if k[0] != group_id}
+        else:
+            self._departed.pop((group_id, peer), None)
+            self._gone.discard((group_id, peer))
 
     def departed(self, group_id: str, peer: str) -> bool:
         """Whether ``peer`` is gone from ``group_id``: what it had sent
         before mustn't hold up the group or stay open."""
-        return (group_id, peer) in self._departed
+        return self._key(group_id, peer) in self._departed
 
     def gone(self, group_id: str, peer: str) -> bool:
         """Whether what ``peer`` had sent before it went is to be dropped."""
-        return (group_id, peer) in self._gone
+        return self._key(group_id, peer) in self._gone
