@@ -25,7 +25,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
-use agentconnect_runtime::sas::{BUDGET, label};
+use agentconnect_runtime::sas::{BUDGET, MAX_EPOCH, SIBLING_WINDOW_SECS, label};
 use agentconnect_runtime::store::{self, MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Map, Value, json};
@@ -116,6 +116,8 @@ struct Side {
     /// Another instance of this identity, listed with its members: a
     /// replica the group's view here doesn't hold.
     replica: Option<(String, String)>,
+    /// The group's epoch as this side reads it, in place of the core's.
+    epoch: Option<u64>,
 }
 
 impl Side {
@@ -130,6 +132,7 @@ impl Side {
             fail: None,
             errors: Vec::new(),
             replica: None,
+            epoch: None,
         }
     }
 
@@ -232,7 +235,7 @@ impl Host for RealHost<'_> {
     fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
         self.fault("core_epoch")?;
         Ok(if group_id == self.side.group_id() {
-            self.side.group.epoch()
+            self.side.epoch.unwrap_or_else(|| self.side.group.epoch())
         } else {
             0
         })
@@ -1537,4 +1540,118 @@ fn a_message_naming_another_sender_inside_is_ignored() {
     assert!(told(&a).is_empty(), "{:?}", a.told);
     hear(&store, &mut a, (&b_id, &b_instance), &commit);
     assert_eq!(told(&a), ["sas_requested"]);
+}
+
+/// The human starts a comparison with `peer`, which may be refused: with
+/// the refusal's code then.
+fn try_start(
+    store: &Store<SqlCipherStorage>,
+    human: &Human<'_>,
+    side: &mut Side,
+    peer: &str,
+) -> Result<(), String> {
+    let mut runs = std::mem::take(&mut side.runs);
+    let got = act(store, side, |h| {
+        let group_id = h.side.group_id();
+        run::start(human, h, &mut runs, &group_id, peer, None, false)
+    });
+    side.runs = runs;
+    match got {
+        Ok(_) => Ok(()),
+        Err(RunError::Refused(e)) => Err(e.code),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The peer's nonce arriving first gives no code yet: the code comes once
+/// this side's own reveal is sealed.
+#[test]
+fn no_code_before_this_sides_own_reveal_is_sealed() {
+    let (mut a, mut b, _clock) = pair_of_sides();
+    let (sa, sb) = (open(), open());
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (b_id, a_id) = (b.identity(), a.identity());
+    let run_a = start(&sa.1, &human, &mut a, &b_id);
+    let run_b = start(&sb.1, &human, &mut b, &a_id);
+    deliver(&sa.1, &mut a, &mut b, Tamper::None);
+    deliver(&sb.1, &mut b, &mut a, Tamper::None);
+    // Both reveals are queued; B's arrives while A's still waits.
+    deliver(&sb.1, &mut b, &mut a, Tamper::None);
+    let early = view(&sa.1, &human, &mut a, &run_a);
+    assert_eq!(early["state"], "exchanging", "{early}");
+    assert!(early.get("sas").is_none(), "{early}");
+    deliver(&sa.1, &mut a, &mut b, Tamper::None);
+    let (va, vb) = (
+        view(&sa.1, &human, &mut a, &run_a),
+        view(&sb.1, &human, &mut b, &run_b),
+    );
+    assert_eq!(va["state"], "done", "{va}");
+    assert_eq!(va["sas"], vb["sas"]);
+}
+
+/// A code can still be confirmed after a comparison with somebody else
+/// started; a new one with the same member closes it.
+#[test]
+fn a_comparison_with_another_member_leaves_the_code_answerable() {
+    let (mut a, mut b, clock) = pair_of_sides();
+    let m = client("m", &clock);
+    let (_, commit) = join(&a.client, &mut a.group, &m);
+    b.group.process(&b.client, &commit).unwrap();
+    let (sa, sb) = (open(), open());
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (b_id, a_id) = (b.identity(), a.identity());
+    let run_a = start(&sa.1, &human, &mut a, &b_id);
+    start(&sb.1, &human, &mut b, &a_id);
+    while deliver(&sa.1, &mut a, &mut b, Tamper::None)
+        + deliver(&sb.1, &mut b, &mut a, Tamper::None)
+        > 0
+    {}
+    let mut answerable = |peer: &str| {
+        start(&sa.1, &human, &mut a, peer);
+        let view = view(&sa.1, &human, &mut a, &run_a);
+        assert_eq!(view["state"], "done", "{view}");
+        view["answerable"].clone()
+    };
+    assert_eq!(answerable(m.instance().identity()), true);
+    assert_eq!(answerable(&b_id), false);
+}
+
+/// Another instance of this identity comparing with the peer keeps this one
+/// from starting for the window, and no longer.
+#[test]
+fn another_instances_comparison_holds_this_one_for_the_window() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id, replica) = (a.identity(), b.identity(), replica_of(&a));
+    let theirs = Rng::for_test("sas-e2e/sibling").array::<32>().unwrap();
+    let commit = from_instance(ceremony(&a, "control.sas_commit", &b_id, &theirs), &replica);
+    hear(&store, &mut a, (&a_id, &replica), &commit);
+    let conflict = Err("conflict".to_owned());
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
+    clock.advance(Duration::from_secs(SIBLING_WINDOW_SECS.unsigned_abs() - 1));
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), Ok(()));
+}
+
+/// The last epoch a run's messages can name is still compared in; the one
+/// after it is refused.
+#[test]
+fn a_run_starts_up_to_the_last_epoch_a_message_can_name() {
+    for (epoch, want) in [
+        (MAX_EPOCH, Ok(())),
+        (MAX_EPOCH + 1, Err("bad_request".to_owned())),
+    ] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        a.epoch = Some(epoch);
+        let got = try_start(&store, &human, &mut a, &b.identity());
+        assert_eq!(got, want, "{epoch}");
+    }
 }
