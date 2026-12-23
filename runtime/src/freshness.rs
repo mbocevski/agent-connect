@@ -956,6 +956,33 @@ mod tests {
         assert_eq!(py_str(&json!(false)), "False");
     }
 
+    /// SPEC 9.5: who was just added counts again once others are heard
+    /// from after the add. A beacon sealed in an epoch from before it, still
+    /// on its way, says nothing of them.
+    #[test]
+    fn a_beacon_sealed_before_an_add_does_not_vouch_for_the_newcomer() {
+        let h = host(false);
+        let g = group(json!({"freshness": {"interval": 60, "identities": 1}}));
+        h.kv.lock().unwrap().insert(
+            format!("{KEY}g"),
+            r#"{"countable": ["ac:v0:ann"], "members": ["ac:v0:ann", "ac:v0:bob"],
+                "newcomers": {"ac:v0:bob": [2, []]}, "credits": {}, "stale": true}"#
+                .into(),
+        );
+        let beacon = |epoch: i64| {
+            let body = Json::from(&json!({"epoch": epoch, "at": 1_000}));
+            block(on_beacon(&h, &g, "ac:v0:ann", epoch, &body)).unwrap();
+            load(&h, "g").unwrap().unwrap()
+        };
+        let before = beacon(1);
+        assert!(before.credits.contains_key("ac:v0:ann"), "it was heard");
+        assert!(before.newcomers.contains_key("ac:v0:bob"));
+        assert!(!before.countable.contains("ac:v0:bob"));
+        let after = beacon(2);
+        assert!(after.newcomers.is_empty());
+        assert!(after.countable.contains("ac:v0:bob"));
+    }
+
     #[test]
     fn a_body_without_its_numbers_earns_nothing() {
         let h = host(false);
